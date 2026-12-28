@@ -140,7 +140,7 @@ final class FakeTextClientController: VoiceTextClientController {
     var onInsertText: ((String) -> Void)?
 
     func prepareForVoiceDictation(client: AnyObject) -> Bool {
-        isActive && currentClient === client && !hasMarkedText
+        isActive && sameVoiceClient(client, currentClient) && !hasMarkedText
     }
 
     func commitCompositionForVoice(client: AnyObject) {
@@ -148,13 +148,20 @@ final class FakeTextClientController: VoiceTextClientController {
         hasMarkedText = false
     }
 
-    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool {
+    func insertVoiceText(
+        _ text: String,
+        into client: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> Bool {
         insertedTexts.append(text)
         onInsertText?(text)
         return true
     }
 
-    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot {
+    func voiceContextSnapshot(
+        expectedClient: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> VoiceContextSnapshot {
         VoiceContextSnapshot(
             client: currentClient,
             hostPID: hostPID,

@@ -1520,6 +1520,7 @@ final class FakeAudioCapture: VoiceAudioCapturing {
 
 final class FakeTextClientController: VoiceTextClientController {
     var currentClient: AnyObject?
+    var currentClientProvider: (() -> AnyObject?)?
     var hostPID: Int32? = 4242
     var isActive = true
     var hasComposition = false
@@ -1528,15 +1529,23 @@ final class FakeTextClientController: VoiceTextClientController {
 
     var commitCompositionCount = 0
     var insertedTexts: [String] = []
+    var lastInsertedClient: AnyObject?
     var refuseInsert = false
     var onCommitComposition: (() -> Void)?
     var onInsertText: ((String) -> Void)?
+    var onRefusedInsertText: ((String) -> Void)?
+    var onVoiceContextSnapshot: (() -> Void)?
+
+    private func liveClient() -> AnyObject? {
+        currentClientProvider?() ?? currentClient
+    }
 
     func prepareForVoiceDictation(client: AnyObject) -> Bool {
         if hasComposition || hasMarkedText {
             commitCompositionForVoice(client: client)
         }
-        return isActive && currentClient === client && !hasMarkedText
+        guard isActive, !hasMarkedText, let live = liveClient() else { return false }
+        return sameVoiceClient(client, live)
     }
 
     func commitCompositionForVoice(client: AnyObject) {
@@ -1546,22 +1555,36 @@ final class FakeTextClientController: VoiceTextClientController {
         onCommitComposition?()
     }
 
-    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool {
-        guard !refuseInsert else { return false }
+    func insertVoiceText(
+        _ text: String,
+        into client: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> Bool {
+        if refuseInsert {
+            onRefusedInsertText?(text)
+            return false
+        }
         insertedTexts.append(text)
+        lastInsertedClient = client
         onInsertText?(text)
         return true
     }
 
-    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot {
-        VoiceContextSnapshot(
-            client: currentClient,
+    func voiceContextSnapshot(
+        expectedClient: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> VoiceContextSnapshot {
+        onVoiceContextSnapshot?()
+        let live = liveClient()
+        let matched = sameVoiceClient(expectedClient, live, aIdentifier: expectedClientID) ? live : nil
+        return VoiceContextSnapshot(
+            client: live,
             hostPID: hostPID,
             isActive: isActive,
             hasComposition: hasComposition,
             hasMarkedText: hasMarkedText,
             windowLevel: .popUpMenu,
-            cursorRect: cursorRect
+            cursorRect: matched != nil ? cursorRect : nil
         )
     }
 }
@@ -2210,6 +2233,609 @@ func testCoordinatorIntegration() {
     check(!coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
 }
 
+// MARK: - Repair 3 Regression Tests (Findings 1-5)
+
+/// Proxy client where every instance is a distinct object, `isEqual:` compares `tag`,
+/// and `uniqueClientIdentifierString()` counts cross-process IPC queries.
+final class EqualProxyClient: NSObject {
+    let tag: String
+    let idCounter: Box<Int>
+
+    final class Box<T> {
+        var value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    init(tag: String, idCounter: Box<Int>) {
+        self.tag = tag
+        self.idCounter = idCounter
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? EqualProxyClient else { return false }
+        return tag == other.tag
+    }
+
+    @objc func uniqueClientIdentifierString() -> String {
+        idCounter.value += 1
+        return "eq-\(tag)"
+    }
+}
+
+/// Proxy client where every instance is a distinct object, `isEqual:` is always `false`
+/// for distinct instances, and only `uniqueClientIdentifierString()` identifies the field.
+final class IdentifierOnlyProxyClient: NSObject {
+    let identifier: String
+    var instanceIDCalls = 0
+    let totalIDCalls: EqualProxyClient.Box<Int>
+
+    init(identifier: String, totalIDCalls: EqualProxyClient.Box<Int>) {
+        self.identifier = identifier
+        self.totalIDCalls = totalIDCalls
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? AnyObject else { return false }
+        return self === other
+    }
+
+    @objc func uniqueClientIdentifierString() -> String {
+        instanceIDCalls += 1
+        totalIDCalls.value += 1
+        return identifier
+    }
+}
+
+func makeRepair3Harness(
+    autoScheduleTimer: Bool = false
+) -> (
+    coordinator: VoiceDictationCoordinator,
+    controller: FakeTextClientController,
+    perms: FakePermissionChecker,
+    sysEvents: FakeSystemEventsObserver,
+    recorder: FakeAudioCapture,
+    speechDriver: FakeSpeechRecognizerDriver,
+    senseFFI: FakeSenseVoiceFFI,
+    panels: () -> [FakeBarPanel],
+    setNow: (TimeInterval) -> Void,
+    setEngine: (KeyTaoVoiceEngine) -> Void,
+    setHelperAvailable: (Bool) -> Void,
+    setFrontPID: (Int32?) -> Void
+) {
+    var now: TimeInterval = 5000.0
+    var engineChoice: KeyTaoVoiceEngine = .system
+    var helperAvailable = true
+    var frontPID: Int32? = 4242
+
+    let perms = FakePermissionChecker()
+    let sysEvents = FakeSystemEventsObserver()
+    let recorder = FakeAudioCapture()
+    let speechDriver = FakeSpeechRecognizerDriver()
+    let senseFFI = FakeSenseVoiceFFI()
+    var createdPanels: [FakeBarPanel] = []
+    let controller = FakeTextClientController()
+
+    let coordinator = VoiceDictationCoordinator(
+        permissionChecker: perms,
+        systemEvents: sysEvents,
+        clock: { now },
+        isSecureInput: { false },
+        frontmostHostPID: { frontPID },
+        currentProcessPID: 100,
+        shortcutsProvider: { .defaults },
+        engineChoiceProvider: { _ in engineChoice },
+        helperAvailableProvider: { helperAvailable },
+        recorderFactory: { recorder },
+        systemBackendFactory: { SystemVoiceEngine(driverFactory: { speechDriver }, clock: { now }) },
+        senseVoiceBackendFactory: { SenseVoiceEngine(helperPathProvider: { "/tmp/fake-helper" }, ffi: senseFFI, clock: { now }) },
+        barPanelFactory: {
+            let panel = FakeBarPanel()
+            createdPanels.append(panel)
+            return panel
+        },
+        themeProvider: { makeTheme(dark: false) },
+        reduceMotionProvider: { true },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: autoScheduleTimer
+    )
+
+    return (
+        coordinator,
+        controller,
+        perms,
+        sysEvents,
+        recorder,
+        speechDriver,
+        senseFFI,
+        { createdPanels },
+        { now = $0 },
+        { engineChoice = $0 },
+        { helperAvailable = $0 },
+        { frontPID = $0 }
+    )
+}
+
+func testRepair3_1_SameVoiceClientProxies() {
+    let h = makeRepair3Harness()
+    let coordinator = h.coordinator
+    let controller = h.controller
+
+    // 1a. Fresh proxy at every call, equal by `isEqual:`.
+    let eqIDCounter = EqualProxyClient.Box(0)
+    var latestEqProxy: EqualProxyClient?
+    controller.currentClientProvider = {
+        let p = EqualProxyClient(tag: "field-A", idCounter: eqIDCounter)
+        latestEqProxy = p
+        return p
+    }
+    let startEqProxy = EqualProxyClient(tag: "field-A", idCounter: eqIDCounter)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: startEqProxy),
+          "R3-1a: shortcut must start dictation even when live client is a fresh isEqual proxy")
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+          "R3-1a: dictation must be recording after fresh isEqual proxy start")
+
+    // Poll multiple times with fresh proxies + simulate updatePredictionClient notification.
+    for step in 1...4 {
+        h.setNow(5000.0 + Double(step) * 0.05)
+        coordinator.notifyFocusOrClientChanged(
+            controller: controller,
+            client: EqualProxyClient(tag: "field-A", idCounter: eqIDCounter),
+            isActive: true
+        )
+        coordinator.pollTick()
+        check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+              "R3-1a: fresh isEqual proxy must survive poll and focus notification")
+    }
+    check(eqIDCounter.value == 0,
+          "R3-1a: uniqueClientIdentifierString must NOT be called when isEqual: matches (got \(eqIDCounter.value))")
+
+    let taskEq = h.speechDriver.tasks.last!
+    taskEq.onResult(taskEq.id, "代理相等写入", true)
+    h.setNow(5000.5)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["代理相等写入"],
+          "R3-1a: finished text must be written via fresh isEqual proxy")
+    check(controller.lastInsertedClient !== startEqProxy && controller.lastInsertedClient === latestEqProxy,
+          "R3-1a: text must be written into the LIVE proxy now, not the kept initial proxy")
+    check(eqIDCounter.value == 0, "R3-1a: still 0 uniqueClientIdentifierString calls for isEqual proxies")
+    check(!coordinator.isHandlingSession)
+
+    // 1b. Fresh proxy at every call, equal ONLY by `uniqueClientIdentifierString()`.
+    controller.insertedTexts.removeAll()
+    let idOnlyTotal = EqualProxyClient.Box(0)
+    var latestIDProxy: IdentifierOnlyProxyClient?
+    controller.currentClientProvider = {
+        let p = IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal)
+        latestIDProxy = p
+        return p
+    }
+    let startIDProxy = IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal)
+    h.setNow(5010.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: startIDProxy),
+          "R3-1b: shortcut must start dictation when live client matches only by uniqueClientIdentifierString")
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+          "R3-1b: dictation must be recording with identifier-only proxies")
+
+    var ownerCallsAfterFirstPoll = 0
+    for step in 1...5 {
+        h.setNow(5010.0 + Double(step) * 0.05)
+        coordinator.notifyFocusOrClientChanged(
+            controller: controller,
+            client: IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal),
+            isActive: true
+        )
+        coordinator.pollTick()
+        if step == 1 {
+            ownerCallsAfterFirstPoll = startIDProxy.instanceIDCalls
+        }
+        check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+              "R3-1b: identifier-only fresh proxy must survive poll and focus notification")
+    }
+    check(startIDProxy.instanceIDCalls == ownerCallsAfterFirstPoll,
+          "R3-1b: owner uniqueClientIdentifierString must be cached across polls (\(ownerCallsAfterFirstPoll) -> \(startIDProxy.instanceIDCalls))")
+    let taskID = h.speechDriver.tasks.last!
+    taskID.onResult(taskID.id, "仅靠标识写入", true)
+    h.setNow(5011.0)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["仅靠标识写入"],
+          "R3-1b: finished text must be written for identifier-only proxies")
+    check(controller.lastInsertedClient !== startIDProxy && controller.lastInsertedClient === latestIDProxy,
+          "R3-1b: text must be written into the LIVE proxy now, not the kept one")
+    check(startIDProxy.instanceIDCalls <= 2,
+          "R3-1b: owner client's uniqueClientIdentifierString must be cached, not queried per poll (got \(startIDProxy.instanceIDCalls))")
+    check(!coordinator.isHandlingSession)
+
+    // Idle keys & focus notifications must NEVER query uniqueClientIdentifierString().
+    let idCallsWhenIdle = idOnlyTotal.value
+    let ordinaryKey = VoiceKeyEvent(keyCode: UInt16(kVK_ANSI_A), characters: "a", charactersIgnoringModifiers: "a")
+    for _ in 0..<10 {
+        check(!coordinator.handleKeyDown(
+            ordinaryKey,
+            controller: controller,
+            client: IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal)
+        ))
+        coordinator.notifyFocusOrClientChanged(
+            controller: controller,
+            client: IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal),
+            isActive: true
+        )
+    }
+    check(idOnlyTotal.value == idCallsWhenIdle,
+          "R3-1b: idle keys and idle focus updates must NEVER call uniqueClientIdentifierString()")
+
+    // 1c. Same identifier + ANOTHER controller object = different field (must cancel!).
+    h.setNow(5020.0)
+    let otherController = FakeTextClientController()
+    otherController.currentClientProvider = {
+        IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal)
+    }
+    let ownerStart = IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: ownerStart))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession)
+    coordinator.notifyFocusOrClientChanged(
+        controller: otherController,
+        client: IdentifierOnlyProxyClient(identifier: "doc-42", totalIDCalls: idOnlyTotal),
+        isActive: true
+    )
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession,
+          "R3-1c: same identifier on a different controller object must cancel dictation")
+
+    // Empty identifier must NOT match two distinct objects.
+    h.setNow(5030.0)
+    let emptyA = IdentifierOnlyProxyClient(identifier: "", totalIDCalls: idOnlyTotal)
+    let emptyB = IdentifierOnlyProxyClient(identifier: "", totalIDCalls: idOnlyTotal)
+    controller.currentClientProvider = { emptyA }
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: emptyA))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio)
+    controller.currentClientProvider = { emptyB }
+    h.setNow(5030.1)
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession,
+          "R3-1c: empty uniqueClientIdentifierString must never match a distinct object")
+
+    // Pure Swift objects and ObjC proxies that raise NSException inside isEqual:/uniqueClientIdentifierString().
+    final class PureSwiftClient {}
+    let swiftA = PureSwiftClient()
+    let swiftB = PureSwiftClient()
+    check(sameVoiceClient(swiftA, swiftA), "R3-1d: pure Swift object must match itself")
+    check(!sameVoiceClient(swiftA, swiftB), "R3-1d: distinct pure Swift objects must not match")
+
+    final class ThrowingProxyClient: NSObject {
+        override func isEqual(_ object: Any?) -> Bool {
+            NSException(name: NSExceptionName("NSObjectInaccessibleException"), reason: "dead", userInfo: nil).raise()
+            return false
+        }
+        @objc func uniqueClientIdentifierString() -> String {
+            NSException(name: NSExceptionName("NSObjectInaccessibleException"), reason: "dead", userInfo: nil).raise()
+            return "never"
+        }
+    }
+    let throwingA = ThrowingProxyClient()
+    let throwingB = ThrowingProxyClient()
+    check(sameVoiceClient(throwingA, throwingA), "R3-1d: pointer identity short-circuits before throwing isEqual:")
+    check(!sameVoiceClient(throwingA, throwingB), "R3-1d: NSException in isEqual:/uniqueClientIdentifierString must return false cleanly")
+}
+
+func testRepair3_2_ObjCExceptionRecovery() {
+    let h = makeRepair3Harness()
+    let coordinator = h.coordinator
+    let controller = h.controller
+    let client = NSObject()
+    controller.currentClient = client
+
+    // 2a. Real NSException raised during insertVoiceText (simulating IMKTextInput.insertText IPC failure).
+    h.setNow(5100.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let task1 = h.speechDriver.tasks.last!
+    task1.onResult(task1.id, "可能已写入", true)
+    controller.onInsertText = { _ in
+        NSException(
+            name: NSExceptionName("NSObjectInaccessibleException"),
+            reason: "host XPC died during insertText",
+            userInfo: nil
+        ).raise()
+    }
+    h.setNow(5100.5)
+    coordinator.pollTick()
+    controller.onInsertText = nil
+    check(!coordinator.isHandlingSession && !coordinator.isRecordingAudio,
+          "R3-2a: NSException during insertVoiceText must not wedge isWritingPendingCommit or isInPollTick")
+
+    // Text that may have been written counts as written (must NOT retry on next dictation).
+    controller.insertedTexts.removeAll()
+    h.setNow(5101.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+          "R3-2a: new dictation after NSException must start cleanly")
+    let task2 = h.speechDriver.tasks.last!
+    task2.onResult(task2.id, "异常后恢复", true)
+    h.setNow(5101.5)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["异常后恢复"],
+          "R3-2a: polling and text insertion must recover completely after NSException")
+    check(!coordinator.isHandlingSession && !coordinator.isRecordingAudio)
+
+    // 2b. Real NSException raised during voiceContextSnapshot (simulating selectedRange/attributes failure)
+    // while recording -> must close mic immediately (< 1 s) and not stick isInPollTick.
+    h.setNow(5110.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio)
+    let stopsBefore = h.recorder.stopCount
+    controller.onVoiceContextSnapshot = {
+        NSException(
+            name: NSExceptionName("NSPortTimeoutException"),
+            reason: "host timed out in attributes/selectedRange",
+            userInfo: nil
+        ).raise()
+    }
+    h.setNow(5110.1)
+    coordinator.pollTick()
+    controller.onVoiceContextSnapshot = nil
+    check(!coordinator.isRecordingAudio && h.recorder.stopCount > stopsBefore,
+          "R3-2b: NSException in context query must close microphone immediately")
+    check(!coordinator.isHandlingSession, "R3-2b: session must not be stuck after context NSException")
+
+    // Subsequent dictation still polls and writes normally.
+    controller.insertedTexts.removeAll()
+    h.setNow(5112.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let task3 = h.speechDriver.tasks.last!
+    task3.onResult(task3.id, "快照异常后恢复", true)
+    h.setNow(5112.5)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["快照异常后恢复"])
+
+    // 2c. Real NSException during commitCompositionForVoice (setMarkedText) after 10 s open composition.
+    h.setNow(5120.0)
+    controller.hasComposition = true
+    controller.hasMarkedText = true
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    // Reopen composition while dictating.
+    controller.hasComposition = true
+    controller.hasMarkedText = true
+    let task4 = h.speechDriver.tasks.last!
+    task4.onResult(task4.id, "组合异常", true)
+    h.setNow(5120.5)
+    coordinator.pollTick()
+    controller.onCommitComposition = {
+        NSException(
+            name: NSExceptionName("NSObjectInaccessibleException"),
+            reason: "setMarkedText raised",
+            userInfo: nil
+        ).raise()
+    }
+    h.setNow(5130.6) // >= 10 s waiting on composition
+    coordinator.pollTick()
+    controller.onCommitComposition = nil
+    controller.hasComposition = false
+    controller.hasMarkedText = false
+    check(!coordinator.isHandlingSession && !coordinator.isRecordingAudio,
+          "R3-2c: NSException in commitCompositionForVoice must not wedge coordinator")
+
+    // 2d. Normal nested case (host calls back into coordinator during insertVoiceText) still writes once.
+    controller.insertedTexts.removeAll()
+    h.setNow(5140.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let task5 = h.speechDriver.tasks.last!
+    task5.onResult(task5.id, "正常重入只写一次", true)
+    var nestedCalls = 0
+    controller.onInsertText = { _ in
+        guard nestedCalls < 2 else { return }
+        nestedCalls += 1
+        coordinator.notifyCompositionChanged(controller: controller)
+        coordinator.pollTick()
+    }
+    h.setNow(5140.5)
+    coordinator.pollTick()
+    controller.onInsertText = nil
+    check(controller.insertedTexts == ["正常重入只写一次"],
+          "R3-2d: normal nested callback during insertText must still write exactly once")
+}
+
+func testRepair3_3_RefusedTextSessionIsolation() {
+    let h = makeRepair3Harness()
+    let coordinator = h.coordinator
+    let controller = h.controller
+    let client = NSObject()
+    controller.currentClient = client
+
+    // Dictation #1 finishes "已取消旧句". During refused insertVoiceText, a nested cancelAll +
+    // new Dictation #2 starts in the EXACT SAME field (same controller, client, PID).
+    h.setNow(5200.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let task1 = h.speechDriver.tasks.last!
+    task1.onResult(task1.id, "已取消旧句", true)
+
+    controller.refuseInsert = true
+    var restartedInsideRefusal = false
+    controller.onRefusedInsertText = { _ in
+        guard !restartedInsideRefusal else { return }
+        restartedInsideRefusal = true
+        coordinator.cancelForDeactivate(controller: controller)
+        controller.refuseInsert = false
+        h.setNow(5200.6)
+        _ = coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client)
+        _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    }
+    h.setNow(5200.5)
+    coordinator.pollTick()
+    controller.onRefusedInsertText = nil
+    check(restartedInsideRefusal, "R3-3: setup must have restarted Dictation #2 during refusal")
+
+    // Next poll tick must NOT write Dictation #1's cancelled text into Dictation #2!
+    h.setNow(5200.7)
+    coordinator.pollTick()
+    check(controller.insertedTexts.isEmpty,
+          "R3-3: refused text from Dictation #1 must NEVER leak into Dictation #2 (got \(controller.insertedTexts))")
+    check(coordinator.isRecordingAudio, "R3-3: Dictation #2 must remain recording")
+
+    // Dictation #2 finishes with its own text -> only Dictation #2's text is written.
+    let task2 = h.speechDriver.tasks.last!
+    task2.onResult(task2.id, "新会话文本", true)
+    h.setNow(5201.0)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["新会话文本"],
+          "R3-3: only Dictation #2 text should be written (got \(controller.insertedTexts))")
+
+    // Also verify direct VoiceSessionPolicy.Owner sessionID isolation (catches M7).
+    var directPolicy = VoiceSessionPolicy()
+    let directClient = NSObject()
+    directPolicy.setOwner(VoiceSessionPolicy.Owner(client: directClient, hostPID: 4242, sessionID: 1))
+    directPolicy.enqueuePendingCommit(text: "会话1旧句", now: 10.0)
+    guard case let .writeText(takenPending) = directPolicy.nextPendingCommitAction(
+        now: 10.1,
+        hasComposition: false,
+        canWriteField: true
+    ) else {
+        fail("R3-3: expected .writeText for session 1")
+    }
+    directPolicy.resetSession()
+    check(!directPolicy.restoreRefusedPendingCommit(takenPending, now: 10.2),
+          "R3-3: refused text must not restore into a cancelled session")
+    directPolicy.setOwner(VoiceSessionPolicy.Owner(client: directClient, hostPID: 4242, sessionID: 2))
+    check(!directPolicy.restoreRefusedPendingCommit(takenPending, now: 10.2),
+          "R3-3: refused text from session 1 must not restore into session 2 in the same field")
+    check(!directPolicy.hasPendingCommit)
+}
+
+func testRepair3_4_ReentrantNewDictationAfterWrite() {
+    let h = makeRepair3Harness()
+    let coordinator = h.coordinator
+    let controller = h.controller
+    let client = NSObject()
+    controller.currentClient = client
+
+    // 4a. Reentrant voice shortcut inside insertVoiceText during pollTick() starts Dictation #2.
+    h.setNow(5300.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let task1 = h.speechDriver.tasks.last!
+    task1.onResult(task1.id, "句1", true)
+
+    var triggered4a = false
+    controller.onInsertText = { _ in
+        guard !triggered4a else { return }
+        triggered4a = true
+        h.setNow(5300.55)
+        _ = coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client)
+        _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    }
+    h.setNow(5300.5)
+    coordinator.pollTick()
+    controller.onInsertText = nil
+    check(controller.insertedTexts == ["句1"], "R3-4a: Dictation #1 text must be written once")
+    check(h.speechDriver.tasks.count == 2, "R3-4a: Dictation #2 must have started")
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+          "R3-4a: outer pollTick must NOT tear down Dictation #2 started inside insertVoiceText")
+    check(h.speechDriver.tasks.last!.cancelCalls == 0 && h.speechDriver.tasks.last!.endAudioCalls == 0,
+          "R3-4a: Dictation #2 speech task must remain untouched")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // 4b. Reentrant voice shortcut inside insertVoiceText during outer toggle() starts Dictation #2.
+    controller.insertedTexts.removeAll()
+    h.setNow(5310.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let task3 = h.speechDriver.tasks.last!
+    task3.onResult(task3.id, "句2", true)
+
+    let tasksBefore4b = h.speechDriver.tasks.count
+    var triggered4b = false
+    controller.onInsertText = { _ in
+        guard !triggered4b else { return }
+        triggered4b = true
+        h.setNow(5310.55)
+        _ = coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client)
+        _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    }
+    h.setNow(5310.5)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    controller.onInsertText = nil
+    check(controller.insertedTexts == ["句2"], "R3-4b: Dictation #1 text must be written once")
+    check(h.speechDriver.tasks.count == tasksBefore4b + 1, "R3-4b: Dictation #2 must have started")
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+          "R3-4b: outer toggle() must NOT stop Dictation #2 started inside insertVoiceText")
+    check(h.speechDriver.tasks.last!.endAudioCalls == 0 && h.speechDriver.tasks.last!.cancelCalls == 0,
+          "R3-4b: Dictation #2 task must not receive endAudio/cancel from outer toggle()")
+    coordinator.cancelForDeactivate(controller: controller)
+}
+
+func testRepair3_5_ErrorBarPermissionAndEngineSwitch() {
+    let h = makeRepair3Harness(autoScheduleTimer: true)
+    let coordinator = h.coordinator
+    let controller = h.controller
+    let client = NSObject()
+    controller.currentClient = client
+
+    // 5a. While an error bar is showing (e.g. senseVoice no_model), switch to system whose
+    // speech permission is `.notDetermined`, press shortcut -> bar hidden and polling ends immediately!
+    h.setEngine(.senseVoice)
+    h.senseFFI.missingModel = true
+    h.setNow(5400.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(h.panels().last?.isVisible == true
+          && coordinator.hasBarPanelAllocated
+          && coordinator.isPolling
+          && coordinator.isHandlingSession,
+          "R3-5a: error bar and polling must be active before engine switch")
+
+    h.setEngine(.system)
+    h.perms.decision = .requestSpeechRecognition
+    h.setNow(5400.5)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(h.panels().last?.isVisible == false,
+          "R3-5a: error bar must be hidden immediately in permission request path")
+    check(!coordinator.hasBarPanelAllocated,
+          "R3-5a: bar panel must be released in permission request path")
+    check(!coordinator.isPolling,
+          "R3-5a: polling must stop immediately in permission request path")
+    check(!coordinator.isHandlingSession,
+          "R3-5a: session must end in permission request path")
+    h.senseFFI.missingModel = false
+    h.perms.decision = .grant
+
+    // 5b. System dictation is listening; user switches to senseVoice when helper is missing;
+    // pressing the shortcut must STILL stop the active system dictation!
+    h.setEngine(.system)
+    h.setNow(5410.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession)
+    let activeSysTask = h.speechDriver.tasks.last!
+
+    h.setEngine(.senseVoice)
+    h.setHelperAvailable(false)
+    h.setNow(5411.0)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client),
+          "R3-5b: shortcut during active system dictation must be consumed even when switched engine helper is missing")
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(!coordinator.isRecordingAudio && activeSysTask.endAudioCalls == 1,
+          "R3-5b: shortcut must stop the running system dictation")
+    activeSysTask.onResult(activeSysTask.id, "切引擎仍正常结束", true)
+    h.setNow(5411.2)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["切引擎仍正常结束"])
+    check(!coordinator.isHandlingSession)
+
+    // Once idle with missing helper, shortcut passes through to host program.
+    check(!coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client),
+          "R3-5b: when idle and new engine helper is missing, shortcut must pass through")
+}
+
 // MARK: - Main
 
 testRustConstantsMirror()
@@ -2220,5 +2846,10 @@ testSessionPolicy()
 testVoiceAudioRecorder()
 testEnginesAndHelperLocator()
 testCoordinatorIntegration()
+testRepair3_1_SameVoiceClientProxies()
+testRepair3_2_ObjCExceptionRecovery()
+testRepair3_3_RefusedTextSessionIsolation()
+testRepair3_4_ReentrantNewDictationAfterWrite()
+testRepair3_5_ErrorBarPermissionAndEngineSwitch()
 testLayoutPlacementAndRendering()
 print("macOS voice tests passed")
