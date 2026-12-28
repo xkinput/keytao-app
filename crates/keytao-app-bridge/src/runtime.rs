@@ -24,6 +24,23 @@ pub(crate) fn state() -> Result<&'static BridgeState, String> {
         .ok_or_else(|| "Core is not initialized; call init_core first".into())
 }
 
+fn desktop_voice_supported(platform: Platform) -> bool {
+    match platform {
+        Platform::MacOs | Platform::Linux => true,
+        Platform::Windows => {
+            #[cfg(target_os = "windows")]
+            {
+                keytao_app_core::ime_status::windows::supports_voice_helper()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                true
+            }
+        }
+        Platform::Android | Platform::Ios => false,
+    }
+}
+
 pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
     let _guard = INIT_LOCK
         .lock()
@@ -70,6 +87,7 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
             website_origin: preferences.website_origin,
             website_hidden: preferences.website_hidden,
             reduce_motion: preferences.reduce_motion,
+            desktop_voice_supported: desktop_voice_supported(current.platform),
         });
     }
     keytao_core::runtime_log::init_desktop_app(&root);
@@ -96,6 +114,7 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
             website_origin: preferences.website_origin,
             website_hidden: preferences.website_hidden,
             reduce_motion: preferences.reduce_motion,
+            desktop_voice_supported: desktop_voice_supported(platform),
         };
         let host = BridgeHost::new(core.clone(), root);
         STATE
@@ -250,5 +269,13 @@ mod tests {
         assert!(event.install_progress.is_none());
         assert!(event.deploy_progress.is_none());
         assert!(event.windows_ime_status.is_none());
+    }
+
+    #[test]
+    fn desktop_voice_support_distinguishes_desktop_and_mobile_platforms() {
+        assert!(desktop_voice_supported(Platform::MacOs));
+        assert!(desktop_voice_supported(Platform::Linux));
+        assert!(!desktop_voice_supported(Platform::Android));
+        assert!(!desktop_voice_supported(Platform::Ios));
     }
 }
