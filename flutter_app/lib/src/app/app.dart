@@ -33,9 +33,13 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   late UiColorSchemeDto _scheme = _currentScheme;
   late final AppLifecycleListener _lifecycle;
 
+  bool get _onboardingBlocking =>
+      widget.controller.hasOnboarding && _completed != true;
+
   @override
   void initState() {
     super.initState();
+    widget.controller.setOnboardingBlocking(_onboardingBlocking);
     widget.controller.addListener(_onStartupChanged);
     _lifecycle = AppLifecycleListener(
       onResume: widget.controller.onResume,
@@ -46,6 +50,17 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
           await _mayClose() ? AppExitResponse.exit : AppExitResponse.cancel,
     );
     mayCloseCurrentWindow = _mayClose;
+  }
+
+  @override
+  void didUpdateWidget(covariant KeyTaoApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onStartupChanged);
+      oldWidget.controller.setOnboardingBlocking(false);
+      widget.controller.addListener(_onStartupChanged);
+    }
+    widget.controller.setOnboardingBlocking(_onboardingBlocking);
   }
 
   Future<bool> _mayClose() => mayCloseWindow(widget.controller);
@@ -66,16 +81,18 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
           c.isAndroid &&
           c.ime?['enabled'] == false &&
           c.storage?['granted'] == false;
-      setState(
-        () =>
-            _completed = !androidSetupMissing && c.initialOnboardingCompleted!,
-      );
+      final completed = !androidSetupMissing && c.initialOnboardingCompleted!;
+      setState(() {
+        _completed = completed;
+        c.setOnboardingBlocking(_onboardingBlocking);
+      });
     }
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onStartupChanged);
+    widget.controller.setOnboardingBlocking(false);
     if (mayCloseCurrentWindow == _mayClose) mayCloseCurrentWindow = null;
     _lifecycle.dispose();
     super.dispose();
@@ -109,13 +126,21 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
                     ? Duration.zero
                     : const Duration(milliseconds: 240),
                 child: _completed != false || !widget.controller.hasOnboarding
-                    ? AppShell(controller: widget.controller)
+                    ? AppShell(
+                        controller: widget.controller,
+                        onboardingReady: !_onboardingBlocking,
+                      )
                     : OnboardingPage(
                         controller: widget.controller,
                         onFinished: () {
                           final c = widget.controller;
-                          if (c.isMobile) c.selectPage(AppPage.input);
-                          setState(() => _completed = true);
+                          if (c.isMobile && !c.hasPendingRoute) {
+                            c.selectPage(AppPage.input);
+                          }
+                          setState(() {
+                            _completed = true;
+                            c.setOnboardingBlocking(false);
+                          });
                         },
                       ),
               ),

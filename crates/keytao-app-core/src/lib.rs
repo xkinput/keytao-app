@@ -211,7 +211,9 @@ impl Core {
         }
         update::prune_app_update_cache(&core);
         download::prune_stale_download_scratch(&core);
-        speech_models::prune_stale_files(&core, None);
+        if core.env.platform != Platform::Ios {
+            speech_models::prune_stale_files(&core, None);
+        }
         packages::package_logos::prune_package_logo_cache(&core);
         Ok(core)
     }
@@ -263,13 +265,16 @@ impl Core {
 
     pub fn set_ios_prediction_auth_root(&self, root: PathBuf) {
         if self.env.platform == Platform::Ios {
-            let state = self.lock_state();
-            let mut auth_root = self
-                .prediction_auth_root
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            account::sync_prediction_auth(&root, state.auth_token.as_deref());
-            *auth_root = Some(root);
+            {
+                let state = self.lock_state();
+                let mut auth_root = self
+                    .prediction_auth_root
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                account::sync_prediction_auth(&root, state.auth_token.as_deref());
+                *auth_root = Some(root.clone());
+            }
+            speech_models::prune_stale_files(self, Some(&root));
         }
     }
 

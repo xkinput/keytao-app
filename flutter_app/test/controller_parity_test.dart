@@ -19,6 +19,7 @@ import 'package:keytao/src/rust/api/core.dart'
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
+        SpeechModelStatusDto,
         WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -89,6 +90,10 @@ const addonUpdate = AddonStatusDto(
   latestVersion: '2',
 );
 
+final _fakeCandidatePanelThemes = jsonDecode(
+  File('test/fixtures/candidate_panel_themes.json').readAsStringSync(),
+) as Map<String, dynamic>;
+
 // Only the external contract is mocked: no native libraries, HTTP or live roots.
 class FakeCore implements RustLibApi {
   final calls = <String>[];
@@ -145,6 +150,21 @@ class FakeCore implements RustLibApi {
   String? previewResult;
   int previewCalls = 0;
   int onboardingWrites = 0;
+  bool onboardingCompleted = true;
+  Completer<void>? onboardingGate;
+  SpeechModelStatusDto speechModelStatus = SpeechModelStatusDto(
+    id: 'sensevoice-small',
+    kind: 'none',
+    installed: false,
+    done: BigInt.zero,
+    total: BigInt.zero,
+    availableSize: BigInt.from(254208320),
+  );
+  Completer<SpeechModelStatusDto>? speechModelDownloadGate;
+  void Function()? onCancelSpeechModelDownload;
+  void Function(String action, String key)? onSetDesktopAiShortcut;
+  void Function(String key)? onSetDesktopVoiceHotkey;
+  void Function(String engine)? onSetDesktopVoiceEngine;
 
   Future<void> emitAddonDeployProgress() async {
     if (!addonDeployProgress) return;
@@ -205,6 +225,21 @@ class FakeCore implements RustLibApi {
   Future<String> crateApiCorePreviewCandidates({int? size}) async {
     previewCalls++;
     return previewResult ?? (throw StateError('Preview unavailable'));
+  }
+
+  @override
+  String crateApiCoreResolveCandidatePanelPreview({
+    required UiColorSchemeDto colorScheme,
+    required String accentColor,
+    required double fontSize,
+    required bool systemDark,
+    double? cornerRadius,
+    required String backgroundColor,
+  }) {
+    final dark =
+        colorScheme == UiColorSchemeDto.dark ||
+        (colorScheme == UiColorSchemeDto.auto && systemDark);
+    return jsonEncode(_fakeCandidatePanelThemes[dark ? 'dark' : 'light']);
   }
   @override
   Future<int?> crateApiCoreGetCandidatePageSize() async =>
@@ -427,6 +462,7 @@ class FakeCore implements RustLibApi {
   Future<DesktopEnglishSwitchKeyDto> crateApiCoreSetDesktopEnglishSwitchKey({
     required String key,
   }) async {
+    calls.add('setDesktopEnglishSwitchKey:$key');
     desktopSwitchKey = key;
     onSetDesktopEnglishSwitchKey?.call(key);
     return DesktopEnglishSwitchKeyDto(
@@ -455,6 +491,7 @@ class FakeCore implements RustLibApi {
   Future<DesktopSwitcherHotkeyDto> crateApiCoreSetDesktopSwitcherHotkey({
     required String key,
   }) async {
+    calls.add('setDesktopSwitcherHotkey:$key');
     desktopSwitcherHotkey = key;
     onSetDesktopSwitcherHotkey?.call(key);
     return DesktopSwitcherHotkeyDto(
@@ -464,26 +501,8 @@ class FakeCore implements RustLibApi {
   }
 
   @override
-  Future<DesktopAiShortcutsDto> crateApiCoreGetDesktopAiShortcuts() async =>
-      DesktopAiShortcutsDto(
-        assistant: desktopAiAssistantHotkey,
-        liveTranslate: desktopAiLiveTranslateHotkey,
-        livePolish: desktopAiLivePolishHotkey,
-      );
-
-  @override
-  Future<DesktopAiShortcutsDto> crateApiCoreSetDesktopAiShortcut({
-    required String action,
-    required String key,
-  }) async {
-    switch (action) {
-      case 'assistant':
-        desktopAiAssistantHotkey = key;
-      case 'live_translate':
-        desktopAiLiveTranslateHotkey = key;
-      case 'live_polish':
-        desktopAiLivePolishHotkey = key;
-    }
+  Future<DesktopAiShortcutsDto> crateApiCoreGetDesktopAiShortcuts() async {
+    calls.add('getDesktopAiShortcuts');
     return DesktopAiShortcutsDto(
       assistant: desktopAiAssistantHotkey,
       liveTranslate: desktopAiLiveTranslateHotkey,
@@ -492,17 +511,43 @@ class FakeCore implements RustLibApi {
   }
 
   @override
-  Future<DesktopVoiceSettingsDto> crateApiCoreGetDesktopVoiceSettings() async =>
-      DesktopVoiceSettingsDto(
-        hotkey: desktopVoiceHotkey,
-        engine: desktopVoiceEngine,
-      );
+  Future<DesktopAiShortcutsDto> crateApiCoreSetDesktopAiShortcut({
+    required String action,
+    required String key,
+  }) async {
+    calls.add('setDesktopAiShortcut:$action:$key');
+    switch (action) {
+      case 'assistant':
+        desktopAiAssistantHotkey = key;
+      case 'live_translate':
+        desktopAiLiveTranslateHotkey = key;
+      case 'live_polish':
+        desktopAiLivePolishHotkey = key;
+    }
+    onSetDesktopAiShortcut?.call(action, key);
+    return DesktopAiShortcutsDto(
+      assistant: desktopAiAssistantHotkey,
+      liveTranslate: desktopAiLiveTranslateHotkey,
+      livePolish: desktopAiLivePolishHotkey,
+    );
+  }
+
+  @override
+  Future<DesktopVoiceSettingsDto> crateApiCoreGetDesktopVoiceSettings() async {
+    calls.add('getDesktopVoiceSettings');
+    return DesktopVoiceSettingsDto(
+      hotkey: desktopVoiceHotkey,
+      engine: desktopVoiceEngine,
+    );
+  }
 
   @override
   Future<DesktopVoiceSettingsDto> crateApiCoreSetDesktopVoiceHotkey({
     required String key,
   }) async {
+    calls.add('setDesktopVoiceHotkey:$key');
     desktopVoiceHotkey = key;
+    onSetDesktopVoiceHotkey?.call(key);
     return DesktopVoiceSettingsDto(
       hotkey: desktopVoiceHotkey,
       engine: desktopVoiceEngine,
@@ -513,10 +558,67 @@ class FakeCore implements RustLibApi {
   Future<DesktopVoiceSettingsDto> crateApiCoreSetDesktopVoiceEngine({
     required String engine,
   }) async {
+    calls.add('setDesktopVoiceEngine:$engine');
     desktopVoiceEngine = engine;
+    onSetDesktopVoiceEngine?.call(engine);
     return DesktopVoiceSettingsDto(
       hotkey: desktopVoiceHotkey,
       engine: desktopVoiceEngine,
+    );
+  }
+
+  @override
+  Future<SpeechModelStatusDto> crateApiCoreSpeechModelStatus({
+    required bool checkRemote,
+  }) async {
+    calls.add('speechModelStatus:$checkRemote');
+    return speechModelStatus;
+  }
+
+  @override
+  Future<SpeechModelStatusDto> crateApiCoreDownloadSpeechModel() async {
+    calls.add('downloadSpeechModel');
+    if (speechModelDownloadGate case final gate?) {
+      speechModelStatus = await gate.future;
+      return speechModelStatus;
+    }
+    final size = speechModelStatus.availableSize ?? BigInt.from(254208320);
+    return speechModelStatus = SpeechModelStatusDto(
+      id: 'sensevoice-small',
+      kind: 'ready',
+      installed: true,
+      done: BigInt.zero,
+      total: BigInt.zero,
+      version: '2026-06-21-test',
+      size: size,
+      installedVersion: '2026-06-21-test',
+      installedSize: size,
+      availableVersion: '2026-06-21-test',
+      availableSize: size,
+    );
+  }
+
+  @override
+  Future<void> crateApiCoreCancelSpeechModelDownload() async {
+    calls.add('cancelSpeechModelDownload');
+    onCancelSpeechModelDownload?.call();
+  }
+
+  @override
+  Future<SpeechModelStatusDto> crateApiCoreDeleteSpeechModel() async {
+    calls.add('deleteSpeechModel');
+    final size =
+        speechModelStatus.availableSize ??
+        speechModelStatus.installedSize ??
+        BigInt.from(254208320);
+    return speechModelStatus = SpeechModelStatusDto(
+      id: 'sensevoice-small',
+      kind: 'none',
+      installed: false,
+      done: BigInt.zero,
+      total: BigInt.zero,
+      availableVersion: '2026-06-21-test',
+      availableSize: size,
     );
   }
 
@@ -755,8 +857,16 @@ class FakeCore implements RustLibApi {
   );
 
   @override
+  Future<OnboardingDto> crateApiCoreOnboarding() async {
+    calls.add('onboarding');
+    await onboardingGate?.future;
+    return OnboardingDto(completed: onboardingCompleted);
+  }
+
+  @override
   Future<void> crateApiCoreCompleteOnboarding() async {
     onboardingWrites++;
+    onboardingCompleted = true;
   }
 
   @override
@@ -814,21 +924,44 @@ class FakeAndroid extends AndroidHost {
     'selected': true,
   };
 
+  final selectedVoiceEngines = <String?>[];
+  Map<String, dynamic>? voiceStatusOverride;
+  Map<String, dynamic> Function(String? component)? onSetVoiceEngine;
+
   @override
-  Future<Map<String, dynamic>> voiceInputStatus() async => {
-    'enabled': true,
-    'ready': true,
-    'recognitionAvailable': true,
-    'engineInstalled': true,
-    'engineSelected': true,
-    'usesSystemDefault': false,
-    'selectionInvalid': false,
-    'selectedEngineName': 'Test Speech',
-    'hasModelSettings': true,
-    'permissionGranted': true,
-    'permissionPermanentlyDenied': false,
-    'engines': const <Map<String, dynamic>>[],
-  };
+  Future<Map<String, dynamic>> voiceInputStatus() async {
+    calls.add('voiceInputStatus');
+    return voiceStatusOverride ??
+        {
+          'enabled': true,
+          'ready': true,
+          'recognitionAvailable': true,
+          'engineInstalled': true,
+          'engineSelected': true,
+          'usesSystemDefault': false,
+          'selectionInvalid': false,
+          'selectedEngineName': 'Test Speech',
+          'hasModelSettings': true,
+          'permissionGranted': true,
+          'permissionPermanentlyDenied': false,
+          'engines': const <Map<String, dynamic>>[],
+        };
+  }
+
+  @override
+  Future<Map<String, dynamic>> setVoiceEngine(String? component) async {
+    calls.add('setVoiceEngine:${component ?? 'system'}');
+    selectedVoiceEngines.add(component);
+    if (onSetVoiceEngine case final handler?) {
+      return voiceStatusOverride = handler(component);
+    }
+    return voiceStatusOverride = {
+      ...(voiceStatusOverride ?? await voiceInputStatus()),
+      'preferredEngineComponent': component,
+      'usesSenseVoice': component == 'keytao:sensevoice',
+      'usesSystemDefault': component == null,
+    };
+  }
   @override
   Future<void> openStoragePermissionSettings() async {
     calls.add('permissionSettings');
@@ -2178,6 +2311,222 @@ void main() {
       expect(controller.desktopAiLivePolishHotkey, 'disabled');
       expect(await controller.selectSchema('clean'), isTrue);
       expect(controller.desktopAiLivePolishHotkey, 'Control+Alt+p');
+    },
+  );
+
+  test(
+    'each of the four desktop shortcut saves refreshes the other shortcut lists',
+    () async {
+      controller.dispose();
+      controller = create(mobile: false);
+      core.local = deployedLocal;
+      await controller.refreshState();
+
+      // 1. Saving English switch key refreshes both AI shortcuts and voice settings.
+      core.calls.clear();
+      core.onSetDesktopEnglishSwitchKey = (key) {
+        core.desktopAiAssistantHotkey = 'disabled';
+        core.desktopVoiceHotkey = 'disabled';
+      };
+      expect(
+        await controller.saveDesktopEnglishSwitchKey('Control+Alt+r'),
+        isTrue,
+      );
+      expect(core.calls, contains('getDesktopAiShortcuts'));
+      expect(core.calls, contains('getDesktopVoiceSettings'));
+      expect(controller.desktopAiAssistantHotkey, 'disabled');
+      expect(controller.desktopVoiceHotkey, 'disabled');
+
+      // 2. Saving switcher hotkey refreshes both AI shortcuts and voice settings.
+      core.calls.clear();
+      core.onSetDesktopSwitcherHotkey = (key) {
+        core.desktopAiLiveTranslateHotkey = 'Control+Alt+t';
+        core.desktopVoiceHotkey = 'Control+Alt+r';
+      };
+      expect(await controller.saveDesktopSwitcherHotkey('F4'), isTrue);
+      expect(core.calls, contains('getDesktopAiShortcuts'));
+      expect(core.calls, contains('getDesktopVoiceSettings'));
+      expect(controller.desktopAiLiveTranslateHotkey, 'Control+Alt+t');
+      expect(controller.desktopVoiceHotkey, 'Control+Alt+r');
+
+      // 3. Saving an AI shortcut refreshes voice settings.
+      core.calls.clear();
+      core.onSetDesktopAiShortcut = (action, key) {
+        core.desktopVoiceHotkey = 'disabled';
+      };
+      expect(
+        await controller.saveDesktopAiShortcut('assistant', 'Control+Alt+r'),
+        isTrue,
+      );
+      expect(core.calls, contains('getDesktopVoiceSettings'));
+      expect(controller.desktopVoiceHotkey, 'disabled');
+
+      // 4. Saving the voice hotkey refreshes AI shortcuts.
+      core.calls.clear();
+      core.onSetDesktopVoiceHotkey = (key) {
+        core.desktopAiLivePolishHotkey = 'Control+Alt+p';
+      };
+      expect(
+        await controller.saveDesktopVoiceHotkey('Control+Alt+v'),
+        isTrue,
+      );
+      expect(core.calls, contains('getDesktopAiShortcuts'));
+      expect(controller.desktopVoiceHotkey, 'Control+Alt+v');
+      expect(controller.desktopAiLivePolishHotkey, 'Control+Alt+p');
+    },
+  );
+
+  test(
+    'deleteSpeechModel falls back engine on macOS and Android and keeps sensevoice on Windows and Linux',
+    () async {
+      // macOS: active sensevoice falls back to system; already system does not rewrite engine.
+      final mac = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/isolated/keytao',
+        ),
+      )..desktopVoiceEngine = 'sensevoice';
+      addTearDown(mac.dispose);
+      core.desktopVoiceEngine = 'sensevoice';
+      core.calls.clear();
+      expect(await mac.deleteSpeechModel(), isTrue);
+      expect(core.calls, contains('deleteSpeechModel'));
+      expect(core.calls, contains('setDesktopVoiceEngine:system'));
+      expect(mac.desktopVoiceEngine, 'system');
+      expect(mac.speechModel?.installed, isFalse);
+
+      core.calls.clear();
+      expect(await mac.deleteSpeechModel(), isTrue);
+      expect(
+        core.calls.where((c) => c.startsWith('setDesktopVoiceEngine:')),
+        isEmpty,
+      );
+
+      // Windows & Linux: SenseVoice is the only engine, so delete does not fall back to system.
+      for (final platform in [BridgePlatform.windows, BridgePlatform.linux]) {
+        final c = AppController(
+          info: BridgeInfo(
+            platform: platform,
+            appVersion: 'test',
+            userRoot: '/isolated/keytao',
+          ),
+        )..desktopVoiceEngine = 'sensevoice';
+        addTearDown(c.dispose);
+        core.desktopVoiceEngine = 'sensevoice';
+        core.calls.clear();
+        expect(await c.deleteSpeechModel(), isTrue);
+        expect(core.calls, contains('deleteSpeechModel'));
+        expect(
+          core.calls.where((call) => call.startsWith('setDesktopVoiceEngine:')),
+          isEmpty,
+          reason: '${platform.name} must not switch to system engine',
+        );
+        expect(c.desktopVoiceEngine, 'sensevoice');
+        expect(c.speechModel?.installed, isFalse);
+      }
+
+      // Android: active SenseVoice returns to follow system (null); non-SenseVoice only refreshes status.
+      android.selectedVoiceEngines.clear();
+      android.voiceStatusOverride = {
+        'enabled': true,
+        'ready': true,
+        'usesSenseVoice': true,
+        'senseVoiceInstalled': true,
+        'preferredEngineComponent': 'keytao:sensevoice',
+      };
+      final droid = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.android,
+          appVersion: 'test',
+          userRoot: '/isolated/keytao',
+        ),
+        android: android,
+      )..voiceInput = android.voiceStatusOverride;
+      addTearDown(droid.dispose);
+      core.calls.clear();
+      expect(await droid.deleteSpeechModel(), isTrue);
+      expect(core.calls, contains('deleteSpeechModel'));
+      expect(android.selectedVoiceEngines, [null]);
+      expect(droid.voiceInput?['usesSenseVoice'], isFalse);
+
+      android.selectedVoiceEngines.clear();
+      core.calls.clear();
+      expect(await droid.deleteSpeechModel(), isTrue);
+      expect(android.selectedVoiceEngines, isEmpty);
+      expect(core.calls, contains('voiceInputStatus'));
+    },
+  );
+
+  test(
+    'downloadSpeechModel with selectWhenDone selects sensevoice on desktop and Android and respects cancel',
+    () async {
+      // macOS: selectWhenDone=true selects sensevoice after download completes.
+      final mac = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/isolated/keytao',
+        ),
+      )..desktopVoiceEngine = 'system';
+      addTearDown(mac.dispose);
+      core.desktopVoiceEngine = 'system';
+      core.calls.clear();
+      expect(await mac.downloadSpeechModel(selectWhenDone: true), isTrue);
+      expect(core.calls, contains('downloadSpeechModel'));
+      expect(core.calls, contains('setDesktopVoiceEngine:sensevoice'));
+      expect(mac.desktopVoiceEngine, 'sensevoice');
+      expect(mac.speechModel?.installed, isTrue);
+
+      // macOS: selectWhenDone=false leaves engine unchanged.
+      mac.desktopVoiceEngine = 'system';
+      core.desktopVoiceEngine = 'system';
+      core.calls.clear();
+      expect(await mac.downloadSpeechModel(selectWhenDone: false), isTrue);
+      expect(
+        core.calls.where((c) => c.startsWith('setDesktopVoiceEngine:')),
+        isEmpty,
+      );
+      expect(mac.desktopVoiceEngine, 'system');
+
+      // macOS: cancel clears selectWhenDone and leaves engine unchanged.
+      final gate = Completer<SpeechModelStatusDto>();
+      core.speechModelDownloadGate = gate;
+      core.onCancelSpeechModelDownload = () {
+        if (!gate.isCompleted) gate.completeError(StateError('已取消'));
+      };
+      core.calls.clear();
+      final pending = mac.downloadSpeechModel(selectWhenDone: true);
+      await settle();
+      expect(mac.speechModelBusy, isTrue);
+      await mac.cancelSpeechModelDownload();
+      expect(await pending, isFalse);
+      expect(core.calls, contains('cancelSpeechModelDownload'));
+      expect(mac.speechModelError, isNull);
+      expect(mac.desktopVoiceEngine, 'system');
+      core.speechModelDownloadGate = null;
+      core.onCancelSpeechModelDownload = null;
+
+      // Android: selectWhenDone=true selects keytao:sensevoice via AndroidHost.
+      android.selectedVoiceEngines.clear();
+      android.voiceStatusOverride = {
+        'enabled': true,
+        'ready': true,
+        'usesSenseVoice': false,
+        'senseVoiceInstalled': false,
+      };
+      final droid = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.android,
+          appVersion: 'test',
+          userRoot: '/isolated/keytao',
+        ),
+        android: android,
+      )..voiceInput = android.voiceStatusOverride;
+      addTearDown(droid.dispose);
+      expect(await droid.downloadSpeechModel(selectWhenDone: true), isTrue);
+      expect(android.selectedVoiceEngines, ['keytao:sensevoice']);
+      expect(droid.voiceInput?['usesSenseVoice'], isTrue);
     },
   );
 }

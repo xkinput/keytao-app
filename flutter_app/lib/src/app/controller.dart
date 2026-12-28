@@ -53,6 +53,19 @@ enum AiSubscriptionEntryReason {
   };
 }
 
+enum PendingAppRouteKind { page, voiceSettings }
+
+class PendingAppRoute {
+  const PendingAppRoute.voiceSettings()
+    : kind = PendingAppRouteKind.voiceSettings,
+      page = AppPage.settings;
+
+  const PendingAppRoute.page(this.page) : kind = PendingAppRouteKind.page;
+
+  final PendingAppRouteKind kind;
+  final AppPage page;
+}
+
 class AiWorkbenchRequest {
   const AiWorkbenchRequest({
     required this.translate,
@@ -568,16 +581,50 @@ class AppController extends ChangeNotifier {
     'insert-code-word': 'insert_code_word',
   };
 
-  bool _pendingVoiceRoute = false;
+  PendingAppRoute? _pendingRoute;
+  bool _onboardingBlocking = false;
+  int _routeConsumerCount = 0;
+
+  bool get hasPendingRoute => _pendingRoute != null;
+  PendingAppRoute? get pendingRoute => _pendingRoute;
+
+  void setOnboardingBlocking(bool value) {
+    _onboardingBlocking = value;
+  }
+
+  void attachRouteConsumer() {
+    _routeConsumerCount++;
+  }
+
+  void detachRouteConsumer() {
+    if (_routeConsumerCount > 0) _routeConsumerCount--;
+  }
+
   void requestVoiceSettingsRoute() {
-    _pendingVoiceRoute = true;
-    selectPage(AppPage.settings);
+    _pendingRoute = const PendingAppRoute.voiceSettings();
     _changed();
   }
 
+  void requestPageRoute(AppPage page) {
+    if (_onboardingBlocking || _routeConsumerCount > 0 || !bridgeReady) {
+      _pendingRoute = PendingAppRoute.page(page);
+      _changed();
+      return;
+    }
+    _pendingRoute = null;
+    selectPage(page);
+    _changed();
+  }
+
+  PendingAppRoute? takePendingRoute() {
+    final route = _pendingRoute;
+    _pendingRoute = null;
+    return route;
+  }
+
   bool takeVoiceRouteRequest() {
-    if (!_pendingVoiceRoute) return false;
-    _pendingVoiceRoute = false;
+    if (_pendingRoute?.kind != PendingAppRouteKind.voiceSettings) return false;
+    _pendingRoute = null;
     return true;
   }
 
@@ -594,7 +641,7 @@ class AppController extends ChangeNotifier {
     }
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
     if (normalizedPath == 'ai') {
-      selectPage(AppPage.ai);
+      requestPageRoute(AppPage.ai);
       return true;
     }
     if (normalizedPath == 'ai-assistant') {
@@ -605,8 +652,7 @@ class AppController extends ChangeNotifier {
         live: liveParam == '1' || liveParam == 'true',
         nonce: ++_aiWorkbenchNonce,
       );
-      selectPage(AppPage.ai);
-      _changed();
+      requestPageRoute(AppPage.ai);
       return true;
     }
     if (normalizedPath == 'ai-subscribe') {
@@ -2448,6 +2494,35 @@ class AppController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  static bool _isWindowsImeActionUri(String arg) =>
+      arg == 'keytao://ime/open' || arg == 'keytao://ime/redeploy';
+
+  static bool _isKeyTaoUri(String arg) =>
+      arg.trimLeft().toLowerCase().startsWith('keytao://');
+
+  void _handleExternalAppUrl(String url) {
+    if (!handleLuaActionUrl(url) && _isKeyTaoUri(url)) {
+      debugPrint('Ignored unrecognized keytao:// argument');
+    }
+  }
+
+  List<String> _dispatchAppArgs(Iterable<String> args) {
+    final forwarded = <String>[];
+    for (final arg in args) {
+      if (handleLuaActionUrl(arg)) continue;
+      if (_isWindowsImeActionUri(arg)) {
+        forwarded.add(arg);
+        continue;
+      }
+      if (_isKeyTaoUri(arg)) {
+        debugPrint('Ignored unrecognized keytao:// argument');
+        continue;
+      }
+      forwarded.add(arg);
+    }
+    return forwarded;
+  }
+
   Future<void> connectEvents({List<String> args = const []}) async {
     if (_events != null) return;
     if (isAndroid) {
@@ -2458,7 +2533,7 @@ class AppController extends ChangeNotifier {
     final ready = Completer<void>();
     if (isMobile) {
       void receive(Object? url) {
-        if (url is String && !_disposed) handleLuaActionUrl(url);
+        if (url is String && !_disposed) _handleExternalAppUrl(url);
       }
       _mobileAppLinkChannel.setMethodCallHandler((call) async {
         if (call.method != 'openAppUrl') throw MissingPluginException();
@@ -2478,7 +2553,7 @@ class AppController extends ChangeNotifier {
       _windowChannel.setMethodCallHandler((call) async {
         if (call.method == 'openAppUrl') {
           final url = call.arguments;
-          if (url is String && !_disposed) handleLuaActionUrl(url);
+          if (url is String && !_disposed) _handleExternalAppUrl(url);
           return null;
         }
         throw MissingPluginException();
@@ -2487,7 +2562,7 @@ class AppController extends ChangeNotifier {
         unawaited(() async {
           try {
             final url = await _windowChannel.invokeMethod<String>('takeAppUrl');
-            if (url is String && !_disposed) handleLuaActionUrl(url);
+            if (url is String && !_disposed) _handleExternalAppUrl(url);
           } on MissingPluginException {
             // Older platform hosts do not expose pending window URLs.
           } on PlatformException catch (failure) {
@@ -2504,10 +2579,7 @@ class AppController extends ChangeNotifier {
           throw PlatformException(code: 'invalid_args');
         }
         await ready.future;
-        final forwarded = <String>[];
-        for (final arg in value.cast<String>()) {
-          if (!handleLuaActionUrl(arg)) forwarded.add(arg);
-        }
+        final forwarded = _dispatchAppArgs(value.cast<String>());
         if (forwarded.isNotEmpty) {
           await core.handleAppArgs(args: forwarded);
         }
@@ -2542,7 +2614,7 @@ class AppController extends ChangeNotifier {
             windowsImeError = status.registrationError;
           }
           if (event.kind == BridgeEventKind.windowsImeAction) {
-            selectPage(AppPage.input);
+            requestPageRoute(AppPage.input);
             _windowsActionRequested = true;
           }
           unawaited(_handleWindowsAction());
@@ -2567,12 +2639,11 @@ class AppController extends ChangeNotifier {
       _androidProgress = null;
       rethrow;
     }
-    final remainingArgs = <String>[];
-    for (final arg in args) {
-      if (!handleLuaActionUrl(arg)) remainingArgs.add(arg);
-    }
+    final remainingArgs = _dispatchAppArgs(args);
     if (isWindows) {
-      await core.handleAppArgs(args: remainingArgs);
+      if (remainingArgs.isNotEmpty) {
+        await core.handleAppArgs(args: remainingArgs);
+      }
       _windowsActionRequested = true;
     }
     unawaited(pollPendingLuaAction());
