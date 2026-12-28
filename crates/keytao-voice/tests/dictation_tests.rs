@@ -13,7 +13,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--fake-helper") {
         let mode = args.get(2).map(String::as_str).unwrap_or("normal");
-        fake_helper_main(mode);
+        let extra = args.get(3).map(String::as_str);
+        fake_helper_main(mode, extra);
         return;
     }
 
@@ -567,9 +568,66 @@ fn test_drop_returns_under_5ms_for_bad_helpers() {
     }
 }
 
+fn fill_wedged_writer_queue(d: &mut Dictation, model: &Path, expected_pid: u32) -> u64 {
+    let chunk = vec![7i16; 16_000]; // 32 KiB per audio frame
+    let min_popped = if cfg!(unix) { 4 } else { 2 };
+
+    // Push audio waves until writer_loop has popped enough frames to fill the kernel pipe
+    // and block in write_all, and all 32 audio slots of writer_tx are occupied.
+    for _ in 0..8 {
+        for _ in 0..16 {
+            d.push_audio(&chunk);
+        }
+        if wait_until(Duration::from_millis(200), || {
+            let (q, p) = d.debug_writer_stats();
+            q == 32 && p >= min_popped
+        }) {
+            break;
+        }
+    }
+    let (q, p) = d.debug_writer_stats();
+    assert!(
+        q == 32 && p >= min_popped,
+        "failed to fill audio half of wedged writer queue: queued={q}, popped={p}"
+    );
+
+    // Fill the remaining 32 control slots with cancel+toggle pairs, waiting for each frame to
+    // actually enter writer_tx instead of sleeping a fixed duration.
+    while d.debug_writer_stats().0 < 64 {
+        let before = d.debug_writer_stats().0;
+        d.cancel();
+        assert!(
+            wait_until(Duration::from_secs(2), || d.debug_writer_stats().0 > before),
+            "Cancel frame was not queued (before={before}, now={:?})",
+            d.debug_writer_stats()
+        );
+        let after_cancel = d.debug_writer_stats().0;
+        assert!(
+            after_cancel < 64,
+            "unexpectedly hit full queue on Cancel before Start (queued={after_cancel})"
+        );
+        d.toggle(Some(model));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                d.debug_writer_stats().0 > after_cancel
+            }),
+            "Start frame was not queued (after_cancel={after_cancel}, now={:?})",
+            d.debug_writer_stats()
+        );
+    }
+
+    assert_eq!(
+        d.helper_pid(),
+        Some(expected_pid),
+        "same wedged child should still be active"
+    );
+    assert_eq!(d.debug_writer_stats().0, 64, "writer_tx must be full");
+    assert!(d.is_active(), "must end on active Starting stage");
+    d.view().dictation
+}
+
 fn test_control_frames_kill_wedged_helper() {
     let model = Path::new("/fake/model.gguf");
-    let chunk = vec![7i16; 16_000]; // 32 KiB per audio frame
 
     // 1. Cancel when writer_tx (cap 64) is full must kill the wedged helper.
     let mut d_cancel = Dictation::new(fake_spec("wedged_stdin", false));
@@ -578,19 +636,7 @@ fn test_control_frames_kill_wedged_helper() {
         d_cancel.view().phase == Phase::Listening
     }));
     let pid_c = d_cancel.helper_pid().unwrap();
-    // Fill kernel pipe + block writer_loop in write_all, then fill 32 audio slots of writer_tx.
-    for _ in 0..40 {
-        d_cancel.push_audio(&chunk);
-    }
-    thread::sleep(Duration::from_millis(60));
-    // Fill remaining 32 control slots with 16 cancel+toggle pairs (ending on Start 17 in slot 64).
-    for _ in 0..16 {
-        d_cancel.cancel();
-        d_cancel.toggle(Some(model));
-        thread::sleep(Duration::from_millis(2));
-    }
-    thread::sleep(Duration::from_millis(20));
-    assert_eq!(d_cancel.helper_pid(), Some(pid_c), "same wedged child should still be active");
+    let _target_id = fill_wedged_writer_queue(&mut d_cancel, model, pid_c);
     // Final cancel overflows slot 65 -> must kill the wedged helper.
     d_cancel.cancel();
     assert_eq!(d_cancel.view().phase, Phase::Hidden);
@@ -600,26 +646,43 @@ fn test_control_frames_kill_wedged_helper() {
     );
 
     // 2. Finish when writer_tx (cap 64) is full must kill helper and transition to Phase::Failed.
-    let mut d_fin = Dictation::new(fake_spec("wedged_stdin_multi_ready", false));
+    let marker = std::env::temp_dir().join(format!(
+        "keytao-voice-wedged-ready-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let mut d_fin = Dictation::new(HelperSpec {
+        program: std::env::current_exe().expect("current_exe"),
+        args: vec![
+            "--fake-helper".into(),
+            "wedged_stdin_multi_ready".into(),
+            marker.to_string_lossy().into_owned(),
+        ],
+        mic: false,
+    });
     d_fin.toggle(Some(model));
     assert!(wait_until(Duration::from_secs(2), || {
         d_fin.view().phase == Phase::Listening
     }));
     let pid_f = d_fin.helper_pid().unwrap();
-    for _ in 0..40 {
-        d_fin.push_audio(&chunk);
-    }
-    thread::sleep(Duration::from_millis(60));
-    for _ in 0..16 {
-        d_fin.cancel();
-        d_fin.toggle(Some(model));
-        thread::sleep(Duration::from_millis(2));
-    }
-    // Fake helper emits Ready for id=17 without reading stdin; wait for Listening.
+    let target_id = fill_wedged_writer_queue(&mut d_fin, model, pid_f);
+
+    // Now that Start(target_id) is confirmed sitting in slot 64, signal the fake helper to emit
+    // Ready(target_id) without reading stdin, and wait for Listening.
+    let tmp_marker = marker.with_extension("tmp");
+    std::fs::write(&tmp_marker, target_id.to_string()).expect("write ready marker");
+    std::fs::rename(&tmp_marker, &marker).expect("publish ready marker");
     assert!(wait_until(Duration::from_secs(2), || {
-        d_fin.view().phase == Phase::Listening
+        let v = d_fin.view();
+        v.dictation == target_id && v.phase == Phase::Listening
     }));
-    assert_eq!(d_fin.helper_pid(), Some(pid_f), "same wedged child should still be active");
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(
+        d_fin.helper_pid(),
+        Some(pid_f),
+        "same wedged child should still be active"
+    );
+    assert_eq!(d_fin.debug_writer_stats().0, 64, "writer_tx must still be full");
     // Press toggle (Finish) while writer_tx is full -> child killed -> Phase::Failed.
     d_fin.toggle(Some(model));
     assert!(
@@ -729,7 +792,7 @@ fn test_relative_helper_path_rejected() {
 
 // ── Fake helper implementation ────────────────────────────────────────────────
 
-fn fake_helper_main(mode: &str) {
+fn fake_helper_main(mode: &str, extra: Option<&str>) {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut out = BufWriter::new(io::stdout());
@@ -950,10 +1013,22 @@ fn fake_helper_main(mode: &str) {
                     }
                     "wedged_stdin_multi_ready" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
-                        // Stop reading stdin, wait briefly for client to queue 16 toggle cycles,
-                        // then emit Ready for id+16 so the client enters Listening while writer_tx is full.
-                        thread::sleep(Duration::from_millis(220));
-                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id: id + 16 });
+                        // Stop reading stdin; wait for test marker file telling us which dictation
+                        // id has already queued its Start frame in slot 64, then emit Ready for it.
+                        if let Some(marker) = extra {
+                            let target_id = loop {
+                                if let Ok(s) = std::fs::read_to_string(marker)
+                                    && let Ok(parsed) = s.trim().parse::<u64>()
+                                {
+                                    break parsed;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            };
+                            let _ = write_helper_frame(
+                                &mut out,
+                                &HelperMessage::Ready { id: target_id },
+                            );
+                        }
                         loop {
                             thread::sleep(Duration::from_secs(60));
                         }

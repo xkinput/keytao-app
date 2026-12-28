@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -16,13 +17,75 @@ use crate::protocol::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTENING_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-const CONVERTING_TIMEOUT: Duration = Duration::from_secs(15);
+const CONVERTING_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONVERTING_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_HIDE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Maximum samples packed into a single `audio` frame (16 kHz * 1 s = 32 KiB, well under 1 MiB).
 const AUDIO_CHUNK_SAMPLES: usize = 16_000;
 /// Bounded queue depth for non-blocking `stdin` writes.
 const WRITER_QUEUE_CAP: usize = 64;
+
+/// Monotonic clock that stands still while the machine is asleep:
+/// - macOS: `std::time::Instant` uses `CLOCK_UPTIME_RAW` (pauses during sleep).
+/// - Linux: `std::time::Instant` uses `CLOCK_MONOTONIC` (pauses during suspend).
+/// - Windows: `std::time::Instant` uses `QueryPerformanceCounter` (advances during sleep),
+///   so we use `QueryUnbiasedInterruptTime` (100 ns units, pauses during sleep/hibernation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AwakeInstant(
+    #[cfg(not(windows))] Instant,
+    #[cfg(windows)] Duration,
+);
+
+impl AwakeInstant {
+    fn now() -> Self {
+        #[cfg(not(windows))]
+        {
+            Self(Instant::now())
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+            let mut ticks: u64 = 0;
+            // SAFETY: `&mut ticks` is a valid, aligned writable `u64` pointer.
+            let ok = unsafe { QueryUnbiasedInterruptTime(&mut ticks) };
+            debug_assert!(ok.as_bool());
+            Self(Duration::new(
+                ticks / 10_000_000,
+                ((ticks % 10_000_000) * 100) as u32,
+            ))
+        }
+    }
+
+    fn from_instant(now: Instant) -> Self {
+        #[cfg(not(windows))]
+        {
+            Self(now)
+        }
+        #[cfg(windows)]
+        {
+            let real_now = Instant::now();
+            let awake_now = Self::now().0;
+            let mapped = if now >= real_now {
+                awake_now.saturating_add(now.saturating_duration_since(real_now))
+            } else {
+                awake_now.saturating_sub(real_now.saturating_duration_since(now))
+            };
+            Self(mapped)
+        }
+    }
+
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        #[cfg(not(windows))]
+        {
+            self.0.saturating_duration_since(earlier.0)
+        }
+        #[cfg(windows)]
+        {
+            self.0.saturating_sub(earlier.0)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,20 +130,21 @@ enum InternalStage {
     Starting {
         id: u64,
         model: String,
-        started_at: Instant,
+        started_at: AwakeInstant,
         reused_child: bool,
         retried_once: bool,
     },
     Listening {
         id: u64,
-        last_frame_at: Instant,
+        last_frame_at: AwakeInstant,
     },
     Converting {
         id: u64,
-        converting_since: Instant,
+        started_at: AwakeInstant,
+        last_converting_at: AwakeInstant,
     },
     Error {
-        since: Instant,
+        since: AwakeInstant,
     },
 }
 
@@ -94,6 +158,7 @@ struct SharedState {
     completed_texts: VecDeque<String>,
     active_child_gen: Option<u64>,
     active_child_pid: Option<u32>,
+    active_writer_stats: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     shutting_down: bool,
 }
 
@@ -109,6 +174,7 @@ impl SharedState {
             completed_texts: VecDeque::new(),
             active_child_gen: None,
             active_child_pid: None,
+            active_writer_stats: None,
             shutting_down: false,
         }
     }
@@ -130,7 +196,7 @@ impl SharedState {
         }
     }
 
-    fn set_error(&mut self, phase: Phase, now: Instant) {
+    fn set_error(&mut self, phase: Phase, now: AwakeInstant) {
         debug_assert!(phase.is_error());
         self.text.clear();
         self.level = 0.0;
@@ -149,7 +215,7 @@ impl SharedState {
         }
     }
 
-    fn advance_timeouts(&mut self, now: Instant) -> Option<u64> {
+    fn advance_timeouts(&mut self, now: AwakeInstant) -> Option<u64> {
         match &self.stage {
             InternalStage::Starting { started_at, .. } => {
                 if now.saturating_duration_since(*started_at) >= START_TIMEOUT {
@@ -166,9 +232,13 @@ impl SharedState {
                 }
             }
             InternalStage::Converting {
-                converting_since, ..
+                started_at,
+                last_converting_at,
+                ..
             } => {
-                if now.saturating_duration_since(*converting_since) >= CONVERTING_TIMEOUT {
+                if now.saturating_duration_since(*last_converting_at) >= CONVERTING_IDLE_TIMEOUT
+                    || now.saturating_duration_since(*started_at) >= CONVERTING_TOTAL_TIMEOUT
+                {
                     let kill_gen = self.active_child_gen;
                     self.set_error(Phase::Failed, now);
                     return kill_gen;
@@ -184,7 +254,7 @@ impl SharedState {
         None
     }
 
-    fn on_helper_message(&mut self, child_gen: u64, msg: HelperMessage, now: Instant) {
+    fn on_helper_message(&mut self, child_gen: u64, msg: HelperMessage, now: AwakeInstant) {
         if self.shutting_down || self.active_child_gen != Some(child_gen) {
             return;
         }
@@ -226,19 +296,25 @@ impl SharedState {
                     };
                 }
             }
-            HelperMessage::Converting { id, text } => match self.stage {
-                InternalStage::Listening { id: lid, .. } if lid == id => {
+            HelperMessage::Converting { id, text } => match &mut self.stage {
+                InternalStage::Listening { id: lid, .. } if *lid == id => {
                     if !text.is_empty() {
                         self.text = text;
                     }
                     self.level = 0.0;
                     self.stage = InternalStage::Converting {
                         id,
-                        converting_since: now,
+                        started_at: now,
+                        last_converting_at: now,
                     };
                     self.set_phase(Phase::Converting);
                 }
-                InternalStage::Converting { id: cid, .. } if cid == id => {
+                InternalStage::Converting {
+                    id: cid,
+                    last_converting_at,
+                    ..
+                } if *cid == id => {
+                    *last_converting_at = now;
                     if !text.is_empty() {
                         self.text = text;
                     }
@@ -288,13 +364,14 @@ impl SharedState {
         child_gen: u64,
         protocol_error: bool,
         exit_status: Option<ExitStatus>,
-        now: Instant,
+        now: AwakeInstant,
     ) -> Option<(u64, String)> {
         if self.active_child_gen != Some(child_gen) {
             return None;
         }
         self.active_child_gen = None;
         self.active_child_pid = None;
+        self.active_writer_stats = None;
 
         if self.shutting_down {
             return None;
@@ -364,12 +441,27 @@ struct ActiveChild {
     generation: u64,
     child_slot: Arc<Mutex<Option<SpawnedChild>>>,
     writer_tx: Option<SyncSender<Vec<u8>>>,
-    audio_queued: Arc<std::sync::atomic::AtomicUsize>,
+    audio_queued: Arc<AtomicUsize>,
+    writer_queued: Arc<AtomicUsize>,
     writer_handle: Option<JoinHandle<()>>,
     reader_handle: Option<JoinHandle<()>>,
 }
 
 impl ActiveChild {
+    fn try_send_frame(&self, frame: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+        let Some(tx) = self.writer_tx.as_ref() else {
+            return Err(TrySendError::Disconnected(frame));
+        };
+        self.writer_queued.fetch_add(1, Ordering::Relaxed);
+        match tx.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.writer_queued.fetch_sub(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
     fn is_alive(&self) -> bool {
         let mut slot = self.child_slot.lock().unwrap();
         let Some(child) = slot.as_mut() else {
@@ -456,10 +548,14 @@ impl Dictation {
     }
 
     pub fn toggle(&mut self, model: Option<&Path>) {
-        self.toggle_at(Instant::now(), model);
+        self.toggle_awake(AwakeInstant::now(), model);
     }
 
     pub fn toggle_at(&mut self, now: Instant, model: Option<&Path>) {
+        self.toggle_awake(AwakeInstant::from_instant(now), model);
+    }
+
+    fn toggle_awake(&mut self, now: AwakeInstant, model: Option<&Path>) {
         enum Action {
             None,
             SendStart { id: u64, model: String },
@@ -487,7 +583,8 @@ impl Dictation {
                     st.level = 0.0;
                     st.stage = InternalStage::Converting {
                         id,
-                        converting_since: now,
+                        started_at: now,
+                        last_converting_at: now,
                     };
                     st.set_phase(Phase::Converting);
                     Action::SendFinish { id }
@@ -637,10 +734,14 @@ impl Dictation {
     }
 
     pub fn view(&mut self) -> View {
-        self.view_at(Instant::now())
+        self.view_awake(AwakeInstant::now())
     }
 
     pub fn view_at(&mut self, now: Instant) -> View {
+        self.view_awake(AwakeInstant::from_instant(now))
+    }
+
+    fn view_awake(&mut self, now: AwakeInstant) -> View {
         let (view, kill_gen) = {
             let mut st = self.state.lock().unwrap();
             let kill_gen = st.advance_timeouts(now);
@@ -671,6 +772,16 @@ impl Dictation {
         let st = self.state.lock().unwrap();
         st.active_child_pid
     }
+
+    /// Returns `(queued_in_channel, popped_by_writer)` for the active helper's stdin writer.
+    #[doc(hidden)]
+    pub fn debug_writer_stats(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap();
+        st.active_writer_stats
+            .as_ref()
+            .map(|(q, p)| (q.load(Ordering::Relaxed), p.load(Ordering::Relaxed)))
+            .unwrap_or((0, 0))
+    }
 }
 
 impl Drop for Dictation {
@@ -695,6 +806,7 @@ fn end_and_reap(
         if st.active_child_gen == Some(child.generation) {
             st.active_child_gen = None;
             st.active_child_pid = None;
+            st.active_writer_stats = None;
         }
     }
     child.shutdown_and_join(allow_graceful_eof);
@@ -786,14 +898,12 @@ fn supervisor_loop(
             SupervisorCmd::Audio { id, frame } => {
                 if active_audio_id == Some(id)
                     && let Some(ref child) = current
-                    && let Some(ref writer_tx) = child.writer_tx
                 {
-                    use std::sync::atomic::Ordering;
                     // Reserve half the writer queue for control frames so audio never crowds
                     // out Start/Finish/Cancel.
                     if child.audio_queued.load(Ordering::Relaxed) < WRITER_QUEUE_CAP / 2 {
                         child.audio_queued.fetch_add(1, Ordering::Relaxed);
-                        if writer_tx.try_send(frame).is_err() {
+                        if child.try_send_frame(frame).is_err() {
                             child.audio_queued.fetch_sub(1, Ordering::Relaxed);
                         }
                     }
@@ -805,11 +915,10 @@ fn supervisor_loop(
                 }
                 let sent = current
                     .as_ref()
-                    .and_then(|c| c.writer_tx.as_ref())
-                    .and_then(|tx| {
+                    .and_then(|c| {
                         encode_client_frame(&ClientMessage::Finish { id })
                             .ok()
-                            .map(|frame| tx.try_send(frame).is_ok())
+                            .map(|frame| c.try_send_frame(frame).is_ok())
                     })
                     .unwrap_or(false);
                 if !sent {
@@ -818,7 +927,7 @@ fn supervisor_loop(
                     }
                     let mut st = state.lock().unwrap();
                     if matches!(st.stage, InternalStage::Converting { id: cid, .. } if cid == id) {
-                        st.set_error(Phase::Failed, Instant::now());
+                        st.set_error(Phase::Failed, AwakeInstant::now());
                     }
                 }
             }
@@ -828,11 +937,10 @@ fn supervisor_loop(
                 }
                 let sent = current
                     .as_ref()
-                    .and_then(|c| c.writer_tx.as_ref())
-                    .and_then(|tx| {
+                    .and_then(|c| {
                         encode_client_frame(&ClientMessage::Cancel { id })
                             .ok()
-                            .map(|frame| tx.try_send(frame).is_ok())
+                            .map(|frame| c.try_send_frame(frame).is_ok())
                     })
                     .unwrap_or(false);
                 if !sent && let Some(old) = current.take() {
@@ -873,7 +981,7 @@ fn start_or_reuse_child(
         Err(_) => {
             let mut st = state.lock().unwrap();
             if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
-                st.set_error(Phase::Failed, Instant::now());
+                st.set_error(Phase::Failed, AwakeInstant::now());
             }
             return false;
         }
@@ -881,10 +989,8 @@ fn start_or_reuse_child(
 
     if !force_fresh && let Some(child) = current.as_mut() {
         let can_reuse = child.is_alive() && child.writer_tx.is_some();
-        if can_reuse
-            && let Some(ref writer_tx) = child.writer_tx
-        {
-            match writer_tx.try_send(start_frame.clone()) {
+        if can_reuse {
+            match child.try_send_frame(start_frame.clone()) {
                 Ok(()) => {
                     *active_audio_id = Some(id);
                     return true;
@@ -905,30 +1011,14 @@ fn start_or_reuse_child(
         return false;
     }
 
-    // Spawn a fresh helper child.
+    // Spawn a fresh helper child; `spawn_active_child` registers `active_child_gen` before
+    // starting `reader_loop` so an immediate child crash is never ignored.
     let child_gen = *next_gen;
     *next_gen += 1;
 
-    match spawn_active_child(spec, child_gen, Arc::clone(state), tx_retry.clone()) {
-        Ok((child, pid)) => {
-            {
-                let mut st = state.lock().unwrap();
-                st.active_child_gen = Some(child_gen);
-                st.active_child_pid = Some(pid);
-                if let InternalStage::Starting {
-                    id: sid,
-                    reused_child,
-                    ..
-                } = &mut st.stage
-                    && *sid == id
-                {
-                    *reused_child = false;
-                }
-            }
-            let queued = child
-                .writer_tx
-                .as_ref()
-                .is_some_and(|tx| tx.try_send(start_frame).is_ok());
+    match spawn_active_child(spec, child_gen, id, Arc::clone(state), tx_retry.clone()) {
+        Ok(child) => {
+            let queued = child.try_send_frame(start_frame).is_ok();
             if queued {
                 *active_audio_id = Some(id);
                 *current = Some(child);
@@ -938,7 +1028,7 @@ fn start_or_reuse_child(
                 *active_audio_id = None;
                 let mut st = state.lock().unwrap();
                 if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
-                    st.set_error(Phase::Failed, Instant::now());
+                    st.set_error(Phase::Failed, AwakeInstant::now());
                 }
                 false
             }
@@ -948,8 +1038,9 @@ fn start_or_reuse_child(
             let mut st = state.lock().unwrap();
             st.active_child_gen = None;
             st.active_child_pid = None;
+            st.active_writer_stats = None;
             if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
-                st.set_error(Phase::Failed, Instant::now());
+                st.set_error(Phase::Failed, AwakeInstant::now());
             }
             false
         }
@@ -959,19 +1050,43 @@ fn start_or_reuse_child(
 fn spawn_active_child(
     spec: &HelperSpec,
     child_gen: u64,
+    start_id: u64,
     state: Arc<Mutex<SharedState>>,
     tx_retry: Sender<SupervisorCmd>,
-) -> std::io::Result<(ActiveChild, u32)> {
+) -> std::io::Result<ActiveChild> {
     let (spawned, stdin, stdout) = SpawnedChild::spawn(spec)?;
     let pid = spawned.pid();
     let child_slot = Arc::new(Mutex::new(Some(spawned)));
 
     let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_QUEUE_CAP);
-    let audio_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let audio_queued = Arc::new(AtomicUsize::new(0));
+    let writer_queued = Arc::new(AtomicUsize::new(0));
+    let writer_popped = Arc::new(AtomicUsize::new(0));
+
+    // Register active child generation and PID BEFORE starting `reader_loop` so an
+    // immediate startup crash is always attributed to this child.
+    {
+        let mut st = state.lock().unwrap();
+        st.active_child_gen = Some(child_gen);
+        st.active_child_pid = Some(pid);
+        st.active_writer_stats = Some((Arc::clone(&writer_queued), Arc::clone(&writer_popped)));
+        if let InternalStage::Starting {
+            id: sid,
+            reused_child,
+            ..
+        } = &mut st.stage
+            && *sid == start_id
+        {
+            *reused_child = false;
+        }
+    }
+
     let writer_audio_queued = Arc::clone(&audio_queued);
+    let writer_q = Arc::clone(&writer_queued);
+    let writer_p = Arc::clone(&writer_popped);
     let writer_handle = thread::Builder::new()
         .name(format!("keytao-voice-in-{child_gen}"))
-        .spawn(move || writer_loop(stdin, writer_rx, writer_audio_queued))
+        .spawn(move || writer_loop(stdin, writer_rx, writer_audio_queued, writer_q, writer_p))
         .expect("failed to spawn keytao-voice writer thread");
 
     let reader_slot = Arc::clone(&child_slot);
@@ -980,26 +1095,29 @@ fn spawn_active_child(
         .spawn(move || reader_loop(stdout, child_gen, reader_slot, state, tx_retry))
         .expect("failed to spawn keytao-voice reader thread");
 
-    Ok((
-        ActiveChild {
-            generation: child_gen,
-            child_slot,
-            writer_tx: Some(writer_tx),
-            audio_queued,
-            writer_handle: Some(writer_handle),
-            reader_handle: Some(reader_handle),
-        },
-        pid,
-    ))
+    Ok(ActiveChild {
+        generation: child_gen,
+        child_slot,
+        writer_tx: Some(writer_tx),
+        audio_queued,
+        writer_queued,
+        writer_handle: Some(writer_handle),
+        reader_handle: Some(reader_handle),
+    })
 }
 
 fn writer_loop(
     mut stdin: ChildStdin,
     rx: Receiver<Vec<u8>>,
-    audio_queued: Arc<std::sync::atomic::AtomicUsize>,
+    audio_queued: Arc<AtomicUsize>,
+    writer_queued: Arc<AtomicUsize>,
+    writer_popped: Arc<AtomicUsize>,
 ) {
-    use std::sync::atomic::Ordering;
     while let Ok(frame) = rx.recv() {
+        let _ = writer_queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(1))
+        });
+        writer_popped.fetch_add(1, Ordering::Relaxed);
         if frame.first() == Some(&crate::protocol::FRAME_AUDIO) {
             let _ = audio_queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
@@ -1027,7 +1145,7 @@ fn reader_loop(
         match read_helper_frame(&mut stdout) {
             Ok(Some(msg)) => {
                 let mut st = state.lock().unwrap();
-                st.on_helper_message(child_gen, msg, Instant::now());
+                st.on_helper_message(child_gen, msg, AwakeInstant::now());
             }
             Ok(None) => break,
             Err(_) => {
@@ -1047,7 +1165,7 @@ fn reader_loop(
 
     let retry = {
         let mut st = state.lock().unwrap();
-        st.on_child_exited(child_gen, protocol_error, exit_status, Instant::now())
+        st.on_child_exited(child_gen, protocol_error, exit_status, AwakeInstant::now())
     };
     if let Some((id, model)) = retry {
         let _ = tx_retry.send(SupervisorCmd::RetryStart {
@@ -1107,6 +1225,7 @@ fn reap_child_slot(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn stale_retry_start_leaves_newer_child_alone() {
         let state = Arc::new(Mutex::new(SharedState::new()));
@@ -1115,14 +1234,11 @@ mod tests {
 
         // Use /bin/sleep on Unix to simulate a live child that writes nothing yet,
         // so `is_current_starting` stays true.
-        #[cfg(unix)]
         let spec = HelperSpec {
             program: PathBuf::from("/bin/sleep"),
             args: vec!["60".into()],
             mic: true,
         };
-        #[cfg(not(unix))]
-        return;
 
         {
             let mut st = state.lock().unwrap();
@@ -1130,7 +1246,7 @@ mod tests {
             st.stage = InternalStage::Starting {
                 id: 1,
                 model: "/fake/model.gguf".into(),
-                started_at: Instant::now(),
+                started_at: AwakeInstant::now(),
                 reused_child: false,
                 retried_once: true,
             };
@@ -1175,5 +1291,141 @@ mod tests {
 
         tx.send(SupervisorCmd::Shutdown).unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn converting_heartbeats_extend_to_60s_total_and_silence_fails_at_15s() {
+        let base = Instant::now();
+        let at = |secs: u64| AwakeInstant::from_instant(base + Duration::from_secs(secs));
+        let mut st = SharedState::new();
+        st.active_child_gen = Some(1);
+        st.dictation = 1;
+        st.stage = InternalStage::Listening {
+            id: 1,
+            last_frame_at: at(0),
+        };
+        st.phase = Phase::Listening;
+
+        // Initial Converting at t0.
+        st.on_helper_message(
+            1,
+            HelperMessage::Converting {
+                id: 1,
+                text: "hello".into(),
+            },
+            at(0),
+        );
+        assert_eq!(st.phase, Phase::Converting);
+
+        // Repeated Converting frames every 10 s must keep Converting alive past 15 s up to 60 s.
+        for secs in [10u64, 20, 30, 40, 50] {
+            let now = at(secs);
+            assert_eq!(
+                st.advance_timeouts(now),
+                None,
+                "heartbeat at {secs}s must not time out"
+            );
+            assert_eq!(st.phase, Phase::Converting);
+            st.on_helper_message(
+                1,
+                HelperMessage::Converting {
+                    id: 1,
+                    text: "hello".into(),
+                },
+                now,
+            );
+        }
+        // At t0 + 59 s (9 s after last Converting, < 60 s total): still Converting.
+        assert_eq!(st.advance_timeouts(at(59)), None);
+        assert_eq!(st.phase, Phase::Converting);
+
+        // Even with another heartbeat at 55 s, total 60 s cap must fail at t0 + 60 s.
+        st.on_helper_message(
+            1,
+            HelperMessage::Converting {
+                id: 1,
+                text: "hello".into(),
+            },
+            at(55),
+        );
+        assert_eq!(
+            st.advance_timeouts(at(60)),
+            Some(1),
+            "60 s total converting cap must kill helper and fail"
+        );
+        assert_eq!(st.phase, Phase::Failed);
+
+        // Separate dictation: heartbeat at t0 + 10 s, then silence until t0 + 25 s -> 15 s idle fail.
+        let mut st2 = SharedState::new();
+        st2.active_child_gen = Some(2);
+        st2.dictation = 2;
+        st2.stage = InternalStage::Listening {
+            id: 2,
+            last_frame_at: at(0),
+        };
+        st2.phase = Phase::Listening;
+        st2.on_helper_message(
+            2,
+            HelperMessage::Converting {
+                id: 2,
+                text: "world".into(),
+            },
+            at(0),
+        );
+        st2.on_helper_message(
+            2,
+            HelperMessage::Converting {
+                id: 2,
+                text: "world".into(),
+            },
+            at(10),
+        );
+        assert_eq!(st2.advance_timeouts(at(24)), None);
+        assert_eq!(st2.phase, Phase::Converting);
+        assert_eq!(
+            st2.advance_timeouts(at(25)),
+            Some(2),
+            "15 s after last Converting frame must kill helper and fail"
+        );
+        assert_eq!(st2.phase, Phase::Failed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_active_child_registers_gen_before_reader_starts() {
+        let state = Arc::new(Mutex::new(SharedState::new()));
+        let (tx_retry, _rx_retry) = mpsc::channel();
+        {
+            let mut st = state.lock().unwrap();
+            st.dictation = 1;
+            st.stage = InternalStage::Starting {
+                id: 1,
+                model: "/fake/model.gguf".into(),
+                started_at: AwakeInstant::now(),
+                reused_child: false,
+                retried_once: true,
+            };
+        }
+        let spec = HelperSpec {
+            program: PathBuf::from("/usr/bin/false"),
+            args: vec![],
+            mic: true,
+        };
+        let child = spawn_active_child(&spec, 7, 1, Arc::clone(&state), tx_retry)
+            .expect("spawn /usr/bin/false");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if state.lock().unwrap().phase == Phase::Failed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let phase = state.lock().unwrap().phase;
+        child.shutdown_and_join(false);
+        assert_eq!(
+            phase,
+            Phase::Failed,
+            "reader_loop must see active_child_gen set before it starts so immediate exit fails promptly"
+        );
     }
 }
