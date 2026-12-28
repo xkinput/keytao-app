@@ -9,13 +9,6 @@ use std::{
     io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
-use unicode_normalization::UnicodeNormalization;
-
-/// Canonical comparison form of a package-relative path: Unicode NFC, then lower case.
-/// Never use this form when writing files; keep the original spelling on disk.
-pub(crate) fn path_comparison_key(path: &str) -> String {
-    path.nfc().collect::<String>().to_lowercase()
-}
 
 #[path = "local_import.rs"]
 mod local_import;
@@ -1697,7 +1690,7 @@ pub(super) fn checked_archive_paths<R: Read + Seek>(
         if crate::generic_rime::is_excluded_path(relative) {
             continue;
         }
-        if !names.insert(path_comparison_key(relative)) {
+        if !names.insert(relative.to_lowercase()) {
             return Err(format!(
                 "Package contains a case-insensitive duplicate path: {relative}"
             ));
@@ -1806,6 +1799,9 @@ mod tests {
     async fn downloaded_package_deploys_nested_lua_and_data() {
         use crate::scheme_host::{SchemeHost, tests::AddonHost};
 
+        let _serial = crate::wanxiang::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let host = AddonHost::new(root);

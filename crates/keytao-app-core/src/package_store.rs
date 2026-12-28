@@ -562,7 +562,7 @@ impl<'a> PackageStore<'a> {
                 crate::generic_rime::log_skipped_file(&meta.scheme_key, &relative, "excluded");
                 continue;
             }
-            if !names.insert(crate::packages::path_comparison_key(&relative)) {
+            if !names.insert(relative.to_lowercase()) {
                 return Err(CoreError::Other(format!(
                     "Package contains case-insensitive duplicate path: {relative}"
                 )));

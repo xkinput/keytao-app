@@ -702,7 +702,7 @@ pub(crate) fn safe_target(root: &Path, relative: &str) -> Result<PathBuf, String
 pub(crate) fn installable(name: &str) -> bool {
     portable_path(name)
         || (crate::generic_rime::is_installable_path(name)
-            && !crate::packages::path_comparison_key(name).ends_with(".gram")
+            && !name.to_ascii_lowercase().ends_with(".gram")
             && !crate::package_activation::refused_user_data(name))
 }
 
@@ -1443,23 +1443,23 @@ pub(crate) fn extract_package_with_limit(
         if is_dir {
             continue;
         }
-        let name_key = crate::packages::path_comparison_key(&name);
-        if !seen.insert(name_key.clone()) {
-            return Err(format!("万象压缩包含重复路径：{name}"));
-        }
         expanded = expanded
             .checked_add(entry.size())
             .ok_or("万象压缩包大小溢出")?;
         if entry.size() > MAX_FILE_BYTES || expanded > max_expanded_bytes {
             return Err("万象压缩包展开大小超出限制".into());
         }
-        let basename = name_key.rsplit('/').next().unwrap_or(&name_key);
+        let name_lower = name.to_ascii_lowercase();
+        let basename = name_lower.rsplit('/').next().unwrap_or(&name_lower);
         if name.split('/').count() <= 2
             && matches!(
                 basename,
                 "default.yaml" | "default.custom.yaml" | "default-custom.yaml"
             )
         {
+            if !seen.insert(name_lower) {
+                return Err(format!("万象压缩包含重复路径：{name}"));
+            }
             default_entries.push((index, name));
             continue;
         }
@@ -1471,7 +1471,10 @@ pub(crate) fn extract_package_with_limit(
             crate::generic_rime::log_skipped_file("addon_archive", &mapped, "excluded");
             continue;
         }
-        if !destinations.insert(crate::packages::path_comparison_key(&mapped)) {
+        if !seen.insert(name_lower) {
+            return Err(format!("万象压缩包含重复路径：{name}"));
+        }
+        if !destinations.insert(mapped.to_ascii_lowercase()) {
             return Err(format!("附加方案压缩包含重复目标路径：{mapped}"));
         }
         let target = safe_target(stage, &mapped)?;

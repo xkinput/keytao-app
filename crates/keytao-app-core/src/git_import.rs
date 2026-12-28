@@ -810,7 +810,6 @@ fn extract_tar(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
     let mut archive = tar::Archive::new(reader.take(MAX_EXPANDED_BYTES.saturating_add(1024 * 1024)));
     let mut count = 0usize;
     let mut total = 0u64;
-    let mut seen_keys = std::collections::BTreeSet::new();
     for entry in archive
         .entries()
         .map_err(|error| CoreError::Other(format!("读取归档失败：{error}")))?
@@ -844,11 +843,6 @@ fn extract_tar(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
             crate::generic_rime::log_skipped_file("git_tar", normalized, "excluded");
             continue;
         }
-        if !seen_keys.insert(super::path_comparison_key(normalized)) {
-            return Err(CoreError::Other(format!(
-                "方案压缩包存在大小写冲突文件：{normalized}"
-            )));
-        }
         let target = super::safe_path(dest, normalized).map_err(CoreError::Other)?;
         let expected = entry.size();
         total = total.saturating_add(expected);
@@ -880,7 +874,7 @@ fn locate_scheme_root(root: &Path) -> Result<PathBuf, CoreError> {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with('.') || super::path_comparison_key(name_str) == "__macosx" {
+            if name_str.starts_with('.') || name_str.eq_ignore_ascii_case("__macosx") {
                 continue;
             }
             if entry.file_type()?.is_dir() {

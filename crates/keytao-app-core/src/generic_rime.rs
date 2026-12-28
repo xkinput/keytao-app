@@ -14,8 +14,8 @@ pub(crate) const DEFAULT_MAX_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const NOMEDIA_FILE: &str = ".nomedia";
 
 pub(crate) fn has_excluded_hidden_component(relative: &str) -> bool {
-    let key = crate::packages::path_comparison_key(relative);
-    let (parent, name) = key.rsplit_once('/').unwrap_or(("", &key));
+    let lower = relative.to_ascii_lowercase();
+    let (parent, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
     (name.starts_with('.') && name != NOMEDIA_FILE)
         || parent.split('/').any(|component| component.starts_with('.'))
 }
@@ -33,28 +33,28 @@ pub(crate) fn log_skipped_file(source: &str, path: &str, reason: &str) {
 }
 
 pub(crate) fn ships_with_scheme(name: &str) -> bool {
-    let key = crate::packages::path_comparison_key(name);
-    if key.contains('/') {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains('/') {
         return false;
     }
-    key.ends_with(".user.dict.yaml") || key.ends_with("_user.txt") || key == "user_dict.txt"
+    lower.ends_with(".user.dict.yaml") || lower.ends_with("_user.txt") || lower == "user_dict.txt"
 }
 
 pub(crate) fn is_excluded_path(relative: &str) -> bool {
-    let key = crate::packages::path_comparison_key(relative);
-    if crate::package_activation::refused_user_data(&key)
-        || has_excluded_hidden_component(&key)
+    let lower = relative.to_ascii_lowercase();
+    if crate::package_activation::refused_user_data(&lower)
+        || has_excluded_hidden_component(&lower)
     {
         return true;
     }
-    let top = key.split('/').next().unwrap_or(&key);
+    let top = lower.split('/').next().unwrap_or(&lower);
     if matches!(
         top,
         "log" | "logs" | "installation.yaml" | "squirrel.yaml" | "weasel.yaml" | "__macosx"
     ) {
         return true;
     }
-    key.split('/').any(|part| {
+    lower.split('/').any(|part| {
         matches!(
             part,
             "__macosx"
@@ -73,8 +73,8 @@ pub(crate) fn is_orphan_prebuilt_bin<S: AsRef<str>>(
     has_source: impl Fn(&str) -> bool,
     _marker: Option<S>,
 ) -> bool {
-    let key = crate::packages::path_comparison_key(relative);
-    let Some(name) = key.strip_prefix("build/") else {
+    let lower = relative.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix("build/") else {
         return false;
     };
     if name.contains('/') || !name.ends_with(".bin") {
@@ -90,8 +90,8 @@ pub(crate) fn is_installable_path(path: &str) -> bool {
     if crate::packages::validate_relative(path).is_err() || is_excluded_path(path) {
         return false;
     }
-    let key = crate::packages::path_comparison_key(path);
-    if let Some(name) = key.strip_prefix("build/") {
+    let lower = path.to_ascii_lowercase();
+    if let Some(name) = lower.strip_prefix("build/") {
         return !name.contains('/') && name.ends_with(".bin");
     }
     true
@@ -99,7 +99,7 @@ pub(crate) fn is_installable_path(path: &str) -> bool {
 
 pub(crate) fn is_custom_directory_entry(path: &str) -> bool {
     // Lua can load shipped patch templates from this directory.
-    crate::packages::path_comparison_key(path).starts_with("custom/")
+    path.to_ascii_lowercase().starts_with("custom/")
 }
 
 fn valid_yaml_mapping(bytes: &[u8]) -> bool {
@@ -111,8 +111,8 @@ fn valid_yaml_mapping(bytes: &[u8]) -> bool {
 
 fn detect_wrapper_prefix(names: &[String]) -> Option<String> {
     let has_root_schema = names.iter().any(|name| {
-        let key = crate::packages::path_comparison_key(name);
-        !key.contains('/') && key.ends_with(".schema.yaml") && !is_excluded_path(name)
+        let lower = name.to_ascii_lowercase();
+        !lower.contains('/') && lower.ends_with(".schema.yaml") && !is_excluded_path(name)
     });
     if has_root_schema {
         return None;
@@ -121,16 +121,18 @@ fn detect_wrapper_prefix(names: &[String]) -> Option<String> {
     let mut has_nested_schema = false;
     for name in names {
         let first = name.split('/').next().unwrap_or(name);
-        let first_key = crate::packages::path_comparison_key(first);
-        if first_key == "__macosx" || first_key.starts_with('.') {
+        if first.eq_ignore_ascii_case("__macosx") || first.starts_with('.') {
             continue;
         }
         let Some((root, rest)) = name.split_once('/') else {
             return None;
         };
         roots.insert(root.to_owned());
-        let rest_key = crate::packages::path_comparison_key(rest);
-        if !rest_key.contains('/') && rest_key.ends_with(".schema.yaml") && !is_excluded_path(rest) {
+        let rest_lower = rest.to_ascii_lowercase();
+        if !rest_lower.contains('/')
+            && rest_lower.ends_with(".schema.yaml")
+            && !is_excluded_path(rest)
+        {
             has_nested_schema = true;
         }
     }
@@ -193,7 +195,7 @@ fn extract_archive_inner(
     let wrapped_nomedia = wrapper_prefix.as_ref().is_some_and(|prefix| {
         raw_names.iter().any(|name| {
             name.strip_prefix(prefix)
-                .is_some_and(|rest| crate::packages::path_comparison_key(rest) == NOMEDIA_FILE)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(NOMEDIA_FILE))
         })
     });
 
@@ -201,10 +203,7 @@ fn extract_archive_inner(
         .into_iter()
         .filter_map(|(index, raw_name)| {
             let relative = match &wrapper_prefix {
-                Some(_)
-                    if crate::packages::path_comparison_key(&raw_name) == NOMEDIA_FILE
-                        && !wrapped_nomedia =>
-                {
+                Some(_) if raw_name.eq_ignore_ascii_case(NOMEDIA_FILE) && !wrapped_nomedia => {
                     raw_name
                 }
                 Some(prefix) => raw_name.strip_prefix(prefix)?.to_owned(),
@@ -223,19 +222,19 @@ fn extract_archive_inner(
 
     let all_non_build: BTreeSet<String> = mapped
         .iter()
-        .map(|(_, rel)| crate::packages::path_comparison_key(rel))
-        .filter(|key| !key.starts_with("build/"))
+        .map(|(_, rel)| rel.to_ascii_lowercase())
+        .filter(|lower| !lower.starts_with("build/"))
         .collect();
 
-    // Validate every kept entry and detect case/Unicode duplicates before writing anything.
-    let mut seen_keys = BTreeSet::new();
+    // Validate every kept entry and detect ASCII case duplicates before writing anything.
+    let mut seen_lower = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, relative) in mapped {
-        let key = crate::packages::path_comparison_key(&relative);
-        if key.starts_with("build/")
+        let lower = relative.to_ascii_lowercase();
+        if lower.starts_with("build/")
             && !is_orphan_prebuilt_bin(
                 &relative,
-                |candidate| all_non_build.contains(&crate::packages::path_comparison_key(candidate)),
+                |candidate| all_non_build.contains(&candidate.to_ascii_lowercase()),
                 None::<&str>,
             )
         {
@@ -249,7 +248,7 @@ fn extract_archive_inner(
         if selected.len() >= MAX_FILES {
             return Err("方案压缩包文件过多".into());
         }
-        if !seen_keys.insert(key) {
+        if !seen_lower.insert(lower) {
             return Err(format!("方案压缩包存在大小写冲突文件：{relative}"));
         }
         let target = wanxiang::safe_target(stage, &relative)?;
@@ -283,7 +282,7 @@ fn extract_archive_inner(
         }
 
         if matches!(
-            crate::packages::path_comparison_key(&relative).as_str(),
+            relative.to_ascii_lowercase().as_str(),
             "default.custom.yaml" | "default-custom.yaml"
         ) && !valid_yaml_mapping(&bytes)
         {
@@ -310,16 +309,14 @@ fn extract_archive_inner(
 
     if let Some(schema_id) = primary_schema {
         let required = format!("{schema_id}.schema.yaml");
-        let required_key = crate::packages::path_comparison_key(&required);
         if !installed
             .keys()
-            .any(|path| crate::packages::path_comparison_key(path) == required_key)
+            .any(|path| path.eq_ignore_ascii_case(&required))
         {
             return Err(format!("方案发布包缺少必要文件：{required}"));
         }
     } else if !installed.keys().any(|path| {
-        let key = crate::packages::path_comparison_key(path);
-        !key.contains('/') && key.ends_with(".schema.yaml")
+        !path.contains('/') && path.to_ascii_lowercase().ends_with(".schema.yaml")
     }) {
         return Err("方案压缩包根部未找到 .schema.yaml 方案文件".into());
     }

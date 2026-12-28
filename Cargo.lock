@@ -1770,7 +1770,6 @@ dependencies = [
  "tokio",
  "tracing",
  "ttf-parser",
- "unicode-normalization",
  "windows",
  "wuff",
  "zip",

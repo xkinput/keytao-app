@@ -43,11 +43,11 @@ fn is_excluded_top_entry_key(top: &str) -> bool {
 }
 
 fn excluded_common(relative: &str, exclude_default_custom: bool) -> bool {
-    let key = super::path_comparison_key(relative);
-    let top = key.split('/').next().unwrap_or(&key);
+    let lower = relative.to_ascii_lowercase();
+    let top = lower.split('/').next().unwrap_or(&lower);
     is_excluded_top_entry_key(top)
-        || crate::generic_rime::is_excluded_path(&key)
-        || key.split('/').any(|part| {
+        || crate::generic_rime::is_excluded_path(&lower)
+        || lower.split('/').any(|part| {
             matches!(
                 part,
                 "__macosx"
@@ -56,7 +56,7 @@ fn excluded_common(relative: &str, exclude_default_custom: bool) -> bool {
                     | "app-state.json"
                     | "auth-tokens.json"
             ) || (exclude_default_custom
-                && !is_custom_directory_entry(&key)
+                && !is_custom_directory_entry(&lower)
                 && matches!(part, "default.custom.yaml" | "default-custom.yaml"))
         })
 }
@@ -172,18 +172,6 @@ fn collect(
     size: &mut u64,
     from_git: bool,
 ) -> Result<(), CoreError> {
-    let mut seen_keys = BTreeSet::new();
-    collect_inner(directory, prefix, files, &mut seen_keys, size, from_git)
-}
-
-fn collect_inner(
-    directory: &Path,
-    prefix: &str,
-    files: &mut BTreeMap<String, ImportFile>,
-    seen_keys: &mut BTreeSet<String>,
-    size: &mut u64,
-    from_git: bool,
-) -> Result<(), CoreError> {
     let entries = import_io(fs::read_dir(directory), "读取目录", directory)?;
     for entry in entries {
         let entry = import_io(entry, "读取目录项", directory)?;
@@ -197,10 +185,10 @@ fn collect_inner(
         } else {
             format!("{prefix}/{name}")
         };
-        let key = super::path_comparison_key(&relative);
+        let lower = relative.to_ascii_lowercase();
         let skip = if from_git {
             excluded_from_archive_extract(&relative)
-                || matches!(key.as_str(), "default.custom.yaml" | "default-custom.yaml")
+                || matches!(lower.as_str(), "default.custom.yaml" | "default-custom.yaml")
         } else {
             excluded(&relative)
         };
@@ -211,7 +199,7 @@ fn collect_inner(
         validate_relative(&relative).map_err(CoreError::Other)?;
         let metadata = import_io(entry.metadata(), "读取文件属性", &path)?;
         let kind = metadata.file_type();
-        let is_nomedia = key.rsplit('/').next() == Some(NOMEDIA_FILE);
+        let is_nomedia = lower.rsplit('/').next() == Some(NOMEDIA_FILE);
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
@@ -227,13 +215,8 @@ fn collect_inner(
             )));
         }
         if kind.is_dir() && !is_nomedia {
-            collect_inner(&path, &relative, files, seen_keys, size, from_git)?;
+            collect(&path, &relative, files, size, from_git)?;
         } else if kind.is_file() {
-            if !seen_keys.insert(key.clone()) {
-                return Err(CoreError::Other(format!(
-                    "方案包存在大小写或规范化冲突文件：{relative}"
-                )));
-            }
             if files.len() >= MAX_LOCAL_IMPORT_FILES {
                 return Err(too_many_files_local_error());
             }
@@ -243,7 +226,7 @@ fn collect_inner(
             }
             *size = next_size;
             let file = if !from_git
-                && key.ends_with(".custom.yaml")
+                && lower.ends_with(".custom.yaml")
                 && !is_custom_directory_entry(&relative)
             {
                 let bytes = read_source(&path, metadata.len())?;
@@ -256,7 +239,7 @@ fn collect_inner(
                     continue;
                 }
                 ImportFile::Bytes(bytes)
-            } else if !key.contains('/') && key.ends_with(".schema.yaml") {
+            } else if !lower.contains('/') && lower.ends_with(".schema.yaml") {
                 ImportFile::Bytes(read_source(&path, metadata.len())?)
             } else if (relative == crate::remove_filter::SCRIPT_PATH
                 && metadata.len() == crate::remove_filter::SCRIPT.len() as u64)
@@ -291,8 +274,8 @@ fn validate_archive_entry_path(raw: &str, is_dir: bool) -> Result<Option<String>
 }
 
 fn is_macosx_path(path: &str) -> bool {
-    let key = super::path_comparison_key(path);
-    key == "__macosx" || key.starts_with("__macosx/")
+    let lower = path.to_ascii_lowercase();
+    lower == "__macosx" || lower.starts_with("__macosx/")
 }
 
 fn detect_scheme_prefix(entries: &[(usize, String)]) -> Option<String> {
@@ -304,22 +287,25 @@ fn detect_scheme_prefix(entries: &[(usize, String)]) -> Option<String> {
             let Some(rest) = path.strip_prefix(&current) else {
                 continue;
             };
-            let rest_key = super::path_comparison_key(rest);
-            if !rest_key.contains('/') {
-                if rest_key.ends_with(".schema.yaml") && !excluded(rest) {
+            let rest_lower = rest.to_ascii_lowercase();
+            if !rest_lower.contains('/') {
+                if rest_lower.ends_with(".schema.yaml") && !excluded(rest) {
                     return Some(current);
                 }
                 continue;
             }
             if let Some((child, name)) = rest.split_once('/') {
-                let child_key = super::path_comparison_key(child);
-                let name_key = super::path_comparison_key(name);
-                if !child_key.is_empty()
-                    && !child_key.starts_with('.')
-                    && !is_excluded_top_entry_key(&child_key)
+                let child_lower = child.to_ascii_lowercase();
+                let name_lower = name.to_ascii_lowercase();
+                if !child_lower.is_empty()
+                    && !child_lower.starts_with('.')
+                    && !is_excluded_top_entry_key(&child_lower)
                 {
                     child_dirs.insert(child);
-                    if !name_key.contains('/') && name_key.ends_with(".schema.yaml") && !excluded(name) {
+                    if !name_lower.contains('/')
+                        && name_lower.ends_with(".schema.yaml")
+                        && !excluded(name)
+                    {
                         with_schema.insert(child);
                     }
                 }
@@ -427,7 +413,7 @@ fn select_archive_entries(
         ));
     };
 
-    let mut seen_keys = BTreeSet::new();
+    let mut seen_lower = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, raw_path) in entries {
         let Some(relative) = raw_path.strip_prefix(&prefix) else {
@@ -440,7 +426,7 @@ fn select_archive_entries(
             crate::generic_rime::log_skipped_file("local_archive", relative, "excluded");
             continue;
         }
-        if !seen_keys.insert(super::path_comparison_key(relative)) {
+        if !seen_lower.insert(relative.to_lowercase()) {
             return Err(CoreError::Other(format!(
                 "方案压缩包存在大小写冲突文件：{relative}"
             )));
