@@ -304,6 +304,23 @@ final class PanelBackdrop {
         return mask
     }
 
+    static let allowedBuiltInBackgroundIDs: Set<String> = [
+        "ridge-day", "ridge-day-panel", "ridge-night", "ridge-night-panel",
+        "sky-day", "sky-day-panel", "sky-night", "sky-night-panel",
+        "leaves-day", "leaves-day-panel", "leaves-night", "leaves-night-panel",
+        "ink-mist", "tidal-blue", "dune-light",
+    ]
+
+    static func isAllowedBackgroundID(_ id: String) -> Bool {
+        if allowedBuiltInBackgroundIDs.contains(id) {
+            return true
+        }
+        let hex = id.utf8.dropFirst(7)
+        return id.hasPrefix("custom-") && hex.count == 64 && hex.allSatisfy {
+            (48...57).contains($0) || (97...102).contains($0)
+        }
+    }
+
     // Both floating panels are drawn on the main thread and can reuse the decoded image.
     private final class ImageCache {
         private var cachedID: String?
@@ -323,11 +340,7 @@ final class PanelBackdrop {
             guard changed || now >= nextCheck else { return cachedImage }
             nextCheck = now + 2
             cachedID = id
-            let hex = id.utf8.dropFirst(7)
-            let validCustom = id.hasPrefix("custom-") && hex.count == 64 && hex.allSatisfy {
-                (48...57).contains($0) || (97...102).contains($0)
-            }
-            guard validCustom || ["ink-mist", "tidal-blue", "dune-light"].contains(id) else {
+            guard PanelBackdrop.isAllowedBackgroundID(id) else {
                 cachedImage = nil
                 return nil
             }
@@ -375,8 +388,9 @@ final class PanelShadowBackdropView: NSView {
             ].map { ($0, NSNull()) })
         }
         contactShadowLayer.isHidden = true
-        shadowHost.addSublayer(shadowLayer)
+        // First CSS shadow layer sits on top of the second layer.
         shadowHost.addSublayer(contactShadowLayer)
+        shadowHost.addSublayer(shadowLayer)
         layer?.addSublayer(shadowHost)
     }
 
@@ -393,7 +407,7 @@ final class PanelShadowBackdropView: NSView {
             let shadows = GlassBackdropPolicy.liquidShadows(isDarkGlass: dark)
             let ink = dark ? NSColor.black : NSColor(srgbRed: 0.05, green: 0.09, blue: 0.17, alpha: 1)
             contactShadowLayer.isHidden = false
-            for (layer, shadow) in [(shadowLayer, shadows.ambient), (contactShadowLayer, shadows.contact)] {
+            for (layer, shadow) in [(contactShadowLayer, shadows.ambient), (shadowLayer, shadows.contact)] {
                 layer.shadowOpacity = 1
                 layer.shadowColor = ink.withAlphaComponent(shadow.opacity).cgColor
                 layer.shadowOffset = CGSize(width: 0, height: -shadow.offsetY)

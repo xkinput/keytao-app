@@ -126,19 +126,23 @@ final class ModeIndicatorPanel: NSPanel {
 
     private func apply(_ theme: ImeTheme) {
         hasShadow = false
+        let followsPanel = theme.modeHintFollowsPanel
+        let material: CandidatePanelMaterial = followsPanel ? (theme.panel.material ?? .flat) : .flat
         let ink = theme.modeHint.foreground
         let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
-            isLiquidMaterial: theme.panel.material == .liquid,
+            isLiquidMaterial: material == .liquid,
             isLightScheme: theme.ui.effectiveColorScheme == .light,
             foregroundRed: ink.red,
             foregroundGreen: ink.green,
             foregroundBlue: ink.blue
         )
-        backdrop.apply(theme.panel.backgroundImage, fill: theme.modeHint.background, material: theme.panel.material,
+        backdrop.apply(followsPanel ? theme.panel.backgroundImage : nil,
+                       fill: theme.modeHint.background, material: material,
                        radius: theme.modeHint.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.modeHint.borderWidth == 0, strongGlassTint: needsDarkGlass)
-        backdrop.finish(ThemeGradient(theme.modeHint.backgroundGradient, theme.modeHint.backgroundGradientAngle),
-                        highlight: theme.modeHint.highlightColor, radius: theme.modeHint.cornerRadius, borderWidth: theme.modeHint.borderWidth)
+        backdrop.finish(followsPanel ? ThemeGradient(theme.modeHint.backgroundGradient, theme.modeHint.backgroundGradientAngle) : nil,
+                        highlight: followsPanel ? theme.modeHint.highlightColor : nil,
+                        radius: theme.modeHint.cornerRadius, borderWidth: theme.modeHint.borderWidth)
         let shadow = theme.modeHint.shadowStyle
         shadowBackdrop.configure(style: shadow, enabled: theme.modeHint.shadow, liquidGlassScheme: backdrop.nativeGlassScheme)
         containerView.layer?.masksToBounds = !backdrop.usesNativeGlass
