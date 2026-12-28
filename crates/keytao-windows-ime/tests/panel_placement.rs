@@ -7,7 +7,8 @@ use panel_placement::{
     correction_strikethrough_rgba, decide_anchor_on_redraw, decide_key_passthrough_action,
     effective_appkit_alpha, preedit_caret_rect, should_animate_loading_sparkle,
     verify_tsf_read_utf16, word_rect_precedes_caret, AnchorRedrawDecision, CaretMeasurementSource,
-    PassedThroughKeyAction, ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
+    PassedThroughKeyAction, PredictionNotificationGate, ShownCorrectionAnchor,
+    SurroundingReplaceOutcome, TailShiftStatus,
 };
 
 fn blend_over(bg: [u8; 3], fg: [u8; 4]) -> [u8; 3] {
@@ -322,4 +323,39 @@ fn key_passthrough_decision_ends_correction_only_for_real_declined_keys() {
         decide_key_passthrough_action(false, false, true),
         PassedThroughKeyAction::Keep
     );
+}
+
+#[test]
+fn prediction_notification_gate_avoids_english_ipc_and_deduplicates_key_callbacks() {
+    let mut gate = PredictionNotificationGate::default();
+
+    // Plain English typing before any commit/prediction sends zero messages.
+    for (vk, lparam) in [
+        (0x41, 0x001E0001),
+        (0x42, 0x00300001),
+        (0x08, 0x000E0001),
+        (0x25, 0x014B0001),
+    ] {
+        assert!(!gate.should_notify_key_left(vk, lparam));
+    }
+
+    // After a commit or prediction request, the first passthrough key sends once.
+    gate.mark_possible();
+    assert!(gate.should_notify_key_left(0x08, 0x000E0001));
+    // Same key in OnKeyDown (even if ensure_possible ran) sends at most one message.
+    assert!(!gate.should_notify_key_left(0x08, 0x000E0001));
+    gate.ensure_possible();
+    assert!(!gate.should_notify_key_left(0x08, 0x000E0001));
+    gate.clear();
+
+    // Subsequent plain English keys after the notification send zero messages.
+    for vk in [0x48, 0x45, 0x4C, 0x4C, 0x4F] {
+        assert!(!gate.should_notify_key_left(vk, 1));
+    }
+
+    // Next commit/prediction re-arms the gate cleanly.
+    gate.mark_possible();
+    gate.on_key_eaten();
+    assert!(gate.should_notify_key_left(0x08, 0x000E0001));
+    assert!(!gate.should_notify_key_left(0x41, 0x001E0001));
 }

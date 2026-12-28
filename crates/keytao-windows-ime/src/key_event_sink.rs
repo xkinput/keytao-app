@@ -32,7 +32,7 @@ use windows::{
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_LWIN, VK_RWIN,
+            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_LWIN, VK_RWIN,
         },
         UI::TextServices::*,
         UI::WindowsAndMessaging::{
@@ -419,15 +419,25 @@ pub(crate) struct PendingAccessibleCorrection {
 }
 
 fn is_lone_modifier_vk(vk: u16, lparam: isize) -> bool {
-    modifier_tap_keysym(vk, lparam).is_some() || matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN)
+    modifier_tap_keysym(vk, lparam).is_some()
+        || matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN | VK_CAPITAL)
 }
 
 /// Called in one place (the `OnTestKeyDown`/`OnKeyDown` wrapper) whenever a
 /// non-synthetic, non-lone-modifier key press returns `FALSE` to the host.
-/// Drops any shown correction anchor and pending accessible correction, clears
-/// standalone prediction/correction state, and hides the card.
-fn handle_key_left_to_application(state: &SharedState) {
-    let should_hide = {
+/// Sends `key_left_to_application(keysym, mask)` to the session only when a
+/// prediction can exist (zero IPC traffic during plain English typing, at most
+/// one message per key), drops any shown correction anchor and pending
+/// accessible correction, clears standalone prediction/correction state, and
+/// hides the card.
+fn handle_key_left_to_application(
+    state: &SharedState,
+    vk: u16,
+    lparam: isize,
+    keysym: u32,
+    mask: u32,
+) {
+    let (session_to_notify, should_hide) = {
         let Ok(mut st) = state.try_borrow_mut() else {
             return;
         };
@@ -436,6 +446,18 @@ fn handle_key_left_to_application(state: &SharedState) {
         let standalone_prediction = st.ime_state.as_ref().is_some_and(|ime| {
             ime.preedit.is_empty() && (ime.prediction || ime.prediction_loading)
         });
+        let had_cloud = st
+            .ime_state
+            .as_ref()
+            .is_some_and(|ime| ime.cloud_start.is_some() || ime.prediction_loading);
+        if standalone_prediction || had_anchor || had_cloud {
+            st.prediction_gate.ensure_possible();
+        }
+        let session_to_notify = if st.prediction_gate.should_notify_key_left(vk, lparam) {
+            st.session()
+        } else {
+            None
+        };
         if standalone_prediction {
             st.ime_state = None;
             st.prediction_poll_ticks = 0;
@@ -446,8 +468,11 @@ fn handle_key_left_to_application(state: &SharedState) {
             }
             ime.prediction_loading = false;
         }
-        standalone_prediction || had_anchor
+        (session_to_notify, standalone_prediction || had_anchor)
     };
+    if let Some(session) = session_to_notify {
+        session.key_left_to_application(keysym, mask);
+    }
     if should_hide {
         hide_candidate_window(state);
     }
@@ -3322,6 +3347,7 @@ fn apply_ime_state(
         if should_poll_prediction {
             {
                 let mut st = state_arc.borrow_mut();
+                st.prediction_gate.mark_possible();
                 st.prediction_poll_ticks = PREDICTION_POLL_INITIAL_TICKS;
                 st.prediction_context = Some(context.clone());
             }
@@ -3332,6 +3358,7 @@ fn apply_ime_state(
         } else if ime_state.prediction || ime_state.cloud_start.is_some() {
             {
                 let mut st = state_arc.borrow_mut();
+                st.prediction_gate.mark_possible();
                 st.prediction_poll_ticks = 0;
                 st.prediction_context = None;
             }
@@ -4363,11 +4390,20 @@ impl KeyEventSink_Impl {
             unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG;
         let vk = (wparam.0 & 0xFFFF) as u16;
         let is_lone_modifier = is_lone_modifier_vk(vk, lparam.0);
-        if decide_key_passthrough_action(eaten, is_synthetic, is_lone_modifier)
+        if eaten {
+            if let Some(state) = upgrade_state(&self.state) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.prediction_gate.on_key_eaten();
+                }
+            }
+        } else if decide_key_passthrough_action(eaten, is_synthetic, is_lone_modifier)
             == PassedThroughKeyAction::EndCorrection
         {
             if let Some(state) = upgrade_state(&self.state) {
-                handle_key_left_to_application(&state);
+                let mods = current_mod_mask();
+                let keysym = vk_to_keysym(vk, lparam.0, mods).unwrap_or(0);
+                let mask = rime_mod_mask_for_vk(vk, mods);
+                handle_key_left_to_application(&state, vk, lparam.0, keysym, mask);
             }
         }
         Ok(BOOL::from(eaten))

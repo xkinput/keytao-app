@@ -365,6 +365,47 @@ pub fn decide_key_passthrough_action(
     }
 }
 
+/// Gate for forwarding `key_left_to_application` over the engine pipe.
+///
+/// Sends at most one notification after something was committed or a prediction
+/// was requested or shown, so plain English typing produces zero IPC traffic and
+/// a single key whose `OnTestKeyDown` and `OnKeyDown` both answer `FALSE`
+/// produces at most one message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PredictionNotificationGate {
+    prediction_may_exist: bool,
+    last_notified_key: Option<(u16, isize)>,
+}
+
+impl PredictionNotificationGate {
+    pub fn mark_possible(&mut self) {
+        self.prediction_may_exist = true;
+        self.last_notified_key = None;
+    }
+
+    pub fn ensure_possible(&mut self) {
+        self.prediction_may_exist = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.prediction_may_exist = false;
+        self.last_notified_key = None;
+    }
+
+    pub fn on_key_eaten(&mut self) {
+        self.last_notified_key = None;
+    }
+
+    pub fn should_notify_key_left(&mut self, vk: u16, lparam: isize) -> bool {
+        if !self.prediction_may_exist || self.last_notified_key == Some((vk, lparam)) {
+            return false;
+        }
+        self.prediction_may_exist = false;
+        self.last_notified_key = Some((vk, lparam));
+        true
+    }
+}
+
 /// True when `GetTextExt` of a wrong word precedes the caret either on the same
 /// line (`rect_left < caret_x - 2`) or on an earlier wrapped line
 /// (`rect_top < caret_top - 2`).

@@ -1,8 +1,9 @@
 use std::io::{self, Read, Write};
 
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
 
-use crate::{Response, ResponseEnvelope};
+use crate::{Envelope, Request, RequestEnvelope, Response};
 
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
@@ -48,20 +49,52 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, message: &T) -> io::R
     writer.flush()
 }
 
+/// Decode a request envelope, mapping unrecognized enum variants from newer
+/// clients to `Request::Unknown` so the server can reply without dropping the
+/// pipe connection.
+pub fn read_request<R: Read>(reader: &mut R) -> io::Result<RequestEnvelope> {
+    let raw: Envelope<Value> = read_frame(reader)?;
+    let message = match serde_json::from_value(raw.message.clone()) {
+        Ok(request) => request,
+        Err(_) if matches!(raw.message, Value::String(_) | Value::Object(_)) => Request::Unknown,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid IPC request payload",
+            ));
+        }
+    };
+    Ok(RequestEnvelope {
+        seq: raw.seq,
+        message,
+    })
+}
+
 /// A mismatched response is discarded. The caller must close and reconnect,
 /// rather than consume later responses on an out-of-sync connection.
+/// Unrecognized response variants from newer servers decode to
+/// `Response::Unknown` so the client keeps the connection alive.
 pub fn read_response<R: Read>(reader: &mut R, expected_seq: u64) -> io::Result<Response> {
-    let response: ResponseEnvelope = read_frame(reader)?;
-    if response.seq != expected_seq {
+    let raw: Envelope<Value> = read_frame(reader)?;
+    if raw.seq != expected_seq {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "IPC response sequence mismatch: expected {expected_seq}, received {}",
-                response.seq
+                raw.seq
             ),
         ));
     }
-    Ok(response.message)
+    match serde_json::from_value(raw.message.clone()) {
+        Ok(response) => Ok(response),
+        Err(_) if matches!(raw.message, Value::String(_) | Value::Object(_)) => {
+            Ok(Response::Unknown)
+        }
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid IPC response payload",
+        )),
+    }
 }
 
 #[cfg(test)]

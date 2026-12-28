@@ -97,6 +97,9 @@ pub trait ImeEngineBackend: Send + Sync {
     fn select_candidate_on_page(&self, index: usize) -> Option<ImeState>;
     fn change_page(&self, backward: bool) -> Option<ImeState>;
     fn reset(&self) -> Option<ImeState>;
+    /// Notify the session that a key press was left to the application rather
+    /// than consumed by the IME.
+    fn key_left_to_application(&self, _keysym: u32, _mask: u32) {}
     fn state(&self) -> ImeState;
     fn candidate_word_action(
         &self,
@@ -782,6 +785,12 @@ impl ImeEngineBackend for InProcEngine {
 
     fn reset(&self) -> Option<ImeState> {
         self.session()?.reset()
+    }
+
+    fn key_left_to_application(&self, keysym: u32, mask: u32) {
+        if let Some(session) = self.session() {
+            session.key_left_to_application(keysym, mask);
+        }
     }
 
     fn state(&self) -> ImeState {

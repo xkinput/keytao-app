@@ -238,6 +238,7 @@ pub struct TsfState {
     pub(crate) last_shown_caret_source: Option<CaretSource>,
     pub(crate) shown_correction_anchor: Option<crate::panel_placement::ShownCorrectionAnchor>,
     pub(crate) pending_accessible_correction: Option<crate::key_event_sink::PendingAccessibleCorrection>,
+    pub(crate) prediction_gate: crate::panel_placement::PredictionNotificationGate,
     pub caret_retry_attempts: u8,
     pub caret_retry_armed: bool,
     pub caret_retry_active: bool,
@@ -406,6 +407,7 @@ impl TsfState {
             last_shown_caret_source: None,
             shown_correction_anchor: None,
             pending_accessible_correction: None,
+            prediction_gate: crate::panel_placement::PredictionNotificationGate::default(),
             caret_retry_attempts: 0,
             caret_retry_armed: false,
             caret_retry_active: false,
@@ -594,6 +596,7 @@ impl TsfState {
         self.ime_state = None;
         self.shown_correction_anchor = None;
         self.pending_accessible_correction = None;
+        self.prediction_gate.clear();
         self.reload_clear_pending = true;
         self.reload_retry_after = None;
         true
@@ -2217,6 +2220,7 @@ pub(crate) fn hide_ime_windows(shared_state: &SharedState) {
         st.last_shown_caret_source = None;
         st.shown_correction_anchor = None;
         st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
@@ -2410,6 +2414,7 @@ fn take_active_composition(
     st.last_shown_caret = None;
     st.shown_correction_anchor = None;
     st.pending_accessible_correction = None;
+    st.prediction_gate.clear();
     st.layout_reposition_pending = false;
     st.caret_retry_attempts = 0;
     st.caret_retry_armed = false;
@@ -2492,6 +2497,7 @@ pub(crate) fn clear_input_after_composition_terminated(
         st.last_shown_caret_source = None;
         st.shown_correction_anchor = None;
         st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
         st.layout_reposition_pending = false;
         st.caret_retry_attempts = 0;
         st.caret_retry_armed = false;
@@ -2560,6 +2566,7 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
         st.last_shown_caret_source = None;
         st.shown_correction_anchor = None;
         st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
@@ -2579,6 +2586,7 @@ pub(crate) fn clear_stale_correction_session(shared_state: &SharedState) {
         st.ime_state = None;
         st.shown_correction_anchor = None;
         st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
         st.prediction_poll_ticks = 0;
         st.prediction_context = None;
         st.session_reset_pending = true;

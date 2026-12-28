@@ -13,7 +13,7 @@ use std::{
 use keytao_core::{ImeState, InputContextPolicy, KeyProcessResult};
 use keytao_ime_ipc::{
     read_response, write_frame, ClientRole, EngineError, Request, RequestEnvelope, Response,
-    MAX_FRAME_SIZE, PROTOCOL_VERSION,
+    MAX_FRAME_SIZE, KEY_LEFT_TO_APPLICATION_PROTOCOL, PROTOCOL_VERSION,
 };
 use windows::{
     core::{PCWSTR, PWSTR},
@@ -423,6 +423,22 @@ impl ImeEngineBackend for PipeEngine {
         self.request(Request::Reset)?.into_state().ok().flatten()
     }
 
+    fn key_left_to_application(&self, keysym: u32, mask: u32) {
+        let _ = self.request_with(
+            Request::KeyLeftToApplication { keysym, mask },
+            |inner, deadline| self.reconnect(inner, deadline),
+            |inner, request, deadline| {
+                let conn = inner.connection.as_mut()?;
+                if conn.protocol < KEY_LEFT_TO_APPLICATION_PROTOCOL {
+                    // Older v5 host does not understand KeyLeftToApplication;
+                    // skip sending so the connection stays alive.
+                    return Some(Ok(Response::Ok));
+                }
+                Some(conn.request(request, deadline))
+            },
+        );
+    }
+
     fn state(&self) -> ImeState {
         self.request(Request::GetState)
             .and_then(|response| response.into_state().ok().flatten())
@@ -466,6 +482,18 @@ struct Connection {
     reaper: Sender<ReaperMessage>,
     sequence: u64,
     generation: u64,
+    protocol: u32,
+}
+
+enum OpenError {
+    HelloRejected(RequestError),
+    Other(RequestError),
+}
+
+impl From<RequestError> for OpenError {
+    fn from(error: RequestError) -> Self {
+        Self::Other(error)
+    }
 }
 
 impl Connection {
@@ -493,7 +521,28 @@ impl Connection {
     }
 
     fn open(reaper: Sender<ReaperMessage>, deadline: Instant) -> Result<Self, RequestError> {
-        let identity = crate::pipe_security::current_identity()?;
+        match Self::open_with_protocol(reaper.clone(), PROTOCOL_VERSION, deadline) {
+            Ok(connection) => Ok(connection),
+            Err(OpenError::HelloRejected(_)) if PROTOCOL_VERSION > 1 => {
+                // Rolling update: an already-running previous-version server
+                // rejects `PROTOCOL_VERSION` with `HelloErr`; reconnect with
+                // `PROTOCOL_VERSION - 1` so we keep working without sending
+                // newer request variants it does not understand.
+                Self::open_with_protocol(reaper, PROTOCOL_VERSION - 1, deadline)
+                    .map_err(|err| match err {
+                        OpenError::HelloRejected(e) | OpenError::Other(e) => e,
+                    })
+            }
+            Err(OpenError::HelloRejected(error)) | Err(OpenError::Other(error)) => Err(error),
+        }
+    }
+
+    fn open_with_protocol(
+        reaper: Sender<ReaperMessage>,
+        protocol: u32,
+        deadline: Instant,
+    ) -> Result<Self, OpenError> {
+        let identity = crate::pipe_security::current_identity().map_err(RequestError::from)?;
         let name = wide(&crate::engine_config::pipe_name(
             &identity.sid,
             identity.session_id,
@@ -526,19 +575,24 @@ impl Connection {
             reaper,
             sequence: 0,
             generation: 0,
+            protocol,
         };
         match connection.request(
             Request::Hello {
-                protocol: PROTOCOL_VERSION,
+                protocol,
                 client_build: env!("CARGO_PKG_VERSION").into(),
                 role: ClientRole::Ime,
                 is_appcontainer: identity.is_appcontainer,
             },
             deadline,
         )? {
-            Response::HelloOk { protocol, .. } if protocol == PROTOCOL_VERSION => {}
-            Response::HelloErr(error) => return Err(format!("engine handshake: {error}").into()),
-            _ => return Err("invalid engine handshake response".into()),
+            Response::HelloOk { protocol: accepted, .. } if accepted == protocol => {}
+            Response::HelloErr(error) => {
+                return Err(OpenError::HelloRejected(
+                    format!("engine handshake: {error}").into(),
+                ));
+            }
+            _ => return Err(RequestError::from("invalid engine handshake response").into()),
         }
         Ok(connection)
     }
@@ -1377,5 +1431,44 @@ mod tests {
         drop(inner);
         worker.join().unwrap();
         assert!(engine.reload_needed());
+    }
+
+    #[test]
+    fn unknown_and_unsupported_responses_do_not_disconnect_reload_or_swallow_keys() {
+        for response in [
+            Response::Unknown,
+            Response::Err(EngineError::Unsupported),
+        ] {
+            let engine = engine();
+            *engine.shared.usable_session.lock().unwrap() = Some(Arc::new(()));
+            let received = engine.request_with(
+                Request::KeyLeftToApplication {
+                    keysym: 0xff08,
+                    mask: 0,
+                },
+                |_, _| panic!("must not reconnect on unknown/unsupported response"),
+                |_, _, _| Some(Ok(response.clone())),
+            );
+            assert!(received.is_some());
+            assert!(!engine.reload_needed());
+            assert!(!engine.shared.reconnect_required.load(Ordering::Acquire));
+            assert!(!engine.consume_failed_key());
+            assert!(engine.shared.usable_session.lock().unwrap().is_some());
+
+            // A subsequent key request still runs on the same live session.
+            let next = engine.request_with(
+                key(),
+                |_, _| panic!("must not reconnect after unknown/unsupported response"),
+                |_, _, _| {
+                    Some(Ok(Response::Key(Some(KeyProcessResult {
+                        state: ImeState::empty(),
+                        accepted: true,
+                    }))))
+                },
+            );
+            assert!(matches!(next, Some(Response::Key(Some(_)))));
+            assert!(!engine.reload_needed());
+            assert!(!engine.consume_failed_key());
+        }
     }
 }
