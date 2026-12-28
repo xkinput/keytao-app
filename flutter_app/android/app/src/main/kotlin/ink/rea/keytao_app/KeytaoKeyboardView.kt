@@ -212,6 +212,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val rows: List<List<KeySpec>>,
         val keys: List<KeyRect>,
         val categorizedSymbols: Boolean,
+        val barInset: Float,
     )
     private enum class ToolbarIcon(val glyph: String) {
         FUNCTION("\uedba"), SELECTION("\uee6d"), CLIPBOARD("\uea6f"), EMOJI("\ueaf7"),
@@ -1542,9 +1543,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             CandidateBarContent.STATUS_MESSAGE -> {
                 resetCandidateScroll()
                 if (visibleDeploymentHint == null && schemaReady && !statusMessage.isNullOrBlank()) {
-                    val dismissHeight = minOf(dp(34f), barHeight - dp(10f))
+                    val inset = barVerticalInset(barHeight)
+                    val dismissHeight = (barHeight - 2f * inset).coerceAtLeast(0f)
                     val dismissWidth = dp(40f).coerceAtMost((width - leftPadding * 2f).coerceAtLeast(0f))
-                    val dismissTop = (barHeight - dismissHeight) / 2f
+                    val dismissTop = inset
                     val dismissLeft = (width - leftPadding - dismissWidth).coerceAtLeast(leftPadding)
                     statusMessageDismissRect = RectF(
                         dismissLeft,
@@ -1589,7 +1591,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val previewGap = dp(panelGapDp).coerceAtLeast(
                     dp(KeytaoImeInteractionTuning.BACKSPACE_PREVIEW_MINIMUM_HORIZONTAL_INSET_DP),
                 )
-                val verticalInset = dp(KeytaoImeInteractionTuning.BACKSPACE_PREVIEW_VERTICAL_INSET_DP)
+                val verticalInset = barVerticalInset(barHeight)
                 if (!backspacePreviewPendingSelection) {
                     val dismissWidth = dp(40f)
                     val dismissLeft = (width - previewGap - dismissWidth).coerceAtLeast(previewGap)
@@ -1638,10 +1640,32 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    private fun barVerticalInset(barHeight: Float): Float {
+        if (!showCandidateStrip && !candidatePanelExpanded && !usesFullHeightSymbolKeyboard()) {
+            keyboardLayoutCache?.let { return it.barInset }
+        }
+        return KeytaoRowLayout.barInset(
+            barHeight = barHeight,
+            verticalGap = keyboardVerticalGap(),
+            minInset = dp(KeytaoRowLayout.MIN_BAR_INSET_DP),
+            minControlHeight = dp(KeytaoRowLayout.MIN_BAR_CONTROL_HEIGHT_DP),
+        )
+    }
+
+    private fun barControlHeight(barHeight: Float): Float =
+        (barHeight - 2f * barVerticalInset(barHeight)).coerceAtLeast(0f)
+
     private fun candidateControlSurface(hitRect: RectF): RectF {
-        val size = minOf(dp(38f), hitRect.height() * 0.85f, hitRect.width() * 0.9f)
-        val half = size / 2f
-        return RectF(hitRect.centerX() - half, hitRect.centerY() - half, hitRect.centerX() + half, hitRect.centerY() + half)
+        val controlHeight = barControlHeight(hitRect.height())
+        val controlWidth = minOf(controlHeight, hitRect.width() * 0.9f)
+        val halfWidth = controlWidth / 2f
+        val halfHeight = controlHeight / 2f
+        return RectF(
+            hitRect.centerX() - halfWidth,
+            hitRect.centerY() - halfHeight,
+            hitRect.centerX() + halfWidth,
+            hitRect.centerY() + halfHeight,
+        )
     }
 
     private fun inlineCandidateLayout(barHeight: Float, trailingSpace: Float): List<CandidateRect> {
@@ -2547,8 +2571,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return
         }
         val gap = dp(panelGapDp).coerceAtLeast(dp(4f))
-        val top = dp(7f)
-        val bottom = barHeight - dp(7f)
+        val inset = barVerticalInset(barHeight)
+        val top = inset
+        val bottom = barHeight - inset
         val buttons = menu.actions
         val buttonWidth = min(dp(48f), ((width - 2 * leftPadding) / (buttons.size + 2)).coerceAtLeast(0f))
         val maxCodeWidth = width - 2 * leftPadding - buttons.size * buttonWidth - gap / 2f
@@ -3609,7 +3634,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         item.comment?.takeIf { theme.commentBelow && theme.showComment && item.command == null && it.isNotBlank() }
 
     private fun inlineCandidateHeight(barHeight: Float, stacked: Boolean): Float =
-        minOf(dp(if (stacked) stackedCandidateHeightDp else 38f), barHeight - dp(panelGapDp * 1.8f))
+        barControlHeight(barHeight)
 
     private fun stackedCandidateTextScale(): Float {
         val availableHeight = inlineCandidateHeight(dp(config.candidateBarHeightDp), true) - dp(5f)
@@ -3690,8 +3715,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun candidateFontHeightLimitSp(): Float {
-        val verticalInset = panelGapDp * 1.8f
-        val inlineHeightPx = minOf(dp(38f), dp(config.candidateBarHeightDp - verticalInset))
+        val inlineHeightPx = barControlHeight(dp(config.candidateBarHeightDp))
             .coerceAtLeast(dp(24f))
         return inlineHeightPx / resources.displayMetrics.scaledDensity * 0.72f
     }
@@ -4540,13 +4564,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val gap = max(dp(2f), dp(6f) * compression)
         val maxRight = (width - leftPadding - logoSize - logoGap).coerceAtLeast(leftPadding)
         val rects = mutableListOf<ToolbarRect>()
-        val chipHeight = minOf(dp(34f), barHeight - dp(12f))
+        val inset = barVerticalInset(barHeight)
+        val chipHeight = (barHeight - 2f * inset).coerceAtLeast(0f)
         val chipWidths = preferredWidths.map { it * compression }
         toolbarViewportWidth = maxRight - leftPadding
         toolbarContentWidth = if (searching) toolbarViewportWidth else chipWidths.sum() + gap * gapCount
         coerceToolbarScroll()
         var x = leftPadding - toolbarScrollX
-        val top = (barHeight - chipHeight) / 2f
+        val top = inset
         val viewport = RectF(leftPadding, 0f, maxRight, barHeight)
 
         for ((index, action) in actions.withIndex()) {
@@ -4579,8 +4604,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun clipboardSuggestionToolbarLayout(barHeight: Float, leftPadding: Float): List<ToolbarRect> {
         val text = recentClipboardSuggestion ?: return emptyList()
-        val chipHeight = minOf(dp(36f), barHeight - dp(10f))
-        val top = (barHeight - chipHeight) / 2f
+        val inset = barVerticalInset(barHeight)
+        val chipHeight = (barHeight - 2f * inset).coerceAtLeast(0f)
+        val top = inset
         val gap = dp(6f)
         val backWidth = dp(40f).coerceAtMost((width - leftPadding * 2f).coerceAtLeast(0f))
         val backLeft = (width - leftPadding - backWidth).coerceAtLeast(leftPadding)
@@ -4672,8 +4698,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun functionPanelToolbarLayout(barHeight: Float, leftPadding: Float): List<ToolbarRect> {
-        val chipHeight = minOf(dp(34f), barHeight - dp(12f))
-        val top = (barHeight - chipHeight) / 2f
+        val inset = barVerticalInset(barHeight)
+        val chipHeight = (barHeight - 2f * inset).coerceAtLeast(0f)
+        val top = inset
         val backAction = ToolbarAction(
             "返回",
             KeyCommand.panel(
@@ -5945,8 +5972,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun voiceCloseRect(): RectF {
         val bar = voiceBarRect()
+        val inset = barVerticalInset(bar.height())
+        val controlHeight = (bar.height() - 2f * inset).coerceAtLeast(0f)
         val buttonWidth = min(dp(48f), bar.width())
-        return RectF(bar.right - buttonWidth, bar.top, bar.right, bar.bottom)
+        val right = (bar.right - dp(panelGapDp) * 1.5f).coerceAtLeast(bar.left + buttonWidth)
+        return RectF(right - buttonWidth, bar.top + inset, right, bar.top + inset + controlHeight)
     }
 
     private fun drawVoiceInputBar(canvas: Canvas) {
@@ -6417,7 +6447,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val availableHeight = (bottom - top).coerceAtLeast(0f)
         val nextRects = mutableListOf<KeyRect>()
         val maximumRowWidth = (width - keyboardOuterInset() * 2f).coerceAtLeast(1f)
-        val referenceUnitWidth = keyboardReferenceUnitWidth(rows, horizontalGap)
+        val categorizedSymbols = usesFullHeightSymbolKeyboard() && rows.size >= 3
+        val referenceUnitWidth = KeytaoRowLayout.referenceUnitWidth(
+            rows = rows,
+            viewWidth = width.toFloat(),
+            outerInset = keyboardOuterInset(),
+            horizontalGap = horizontalGap,
+            minUnitWidth = dp(24f),
+            defaultUnitWidth = dp(32f),
+            ignoreGaps = categorizedSymbols,
+        )
 
         fun appendRows(
             layoutRows: List<List<KeySpec>>,
@@ -6436,40 +6475,30 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     y += rowHeight + verticalGap
                     continue
                 }
-                val leadingWeight = activeLeadingSpans.sumOf { it.weight.toDouble() }.toFloat()
-                val totalWeight = (leadingWeight + rowWeight(row)).coerceAtLeast(1f)
-                val effectiveKeyCount = activeLeadingSpans.size + row.size
-                val gapWidth = horizontalGap * (effectiveKeyCount - 1).coerceAtLeast(0)
-                val rowWidth = keyboardRowWidth(
+                val placements = KeytaoRowLayout.layoutRowHorizontally(
                     row = row,
-                    rowIndex = rowIndex,
-                    rows = rows,
+                    viewWidth = width.toFloat(),
+                    maximumRowWidth = maximumRowWidth,
                     referenceUnitWidth = referenceUnitWidth,
                     horizontalGap = horizontalGap,
-                    maximumRowWidth = maximumRowWidth,
-                    effectiveKeyCount = effectiveKeyCount,
-                    effectiveWeight = totalWeight,
-                    hasActiveLeadingSpans = activeLeadingSpans.isNotEmpty(),
+                    fillWidth = keyboardRowShouldFillWidth(row, rowIndex, rows, activeLeadingSpans.isNotEmpty()),
+                    leadingSpanWeights = activeLeadingSpans.map { it.weight },
+                    ignoreGaps = categorizedSymbols,
                 )
-                val unitWidth = ((rowWidth - gapWidth) / totalWeight).coerceAtLeast(1f)
-                var x = (width - rowWidth) / 2f
-                for (span in activeLeadingSpans) {
-                    x += unitWidth * span.weight + horizontalGap
-                }
                 val nextLeadingSpans = mutableListOf<ActiveRowSpan>()
                 var acceptingLeadingSpan = true
-                for (key in row) {
-                    val keyWidth = unitWidth * key.weight
+                for (index in row.indices) {
+                    val key = row[index]
+                    val placement = placements[index]
                     val spanRows = keyRowSpan(key)
                     val keyHeight = rowHeight * spanRows + verticalGap * (spanRows - 1)
-                    val rect = RectF(x, y, x + keyWidth, y + keyHeight)
+                    val rect = RectF(placement.left, y, placement.right, y + keyHeight)
                     nextRects.add(KeyRect(key, rect, sticky = sticky))
                     if (acceptingLeadingSpan && spanRows > 1) {
-                        nextLeadingSpans.add(ActiveRowSpan(key.weight, spanRows - 1))
+                        nextLeadingSpans.add(ActiveRowSpan(KeytaoRowLayout.slotWeight(key, categorizedSymbols), spanRows - 1))
                     } else {
                         acceptingLeadingSpan = false
                     }
-                    x = rect.right + horizontalGap
                 }
                 activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
                 activeLeadingSpans.addAll(nextLeadingSpans)
@@ -6478,8 +6507,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return y
         }
 
-        val categorizedSymbols = usesFullHeightSymbolKeyboard() && rows.size >= 3
+        val resolvedBarInset: Float
         if (categorizedSymbols) {
+            resolvedBarInset = KeytaoRowLayout.barInset(
+                barHeight = dp(config.candidateBarHeightDp),
+                verticalGap = verticalGapFloor,
+                minInset = dp(KeytaoRowLayout.MIN_BAR_INSET_DP),
+                minControlHeight = dp(KeytaoRowLayout.MIN_BAR_CONTROL_HEIGHT_DP),
+            )
             val targetVisibleRows = min(5, rowCount)
             val rowHeight = min(
                 ((availableHeight - verticalGapFloor * (targetVisibleRows + 1)) / targetVisibleRows)
@@ -6541,23 +6576,27 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             appendRows(bodyRows, 1, keyboardScrollViewportTop - keyboardVisualScrollY(), rowHeight, verticalGap, sticky = false)
             appendRows(footerRow, rows.lastIndex, footerTop, rowHeight, verticalGap, sticky = true)
         } else {
-            val rowGapFloor = if (emojiSearchQuery != null) {
-                min(verticalGapFloor, availableHeight / (rowCount + 1))
-            } else verticalGapFloor
-            val naturalRowHeight = ((availableHeight - rowGapFloor * (rowCount + 1)) / rowCount)
-                .coerceAtLeast(if (emojiSearchQuery != null) 0f else dp(36f))
-            val rowHeight = min(naturalRowHeight, keyboardMaxKeyHeight())
-            val verticalGap = ((availableHeight - rowHeight * rowCount) / (rowCount + 1)).coerceAtLeast(rowGapFloor)
-            val startY = top + verticalGap
+            val metrics = KeytaoRowLayout.computeRowStack(
+                availableHeight = availableHeight,
+                rowCount = rowCount,
+                barHeight = dp(config.candidateBarHeightDp),
+                verticalGap = verticalGapFloor,
+                minKeyHeight = dp(KeytaoRowLayout.MIN_KEY_HEIGHT_DP),
+                minShrunkGap = dp(KeytaoRowLayout.MIN_SHRUNK_GAP_DP),
+                minBarInset = dp(KeytaoRowLayout.MIN_BAR_INSET_DP),
+                minBarControlHeight = dp(KeytaoRowLayout.MIN_BAR_CONTROL_HEIGHT_DP),
+            )
+            resolvedBarInset = metrics.barInset
+            val startY = top + metrics.startOffset
             keyboardScrollY = 0f
             keyboardScrollContentHeight = availableHeight
             keyboardScrollViewportHeight = availableHeight
             keyboardScrollViewportTop = top
             keyboardScrollViewportBottom = bottom
-            appendRows(rows, 0, startY, rowHeight, verticalGap, sticky = false)
+            appendRows(rows, 0, startY, metrics.rowHeight, metrics.rowGap, sticky = false)
         }
 
-        keyboardLayoutCache = KeyboardLayoutCache(signature, rows, nextRects, categorizedSymbols)
+        keyboardLayoutCache = KeyboardLayoutCache(signature, rows, nextRects, categorizedSymbols, resolvedBarInset)
         return nextRects
     }
 
@@ -8798,22 +8837,39 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return KeytaoImeInteractionTuning.backspaceProfile(DeleteSpeed.fromSetting(config.deleteSpeed))
     }
 
-    private fun findKey(x: Float, y: Float): KeyRect? {
-        return keyHitLayout.firstOrNull { key ->
-            val insideVisibleScrollArea = key.sticky ||
-                !usesCategorizedSymbolKeyboard() ||
-                (y >= keyboardScrollViewportTop && y < keyboardScrollViewportBottom)
-            insideVisibleScrollArea && key.rect.contains(x, y)
-        }
-    }
+    private fun findKey(x: Float, y: Float): KeyRect? = findKeyIndex(x, y)?.let { keyHitLayout.items.getOrNull(it) }
 
     private fun findKeyIndex(x: Float, y: Float): Int? {
-        return keyHitLayout.firstIndexOrNull { key ->
+        val exact = keyHitLayout.firstIndexOrNull { key ->
             val insideVisibleScrollArea = key.sticky ||
                 !usesCategorizedSymbolKeyboard() ||
                 (y >= keyboardScrollViewportTop && y < keyboardScrollViewportBottom)
             insideVisibleScrollArea && key.rect.contains(x, y)
         }
+        if (exact != null) return exact
+        if (usesCategorizedSymbolKeyboard() || y < keyboardTop() || y >= keyboardBottom()) return null
+        val items = keyHitLayout.items
+        var bestIndex = -1
+        var bestDistanceSq = Float.POSITIVE_INFINITY
+        for (index in items.indices) {
+            val rect = items[index].rect
+            val dx = when {
+                x < rect.left -> rect.left - x
+                x > rect.right -> x - rect.right
+                else -> 0f
+            }
+            val dy = when {
+                y < rect.top -> rect.top - y
+                y > rect.bottom -> y - rect.bottom
+                else -> 0f
+            }
+            val distSq = dx * dx + dy * dy
+            if (distSq < bestDistanceSq) {
+                bestDistanceSq = distSq
+                bestIndex = index
+            }
+        }
+        return bestIndex.takeIf { it >= 0 }
     }
 
     private fun findCandidate(x: Float, y: Float): CandidateRect? {
@@ -8974,10 +9030,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return dp(config.maxKeyHeightDp * config.keyboardHeightScaleFactor)
     }
 
-    private fun rowWeight(row: List<KeySpec>): Float {
-        return row.sumOf { it.weight.toDouble() }.toFloat().coerceAtLeast(1f)
-    }
-
     private fun keyRowSpan(key: KeySpec): Int {
         return key.rowSpan.coerceIn(1, 8)
     }
@@ -8991,50 +9043,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun keyboardOuterInset(): Float {
         return dp(config.outerInsetDp)
-    }
-
-    private fun keyboardReferenceUnitWidth(rows: List<List<KeySpec>>, horizontalGap: Float): Float {
-        var activeLeadingSpans = mutableListOf<ActiveRowSpan>()
-        var referenceKeyCount = 0
-        var referenceWeight = 1f
-        for (row in rows) {
-            val effectiveKeyCount = activeLeadingSpans.size + row.size
-            val effectiveWeight = (
-                activeLeadingSpans.sumOf { it.weight.toDouble() }.toFloat() + rowWeight(row)
-            ).coerceAtLeast(1f)
-            if (effectiveKeyCount > referenceKeyCount ||
-                (effectiveKeyCount == referenceKeyCount && effectiveWeight > referenceWeight)
-            ) {
-                referenceKeyCount = effectiveKeyCount
-                referenceWeight = effectiveWeight
-            }
-            val nextLeadingSpans = row.takeWhile { keyRowSpan(it) > 1 }
-                .map { ActiveRowSpan(it.weight, keyRowSpan(it) - 1) }
-            activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-            activeLeadingSpans.addAll(nextLeadingSpans)
-        }
-        if (referenceKeyCount <= 0) return dp(32f)
-        val gapWidth = horizontalGap * (referenceKeyCount - 1).coerceAtLeast(0)
-        val availableWidth = (width - keyboardOuterInset() * 2f - gapWidth).coerceAtLeast(1f)
-        return (availableWidth / referenceWeight).coerceAtLeast(dp(24f))
-    }
-
-    private fun keyboardRowWidth(
-        row: List<KeySpec>,
-        rowIndex: Int,
-        rows: List<List<KeySpec>>,
-        referenceUnitWidth: Float,
-        horizontalGap: Float,
-        maximumRowWidth: Float,
-        effectiveKeyCount: Int,
-        effectiveWeight: Float,
-        hasActiveLeadingSpans: Boolean = false,
-    ): Float {
-        if (keyboardRowShouldFillWidth(row, rowIndex, rows, hasActiveLeadingSpans)) {
-            return maximumRowWidth
-        }
-        val gapWidth = horizontalGap * (effectiveKeyCount - 1).coerceAtLeast(0)
-        return (referenceUnitWidth * effectiveWeight + gapWidth).coerceAtMost(maximumRowWidth)
     }
 
     private fun keyboardRowShouldFillWidth(

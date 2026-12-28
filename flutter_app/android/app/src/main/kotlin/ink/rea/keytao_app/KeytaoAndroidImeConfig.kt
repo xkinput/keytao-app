@@ -135,6 +135,8 @@ data class KeySpec(
     val asciiValue: String? = null,
     val rimeValue: String? = null,
     val weight: Float = 1f,
+    val gapLeft: Float = 0f,
+    val gapRight: Float = 0f,
     val style: String? = null,
     val group: String? = null,
     val hint: String? = null,
@@ -158,7 +160,10 @@ data class KeySpec(
     val stackItemHeightDp: Float? = null,
     // The authored JSON row index, for keyRows; synthetic rows keep null.
     val row: Int? = null,
-)
+) {
+    val slotWeight: Float
+        get() = gapLeft + weight + gapRight
+}
 
 enum class HintAlign { LEFT, CENTER, RIGHT }
 
@@ -266,7 +271,9 @@ data class KeytaoAndroidImeConfig(
 
     fun emojiSearchHeightDp(): Float {
         val rowCount = rows.size + 1 + if (numberRowEnabled && numberRowMode != "hidden" && rows.isNotEmpty()) 1 else 0
-        return maxOf(effectiveKeyboardHeightDp, rowCount * 36f + (rowCount + 1) * verticalGapDp)
+        val inset = KeytaoRowLayout.barInset(candidateBarHeightDp.toFloat(), verticalGapDp)
+        val start = (verticalGapDp - inset).coerceAtLeast(0f)
+        return maxOf(effectiveKeyboardHeightDp, rowCount * 36f + rowCount * verticalGapDp + start)
     }
 
     fun rowsForLayer(layer: String, english: Boolean = false): List<List<KeySpec>> {
@@ -328,7 +335,7 @@ data class KeytaoAndroidImeConfig(
         val keyboardHeight = maxOf((totalHeight - candidateBarHeightDp).toFloat(), minimumKeyboardHeight)
         return copy(
             keyboardHeightDp = (keyboardHeight / numberRowHeightFactor).roundToInt().coerceAtLeast(160),
-            verticalGapDp = minOf(verticalGapDp, (keyboardHeight - minimumKeyboardHeight) / (rowCount + 1)),
+            verticalGapDp = minOf(verticalGapDp, (keyboardHeight - minimumKeyboardHeight) / rowCount),
         )
     }
 
@@ -351,7 +358,7 @@ data class KeytaoAndroidImeConfig(
         return copy(
             keyboardHeightDp = (keyboardHeightDp * scale).roundToInt(),
             candidateBarHeightDp = toolbar,
-            verticalGapDp = minOf(verticalGapDp * scale, (targetKeyboardHeight - minimumKeyboardHeight) / (rowCount + 1)),
+            verticalGapDp = minOf(verticalGapDp * scale, (targetKeyboardHeight - minimumKeyboardHeight) / rowCount),
             maxKeyHeightDp = maxOf(36f / keyboardHeightScaleFactor, maxKeyHeightDp * scale),
         )
     }
@@ -1385,6 +1392,13 @@ data class KeytaoAndroidImeConfig(
             }
         }
 
+        private fun parseKeyGap(json: JSONObject, name: String): Float {
+            val number = json.opt(name) as? Number ?: return 0f
+            val value = number.toDouble()
+            if (!value.isFinite()) return 0f
+            return value.toFloat().coerceIn(0f, 3f)
+        }
+
         private fun parseKey(json: JSONObject, row: Int): KeySpec {
             val label = json.optString("label", "")
             val value = json.optString("value", label)
@@ -1395,6 +1409,8 @@ data class KeytaoAndroidImeConfig(
                 asciiValue = json.optString("asciiValue").takeIf { it.isNotBlank() },
                 rimeValue = json.optString("rimeValue").takeIf { it.isNotBlank() },
                 weight = json.optDouble("weight", 1.0).toFloat().coerceIn(0.25f, 8f),
+                gapLeft = parseKeyGap(json, "gapLeft"),
+                gapRight = parseKeyGap(json, "gapRight"),
                 style = json.optString("style").takeIf { it.isNotBlank() },
                 group = json.optString("group").takeIf { it.isNotBlank() },
                 hint = json.optString("hint").takeIf { it.isNotBlank() },
