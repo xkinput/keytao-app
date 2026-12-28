@@ -58,23 +58,33 @@ TextStyle editIconStyle(TextStyle base) => base.copyWith(
       _ => null,
     };
 
-/// Whether an action type performs a command rather than typing literal text.
-bool isNonTypingKeyAction(String? actionType) =>
-    actionType != null &&
-    actionType.isNotEmpty &&
-    !const {'input', 'directInput', 'rimeInput'}.contains(actionType);
+String _stripVariationSelectors(String text) =>
+    text.trim().replaceAll('\uFE0E', '').replaceAll('\uFE0F', '');
 
-/// Maps keyboard icon signs (`⌫ ↵ ↩ ⏎ ⇧ ⇪ 🌐 ▾ ⌄ ⌃ × ↻ →`, with optional
-/// variation selectors) to their Tabler icon in `AppIcons` when [isIconContext]
-/// is true. Returns null for typed text or any other string.
-IconData? keyIconForSign(
+/// Resolves [text] on [key] to its `AppIcons` glyph, or null when it must
+/// stay text.
+///
+/// Unified rule for the four edit signs (`☑ ❐ ✂ ▣`, plus cut look-alikes
+/// `✁ ✄`) and the signs of Section H (`⌫ ↵ ↩ ⏎ ⇧ ⇪ 🌐 ▾ ⌄ ⌃ × ↻ →`),
+/// compared without variation selectors (U+FE0E / U+FE0F):
+/// (a) if any command on [key] (tap, long press, swipes, alternates, and their
+///     English variants) types exactly [text] (types `input`, `directInput`,
+///     `rimeInput`, or an implicit tap/alternate character), return null so it
+///     stays text wherever it stands on [key];
+/// (b) otherwise return the icon only when [key] has a command that types
+///     nothing.
+IconData? iconForKeySign(
+  Map<String, dynamic> key,
   String? text, {
-  required bool isIconContext,
   bool filled = false,
 }) {
-  if (!isIconContext || text == null || text.isEmpty) return null;
-  final stripped = text.trim().replaceAll('\uFE0E', '').replaceAll('\uFE0F', '');
-  return switch (stripped) {
+  if (text == null || text.isEmpty) return null;
+  final stripped = _stripVariationSelectors(text);
+  final candidate = switch (stripped) {
+    '\u2611' => AppIcons.selectAll,
+    '\u2750' => AppIcons.editCopy,
+    '\u2702' || '\u2701' || '\u2704' => AppIcons.scissors,
+    '\u25A3' => AppIcons.clipboardHint,
     '⌫' => filled ? AppIcons.backspaceFilled : AppIcons.backspace,
     '↵' || '↩' || '⏎' => AppIcons.cornerDownLeft,
     '⇧' => filled ? AppIcons.arrowBigUpFilled : AppIcons.arrowBigUp,
@@ -87,29 +97,74 @@ IconData? keyIconForSign(
     '→' => AppIcons.arrowRight,
     _ => null,
   };
-}
+  if (candidate == null) return null;
 
-/// Resolves a key hint or slot sign to a `KeyTaoIcons` icon when it represents
-/// an edit or system action icon (rather than a typed character like `×` or `→`).
-IconData? hintIconForSign(String? text, {bool hasNonTypingGesture = false}) {
-  if (text == null || text.isEmpty) return null;
-  final editGlyph = editIconGlyphFor(text);
-  if (editGlyph != null) {
-    return switch (editGlyph) {
-      '\u2611' => AppIcons.selectAll,
-      '\u2750' => AppIcons.editCopy,
-      '\u2702' => AppIcons.scissors,
-      '\u25A3' => AppIcons.clipboardHint,
-      _ => null,
-    };
+  var hasNonTyping = false;
+  bool matchesText(Object? raw) =>
+      raw is String &&
+      raw.isNotEmpty &&
+      _stripVariationSelectors(raw) == stripped;
+
+  bool inspectCommand(Object? raw) {
+    if (raw is! Map) return false;
+    final type = (raw['type'] as String?)?.trim();
+    if (type == null || type.isEmpty) return false;
+    if (const {'input', 'directInput', 'rimeInput'}.contains(type)) {
+      return matchesText(raw['value']) || matchesText(raw['fallbackValue']);
+    }
+    hasNonTyping = true;
+    return false;
   }
-  final stripped = text.trim().replaceAll('\uFE0E', '').replaceAll('\uFE0F', '');
-  if (stripped == '×' || stripped == '→') {
-    return hasNonTypingGesture
-        ? keyIconForSign(stripped, isIconContext: true)
-        : null;
+
+  for (final field in const [
+    'action',
+    'asciiAction',
+    'longPress',
+    'asciiLongPress',
+    'swipeUp',
+    'swipeDown',
+    'swipeLeft',
+    'swipeRight',
+    'asciiSwipeUp',
+    'asciiSwipeDown',
+    'asciiSwipeLeft',
+    'asciiSwipeRight',
+  ]) {
+    if (inspectCommand(key[field])) return null;
   }
-  return keyIconForSign(stripped, isIconContext: true);
+
+  if (key['action'] is! Map) {
+    final tapValue = (key['value'] as String?)?.isNotEmpty == true
+        ? key['value']
+        : key['label'];
+    if (matchesText(tapValue) || matchesText(key['rimeValue'])) return null;
+    if (key['asciiAction'] is! Map) {
+      final asciiTapValue = (key['asciiValue'] as String?)?.isNotEmpty == true
+          ? key['asciiValue']
+          : key['asciiLabel'];
+      if (matchesText(asciiTapValue)) return null;
+    }
+  }
+
+  for (final field in const ['alternates', 'asciiAlternates']) {
+    final list = key[field];
+    if (list is! List) continue;
+    for (final item in list) {
+      if (item is! Map) continue;
+      if (item['action'] is Map) {
+        if (inspectCommand(item['action'])) return null;
+      } else {
+        final altValue = (item['value'] as String?)?.isNotEmpty == true
+            ? item['value']
+            : item['label'];
+        if (matchesText(altValue) || matchesText(item['rimeValue'])) {
+          return null;
+        }
+      }
+    }
+  }
+
+  return hasNonTyping ? candidate : null;
 }
 
 /// Default Tabler icon for an unlabelled non-typing toolbar action.
@@ -622,21 +677,75 @@ class MobileKeyboardPreview extends StatelessWidget {
   static final _layoutCache = Expando<Map<String, dynamic>>();
   static final _overrideLayoutCache = <String, Map<String, dynamic>>{};
 
+  static const _bundledEditActions = <String, String>{
+    'a': 'selectAll',
+    'x': 'cut',
+    'c': 'copy',
+    'v': 'paste',
+  };
+
   static final _bundledRows = <List<_PreviewKey>>[
     for (final (index, (labels, hints)) in _letterRows.indexed)
       [
-        if (index == 2) const _PreviewKey('⇧', action: 'shift', weight: 1.3),
-        for (final (index, label) in labels.split('').indexed)
-          _PreviewKey(label, hint: hints[index]),
         if (index == 2)
-          const _PreviewKey('⌫', action: 'backspace', weight: 1.3),
+          const _PreviewKey(
+            '⇧',
+            action: 'shift',
+            weight: 1.3,
+            raw: {'label': '⇧', 'action': {'type': 'shift'}},
+          ),
+        for (final (index, label) in labels.split('').indexed)
+          _PreviewKey(
+            label,
+            hint: hints[index],
+            raw: {
+              'label': label,
+              'value': label,
+              'hint': hints[index],
+              if (_bundledEditActions[label] case final verb?)
+                'longPress': {'type': 'edit', 'value': verb},
+            },
+          ),
+        if (index == 2)
+          const _PreviewKey(
+            '⌫',
+            action: 'backspace',
+            weight: 1.3,
+            raw: {'label': '⌫', 'action': {'type': 'backspace'}},
+          ),
       ],
     const [
-      _PreviewKey('123', action: 'keyboardMode', weight: 1.15),
-      _PreviewKey('，', asciiLabel: ',', hint: '!'),
-      _PreviewKey('空格', action: 'space', weight: 4.2),
-      _PreviewKey('。', asciiLabel: '.', hint: '?'),
-      _PreviewKey('换行', asciiLabel: 'Return', action: 'enter', weight: 1.3),
+      _PreviewKey(
+        '123',
+        action: 'keyboardMode',
+        weight: 1.15,
+        raw: {'label': '123', 'action': {'type': 'keyboardMode'}},
+      ),
+      _PreviewKey(
+        '，',
+        asciiLabel: ',',
+        hint: '!',
+        raw: {'label': '，', 'asciiLabel': ',', 'hint': '!'},
+      ),
+      _PreviewKey(
+        '空格',
+        action: 'space',
+        weight: 4.2,
+        raw: {'label': '空格', 'action': {'type': 'space'}},
+      ),
+      _PreviewKey(
+        '。',
+        asciiLabel: '.',
+        hint: '?',
+        raw: {'label': '。', 'asciiLabel': '.', 'hint': '?'},
+      ),
+      _PreviewKey(
+        '换行',
+        asciiLabel: 'Return',
+        action: 'enter',
+        weight: 1.3,
+        raw: {'label': '换行', 'asciiLabel': 'Return', 'action': {'type': 'enter'}},
+      ),
     ],
   ];
 
@@ -1223,17 +1332,11 @@ class MobileKeyboardPreview extends StatelessWidget {
           ? (spec.asciiAction ?? spec.action)
           : spec.action;
       final bubbleRawLabel = labelOf(spec);
-      final bubbleEditGlyph = editIconGlyphFor(
+      final bubbleSignIcon = iconForKeySign(
+        spec.raw,
         bubbleRawLabel,
-        isEditContext: bubbleAction == 'edit',
+        filled: spec.icon == 'filled' || (bubbleAction == 'shift' && shifted),
       );
-      final bubbleSignIcon = bubbleEditGlyph != null
-          ? null
-          : keyIconForSign(
-              bubbleRawLabel,
-              isIconContext: isNonTypingKeyAction(bubbleAction),
-              filled: spec.icon == 'filled' || (bubbleAction == 'shift' && shifted),
-            );
       final bubbleFontSize = number(
         'fontSize',
         28 * _metric(style, 'fontScale'),
@@ -1271,11 +1374,9 @@ class MobileKeyboardPreview extends StatelessWidget {
           child: bubbleSignIcon != null
               ? Icon(bubbleSignIcon, size: bubbleFontSize, color: bubbleColor)
               : Text(
-                  bubbleEditGlyph ?? bubbleRawLabel,
+                  bubbleRawLabel,
                   textScaler: TextScaler.noScaling,
-                  style: bubbleEditGlyph != null
-                      ? editIconStyle(bubbleTextStyle)
-                      : bubbleTextStyle,
+                  style: bubbleTextStyle,
                 ),
         ),
       );
@@ -1319,18 +1420,14 @@ class MobileKeyboardPreview extends StatelessWidget {
           action == 'shift' &&
           (shifted || path == 'mobile.keyboard.keyStates.shiftOn.background');
       final filledIcon = spec.icon == 'filled' || shiftOn;
-      final signIcon = keyIconForSign(
-        label,
-        isIconContext: isNonTypingKeyAction(action),
-        filled: filledIcon,
-      );
+      final signIcon = iconForKeySign(spec.raw, label, filled: filledIcon);
       final icon = switch ((action, spec.icon)) {
         ('enter', 'label') when signIcon == null => null,
         ('enter', _)
             when signIcon != null ||
                 keyboard['enterIcon'] == true &&
                     const {'换行', 'Return'}.contains(label) =>
-          AppIcons.cornerDownLeft,
+          signIcon ?? AppIcons.cornerDownLeft,
         ('backspace', 'label') || ('shift', 'label') when signIcon == null =>
           null,
         ('backspace', 'filled') => AppIcons.backspaceFilled,
@@ -1341,11 +1438,9 @@ class MobileKeyboardPreview extends StatelessWidget {
                     ? AppIcons.arrowBigUpLinesFilled
                     : AppIcons.arrowBigUpLines)
               : (filledIcon ? AppIcons.arrowBigUpFilled : AppIcons.arrowBigUp),
-        ('keyboardPicker', _) || ('nextInputMethod', _)
-            when label.isEmpty || signIcon != null =>
+        ('keyboardPicker', _) || ('nextInputMethod', _) when label.isEmpty =>
           AppIcons.world,
-        ('dismissKeyboard', _) when label.isEmpty || signIcon != null =>
-          AppIcons.chevronDown,
+        ('dismissKeyboard', _) when label.isEmpty => AppIcons.chevronDown,
         ('mode', _) when shiftedLabel.isEmpty => switch (actionValue) {
           'chinese' => AppIcons.alphabetChinese,
           'english' => AppIcons.alphabetLatin,
@@ -1469,21 +1564,7 @@ class MobileKeyboardPreview extends StatelessWidget {
                 final label =
                     ((asciiMode ? item['asciiLabel'] : null) ?? item['label'])
                         as String;
-                final itemAction =
-                    ((asciiMode ? item['asciiAction'] : null) ??
-                            item['action'])
-                        as Map<String, dynamic>?;
-                final itemActionType = itemAction?['type'] as String?;
-                final itemEditGlyph = editIconGlyphFor(
-                  label,
-                  isEditContext: itemActionType == 'edit',
-                );
-                final itemSignIcon = itemEditGlyph != null
-                    ? null
-                    : keyIconForSign(
-                        label,
-                        isIconContext: isNonTypingKeyAction(itemActionType),
-                      );
+                final itemSignIcon = iconForKeySign(item, label);
                 final itemStyle = textStyle(
                   15 * fontScale,
                   foreground,
@@ -1491,13 +1572,15 @@ class MobileKeyboardPreview extends StatelessWidget {
                 );
                 return Center(
                   child: itemSignIcon != null
-                      ? Icon(itemSignIcon, size: 15 * fontScale, color: foreground)
+                      ? Icon(
+                          itemSignIcon,
+                          size: 15 * fontScale,
+                          color: foreground,
+                        )
                       : Text(
-                          itemEditGlyph ?? label,
+                          label,
                           textScaler: TextScaler.noScaling,
-                          style: itemEditGlyph != null
-                              ? editIconStyle(itemStyle)
-                              : itemStyle,
+                          style: itemStyle,
                         ),
                 );
               },
@@ -1541,10 +1624,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       final hintHighlighted =
           field == 'hintForeground' || field == 'hintFontScale';
       Widget placeHint(String text, String align, {required bool top}) {
-        final hintIcon = hintIconForSign(
-          text,
-          hasNonTypingGesture: spec.hasNonTypingGesture,
-        );
+        final hintIcon = iconForKeySign(spec.raw, text);
         final hintSize = 10 * _metric(style, 'hintFontScale');
         final hintFg = text.characters.length == 1 ? swipeHintColor : hintColor;
         final baseStyle = textStyle(
@@ -1589,31 +1669,16 @@ class MobileKeyboardPreview extends StatelessWidget {
         );
       }
 
-      Widget styledKeyText(
-        String text,
-        TextStyle baseStyle, {
-        required bool isEditContext,
-        bool isSlot = false,
-      }) {
-        if (isSlot) {
-          final slotIcon = hintIconForSign(
-            text,
-            hasNonTypingGesture: spec.hasNonTypingGesture,
+      Widget styledKeyText(String text, TextStyle baseStyle) {
+        final textIcon = iconForKeySign(spec.raw, text, filled: filledIcon);
+        if (textIcon != null) {
+          return Text(
+            String.fromCharCode(textIcon.codePoint),
+            textScaler: TextScaler.noScaling,
+            style: editIconStyle(baseStyle),
           );
-          if (slotIcon != null) {
-            return Text(
-              String.fromCharCode(slotIcon.codePoint),
-              textScaler: TextScaler.noScaling,
-              style: editIconStyle(baseStyle),
-            );
-          }
         }
-        final glyph = editIconGlyphFor(text, isEditContext: isEditContext);
-        return Text(
-          glyph ?? text,
-          textScaler: TextScaler.noScaling,
-          style: glyph != null ? editIconStyle(baseStyle) : baseStyle,
-        );
+        return Text(text, textScaler: TextScaler.noScaling, style: baseStyle);
       }
 
       Widget buildBody(Color foreground, _PressFrame? frame) {
@@ -1642,7 +1707,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                                 foreground,
                                 _weight(style['fontWeight']),
                               ),
-                              isEditContext: action == 'edit',
                             ),
                           ),
                         ),
@@ -1708,8 +1772,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                               child: styledKeyText(
                                 slots.topLeft!,
                                 textStyle(8.5, hintColor, FontWeight.w500),
-                                isEditContext: true,
-                                isSlot: true,
                               ),
                             ),
                           ),
@@ -1721,8 +1783,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                                 child: styledKeyText(
                                   slots.topCenter!,
                                   textStyle(8.5, hintColor, FontWeight.w500),
-                                  isEditContext: true,
-                                  isSlot: true,
                                 ),
                               ),
                             ),
@@ -1734,8 +1794,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                               child: styledKeyText(
                                 slots.topRight!,
                                 textStyle(8.5, hintColor, FontWeight.w500),
-                                isEditContext: true,
-                                isSlot: true,
                               ),
                             ),
                           ),
@@ -1755,7 +1813,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                                   foreground,
                                   _weight(style['fontWeight']),
                                 ),
-                                isEditContext: action == 'edit',
                               )
                             : drawIcon(20 * fontScale, foreground),
                       ),
@@ -1771,8 +1828,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                         child: styledKeyText(
                           slots.bottomLines.first,
                           textStyle(8.5, hintColor, FontWeight.w400),
-                          isEditContext: true,
-                          isSlot: true,
                         ),
                       ),
                     ),
@@ -1802,7 +1857,6 @@ class MobileKeyboardPreview extends StatelessWidget {
                                     foreground,
                                     _weight(style['fontWeight']),
                                   ),
-                                  isEditContext: action == 'edit',
                                 ),
                                 legend,
                               ),
@@ -1867,13 +1921,11 @@ class MobileKeyboardPreview extends StatelessWidget {
                 path == backgroundTarget ||
             isPlainSample && path == 'common.cornerRadius',
       );
-      final fxEditGlyph = editIconGlyphFor(
-        label,
-        isEditContext: action == 'edit',
-      );
-      final fxGlyph = fxEditGlyph ??
-          (icon != null ? String.fromCharCode(icon.codePoint) : label);
-      final fxIsIconFont = fxEditGlyph != null || icon != null;
+      final fxIcon = icon ?? iconForKeySign(spec.raw, label, filled: filledIcon);
+      final fxGlyph = fxIcon != null
+          ? String.fromCharCode(fxIcon.codePoint)
+          : label;
+      final fxIsIconFont = fxIcon != null;
       return wrapInteractiveKey(
         (touchPressed, [frame]) {
           final swap = frame?.swapFill ?? false;
@@ -3310,9 +3362,9 @@ class MobileKeyboardPreview extends StatelessWidget {
                       actionType,
                       actionValue,
                     );
-                    final signIcon = keyIconForSign(
+                    final signIcon = iconForKeySign(
+                      Map<String, dynamic>.from(entry),
                       label,
-                      isIconContext: isNonTypingKeyAction(actionType),
                     );
                     if (label.isEmpty && actionIcon != null) {
                       addIcon(actionIcon.icon, actionIcon.label);
@@ -3848,7 +3900,7 @@ class _PreviewKey {
     this.asciiActionValue,
     this.icon,
     this.hasLongPressBinding = false,
-    this.hasNonTypingGesture = false,
+    this.raw = const {},
     this.weight = 1,
     this.gapLeft = 0,
     this.gapRight = 0,
@@ -3862,8 +3914,6 @@ class _PreviewKey {
   });
 
   factory _PreviewKey.fromJson(Map<String, dynamic> key) {
-    bool isCmdNonTyping(Object? raw) =>
-        raw is Map && isNonTypingKeyAction(raw['type'] as String?);
     return _PreviewKey(
       (key['label'] as String?) ?? '',
       value: key['value'] as String?,
@@ -3891,15 +3941,7 @@ class _PreviewKey {
           (key['hint'] as String?)?.isNotEmpty == true ||
           (key['alternates'] as List?)?.isNotEmpty == true ||
           (key['asciiAlternates'] as List?)?.isNotEmpty == true,
-      hasNonTypingGesture:
-          isCmdNonTyping(key['longPress']) ||
-          isCmdNonTyping(key['asciiLongPress']) ||
-          isCmdNonTyping(key['swipeUp']) ||
-          isCmdNonTyping(key['swipeDown']) ||
-          isCmdNonTyping(key['swipeLeft']) ||
-          isCmdNonTyping(key['swipeRight']) ||
-          isCmdNonTyping(key['action']) ||
-          isCmdNonTyping(key['asciiAction']),
+      raw: key,
       weight: math.max(0.25, (key['weight'] as num?)?.toDouble() ?? 1),
       gapLeft: _parseGap(key['gapLeft']),
       gapRight: _parseGap(key['gapRight']),
@@ -3936,7 +3978,7 @@ class _PreviewKey {
   final String? asciiActionValue;
   final String? icon;
   final bool hasLongPressBinding;
-  final bool hasNonTypingGesture;
+  final Map<String, dynamic> raw;
   final double weight;
   final double gapLeft;
   final double gapRight;

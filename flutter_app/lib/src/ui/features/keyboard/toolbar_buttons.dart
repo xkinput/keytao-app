@@ -4,11 +4,7 @@ import 'package:flutter/widgets.dart' show IconData;
 
 import '../../app_icons.dart';
 import '../../mobile_keyboard_preview.dart'
-    show
-        isNonTypingKeyAction,
-        keyIconForSign,
-        toolbarActionIconFor,
-        toolbarEditIconFor;
+    show iconForKeySign, toolbarActionIconFor, toolbarEditIconFor;
 import 'key_commands.dart';
 
 typedef ToolbarButton = Map<String, dynamic>;
@@ -186,10 +182,7 @@ IconData? toolbarIcon(ToolbarButton button) {
   final actionType = action?['type'] as String?;
   final actionValue = action?['value'] as String?;
   if (label.isNotEmpty) {
-    final signIcon = keyIconForSign(
-      label,
-      isIconContext: isNonTypingKeyAction(actionType),
-    );
+    final signIcon = iconForKeySign(button, label);
     return signIcon ?? AppIcons.typography;
   }
   if (keepsBuiltIn(button)) {

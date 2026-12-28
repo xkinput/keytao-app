@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/features/keyboard/toolbar_buttons.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -945,10 +946,11 @@ void main() {
                         'bottomHint': '\u2701',
                         'longPress': {'type': 'edit', 'value': 'cut'},
                       },
-                      // Slots across topLeft, topCenter, topRight, bottomCenter.
+                      // Slots across topLeft, topCenter, topRight, bottomCenter on a key with a non-typing command.
                       {
                         'label': 's',
                         'value': 's',
+                        'longPress': {'type': 'edit', 'value': 'selectAll'},
                         'slots': {
                           'topLeft': '\u2611\uFE0F',
                           'topCenter': '\u2704',
@@ -983,16 +985,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Press bubble of edit-action key draws normalized U+2702 in KeyTaoIcons (no fallback).
-      final bubbleText = tester.widget<Text>(
+      // Press bubble of edit-action key draws AppIcons.scissors in KeyTaoIcons.
+      expect(
         find.descendant(
           of: find.byKey(const ValueKey('keyboard-preview-bubble')),
-          matching: find.byType(Text),
+          matching: find.byIcon(AppIcons.scissors),
         ),
+        findsOneWidget,
       );
-      expect(bubbleText.data, '\u2702');
-      expect(bubbleText.style?.fontFamily, 'KeyTaoIcons');
-      expect(bubbleText.style?.fontFamilyFallback, isEmpty);
 
       // Key 'x' hints (✂️ with VS16 and look-alike ✁) both draw as normalized U+2702 in KeyTaoIcons.
       final xTexts = tester
@@ -1043,7 +1043,7 @@ void main() {
       expect(find.byIcon(AppIcons.clipboardText), findsOneWidget);
       expect(find.byIcon(const IconData(0x2611, fontFamily: 'KeyTaoIcons')), findsOneWidget);
       expect(find.byIcon(const IconData(0x2750, fontFamily: 'KeyTaoIcons')), findsOneWidget);
-      expect(find.byIcon(const IconData(0x2702, fontFamily: 'KeyTaoIcons')), findsOneWidget);
+      expect(find.byIcon(const IconData(0x2702, fontFamily: 'KeyTaoIcons')), findsNWidgets(3)); // toolbar + key + bubble
       expect(find.text('撤'), findsOneWidget);
       expect(find.text('向后删'), findsOneWidget);
     },
@@ -1055,27 +1055,40 @@ void main() {
     (tester) async {
       configureScreen(tester);
 
-      // Direct unit checks across all 13 signs in Section H.
-      expect(keyIconForSign('⌫', isIconContext: true), AppIcons.backspace);
-      expect(keyIconForSign('⌫', isIconContext: true, filled: true), AppIcons.backspaceFilled);
-      expect(keyIconForSign('↵', isIconContext: true), AppIcons.cornerDownLeft);
-      expect(keyIconForSign('↩', isIconContext: true), AppIcons.cornerDownLeft);
-      expect(keyIconForSign('⏎', isIconContext: true), AppIcons.cornerDownLeft);
-      expect(keyIconForSign('⇧', isIconContext: true), AppIcons.arrowBigUp);
-      expect(keyIconForSign('⇧', isIconContext: true, filled: true), AppIcons.arrowBigUpFilled);
-      expect(keyIconForSign('⇪', isIconContext: true), AppIcons.arrowBigUpLines);
-      expect(keyIconForSign('⇪', isIconContext: true, filled: true), AppIcons.arrowBigUpLinesFilled);
-      expect(keyIconForSign('🌐', isIconContext: true), AppIcons.world);
-      expect(keyIconForSign('🌐\uFE0F', isIconContext: true), AppIcons.world);
-      expect(keyIconForSign('▾', isIconContext: true), AppIcons.chevronDown);
-      expect(keyIconForSign('⌄', isIconContext: true), AppIcons.chevronDown);
-      expect(keyIconForSign('⌃', isIconContext: true), AppIcons.chevronUp);
-      expect(keyIconForSign('×', isIconContext: true), AppIcons.x);
-      expect(keyIconForSign('↻', isIconContext: true), AppIcons.refresh);
-      expect(keyIconForSign('→', isIconContext: true), AppIcons.arrowRight);
-      expect(keyIconForSign('🌐', isIconContext: false), isNull);
-      expect(keyIconForSign('×', isIconContext: false), isNull);
-      expect(keyIconForSign('→', isIconContext: false), isNull);
+      // Direct unit checks across all 13 Section H signs + 4 edit signs through iconForKeySign.
+      const nonTypingKey = <String, dynamic>{
+        'label': 'k',
+        'action': {'type': 'reset'},
+      };
+      const typingKey = <String, dynamic>{
+        'label': 'k',
+        'value': 'k',
+      };
+      expect(iconForKeySign(nonTypingKey, '⌫'), AppIcons.backspace);
+      expect(iconForKeySign(nonTypingKey, '⌫', filled: true), AppIcons.backspaceFilled);
+      expect(iconForKeySign(nonTypingKey, '↵'), AppIcons.cornerDownLeft);
+      expect(iconForKeySign(nonTypingKey, '↩'), AppIcons.cornerDownLeft);
+      expect(iconForKeySign(nonTypingKey, '⏎'), AppIcons.cornerDownLeft);
+      expect(iconForKeySign(nonTypingKey, '⇧'), AppIcons.arrowBigUp);
+      expect(iconForKeySign(nonTypingKey, '⇧', filled: true), AppIcons.arrowBigUpFilled);
+      expect(iconForKeySign(nonTypingKey, '⇪'), AppIcons.arrowBigUpLines);
+      expect(iconForKeySign(nonTypingKey, '⇪', filled: true), AppIcons.arrowBigUpLinesFilled);
+      expect(iconForKeySign(nonTypingKey, '🌐'), AppIcons.world);
+      expect(iconForKeySign(nonTypingKey, '🌐\uFE0F'), AppIcons.world);
+      expect(iconForKeySign(nonTypingKey, '▾'), AppIcons.chevronDown);
+      expect(iconForKeySign(nonTypingKey, '⌄'), AppIcons.chevronDown);
+      expect(iconForKeySign(nonTypingKey, '⌃'), AppIcons.chevronUp);
+      expect(iconForKeySign(nonTypingKey, '×'), AppIcons.x);
+      expect(iconForKeySign(nonTypingKey, '↻'), AppIcons.refresh);
+      expect(iconForKeySign(nonTypingKey, '→'), AppIcons.arrowRight);
+      expect(iconForKeySign(nonTypingKey, '\u2611'), AppIcons.selectAll);
+      expect(iconForKeySign(nonTypingKey, '\u2750'), AppIcons.editCopy);
+      expect(iconForKeySign(nonTypingKey, '\u2702\uFE0F'), AppIcons.scissors);
+      expect(iconForKeySign(nonTypingKey, '\u25A3'), AppIcons.clipboardHint);
+      expect(iconForKeySign(typingKey, '🌐'), isNull);
+      expect(iconForKeySign(typingKey, '×'), isNull);
+      expect(iconForKeySign(typingKey, '→'), isNull);
+      expect(iconForKeySign(typingKey, '\u2702'), isNull);
 
       await tester.pumpWidget(
         KeyTaoTheme(
@@ -1171,6 +1184,257 @@ void main() {
       expect(find.text('×'), findsNWidgets(2));
       expect(find.text('→'), findsOneWidget);
       expect(find.text('🌐'), findsOneWidget);
+    },
+    variant: platform,
+  );
+
+  testWidgets(
+    'unified sign-icon rule keeps typed signs as text across hints, labels, and toolbar while rendering non-typing icon signs',
+    (tester) async {
+      configureScreen(tester);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 390,
+              child: MobileKeyboardPreview(
+                theme: theme,
+                schemeName: '键道6',
+                showToolbar: true,
+                fullHeight: true,
+                toolbarButtonsOverride: const [
+                  {
+                    'id': 'tb_cut_icon',
+                    'label': '✂',
+                    'action': {'type': 'edit', 'value': 'cut'},
+                    'enabled': true,
+                  },
+                  {
+                    'id': 'tb_cut_text',
+                    'label': '✂',
+                    'action': {'type': 'input', 'value': '✂'},
+                    'enabled': true,
+                  },
+                  {
+                    'id': 'tb_x_text',
+                    'label': '×',
+                    'action': {'type': 'input', 'value': '×'},
+                    'longPress': {'type': 'panel', 'value': 'close'},
+                    'enabled': true,
+                  },
+                ],
+                layoutOverride: const {
+                  'height': 238.0,
+                  'candidateBarHeight': 50.0,
+                  'verticalGap': 6.0,
+                  'horizontalGap': 4.0,
+                  'outerInset': 6.0,
+                  'rows': [
+                    [
+                      // Finding 1a: pure typing key with swipeUp typing 🌐 -> hint 🌐 stays text.
+                      {
+                        'label': 'g',
+                        'value': 'g',
+                        'hint': '🌐',
+                        'swipeUp': {'type': 'input', 'value': '🌐'},
+                      },
+                      // Finding 1b: pure typing keys with hints ↻ / ▾ (no non-typing command) -> stay text.
+                      {'label': 'r', 'value': 'r', 'hint': '↻'},
+                      {'label': 'd', 'value': 'd', 'hint': '▾'},
+                      // Finding 1c: key x with longPress cut AND swipeUp typing × -> hint × stays text.
+                      {
+                        'label': 'x',
+                        'value': 'x',
+                        'hint': '×',
+                        'longPress': {'type': 'edit', 'value': 'cut'},
+                        'swipeUp': {'type': 'input', 'value': '×'},
+                      },
+                      // Finding 1d: key c with longPress copy AND swipeDown typing → -> bottomHint → stays text.
+                      {
+                        'label': 'c',
+                        'value': 'c',
+                        'bottomHint': '→',
+                        'longPress': {'type': 'edit', 'value': 'copy'},
+                        'swipeDown': {'type': 'input', 'value': '→'},
+                      },
+                    ],
+                    [
+                      // Prompt case 1: key x2 with longPress cut and hint ✂ -> icon.
+                      {
+                        'label': 'x2',
+                        'value': 'x',
+                        'hint': '✂',
+                        'longPress': {'type': 'edit', 'value': 'cut'},
+                      },
+                      // Prompt case 2: key with hint ✂ and swipe that types ✂ (even with another non-typing command + VS16) -> text.
+                      {
+                        'label': 'k',
+                        'value': 'k',
+                        'hint': '✂\uFE0F',
+                        'longPress': {'type': 'edit', 'value': 'copy'},
+                        'swipeUp': {'type': 'directInput', 'value': '✂'},
+                      },
+                      // Prompt case 3: key with hint 🌐 and action nextInputMethod -> icon.
+                      {
+                        'label': 'm',
+                        'value': 'm',
+                        'hint': '🌐',
+                        'action': {'type': 'nextInputMethod'},
+                      },
+                      // Alternate typing ✂ keeps hint ✂ as text even with non-typing longPress.
+                      {
+                        'label': 'v',
+                        'value': 'v',
+                        'hint': '✂',
+                        'longPress': {'type': 'edit', 'value': 'paste'},
+                        'asciiAlternates': [
+                          {'label': '✂', 'action': {'type': 'rimeInput', 'value': '✂'}},
+                        ],
+                      },
+                    ],
+                  ],
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      List<Text> keyTexts(String label) => tester
+          .widgetList<Text>(
+            find.descendant(
+              of: find.byKey(ValueKey('keyboard-preview-key-$label')),
+              matching: find.byType(Text),
+            ),
+          )
+          .toList();
+
+      // Finding 1a/b/c/d: all typed or pure-typing hints stay regular text (NOT KeyTaoIcons).
+      expect(
+        keyTexts('g').where((t) => t.data == '🌐' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      expect(
+        keyTexts('r').where((t) => t.data == '↻' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      expect(
+        keyTexts('d').where((t) => t.data == '▾' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      expect(
+        keyTexts('x').where((t) => t.data == '×' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      expect(
+        keyTexts('c').where((t) => t.data == '→' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+
+      // Prompt case 1: x2 with longPress cut + hint ✂ renders in KeyTaoIcons.
+      expect(
+        keyTexts('x2').where((t) => t.data == '\u2702' && t.style?.fontFamily == 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      // Prompt case 2: k with hint ✂️ + swipeUp typing ✂ stays literal text.
+      expect(
+        keyTexts('k').where((t) => t.data == '✂\uFE0F' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      // Prompt case 3: m with hint 🌐 + action nextInputMethod renders AppIcons.world in KeyTaoIcons.
+      expect(
+        keyTexts('m').where(
+          (t) =>
+              t.data == String.fromCharCode(AppIcons.world.codePoint) &&
+              t.style?.fontFamily == 'KeyTaoIcons',
+        ),
+        hasLength(1),
+      );
+      // Alternate typing ✂ keeps hint ✂ as regular text.
+      expect(
+        keyTexts('v').where((t) => t.data == '✂' && t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(1),
+      );
+      // Direct rule checks: implicit tap & English variants & pure-typing slots.
+      expect(
+        iconForKeySign({
+          'label': '×',
+          'value': '×',
+          'longPress': {'type': 'edit', 'value': 'cut'},
+        }, '×'),
+        isNull,
+      );
+      expect(
+        iconForKeySign({
+          'label': '×',
+          'value': '×',
+          'hint': '✂',
+          'longPress': {'type': 'edit', 'value': 'cut'},
+        }, '✂'),
+        AppIcons.scissors,
+      );
+      expect(
+        iconForKeySign({
+          'label': 'a',
+          'value': 'a',
+          'asciiAction': {'type': 'input', 'value': '🌐\uFE0F'},
+          'longPress': {'type': 'nextInputMethod'},
+        }, '🌐'),
+        isNull,
+      );
+      expect(
+        iconForKeySign({
+          'label': 's',
+          'value': 's',
+          'slots': {'topLeft': '☑', 'topRight': '✂'},
+        }, '☑'),
+        isNull,
+      );
+
+      // Toolbar preview & toolbar list follow the exact same rule.
+      expect(find.byIcon(AppIcons.scissors), findsOneWidget);
+      expect(
+        tester
+            .widgetList<Text>(find.text('✂'))
+            .where((t) => t.style?.fontFamily != 'KeyTaoIcons'),
+        hasLength(2), // key v hint + tb_cut_text
+      );
+      expect(
+        tester
+            .widgetList<Text>(find.text('✂'))
+            .where((t) => t.style?.fontFamily == 'KeyTaoIcons'),
+        hasLength(1), // key x2 hint
+      );
+      expect(find.text('×'), findsNWidgets(2)); // key x hint + tb_x_text
+      expect(
+        toolbarIcon({
+          'id': 'tb_cut_icon',
+          'label': '✂',
+          'action': {'type': 'edit', 'value': 'cut'},
+        }),
+        AppIcons.scissors,
+      );
+      expect(
+        toolbarIcon({
+          'id': 'tb_cut_text',
+          'label': '✂',
+          'action': {'type': 'input', 'value': '✂'},
+        }),
+        AppIcons.typography,
+      );
+      expect(
+        toolbarIcon({
+          'id': 'tb_x_text',
+          'label': '×',
+          'action': {'type': 'input', 'value': '×'},
+          'longPress': {'type': 'panel', 'value': 'close'},
+        }),
+        AppIcons.typography,
+      );
     },
     variant: platform,
   );
