@@ -504,4 +504,42 @@ void main() {
     },
     variant: platform,
   );
+
+  testWidgets(
+    'toolbar language key shows only current 中/英 at icon width without En',
+    (tester) async {
+      configureScreen(tester);
+      for (final (ascii, expected) in const [(false, '中'), (true, '英')]) {
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            platform: BridgePlatform.android,
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 390,
+                child: MobileKeyboardPreview(
+                  theme: theme,
+                  schemeName: '键道6',
+                  asciiMode: ascii,
+                  showToolbar: true,
+                  showCandidates: false,
+                  fullHeight: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final langText = tester.widget<Text>(
+          find.byKey(const ValueKey('mobile-toolbar-language')),
+        );
+        expect(langText.data, expected);
+        expect(langText.style?.fontWeight, FontWeight.w600);
+        expect(langText.style?.fontSize, closeTo(18.0, 0.5));
+        expect(find.text('En'), findsNothing);
+      }
+    },
+    variant: platform,
+  );
 }
