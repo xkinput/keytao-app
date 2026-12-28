@@ -431,7 +431,13 @@ internal class KeytaoAiPanel(
         // 1. Header row: Back icon + Segmented mode switcher + Live Translate pill
         val header = row().apply {
             addView(
-                iconButton("‹", "返回键盘", dp(32), colors) { close() },
+                iconButton(
+                    KeytaoTablerIcons.CHEVRON_LEFT,
+                    KeytaoTablerIcons.FALLBACK_CHEVRON_LEFT,
+                    "返回键盘",
+                    dp(32),
+                    colors,
+                ) { close() },
                 LayoutParams(dp(32), dp(32)),
             )
 
@@ -533,7 +539,19 @@ internal class KeytaoAiPanel(
                 val detectedCode = detected.substringBefore('-').lowercase()
                 val detectedName = languages.firstOrNull { it.code == detectedCode }?.name ?: detected
                 val langBadge = TextView(context).apply {
-                    text = "$detectedName → ${targetOption().name}"
+                    text = android.text.SpannableStringBuilder().apply {
+                        append(detectedName)
+                        append(' ')
+                        KeytaoTablerIcons.appendInlineIcon(
+                            this,
+                            context,
+                            KeytaoTablerIcons.ARROW_RIGHT,
+                            KeytaoTablerIcons.FALLBACK_ARROW_RIGHT,
+                        )
+                        append(' ')
+                        append(targetOption().name)
+                    }
+                    contentDescription = "$detectedName 译为 ${targetOption().name}"
                     textSize = 11f
                     typeface = theme.typeface
                     setTextColor(colors.muted)
@@ -645,7 +663,14 @@ internal class KeytaoAiPanel(
             )
             actionsRow.addView(View(context), LayoutParams(0, 1, 1f))
             actionsRow.addView(
-                iconButton("↻", "重试", dp(34), colors, enabled = !loading) { load() },
+                iconButton(
+                    KeytaoTablerIcons.REFRESH,
+                    KeytaoTablerIcons.FALLBACK_REFRESH,
+                    "重试",
+                    dp(34),
+                    colors,
+                    enabled = !loading,
+                ) { load() },
                 LayoutParams(dp(34), dp(34)),
             )
         }
@@ -656,13 +681,42 @@ internal class KeytaoAiPanel(
         val bar = row().apply {
             setPadding(dp(8), 0, dp(8), 0)
             addView(
-                iconButton("×", if (translate) "关闭边输边译" else "关闭边输边润色", dp(26), colors) { close() },
+                iconButton(
+                    KeytaoTablerIcons.X,
+                    KeytaoTablerIcons.FALLBACK_X,
+                    if (translate) "关闭边输边译" else "关闭边输边润色",
+                    dp(26),
+                    colors,
+                ) { close() },
                 LayoutParams(dp(26), dp(26)),
             )
+            val modeLabel = android.text.SpannableStringBuilder().apply {
+                if (translate) {
+                    append("译")
+                    KeytaoTablerIcons.appendInlineIcon(
+                        this,
+                        context,
+                        KeytaoTablerIcons.ARROW_RIGHT,
+                        KeytaoTablerIcons.FALLBACK_ARROW_RIGHT,
+                    )
+                    append(targetOption().shortLabel)
+                } else {
+                    append("润色·")
+                    append(styleName())
+                }
+                append(' ')
+                KeytaoTablerIcons.appendInlineIcon(
+                    this,
+                    context,
+                    KeytaoTablerIcons.CHEVRON_DOWN,
+                    KeytaoTablerIcons.FALLBACK_CHEVRON_DOWN,
+                )
+            }
             addView(
                 tintedPillButton(
-                    if (translate) "译→${targetOption().shortLabel} ▾" else "润色·${styleName()} ▾",
+                    modeLabel,
                     colors,
+                    description = if (translate) "翻译目标：${targetOption().name}" else "润色风格：${styleName()}",
                 ) { setLiveMode(false) },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginStart = dp(6) },
             )
@@ -720,8 +774,14 @@ internal class KeytaoAiPanel(
         attachButtonAccessibility(this, selected)
     }
 
-    private fun tintedPillButton(title: String, colors: Palette, action: () -> Unit) = TextView(context).apply {
+    private fun tintedPillButton(
+        title: CharSequence,
+        colors: Palette,
+        description: String? = null,
+        action: () -> Unit,
+    ) = TextView(context).apply {
         text = title
+        if (description != null) contentDescription = description
         textSize = 12f
         gravity = Gravity.CENTER
         maxLines = 1
@@ -734,18 +794,20 @@ internal class KeytaoAiPanel(
     }
 
     private fun iconButton(
-        symbol: String,
+        glyph: String,
+        fallback: String,
         description: String,
         sizePx: Int,
         colors: Palette,
         enabled: Boolean = true,
         action: () -> Unit,
     ) = TextView(context).apply {
-        text = symbol
+        val iconTf = KeytaoTablerIcons.typeface(context)
+        text = if (iconTf != null) glyph else fallback
         contentDescription = description
-        textSize = if (sizePx <= dp(26)) 14f else 17f
+        textSize = if (sizePx <= dp(26)) 15f else 18f
         gravity = Gravity.CENTER
-        typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+        typeface = iconTf ?: Typeface.create(theme.typeface, Typeface.BOLD)
         setTextColor(colors.buttonFg)
         background = roundedRect(colors.buttonBg, sizePx / 2f, colors.buttonBorder, colors.buttonBorderWidthPx)
         isEnabled = enabled

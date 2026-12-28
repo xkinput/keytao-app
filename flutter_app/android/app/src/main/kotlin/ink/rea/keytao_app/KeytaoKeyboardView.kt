@@ -4205,7 +4205,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             add(
                 CandidateDrawItem(
                     index = nextIndex(),
-                    label = "更多设置 → App",
+                    label = "更多设置 App",
                     text = "",
                     command = KeyCommand(KeyCommandTypes.OPEN_PAGE, "settings"),
                     style = PanelItemStyle.OPTION,
@@ -4820,9 +4820,27 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawSettingsFooterChip(canvas: Canvas, item: CandidateDrawItem, rect: RectF, pressed: Boolean) {
         drawToolbarSurface(canvas, rect, pressed = pressed, active = false, selected = false)
-        textPaint.textAlign = Paint.Align.CENTER
+        val fgColor = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
         textPaint.textSize = sp(panelFooterTextSizeSp())
-        textPaint.color = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
+        textPaint.color = fgColor
+        if (item.command?.type == KeyCommandTypes.OPEN_PAGE && item.command.value == "settings" && iconPaint.typeface != null) {
+            val leftPart = "更多设置 "
+            val rightPart = " App"
+            val leftW = textPaint.measureText(leftPart)
+            val rightW = textPaint.measureText(rightPart)
+            val iconSize = sp(panelFooterTextSizeSp()) * 1.05f
+            iconPaint.textSize = iconSize
+            val iconW = iconPaint.measureText(KeytaoTablerIcons.ARROW_RIGHT)
+            val totalW = leftW + iconW + rightW
+            val startX = rect.centerX() - totalW / 2f
+            textPaint.textAlign = Paint.Align.LEFT
+            val textY = rect.centerY() + textBaselineOffset(textPaint)
+            canvas.drawText(leftPart, startX, textY, textPaint)
+            drawIcon(canvas, KeytaoTablerIcons.ARROW_RIGHT, startX + leftW + iconW / 2f, rect.centerY(), iconSize, fgColor)
+            canvas.drawText(rightPart, startX + leftW + iconW, textY, textPaint)
+            return
+        }
+        textPaint.textAlign = Paint.Align.CENTER
         val maxWidth = (rect.width() - dp(SettingsPanelLayout.footerHorizontalPaddingDp) * 2f).coerceAtLeast(0f)
         val label = TextUtils.ellipsize(item.label, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
         canvas.drawText(label, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
@@ -5549,6 +5567,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawSearchMagnifier(canvas: Canvas, rect: RectF, color: Int) {
         val size = min(rect.width(), rect.height())
+        if (iconPaint.typeface != null) {
+            drawIcon(canvas, KeytaoTablerIcons.SEARCH, rect.centerX(), rect.centerY(), size, color)
+            return
+        }
         val cx = rect.centerX() - size * 0.08f
         val cy = rect.centerY() - size * 0.08f
         val radius = size * 0.28f
@@ -5563,6 +5585,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawCompactCloseCross(canvas: Canvas, rect: RectF, color: Int) {
+        if (iconPaint.typeface != null) {
+            val size = minOf(dp(17f), rect.width() * 0.56f, rect.height() * 0.56f)
+            drawIcon(canvas, KeytaoTablerIcons.X, rect.centerX(), rect.centerY(), size, color)
+            return
+        }
         val half = min(rect.width(), rect.height()) * 0.17f
         val cx = rect.centerX()
         val cy = rect.centerY()
@@ -6297,6 +6324,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawCompactBackChevron(canvas: Canvas, rect: RectF, color: Int) {
+        if (iconPaint.typeface != null) {
+            val size = minOf(dp(20f), rect.width() * 0.62f, rect.height() * 0.62f)
+            drawIcon(canvas, KeytaoTablerIcons.CHEVRON_LEFT, rect.centerX(), rect.centerY(), size, color)
+            return
+        }
         val cx = rect.centerX()
         val cy = rect.centerY()
         val halfH = min(rect.width(), rect.height()) * 0.22f
@@ -6319,6 +6351,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawCompactSearchIcon(canvas: Canvas, rect: RectF, color: Int) {
+        if (iconPaint.typeface != null) {
+            val size = minOf(dp(20f), rect.width() * 0.62f, rect.height() * 0.62f)
+            drawIcon(canvas, KeytaoTablerIcons.SEARCH, rect.centerX(), rect.centerY(), size, color)
+            return
+        }
         val cx = rect.centerX() - dp(1.2f)
         val cy = rect.centerY() - dp(1.2f)
         val radius = min(rect.width(), rect.height()) * 0.19f
@@ -6463,18 +6500,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val voiceHint = isVoiceInputOffered(key)
         val filled = key.icon == "filled" || (command.type == KeyCommandTypes.SHIFT && isShiftActive())
         val glyph = when (command.type) {
-            KeyCommandTypes.SHIFT -> if (filled) "\uf6cf" else "\ueddd"
-            KeyCommandTypes.BACKSPACE -> if (filled) "\uf7dc" else "\uea2d"
             KeyCommandTypes.MODE -> modeKeyIconGlyph(key, command, isEnglishMode)
             KeyCommandTypes.EDIT -> KeytaoEditIcons.resolveLabelGlyph(label, command)
-            // The names of actions, such as 发送, stay readable.
-            KeyCommandTypes.ENTER -> "\uea7c".takeIf {
-                label == "↵" || label == "↩" || label == "⏎" || theme.enterIcon && (label == "换行" || label == "Return")
-            }
-            else -> null
+            else -> KeytaoTablerIcons.resolveKeyIconGlyph(
+                label = label,
+                command = command,
+                filled = filled,
+                shiftLocked = shiftState == KeyboardShiftState.LOCKED,
+                enterIcon = theme.enterIcon,
+            )
         }
         val foreground = keyForegroundColor(style, pressProgress)
-        if (glyph != null && key.icon != "label") {
+        if (glyph != null && key.icon != "label" && iconPaint.typeface != null) {
             val size = minOf(dp(24f) * style.fontScale, keyRect.width() * 0.63f, keyRect.height() * 0.5f)
             drawIcon(canvas, glyph, keyRect.centerX(), keyRect.centerY(), size, foreground)
         } else {
@@ -7198,10 +7235,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 } else {
                     theme.keyForeground.toArgb()
                 }
-                val editGlyph = KeytaoEditIcons.resolveAlternateGlyph(option.label, option.command)
-                if (editGlyph != null && iconPaint.typeface != null) {
+                val iconGlyph = KeytaoEditIcons.resolveAlternateGlyph(option.label, option.command)
+                    ?: KeytaoTablerIcons.resolveKeyIconGlyph(
+                        label = option.label,
+                        command = option.command,
+                        filled = false,
+                        shiftLocked = false,
+                        enterIcon = false,
+                    )
+                if (iconGlyph != null && iconPaint.typeface != null) {
                     val iconSize = minOf(sp(alternatePanelTextSizeSp), itemWidth * 0.65f, item.height() * 0.6f)
-                    drawIcon(canvas, editGlyph, item.centerX(), item.centerY(), iconSize, fgColor)
+                    drawIcon(canvas, iconGlyph, item.centerX(), item.centerY(), iconSize, fgColor)
                 } else {
                     textPaint.textAlign = Paint.Align.CENTER
                     textPaint.textSize = sp(alternatePanelTextSizeSp)
@@ -7352,7 +7396,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun displayLabel(key: KeySpec): String {
         if (key.action.type == KeyCommandTypes.SHIFT) {
-            return if (shiftState == KeyboardShiftState.LOCKED) "⇪" else key.label
+            return if (shiftState == KeyboardShiftState.LOCKED) KeytaoTablerIcons.FALLBACK_CAPS_LOCK else key.label
         }
         if (key.action.type == KeyCommandTypes.ENTER) {
             enterLabelOverride?.let { return it }
