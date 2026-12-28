@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../rust/api/types.dart' show UiColorSchemeDto;
 import '../../components/components.dart';
 import 'color_picker.dart';
 import 'editor/theme_view.dart' show jsonAt;
@@ -47,15 +48,47 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
     }
   }
 
+  Future<void> _clearDeletedFont(String deletedFamily) async {
+    final c = _controller;
+    final theme = await c.getThemeEditor();
+    for (final (target, look) in const [
+      ('light', 'resolvedLight'),
+      ('dark', 'resolvedDark'),
+    ]) {
+      final current = jsonAt(theme, '$look.font.family') as String? ?? '';
+      if (!fontFamilyMatches(current, deletedFamily)) continue;
+      await c.updateThemeEditor(
+        target: target,
+        path: 'common.font',
+        value: {
+          'family': '',
+          'weight': jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
+        },
+      );
+    }
+  }
+
   Future<void> _pickFont(Map<String, dynamic> font) async {
     final c = _controller;
+    final inUse = <String>[];
+    for (final scheme in const [
+      UiColorSchemeDto.light,
+      UiColorSchemeDto.dark,
+    ]) {
+      final used =
+          (skinTheme(context, _values, scheme)['font']
+                  as Map<String, dynamic>)['family']
+              as String?;
+      if (used != null && used.isNotEmpty) inUse.add(used);
+    }
     final family = await showThemeFontPicker(
       context,
       controller: c,
       selected: font['family'] as String? ?? '',
-      onDeletedInUse: () async {
+      inUseFamilies: inUse,
+      onDeletedInUse: (deletedFamily) async {
         try {
-          await _applyFont('');
+          await _clearDeletedFont(deletedFamily);
         } catch (failure) {
           if (mounted) setState(() => _error = errorText(failure));
         }
@@ -137,7 +170,10 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
               builder: (context, _) {
                 final fontName =
                     fontCatalog.families
-                        ?.where((item) => item.family == family)
+                        ?.where(
+                          (item) =>
+                              item.family.toLowerCase() == family.toLowerCase(),
+                        )
                         .firstOrNull
                         ?.displayName ??
                     (family.isEmpty ? '默认' : family);
