@@ -8,10 +8,13 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/market.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/features/market/market_detail.dart';
+import 'package:keytao/src/ui/features/market/market_mine_page.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
+import 'package:keytao/src/ui/features/market/market_share_page.dart';
 import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
+import 'package:keytao/src/ui/shell_frame.dart';
 
 import '../market_fixture.dart';
 import 'shots.dart';
@@ -29,6 +32,10 @@ void main() {
   group('browse', () => _shots(_browse));
   group('detail', () => _shots(_detail));
   group('states', () => _shots(_states));
+  group('share', () => _shots(_share));
+  group('mine', () => _shots(_mine));
+  group('login', () => _shots(_login));
+  group('blocked', () => _shots(_blocked));
 }
 
 void _shots(Future<void> Function(_Market m) body) => shots((s) async {
@@ -227,4 +234,79 @@ Future<void> _states(_Market m) async {
   );
   await s.settle();
   await s.shootFull('market-needs-update');
+}
+
+Future<void> _share(_Market m) async {
+  final s = m.s;
+  RustLib.dispose();
+  final shareCore = MarketShareCore();
+  RustLib.initMock(api: shareCore);
+  final c = MarketShareController(s.platform, shareCore);
+  c.activePage = AppPage.skin;
+  shareCore.addOwnKeyboard(c);
+
+  await s.open(
+    c,
+    page: AppPage.skin,
+    home: ShellFrame(
+      controller: c,
+      child: MarketSharePage(controller: c),
+    ),
+  );
+  await s.shootFull('market-share');
+
+  await s.tap(find.byKey(const ValueKey('market-pick-theme-my.mist')));
+  await s.shootFull('market-share-own-picture');
+}
+
+Future<void> _mine(_Market m) async {
+  final s = m.s;
+  RustLib.dispose();
+  final shareCore = MarketShareCore();
+  RustLib.initMock(api: shareCore);
+  final c = MarketShareController(s.platform, shareCore);
+  c.activePage = AppPage.skin;
+  shareCore.seedPrototypeMine(c);
+
+  await s.open(
+    c,
+    page: AppPage.skin,
+    home: ShellFrame(
+      controller: c,
+      child: MarketMinePage(controller: c),
+    ),
+  );
+  await s.shootFull('market-mine');
+}
+
+Future<void> _login(_Market m) async {
+  final s = m.s;
+  await m.open();
+  await s.tap(
+    find.descendant(
+      of: find.byType(MarketPage),
+      matching: find.text('分享'),
+    ),
+  );
+  await s.settle();
+  await s.shoot('market-login');
+}
+
+/// Captures the new 「已屏蔽的作者」 footer button and unblock dialog when
+/// running with `SCREENSHOTS=1` (skipped by parity since the prototype has no
+/// reference state for it).
+Future<void> _blocked(_Market m) async {
+  if (parity != null) return;
+  final s = m.s;
+  await m.open();
+  m.state.debugSetState(
+    blockedAuthors: const {'a-yan', 'a-bai'},
+    authorNames: const {'a-yan': '砚台', 'a-bai': '白露未晞'},
+  );
+  await s.settle();
+  await s.shootFull('market-blocked-button');
+
+  await s.tap(find.byKey(const ValueKey('market-blocked-authors-button')));
+  await s.settle();
+  await s.shoot('market-blocked-dialog');
 }

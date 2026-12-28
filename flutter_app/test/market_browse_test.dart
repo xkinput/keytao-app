@@ -8,8 +8,12 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/market.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
+import 'package:keytao/src/ui/features/market/market_share_support.dart'
+    show notifyMarketCatalogChanged;
 import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
@@ -578,6 +582,10 @@ void main() {
       expect(core.reports.single.detail, '重复推广');
 
       // Open more menu -> 屏蔽此作者 -> confirm -> hides author in list & search immediately
+      expect(
+        find.byKey(const ValueKey('market-blocked-authors-button')),
+        findsNothing,
+      );
       await tester.tap(find.bySemanticsLabel('更多操作'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
@@ -591,6 +599,121 @@ void main() {
 
       expect(core.blockedAuthors, contains('a-yan'));
       expect(find.text('雾竹烟雨'), findsNothing);
+      // Toast carries 「撤销」 action; tapping it unblocks immediately.
+      expect(find.text('已屏蔽作者「砚台」'), findsOneWidget);
+      expect(find.text('撤销'), findsOneWidget);
+      await tester.tap(find.text('撤销'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(core.blockedAuthors, isNot(contains('a-yan')));
+      expect(find.text('雾竹烟雨'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('market-blocked-authors-button')),
+        findsNothing,
+      );
+    });
+
+    testWidgets(
+      'blocked authors button appears below 加载更多 and opens unblock dialog',
+      (tester) async {
+        final core = MarketCore(pageSize: 3);
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          size: const Size(1200, 1000),
+          core: core,
+          openMarketDirectly: true,
+        );
+
+        // Nothing is shown when nobody is blocked.
+        final blockedBtn = find.byKey(
+          const ValueKey('market-blocked-authors-button'),
+        );
+        expect(blockedBtn, findsNothing);
+
+        // Block an author -> button appears below 加载更多.
+        await MarketState.of(app).blockAuthor('a-yan', name: '砚台');
+        await tester.pump();
+        expect(blockedBtn, findsOneWidget);
+        final loadMore = find.byKey(const ValueKey('market-load-more'));
+        expect(loadMore, findsOneWidget);
+        expect(
+          tester.getRect(blockedBtn).top,
+          greaterThan(tester.getRect(loadMore).bottom),
+        );
+
+        // Open dialog -> shows author name and 取消屏蔽.
+        await tester.tap(blockedBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byType(DialogPane), findsOneWidget);
+        expect(find.text('砚台'), findsOneWidget);
+        final unblockBtn = find.byKey(const ValueKey('market-unblock-a-yan'));
+        expect(unblockBtn, findsOneWidget);
+
+        // Unblock last author -> closes dialog, hides button, restores item.
+        await tester.tap(unblockBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(core.blockedAuthors, isEmpty);
+        expect(find.byType(DialogPane), findsNothing);
+        expect(blockedBtn, findsNothing);
+      },
+    );
+
+    testWidgets('marketCatalogRevision reloads public list on next view', (
+      tester,
+    ) async {
+      final core = MarketCore();
+      final (:app, core: _) = await _pumpMarketApp(
+        tester,
+        size: const Size(1200, 840),
+        core: core,
+        openMarketDirectly: true,
+      );
+      final callsBefore = core.listCalls.length;
+      notifyMarketCatalogChanged(app);
+      // Opening market again triggers reload because catalog revision bumped.
+      await MarketState.of(app).ensureLoaded();
+      await tester.pump();
+      expect(core.listCalls.length, greaterThan(callsBefore));
+    });
+
+    testWidgets('signed-out 分享 opens login dialog over MarketPage', (
+      tester,
+    ) async {
+      final core = MarketCore();
+      await _pumpMarketApp(
+        tester,
+        size: const Size(1200, 840),
+        core: core,
+        openMarketDirectly: true,
+      );
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MarketPage),
+          matching: find.text('分享'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(DialogPane), findsOneWidget);
+    });
+
+    testWidgets('share menu entries use AppIcons.buildingStore', (
+      tester,
+    ) async {
+      final entries = keyboardMenu(
+        free: true,
+        builtIn: false,
+        onDuplicate: () {},
+        onRename: () {},
+        onCopy: () {},
+        onExport: () {},
+        onDelete: () {},
+        onShareToMarket: () {},
+      ).expand((g) => g);
+      final shareEntry = entries.firstWhere((e) => e.label == '分享到在线市场');
+      expect(shareEntry.icon, AppIcons.buildingStore);
     });
 
     testWidgets('phone opens detail as sub-page', (tester) async {

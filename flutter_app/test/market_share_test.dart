@@ -13,7 +13,7 @@ import 'package:keytao/src/ui/features/market/market_share_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_support.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 
-import 'market_share_fixture.dart';
+import 'market_fixture.dart';
 import 'skin_fixture.dart' show byLabel;
 
 void main() {
