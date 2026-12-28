@@ -31,7 +31,13 @@ final class ModeIndicatorPanel: NSPanel {
 
         let hint = theme.modeHint
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.keytaoThemeFont(family: theme.font.effectiveFamily, size: hint.fontSize, weight: theme.font.weight),
+            .font: NSFont.keytaoThemeFont(
+                family: theme.font.effectiveFamily,
+                file: theme.font.effectiveFile,
+                index: theme.font.effectiveIndex,
+                size: hint.fontSize,
+                weight: theme.font.weight
+            ),
             .foregroundColor: hint.foreground.nsColor,
         ]
         label.attributedStringValue = NSAttributedString(string: modeHint.text, attributes: attributes)

@@ -17,4 +17,5 @@ $SWIFTC \
     "$IME_DIR/Sources/KeyTaoIME/ThemeFont.swift" \
     "$IME_DIR/Tests/ThemeFontTests/main.swift"
 
-"$BUILD_DIR/theme-font-tests"
+KEYTAO_TEST_FONT_PATH="$IME_DIR/../keytao-ios-ime/Sources/KeyTaoIOSIME/Resources/keytao_icons.ttf" \
+    "$BUILD_DIR/theme-font-tests"
