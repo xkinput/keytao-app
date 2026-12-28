@@ -48,6 +48,20 @@ const MAX_TRASH_FILENAME_BYTES: usize = 255;
 const MAX_COMPOSITE_PARTS: u32 = 1_000;
 #[cfg(feature = "font-import")]
 const MAX_COMPOSITE_DEPTH: u16 = 16;
+/// Upstream `wuff` (0.2.10) hard-caps WOFF2 decoded output at 128 MiB.
+/// Use the smaller of `MAX_FONT_BYTES` and `wuff`'s own cap so oversized WOFF2
+/// files always report `REASON_TOO_LARGE` (`文件太大`) instead of `文件已损坏`.
+#[cfg(feature = "font-import")]
+const WUFF_WOFF2_MAX_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(feature = "font-import")]
+const fn max_woff2_decoded_bytes(max_font_bytes: usize) -> usize {
+    if max_font_bytes < WUFF_WOFF2_MAX_OUTPUT_BYTES {
+        max_font_bytes
+    } else {
+        WUFF_WOFF2_MAX_OUTPUT_BYTES
+    }
+}
 
 static USER_FONTS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -452,7 +466,7 @@ fn import_single_font(
 ) -> Result<(Vec<String>, Vec<String>), &'static str> {
     let raw_bytes = read_bounded_bytes(path)?;
     let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        decode_and_validate_font(&raw_bytes)
+        decode_and_validate_font(raw_bytes)
     }))
     .map_err(|_| REASON_CORRUPT)??;
 
@@ -460,7 +474,11 @@ fn import_single_font(
     Ok((validated.primary_families, validated.all_family_names))
 }
 
-fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<fs::File, &'static str> {
+pub(crate) fn open_font_file_nonblocking(
+    path: &Path,
+    follow_symlinks: bool,
+    max_file_bytes: Option<u64>,
+) -> Result<fs::File, &'static str> {
     let pre_meta = if follow_symlinks {
         fs::metadata(path)
     } else {
@@ -470,7 +488,7 @@ fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<f
     if !pre_meta.is_file() {
         return Err(REASON_READ_FAILED);
     }
-    if pre_meta.len() > MAX_FONT_BYTES as u64 {
+    if max_file_bytes.is_some_and(|limit| pre_meta.len() > limit) {
         return Err(REASON_TOO_LARGE);
     }
 
@@ -491,36 +509,56 @@ fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<f
     if !handle_meta.is_file() {
         return Err(REASON_READ_FAILED);
     }
-    if handle_meta.len() > MAX_FONT_BYTES as u64 {
+    if max_file_bytes.is_some_and(|limit| handle_meta.len() > limit) {
         return Err(REASON_TOO_LARGE);
     }
     Ok(file)
 }
 
-fn read_handle_bounded(file: fs::File) -> Result<Vec<u8>, &'static str> {
-    let hint = file
+#[cfg(feature = "font-import")]
+fn read_handle_bounded(mut file: fs::File) -> Result<Vec<u8>, &'static str> {
+    let file_len = file
         .metadata()
-        .map(|meta| meta.len() as usize)
-        .unwrap_or(0)
-        .min(1024 * 1024);
-    let mut bytes = Vec::with_capacity(hint);
-    file.take(MAX_FONT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| REASON_READ_FAILED)?;
-    if bytes.len() > MAX_FONT_BYTES {
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0);
+    if file_len > MAX_FONT_BYTES {
         return Err(REASON_TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(file_len)
+        .map_err(|_| REASON_READ_FAILED)?;
+    bytes.resize(file_len, 0);
+    let mut filled = 0usize;
+    while filled < file_len {
+        let n = file
+            .read(&mut bytes[filled..])
+            .map_err(|_| REASON_READ_FAILED)?;
+        if n == 0 {
+            bytes.truncate(filled);
+            return Ok(bytes);
+        }
+        filled += n;
+    }
+    // Probe EOF on a stack buffer so exact-sized files never trigger Vec doubling.
+    let mut extra = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut extra).map_err(|_| REASON_READ_FAILED)?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > MAX_FONT_BYTES {
+            return Err(REASON_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&extra[..n]);
     }
     Ok(bytes)
 }
 
 #[cfg(feature = "font-import")]
 fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let file = open_regular_file_nonblocking(path, true)?;
-    read_handle_bounded(file)
-}
-
-pub(crate) fn read_imported_font_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let file = open_regular_file_nonblocking(path, false)?;
+    let file = open_font_file_nonblocking(path, true, Some(MAX_FONT_BYTES as u64))?;
     read_handle_bounded(file)
 }
 
@@ -562,11 +600,19 @@ fn is_eot_magic(bytes: &[u8]) -> bool {
 }
 
 #[cfg(feature = "font-import")]
-fn decode_and_validate_font(raw_bytes: &[u8]) -> Result<ValidatedFont, &'static str> {
-    let sfnt = match detect_format(raw_bytes) {
-        DetectedFormat::Ttf | DetectedFormat::Otf | DetectedFormat::Collection => raw_bytes.to_vec(),
-        DetectedFormat::Woff1 => decode_woff1_bounded(raw_bytes)?,
-        DetectedFormat::Woff2 => decode_woff2_bounded(raw_bytes)?,
+fn decode_and_validate_font(raw_bytes: Vec<u8>) -> Result<ValidatedFont, &'static str> {
+    let sfnt = match detect_format(&raw_bytes) {
+        DetectedFormat::Ttf | DetectedFormat::Otf | DetectedFormat::Collection => raw_bytes,
+        DetectedFormat::Woff1 => {
+            let decoded = decode_woff1_bounded(&raw_bytes)?;
+            drop(raw_bytes);
+            decoded
+        }
+        DetectedFormat::Woff2 => {
+            let decoded = decode_woff2_bounded(&raw_bytes)?;
+            drop(raw_bytes);
+            decoded
+        }
         DetectedFormat::Unsupported => return Err(REASON_UNSUPPORTED_FORMAT),
         DetectedFormat::NotAFont => return Err(REASON_NOT_A_FONT),
     };
@@ -1052,8 +1098,17 @@ fn read_woff2_255_uint16(input: &mut &[u8]) -> Result<u16, &'static str> {
 
 /// Validate WOFF2 header, table directory, and collection directory BEFORE
 /// handing untrusted bytes to `wuff`, preventing collection-header memory bombs.
-#[cfg(feature = "font-import")]
+#[cfg(all(test, feature = "font-import"))]
 fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
+    prevalidate_woff2_header_with_limit(bytes, MAX_FONT_BYTES)
+}
+
+#[cfg(feature = "font-import")]
+fn prevalidate_woff2_header_with_limit(
+    bytes: &[u8],
+    max_font_bytes: usize,
+) -> Result<(), &'static str> {
+    let max_decoded = max_woff2_decoded_bytes(max_font_bytes);
     if bytes.len() < 48 {
         return Err(REASON_CORRUPT);
     }
@@ -1085,7 +1140,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
     {
         return Err(REASON_CORRUPT);
     }
-    if total_sfnt_size > MAX_FONT_BYTES {
+    if total_sfnt_size > max_decoded {
         return Err(REASON_TOO_LARGE);
     }
 
@@ -1114,7 +1169,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
             format != 0
         };
         let orig_len = read_woff2_uint_base128(&mut cursor)? as usize;
-        if orig_len > MAX_FONT_BYTES {
+        if orig_len > max_decoded {
             return Err(REASON_TOO_LARGE);
         }
         let woff_len = if transformed {
@@ -1122,7 +1177,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
             if is_loca && tlen != 0 {
                 return Err(REASON_CORRUPT);
             }
-            if tlen > MAX_FONT_BYTES {
+            if tlen > max_decoded {
                 return Err(REASON_TOO_LARGE);
             }
             tlen
@@ -1132,14 +1187,14 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
         uncompressed_sum = uncompressed_sum
             .checked_add(woff_len)
             .ok_or(REASON_TOO_LARGE)?;
-        if uncompressed_sum > MAX_FONT_BYTES {
+        if uncompressed_sum > max_decoded {
             return Err(REASON_TOO_LARGE);
         }
         let padded = orig_len.checked_next_multiple_of(4).ok_or(REASON_TOO_LARGE)?;
         padded_orig_sum = padded_orig_sum
             .checked_add(padded)
             .ok_or(REASON_TOO_LARGE)?;
-        if padded_orig_sum > MAX_FONT_BYTES {
+        if padded_orig_sum > max_decoded {
             return Err(REASON_TOO_LARGE);
         }
     }
@@ -1169,7 +1224,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
             hdr = hdr
                 .checked_add(12 + usize::from(font_tables) * 16)
                 .ok_or(REASON_TOO_LARGE)?;
-            if hdr > MAX_FONT_BYTES {
+            if hdr > max_decoded {
                 return Err(REASON_TOO_LARGE);
             }
         }
@@ -1181,7 +1236,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
     output_header_size = output_header_size
         .checked_add(padded_orig_sum)
         .ok_or(REASON_TOO_LARGE)?;
-    if output_header_size > MAX_FONT_BYTES {
+    if output_header_size > max_decoded {
         return Err(REASON_TOO_LARGE);
     }
 
@@ -1197,16 +1252,22 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
 
 #[cfg(feature = "font-import")]
 fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
-    prevalidate_woff2_header(bytes)?;
+    decode_woff2_with_limit(bytes, MAX_FONT_BYTES)
+}
+
+#[cfg(feature = "font-import")]
+fn decode_woff2_with_limit(bytes: &[u8], max_font_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let max_decoded = max_woff2_decoded_bytes(max_font_bytes);
+    prevalidate_woff2_header_with_limit(bytes, max_font_bytes)?;
 
     let mut too_large = false;
     let sfnt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         wuff::decompress_woff2_with_custom_brotli(bytes, &mut |compressed, expected_len| {
-            if expected_len > MAX_FONT_BYTES {
+            if expected_len > max_decoded {
                 too_large = true;
                 return Err(io::Error::other("font exceeds size limit").into());
             }
-            let limit = expected_len.min(MAX_FONT_BYTES);
+            let limit = expected_len.min(max_decoded);
             let mut decoder =
                 brotli_decompressor::Decompressor::new(compressed, 4096).take((limit + 1) as u64);
             let initial_cap = compressed
@@ -1221,7 +1282,7 @@ fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
                 if read == 0 {
                     break;
                 }
-                if out.len().saturating_add(read) > MAX_FONT_BYTES {
+                if out.len().saturating_add(read) > max_decoded {
                     too_large = true;
                     return Err(io::Error::other("font exceeds size limit").into());
                 }
@@ -1245,7 +1306,7 @@ fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
     })?;
 
-    if too_large || sfnt.len() > MAX_FONT_BYTES {
+    if too_large || sfnt.len() > max_decoded {
         return Err(REASON_TOO_LARGE);
     }
     Ok(sfnt)
@@ -1308,6 +1369,33 @@ fn has_outline_or_bitmap_glyph(face: &Face<'_>) -> bool {
     })
 }
 
+#[cfg(feature = "font-import")]
+fn file_matches_bytes(path: &Path, content: &[u8]) -> bool {
+    let Ok(mut file) = open_font_file_nonblocking(path, false, Some(MAX_FONT_BYTES as u64)) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() != content.len() as u64 {
+        return false;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    while offset < content.len() {
+        let to_read = buf.len().min(content.len() - offset);
+        let Ok(n) = file.read(&mut buf[..to_read]) else {
+            return false;
+        };
+        if n == 0 || buf[..n] != content[offset..offset + n] {
+            return false;
+        }
+        offset += n;
+    }
+    let mut trailing = [0u8; 1];
+    matches!(file.read(&mut trailing), Ok(0))
+}
+
 /// Write `content` atomically to `dest`, creating the temporary file with final
 /// `0o600` permissions on Unix instead of changing permissions after rename.
 #[cfg(feature = "font-import")]
@@ -1327,10 +1415,7 @@ fn write_font_file_atomic(dest: &Path, content: &[u8]) -> io::Result<()> {
                 true
             }
         };
-        if mode_ok
-            && meta.len() == content.len() as u64
-            && read_imported_font_bytes(dest).is_ok_and(|existing| existing == content)
-        {
+        if mode_ok && meta.len() == content.len() as u64 && file_matches_bytes(dest, content) {
             return Ok(());
         }
     }
@@ -2537,7 +2622,7 @@ mod tests {
                     }
                 }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_and_validate_font(&mutated)
+                    decode_and_validate_font(mutated)
                 }));
                 let result = outcome.unwrap_or_else(|_| {
                     panic!("decoder panicked on {label} mutated variant {idx}")
@@ -3175,5 +3260,86 @@ mod tests {
         );
         assert_eq!(resolved.font.effective_family.as_deref(), Some(first_family.as_str()));
         assert!(resolved.font.effective_file.is_some());
+    }
+
+    #[test]
+    fn decode_and_validate_font_reuses_sfnt_buffer_without_copy() {
+        let raw = build_minimal_ttf("ZeroCopyFamily", 400, false);
+        let orig_ptr = raw.as_ptr();
+        let validated = decode_and_validate_font(raw).unwrap();
+        assert_eq!(
+            validated.sfnt.as_ptr(),
+            orig_ptr,
+            "import must move raw_bytes into sfnt without a second full copy"
+        );
+    }
+
+    #[test]
+    fn file_matches_bytes_compares_in_blocks_and_detects_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("block.bin");
+        let mut data = vec![0xA5u8; 200 * 1024 + 17];
+        data[0] = 0x11;
+        data[131_072] = 0x22;
+        *data.last_mut().unwrap() = 0x33;
+        fs::write(&path, &data).unwrap();
+        assert!(file_matches_bytes(&path, &data));
+
+        let mut changed = data.clone();
+        *changed.last_mut().unwrap() ^= 0xFF;
+        assert!(!file_matches_bytes(&path, &changed));
+        assert!(!file_matches_bytes(&path, &data[..data.len() - 1]));
+
+        let mut extended = data.clone();
+        extended.push(0);
+        assert!(!file_matches_bytes(&path, &extended));
+    }
+
+    #[test]
+    fn woff2_above_decoder_limit_reports_too_large_not_corrupt() {
+        assert_eq!(
+            max_woff2_decoded_bytes(100 * 1024 * 1024),
+            100 * 1024 * 1024
+        );
+        assert_eq!(
+            max_woff2_decoded_bytes(200 * 1024 * 1024),
+            WUFF_WOFF2_MAX_OUTPUT_BYTES
+        );
+
+        // Build a WOFF2 whose decoded output is 130 MiB (above wuff's 128 MiB cap).
+        let big_size: u32 = 130 * 1024 * 1024;
+        let mut woff2_130m = encode_woff2_from_sfnt(&build_minimal_ttf("BigWoff2", 400, false));
+        woff2_130m[16..20].copy_from_slice(&big_size.to_be_bytes());
+        assert_eq!(decode_woff2_bounded(&woff2_130m), Err(REASON_TOO_LARGE));
+        assert_eq!(
+            decode_woff2_with_limit(&woff2_130m, 200 * 1024 * 1024),
+            Err(REASON_TOO_LARGE),
+            "WOFF2 exceeding wuff's 128 MiB cap must still say 文件太大, not 文件已损坏"
+        );
+
+        // Lying totalSfntSize (50 MiB) with table origLength = 130 MiB also says 文件太大.
+        let mut lying_dir = Vec::new();
+        lying_dir.push(63u8); // custom tag, untransformed
+        lying_dir.extend_from_slice(b"XDAT");
+        encode_uint_base128(big_size, &mut lying_dir);
+        let compressed = [0x06u8]; // minimal placeholder compressed stream
+        let mut lying_woff2 = vec![0u8; 48];
+        lying_woff2[0..4].copy_from_slice(b"wOF2");
+        lying_woff2[4..8].copy_from_slice(b"\x00\x01\x00\x00");
+        lying_woff2[12..14].copy_from_slice(&1u16.to_be_bytes());
+        lying_woff2[16..20].copy_from_slice(&(50 * 1024 * 1024u32).to_be_bytes());
+        lying_woff2[20..24].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+        lying_woff2[24..26].copy_from_slice(&1u16.to_be_bytes());
+        lying_woff2.extend_from_slice(&lying_dir);
+        lying_woff2.extend_from_slice(&compressed);
+        while lying_woff2.len() % 4 != 0 {
+            lying_woff2.push(0);
+        }
+        let wlen = lying_woff2.len() as u32;
+        lying_woff2[8..12].copy_from_slice(&wlen.to_be_bytes());
+        assert_eq!(
+            decode_woff2_with_limit(&lying_woff2, 200 * 1024 * 1024),
+            Err(REASON_TOO_LARGE)
+        );
     }
 }
