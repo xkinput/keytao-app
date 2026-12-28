@@ -939,8 +939,9 @@ fn is_empty_picture_override(value: Option<&Value>) -> bool {
 }
 
 fn is_own_picture_id(id: &str) -> bool {
-    id.strip_prefix("custom-")
+    (id.strip_prefix("custom-")
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        || matches!(id, "ink-mist" | "tidal-blue" | "dune-light"))
         && !theme_library::is_bundled_background(id)
 }
 

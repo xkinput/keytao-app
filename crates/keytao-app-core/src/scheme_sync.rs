@@ -362,13 +362,25 @@ fn sanitize_profile_settings(input: &Value) -> Value {
             ui.remove("theme_id");
         }
     }
-    // 系统默认 takes its style from each device. Values of another system would edit it there.
+    // Retired built-in themes from older App versions must not break or overwrite the
+    // receiving device's theme or style; keep only local UI behavior flags.
     if let Some(ui) = settings
         .get_mut("ime_ui")
-        .filter(|ui| ui["theme_id"] == keytao_theme::theme_store::SYSTEM_DEFAULT_THEME_ID)
+        .filter(|ui| {
+            ui["theme_id"]
+                .as_str()
+                .is_some_and(keytao_theme::theme_store::is_retired_built_in_theme)
+        })
         .and_then(Value::as_object_mut)
     {
-        for key in ["accent_color", "corner_radius", "background_color", "orientation", "font_size"] {
+        for key in [
+            "theme_id",
+            "accent_color",
+            "corner_radius",
+            "background_color",
+            "orientation",
+            "font_size",
+        ] {
             ui.remove(key);
         }
     }

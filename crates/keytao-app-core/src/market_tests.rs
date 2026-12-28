@@ -345,7 +345,7 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
     let own_b = format!("custom-{}", "b".repeat(64));
     let own_c = format!("custom-{}", "c".repeat(64));
     let own_d = format!("custom-{}", "d".repeat(64));
-    let recipe_id = "custom-f80ae9090305f6bd85369eb7bc27d3043777686b797c73c12c6bc2bad96c913d";
+    let retired_recipe_id = "custom-f80ae9090305f6bd85369eb7bc27d3043777686b797c73c12c6bc2bad96c913d";
 
     // Theme 1: own pictures in all four places (candidate box light/dark, keyboard light/dark).
     let all_four = json!({
@@ -447,17 +447,17 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
         Some(resolve_theme_editor_preview(&sent_content, true).unwrap().as_str())
     );
 
-    // Theme 2: built-in and recipe pictures MUST stay intact.
+    // Theme 2: current bundled pictures MUST stay intact.
     let bundled = json!({
         "version": 3,
         "meta": { "id": "my.bundled", "name": "Bundled" },
         "light": {
-            "pc": { "panel": { "backgroundImage": "ink-mist" } },
-            "mobile": { "keyboard": { "backgroundImage": recipe_id } }
+            "pc": { "panel": { "backgroundImage": "ridge-day-panel" } },
+            "mobile": { "keyboard": { "backgroundImage": "ridge-day" } }
         },
         "dark": {
-            "pc": { "panel": { "backgroundImage": "tidal-blue" } },
-            "mobile": { "keyboard": { "backgroundImage": "dune-light" } }
+            "pc": { "panel": { "backgroundImage": "sky-night-panel" } },
+            "mobile": { "keyboard": { "backgroundImage": "leaves-night" } }
         }
     })
     .to_string();
@@ -469,10 +469,39 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
         captured_uploads.lock().unwrap()[1]["content"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(sent_bundled.pointer("/light/pc/panel/backgroundImage"), Some(&json!("ink-mist")));
-    assert_eq!(sent_bundled.pointer("/light/mobile/keyboard/backgroundImage"), Some(&json!(recipe_id)));
-    assert_eq!(sent_bundled.pointer("/dark/pc/panel/backgroundImage"), Some(&json!("tidal-blue")));
-    assert_eq!(sent_bundled.pointer("/dark/mobile/keyboard/backgroundImage"), Some(&json!("dune-light")));
+    assert_eq!(sent_bundled.pointer("/light/pc/panel/backgroundImage"), Some(&json!("ridge-day-panel")));
+    assert_eq!(sent_bundled.pointer("/light/mobile/keyboard/backgroundImage"), Some(&json!("ridge-day")));
+    assert_eq!(sent_bundled.pointer("/dark/pc/panel/backgroundImage"), Some(&json!("sky-night-panel")));
+    assert_eq!(sent_bundled.pointer("/dark/mobile/keyboard/backgroundImage"), Some(&json!("leaves-night")));
+
+    // Retired bundled pictures (ink-mist, tidal-blue, dune-light, old recipe hashes) are now
+    // treated like the user's own pictures and stripped on market share.
+    let retired_pics = json!({
+        "version": 3,
+        "meta": { "id": "my.retiredpics", "name": "Retired Pics" },
+        "light": {
+            "pc": { "panel": { "backgroundImage": "ink-mist" } },
+            "mobile": { "keyboard": { "backgroundImage": retired_recipe_id } }
+        },
+        "dark": {
+            "pc": { "panel": { "backgroundImage": "tidal-blue" } },
+            "mobile": { "keyboard": { "backgroundImage": "dune-light" } }
+        }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &retired_pics, false).unwrap();
+    let (stripped_json, _, removed_retired) =
+        prepare_share_content_in(&paths, MarketKind::Theme, "my.retiredpics").unwrap();
+    assert!(removed_retired);
+    let stripped_val: Value = serde_json::from_str(&stripped_json).unwrap();
+    for ptr in [
+        "/light/pc/panel/backgroundImage",
+        "/light/mobile/keyboard/backgroundImage",
+        "/dark/pc/panel/backgroundImage",
+        "/dark/mobile/keyboard/backgroundImage",
+    ] {
+        assert!(stripped_val.pointer(ptr).is_none(), "retired image leaked at {ptr}");
+    }
 
     // Theme 3: light/root loses own picture -> dark must NOT keep empty "" override that changes look.
     let light_with_dark_empty = json!({
@@ -862,7 +891,7 @@ async fn bundled_root_picture_keeps_dark_empty_override_and_replaces_light_own_w
     let keep_override = json!({
         "version": 3,
         "meta": { "id": "my.keepdark", "name": "Keep Dark" },
-        "pc": { "panel": { "backgroundImage": "ink-mist" } },
+        "pc": { "panel": { "backgroundImage": "ridge-day-panel" } },
         "dark": { "pc": { "panel": { "backgroundImage": "" } } }
     })
     .to_string();
@@ -870,14 +899,14 @@ async fn bundled_root_picture_keeps_dark_empty_override_and_replaces_light_own_w
     let (json_text, _, removed) = prepare_share_content_in(&paths, MarketKind::Theme, "my.keepdark").unwrap();
     assert!(!removed);
     let parsed: Value = serde_json::from_str(&json_text).unwrap();
-    assert_eq!(parsed.pointer("/pc/panel/backgroundImage"), Some(&json!("ink-mist")));
+    assert_eq!(parsed.pointer("/pc/panel/backgroundImage"), Some(&json!("ridge-day-panel")));
     assert_eq!(parsed.pointer("/dark/pc/panel/backgroundImage"), Some(&json!("")));
 
     // Root bundled + light own picture -> light becomes "" (no picture), dark keeps root bundled.
     let override_own = json!({
         "version": 3,
         "meta": { "id": "my.rootbundled", "name": "Root Bundled" },
-        "pc": { "panel": { "backgroundImage": "tidal-blue" } },
+        "pc": { "panel": { "backgroundImage": "sky-day-panel" } },
         "light": { "pc": { "panel": { "backgroundImage": own } } }
     })
     .to_string();
@@ -885,7 +914,7 @@ async fn bundled_root_picture_keeps_dark_empty_override_and_replaces_light_own_w
     let (json_text, _, removed) = prepare_share_content_in(&paths, MarketKind::Theme, "my.rootbundled").unwrap();
     assert!(removed);
     let parsed: Value = serde_json::from_str(&json_text).unwrap();
-    assert_eq!(parsed.pointer("/pc/panel/backgroundImage"), Some(&json!("tidal-blue")));
+    assert_eq!(parsed.pointer("/pc/panel/backgroundImage"), Some(&json!("sky-day-panel")));
     assert_eq!(parsed.pointer("/light/pc/panel/backgroundImage"), Some(&json!("")));
 }
 

@@ -134,7 +134,7 @@ async fn scheme_library_preferences_survive_restart_and_cloud_restore() {
 }
 
 #[test]
-fn profile_leaves_the_style_of_the_system_theme_to_each_device() {
+fn profile_strips_retired_built_in_themes_and_keeps_current_ones() {
     let ui = |id: &str| {
         json!({"ime_ui": {
             "theme_id": id, "color_scheme": "dark", "accent_color": "#007AFF",
@@ -142,13 +142,31 @@ fn profile_leaves_the_style_of_the_system_theme_to_each_device() {
             "orientation": "horizontal", "font_size": 17.0, "embedded_composition": true,
         }})
     };
-    assert_eq!(
-        sanitize_profile_settings(&ui("keytao.system")),
-        json!({"ime_ui": {
-            "theme_id": "keytao.system", "color_scheme": "dark", "embedded_composition": true,
-        }})
-    );
-    assert_eq!(sanitize_profile_settings(&ui("keytao.macos")), ui("keytao.macos"));
+    for retired in [
+        "keytao.system",
+        "keytao.standard",
+        "keytao.default",
+        "keytao.macos",
+        "keytao.celadon",
+        "keytao.art-ink",
+    ] {
+        assert_eq!(
+            sanitize_profile_settings(&ui(retired)),
+            json!({"ime_ui": {
+                "color_scheme": "dark", "embedded_composition": true,
+            }}),
+            "{retired}"
+        );
+    }
+    for current in [
+        "keytao.blank",
+        "keytao.peach",
+        "keytao.ridge",
+        "keytao.liquid-glass",
+        "keytao.material-you",
+    ] {
+        assert_eq!(sanitize_profile_settings(&ui(current)), ui(current), "{current}");
+    }
     assert_eq!(sanitize_profile_settings(&json!({})), json!({}));
 }
 
