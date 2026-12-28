@@ -83,6 +83,20 @@ fn store_lock_path(theme_path: &Path) -> PathBuf {
     theme_path.with_file_name(STORE_LOCK_FILE)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static INJECTED_LOCK_ERROR: std::cell::Cell<Option<io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn try_lock_store_file(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = INJECTED_LOCK_ERROR.with(std::cell::Cell::get) {
+        return Err(io::Error::new(kind, "injected store lock error"));
+    }
+    crate::file_lock::lock_file(file, false)
+}
+
 fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, String> {
     let in_process = STORE_LOCK
         .lock()
@@ -111,19 +125,17 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
             });
         }
     };
-    if !dir_exists {
-        if !create_dir || fs::create_dir_all(dir).is_err() {
-            return Ok(StoreLock {
-                _file: None,
-                _in_process: in_process,
-            });
-        }
+    if !dir_exists && (!create_dir || fs::create_dir_all(dir).is_err()) {
+        return Ok(StoreLock {
+            _file: None,
+            _in_process: in_process,
+        });
     }
     if fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
-        return Err(format!(
-            "Invalid theme store lock path: {}",
-            lock_path.display()
-        ));
+        return Ok(StoreLock {
+            _file: None,
+            _in_process: in_process,
+        });
     }
     let file = match fs::OpenOptions::new()
         .write(true)
@@ -132,29 +144,23 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
         .open(&lock_path)
     {
         Ok(file) => file,
-        Err(_) if !create_dir => {
+        Err(_) => {
             return Ok(StoreLock {
                 _file: None,
                 _in_process: in_process,
             });
         }
-        Err(error) => {
-            return Err(format!(
-                "Open theme store lock {}: {error}",
-                lock_path.display()
-            ));
-        }
     };
     let deadline = std::time::Instant::now() + STORE_LOCK_TIMEOUT;
     loop {
-        match file.try_lock() {
+        match try_lock_store_file(&file) {
             Ok(()) => {
                 return Ok(StoreLock {
                     _file: Some(file),
                     _in_process: in_process,
                 });
             }
-            Err(fs::TryLockError::WouldBlock) => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "Theme store lock timed out: {}",
@@ -163,8 +169,11 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
                 }
                 std::thread::sleep(STORE_LOCK_POLL);
             }
-            Err(fs::TryLockError::Error(error)) => {
-                return Err(format!("Lock theme store {}: {error}", lock_path.display()));
+            Err(_) => {
+                return Ok(StoreLock {
+                    _file: None,
+                    _in_process: in_process,
+                });
             }
         }
     }
@@ -797,33 +806,8 @@ fn save_library_source(theme_path: &Path, source: &ThemeSource) -> Result<(), St
 }
 
 fn write_store_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
-    let temporary = path.with_file_name(format!(
-        ".{}.{}.{}.tmp",
-        path.file_stem().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|error| {
-            format!(
-                "Create theme temporary file {}: {error}",
-                temporary.display()
-            )
-        })?;
-    let result = (|| {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|error| format!("Write theme store file {}: {error}", path.display()))
+    crate::write_file_atomic(path, content.as_bytes())
+        .map_err(|error| format!("Write theme store file {}: {error}", path.display()))
 }
 
 /// Duplicate into the editable namespace without changing the active theme.
@@ -3363,15 +3347,15 @@ pub fn adjusted(source: &ThemeSource, record: &ThemeAdjustments) -> Result<Theme
     // 1. Background color
     if let Some(bg_hex) = &record.background_color {
         let bg_val = Value::String(bg_hex.clone());
-        let had_pc_image = [None, Some("light"), Some("dark")].into_iter().any(|v| {
-            let layer = v.and_then(|k| before.get(k)).unwrap_or(&before);
-            layer.pointer("/pc/panel/backgroundImage").is_some()
-        });
-        let had_mobile_image = [None, Some("light"), Some("dark")].into_iter().any(|v| {
-            let layer = v.and_then(|k| before.get(k)).unwrap_or(&before);
-            layer.pointer("/mobile/keyboard/backgroundImage").is_some()
-        });
         for variant in [None, Some("light"), Some("dark")] {
+            let before_mode_hint_bg = match variant {
+                Some(v) => before.get(v).and_then(|l| l.pointer("/pc/modeHint/background")),
+                None => before.pointer("/pc/modeHint/background"),
+            };
+            let mode_hint_is_translucent = before_mode_hint_bg
+                .and_then(Value::as_str)
+                .and_then(crate::parse_color)
+                .is_some_and(|color| color.alpha < 255);
             let layer = match variant {
                 Some(v) => match value.get_mut(v) {
                     Some(layer) => layer,
@@ -3379,64 +3363,47 @@ pub fn adjusted(source: &ThemeSource, record: &ThemeAdjustments) -> Result<Theme
                 },
                 None => &mut value,
             };
-            let previous = &layer["common"]["backgroundColor"];
-            if variant.is_none() || !previous.is_null() {
-                let next = if had_pc_image || had_mobile_image {
-                    bg_val.clone()
-                } else {
-                    replace_background_rgb(previous, &bg_val)
-                };
-                set_optional(layer, &["common", "backgroundColor"], Some(next));
+            if variant.is_none() || !layer["common"]["backgroundColor"].is_null() {
+                set_optional(layer, &["common", "backgroundColor"], Some(bg_val.clone()));
             }
-            if let Some(previous) = layer.pointer("/pc/panel/background").cloned() {
-                let next = if had_pc_image {
-                    bg_val.clone()
-                } else {
-                    replace_background_rgb(&previous, &bg_val)
-                };
-                set_optional(layer, &["pc", "panel", "background"], Some(next));
+            if layer.pointer("/pc/panel/background").is_some() {
+                set_optional(layer, &["pc", "panel", "background"], Some(bg_val.clone()));
             }
+            if mode_hint_is_translucent {
+                set_optional(layer, &["pc", "modeHint", "background"], Some(bg_val.clone()));
+            }
+            remove_field(layer, &["pc", "panel", "material"]);
             remove_field(layer, &["pc", "panel", "backgroundImage"]);
             remove_field(layer, &["pc", "panel", "backgroundGradient"]);
             remove_field(layer, &["pc", "panel", "backgroundGradientAngle"]);
             if !is_legacy_recipe {
-                if let Some(previous) = layer.pointer("/mobile/keyboard/background").cloned() {
-                    let next = if had_mobile_image {
-                        bg_val.clone()
-                    } else {
-                        replace_background_rgb(&previous, &bg_val)
-                    };
-                    set_optional(layer, &["mobile", "keyboard", "background"], Some(next));
+                if layer.pointer("/mobile/keyboard/background").is_some() {
+                    set_optional(
+                        layer,
+                        &["mobile", "keyboard", "background"],
+                        Some(bg_val.clone()),
+                    );
                 }
-                if let Some(previous) = layer.pointer("/mobile/keyboard/pageBackground").cloned() {
-                    let next = if had_mobile_image {
-                        bg_val.clone()
-                    } else {
-                        replace_background_rgb(&previous, &bg_val)
-                    };
+                if layer.pointer("/mobile/keyboard/pageBackground").is_some() {
                     set_optional(
                         layer,
                         &["mobile", "keyboard", "pageBackground"],
-                        Some(next),
+                        Some(bg_val.clone()),
                     );
                 }
                 remove_field(layer, &["mobile", "keyboard", "backgroundImage"]);
                 remove_field(layer, &["mobile", "keyboard", "backgroundOpacity"]);
                 remove_field(layer, &["mobile", "keyboard", "backgroundGradient"]);
                 remove_field(layer, &["mobile", "keyboard", "backgroundGradientAngle"]);
-                if let Some(previous) = layer
+                remove_field(layer, &["mobile", "candidateBar", "material"]);
+                if layer
                     .pointer("/mobile/candidateBar/expandedBackground")
-                    .cloned()
+                    .is_some()
                 {
-                    let next = if had_mobile_image {
-                        bg_val.clone()
-                    } else {
-                        replace_background_rgb(&previous, &bg_val)
-                    };
                     set_optional(
                         layer,
                         &["mobile", "candidateBar", "expandedBackground"],
-                        Some(next),
+                        Some(bg_val.clone()),
                     );
                 }
             }
@@ -4730,7 +4697,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let light = resolve(EffectiveColorScheme::Light);
-        assert_eq!(light.panel.background, color("#F0E0D080"));
+        assert_eq!(light.panel.background, color("#F0E0D0"));
         assert_eq!(light.panel.corner_radius, 14.0);
         assert_eq!(light.candidate.selected_background, color("#558844"));
         assert_eq!(light.font.size, 18.0);
@@ -4777,8 +4744,8 @@ pub(crate) mod tests {
                 ) >= 4.5
             );
         }
-        assert_eq!(light.panel.background, color("#E8DED280"));
-        assert_eq!(dark.panel.background, color("#E8DED2A0"));
+        assert_eq!(light.panel.background, color("#E8DED2"));
+        assert_eq!(dark.panel.background, color("#E8DED2"));
         assert_eq!(light.candidate.corner_radius, 3.0);
         assert_eq!(light.candidate.selected_background, color("#EE5500"));
         assert_eq!(light.font.size, 18.0);
@@ -7317,43 +7284,390 @@ pub(crate) mod tests {
         assert!(!adjustments_path(&lp).exists());
     }
 
-    fn assert_all_resolved_text_roles(
+    /// Independent hand-written table mapping every resolved text pointer to its own surface(s)
+    /// over `backdrop` (deliberately does NOT call `ResolvedSurfaces` or `resolved_foreground_surface`).
+    fn test_surface_colors_for_text_role(
+        resolved: &ResolvedImeTheme,
+        ptr: &str,
+        backdrop: crate::RgbaColor,
+    ) -> (Vec<crate::RgbaColor>, bool) {
+        let panel_bgs = resolved_surface_colors(
+            resolved.panel.background,
+            &resolved.panel.background_gradient,
+            &[backdrop],
+        );
+        let kb = &resolved.mobile["keyboard"];
+        let kb_bgs = mobile_fills(kb, "background", "backgroundGradient", &[backdrop]);
+        let bar = &resolved.mobile["candidateBar"];
+        let bar_bgs = mobile_fills(bar, "background", "", &kb_bgs);
+        let toolbar = &kb["toolbar"];
+        let tb_bar_bgs = mobile_fills(toolbar, "background", "", &kb_bgs);
+        let base_key = &kb["key"];
+
+        match ptr {
+            "/candidate/foreground" | "/candidate/labelColor" | "/candidate/commentColor" => (
+                resolved_surface_colors(resolved.candidate.background, &[], &panel_bgs),
+                false,
+            ),
+            "/candidate/selectedForeground"
+            | "/candidate/selectedLabelColor"
+            | "/candidate/selectedCommentColor" => (
+                resolved_surface_colors(
+                    resolved.candidate.selected_background,
+                    &resolved.candidate.selected_background_gradient,
+                    &panel_bgs,
+                ),
+                false,
+            ),
+            "/candidate/pressedForeground" => (
+                resolved_surface_colors(resolved.candidate.pressed_background, &[], &panel_bgs),
+                false,
+            ),
+            "/navigation/foreground" => (panel_bgs, false),
+            "/navigation/disabledForeground" => (panel_bgs, true),
+            "/modeHint/foreground" => {
+                let mut below = panel_bgs;
+                if !below.contains(&backdrop) {
+                    below.push(backdrop);
+                }
+                (
+                    resolved_surface_colors(resolved.mode_hint.background, &[], &below),
+                    false,
+                )
+            }
+            "/mobile/candidateBar/foreground"
+            | "/mobile/candidateBar/labelColor"
+            | "/mobile/candidateBar/commentColor" => {
+                let mut bgs = mobile_fills(bar, "itemBackground", "", &bar_bgs);
+                bgs.extend_from_slice(&mobile_fills(bar, "expandedBackground", "", &kb_bgs));
+                (bgs, false)
+            }
+            "/mobile/candidateBar/preeditForeground" => (
+                mobile_fills(bar, "preeditBackground", "", &bar_bgs),
+                false,
+            ),
+            "/mobile/candidateBar/selectedForeground"
+            | "/mobile/candidateBar/selectedLabelColor"
+            | "/mobile/candidateBar/selectedCommentColor" => (
+                mobile_fills(
+                    bar,
+                    "selectedBackground",
+                    "selectedBackgroundGradient",
+                    &bar_bgs,
+                ),
+                false,
+            ),
+            "/mobile/keyboard/toolbar/foreground" => (
+                mobile_fills(toolbar, "buttonBackground", "", &tb_bar_bgs),
+                false,
+            ),
+            "/mobile/keyboard/toolbar/selectedForeground" => (
+                mobile_fills(toolbar, "selectedBackground", "", &tb_bar_bgs),
+                false,
+            ),
+            "/mobile/keyboard/bubble/foreground" => (
+                mobile_fills(
+                    &kb["bubble"],
+                    "background",
+                    "backgroundGradient",
+                    &[backdrop],
+                ),
+                false,
+            ),
+            "/mobile/keyboard/key/foreground" | "/mobile/keyboard/key/hintForeground" => (
+                mobile_fills(base_key, "background", "backgroundGradient", &kb_bgs),
+                false,
+            ),
+            "/mobile/keyboard/key/swipeHintForeground" => {
+                let mut bgs = mobile_fills(base_key, "background", "backgroundGradient", &kb_bgs);
+                let char_key: crate::mobile_layout::MobileKey =
+                    serde_json::from_value(json!({"label": "a", "action": {"type": "input"}}))
+                        .unwrap();
+                let char_style = crate::mobile_theme::resolve_mobile_key_style(
+                    &resolved.mobile,
+                    &char_key,
+                    false,
+                    false,
+                    false,
+                );
+                for bg in mobile_fills(&char_style, "background", "backgroundGradient", &kb_bgs) {
+                    if !bgs.contains(&bg) {
+                        bgs.push(bg);
+                    }
+                }
+                (bgs, false)
+            }
+            "/mobile/keyboard/key/pressedForeground" => (
+                mobile_fills(base_key, "pressedBackground", "", &kb_bgs),
+                false,
+            ),
+            _ => {
+                let rest = ptr
+                    .strip_prefix("/mobile/keyboard/")
+                    .unwrap_or_else(|| panic!("unassigned text role {ptr}"));
+                let parts: Vec<&str> = rest.split('/').collect();
+                assert_eq!(parts.len(), 3, "unassigned text role {ptr}");
+                let (group, name, field) = (parts[0], parts[1], parts[2]);
+                let style = match group {
+                    "keyTypes" => {
+                        let action = match name {
+                            "character" => "input",
+                            "function" => "mode",
+                            other => other,
+                        };
+                        let kd: crate::mobile_layout::MobileKey = serde_json::from_value(
+                            json!({"label": "a", "action": {"type": action}}),
+                        )
+                        .unwrap();
+                        crate::mobile_theme::resolve_mobile_key_style(
+                            &resolved.mobile,
+                            &kd,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                    "keyClasses" => {
+                        let kd: crate::mobile_layout::MobileKey = serde_json::from_value(
+                            json!({"label": "a", "action": {"type": "input"}, "style": name}),
+                        )
+                        .unwrap();
+                        crate::mobile_theme::resolve_mobile_key_style(
+                            &resolved.mobile,
+                            &kd,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                    "keyStates" => {
+                        let action = if name == "shiftOn" { "shift" } else { "input" };
+                        let kd: crate::mobile_layout::MobileKey = serde_json::from_value(
+                            json!({"label": "a", "action": {"type": action}}),
+                        )
+                        .unwrap();
+                        crate::mobile_theme::resolve_mobile_key_style(
+                            &resolved.mobile,
+                            &kd,
+                            false,
+                            name == "selected",
+                            name == "shiftOn",
+                        )
+                    }
+                    "keyRows" => {
+                        let row = name.parse::<usize>().ok();
+                        let kd: crate::mobile_layout::MobileKey = serde_json::from_value(
+                            json!({"label": "a", "action": {"type": "input"}}),
+                        )
+                        .unwrap();
+                        crate::mobile_theme::resolve_mobile_key_style_at(
+                            &resolved.mobile,
+                            &kd,
+                            row,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                    "keyIds" => {
+                        let kd: crate::mobile_layout::MobileKey = serde_json::from_value(
+                            json!({"label": name, "value": name, "action": {"type": "input"}}),
+                        )
+                        .unwrap();
+                        crate::mobile_theme::resolve_mobile_key_style(
+                            &resolved.mobile,
+                            &kd,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                    _ => panic!("unassigned text role {ptr}"),
+                };
+                match field {
+                    "foreground" | "hintForeground" => {
+                        let mut bgs =
+                            mobile_fills(&style, "background", "backgroundGradient", &kb_bgs);
+                        if group == "keyStates" && name == "selected" {
+                            if let Some(soft) = kb["keyStates"]["selected"]
+                                .get("softBackground")
+                                .and_then(crate::source::resolved_color)
+                            {
+                                for bg in resolved_surface_colors(soft, &[], &kb_bgs) {
+                                    if !bgs.contains(&bg) {
+                                        bgs.push(bg);
+                                    }
+                                }
+                            }
+                        }
+                        (bgs, false)
+                    }
+                    "pressedForeground" => (
+                        mobile_fills(&style, "pressedBackground", "", &kb_bgs),
+                        false,
+                    ),
+                    _ => panic!("unassigned text role {ptr}"),
+                }
+            }
+        }
+    }
+
+    fn assert_all_resolved_text_roles_over_backdrop(
         label: &str,
         scheme: EffectiveColorScheme,
         resolved: &ResolvedImeTheme,
+        backdrop: crate::RgbaColor,
     ) {
         let json = serde_json::to_value(resolved).unwrap();
         let mut pointers = Vec::new();
         collect_resolved_text_pointers(&json, "", &mut pointers);
         assert!(!pointers.is_empty(), "{label}: no text pointers found");
 
-        let surfaces = ResolvedSurfaces::from_resolved(resolved, scheme);
-
         for ptr in pointers {
-            let surface = resolved_foreground_surface(&ptr)
-                .unwrap_or_else(|| panic!("{label} {scheme:?}: unassigned text role {ptr}"));
             let fg = crate::source::resolved_color(json.pointer(&ptr).unwrap())
                 .unwrap_or_else(|| panic!("{label} {scheme:?}: invalid color at {ptr}"));
-            let mut bgs = surfaces.colors_for(resolved, &ptr, surface);
-            if surface == ResolvedTextSurface::PcPanelDisabled {
+            let (bgs, check_opaque_ink) =
+                test_surface_colors_for_text_role(resolved, &ptr, backdrop);
+            if check_opaque_ink {
                 for bg in bgs {
                     let ratio = crate::contrast_ratio(bg, crate::opaque(fg));
                     assert!(
                         ratio >= 4.5,
-                        "{label} {scheme:?} {ptr} (opaque ink): {ratio:.2} < 4.5"
+                        "{label} {scheme:?} {ptr} (opaque ink, backdrop={backdrop:?}): {ratio:.2} < 4.5"
                     );
                 }
                 continue;
-            }
-            if surface == ResolvedTextSurface::MobileCandidateItem {
-                bgs.extend_from_slice(&surfaces.exp_bgs);
             }
             for bg in bgs {
                 let ratio = crate::contrast_ratio(bg, composite_over(fg, bg));
                 assert!(
                     ratio >= 4.5,
-                    "{label} {scheme:?} {ptr}: {ratio:.2} < 4.5 (fg={fg:?}, bg={bg:?})"
+                    "{label} {scheme:?} {ptr} (backdrop={backdrop:?}): {ratio:.2} < 4.5 (fg={fg:?}, bg={bg:?})"
                 );
+            }
+        }
+    }
+
+    fn assert_all_resolved_text_roles(
+        label: &str,
+        scheme: EffectiveColorScheme,
+        resolved: &ResolvedImeTheme,
+    ) {
+        let backdrop = if scheme == EffectiveColorScheme::Dark {
+            crate::rgba(20, 22, 26, 255)
+        } else {
+            crate::rgba(255, 255, 255, 255)
+        };
+        assert_all_resolved_text_roles_over_backdrop(label, scheme, resolved, backdrop);
+    }
+
+    #[test]
+    fn chosen_background_color_is_opaque_flat_and_readable_over_all_backdrops() {
+        const BACKGROUNDS: [&str; 12] = [
+            "#1A2B3C", "#1C1D21", "#1B2A22", "#272230", "#808080", "#F5EFE6", "#F6F5F2", "#EDF1F6",
+            "#EDF3EE", "#4D7298", "#EAF0F6", "#1E2433",
+        ];
+        const BACKDROPS: [(&str, crate::RgbaColor); 4] = [
+            ("white", crate::rgba(255, 255, 255, 255)),
+            ("black", crate::rgba(0, 0, 0, 255)),
+            ("light-usual", crate::rgba(231, 235, 240, 255)),
+            ("dark-usual", crate::rgba(20, 22, 26, 255)),
+        ];
+
+        let dir = TempDir::new();
+        let path = dir.theme();
+        set_system_palette(&path, Some(SDK_PALETTE)).unwrap();
+
+        // 1. Translucent themes without a chosen backgroundColor remain untouched.
+        for (id, expected_material) in [
+            (LIQUID_GLASS_THEME_ID, crate::PanelMaterial::Liquid),
+            (BLANK_THEME_ID, crate::PanelMaterial::Frosted),
+        ] {
+            let raw = read_source(&path, id).unwrap();
+            let accent_only = adjusted(
+                &raw,
+                &ThemeAdjustments {
+                    accent_color: Some("#D87A32".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let r_raw = resolve_theme_source(&raw, scheme);
+                let r_acc = resolve_theme_source(&accent_only, scheme);
+                assert_eq!(r_raw.panel.material, expected_material, "{id} {scheme:?}");
+                assert_eq!(r_acc.panel.material, expected_material, "{id} {scheme:?} accent-only");
+                assert!(
+                    r_acc.panel.background.alpha < 255,
+                    "{id} {scheme:?} accent-only must stay translucent"
+                );
+            }
+        }
+
+        // 2. Chosen backgroundColor is opaque on every surface carrying it, resolves material
+        //    to Flat, preserves border/highlight/shadow/cornerRadius/translucent keys, and passes
+        //    >= 4.5 contrast over white, black, and both usual backdrops across 13 themes x 12 colors x light/dark.
+        for &(id, _) in BUILT_IN_THEMES {
+            let raw = read_source(&path, id).unwrap();
+            for bg_hex in BACKGROUNDS {
+                let expected = crate::parse_color(bg_hex).unwrap();
+                assert_eq!(expected.alpha, 255);
+                let adj = adjusted(
+                    &raw,
+                    &ThemeAdjustments {
+                        background_color: Some(bg_hex.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let r_raw = resolve_theme_source(&raw, scheme);
+                    let r = resolve_theme_source(&adj, scheme);
+                    assert_eq!(r.ui.background_color, Some(expected), "{id} {scheme:?} {bg_hex} ui");
+                    assert_eq!(r.panel.background, expected, "{id} {scheme:?} {bg_hex} panel");
+                    assert_eq!(
+                        r.panel.material,
+                        crate::PanelMaterial::Flat,
+                        "{id} {scheme:?} {bg_hex} panel material must be flat"
+                    );
+                    assert!(
+                        matches!(
+                            r.mobile["candidateBar"].get("material").and_then(Value::as_str),
+                            None | Some("flat")
+                        ),
+                        "{id} {scheme:?} {bg_hex} candidateBar material must be flat"
+                    );
+                    assert_eq!(
+                        crate::source::resolved_color(&r.mobile["keyboard"]["background"]),
+                        Some(expected),
+                        "{id} {scheme:?} {bg_hex} keyboard"
+                    );
+                    assert_eq!(
+                        crate::source::resolved_color(&r.mobile["keyboard"]["pageBackground"]),
+                        Some(expected),
+                        "{id} {scheme:?} {bg_hex} pageBackground"
+                    );
+                    // Border, highlight, shadow, cornerRadius and translucent keys stay untouched.
+                    assert_eq!(r.panel.border_color, r_raw.panel.border_color, "{id} {scheme:?} borderColor");
+                    assert_eq!(r.panel.border_width, r_raw.panel.border_width, "{id} {scheme:?} borderWidth");
+                    assert_eq!(r.panel.highlight_color, r_raw.panel.highlight_color, "{id} {scheme:?} highlight");
+                    assert_eq!(r.panel.shadow, r_raw.panel.shadow, "{id} {scheme:?} shadow");
+                    assert_eq!(r.panel.shadow_layers, r_raw.panel.shadow_layers, "{id} {scheme:?} shadowLayers");
+                    assert_eq!(r.panel.corner_radius, r_raw.panel.corner_radius, "{id} {scheme:?} radius");
+                    assert_eq!(
+                        r.mobile["keyboard"]["key"]["background"],
+                        r_raw.mobile["keyboard"]["key"]["background"],
+                        "{id} {scheme:?} key background"
+                    );
+                    for (bd_name, bd) in BACKDROPS {
+                        assert_all_resolved_text_roles_over_backdrop(
+                            &format!("{id} bg={bg_hex} bd={bd_name}"),
+                            scheme,
+                            &r,
+                            bd,
+                        );
+                    }
+                }
             }
         }
     }
@@ -7962,6 +8276,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn store_lock_errors_fall_back_to_in_process_mutex_and_read_only_refresh_succeeds() {
+        struct ClearLockInjection;
+        impl Drop for ClearLockInjection {
+            fn drop(&mut self) {
+                INJECTED_LOCK_ERROR.with(|slot| slot.set(None));
+            }
+        }
+
+        // 1. Every non-WouldBlock lock error falls back to the in-process mutex so saving succeeds.
+        for (kind, color) in [
+            (io::ErrorKind::Unsupported, "#D87A32"),
+            (io::ErrorKind::InvalidInput, "#16A34A"),
+            (io::ErrorKind::PermissionDenied, "#2563EB"),
+            (io::ErrorKind::Other, "#7C3AED"),
+        ] {
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let _guard = ClearLockInjection;
+            INJECTED_LOCK_ERROR.with(|slot| slot.set(Some(kind)));
+            set_theme_adjustment(&path, "accentColor", Some(json!(color)))
+                .unwrap_or_else(|e| panic!("lock error {kind:?} must not fail saving: {e}"));
+            drop(_guard);
+            assert_eq!(
+                get_theme_adjustments(&path).unwrap().accent_color.as_deref(),
+                Some(color),
+                "lock error {kind:?} did not persist adjustment"
+            );
+        }
+
+        // 2. A genuinely held OS lock still waits until released and then succeeds.
+        {
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let lock_path = store_lock_path(&path);
+            let holder = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            crate::file_lock::lock_file(&holder, false).unwrap();
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                drop(holder);
+            });
+            let start = std::time::Instant::now();
+            set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32"))).unwrap();
+            let elapsed = start.elapsed();
+            releaser.join().unwrap();
+            assert!(
+                elapsed >= std::time::Duration::from_millis(120),
+                "held lock did not wait: {elapsed:?}"
+            );
+            assert_eq!(
+                get_theme_adjustments(&path).unwrap().accent_color.as_deref(),
+                Some("#D87A32")
+            );
+        }
+
+        // 3. Read-only (0555) folder with up-to-date theme.yaml: refresh_current_theme is Ok(false),
+        //    no lock file is created, and an actual write still reports its own error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let lock_path = store_lock_path(&path);
+            let _ = fs::remove_file(&lock_path);
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555)).unwrap();
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _restore = RestorePerms(dir.0.clone());
+
+            assert_eq!(
+                refresh_current_theme(&path).expect("up-to-date refresh in 0555 dir must succeed"),
+                false
+            );
+            assert!(!lock_path.exists());
+            let write_err = set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32")))
+                .expect_err("real write in 0555 dir must report its own write error");
+            assert!(
+                !write_err.contains("theme store lock"),
+                "error should come from the real write, not the lock: {write_err}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "exports real-core adjusted JSON fixtures for Flutter ADJUST_SHOTS_DIR screenshots"]
     fn export_real_core_adjustment_fixtures() {
         let out_dir = PathBuf::from(
@@ -8003,6 +8412,10 @@ pub(crate) mod tests {
             serde_json::to_string(&sorted).unwrap()
         }
 
+        let renderer_json = |resolved: &ResolvedImeTheme| -> Value {
+            serde_json::from_str(&crate::resolved_renderer_theme_json(resolved).unwrap()).unwrap()
+        };
+
         // 1. adjust-shots.json: keytao.blank untouched + all prefix/suffix records for both
         //    dark (#1D2230) and light (#EDF1F6) screenshot runs.
         let blank = read_source(&path, BLANK_THEME_ID).unwrap();
@@ -8013,8 +8426,8 @@ pub(crate) mod tests {
                 return;
             }
             let drawn = adjusted(source, rec).unwrap();
-            let light = resolve_theme_source(&drawn, EffectiveColorScheme::Light);
-            let dark = resolve_theme_source(&drawn, EffectiveColorScheme::Dark);
+            let light = renderer_json(&resolve_theme_source(&drawn, EffectiveColorScheme::Light));
+            let dark = renderer_json(&resolve_theme_source(&drawn, EffectiveColorScheme::Dark));
             let src_val: Value =
                 serde_json::from_str(&canonical_source_json(&drawn).unwrap()).unwrap();
             shot_entries.insert(
@@ -8054,7 +8467,8 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // 2. real-core-sheet.json: all 13 built-in themes x {#EAF0F6, #1E2433} x {light, dark}.
+        // 2. real-core-sheet.json: all 13 built-in themes x {#EAF0F6, #1E2433} x {light, dark},
+        //    exported with `resolved_renderer_theme_json` so `shadowStyle` matches the real preview.
         let mut sheet_rows = Vec::new();
         for &(id, _) in BUILT_IN_THEMES {
             let raw = read_source(&path, id).unwrap();
@@ -8071,8 +8485,8 @@ pub(crate) mod tests {
                 cells.insert(
                     bg.into(),
                     json!({
-                        "light": resolve_theme_source(&adj, EffectiveColorScheme::Light),
-                        "dark": resolve_theme_source(&adj, EffectiveColorScheme::Dark),
+                        "light": renderer_json(&resolve_theme_source(&adj, EffectiveColorScheme::Light)),
+                        "dark": renderer_json(&resolve_theme_source(&adj, EffectiveColorScheme::Dark)),
                     }),
                 );
             }

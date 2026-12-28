@@ -11,6 +11,8 @@
 pub mod ai_card;
 mod default_look;
 pub mod editor;
+#[path = "../../keytao-core/src/file_lock.rs"]
+mod file_lock;
 pub mod font_resolution;
 pub mod keyboard_store;
 pub mod material_you;
@@ -194,29 +196,94 @@ fn normalize_background_color(value: &str) -> Result<String, String> {
     }
 }
 
-fn write_theme_yaml_atomic(theme_path: &Path, root: &serde_yaml::Value) -> Result<(), String> {
+const WINDOWS_REPLACE_DELAYS_MS: [u64; 7] = [10, 20, 40, 80, 160, 320, 370];
+
+fn is_windows_transient_replace_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn retry_replace_with<T>(
+    mut action: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+    windows: bool,
+) -> std::io::Result<T> {
+    let mut delays = WINDOWS_REPLACE_DELAYS_MS.into_iter();
+    loop {
+        match action() {
+            Err(error) if windows && is_windows_transient_replace_error(&error) => {
+                if let Some(delay) = delays.next() {
+                    sleep(Duration::from_millis(delay));
+                } else {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+fn retry_windows_replace<T>(action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_replace_with(action, std::thread::sleep, cfg!(windows))
+}
+
+fn write_file_atomic_with(
+    path: &Path,
+    content: &[u8],
+    on_open: impl FnOnce(&fs::File),
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    remove_temp: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let content = serde_yaml::to_string(root).map_err(|e| format!("序列化主题配置失败: {e}"))?;
-    let dir = theme_path.parent().unwrap_or_else(|| Path::new("."));
-    let name = theme_path
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("theme.yaml");
+        .unwrap_or("theme");
     let temporary = dir.join(format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let outcome = fs::File::create(&temporary)
-        .and_then(|mut file| {
-            file.write_all(content.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, theme_path));
+    let write_outcome = {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        on_open(&file);
+        file.write_all(content)?;
+        file.sync_all()
+        // `file` drops (closes) here before rename or temporary-file removal.
+    };
+    let outcome = write_outcome.and_then(|()| rename(&temporary, path));
     if outcome.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = remove_temp(&temporary);
     }
-    outcome.map_err(|e| format!("写入主题配置失败 {}: {e}", theme_path.display()))
+    outcome
+}
+
+pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_file_atomic_with(
+        path,
+        content,
+        |_| {},
+        |tmp, dst| retry_windows_replace(|| fs::rename(tmp, dst)),
+        |tmp| {
+            retry_windows_replace(|| match fs::remove_file(tmp) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            })
+        },
+    )
+}
+
+fn write_theme_yaml_atomic(theme_path: &Path, root: &serde_yaml::Value) -> Result<(), String> {
+    let content = serde_yaml::to_string(root).map_err(|e| format!("序列化主题配置失败: {e}"))?;
+    write_file_atomic(theme_path, content.as_bytes())
+        .map_err(|e| format!("写入主题配置失败 {}: {e}", theme_path.display()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3555,5 +3622,160 @@ mod tests {
             serde_json::from_str(&resolved_renderer_theme_json(&light).unwrap()).unwrap();
         assert_eq!(renderer["modeHint"]["textOutlineColor"]["alpha"], 128);
         assert_eq!(renderer["modeHint"]["foreground"]["red"], 26);
+    }
+
+    #[test]
+    fn retry_replace_retries_only_windows_sharing_access_lock_errors_up_to_one_second() {
+        // On Windows, os error 5, 32, 33 retry and succeed once transient lock clears.
+        for code in [5, 32, 33] {
+            let mut attempts = 0;
+            let mut sleeps = Vec::new();
+            let result = retry_replace_with(
+                || {
+                    attempts += 1;
+                    if attempts < 3 {
+                        Err(std::io::Error::from_raw_os_error(code))
+                    } else {
+                        Ok(code)
+                    }
+                },
+                |d| sleeps.push(d),
+                true,
+            );
+            assert_eq!(result.unwrap(), code);
+            assert_eq!(attempts, 3);
+            assert_eq!(
+                sleeps,
+                vec![Duration::from_millis(10), Duration::from_millis(20)]
+            );
+        }
+
+        // Permanent os error 32 stops after ~1s total delay.
+        let mut attempts = 0;
+        let mut total_sleep = Duration::ZERO;
+        let err = retry_replace_with(
+            || -> std::io::Result<()> {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            |d| total_sleep += d,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts, WINDOWS_REPLACE_DELAYS_MS.len() + 1);
+        assert_eq!(total_sleep, Duration::from_millis(1000));
+
+        // Non-matching errors on Windows never retry.
+        for err in [
+            std::io::Error::from_raw_os_error(2),
+            std::io::Error::from_raw_os_error(183),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "synthetic"),
+            std::io::Error::other("other"),
+        ] {
+            let mut attempts = 0;
+            let mut sleeps = 0;
+            let _ = retry_replace_with(
+                || -> std::io::Result<()> {
+                    attempts += 1;
+                    Err(std::io::Error::new(err.kind(), err.to_string()))
+                },
+                |_| sleeps += 1,
+                true,
+            );
+            assert_eq!(attempts, 1);
+            assert_eq!(sleeps, 0);
+        }
+
+        // On non-Windows, even os error 5/32/33 never retry.
+        for code in [5, 32, 33] {
+            let mut attempts = 0;
+            let mut sleeps = 0;
+            let err = retry_replace_with(
+                || -> std::io::Result<()> {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| sleeps += 1,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(code));
+            assert_eq!(attempts, 1);
+            assert_eq!(sleeps, 0);
+        }
+    }
+
+    #[test]
+    fn write_file_atomic_closes_temp_file_before_rename_and_retries_temp_removal() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-atomic-close-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        // 1. Success path: locking the writer's open File in `on_open` proves the writer
+        //    closed it before `rename` runs (probing `lock_file` inside `rename` succeeds).
+        let target = dir.join("theme.yaml");
+        let mut rename_saw_closed = false;
+        write_file_atomic_with(
+            &target,
+            b"version: 2\n",
+            |file| file_lock::lock_file(file, false).unwrap(),
+            |tmp, dst| {
+                let probe = fs::OpenOptions::new().write(true).open(tmp).unwrap();
+                file_lock::lock_file(&probe, false)
+                    .expect("temp file handle must be closed before rename");
+                drop(probe);
+                rename_saw_closed = true;
+                fs::rename(tmp, dst)
+            },
+            |_| unreachable!("remove_temp should not run on success"),
+        )
+        .unwrap();
+        assert!(rename_saw_closed);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "version: 2\n");
+
+        // 2. Failure path: temp removal also sees the closed handle and retries Windows os error 32.
+        let target2 = dir.join("failed.yaml");
+        let mut remove_attempts = 0;
+        let mut remove_sleeps = Vec::new();
+        let err = write_file_atomic_with(
+            &target2,
+            b"version: 2\n",
+            |file| file_lock::lock_file(file, false).unwrap(),
+            |_tmp, _dst| Err(std::io::Error::from_raw_os_error(32)),
+            |tmp| {
+                let probe = fs::OpenOptions::new().write(true).open(tmp).unwrap();
+                file_lock::lock_file(&probe, false)
+                    .expect("temp file handle must be closed before removal");
+                drop(probe);
+                retry_replace_with(
+                    || {
+                        remove_attempts += 1;
+                        if remove_attempts < 2 {
+                            Err(std::io::Error::from_raw_os_error(32))
+                        } else {
+                            fs::remove_file(tmp)
+                        }
+                    },
+                    |d| remove_sleeps.push(d),
+                    true,
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(remove_attempts, 2);
+        assert_eq!(remove_sleeps, vec![Duration::from_millis(10)]);
+        assert!(fs::read_dir(&dir).unwrap().count() == 1); // only target remains, no leftover .tmp
     }
 }
