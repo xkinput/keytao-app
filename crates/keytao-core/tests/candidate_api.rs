@@ -63,7 +63,13 @@ fn smoke_key_sequence_matches_rime_golden_states() {
     let _serialized = serialized();
     let (runtime, dir) = deployed_runtime("rime-golden");
     let session = runtime.create_session().expect("create a session");
-    let states = b"aa ".map(|key| session.process_key_result(u32::from(key), 0).unwrap().state);
+    let states = b"aa ".map(|key| {
+        let mut state = session.process_key_result(u32::from(key), 0).unwrap().state;
+        // The AI shortcut defaults differ per platform; the golden file covers Rime only.
+        state.ai_shortcuts.clear();
+        state.ai_bindings.clear();
+        state
+    });
     drop(session);
     drop(runtime);
     std::fs::remove_dir_all(dir).unwrap();

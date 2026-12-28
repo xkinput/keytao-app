@@ -339,7 +339,10 @@ void main() {
     await _open(tester, size: const Size(1440, 900));
     List<Object?> looks() => [
       for (final preview in tester.widgetList<CandidatePanelPreview>(
-        find.byType(CandidatePanelPreview),
+        find.descendant(
+          of: find.byType(PreviewStage),
+          matching: find.byType(CandidatePanelPreview),
+        ),
       ))
         preview.theme['ui']['effectiveColorScheme'],
     ];
