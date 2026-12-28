@@ -1358,4 +1358,98 @@ do {
     expect(kb.learningEnabled, "controller must re-enable learningEnabled on normal text field")
 }
 
+// =========================================================================
+// 11. Review round 1 (9): AI panel disabled buttons use alpha=1 and >= 4.5:1
+//     text contrast in both light and dark themes.
+// =========================================================================
+do {
+    let darkThemePath = lightThemePath.replacingOccurrences(of: "default-ios-light.json", with: "default-ios-dark.json")
+    let darkTheme = try JSONDecoder().decode(KeyTaoImeTheme.self, from: Data(contentsOf: URL(fileURLWithPath: darkThemePath)))
+    func findButtons(in view: UIView) -> [UIButton] {
+        var result: [UIButton] = []
+        if let b = view as? UIButton { result.append(b) }
+        for sub in view.subviews { result.append(contentsOf: findButtons(in: sub)) }
+        return result
+    }
+    func rgbaOf(_ color: UIColor) -> KeyTaoRgba {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return KeyTaoRgba(
+            red: Int(max(0, min(255, (r * 255).rounded()))),
+            green: Int(max(0, min(255, (g * 255).rounded()))),
+            blue: Int(max(0, min(255, (b * 255).rounded()))),
+            alpha: Int(max(0, min(255, (a * 255).rounded())))
+        )
+    }
+    MainActor.assumeIsolated {
+        for (name, t) in [("light", theme), ("dark", darkTheme)] {
+            let panel = KeyTaoIOSAiPanel(
+                theme: t,
+                capture: { nil },
+                write: { _, _, _ in false },
+                hasFullAccess: { true },
+                modeChanged: {},
+                openSubscription: { _ in },
+                close: {}
+            )
+            panel.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+            panel.setPreviewStateForTesting(sourceText: "今天天气不错", resultText: nil, statusText: "请求失败")
+            panel.layoutIfNeeded()
+            let disabledButtons = findButtons(in: panel).filter { !$0.isEnabled }
+            expect(disabledButtons.count >= 3, "AI error panel (\(name)) must have disabled action buttons")
+            let panelBg = rgbaOf(panel.backgroundColor ?? .black)
+            for btn in disabledButtons {
+                expect(btn.alpha == 1.0, "AI disabled button '\(btn.configuration?.title ?? "")' (\(name)) must keep alpha=1.0, got \(btn.alpha)")
+                let bgColor = btn.configuration?.background.backgroundColor ?? btn.configuration?.baseBackgroundColor ?? .clear
+                let effectiveBg = KeyTaoColorMath.compositeOver(rgbaOf(bgColor), background: panelBg)
+                var attrs = AttributeContainer()
+                if let transformer = btn.configuration?.titleTextAttributesTransformer {
+                    attrs = transformer.transform(attrs)
+                }
+                let fgColor = attrs.foregroundColor ?? btn.configuration?.baseForegroundColor ?? .clear
+                let effectiveFg = KeyTaoColorMath.compositeOver(rgbaOf(fgColor), background: effectiveBg)
+                let ratio = KeyTaoColorMath.contrastRatio(effectiveFg, effectiveBg)
+                expect(ratio >= 4.5,
+                       "AI disabled button '\(btn.configuration?.title ?? "")' (\(name)) contrast must be >= 4.5:1, got \(String(format: "%.2f", ratio)):1")
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 12. Review round 1 (10): Glass behind searchFieldRect (not Back),
+//     press-fx edit glyphs use the key's edit icon, unused helper removed.
+// =========================================================================
+do {
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    var cfg = config
+    cfg.customRows["symbols_emoji_face"] = [
+        [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+         KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+        [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    let spy = SpyDelegate()
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 338)
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    kb.layoutSubviews()
+    let specs = kb.toolbarGlassSpecs()
+    expect(specs.contains(where: { $0.isSearchField && $0.frame.width > 100 }),
+           "unified search must place glass behind searchFieldRect")
+    expect(!specs.contains(where: { !$0.isSearchField && $0.frame.minX < 20 }),
+           "unified search must not place glass behind borderless Back icon")
+
+    // Press effects for edit keys use the same icon glyph as the key
+    for (verb, expected) in [("selectAll", "\u{2611}"), ("copy", "\u{2750}"), ("cut", "\u{2702}"), ("paste", "\u{25A3}")] {
+        let resolved = KeyTaoIOSKeyboardView.pressFxGlyphValue(for: .edit(verb))
+        expect(resolved?.value == expected && resolved?.isEditAction == true,
+               "press-fx for edit(\(verb)) must resolve to '\(expected)', got \(String(describing: resolved))")
+    }
+}
+
 print("PASS: RimeSwitchPanelTests")

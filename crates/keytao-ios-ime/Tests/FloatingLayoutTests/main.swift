@@ -258,6 +258,21 @@ let zeroGap4 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 160, rowCount:
 expectScale(zeroGap4.verticalGap, 0, "configured gap 0 is never inflated to 2")
 expectScale(zeroGap4.rowHeight, 32, "160 with 5 rows and G=0 gives 32pt rows")
 
+// Direct assertion of barGeometry with theme keyInsetY (catches forcing iy=0 in barGeometry).
+let iosBarDefault = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: 50, verticalGap: 6, keyInsetY: 2.5)
+expectScale(iosBarDefault.inset, 8.5, "barGeometry(50, G=6, iy=2.5) inset must be 8.5")
+expectScale(iosBarDefault.itemTop, 8.5, "barGeometry(50, G=6, iy=2.5) itemTop must be 8.5")
+expectScale(iosBarDefault.itemHeight, 33.0, "barGeometry(50, G=6, iy=2.5) itemHeight must be 33.0")
+
+let androidBarDefault = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: 50, verticalGap: 6, keyInsetY: 1.5)
+expectScale(androidBarDefault.inset, 7.5, "barGeometry(50, G=6, iy=1.5) inset must be 7.5")
+expectScale(androidBarDefault.itemTop, 7.5, "barGeometry(50, G=6, iy=1.5) itemTop must be 7.5")
+expectScale(androidBarDefault.itemHeight, 35.0, "barGeometry(50, G=6, iy=1.5) itemHeight must be 35.0")
+
+let clampedBarInset = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: 50, verticalGap: 20, keyInsetY: 2.5)
+expectScale(clampedBarInset.inset, 10.0, "barGeometry(50, G=20, iy=2.5) inset must clamp at 10.0")
+expectScale(clampedBarInset.itemHeight, 30.0, "barGeometry(50, G=20, iy=2.5) itemHeight must stay 30.0")
+
 // Contract A with vertical key inset iy: visible gap (bar -> row 0) vs (row -> row) differs by at most 1 dp
 // for iOS (2.5) and Android (1.5) themes, G 6 and 20, 4 and 5 rows, heights 160 / 238 / 340.
 for iy in [2.5, 1.5] as [CGFloat] {
@@ -276,6 +291,9 @@ for iy in [2.5, 1.5] as [CGFloat] {
                     verticalGap: layout.verticalGap,
                     keyInsetY: iy
                 )
+                let expectedInset = min(10.0, max(4.0, layout.verticalGap + iy))
+                expectScale(bar.inset, expectedInset, "barGeometry inset must include iy=\(iy) for G=\(g) rows=\(rows) H=\(h)")
+                expectScale(bar.inset, layout.barInset, "barGeometry inset must match rowLayout barInset for iy=\(iy) G=\(g) rows=\(rows) H=\(h)")
                 let visibleBarToFirst = (50 + layout.startOffset + iy) - (bar.itemTop + bar.itemHeight)
                 let visibleRowToRow = layout.verticalGap + 2 * iy
                 let diff = abs(visibleBarToFirst - visibleRowToRow)

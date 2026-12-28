@@ -241,6 +241,9 @@ final class KeyTaoIOSAiPanel: UIView {
         let buttonBg: UIColor
         let buttonFg: UIColor
         let buttonBorder: UIColor
+        let disabledButtonBg: UIColor
+        let disabledButtonFg: UIColor
+        let disabledButtonBorder: UIColor
         let buttonBorderWidth: CGFloat
         let accentBg: UIColor
         let accentFg: UIColor
@@ -377,6 +380,26 @@ final class KeyTaoIOSAiPanel: UIView {
             ? bar.borderColor.uiColor.withAlphaComponent(max(0.22, CGFloat(bar.borderColor.alpha) / 255.0 * 0.5))
             : fgRgba.uiColor.withAlphaComponent(0.12)
 
+        let disabledBgRgba = KeyTaoColorMath.compositeOver(
+            buttonBase.withAlpha(Int((Double(buttonBase.alpha) * 0.55).rounded())),
+            background: pageBase
+        )
+        let disabledFgRgba: KeyTaoRgba = {
+            for step in [0.55, 0.62, 0.70, 0.78, 0.86, 0.94, 1.0] {
+                let candidate = buttonFgRgba.withAlpha(Int((Double(buttonFgRgba.alpha) * step).rounded()))
+                let blended = KeyTaoColorMath.compositeOver(candidate, background: disabledBgRgba)
+                if KeyTaoColorMath.contrastRatio(blended, disabledBgRgba) >= 4.5 {
+                    return blended
+                }
+            }
+            return KeyTaoColorMath.readableForeground(
+                preferred: buttonFgRgba,
+                over: disabledBgRgba,
+                fallbacks: [fgRgba],
+                minRatio: 4.5
+            )
+        }()
+
         return Palette(
             panelBg: pageBase.uiColor,
             liveBarBg: liveBase.uiColor,
@@ -390,6 +413,9 @@ final class KeyTaoIOSAiPanel: UIView {
             buttonBg: buttonBase.uiColor,
             buttonFg: buttonFgRgba.uiColor,
             buttonBorder: buttonBorderColor,
+            disabledButtonBg: disabledBgRgba.uiColor,
+            disabledButtonFg: disabledFgRgba.uiColor,
+            disabledButtonBorder: buttonBorderColor.withAlphaComponent(0.55),
             buttonBorderWidth: toolbar.buttonBorderWidth > 0 ? max(pixel, toolbar.buttonBorderWidth) : pixel,
             accentBg: accentBase.uiColor,
             accentFg: accentFgRgba.uiColor,
@@ -951,19 +977,24 @@ final class KeyTaoIOSAiPanel: UIView {
         configuration.contentInsets = compact
             ? NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
             : NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14)
+        let fgColor = enabled ? (selected ? colors.accentFg : colors.buttonFg) : colors.disabledButtonFg
+        let bgColor = enabled ? (selected ? colors.accentBg : colors.buttonBg) : colors.disabledButtonBg
+        let borderColor = enabled ? (selected ? colors.accentBorder : colors.buttonBorder) : colors.disabledButtonBorder
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
             attributes.font = .systemFont(ofSize: compact ? 12.5 : 13, weight: (selected || prominent) ? .semibold : .medium)
+            attributes.foregroundColor = fgColor
             return attributes
         }
-        configuration.baseForegroundColor = selected ? colors.accentFg : colors.buttonFg
-        configuration.baseBackgroundColor = selected ? colors.accentBg : colors.buttonBg
+        configuration.baseForegroundColor = fgColor
+        configuration.baseBackgroundColor = bgColor
+        configuration.background.backgroundColor = bgColor
         configuration.background.cornerRadius = colors.buttonRadius
-        configuration.background.strokeColor = selected ? colors.accentBorder : colors.buttonBorder
+        configuration.background.strokeColor = borderColor
         configuration.background.strokeWidth = colors.buttonBorderWidth
         let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in action() })
         button.isEnabled = enabled
-        button.alpha = enabled ? 1.0 : 0.42
+        button.alpha = 1.0
         if selected { button.accessibilityTraits.insert(.selected) }
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)

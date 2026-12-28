@@ -391,6 +391,16 @@ enum KeyTaoEditHintGlyphs {
         return iconGlyph(for: text)
     }
 
+    static func keyIconGlyph(forEditAction action: String?) -> String? {
+        switch action {
+        case "selectAll": return "\u{2611}"
+        case "copy": return "\u{2750}"
+        case "cut": return "\u{2702}"
+        case "paste": return "\u{25A3}"
+        default: return nil
+        }
+    }
+
     static func toolbarIconGlyph(forEditAction action: String?) -> String? {
         switch action {
         case "selectAll": return "\u{2611}"
@@ -1884,9 +1894,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             let color = toolbarButtonBackground(active: active, selected: selected)
             placeGlass(frame, color: color, radius: toolbar.buttonCornerRadius, tintStrength: selected ? 0.85 : 0.34)
         }
-        for chip in toolbarRects {
-            placeToolbarGlass((chip.drawingRect ?? chip.rect).intersection(chip.rect),
-                              active: isAccentToolbar(chip.action), selected: chip.action.selected)
+        for spec in toolbarGlassSpecs() {
+            if spec.isSearchField {
+                placeGlass(spec.frame, color: theme.mobile.keyboard.key.background, radius: 9)
+            } else {
+                placeToolbarGlass(spec.frame, active: spec.active, selected: spec.selected)
+            }
         }
         if !dismissKeyboardButton.isHidden { placeToolbarGlass(dismissKeyboardChipRect, active: true) }
         for rect in [candidateExpandRect, statusMessageDismissRect, backspacePreviewDismissRect].compactMap({ $0 }) {
@@ -1937,6 +1950,36 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         for view in keyGlassViews.dropFirst(count) { view.isHidden = true }
         #endif
+    }
+
+    struct ToolbarGlassSpec {
+        let frame: CGRect
+        let active: Bool
+        let selected: Bool
+        let isSearchField: Bool
+    }
+
+    func toolbarGlassSpecs() -> [ToolbarGlassSpec] {
+        let isUnifiedSearchBar = candidateBarContent() == .unifiedSearch
+        var result: [ToolbarGlassSpec] = []
+        for chip in toolbarRects {
+            if isUnifiedSearchBar && chip.action.icon == .back { continue }
+            result.append(ToolbarGlassSpec(
+                frame: (chip.drawingRect ?? chip.rect).intersection(chip.rect),
+                active: isAccentToolbar(chip.action),
+                selected: chip.action.selected,
+                isSearchField: false
+            ))
+        }
+        if isUnifiedSearchBar && !searchFieldRect.isEmpty && !isSearchComposing {
+            result.append(ToolbarGlassSpec(
+                frame: searchFieldRect,
+                active: false,
+                selected: false,
+                isSearchField: true
+            ))
+        }
+        return result
     }
 
     override var accessibilityElements: [Any]? {
@@ -10986,21 +11029,25 @@ final class KeyTaoIOSKeyboardView: UIView {
         effects.pruneSnapshots { !allowsPressFxSnapshot($0, blockers: blockers) }
     }
 
-    private func enqueuePressFxGlyph(_ command: KeyTaoKeyCommand, fx: KeyTaoIOSPressFx, rect: CGRect) {
-        guard hasPressFx, !UIAccessibility.isReduceMotionEnabled, window != nil, !candidatePanelExpanded, !functionPanelActive else { return }
-        let value: String
-        let isEdit = command.type == KeyTaoCommandType.edit
+    static func pressFxGlyphValue(for command: KeyTaoKeyCommand) -> (value: String, isEditAction: Bool)? {
         switch command.type {
         case KeyTaoCommandType.input, KeyTaoCommandType.rimeInput, KeyTaoCommandType.directInput:
-            guard let v = command.value, v.count == 1 else { return }
-            value = v
+            guard let v = command.value, v.count == 1 else { return nil }
+            return (v, false)
         case KeyTaoCommandType.edit:
-            guard let v = command.value, let glyph = KeyTaoEditHintGlyphs.iconGlyph(for: v) else { return }
-            value = glyph
-        default: return
+            guard let glyph = KeyTaoEditHintGlyphs.keyIconGlyph(forEditAction: command.value)
+                ?? command.value.flatMap(KeyTaoEditHintGlyphs.iconGlyph(for:)) else { return nil }
+            return (glyph, true)
+        default:
+            return nil
         }
+    }
+
+    private func enqueuePressFxGlyph(_ command: KeyTaoKeyCommand, fx: KeyTaoIOSPressFx, rect: CGRect) {
+        guard hasPressFx, !UIAccessibility.isReduceMotionEnabled, window != nil, !candidatePanelExpanded, !functionPanelActive else { return }
+        guard let resolved = Self.pressFxGlyphValue(for: command) else { return }
         if pressFxGlyphQueue.count == 8 { pressFxGlyphQueue.removeFirst() }
-        pressFxGlyphQueue.append(PressFxGlyph(fx: fx, rect: rect, value: value, isEditAction: isEdit))
+        pressFxGlyphQueue.append(PressFxGlyph(fx: fx, rect: rect, value: resolved.value, isEditAction: resolved.isEditAction))
         startPressFxDisplayLink()
     }
 
@@ -11837,10 +11884,6 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func keyboardVerticalGap() -> CGFloat {
         config.verticalGapDp
-    }
-
-    private func keyboardMaxKeyHeight() -> CGFloat {
-        config.maxKeyHeightDp * config.keyboardHeightScaleFactor
     }
 
     private func candidateTextSize() -> CGFloat {
