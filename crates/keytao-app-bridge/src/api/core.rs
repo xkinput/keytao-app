@@ -3093,11 +3093,11 @@ pub async fn windows_prepare_search_schemas() -> Result<(), String> {
 
 #[cfg(any(target_os = "windows", test))]
 fn is_unrecognized_keytao_uri(arg: &str) -> bool {
-    let trimmed = arg.trim_start();
-    if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("keytao://") {
-        return false;
-    }
-    !matches!(arg, "keytao://ime/open" | "keytao://ime/redeploy")
+    let is_keytao_uri = arg
+        .trim_start()
+        .get(..9)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("keytao://"));
+    is_keytao_uri && !matches!(arg, "keytao://ime/open" | "keytao://ime/redeploy")
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -3428,6 +3428,9 @@ mod tests {
                 "keytao://ime/redeploy".to_string(),
             ]
         );
+        // Byte 9 lies inside a character here.
+        let paths = ["D:\\a中文.zip", "--path=中文", "keyta中文测试", "中"].map(String::from);
+        assert_eq!(filter_windows_app_args(paths.to_vec()), paths);
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

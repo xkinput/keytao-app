@@ -486,7 +486,9 @@ where
         return Err(DOWNLOAD_CANCELLED.into());
     }
 
-    let file_name = if core_speech::is_safe_segment(&package.file_name) {
+    let file_name = if core_speech::is_safe_segment(&package.file_name)
+        && !is_reserved_version_name(&package.file_name)
+    {
         package.file_name.clone()
     } else {
         SENSEVOICE_SMALL_FILE.to_owned()

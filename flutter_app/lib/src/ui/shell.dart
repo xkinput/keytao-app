@@ -255,7 +255,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             c.bridgeReady &&
             c.hasPendingRoute,
       );
-      if (!ready || !mounted || !widget.onboardingReady || !c.bridgeReady) {
+      if (!mounted || !widget.onboardingReady || !c.bridgeReady) return;
+      if (!ready) {
+        // The user stays with unsaved work. Kept, the link would ask forever.
+        c.takePendingRoute();
         return;
       }
       final route = c.takePendingRoute();

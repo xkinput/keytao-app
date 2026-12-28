@@ -17,7 +17,7 @@ import 'package:keytao/src/ui/features/settings/speech_model_widgets.dart';
 import 'package:keytao/src/ui/features/settings/switch_keys.dart';
 import 'package:keytao/src/ui/features/settings/tools_page.dart';
 import 'package:keytao/src/ui/shell.dart';
-import 'package:keytao/src/ui/shell_frame.dart' show openSubPage;
+import 'package:keytao/src/ui/shell_frame.dart' show LeaveGuard, openSubPage;
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -451,6 +451,60 @@ void main() {
     expect(find.text('OtherSub'), findsNothing);
     expect(c.activePage, AppPage.settings);
     expect(find.byKey(const ValueKey('search-mark-active')), findsOneWidget);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('keytao://ime/voice asks once about unsaved work and is over after a no', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.reset);
+
+    final (c, _) = _createController(BridgePlatform.linux);
+    await tester.pumpWidget(
+      KeyTaoApp(
+        controller: c,
+        initialOnboarding: const OnboardingDto(completed: true),
+      ),
+    );
+    await tester.pump();
+    await c.connectEvents();
+    await tester.pumpAndSettle();
+    var asked = 0;
+    var answer = false;
+    openSubPage(
+      tester.element(find.byType(AppShell)),
+      c,
+      (_) => LeaveGuard(
+        dirty: () => true,
+        ask: () async {
+          asked++;
+          return answer;
+        },
+        child: const PageScaffold(title: 'Edit', children: [Text('Unsaved')]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(c.handleLuaActionUrl('keytao://ime/voice'), isTrue);
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(asked, 1);
+    expect(c.hasPendingRoute, isFalse);
+    expect(find.text('Unsaved'), findsOneWidget);
+    expect(c.activePage, AppPage.input);
+
+    answer = true;
+    expect(c.handleLuaActionUrl('keytao://ime/voice'), isTrue);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(asked, 2);
+    expect(find.text('Unsaved'), findsNothing);
+    expect(c.activePage, AppPage.settings);
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
   });
