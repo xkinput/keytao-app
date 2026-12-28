@@ -6890,4 +6890,81 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn x11_onscreen_picture() {
+        let Ok(out_path) = std::env::var("KEYTAO_XVFB_SHOT") else {
+            return;
+        };
+        let out_path = out_path.trim();
+        if out_path.is_empty() {
+            return;
+        }
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, CreateGCAux, Rectangle,
+        };
+        let (conn, screen_num) = RustConnection::connect(None).expect("connect to Xvfb DISPLAY");
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let sw = screen.width_in_pixels;
+        let sh = screen.height_in_pixels;
+
+        // Paint a distinct slate desktop background and a red caret bar at (540, 220).
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().background_pixel(0x00C8D6E5),
+        )
+        .expect("set root bg");
+        conn.clear_area(false, root, 0, 0, sw, sh)
+            .expect("clear root");
+        let gc = conn.generate_id().expect("gen root gc");
+        conn.create_gc(gc, root, &CreateGCAux::new().foreground(0x00E53935))
+            .expect("create root gc");
+        let anchor = CursorAnchor {
+            x: 540,
+            y: 220,
+            height: 24,
+        };
+        conn.poly_fill_rectangle(
+            root,
+            gc,
+            &[Rectangle {
+                x: anchor.x as i16,
+                y: anchor.y as i16,
+                width: 2,
+                height: anchor.height as u16,
+            }],
+        )
+        .expect("draw caret marker");
+        conn.flush().expect("flush root");
+
+        let scenes = load_shared_panel_scenes();
+        let (_, state) = scenes
+            .iter()
+            .find(|(name, _)| name == "ai-wrapped")
+            .expect("ai-wrapped scene");
+        let mut panel = X11OverlayPanel::new().expect("create X11OverlayPanel");
+        panel.show(state, anchor);
+        thread::sleep(Duration::from_millis(220));
+        // Second show settles the 180 ms entrance animation to resting opacity 1.0.
+        panel.show(state, anchor);
+        thread::sleep(Duration::from_millis(120));
+
+        let reply = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, sw, sh, u32::MAX)
+            .expect("get_image request")
+            .reply()
+            .expect("get_image reply");
+        let mut rgba = reply.data;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRX -> RGBX
+            px[3] = 255;
+        }
+        let pixmap = Pixmap::from_vec(
+            rgba,
+            IntSize::from_wh(u32::from(sw), u32::from(sh)).expect("valid screen size"),
+        )
+        .expect("wrap root image");
+        pixmap.save_png(out_path).expect("save Xvfb screen PNG");
+    }
 }
