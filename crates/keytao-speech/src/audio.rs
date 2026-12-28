@@ -47,6 +47,14 @@ pub fn rms_level(samples: &[i16]) -> f32 {
     rms.clamp(0.0, 1.0)
 }
 
+/// Returns true if any 20 ms frame exceeds `SPEECH_FRAME_RMS_MIN`, skipping pure digital
+/// silence without dropping quiet speech over music or steady background noise.
+pub(crate) fn has_audible_signal(samples: &[i16]) -> bool {
+    samples
+        .chunks(FRAME_SAMPLES)
+        .any(|frame| rms_level(frame) >= SPEECH_FRAME_RMS_MIN)
+}
+
 /// Returns true if a single 20 ms frame looks like a speech-bearing frame rather than
 /// silence, steady noise at or near the tracked floor, or an isolated sharp click transient.
 pub fn is_speech_like_frame(frame: &[i16], noise_floor: f32) -> bool {

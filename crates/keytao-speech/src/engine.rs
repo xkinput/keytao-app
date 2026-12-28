@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use memmap2::Mmap;
 
 use crate::audio::{
-    MIN_TRANSCRIBE_SAMPLES, contains_speech, join_segments, split_long_audio,
+    MIN_TRANSCRIBE_SAMPLES, has_audible_signal, join_segments, split_long_audio,
 };
 use crate::error::Error;
 use crate::gguf::{ModelInfo, parse_model_header_from_file};
@@ -476,12 +476,12 @@ impl Recognizer {
         replaced.trim().to_string()
     }
 
-    /// Evaluates SenseVoice's own language tag (`<|nospeech|>`), event tag (`<|Speech|>` vs
-    /// `<|BGM|>`/`<|Breath|>`/etc.), blank-frame share, and mean written-token probability
-    /// to reject noise/hum/breathing hallucinations while preserving quiet speech.
+    /// Evaluates SenseVoice's own language tag (`<|nospeech|>`), blank-frame share, and mean
+    /// written-token probability to reject noise/hum/breathing hallucinations while preserving
+    /// quiet speech and speech over background music, singing, TV, or applause.
+    /// Acoustic event tags (`<|BGM|>`, `<|Applause|>`, etc.) do not reject speech.
     pub(crate) fn accept_decoded_speech(stats: &KeytaoSvDecodeStats, text: &str) -> bool {
         const TOKEN_NOSPEECH: i32 = 24992;
-        const TOKEN_SPEECH_EVENT: i32 = 24993;
 
         if text.is_empty() {
             return false;
@@ -521,9 +521,10 @@ impl Recognizer {
         if stats.lang_id == TOKEN_NOSPEECH || stats.nospeech_prob >= 0.5 {
             return false;
         }
-        if stats.event_id != TOKEN_SPEECH_EVENT && stats.speech_event_prob < 0.5 {
-            return false;
-        }
+        // Measured gap across 4 samples (clean/music/singing/applause/fan/room noise) vs
+        // pure non-speech (music/singing/hum/white/breathing/clicks/applause):
+        //   non-speech with content: mean_token_prob <= 0.547 (<= 0.479 at >= 3 s, blank >= 0.960)
+        //   audible speech:          mean_token_prob >= 0.696 (blank <= 0.896)
         if stats.mean_token_prob < 0.62 {
             return false;
         }
@@ -543,7 +544,7 @@ impl Recognizer {
             return Err(Error::Cancelled);
         }
         self.verify_mapping_intact()?;
-        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !contains_speech(samples) {
+        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(samples) {
             return Ok(String::new());
         }
         let chunks = split_long_audio(samples);
@@ -552,7 +553,7 @@ impl Recognizer {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !contains_speech(chunk) {
+            if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(chunk) {
                 continue;
             }
             let (ids, stats) = self.transcribe_chunk_with_stats(chunk, cancel)?;
@@ -564,37 +565,14 @@ impl Recognizer {
         Ok(combined)
     }
 
-    /// Transcribes a pre-gated utterance segment (used by `Session` after its speech tracker
-    /// has already isolated a candidate segment). Returns `Ok("")` if the model itself classifies
-    /// the segment as no-speech or low-confidence noise.
+    /// Transcribes a streaming utterance segment using the exact same model acceptance rules as
+    /// [`Self::transcribe`].
     pub(crate) fn transcribe_segment(
         &mut self,
         samples: &[i16],
         cancel: &AtomicBool,
     ) -> Result<String, Error> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        self.verify_mapping_intact()?;
-        if samples.len() < MIN_TRANSCRIBE_SAMPLES {
-            return Ok(String::new());
-        }
-        let chunks = split_long_audio(samples);
-        let mut combined = String::new();
-        for chunk in chunks {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            if chunk.len() < MIN_TRANSCRIBE_SAMPLES {
-                continue;
-            }
-            let (ids, stats) = self.transcribe_chunk_with_stats(chunk, cancel)?;
-            let text = self.detokenize(&ids);
-            if Self::accept_decoded_speech(&stats, &text) {
-                combined = join_segments(&combined, &text);
-            }
-        }
-        Ok(combined)
+        self.transcribe(samples, cancel)
     }
 }
 
@@ -646,5 +624,45 @@ mod tests {
         assert_ne!(status, KEYTAO_SV_OK, "huge query_tokens must return an error");
         assert!(handle.is_null(), "handle must remain null on error");
         assert!(!c_err_string(&err_buf).is_empty(), "error buffer must be populated");
+    }
+
+    #[test]
+    fn accept_decoded_speech_ignores_event_tags_and_uses_nospeech_and_certainty() {
+        let base = KeytaoSvDecodeStats {
+            total_audio_frames: 94,
+            blank_frames: 80,
+            written_tokens: 14,
+            mean_token_prob: 0.96,
+            lang_id: 24884, // <|zh|>
+            emo_id: 25004,
+            event_id: 24995, // <|BGM|>
+            nospeech_prob: 0.001,
+            speech_event_prob: 0.004,
+        };
+        assert!(
+            Recognizer::accept_decoded_speech(&base, "开饭时间早上9点至下午5点。"),
+            "BGM/Applause/event tags must not reject confident speech"
+        );
+
+        let mut nospeech_lang = base;
+        nospeech_lang.lang_id = 24992;
+        assert!(!Recognizer::accept_decoded_speech(&nospeech_lang, "开饭时间"));
+
+        let mut nospeech_prob = base;
+        nospeech_prob.nospeech_prob = 0.55;
+        assert!(!Recognizer::accept_decoded_speech(&nospeech_prob, "开饭时间"));
+
+        let mut low_prob = base;
+        low_prob.mean_token_prob = 0.54;
+        assert!(!Recognizer::accept_decoded_speech(&low_prob, "我."));
+
+        let mut high_blank = base;
+        high_blank.blank_frames = 90; // 95.7%
+        high_blank.mean_token_prob = 0.72;
+        assert!(!Recognizer::accept_decoded_speech(&high_blank, "我."));
+
+        let mut punct_only = base;
+        punct_only.mean_token_prob = 0.99;
+        assert!(!Recognizer::accept_decoded_speech(&punct_only, "。"));
     }
 }
