@@ -3,8 +3,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../rust/api/market.dart' show MarketKindDto;
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import '../market/market_share_page.dart';
 import 'keyboard_pictures.dart';
 
 /// Asks for one short text. [check] returns what is wrong with it.
@@ -130,6 +132,14 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
     if (await controller.applyKeyboardProfile(id)) return true;
     throw StateError(controller.error ?? '切换键盘失败');
   }
+
+  /// Opens 「分享到在线市场」 pre-selected to this own keyboard.
+  Future<void> shareKeyboardToMarket(String id) => openMarketShare(
+    context,
+    controller,
+    kind: MarketKindDto.keyboard,
+    localId: id,
+  );
 
   /// Copies the share string, or writes the file.
   Future<void> exportKeyboard(String id, {bool copy = false}) async {

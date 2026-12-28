@@ -251,6 +251,7 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
           builtIn: keyboard.builtIn,
           onDuplicate: () => _duplicate(keyboard),
           onRename: () => perform(() => renameKeyboard(id, name)),
+          onShareToMarket: () => shareKeyboardToMarket(id),
           onCopy: () => perform(() => exportKeyboard(id, copy: true)),
           onExport: () => perform(() => exportKeyboard(id)),
           onDelete: () => perform(() => deleteKeyboard(id, name)),
@@ -380,6 +381,7 @@ List<List<MenuEntry>> keyboardMenu({
   required bool builtIn,
   required VoidCallback onDuplicate,
   required VoidCallback onRename,
+  VoidCallback? onShareToMarket,
   required VoidCallback onCopy,
   required VoidCallback onExport,
   required VoidCallback onDelete,
@@ -395,6 +397,12 @@ List<List<MenuEntry>> keyboardMenu({
       MenuEntry('重命名', icon: AppIcons.pencil, onPress: free ? onRename : null),
   ],
   [
+    if (!builtIn && onShareToMarket != null)
+      MenuEntry(
+        '分享到在线市场',
+        icon: AppIcons.upload,
+        onPress: free ? onShareToMarket : null,
+      ),
     MenuEntry('复制分享串', icon: AppIcons.copy, onPress: free ? onCopy : null),
     MenuEntry('导出文件', icon: AppIcons.upload, onPress: free ? onExport : null),
   ],

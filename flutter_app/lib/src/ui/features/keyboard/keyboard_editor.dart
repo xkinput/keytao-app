@@ -533,6 +533,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
           builtIn: builtIn,
           onDuplicate: _duplicate,
           onRename: _rename,
+          onShareToMarket: () => shareKeyboardToMarket(_id),
           onCopy: () => perform(() => exportKeyboard(_id, copy: true)),
           onExport: () => perform(() => exportKeyboard(_id)),
           onDelete: _delete,
