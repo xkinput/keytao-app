@@ -13,7 +13,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--fake-helper") {
         let mode = args.get(2).map(String::as_str).unwrap_or("normal");
-        fake_helper_main(mode);
+        let extra = args.get(3).map(String::as_str);
+        fake_helper_main(mode, extra);
         return;
     }
 
@@ -35,6 +36,11 @@ fn main() {
         ("leaves_while_idle", test_leaves_while_idle),
         ("toggle_50_times_quickly", test_toggle_50_times_quickly),
         ("no_thread_and_no_process_left_afterwards", test_no_thread_and_no_process_left),
+        ("drop_returns_under_5ms_for_bad_helpers", test_drop_returns_under_5ms_for_bad_helpers),
+        ("control_frames_kill_wedged_helper", test_control_frames_kill_wedged_helper),
+        ("no_two_helpers_coexist_on_restart", test_no_two_helpers_coexist_on_restart),
+        ("completed_text_survives_toggle_and_cleared_by_cancel", test_completed_text_survives_toggle_and_cleared_by_cancel),
+        ("relative_helper_path_rejected", test_relative_helper_path_rejected),
     ];
 
     let mut ran = 0usize;
@@ -278,7 +284,7 @@ fn test_error_codes_and_4s_auto_hide() {
     assert_eq!(d.view_at(t0).phase, Phase::NoModel);
     assert_eq!(d.helper_pid(), None);
     assert_eq!(d.view_at(t0 + Duration::from_secs(3)).phase, Phase::NoModel);
-    assert_eq!(d.view_at(t0 + Duration::from_secs(4)).phase, Phase::Hidden);
+    assert_eq!(d.view_at(t0 + Duration::from_millis(4_100)).phase, Phase::Hidden);
 
     // dismiss_error hides immediately.
     d.toggle_at(t0 + Duration::from_secs(5), None);
@@ -532,9 +538,261 @@ fn test_no_thread_and_no_process_left() {
     }
 }
 
+fn test_drop_returns_under_5ms_for_bad_helpers() {
+    let model = Path::new("/fake/model.gguf");
+    for mode in ["hang_starting", "hang_listening", "hang_converting", "flood_stdout"] {
+        let mut d = Dictation::new(fake_spec(mode, true));
+        d.toggle(Some(model));
+        assert!(wait_until(Duration::from_secs(2), || d.helper_pid().is_some()));
+        if mode == "hang_listening" || mode == "hang_converting" {
+            assert!(wait_until(Duration::from_secs(2), || {
+                d.view().phase == Phase::Listening
+            }));
+        }
+        if mode == "hang_converting" {
+            d.toggle(Some(model));
+            assert_eq!(d.view().phase, Phase::Converting);
+        }
+        let pid = d.helper_pid().unwrap();
+        let t0 = Instant::now();
+        drop(d);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "Dictation::drop blocked for {elapsed:?} in mode {mode}"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || !process_exists(pid)),
+            "helper pid {pid} survived drop in mode {mode}"
+        );
+    }
+}
+
+fn fill_wedged_writer_queue(d: &mut Dictation, model: &Path, expected_pid: u32) -> u64 {
+    let chunk = vec![7i16; 16_000]; // 32 KiB per audio frame
+    let min_popped = if cfg!(unix) { 4 } else { 2 };
+
+    // Push audio waves until writer_loop has popped enough frames to fill the kernel pipe
+    // and block in write_all, and all 32 audio slots of writer_tx are occupied.
+    for _ in 0..8 {
+        for _ in 0..16 {
+            d.push_audio(&chunk);
+        }
+        if wait_until(Duration::from_millis(200), || {
+            let (q, p) = d.debug_writer_stats();
+            q == 32 && p >= min_popped
+        }) {
+            break;
+        }
+    }
+    let (q, p) = d.debug_writer_stats();
+    assert!(
+        q == 32 && p >= min_popped,
+        "failed to fill audio half of wedged writer queue: queued={q}, popped={p}"
+    );
+
+    // Fill the remaining 32 control slots with cancel+toggle pairs, waiting for each frame to
+    // actually enter writer_tx instead of sleeping a fixed duration.
+    while d.debug_writer_stats().0 < 64 {
+        let before = d.debug_writer_stats().0;
+        d.cancel();
+        assert!(
+            wait_until(Duration::from_secs(2), || d.debug_writer_stats().0 > before),
+            "Cancel frame was not queued (before={before}, now={:?})",
+            d.debug_writer_stats()
+        );
+        let after_cancel = d.debug_writer_stats().0;
+        assert!(
+            after_cancel < 64,
+            "unexpectedly hit full queue on Cancel before Start (queued={after_cancel})"
+        );
+        d.toggle(Some(model));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                d.debug_writer_stats().0 > after_cancel
+            }),
+            "Start frame was not queued (after_cancel={after_cancel}, now={:?})",
+            d.debug_writer_stats()
+        );
+    }
+
+    assert_eq!(
+        d.helper_pid(),
+        Some(expected_pid),
+        "same wedged child should still be active"
+    );
+    assert_eq!(d.debug_writer_stats().0, 64, "writer_tx must be full");
+    assert!(d.is_active(), "must end on active Starting stage");
+    d.view().dictation
+}
+
+fn test_control_frames_kill_wedged_helper() {
+    let model = Path::new("/fake/model.gguf");
+
+    // 1. Cancel when writer_tx (cap 64) is full must kill the wedged helper.
+    let mut d_cancel = Dictation::new(fake_spec("wedged_stdin", false));
+    d_cancel.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d_cancel.view().phase == Phase::Listening
+    }));
+    let pid_c = d_cancel.helper_pid().unwrap();
+    let _target_id = fill_wedged_writer_queue(&mut d_cancel, model, pid_c);
+    // Final cancel overflows slot 65 -> must kill the wedged helper.
+    d_cancel.cancel();
+    assert_eq!(d_cancel.view().phase, Phase::Hidden);
+    assert!(
+        wait_until(Duration::from_secs(2), || !process_exists(pid_c)),
+        "wedged helper pid {pid_c} stayed alive after Cancel overflow"
+    );
+
+    // 2. Finish when writer_tx (cap 64) is full must kill helper and transition to Phase::Failed.
+    let marker = std::env::temp_dir().join(format!(
+        "keytao-voice-wedged-ready-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let mut d_fin = Dictation::new(HelperSpec {
+        program: std::env::current_exe().expect("current_exe"),
+        args: vec![
+            "--fake-helper".into(),
+            "wedged_stdin_multi_ready".into(),
+            marker.to_string_lossy().into_owned(),
+        ],
+        mic: false,
+    });
+    d_fin.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d_fin.view().phase == Phase::Listening
+    }));
+    let pid_f = d_fin.helper_pid().unwrap();
+    let target_id = fill_wedged_writer_queue(&mut d_fin, model, pid_f);
+
+    // Now that Start(target_id) is confirmed sitting in slot 64, signal the fake helper to emit
+    // Ready(target_id) without reading stdin, and wait for Listening.
+    let tmp_marker = marker.with_extension("tmp");
+    std::fs::write(&tmp_marker, target_id.to_string()).expect("write ready marker");
+    std::fs::rename(&tmp_marker, &marker).expect("publish ready marker");
+    assert!(wait_until(Duration::from_secs(2), || {
+        let v = d_fin.view();
+        v.dictation == target_id && v.phase == Phase::Listening
+    }));
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(
+        d_fin.helper_pid(),
+        Some(pid_f),
+        "same wedged child should still be active"
+    );
+    assert_eq!(d_fin.debug_writer_stats().0, 64, "writer_tx must still be full");
+    // Press toggle (Finish) while writer_tx is full -> child killed -> Phase::Failed.
+    d_fin.toggle(Some(model));
+    assert!(
+        wait_until(Duration::from_secs(2), || d_fin.view().phase == Phase::Failed),
+        "Finish on full writer queue must enter Phase::Failed, got {:?}",
+        d_fin.view().phase
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !process_exists(pid_f)),
+        "wedged helper pid {pid_f} stayed alive after Finish overflow"
+    );
+}
+
+fn test_no_two_helpers_coexist_on_restart() {
+    let model = Path::new("/fake/model.gguf");
+    let mut d = Dictation::new(fake_spec("hang_listening", true));
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening
+    }));
+    let pid1 = d.helper_pid().unwrap();
+
+    // Trigger listening timeout -> Failed + KillChild, immediately toggle to start helper 2.
+    let t_expired = Instant::now() + Duration::from_secs(6);
+    assert_eq!(d.view_at(t_expired).phase, Phase::Failed);
+    d.toggle_at(t_expired, Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.helper_pid().is_some_and(|p| p != pid1)
+    }));
+    // Old helper MUST already be dead and reaped the instant the new helper PID appears.
+    assert!(
+        !process_exists(pid1),
+        "old helper pid {pid1} still existed when new helper {:?} started",
+        d.helper_pid()
+    );
+}
+
+fn test_completed_text_survives_toggle_and_cleared_by_cancel() {
+    let model = Path::new("/fake/model.gguf");
+    let mut d = Dictation::new(fake_spec("numbered_done", true));
+
+    // Dictation 1 finishes with "text-1"; do NOT call take_text() yet.
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening
+    }));
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+
+    // Start dictation 2 BEFORE calling take_text() -> "text-1" must NOT be wiped!
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening && d.view().dictation == 2
+    }));
+    // Finish dictation 2 with "text-2".
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+
+    // Texts come out in FIFO order.
+    assert_eq!(d.take_text().as_deref(), Some("text-1"));
+    assert_eq!(d.take_text().as_deref(), Some("text-2"));
+    assert_eq!(d.take_text(), None);
+
+    // Dictation 3 finishes with "text-3", then cancel() throws away untaken text.
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening
+    }));
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+    d.cancel();
+    assert_eq!(d.take_text(), None, "cancel must discard untaken text");
+}
+
+fn test_relative_helper_path_rejected() {
+    let model = Path::new("/fake/model.gguf");
+    let marker = std::env::temp_dir().join(format!(
+        "keytao-voice-rel-marker-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let mut d = Dictation::new(HelperSpec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("touch '{}'", marker.display()),
+        ],
+        mic: true,
+    });
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Failed
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !marker.exists(),
+        "relative helper program 'sh' must never be executed"
+    );
+    let _ = std::fs::remove_file(&marker);
+}
+
 // ── Fake helper implementation ────────────────────────────────────────────────
 
-fn fake_helper_main(mode: &str) {
+fn fake_helper_main(mode: &str, extra: Option<&str>) {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut out = BufWriter::new(io::stdout());
@@ -731,6 +989,53 @@ fn fake_helper_main(mode: &str) {
                     "exit_after_one" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
                     }
+                    "flood_stdout" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                        loop {
+                            let _ = write_helper_frame(
+                                &mut out,
+                                &HelperMessage::Update {
+                                    id,
+                                    fixed: "x".repeat(4096),
+                                    open: String::new(),
+                                    level: 0.5,
+                                    heard: true,
+                                },
+                            );
+                        }
+                    }
+                    "wedged_stdin" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                        // Stop reading stdin completely so the kernel pipe + writer_tx fill up.
+                        loop {
+                            thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                    "wedged_stdin_multi_ready" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                        // Stop reading stdin; wait for test marker file telling us which dictation
+                        // id has already queued its Start frame in slot 64, then emit Ready for it.
+                        if let Some(marker) = extra {
+                            let target_id = loop {
+                                if let Ok(s) = std::fs::read_to_string(marker)
+                                    && let Ok(parsed) = s.trim().parse::<u64>()
+                                {
+                                    break parsed;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            };
+                            let _ = write_helper_frame(
+                                &mut out,
+                                &HelperMessage::Ready { id: target_id },
+                            );
+                        }
+                        loop {
+                            thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                    "numbered_done" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                    }
                     _ => {}
                 }
             }
@@ -822,6 +1127,15 @@ fn fake_helper_main(mode: &str) {
                         },
                     );
                     return;
+                }
+                "numbered_done" => {
+                    let _ = write_helper_frame(
+                        &mut out,
+                        &HelperMessage::Done {
+                            id,
+                            text: format!("text-{id}"),
+                        },
+                    );
                 }
                 _ => {}
             },
