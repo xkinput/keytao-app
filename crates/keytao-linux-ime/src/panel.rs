@@ -1345,8 +1345,9 @@ impl PanelRenderer {
             return (out, buffer_width, buffer_height, PanelHitAreas::default());
         }
         let ai_divider_w = self.scale.max(1.0);
+        let ai_divider_gap = panel_gap.max(self.s(4.0));
         let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
-            panel_gap + ai_divider_w + panel_gap
+            ai_divider_gap + ai_divider_w + ai_divider_gap
         } else {
             0.0
         };
@@ -1485,7 +1486,8 @@ impl PanelRenderer {
             .ceil()
             .min(option_height);
         let ai_tab_gap = self.s(6.0);
-        let ai_slot_with_tab = ai_icon_size + ai_tab_gap + ai_tab_w;
+        let ai_slot_inset = self.s(3.0);
+        let ai_slot_with_tab = ai_slot_inset + ai_icon_size + ai_tab_gap + ai_tab_w + ai_slot_inset;
         let compute_minimum_widths = || {
             let ellipsis_width = self.text_bounds(self.ellipsis(), font_size).2;
             model
@@ -1767,16 +1769,17 @@ impl PanelRenderer {
         if show_ai_badge {
             let draw_ai_badge = |pm: &mut Pixmap, slot_x: f32, cy: f32| {
                 if show_ai_tab {
+                    let content_x = slot_x + ai_slot_inset;
                     ai_sparkle::draw_ai_sparkle(
                         pm,
-                        slot_x + ai_icon_size * 0.5,
+                        content_x + ai_icon_size * 0.5,
                         cy,
                         ai_icon_size,
                         ai_color,
                         ai_phase,
                     );
                     let fg = theme.candidate.foreground;
-                    let key_x = slot_x + ai_icon_size + ai_tab_gap;
+                    let key_x = content_x + ai_icon_size + ai_tab_gap;
                     let key_y = cy - ai_tab_h * 0.5;
                     let tab_bg = RgbaColor {
                         red: fg.red,
@@ -1836,7 +1839,7 @@ impl PanelRenderer {
                 let cy = y + option_height * 0.5;
                 draw_ai_badge(&mut pm, panel_pad_left, cy);
                 if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
+                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + ai_divider_gap, cy);
                 }
             } else {
                 let cy = y + option_height * 0.5;
@@ -1844,7 +1847,7 @@ impl PanelRenderer {
                     .map(|idx| areas.candidates[idx].x + areas.candidates[idx].width)
                     .unwrap_or(panel_pad_left);
                 if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, tail_x + panel_gap, cy);
+                    draw_divider(&mut pm, tail_x + ai_divider_gap, cy);
                 }
                 draw_ai_badge(&mut pm, tail_x + ai_divider_slot, cy);
             }
