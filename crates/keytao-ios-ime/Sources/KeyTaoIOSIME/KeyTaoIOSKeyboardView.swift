@@ -370,16 +370,96 @@ enum KeyTaoTablerIcons {
 enum KeyTaoEditHintGlyphs {
     static let all: Set<String> = ["☑", "✂", "❐", "▣"]
 
-    static func iconGlyph(for text: String) -> String? {
-        let stripped = String(text.unicodeScalars.filter { $0.value != 0xFE0E && $0.value != 0xFE0F })
+    static func stripVariationSelectors(_ text: String) -> String {
+        String(text.unicodeScalars.filter { $0.value != 0xFE0E && $0.value != 0xFE0F })
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        switch stripped {
+    }
+
+    static func iconGlyph(for text: String) -> String? {
+        switch stripVariationSelectors(text) {
         case "\u{2611}": return "\u{2611}" // selectAll -> select-all
         case "\u{2750}": return "\u{2750}" // copy -> copy
         case "\u{2702}", "\u{2701}", "\u{2704}": return "\u{2702}" // cut -> scissors (incl. ✁ ✄)
         case "\u{25A3}": return "\u{25A3}" // paste -> clipboard (key hint)
         default: return nil
         }
+    }
+
+    /// Maps all signs eligible to become a Tabler icon on a key (section G + section H).
+    static func keySignIconGlyph(for text: String) -> String? {
+        if let editGlyph = iconGlyph(for: text) { return editGlyph }
+        switch stripVariationSelectors(text) {
+        case "\u{00D7}": return "\u{eb55}" // x
+        case "\u{21BB}": return "\u{eb13}" // refresh
+        case "\u{25BE}", "\u{2304}": return "\u{ea5f}" // chevron-down
+        case "\u{2303}": return "\u{ea62}" // chevron-up
+        case "\u{2192}": return "\u{ea1f}" // arrow-right
+        case "\u{1F310}": return "\u{eb54}" // world
+        case "\u{232B}": return "\u{ea2d}" // backspace
+        case "\u{21B5}", "\u{21A9}", "\u{23CE}": return "\u{ea7c}" // corner-down-left
+        case "\u{21E7}": return "\u{eddd}" // arrow-big-up
+        case "\u{21EA}": return "\u{efef}" // arrow-big-up-lines
+        default: return nil
+        }
+    }
+
+    /// Amendment 10: A sign that may become an icon (sections G and H) is drawn as
+    /// TEXT wherever it stands on `key` when ANY command of `key` (tap, long press,
+    /// swipes, alternates, and their English variants) types that exact text
+    /// (`input`, `directInput`, `rimeInput`; ignoring U+FE0E / U+FE0F). Otherwise it
+    /// becomes an icon only when `key` has at least one command that types nothing.
+    static func iconGlyph(for text: String, on key: KeyTaoKeySpec) -> String? {
+        guard let glyph = keySignIconGlyph(for: text) else { return nil }
+        let normalized = stripVariationSelectors(text)
+        var hasNonTypingCommand = false
+
+        func isTextCommand(_ command: KeyTaoKeyCommand) -> Bool {
+            command.type == KeyTaoCommandType.input
+                || command.type == KeyTaoCommandType.directInput
+                || command.type == KeyTaoCommandType.rimeInput
+        }
+
+        func inspect(_ command: KeyTaoKeyCommand?, implicitText: String? = nil) -> Bool {
+            if let command {
+                if isTextCommand(command) {
+                    if let value = command.value, stripVariationSelectors(value) == normalized {
+                        return true
+                    }
+                    if let fallback = command.fallbackValue, stripVariationSelectors(fallback) == normalized {
+                        return true
+                    }
+                } else {
+                    hasNonTypingCommand = true
+                }
+            } else if let implicitText, stripVariationSelectors(implicitText) == normalized {
+                return true
+            }
+            return false
+        }
+
+        if inspect(key.action, implicitText: key.value ?? key.label) { return nil }
+        if key.asciiAction != nil || key.asciiValue != nil || key.asciiLabel != nil {
+            if inspect(key.asciiAction, implicitText: key.asciiValue ?? key.asciiLabel) { return nil }
+        }
+        if inspect(key.longPress) { return nil }
+        if inspect(key.asciiLongPress) { return nil }
+        if inspect(key.swipeUp) { return nil }
+        if inspect(key.swipeDown) { return nil }
+        if inspect(key.swipeLeft) { return nil }
+        if inspect(key.swipeRight) { return nil }
+        for alt in key.alternates ?? [] {
+            if inspect(alt.action, implicitText: alt.value ?? alt.label) { return nil }
+        }
+        for alt in key.asciiAlternates ?? [] {
+            if inspect(alt.action, implicitText: alt.value ?? alt.label) { return nil }
+        }
+        for item in key.stack ?? [] {
+            if inspect(item.action, implicitText: item.value ?? item.label) { return nil }
+            if item.asciiAction != nil || item.asciiValue != nil || item.asciiLabel != nil {
+                if inspect(item.asciiAction, implicitText: item.asciiValue ?? item.asciiLabel) { return nil }
+            }
+        }
+        return hasNonTypingCommand ? glyph : nil
     }
 
     static func usesIconFont(_ hint: String) -> Bool {
@@ -3679,12 +3759,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         let style = theme.mobile.keyboard.key
         let font = themedFont(size: Self.alternatePanelTextSize * style.fontScale, weight: style.fontWeight)
         let labelWidth = options.map { option -> CGFloat in
-            let resolved = Self.resolvedEditTextAndFont(
-                option.label,
-                baseFont: font,
-                isHintOrSlot: false,
-                isEditAction: option.command.type == KeyTaoCommandType.edit
-            )
+            let optionKey = KeyTaoKeySpec(label: option.label, action: option.command)
+            let resolved = Self.resolvedKeyTextAndFont(option.label, on: optionKey, baseFont: font)
             return resolved.text.size(withAttributes: [.font: resolved.font]).width
         }.max() ?? 0
         let desiredItemWidth = max(Self.alternatePanelMinimumItemWidth, key.rect.width, labelWidth + 12)
@@ -6867,6 +6943,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let stack = key.stack, !stack.isEmpty {
             drawStackKey(
                 stack,
+                on: key,
                 style: style,
                 rect: rect,
                 layout: stackLayout(KeyRect(spec: key, rect: rect)),
@@ -6913,29 +6990,28 @@ final class KeyTaoIOSKeyboardView: UIView {
         let font = fittedFont(for: label, size: baseSize, maxWidth: keyRect.width - 10, weight: style.fontWeight)
         let foregroundProgress = fx.map { $0.swapForeground ? CGFloat(1) : 0 } ?? pressProgress
         let color = keyForegroundColor(style, pressProgress: foregroundProgress)
-        let isEditAction = command == KeyTaoCommandType.edit
         if let mnemonic = activeMnemonic,
            mnemonic.topText != nil || !mnemonic.resolvedBottomLines.isEmpty {
             drawMnemonicKeyLabel(
                 label,
+                on: key,
                 mnemonic: mnemonic,
                 rect: keyRect,
                 color: color,
                 font: font,
-                style: style,
-                isEditAction: isEditAction
+                style: style
             )
             return
         }
         if let slots = key.slots, slots.hasContent, !isEnglishMode, !state.asciiMode {
             drawSlottedKeyLabel(
                 label,
+                on: key,
                 slots: slots,
                 rect: keyRect,
                 color: color,
                 font: font,
-                style: style,
-                isEditAction: isEditAction
+                style: style
             )
             return
         }
@@ -6944,7 +7020,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         case KeyTaoCommandType.keyboardPicker: symbol = "\u{eb54}"
         case KeyTaoCommandType.dismissKeyboard: symbol = "\u{ea5f}"
         case KeyTaoCommandType.edit:
-            symbol = KeyTaoEditHintGlyphs.resolvedGlyph(for: label, isHintOrSlot: false, isEditAction: true)
+            symbol = KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
         case KeyTaoCommandType.mode where key.icon != "label"
             && (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
@@ -6963,7 +7039,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         case KeyTaoCommandType.enter where ["↵", "↩", "⏎"].contains(label)
             || (key.icon != "label" && theme.mobile.keyboard.enterIcon == true && ["换行", "Return"].contains(label)):
             symbol = KeyTaoTablerIcons.cornerDownLeft
-        default: symbol = nil
+        default:
+            symbol = key.icon == "label" ? nil : KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
         }
         if actionForMode(key).type == KeyTaoCommandType.keyboardPicker {
             drawIcon("\u{eb54}", in: keyRect, color: color,
@@ -6983,10 +7060,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let topHint {
             // slots.topRight keeps its old right-hand place.
             let align = key.slots?.topRight == nil ? config.hintAlign : "right"
-            drawKeyHint(topHint, align: align, top: true, rect: keyRect, font: hintFont, style: style)
+            drawKeyHint(topHint, on: key, align: align, top: true, rect: keyRect, font: hintFont, style: style)
         }
         if let bottomHint {
-            drawKeyHint(bottomHint, align: config.bottomHintAlign, top: false, rect: keyRect, font: hintFont, style: style)
+            drawKeyHint(bottomHint, on: key, align: config.bottomHintAlign, top: false, rect: keyRect, font: hintFont, style: style)
         }
     }
 
@@ -6994,6 +7071,18 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func visibleKeyHint(_ hint: String?, style: KeyTaoImeTheme.KeyStyle) -> String? {
         guard let hint, !hint.isEmpty, hint.count != 1 || style.swipeHintVisible else { return nil }
         return hint
+    }
+
+    static func resolvedKeyTextAndFont(
+        _ text: String,
+        on key: KeyTaoKeySpec,
+        baseFont: UIFont
+    ) -> (text: String, font: UIFont) {
+        if let glyph = KeyTaoEditHintGlyphs.iconGlyph(for: text, on: key),
+           let iconFont = Self.iconFont {
+            return (glyph, iconFont.withSize(baseFont.pointSize))
+        }
+        return (text, baseFont)
     }
 
     static func resolvedEditTextAndFont(
@@ -7014,13 +7103,14 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func drawKeyHint(
         _ hint: String,
+        on key: KeyTaoKeySpec,
         align: String,
         top: Bool,
         rect: CGRect,
         font: UIFont,
         style: KeyTaoImeTheme.KeyStyle
     ) {
-        let resolved = Self.resolvedEditTextAndFont(hint, baseFont: font, isHintOrSlot: true, isEditAction: false)
+        let resolved = Self.resolvedKeyTextAndFont(hint, on: key, baseFont: font)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: resolved.font,
             .foregroundColor: (hint.count == 1 ? style.swipeHintForeground : style.hintForeground).uiColor,
@@ -7038,12 +7128,12 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func drawSlottedKeyLabel(
         _ label: String,
+        on key: KeyTaoKeySpec,
         slots: KeyTaoKeySlots,
         rect: CGRect,
         color: UIColor,
         font: UIFont,
-        style: KeyTaoImeTheme.KeyStyle,
-        isEditAction: Bool = false
+        style: KeyTaoImeTheme.KeyStyle
     ) {
         let content = rect.insetBy(dx: 3, dy: 2.5)
         let hasTop = !(slots.topLeft?.isEmpty ?? true)
@@ -7065,7 +7155,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
             return font.withSize(font.pointSize * max(0.01, scale))
         }
-        let resolvedMain = Self.resolvedEditTextAndFont(mainText, baseFont: font, isHintOrSlot: false, isEditAction: isEditAction)
+        let resolvedMain = Self.resolvedKeyTextAndFont(mainText, on: key, baseFont: font)
         drawText(
             resolvedMain.text,
             in: centerRect,
@@ -7078,15 +7168,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         if hasTop, config.keyHintVisible {
             let topRect = CGRect(x: content.minX, y: content.minY, width: content.width, height: topBand)
             if let tl = slots.topLeft, !tl.isEmpty {
-                let r = Self.resolvedEditTextAndFont(tl, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                let r = Self.resolvedKeyTextAndFont(tl, on: key, baseFont: hintFont)
                 drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .left)
             }
             if let tc = slots.topCenter, !tc.isEmpty {
-                let r = Self.resolvedEditTextAndFont(tc, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                let r = Self.resolvedKeyTextAndFont(tc, on: key, baseFont: hintFont)
                 drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .center)
             }
             if let tr = slots.topRight, !tr.isEmpty {
-                let r = Self.resolvedEditTextAndFont(tr, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                let r = Self.resolvedKeyTextAndFont(tr, on: key, baseFont: hintFont)
                 drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .right)
             }
         }
@@ -7099,7 +7189,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     width: content.width,
                     height: lineHeight
                 )
-                let r = Self.resolvedEditTextAndFont(line, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                let r = Self.resolvedKeyTextAndFont(line, on: key, baseFont: hintFont)
                 drawText(r.text, in: lineRect, color: hintColor, font: fitting(r.text, font: r.font, rect: lineRect), alignment: .center)
             }
         }
@@ -7107,12 +7197,12 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func drawMnemonicKeyLabel(
         _ label: String,
+        on key: KeyTaoKeySpec,
         mnemonic: KeyTaoKeyMnemonic,
         rect: CGRect,
         color: UIColor,
         font: UIFont,
-        style: KeyTaoImeTheme.KeyStyle,
-        isEditAction: Bool = false
+        style: KeyTaoImeTheme.KeyStyle
     ) {
         let contentRect = rect.insetBy(dx: 3, dy: 3)
         let hintFont = themedFont(size: min(10, keyHintSize(keySize: rect.size)) * style.hintFontScale, weight: style.fontWeight)
@@ -7129,7 +7219,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
             return font.withSize(font.pointSize * max(0.01, scale))
         }
-        let resolvedLabel = Self.resolvedEditTextAndFont(label, baseFont: font, isHintOrSlot: false, isEditAction: isEditAction)
+        let resolvedLabel = Self.resolvedKeyTextAndFont(label, on: key, baseFont: font)
         drawText(resolvedLabel.text, in: labelRect, color: color, font: fitting(resolvedLabel.text, font: resolvedLabel.font, rect: labelRect), alignment: .center)
         let hintColor = style.hintForeground.uiColor
         if let topText = mnemonic.topText {
@@ -7137,7 +7227,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 x: labelRect.maxX + 1, y: labelRect.minY,
                 width: contentRect.maxX - labelRect.maxX - 1, height: min(lineHeight, labelRect.height)
             )
-            let r = Self.resolvedEditTextAndFont(topText, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+            let r = Self.resolvedKeyTextAndFont(topText, on: key, baseFont: hintFont)
             drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .center)
         }
         for (index, line) in bottomLines.enumerated() {
@@ -7145,13 +7235,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                 x: contentRect.minX, y: contentRect.maxY - bodyHeight + CGFloat(index) * lineHeight,
                 width: contentRect.width, height: lineHeight
             )
-            let r = Self.resolvedEditTextAndFont(line, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+            let r = Self.resolvedKeyTextAndFont(line, on: key, baseFont: hintFont)
             drawText(r.text, in: lineRect, color: hintColor, font: fitting(r.text, font: r.font, rect: lineRect), alignment: .center)
         }
     }
 
     private func drawStackKey(
         _ stack: [KeyTaoKeyStackItem],
+        on key: KeyTaoKeySpec,
         style: KeyTaoImeTheme.KeyStyle,
         rect: CGRect,
         layout: KeyTaoSymbolStackLayout,
@@ -7173,13 +7264,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             let label = stackLabelForMode(item)
             let baseSize = keyLabelSize(for: label, keySize: itemRect.size) * style.fontScale
             let baseFont = fittedFont(for: label, size: baseSize, maxWidth: itemRect.width - 10, weight: style.fontWeight)
-            let itemAction = isEnglishMode ? (item.asciiAction ?? item.action) : item.action
-            let resolved = Self.resolvedEditTextAndFont(
-                label,
-                baseFont: baseFont,
-                isHintOrSlot: false,
-                isEditAction: itemAction?.type == KeyTaoCommandType.edit
-            )
+            let resolved = Self.resolvedKeyTextAndFont(label, on: key, baseFont: baseFont)
             let color = keyForegroundColor(style, pressProgress: itemPressProgress)
             drawText(resolved.text, in: itemRect, color: color, font: resolved.font, alignment: .center)
         }
@@ -7489,7 +7574,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let size = look?.fontSize ?? Self.keyPreviewTextSize * style.fontScale
         let baseFont = themedFont(size: size, weight: style.fontWeight)
-        let resolved = Self.resolvedEditTextAndFont(text, baseFont: baseFont, isHintOrSlot: false, isEditAction: isEditAction)
+        let resolved = Self.resolvedKeyTextAndFont(text, on: key.spec, baseFont: baseFont)
         drawText(
             resolved.text,
             in: bubble,
@@ -7556,12 +7641,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 maxWidth: labelRect.width,
                 weight: style.fontWeight
             )
-            let resolved = Self.resolvedEditTextAndFont(
-                option.label,
-                baseFont: baseFont,
-                isHintOrSlot: false,
-                isEditAction: option.command.type == KeyTaoCommandType.edit
-            )
+            let optionKey = KeyTaoKeySpec(label: option.label, action: option.command)
+            let resolved = Self.resolvedKeyTextAndFont(option.label, on: optionKey, baseFont: baseFont)
             drawText(
                 resolved.text,
                 in: labelRect,

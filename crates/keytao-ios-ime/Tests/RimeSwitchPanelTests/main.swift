@@ -1452,4 +1452,89 @@ do {
     }
 }
 
+// =========================================================================
+// 13. Amendment 10: signs that a key types stay text; otherwise become icons
+//     only when the key has a command that types nothing.
+// =========================================================================
+do {
+    let baseFont = UIFont.systemFont(ofSize: 16)
+
+    // 1. Key 'x' with long press cut and hint '✂' -> icon
+    let xCutKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        longPress: .edit("cut")
+    )
+    let xCutRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: xCutKey, baseFont: baseFont)
+    expect(xCutRes.font.fontName == "KeyTaoIcons" && xCutRes.text == "\u{2702}",
+           "key x with long press cut and hint ✂ must draw as icon")
+
+    // 2. Hint '✂' and a swipe that types '✂' (or '✂️') -> text
+    let swipeCutTextKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        swipeUp: .directInput("✂️"),
+        longPress: .edit("cut")
+    )
+    let swipeCutRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: swipeCutTextKey, baseFont: baseFont)
+    expect(swipeCutRes.font.fontName != "KeyTaoIcons" && swipeCutRes.text == "✂",
+           "hint ✂ with a swipe that types ✂️ must stay text")
+
+    // 3. Hint '×' or '→' typed by a swipe on a key with an edit long press -> text
+    for sign in ["×", "→"] {
+        let keyWithEditAndSwipe = KeyTaoKeySpec(
+            label: "a",
+            value: "a",
+            hint: sign,
+            swipeUp: .directInput(sign),
+            longPress: .edit("selectAll")
+        )
+        let res = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont(sign, on: keyWithEditAndSwipe, baseFont: baseFont)
+        expect(res.font.fontName != "KeyTaoIcons" && res.text == sign,
+               "hint '\(sign)' typed by a swipe on a key with edit long press must stay text")
+    }
+
+    // 4. Hint '🌐' on a key with nextInputMethod -> icon
+    let globeHintKey = KeyTaoKeySpec(
+        label: "中",
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "toggle", fallbackValue: nil),
+        longPress: KeyTaoKeyCommand(type: KeyTaoCommandType.nextInputMethod, value: nil, fallbackValue: nil)
+    )
+    let globeRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("🌐", on: globeHintKey, baseFont: baseFont)
+    expect(globeRes.font.fontName == "KeyTaoIcons" && globeRes.text == KeyTaoTablerIcons.world,
+           "hint 🌐 on a key with nextInputMethod must draw as world icon")
+
+    // 5. Plain typing key (no non-typing command) with hint '×' -> text
+    let plainHintKey = KeyTaoKeySpec(label: "a", value: "a", hint: "×")
+    let plainRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("×", on: plainHintKey, baseFont: baseFont)
+    expect(plainRes.font.fontName != "KeyTaoIcons" && plainRes.text == "×",
+           "hint × on a key with no non-typing command must stay text")
+
+    // 6. English variant (asciiLongPress) typing '✂' keeps '✂' as text
+    let asciiVariantKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        longPress: .edit("cut"),
+        asciiLongPress: .input("✂")
+    )
+    let asciiRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: asciiVariantKey, baseFont: baseFont)
+    expect(asciiRes.font.fontName != "KeyTaoIcons",
+           "when English variant command types ✂, hint ✂ must stay text")
+
+    // 7. Alternate typing '✂' keeps '✂' as text
+    let altVariantKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        longPress: .edit("cut"),
+        alternates: [KeyTaoKeyAlternate(label: "✂", value: "✂")]
+    )
+    let altRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: altVariantKey, baseFont: baseFont)
+    expect(altRes.font.fontName != "KeyTaoIcons",
+           "when an alternate types ✂, hint ✂ must stay text")
+}
+
 print("PASS: RimeSwitchPanelTests")
