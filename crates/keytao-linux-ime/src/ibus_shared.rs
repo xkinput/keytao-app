@@ -16,7 +16,7 @@
 use crate::engine::{
     candidate_panel_layout, ibus_content_type_policy, shift_key_modifiers, ControlAltTap, ImeSession,
 };
-use crate::panel::state_to_panel_input;
+use crate::panel::state_to_desktop_panel_input;
 use keytao_core::{key_policy, ImeState, InputContextPolicy, KeyProcessResult, RIME_RELEASE_MASK};
 use keytao_theme::{
     CandidateOptionModel, CandidatePanelModel, PanelOrientation, ThemeResolver, UiCapabilities,
@@ -776,7 +776,7 @@ pub fn state_to_panel_model(
 ) -> CandidatePanelModel {
     let theme = theme_resolver.current();
     theme.candidate_panel_model(
-        state_to_panel_input(state),
+        state_to_desktop_panel_input(state),
         &UiCapabilities {
             supports_vertical: true,
             ..UiCapabilities::system_lookup_table()
@@ -1055,6 +1055,38 @@ mod tests {
         assert_eq!(
             ibus_text_variant("你").value_signature().as_str(),
             "(sa{sv}sv)"
+        );
+
+        // Desktop-drawn lookup tables (GNOME IBus, kimpanel) append "Tab" to the
+        // first AI candidate for suggestions as well as corrections.
+        let mut suggestion = ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![
+            Candidate {
+                text: "真不错".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "挺好的".into(),
+                ..Candidate::default()
+            },
+        ];
+        let sug_model = state_to_panel_model(&suggestion, &ThemeResolver::new(None, None));
+        assert_eq!(super::candidate_display_text(&sug_model.candidates[0]), "真不错 Tab");
+        assert_eq!(super::candidate_display_text(&sug_model.candidates[1]), "挺好的");
+
+        let mut composing = composing_state();
+        composing.cloud_start = Some(composing.candidates.len());
+        composing.candidates.push(Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..Candidate::default()
+        });
+        let comp_model = state_to_panel_model(&composing, &ThemeResolver::new(None, None));
+        let start = composing.cloud_start.unwrap();
+        assert_eq!(
+            super::candidate_display_text(&comp_model.candidates[start]),
+            "格试→格式 Tab"
         );
     }
 
