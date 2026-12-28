@@ -640,6 +640,21 @@ internal object KeytaoColorMath {
         return (kotlin.math.max(l1, l2) + 0.05) / (kotlin.math.min(l1, l2) + 0.05)
     }
 
+    /**
+     * Returns true when the keyboard bottom surface behind the system navigation bar is light,
+     * meaning the IME window should request dark navigation bar icons (APPEARANCE_LIGHT_NAVIGATION_BARS).
+     */
+    fun isLightNavigationBarBackground(
+        panelBackground: KeytaoRgba,
+        bottomGradientStop: KeytaoRgba?,
+        isDark: Boolean,
+    ): Boolean {
+        val backdrop = if (isDark) KeytaoRgba(17, 18, 20, 255) else KeytaoRgba(255, 255, 255, 255)
+        val surface = bottomGradientStop ?: panelBackground
+        val composited = compositeOver(surface, backdrop)
+        return relativeLuminance(composited) >= 0.18
+    }
+
     fun readableForeground(
         preferred: KeytaoRgba,
         over: KeytaoRgba,

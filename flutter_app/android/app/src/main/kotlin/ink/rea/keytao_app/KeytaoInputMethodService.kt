@@ -44,6 +44,7 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
@@ -369,7 +370,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
-        view.updateTheme(resolvePresentationTheme())
+        val theme = resolvePresentationTheme()
+        view.updateTheme(theme)
+        applyNavigationBarAppearance(theme)
         view.updateState(currentState)
         view.updateSelectionMode(selectionModeActive)
         keyboardHost = host
@@ -535,7 +538,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             selectionModeActive = false
             navigationResetOnShow = false
         }
-        keyboardView?.updateTheme(resolvePresentationTheme())
+        val theme = resolvePresentationTheme()
+        keyboardView?.updateTheme(theme)
+        applyNavigationBarAppearance(theme)
         applyKeyboardPresentation(loadPresentationConfig())
         keyboardView?.warmUpKeySoundPlayer()
         registerClipboardListener()
@@ -589,6 +594,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val started = System.nanoTime()
         super.onWindowShown()
         applyFullHeightImeWindow()
+        applyNavigationBarAppearance(resolvePresentationTheme())
         val mode = presentedKeyboardLayoutMode().name.lowercase(Locale.ROOT)
         val hostHeight = keyboardHost?.height ?: 0
         val keyboardTop = keyboardHost?.keyboardTop ?: 0
@@ -944,7 +950,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             navigationResetOnShow = resetOnShow
         }
         onEvaluateInputViewShown()
-        keyboardView?.updateTheme(resolvePresentationTheme())
+        val theme = resolvePresentationTheme()
+        keyboardView?.updateTheme(theme)
+        applyNavigationBarAppearance(theme)
         applyKeyboardPresentation(loadPresentationConfig())
         if (!inputViewShown) scheduleReadinessRetry()
     }
@@ -970,6 +978,30 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun updatePresentedTheme(theme: KeytaoImeTheme) {
         keyboardView?.updateTheme(theme)
         keyboardHost?.updateTheme(theme)
+        applyNavigationBarAppearance(theme)
+    }
+
+    private fun applyNavigationBarAppearance(theme: KeytaoImeTheme) {
+        val imeWindow = window?.window ?: return
+        val bottomStop = theme.backgroundGradient?.takeIf { it.isNotEmpty() }?.let { stops ->
+            val normalized = ((theme.backgroundGradientAngle % 360.0) + 360.0) % 360.0
+            val argb = if (normalized < 90.0 || normalized > 270.0) stops.first() else stops.last()
+            KeytaoRgba(Color.red(argb), Color.green(argb), Color.blue(argb), Color.alpha(argb))
+        }
+        val lightBackground = KeytaoColorMath.isLightNavigationBarBackground(
+            panelBackground = KeytaoRgba(
+                theme.panelBackground.red,
+                theme.panelBackground.green,
+                theme.panelBackground.blue,
+                theme.panelBackground.alpha,
+            ),
+            bottomGradientStop = bottomStop,
+            isDark = theme.isDark,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            imeWindow.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(imeWindow, imeWindow.decorView).isAppearanceLightNavigationBars = lightBackground
     }
 
     private fun applyKeyboardPresentation(config: KeytaoAndroidImeConfig) {
@@ -1009,6 +1041,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             )
         }
         val theme = resolvePresentationTheme()
+        applyNavigationBarAppearance(theme)
         val flushBottom = layoutMode != KeyboardLayoutMode.FLOATING && keyboardLayoutStateStore.flushBottom
         val safeBottomInset = resolveKeyboardBottomInsetDp(
             systemBottomInsetDp, navigationBottomInsetDp, config.keyboardBottomInsetDp, flushBottom,
