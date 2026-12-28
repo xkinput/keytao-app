@@ -1451,6 +1451,21 @@ void main() {
     expect(controller.canInstall, isTrue);
   });
 
+  test('a switcher key used by an AI shortcut does not stop a cloud restore', () async {
+    controller.dispose();
+    controller = create(mobile: false);
+    expect(await controller.refreshState(), isTrue);
+    core.onSetDesktopSwitcherHotkey = (_) =>
+        throw Exception('已用于「AI 润色与翻译」');
+    final before = controller.desktopSwitcherHotkey;
+    controller.pendingCloudProfile = {
+      'settings': {'desktop_switcher_hotkey': 'F4'},
+    };
+    expect(await controller.applyCloudProfile(), isTrue);
+    expect(controller.desktopSwitcherHotkey, before);
+    expect(controller.pendingCloudProfile, isNull);
+  });
+
   test('uninstalled catalogue versions survive partial refreshes without offering an update', () async {
     SchemeUpdateDto available(String id, String version) => SchemeUpdateDto(
       schemeKey: id, installedVersion: '', latestVersion: version, hasUpdate: false,

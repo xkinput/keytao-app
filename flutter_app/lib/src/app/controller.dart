@@ -6241,9 +6241,13 @@ class AppController extends ChangeNotifier {
     }
     if (settings['desktop_switcher_hotkey'] case final String key
         when !isMobile) {
-      final saved = await core.setDesktopSwitcherHotkey(key: key);
-      desktopSwitcherHotkey = saved.key;
-      desktopSchemaSwitcherHotkeys = saved.schemaKeys;
+      // An AI shortcut of this computer may use the key: keep the local one,
+      // the rest of the profile must still arrive.
+      try {
+        final saved = await core.setDesktopSwitcherHotkey(key: key);
+        desktopSwitcherHotkey = saved.key;
+        desktopSchemaSwitcherHotkeys = saved.schemaKeys;
+      } catch (_) {}
     }
     if (!isMobile &&
         (settings.containsKey('desktop_english_switch_key') ||
