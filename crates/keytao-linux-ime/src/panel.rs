@@ -118,13 +118,13 @@ fn allocate_panel_pixmap(
 const TEXT_FONT_ENV: &str = "KEYTAO_IME_FONT";
 const SYMBOL_FONT_ENV: &str = "KEYTAO_IME_SYMBOL_FONT";
 const TEXT_FALLBACK_PATTERNS: &[&str] = &[
-    "sans-serif:lang=zh",
-    "system-ui:lang=zh",
-    "ui-sans-serif:lang=zh",
-    "Sarasa Gothic SC:lang=zh",
-    "Source Han Sans SC:lang=zh",
-    "Noto Sans CJK SC:lang=zh",
-    "LXGW WenKai:lang=zh",
+    "sans-serif:lang=zh-cn",
+    "system-ui:lang=zh-cn",
+    "ui-sans-serif:lang=zh-cn",
+    "Sarasa Gothic SC:lang=zh-cn",
+    "Source Han Sans SC:lang=zh-cn",
+    "Noto Sans CJK SC:lang=zh-cn",
+    "LXGW WenKai:lang=zh-cn",
 ];
 const SYMBOL_FALLBACK_PATTERNS: &[&str] =
     &["Noto Color Emoji", "emoji", "Noto Sans Symbols 2", "symbol"];
@@ -434,12 +434,33 @@ fn load_font_source_with_samples(
 ) -> Option<FontSource> {
     let library = Library::init().ok()?;
     let mut indices = Vec::new();
+    let mut push_unique = |index: isize| {
+        if index >= 0 && !indices.contains(&index) {
+            indices.push(index);
+        }
+    };
     if let Some(index) = preferred_index {
-        indices.push(index);
+        push_unique(index);
+    } else {
+        // When opening a CJK collection directly by path without fontconfig,
+        // prefer the Simplified Chinese face by family name rather than a fixed
+        // index (index 0 in NotoSansCJK-*.ttc is the Japanese face).
+        for index in 0..MAX_COLLECTION_FACES {
+            let Ok(face) = library.new_face(path, index) else {
+                break;
+            };
+            if face
+                .family_name()
+                .as_deref()
+                .is_some_and(|name| name.trim().ends_with("CJK SC"))
+            {
+                push_unique(index);
+            }
+        }
     }
-    indices.extend(0..MAX_COLLECTION_FACES);
-    indices.sort_unstable();
-    indices.dedup();
+    for index in 0..MAX_COLLECTION_FACES {
+        push_unique(index);
+    }
 
     for index in indices {
         let Ok(face) = library.new_face(path, index) else {
@@ -520,7 +541,7 @@ fn load_text_font_from_value(
     if StdPath::new(value).exists() {
         return load_font_source(value, None).map(|source| (source, None));
     }
-    let pattern = fontconfig_pattern(value, Some("zh"), weight);
+    let pattern = fontconfig_pattern(value, Some("zh-cn"), weight);
     let (path, index, fc_weight) = fc_match(&pattern)?;
     let mut source = load_font_source(&path, index)?;
     source.allow_weight_lookup = true;
@@ -2492,11 +2513,9 @@ impl PanelRenderer {
                     card_label_size,
                     card_theme.font.weight,
                 );
-                let label_slot = if candidate.label.is_empty() {
-                    0.0
-                } else {
-                    label_width + card_inline_gap
-                };
+                // Keep `card_inline_gap` even when an item has no number (e.g.
+                // 10th AI suggestion), matching macOS and Windows.
+                let label_slot = label_width + card_inline_gap;
                 if let Some(wrong) = candidate.replace.as_deref().filter(|s| !s.is_empty()) {
                     let runs = self.build_correction_runs(
                         wrong,
@@ -2712,11 +2731,7 @@ impl PanelRenderer {
                 candidate_theme.foreground
             };
             let label_x = opt_rect.x + card_pad_x;
-            let text_x = if candidate.label.is_empty() {
-                label_x
-            } else {
-                label_x + measure.label_width + card_inline_gap
-            };
+            let text_x = label_x + measure.label_width + card_inline_gap;
             let right = opt_rect.x + opt_rect.width - card_pad_x;
 
             if let Some(lines) = measure.correction_lines.as_ref() {
@@ -4101,7 +4116,7 @@ impl PanelRenderer {
         if self.font_family.is_empty() {
             return None;
         }
-        let pattern = fontconfig_pattern(&self.font_family, Some("zh"), Some(weight));
+        let pattern = fontconfig_pattern(&self.font_family, Some("zh-cn"), Some(weight));
         let (path, index, fc_weight) = fc_match(&pattern)?;
         load_face_for_weight(
             &self.library,
@@ -7536,6 +7551,189 @@ mod tests {
         assert!(
             gap_ih <= gap_ni + 2 && gap_ih <= gap_hk + 2,
             "gap between 'i' and 'h' ({gap_ih}) must stay even with n-i ({gap_ni}) and h-k ({gap_hk}); runs={runs:?}"
+        );
+    }
+
+    #[test]
+    fn preferred_collection_index_wins_over_zero() {
+        let dir = test_temp_dir("preferred_idx");
+        let ttc_path = dir.join("two-faces.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("FaceZero", 360, 40, 220, 400),
+                ("FaceOne", 920, 20, 880, 400),
+            ]),
+        )
+        .expect("write ttc");
+        let path_str = ttc_path.to_str().unwrap();
+        let picked = load_font_source_with_samples(path_str, Some(1), &['A'])
+            .expect("should load face 1");
+        assert_eq!(
+            picked.index, 1,
+            "preferred index 1 must win over index 0 (got {})",
+            picked.index
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collection_opened_by_path_picks_cjk_sc_face() {
+        let dir = test_temp_dir("cjk_sc_path");
+        let ttc_path = dir.join("fake-noto-cjk.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("Fake Sans CJK JP", 360, 40, 220, 400),
+                ("Fake Sans CJK KR", 400, 40, 260, 400),
+                ("Fake Sans CJK SC", 920, 20, 880, 400),
+            ]),
+        )
+        .expect("write fake cjk ttc");
+        let picked = load_font_source_with_samples(ttc_path.to_str().unwrap(), None, &['A'])
+            .expect("should load SC face from path");
+        assert_eq!(
+            picked.index, 2,
+            "collection opened by path without preferred index must pick the 'CJK SC' face by name (got index {})",
+            picked.index
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Also verify real system NotoSansCJK-Regular.ttc and -Bold.ttc when present.
+        let lib = Library::init().expect("ft init");
+        for path in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ] {
+            if !StdPath::new(path).exists() {
+                continue;
+            }
+            let src = load_font_source(path, None).expect("load noto cjk by path");
+            let face = lib.new_face(&src.path, src.index).expect("open picked face");
+            let family = face.family_name().unwrap_or_default();
+            assert!(
+                family.trim().ends_with("CJK SC"),
+                "expected CJK SC face for {path}, got index={} family={family:?}",
+                src.index
+            );
+        }
+    }
+
+    #[test]
+    fn panel_renders_simplified_chinese_men_glyph_in_regular_and_bold() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let lib = Library::init().expect("ft init");
+        let renderer = PanelRenderer::with_scale(source, 2.0).expect("build renderer");
+        for (weight, noto_path) in [
+            (
+                FontWeight::Regular,
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ),
+            (
+                FontWeight::Bold,
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            ),
+        ] {
+            if !StdPath::new(noto_path).exists() {
+                continue;
+            }
+            // Locate SC face (by family name) and JP face (face 0) in Noto CJK.
+            let mut sc_index = None;
+            for idx in 0..MAX_COLLECTION_FACES {
+                if let Ok(face) = lib.new_face(noto_path, idx) {
+                    if face
+                        .family_name()
+                        .as_deref()
+                        .is_some_and(|n| n.trim().ends_with("CJK SC"))
+                    {
+                        sc_index = Some(idx);
+                        break;
+                    }
+                }
+            }
+            let Some(sc_index) = sc_index else { continue };
+            let sc_face = lib.new_face(noto_path, sc_index).expect("sc face");
+            let jp_face = lib.new_face(noto_path, 0).expect("jp face");
+            let sc_gid = sc_face.get_char_index('门' as usize).expect("sc 门 gid");
+            let jp_gid = jp_face.get_char_index('门' as usize).expect("jp 门 gid");
+            assert_ne!(sc_gid, jp_gid, "Noto SC and JP must use distinct glyph ids for 门");
+
+            renderer.ensure_weight_faces(weight);
+            let faces = renderer.weight_faces.borrow();
+            let entry = faces.get(&font_weight_css(weight)).expect("weight entry");
+            let loaded = entry
+                .theme_face
+                .as_ref()
+                .or(entry.default_face.as_ref())
+                .expect("loaded face");
+            let panel_gid = loaded.face.get_char_index('门' as usize).expect("panel 门 gid");
+            let panel_family = loaded.face.family_name().unwrap_or_default();
+            assert_eq!(
+                panel_gid, sc_gid,
+                "panel {weight:?} drew 门 with gid={panel_gid} (family={panel_family:?}), expected SC gid={sc_gid} (JP gid={jp_gid})"
+            );
+        }
+    }
+
+    #[test]
+    fn unnumbered_card_option_preserves_inline_gap_like_macos() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let mut renderer = PanelRenderer::with_scale(source, 2.0).expect("build renderer");
+        let theme = keytao_theme::ResolvedImeTheme::default();
+        let mut state = ImeState::empty();
+        state.prediction = true;
+        // 10 items so item 10 (index 9) has an empty label ("").
+        for i in 0..10 {
+            state.candidates.push(Candidate {
+                text: format!("测试词{i}"),
+                ..Candidate::default()
+            });
+        }
+        let rendered = renderer.render_panel(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            true,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        assert_eq!(rendered.hit_areas.candidates.len(), 10);
+        let r9 = rendered.hit_areas.candidates[9];
+        // Measure the inked left edge of item 10's text inside r9.
+        let w = rendered.width as usize;
+        let bg_off = ((r9.y as usize + 4) * w + (r9.x as usize + 4)) * 4;
+        let bg = &rendered.pixels[bg_off..bg_off + 4];
+        let mut first_ink_x = None;
+        for px in (r9.x.floor() as usize)..(r9.x + r9.width).ceil() as usize {
+            let hit = ((r9.y.floor() as usize + 6)..(r9.y + r9.height).ceil() as usize - 6).any(|py| {
+                let o = (py * w + px) * 4;
+                let p = &rendered.pixels[o..o + 4];
+                (p[0] as i32 - bg[0] as i32).abs()
+                    + (p[1] as i32 - bg[1] as i32).abs()
+                    + (p[2] as i32 - bg[2] as i32).abs()
+                    > 60
+            });
+            if hit {
+                first_ink_x = Some(px as f32);
+                break;
+            }
+        }
+        let scaled = renderer.scale_theme_for_ai_card(&theme);
+        let card_theme = ai_card::card_theme(&scaled, 2.0);
+        let expected_left = r9.x + card_theme.candidate.padding_x + card_theme.candidate.inline_gap;
+        let ink_x = first_ink_x.expect("item 10 should draw text");
+        assert!(
+            ink_x >= expected_left - 2.0,
+            "unnumbered card item text starts at {ink_x}, expected >= {expected_left} (rect.x={}, pad_x={}, inline_gap={})",
+            r9.x,
+            card_theme.candidate.padding_x,
+            card_theme.candidate.inline_gap
         );
     }
 }
