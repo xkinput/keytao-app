@@ -142,10 +142,12 @@ impl ITfCompositionSink_Impl for PanelAnchorSink_Impl {
         _ecwrite: u32,
         _composition: Option<&ITfComposition>,
     ) -> Result<()> {
-        // No TsfState borrow, Rime reset, document write, or window operation.
-        // This callback is allowed to run synchronously inside any host call.
-        self.terminated.set(true);
-        Ok(())
+        crate::guard(|| {
+            // No TsfState borrow, Rime reset, document write, or window operation.
+            // This callback is allowed to run synchronously inside any host call.
+            self.terminated.set(true);
+            Ok(())
+        })
     }
 }
 

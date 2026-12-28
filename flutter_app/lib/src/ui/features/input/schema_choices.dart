@@ -1,6 +1,11 @@
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
 import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import '../../schema_logo.dart';
 
 typedef _Schema = ({
   bool active,
@@ -11,6 +16,48 @@ typedef _Schema = ({
   bool ready,
 });
 
+const _menuLogoSize = 20.0;
+final _unsafeLogoName = RegExp(r'[/\\:\x00]|^\.\.?$|[. ]$');
+
+/// Logo path for a schema (or the active schema when omitted): rendered schema
+/// logo first, then package logo, else null.
+String? schemaLogoPath(
+  AppController c, {
+  String? packageKey,
+  String? schemaId,
+  bool active = true,
+}) {
+  if (active && !c.activeSchemeDownloaded) return null;
+  final sep = Platform.pathSeparator;
+  final pkg = packageKey ??
+      c.isolatedPackages.where((p) => p.active).firstOrNull?.packageKey ??
+      c.activeSchemeKey;
+  final id = schemaId ?? c.currentSchemaId;
+  final activePath = c.activeSchemaLogoPath;
+  final inLogoDir = activePath != null &&
+      File(activePath).parent.path.endsWith('$sep.keytao-logo');
+  if (active && id != null && id.isNotEmpty && !_unsafeLogoName.hasMatch(id)) {
+    final dir = inLogoDir
+        ? File(activePath).parent.path
+        : '${c.info.userRoot}$sep.keytao-logo';
+    final rendered = '$dir$sep$id.png';
+    if (File(rendered).existsSync()) return rendered;
+  }
+  if (active &&
+      !inLogoDir &&
+      (schemaId == null || schemaId == c.currentSchemaId) &&
+      activePath != null &&
+      activePath.isNotEmpty &&
+      File(activePath).existsSync()) {
+    return activePath;
+  }
+  final key = pkg.isNotEmpty ? pkg : (id ?? '');
+  final pkgLogo = key.isEmpty ? null : c.effectiveSchemeLogoPath(key);
+  return pkgLogo != null && pkgLogo.isNotEmpty && File(pkgLogo).existsSync()
+      ? pkgLogo
+      : null;
+}
+
 /// The menu below the name of the current scheme: every schema of the active
 /// package, then those of the other installed ones.
 List<MenuEntry> schemaChoices(AppController c) {
@@ -19,8 +66,13 @@ List<MenuEntry> schemaChoices(AppController c) {
   for (final schema in all) {
     counts[schema.name] = (counts[schema.name] ?? 0) + 1;
   }
+  final logos = [
+    for (final s in all)
+      schemaLogoPath(c, packageKey: s.packageKey, schemaId: s.id, active: s.active),
+  ];
+  final anyLogo = logos.any((p) => p != null);
   return [
-    for (final schema in all)
+    for (final (i, schema) in all.indexed)
       MenuEntry(
         [
           schema.name,
@@ -34,6 +86,18 @@ List<MenuEntry> schemaChoices(AppController c) {
             if (!schema.ready) c.prefersLibjd ? '转换后可用' : '部署后可用',
           ],
         ].join(' · '),
+        leading: !anyLogo
+            ? null
+            : logos[i] == null
+            ? const SizedBox.square(dimension: _menuLogoSize)
+            : SchemaLogo(
+                controller: c,
+                size: _menuLogoSize,
+                logoPath: logos[i],
+                appLogoFallback: false,
+                borderRadius: BorderRadius.circular(AppRadius.xs),
+                emptyFallback: const SizedBox.square(dimension: _menuLogoSize),
+              ),
         checked:
             schema.active &&
             schema.id == c.currentSchemaId &&
