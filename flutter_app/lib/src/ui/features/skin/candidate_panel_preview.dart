@@ -380,6 +380,7 @@ class CandidatePanelPreview extends StatelessWidget {
     this.userRoot,
     this.orientation,
     required this.showPreedit,
+    this.showNavigation = true,
     this.preedit,
     this.candidateCount = 6,
     this.candidates = const [],
@@ -426,6 +427,7 @@ class CandidatePanelPreview extends StatelessWidget {
   final String? pressedKey;
   // The IME shows the preedit in the panel only when it is not embedded.
   final bool showPreedit;
+  final bool showNavigation;
   final String? preedit;
 
   static const _editorCandidates = [
@@ -652,8 +654,10 @@ class CandidatePanelPreview extends StatelessWidget {
         : (embedded
               ? navigation['hideHorizontalEmbedded'] == true
               : navigation['hideHorizontal'] == true);
-    final showPrevious = !hideNav && editorPreview && !vertical;
+    final showPrevious =
+        showNavigation && !hideNav && editorPreview && !vertical;
     final showNext =
+        showNavigation &&
         !hideNav &&
         (editorPreview ||
             (usesSample
