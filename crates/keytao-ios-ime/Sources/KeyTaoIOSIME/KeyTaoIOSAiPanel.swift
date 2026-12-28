@@ -427,7 +427,14 @@ final class KeyTaoIOSAiPanel: UIView {
         }
 
         // 1. Header bar: compact Back icon + segmented Mode switcher + prominent Live Translate pill
-        let back = iconButton(systemName: "chevron.left", accessibilityLabel: "返回键盘", size: 30, colors: colors, action: close)
+        let back = iconButton(
+            glyph: KeyTaoTablerIcons.chevronLeft,
+            fallback: "‹",
+            accessibilityLabel: "返回键盘",
+            size: 30,
+            colors: colors,
+            action: close
+        )
 
         let segmentContainer = UIView()
         segmentContainer.backgroundColor = colors.segmentBg
@@ -456,7 +463,6 @@ final class KeyTaoIOSAiPanel: UIView {
 
         let liveBtn = tintedPillButton(
             translates ? "边输边译" : "边输边润色",
-            systemImage: nil,
             colors: colors
         ) { [weak self] in
             self?.setLive(true)
@@ -529,7 +535,20 @@ final class KeyTaoIOSAiPanel: UIView {
                 let code = language.split(separator: "-").first?.lowercased()
                 let detected = languages.first { $0.0 == code }?.1 ?? language
                 let destination = targetMeta().name
-                let langLabel = label("\(detected) → \(destination)", font: .systemFont(ofSize: 11, weight: .medium), color: colors.muted)
+                let langFont = UIFont.systemFont(ofSize: 11, weight: .medium)
+                let langLabel = UILabel()
+                langLabel.numberOfLines = 1
+                langLabel.attributedText = KeyTaoTablerIcons.attributedString(
+                    [
+                        ("\(detected) ", nil, nil),
+                        ("", KeyTaoTablerIcons.arrowRight, "→"), // fallback: icon font unavailable
+                        (" \(destination)", nil, nil),
+                    ],
+                    font: langFont,
+                    iconSize: 12,
+                    color: colors.muted
+                )
+                langLabel.accessibilityLabel = "\(detected) 到 \(destination)"
                 langLabel.setContentHuggingPriority(.required, for: .horizontal)
                 langLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
                 sourceRow.addArrangedSubview(langLabel)
@@ -564,7 +583,6 @@ final class KeyTaoIOSAiPanel: UIView {
                 quickLiveRow.alignment = .center
                 let quickLive = tintedPillButton(
                     translates ? "开启边输边译（输入即译）" : "开启边输边润色（输入即润色）",
-                    systemImage: nil,
                     colors: colors
                 ) { [weak self] in
                     self?.setLive(true)
@@ -651,7 +669,8 @@ final class KeyTaoIOSAiPanel: UIView {
             let bottomSpacer = UIView()
             bottomSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
             let retryBtn = iconButton(
-                systemName: "arrow.clockwise",
+                glyph: KeyTaoTablerIcons.refresh,
+                fallback: "↻",
                 accessibilityLabel: "重试",
                 size: 32,
                 colors: colors
@@ -671,14 +690,43 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func renderLiveBar(colors: Palette) {
         let dismiss = iconButton(
-            systemName: "xmark",
+            glyph: KeyTaoTablerIcons.x,
+            fallback: "×",
             accessibilityLabel: translates ? "关闭边输边译" : "关闭边输边润色",
             size: 26,
             colors: colors,
             action: close
         )
-        let modeLabel = translates ? "译→\(targetMeta().short) ▾" : "润色·\(styleName()) ▾"
-        let modePill = tintedPillButton(modeLabel, systemImage: nil, colors: colors) { [weak self] in
+        let modeFont = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        let modeAttr: NSAttributedString
+        if translates {
+            modeAttr = KeyTaoTablerIcons.attributedString(
+                [
+                    ("译", nil, nil),
+                    ("", KeyTaoTablerIcons.arrowRight, "→"), // fallback: icon font unavailable
+                    ("\(targetMeta().short) ", nil, nil),
+                    ("", KeyTaoTablerIcons.chevronDown, "▾"), // fallback: icon font unavailable
+                ],
+                font: modeFont,
+                iconSize: 12,
+                color: colors.softAccentFg
+            )
+        } else {
+            modeAttr = KeyTaoTablerIcons.attributedString(
+                [
+                    ("润色·\(styleName()) ", nil, nil),
+                    ("", KeyTaoTablerIcons.chevronDown, "▾"), // fallback: icon font unavailable
+                ],
+                font: modeFont,
+                iconSize: 12,
+                color: colors.softAccentFg
+            )
+        }
+        let modePill = tintedPillButton(
+            translates ? "译到\(targetMeta().short)" : "润色·\(styleName())",
+            attributedTitle: modeAttr,
+            colors: colors
+        ) { [weak self] in
             self?.setLive(false)
         }
 
@@ -796,21 +844,28 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func tintedPillButton(
         _ title: String,
-        systemImage: String?,
+        attributedTitle: NSAttributedString? = nil,
+        iconGlyph: String? = nil,
         colors: Palette,
         action: @escaping () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
-        config.title = title
-        if let systemImage {
-            config.image = UIImage(systemName: systemImage, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+        if let attributedTitle {
+            config.attributedTitle = AttributedString(attributedTitle)
+        } else {
+            config.title = title
+        }
+        if let iconGlyph, let img = KeyTaoTablerIcons.templateImage(iconGlyph, pointSize: 12) {
+            config.image = img
             config.imagePadding = 4
         }
         config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = .systemFont(ofSize: 12, weight: .semibold)
-            return attributes
+        if attributedTitle == nil {
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = .systemFont(ofSize: 12, weight: .semibold)
+                return attributes
+            }
         }
         config.baseForegroundColor = colors.softAccentFg
         config.baseBackgroundColor = colors.softAccentBg
@@ -818,20 +873,27 @@ final class KeyTaoIOSAiPanel: UIView {
         config.background.strokeColor = colors.softAccentBorder
         config.background.strokeWidth = colors.buttonBorderWidth
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        btn.accessibilityLabel = title
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
     }
 
     private func iconButton(
-        systemName: String,
+        glyph: String,
+        fallback: String,
         accessibilityLabel: String,
         size: CGFloat,
         colors: Palette,
         action: @escaping () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
-        config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: size <= 26 ? 11 : 13, weight: .semibold))
+        let iconSize: CGFloat = size <= 26 ? 15 : 17
+        if let img = KeyTaoTablerIcons.templateImage(glyph, pointSize: iconSize) {
+            config.image = img
+        } else {
+            config.title = fallback
+        }
         config.baseForegroundColor = colors.buttonFg
         config.baseBackgroundColor = colors.buttonBg
         config.cornerStyle = .capsule
@@ -847,6 +909,32 @@ final class KeyTaoIOSAiPanel: UIView {
             btn.heightAnchor.constraint(equalToConstant: size),
         ])
         return btn
+    }
+
+    func setPreviewStateForTesting(
+        sourceText: String?,
+        resultText: String?,
+        detectedLang: String? = nil,
+        statusText: String = "",
+        translates: Bool = true,
+        live: Bool = false
+    ) {
+        self.translates = translates
+        self.live = live
+        self.loading = false
+        self.subscription = nil
+        self.source = sourceText.map { KeyTaoIOSAiSource(text: $0, selected: false, before: $0, after: "") }
+        self.result = resultText.map {
+            AiTransformResult(
+                result: $0,
+                mode: translates ? "translate" : "polish",
+                detectedLang: detectedLang,
+                targetLang: translates ? target : nil,
+                style: translates ? nil : style
+            )
+        }
+        self.status = statusText
+        render()
     }
 
     private func pillButton(

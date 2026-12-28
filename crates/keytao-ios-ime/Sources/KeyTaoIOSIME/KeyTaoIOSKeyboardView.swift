@@ -278,6 +278,76 @@ private enum SettingsPanelLayout {
     static let customSwatchSegments = 24
 }
 
+enum KeyTaoTablerIcons {
+    static let x = "\u{eb55}"
+    static let chevronLeft = "\u{ea60}"
+    static let chevronRight = "\u{ea61}"
+    static let chevronDown = "\u{ea5f}"
+    static let chevronUp = "\u{ea62}"
+    static let refresh = "\u{eb13}"
+    static let arrowRight = "\u{ea1f}"
+    static let arrowLeft = "\u{ea19}"
+    static let world = "\u{eb54}"
+    static let search = "\u{eb1c}"
+    static let backspace = "\u{ea2d}"
+    static let backspaceFilled = "\u{f7dc}"
+    static let cornerDownLeft = "\u{ea7c}"
+    static let arrowBigUp = "\u{eddd}"
+    static let arrowBigUpFilled = "\u{f6cf}"
+    static let arrowBigUpLines = "\u{efef}"
+    static let arrowBigUpLinesFilled = "\u{f6d1}"
+    static let keyboardHide = "\u{ec7f}"
+
+    static func templateImage(_ glyph: String, pointSize: CGFloat) -> UIImage? {
+        guard let font = KeyTaoIOSKeyboardView.iconFont?.withSize(pointSize) else { return nil }
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.white]
+        let size = (glyph as NSString).size(withAttributes: attrs)
+        let side = max(ceil(size.width), ceil(size.height), ceil(pointSize))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = UIScreen.main.scale
+        format.opaque = false
+        let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            let rect = CGRect(
+                x: (side - size.width) / 2,
+                y: (side - size.height) / 2,
+                width: size.width,
+                height: size.height
+            )
+            (glyph as NSString).draw(in: rect, withAttributes: attrs)
+        }
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+
+    static func attributedString(
+        _ parts: [(text: String, iconGlyph: String?, fallback: String?)],
+        font: UIFont,
+        iconSize: CGFloat? = nil,
+        color: UIColor
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let textAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let iconPt = iconSize ?? font.pointSize
+        let iconFont = KeyTaoIOSKeyboardView.iconFont?.withSize(iconPt)
+        let baselineOffset = iconFont.map { (font.capHeight - $0.capHeight) * 0.35 } ?? 0
+        for part in parts {
+            if let glyph = part.iconGlyph {
+                if let iconFont {
+                    result.append(NSAttributedString(string: glyph, attributes: [
+                        .font: iconFont,
+                        .foregroundColor: color,
+                        .baselineOffset: baselineOffset,
+                    ]))
+                } else if let fallback = part.fallback {
+                    result.append(NSAttributedString(string: fallback, attributes: textAttrs))
+                }
+            } else if !part.text.isEmpty {
+                result.append(NSAttributedString(string: part.text, attributes: textAttrs))
+            }
+        }
+        return result
+    }
+}
+
 enum KeyTaoEditHintGlyphs {
     static let all: Set<String> = ["☑", "✂", "❐", "▣"]
 
@@ -4605,57 +4675,15 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func drawChevronBackIcon(in rect: CGRect, color: UIColor, size: CGFloat) {
-        guard let context = UIGraphicsGetCurrentContext() else { return }
-        context.saveGState()
-        context.setStrokeColor(color.cgColor)
-        context.setLineWidth(1.9)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        let s = min(size, min(rect.width, rect.height) * 0.55) * 0.48
-        let cx = rect.midX
-        let cy = rect.midY
-        context.move(to: CGPoint(x: cx + s * 0.45, y: cy - s))
-        context.addLine(to: CGPoint(x: cx - s * 0.55, y: cy))
-        context.addLine(to: CGPoint(x: cx + s * 0.45, y: cy + s))
-        context.strokePath()
-        context.restoreGState()
+        drawIcon(KeyTaoTablerIcons.chevronLeft, in: rect, color: color, size: min(size, rect.height - 6), fallback: "‹")
     }
 
     private func drawMagnifierIcon(in rect: CGRect, color: UIColor, lineWidth: CGFloat = 1.9) {
-        guard let context = UIGraphicsGetCurrentContext() else { return }
-        context.saveGState()
-        context.setStrokeColor(color.cgColor)
-        context.setLineWidth(lineWidth)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        let side = min(rect.width, rect.height)
-        let r = side * 0.27
-        let cx = rect.midX - r * 0.25
-        let cy = rect.midY - r * 0.25
-        context.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-        context.strokePath()
-        let offset = r * 0.72
-        context.move(to: CGPoint(x: cx + offset, y: cy + offset))
-        context.addLine(to: CGPoint(x: cx + offset + r * 0.78, y: cy + offset + r * 0.78))
-        context.strokePath()
-        context.restoreGState()
+        drawIcon(KeyTaoTablerIcons.search, in: rect, color: color, size: min(20, max(15, min(rect.width, rect.height))), fallback: "⌕")
     }
 
     private func drawCloseXIcon(in rect: CGRect, color: UIColor, size: CGFloat) {
-        guard let context = UIGraphicsGetCurrentContext() else { return }
-        context.saveGState()
-        context.setStrokeColor(color.cgColor)
-        context.setLineWidth(1.8)
-        context.setLineCap(.round)
-        let r = min(size, min(rect.width, rect.height) * 0.45) * 0.42
-        let cx = rect.midX
-        let cy = rect.midY
-        context.move(to: CGPoint(x: cx - r, y: cy - r))
-        context.addLine(to: CGPoint(x: cx + r, y: cy + r))
-        context.move(to: CGPoint(x: cx + r, y: cy - r))
-        context.addLine(to: CGPoint(x: cx - r, y: cy + r))
-        context.strokePath()
-        context.restoreGState()
+        drawIcon(KeyTaoTablerIcons.x, in: rect, color: color, size: min(size + 2, rect.height - 6), fallback: "×")
     }
 
     private func refreshSearchResults() {
@@ -5793,16 +5821,44 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
     }
 
+    private func settingsFooterAttributedLabel(_ item: CandidateDrawItem, color: UIColor) -> NSAttributedString? {
+        guard item.command?.type == KeyTaoCommandType.openPage else { return nil }
+        let font = themedFont(size: panelFooterTextSize(), weight: theme.font.weight)
+        return KeyTaoTablerIcons.attributedString(
+            [
+                ("更多设置 ", nil, nil),
+                ("", KeyTaoTablerIcons.arrowRight, "→"), // fallback: icon font unavailable
+                (" App", nil, nil),
+            ],
+            font: font,
+            iconSize: panelFooterTextSize() + 1,
+            color: color
+        )
+    }
+
     private func drawSettingsFooterChip(_ item: CandidateDrawItem, rect: CGRect, pressed: Bool) {
         let toolbar = theme.mobile.keyboard.toolbar
         drawToolbarSurface(rect, pressed: pressed, active: false, selected: false)
-        drawTruncatedText(
-            item.label,
-            in: rect.insetBy(dx: SettingsPanelLayout.footerHorizontalPadding, dy: 0),
-            color: (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor,
-            size: panelFooterTextSize(),
-            alignment: .center
-        )
+        let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
+        let contentRect = rect.insetBy(dx: SettingsPanelLayout.footerHorizontalPadding, dy: 0)
+        if let attr = settingsFooterAttributedLabel(item, color: color) {
+            let size = attr.size()
+            let drawRect = CGRect(
+                x: contentRect.midX - min(size.width, contentRect.width) / 2,
+                y: contentRect.midY - size.height / 2,
+                width: min(size.width, contentRect.width),
+                height: size.height
+            )
+            attr.draw(in: drawRect)
+        } else {
+            drawTruncatedText(
+                item.label,
+                in: contentRect,
+                color: color,
+                size: panelFooterTextSize(),
+                alignment: .center
+            )
+        }
     }
 
     private func drawSettingsDivider(_ rect: CGRect) {
@@ -5861,7 +5917,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func settingsFooterChipWidth(_ item: CandidateDrawItem) -> CGFloat {
-        textWidth(item.label, size: panelFooterTextSize())
+        if let attr = settingsFooterAttributedLabel(item, color: .label) {
+            return ceil(attr.size().width) + SettingsPanelLayout.footerHorizontalPadding * 2
+        }
+        return textWidth(item.label, size: panelFooterTextSize())
             + SettingsPanelLayout.footerHorizontalPadding * 2
     }
 
@@ -6561,7 +6620,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             case .split: (glyph, fallback) = ("\u{ead4}", "•")
             case .full: (glyph, fallback) = ("\u{ebd6}", "•")
             }
-        case .back: (glyph, fallback) = ("\u{ea19}", "•")
+        case .back: (glyph, fallback) = (KeyTaoTablerIcons.chevronLeft, "‹")
         case .previousPage: (glyph, fallback) = ("\u{ea60}", "•")
         case .nextPage: (glyph, fallback) = ("\u{ea61}", "•")
         case .edit: (glyph, fallback) = ("\u{ea98}", "•")
@@ -6704,19 +6763,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             case "ascii": symbol = "\u{f1e1}"
             default: symbol = isEnglishMode ? "\u{f1e1}" : "\u{f8c5}"
             }
-        case KeyTaoCommandType.shift where key.icon != "label":
+        case KeyTaoCommandType.shift where key.icon != "label" || ["⇧", "⇪"].contains(label):
             let filled = key.icon == "filled" || isShiftKeyHighlighted
             if shiftState == .locked {
-                symbol = filled ? "\u{f6d1}" : "\u{efef}"
+                symbol = filled ? KeyTaoTablerIcons.arrowBigUpLinesFilled : KeyTaoTablerIcons.arrowBigUpLines
             } else {
-                symbol = filled ? "\u{f6cf}" : "\u{eddd}"
+                symbol = filled ? KeyTaoTablerIcons.arrowBigUpFilled : KeyTaoTablerIcons.arrowBigUp
             }
-        case KeyTaoCommandType.backspace where key.icon != "label":
-            symbol = key.icon == "filled" ? "\u{f7dc}" : "\u{ea2d}"
+        case KeyTaoCommandType.backspace where key.icon != "label" || label == "⌫":
+            symbol = key.icon == "filled" ? KeyTaoTablerIcons.backspaceFilled : KeyTaoTablerIcons.backspace
         // The names of actions, such as 发送, stay readable.
-        case KeyTaoCommandType.enter where key.icon != "label" && (["↵", "↩", "⏎"].contains(label)
-            || theme.mobile.keyboard.enterIcon == true && ["换行", "Return"].contains(label)):
-            symbol = "\u{ea7c}"
+        case KeyTaoCommandType.enter where ["↵", "↩", "⏎"].contains(label)
+            || (key.icon != "label" && theme.mobile.keyboard.enterIcon == true && ["换行", "Return"].contains(label)):
+            symbol = KeyTaoTablerIcons.cornerDownLeft
         default: symbol = nil
         }
         if actionForMode(key).type == KeyTaoCommandType.keyboardPicker {
@@ -9074,7 +9133,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             slider("按键音量", "keySoundVolume", CGFloat(settingsConfig.keySoundVolume), 0, 100, 1, "\(settingsConfig.keySoundVolume)"),
             toggle("按键预览气泡", "keyPreviewEnabled", settingsConfig.keyPreviewEnabled),
             indexed { id in CandidateDrawItem(
-                identifierIndex: id, selectIndex: id, label: "更多设置 → App", text: "",
+                identifierIndex: id, selectIndex: id, label: "更多设置 App", text: "",
                 comment: nil, selected: false, global: false,
                 command: KeyTaoKeyCommand(type: KeyTaoCommandType.openPage, value: "settings", fallbackValue: nil),
                 style: .option
@@ -10819,6 +10878,25 @@ final class KeyTaoIOSKeyboardView: UIView {
             overlayLayer().spawn(request.fx, rect: request.rect, origin: .zero,
                                  glyph: resolved.text, font: resolved.font, target: target, contentsScale: window.screen.scale)
         }
+    }
+
+    /// Test & screenshot helper: opens the candidate word action menu for the first candidate.
+    func presentCandidateMenuForTesting(word: String, code: String) {
+        candidateMenu = CandidateMenuState(
+            globalIndex: 0,
+            pageIndex: 0,
+            text: word,
+            code: code,
+            request: KeyTaoCandidateWordRequest(
+                action: "pin_candidate",
+                packageKey: "wanxiang",
+                schema: "wanxiang_pro",
+                word: word,
+                code: code
+            ),
+            deletionUnavailable: false
+        )
+        invalidateLayoutAndDisplay()
     }
 
     /// Test & screenshot helper: presses the key with matching label, optionally opening its long-press alternate popup.

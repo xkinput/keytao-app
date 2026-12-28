@@ -28,7 +28,11 @@ final class KeyTaoIOSCloudBar: UIView {
         scroll.hideEdgeEffects()
         chips.spacing = 5
         chips.alignment = .center
-        dismiss.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
+        if let icon = KeyTaoTablerIcons.templateImage(KeyTaoTablerIcons.x, pointSize: 13) {
+            dismiss.setImage(icon, for: .normal)
+        } else {
+            dismiss.setTitle("×", for: .normal) // fallback: icon font unavailable
+        }
         dismiss.accessibilityLabel = "关闭云联想"
         dismiss.addTarget(self, action: #selector(dismissPredictions), for: .touchUpInside)
 
