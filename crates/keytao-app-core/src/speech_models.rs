@@ -669,11 +669,10 @@ where
 }
 
 fn progress_percent(done: u64, total: u64) -> u32 {
-    if total == 0 {
-        0
-    } else {
-        (done.saturating_mul(100) / total).min(100) as u32
-    }
+    done.saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or(0)
+        .min(100) as u32
 }
 
 fn emit_download_progress(core: &Core, done: u64, total: u64) {
@@ -1622,9 +1621,9 @@ mod tests {
         assert!(!stale_old.exists());
 
         // 3. Unsupported lock platform errors fall back to in-process lock alone.
-        assert_eq!(
-            classify_lock_result(Err(io::Error::new(io::ErrorKind::Unsupported, "no flock"))).unwrap(),
-            false
+        assert!(
+            !classify_lock_result(Err(io::Error::new(io::ErrorKind::Unsupported, "no flock")))
+                .unwrap()
         );
         assert_eq!(
             classify_try_lock_result(Err(TryLockError::Error(io::Error::new(
