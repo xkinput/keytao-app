@@ -78,15 +78,7 @@ pub fn css_weight_rank(wanted: u16, candidate: u16) -> (u8, u16) {
 ///   only ships Light 290, Regular 400, Bold 700 — no Medium 500).
 /// - `0.0`: real face is close enough; no thickening.
 pub fn synthetic_bold_strength(wanted_weight: u16, face_weight: u16) -> f32 {
-    if wanted_weight >= 600 && face_weight.saturating_add(150) < wanted_weight {
-        1.0
-    } else if (500..600).contains(&wanted_weight)
-        && face_weight.saturating_add(50) < wanted_weight
-    {
-        0.45
-    } else {
-        0.0
-    }
+    keytao_theme::ai_card::synthetic_bold_strength(wanted_weight, face_weight)
 }
 
 /// Only full bold simulation triggers when wanted >= 600 and no face within 150.
@@ -416,11 +408,7 @@ impl OutlineFont {
 /// ASCII digits so candidate numbers match macOS ink mass without affecting CJK
 /// text or full bold simulation.
 pub fn effective_embolden_strength(ch: char, base_strength: f32) -> f32 {
-    if ch.is_ascii_digit() && base_strength > 0.0 && base_strength < 0.99 {
-        (base_strength * 2.2).min(1.0)
-    } else {
-        base_strength
-    }
+    keytao_theme::ai_card::effective_synthetic_strength(ch, base_strength)
 }
 
 fn blend_over_u8(a: u8, b: u8) -> u8 {

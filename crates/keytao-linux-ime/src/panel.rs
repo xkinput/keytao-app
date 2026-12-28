@@ -570,6 +570,20 @@ fn load_font_with_weight(weight: FontWeight) -> Option<(FontSource, Option<i32>)
         }
     }
 
+    if font_weight_css(weight) >= 600 {
+        const BOLD_PATHS: &[&str] = &[
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Bold.otf",
+        ];
+        for p in BOLD_PATHS {
+            if let Some(font) = load_font_source(p, None) {
+                return Some((font, None));
+            }
+        }
+    }
+
     const PATHS: &[&str] = &[
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
@@ -4204,15 +4218,22 @@ impl PanelRenderer {
         let load_flags = if color_face {
             LoadFlag::RENDER | LoadFlag::COLOR
         } else {
-            LoadFlag::TARGET_NORMAL
+            // Avoid per-glyph hinting so narrow Latin letters (e.g. 'i' in "nihk")
+            // keep smooth proportional advances instead of rounding letter by letter.
+            LoadFlag::NO_HINTING
         };
-        if face.set_pixel_sizes(0, size.ceil() as u32).is_err() {
+        let char_size = (size * 64.0).round().max(64.0) as ffi::FT_F26Dot6;
+        let sized = unsafe {
+            ffi::FT_Set_Char_Size(face.raw() as *const _ as ffi::FT_Face, 0, char_size, 0, 72) == 0
+        };
+        if !sized && face.set_pixel_sizes(0, size.ceil() as u32).is_err() {
             let _ = face.select_size(0);
         }
         face.load_char(ch as usize, load_flags).ok()?;
+        let mut embolden_advance_px = 0.0_f32;
         if !color_face {
             let glyph = face.glyph();
-            let raw_advance = glyph.advance().x as f32 / 64.0;
+            let raw_advance = glyph.linear_hori_advance() as f32 / 65536.0;
             let metrics = glyph.metrics();
             let outline_w = metrics.width as f32 / 64.0;
             let outline_h = metrics.height as f32 / 64.0;
@@ -4246,14 +4267,12 @@ impl PanelRenderer {
             unsafe {
                 if strength > 0.0 {
                     if (*slot).format == ffi::FT_GLYPH_FORMAT_OUTLINE {
-                        let xstr = ((size * 64.0 / 26.0) * strength)
-                            .clamp(0.2 * 64.0, 3.0 * 64.0)
-                            .round() as ffi::FT_Pos;
-                        let ystr = ((size * 64.0 / 42.0) * strength)
-                            .clamp(0.15 * 64.0, 2.0 * 64.0)
-                            .round() as ffi::FT_Pos;
+                        let xstr_px = ((size / 26.0) * strength).clamp(0.2, 3.0);
+                        let ystr_px = ((size / 42.0) * strength).clamp(0.15, 2.0);
+                        let xstr = (xstr_px * 64.0).round() as ffi::FT_Pos;
+                        let ystr = (ystr_px * 64.0).round() as ffi::FT_Pos;
                         ffi::FT_Outline_EmboldenXY(&mut (*slot).outline, xstr, ystr);
-                        (*slot).advance.x += xstr;
+                        embolden_advance_px = xstr_px;
                     } else {
                         ffi::FT_GlyphSlot_Embolden(slot);
                     }
@@ -4302,7 +4321,13 @@ impl PanelRenderer {
         let advance = if visible && color {
             width as f32 + size * 0.1
         } else {
-            (glyph.advance().x as f32 / 64.0).max(size * 0.35)
+            let linear = glyph.linear_hori_advance() as f32 / 65536.0;
+            let base = if linear.is_finite() && linear > 0.0 {
+                linear
+            } else {
+                glyph.advance().x as f32 / 64.0
+            };
+            (base + embolden_advance_px).max(0.0)
         };
         if !left.is_finite()
             || !top.is_finite()
@@ -4382,15 +4407,8 @@ impl PanelRenderer {
                     let advance = self
                         .layout_glyph(ch, size, weight)
                         .map_or(size * 0.5, |layout| layout.advance);
-                    let bar_w = (size * 0.11).max(1.0);
-                    let bar_h = size * 0.882;
-                    let bar_top = baseline - size * 0.705;
-                    let raw_x = x + ((advance - bar_w) * 0.5).max(0.0);
-                    let bar_x = if advance - bar_w >= 1.0 {
-                        raw_x.round().clamp(x, x + advance - bar_w)
-                    } else {
-                        raw_x
-                    };
+                    let (bar_x, bar_top, bar_w, bar_h) =
+                        ai_card::preedit_caret_rect(x, advance, baseline, size);
                     draw_rounded_rect(
                         pm,
                         bar_x,
@@ -4413,8 +4431,8 @@ impl PanelRenderer {
             };
             let pitch = layout.pitch.unsigned_abs() as usize;
             let buffer = &layout.bitmap;
-            let gx = (x + layout.left) as i32;
-            let gy = (baseline - layout.top) as i32;
+            let gx = (x + layout.left).round() as i32;
+            let gy = (baseline - layout.top).round() as i32;
 
             for row in 0..layout.rows {
                 let scaled_row = (row as f32 / layout.scale).floor() as usize;
@@ -7471,6 +7489,53 @@ mod tests {
             "panel body [{body_top}..{body_bottom}] at x={wx} covers caret [500..540] (total_h={} inset={})",
             out.height,
             out.shadow_inset
+        );
+    }
+
+    #[test]
+    fn preedit_latin_spacing_is_even_without_artificial_narrow_floor() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let renderer = PanelRenderer::with_scale(source, 2.0).unwrap();
+        let mut pm = Pixmap::new(160, 48).unwrap();
+        pm.fill(Color::from_rgba8(255, 255, 255, 255));
+        renderer.draw_text_weighted(
+            &mut pm,
+            "nihk",
+            12.0,
+            34.0,
+            [22, 29, 46, 255],
+            26.0,
+            FontWeight::Medium,
+        );
+        // Find inked column runs for n, i, h, k.
+        let w = pm.width() as usize;
+        let h = pm.height() as usize;
+        let data = pm.data();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut start = None;
+        for x in 0..w {
+            let hit = (0..h).any(|y| {
+                let o = (y * w + x) * 4;
+                data[o] < 220 || data[o + 1] < 220 || data[o + 2] < 220
+            });
+            match (hit, start) {
+                (true, None) => start = Some(x),
+                (false, Some(s)) => {
+                    runs.push((s, x - 1));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(runs.len(), 4, "expected 4 letter runs in 'nihk', got {runs:?}");
+        let gap_ni = runs[1].0.saturating_sub(runs[0].1 + 1);
+        let gap_ih = runs[2].0.saturating_sub(runs[1].1 + 1);
+        let gap_hk = runs[3].0.saturating_sub(runs[2].1 + 1);
+        assert!(
+            gap_ih <= gap_ni + 2 && gap_ih <= gap_hk + 2,
+            "gap between 'i' and 'h' ({gap_ih}) must stay even with n-i ({gap_ni}) and h-k ({gap_hk}); runs={runs:?}"
         );
     }
 }

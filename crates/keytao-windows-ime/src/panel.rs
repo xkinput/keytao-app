@@ -3,17 +3,13 @@
 //! Renders to a raw BGRA pixel buffer.  On Windows this buffer is fed to
 //! UpdateLayeredWindow; on Linux to wl_shm / XCB image upload.
 //!
-use crate::panel_placement::{
-    correction_strikethrough_rgba, effective_appkit_alpha, preedit_caret_rect,
-};
 use keytao_core::ImeState;
 use keytao_theme::{
     ai_card::{self, AiCardLayout, AiFocus, CorrectionPiece},
     panel_hit::{fit_candidate_widths, layout, PanelClick, PanelGeometry, PanelHitAreas, PanelRect},
-    preedit_caret_color, resolved_panel_shadow, scaled_candidate_panel, CandidateOptionModel,
-    CandidatePanelInput, CandidatePanelModel, CommentPosition, FontWeight,
-    PanelOrientation, PanelShadow, ResolvedImeTheme, RgbaColor, ThemeCandidate, ThemeResolver,
-    UiCapabilities,
+    resolved_panel_shadow, scaled_candidate_panel, CandidateOptionModel, CandidatePanelInput,
+    CandidatePanelModel, CommentPosition, FontWeight, PanelOrientation, PanelShadow,
+    ResolvedImeTheme, RgbaColor, ThemeCandidate, ThemeResolver, UiCapabilities,
 };
 use std::{
     borrow::Cow,
@@ -42,7 +38,10 @@ mod ai_sparkle;
 #[allow(dead_code)]
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
-use panel_background::{draw_finished_rect, draw_rounded_rect, Finish, PanelBackground};
+use panel_background::{
+    correction_arrow_slot_width, draw_correction_arrow, draw_finished_rect, draw_nav_chevron,
+    draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+};
 
 pub(crate) fn ai_focus_from_state(state: &ImeState) -> AiFocus {
     AiFocus {
@@ -814,7 +813,7 @@ struct CorrectionSpan {
     opacity: f32,
     baseline_shift: f32,
     is_wrong: bool,
-    arrow_pad: Option<f32>,
+    arrow_whole_word: Option<bool>,
 }
 
 struct CardOptionMeasure {
@@ -1410,13 +1409,11 @@ impl PanelRenderer {
                 preedit_size,
                 font_weight,
                 preedit_caret.map(|index| {
-                    let base = preedit_caret_color(theme.candidate.foreground);
                     (
                         index,
-                        bgra(RgbaColor {
-                            alpha: effective_appkit_alpha(base.alpha),
-                            ..base
-                        }),
+                        bgra(ai_card::effective_preedit_caret_color(
+                            theme.candidate.foreground,
+                        )),
                     )
                 }),
             );
@@ -1526,7 +1523,16 @@ impl PanelRenderer {
                         0.0,
                     );
                 }
-                draw_page_chevron(&mut pm, rect, is_next, font_size, theme.navigation.foreground);
+                draw_nav_chevron(
+                    &mut pm,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    font_size,
+                    !is_next,
+                    theme.navigation.foreground,
+                );
             }
         }
         Some((pm, hit_areas))
@@ -1803,10 +1809,10 @@ impl PanelRenderer {
                     text: ctx,
                     size: styles.context.size,
                     weight: muted_weight(styles.context.weight),
-                    opacity: effective_correction_opacity(styles.context.opacity),
+                    opacity: ai_card::muted_span_opacity(styles.context.opacity),
                     baseline_shift: 0.5 * scale,
                     is_wrong: false,
-                    arrow_pad: None,
+                    arrow_whole_word: None,
                 }),
                 CorrectionPiece::Context(_) => {}
                 CorrectionPiece::Change {
@@ -1819,22 +1825,21 @@ impl PanelRenderer {
                             text: wrong.clone(),
                             size: styles.wrong.size,
                             weight: muted_weight(styles.wrong.weight),
-                            opacity: effective_correction_opacity(styles.wrong.opacity),
+                            opacity: ai_card::muted_span_opacity(styles.wrong.opacity),
                             baseline_shift: 0.3 * scale,
                             is_wrong: true,
-                            arrow_pad: None,
+                            arrow_whole_word: None,
                         });
                     }
                     if !wrong.is_empty() && !fixed.is_empty() {
-                        let pad = styles.arrow.size * if whole_word { 0.28 } else { 0.14 };
                         flat.push(CorrectionSpan {
                             text: String::new(),
                             size: styles.arrow.size,
                             weight: styles.arrow.weight,
-                            opacity: effective_correction_opacity(styles.arrow.opacity),
+                            opacity: ai_card::muted_span_opacity(styles.arrow.opacity),
                             baseline_shift: 0.8 * scale,
                             is_wrong: false,
-                            arrow_pad: Some(pad),
+                            arrow_whole_word: Some(whole_word),
                         });
                     }
                     if !fixed.is_empty() {
@@ -1845,15 +1850,15 @@ impl PanelRenderer {
                             opacity: styles.fixed.opacity,
                             baseline_shift: 0.0,
                             is_wrong: false,
-                            arrow_pad: None,
+                            arrow_whole_word: None,
                         });
                     }
                 }
             }
         }
 
-        let span_advance = |span: &CorrectionSpan| match span.arrow_pad {
-            Some(pad) => pad * 2.0 + correction_arrow_width(span.size),
+        let span_advance = |span: &CorrectionSpan| match span.arrow_whole_word {
+            Some(whole_word) => correction_arrow_slot_width(span.size, whole_word),
             None => self.text_width(&span.text, span.size, span.weight),
         };
         let natural_w: f32 = flat.iter().map(span_advance).sum();
@@ -1866,8 +1871,8 @@ impl PanelRenderer {
         let mut cur_w = 0.0_f32;
         let mut max_line_w = 0.0_f32;
         for span in flat {
-            if let Some(pad) = span.arrow_pad {
-                let aw = pad * 2.0 + correction_arrow_width(span.size);
+            if let Some(whole_word) = span.arrow_whole_word {
+                let aw = correction_arrow_slot_width(span.size, whole_word);
                 if cur_w > 0.0 && cur_w + aw > max_text_width {
                     max_line_w = max_line_w.max(cur_w);
                     lines.push(Vec::new());
@@ -1886,7 +1891,7 @@ impl PanelRenderer {
                 }
                 let line = lines.last_mut().expect("non-empty lines");
                 let same_style = line.last().is_some_and(|prev| {
-                    prev.arrow_pad.is_none()
+                    prev.arrow_whole_word.is_none()
                         && prev.size.to_bits() == span.size.to_bits()
                         && prev.weight == span.weight
                         && prev.opacity.to_bits() == span.opacity.to_bits()
@@ -1902,7 +1907,7 @@ impl PanelRenderer {
                         opacity: span.opacity,
                         baseline_shift: span.baseline_shift,
                         is_wrong: span.is_wrong,
-                        arrow_pad: None,
+                        arrow_whole_word: None,
                     });
                 }
                 cur_w += cw;
@@ -2002,13 +2007,7 @@ impl PanelRenderer {
         }
         if let Some(lines) = measure.correction_lines.as_ref() {
             let line_step = self.line_advance(font_size, font_weight);
-            let [sr, sg, sb, sa] = correction_strikethrough_rgba();
-            let strike_color = RgbaColor {
-                red: sr,
-                green: sg,
-                blue: sb,
-                alpha: sa,
-            };
+            let strike_color = ai_card::CORRECTION_STRIKE_COLOR;
             for (line_idx, line) in lines.iter().enumerate() {
                 let mut draw_x = text_x;
                 let line_baseline = baseline + line_idx as f32 * line_step;
@@ -2018,19 +2017,17 @@ impl PanelRenderer {
                         ..text_color
                     };
                     let span_baseline = line_baseline - span.baseline_shift;
-                    if let Some(pad) = span.arrow_pad {
-                        let arrow_w = correction_arrow_width(span.size);
+                    if let Some(whole_word) = span.arrow_whole_word {
                         let cy = span_baseline - span.size * 0.34;
                         draw_correction_arrow(
                             pm,
-                            draw_x + pad,
+                            draw_x,
                             cy,
-                            arrow_w,
-                            span.size * 0.62,
-                            (span.size * 0.105).max(1.2),
+                            span.size,
+                            whole_word,
                             span_color,
                         );
-                        draw_x += pad * 2.0 + arrow_w;
+                        draw_x += correction_arrow_slot_width(span.size, whole_word);
                         continue;
                     }
                     let span_w = self.text_width(&span.text, span.size, span.weight);
@@ -2608,7 +2605,7 @@ impl PanelRenderer {
             if let Some((caret_index, caret_color)) = caret {
                 if caret_index == cluster.char_start && cluster.text == "|" {
                     let advance = self.char_advance('|', size, weight);
-                    let (cx, cy, cw, ch) = preedit_caret_rect(x, advance, baseline, size);
+                    let (cx, cy, cw, ch) = ai_card::preedit_caret_rect(x, advance, baseline, size);
                     let rgba = RgbaColor {
                         red: caret_color[2],
                         green: caret_color[1],
@@ -2832,7 +2829,7 @@ impl PanelRenderer {
         if cache.as_ref().is_none_or(|(cached, ..)| *cached != key) {
             // The old one goes first: a host process never holds two.
             *cache = None;
-            *cache = windows_shadow_backdrop(width, height, radius, &shadow, scale)
+            *cache = shadow_backdrop(width, height, radius, &shadow, scale)
                 .map(|(backdrop, inset)| (key, backdrop, inset));
         }
         cache
@@ -2993,186 +2990,6 @@ pub(crate) fn windows_theme_resolver() -> ThemeResolver {
 #[inline]
 fn lerp(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round() as u8
-}
-
-/// Match macOS's measured correction contrast (`1 - (1 - a)^2`: 0.62 -> 0.856,
-/// 0.55 -> 0.798, 0.48 -> 0.730) so muted correction spans stay legible in both
-/// light and dark schemes.
-fn effective_correction_opacity(base: f32) -> f32 {
-    let a = base.clamp(0.0, 1.0);
-    1.0 - (1.0 - a) * (1.0 - a)
-}
-
-fn correction_arrow_width(size: f32) -> f32 {
-    size * 0.75
-}
-
-/// Crisp vector chevron for page navigation (`‹` / `›`) matching macOS SF Pro
-/// proportions (`w = 0.38 * font_size`, `h = 0.56 * font_size`, horizontal arm
-/// `0.17 * font_size`) instead of Microsoft YaHei's tiny guillemet glyph.
-fn draw_page_chevron(pm: &mut Pixmap, rect: PanelRect, is_next: bool, font_size: f32, color: RgbaColor) {
-    let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + rect.height * 0.5;
-    let w = (font_size * 0.38).min(rect.width * 0.65);
-    let h = (font_size * 0.56).min(rect.height * 0.75);
-    let arm = (font_size * 0.17).min(w * 0.55);
-    let half_w = w * 0.5;
-    let half_h = h * 0.5;
-    let mut pb = PathBuilder::new();
-    if is_next {
-        pb.move_to(cx - half_w, cy - half_h);
-        pb.line_to(cx - half_w + arm, cy - half_h);
-        pb.line_to(cx + half_w, cy);
-        pb.line_to(cx - half_w + arm, cy + half_h);
-        pb.line_to(cx - half_w, cy + half_h);
-        pb.line_to(cx + half_w - arm, cy);
-    } else {
-        pb.move_to(cx + half_w, cy - half_h);
-        pb.line_to(cx + half_w - arm, cy - half_h);
-        pb.line_to(cx - half_w, cy);
-        pb.line_to(cx + half_w - arm, cy + half_h);
-        pb.line_to(cx + half_w, cy + half_h);
-        pb.line_to(cx - half_w + arm, cy);
-    }
-    pb.close();
-    let Some(path) = pb.finish() else {
-        return;
-    };
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    paint.set_color(Color::from_rgba8(color.red, color.green, color.blue, color.alpha));
-    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-}
-
-/// Crisp vector right arrow (`→`) for inline corrections matching macOS SF Pro
-/// proportions (`17x14 px` at `22.56 px` arrow font size).
-fn draw_correction_arrow(
-    pm: &mut Pixmap,
-    left: f32,
-    cy: f32,
-    width: f32,
-    height: f32,
-    stroke_width: f32,
-    color: RgbaColor,
-) {
-    let right = left + width;
-    let half_h = height * 0.5;
-    let head_dx = (height * 0.48).min(width * 0.55);
-    let mut pb = PathBuilder::new();
-    pb.move_to(left, cy);
-    pb.line_to((right - stroke_width * 0.4).max(left), cy);
-    pb.move_to(right - head_dx, cy - half_h);
-    pb.line_to(right, cy);
-    pb.line_to(right - head_dx, cy + half_h);
-    let Some(path) = pb.finish() else {
-        return;
-    };
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    paint.set_color(Color::from_rgba8(color.red, color.green, color.blue, color.alpha));
-    let mut stroke = Stroke::default();
-    stroke.width = stroke_width;
-    stroke.line_cap = LineCap::Round;
-    stroke.line_join = LineJoin::Round;
-    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-}
-
-/// Complementary error function approximation (Abramowitz & Stegun 7.1.26,
-/// max absolute error 1.5e-7) for true Gaussian shadow falloff.
-fn erfc_approx(x: f32) -> f32 {
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
-    let poly = (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_7) * t - 0.284_496_74) * t
-        + 0.254_829_6)
-        * t;
-    let res = poly * (-ax * ax).exp();
-    if x >= 0.0 {
-        res
-    } else {
-        2.0 - res
-    }
-}
-
-/// Exterior-only drop shadow matching macOS `PanelShadowBackdropView` falloff
-/// without altering theme values: keeps `shadow.margin * scale` as the canvas
-/// inset, and applies Gaussian `0.5 * erfc(d / (sqrt(2) * sigma))` with the
-/// effective offset (`0.5 * offset_y * scale`) and sigma (`0.25 * blur_radius * scale`)
-/// observed on macOS `CALayer` themed shadows.
-fn windows_shadow_backdrop(
-    body_width: u32,
-    body_height: u32,
-    radius: f32,
-    shadow: &PanelShadow,
-    scale: f32,
-) -> Option<(Pixmap, u32)> {
-    let inset = (shadow.margin * scale).ceil() as u32;
-    let mut result = Pixmap::new(body_width + inset * 2, body_height + inset * 2)?;
-    let half_width = body_width as f32 * 0.5;
-    let half_height = body_height as f32 * 0.5;
-    let radius = radius.min(half_width).min(half_height);
-    let inset_f = inset as f32;
-    let inner = |start: f32, length: f32| {
-        (start + radius).ceil() as usize..(start + length - radius).floor().max(0.0) as usize
-    };
-    let inner_x = inner(inset_f, body_width as f32);
-    let inner_y = inner(inset_f, body_height as f32);
-    let (offset_scale, sigma_scale) = if shadow.themed {
-        (0.5, 0.25)
-    } else {
-        (1.0, 0.5)
-    };
-    let far = (
-        shadow.color,
-        shadow.offset_y * scale * offset_scale,
-        (shadow.blur_radius * scale * sigma_scale).max(0.1),
-    );
-    let near = shadow.contact.map(|layer| {
-        (
-            layer.color,
-            layer.offset_y * scale * offset_scale,
-            (layer.blur_radius * scale * sigma_scale).max(0.1),
-        )
-    });
-    let width = result.width() as usize;
-    for (index, pixel) in result.data_mut().chunks_exact_mut(4).enumerate() {
-        let (px, py) = (index % width, index / width);
-        if inner_x.contains(&px) && inner_y.contains(&py) {
-            continue;
-        }
-        let dx = (px as f32 + 0.5 - inset_f - half_width).abs() - half_width + radius;
-        let y = py as f32 + 0.5 - inset_f - half_height;
-        let distance = |offset: f32| {
-            let dy = (y - offset).abs() - half_height + radius;
-            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
-        };
-        if distance(0.0) <= 0.0 {
-            continue;
-        }
-        let alpha = |(color, offset, sigma): (RgbaColor, f32, f32)| {
-            let d = distance(offset);
-            let coverage = if shadow.themed {
-                0.5 * erfc_approx(d / (std::f32::consts::SQRT_2 * sigma))
-            } else if d <= 0.0 {
-                1.0
-            } else {
-                (-0.5 * (d / sigma).powi(2)).exp()
-            };
-            color.alpha as f32 * coverage / 255.0
-        };
-        let below = alpha(far);
-        let above = near.map_or(0.0, alpha);
-        let near_color = near.map_or(far.0, |near| near.0);
-        let mixed = |far: u8, near: u8| {
-            (far as f32 * below * (1.0 - above) + near as f32 * above).round() as u8
-        };
-        pixel.copy_from_slice(&[
-            mixed(far.0.red, near_color.red),
-            mixed(far.0.green, near_color.green),
-            mixed(far.0.blue, near_color.blue),
-            mixed(255, 255),
-        ]);
-    }
-    Some((result, inset))
 }
 
 pub(crate) fn candidate_panel_model(
@@ -4007,7 +3824,7 @@ mod tests {
             &light_theme.panel.shadow_layers,
         )
         .expect("default light shadow");
-        let (shadow_pm, inset) = super::windows_shadow_backdrop(200, 80, 24.0, &shadow, 2.0)
+        let (shadow_pm, inset) = super::shadow_backdrop(200, 80, 24.0, &shadow, 2.0)
             .expect("render shadow");
         assert_eq!(inset, 88);
         let mid_x = inset + 100;

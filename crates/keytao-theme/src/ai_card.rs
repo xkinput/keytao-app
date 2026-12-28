@@ -718,6 +718,28 @@ pub fn effective_preedit_caret_color(foreground: RgbaColor) -> RgbaColor {
     RgbaColor { alpha, ..base }
 }
 
+/// Vector preedit caret bar `(x, y, width, height)` matching macOS SF Pro `|`
+/// geometry relative to `baseline` and `font_size` (`width = max(1, 0.11 * size)`,
+/// `top = baseline - 0.705 * size`, `height = 0.882 * size`), centered inside
+/// the glyph's horizontal `advance`.
+pub fn preedit_caret_rect(
+    x: f32,
+    advance: f32,
+    baseline: f32,
+    font_size: f32,
+) -> (f32, f32, f32, f32) {
+    let width = (font_size * 0.11).max(1.0);
+    let raw_x = x + ((advance - width) * 0.5).max(0.0);
+    let cx = if advance - width >= 1.0 {
+        raw_x.round()
+    } else {
+        raw_x
+    };
+    let top = baseline - font_size * 0.705;
+    let height = font_size * 0.882;
+    (cx, top, width, height)
+}
+
 /// None when the entrance is over; offset in px (downwards), opacity 0..1.
 pub fn entrance(elapsed: Duration, scale: f32) -> Option<(f32, f32)> {
     let secs = elapsed.as_secs_f32();
