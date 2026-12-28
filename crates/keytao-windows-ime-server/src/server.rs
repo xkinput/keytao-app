@@ -401,7 +401,7 @@ impl Runtime {
 
     fn session(&self) -> Result<(InProcEngine, u64, String), String> {
         let engine = self.engine.as_ref().unwrap().fork_session()?;
-        let schema_id = engine.state().schema_id;
+        let schema_id = ImeEngineBackend::state(&engine).schema_id;
         Ok((engine, self.generation, schema_id))
     }
 
@@ -440,7 +440,10 @@ fn refresh(runtime: &Mutex<Runtime>) -> Result<bool, String> {
             runtime.refreshing = false;
             return Ok(false);
         }
-        let schema = result.as_ref().ok().map(|_| engine.state().schema_id);
+        let schema = result
+            .as_ref()
+            .ok()
+            .map(|_| ImeEngineBackend::state(engine.as_ref()).schema_id);
         {
             let mut runtime = runtime.lock();
             // Schema-only requests preserve sessions, including their composition.
@@ -1255,6 +1258,7 @@ mod tests {
             engine: None,
             generation: Some(7),
             initial_generation: Some(7),
+            ..ClientSession::default()
         };
         assert!(matches!(
             dispatch(&Request::Generation, &mut session, &runtime, &voice),
@@ -1282,6 +1286,7 @@ mod tests {
             engine: Some(InProcEngine::default()),
             generation: Some(7),
             initial_generation: None,
+            ..ClientSession::default()
         };
         let request = Request::ProcessKeys { keys: vec![] };
         assert!(matches!(
@@ -1316,6 +1321,7 @@ mod tests {
             engine: Some(InProcEngine::default()),
             generation: Some(8),
             initial_generation: None,
+            ..ClientSession::default()
         };
         assert!(matches!(
             dispatch(&Request::Unknown, &mut session, &runtime, &voice),
