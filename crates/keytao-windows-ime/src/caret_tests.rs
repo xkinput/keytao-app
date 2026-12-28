@@ -1001,3 +1001,613 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
     assert_eq!(wrapped_probe.position, Some((140, 252)));
     assert_eq!(wrapped_probe.correction_anchor, Some((400, 200, 224)));
 }
+
+struct RealDocStore {
+    utf16: RefCell<Vec<u16>>,
+    selection: Cell<(usize, usize)>,
+    origin_x: Cell<i32>,
+    char_width: i32,
+    line_top: i32,
+    line_bottom: i32,
+    fail_get_selection: bool,
+    fail_shift_start: bool,
+    fail_get_text: bool,
+    empty_get_text: bool,
+    bogus_fetched: Option<u32>,
+    fail_set_text: bool,
+    fail_extent: Cell<bool>,
+    set_text_calls: Cell<usize>,
+    ranges: RefCell<HashMap<usize, (usize, usize)>>,
+}
+
+impl RealDocStore {
+    fn new_raw(text: &str, selection: (usize, usize)) -> Self {
+        Self {
+            utf16: RefCell::new(text.encode_utf16().collect()),
+            selection: Cell::new(selection),
+            origin_x: Cell::new(100),
+            char_width: 20,
+            line_top: 200,
+            line_bottom: 224,
+            fail_get_selection: false,
+            fail_shift_start: false,
+            fail_get_text: false,
+            empty_get_text: false,
+            bogus_fetched: None,
+            fail_set_text: false,
+            fail_extent: Cell::new(false),
+            set_text_calls: Cell::new(0),
+            ranges: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn new(text: &str, selection: (usize, usize)) -> Rc<Self> {
+        Rc::new(Self::new_raw(text, selection))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf16_lossy(&self.utf16.borrow())
+    }
+
+    fn context(self: &Rc<Self>) -> ITfContext {
+        RealDocContext {
+            store: Rc::clone(self),
+            view: RealDocView {
+                store: Rc::clone(self),
+            }
+            .into(),
+        }
+        .into()
+    }
+}
+
+#[implement(ITfRange)]
+struct RealDocRange {
+    store: Rc<RealDocStore>,
+    start: Cell<usize>,
+    end: Cell<usize>,
+    raw_key: Rc<Cell<usize>>,
+}
+
+impl Drop for RealDocRange {
+    fn drop(&mut self) {
+        self.store.ranges.borrow_mut().remove(&self.raw_key.get());
+    }
+}
+
+fn make_real_doc_range(store: &Rc<RealDocStore>, start: usize, end: usize) -> ITfRange {
+    let raw_key = Rc::new(Cell::new(0usize));
+    let range: ITfRange = RealDocRange {
+        store: Rc::clone(store),
+        start: Cell::new(start),
+        end: Cell::new(end),
+        raw_key: Rc::clone(&raw_key),
+    }
+    .into();
+    let key = range.as_raw() as usize;
+    raw_key.set(key);
+    store.ranges.borrow_mut().insert(key, (start, end));
+    range
+}
+
+impl ITfRange_Impl for RealDocRange_Impl {
+    fn ShiftStart(
+        &self,
+        _ec: u32,
+        requested: i32,
+        shifted: *mut i32,
+        _halt: *const TF_HALTCOND,
+    ) -> Result<()> {
+        if self.store.fail_shift_start {
+            return Err(E_NOTIMPL.into());
+        }
+        let doc_len = self.store.utf16.borrow().len() as isize;
+        let cur = self.start.get() as isize;
+        let next = (cur + requested as isize).clamp(0, doc_len) as usize;
+        let actual = next as i32 - self.start.get() as i32;
+        self.start.set(next);
+        if self.end.get() < next {
+            self.end.set(next);
+        }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
+        unsafe {
+            *shifted = actual;
+        }
+        Ok(())
+    }
+
+    fn ShiftEnd(
+        &self,
+        _ec: u32,
+        requested: i32,
+        shifted: *mut i32,
+        _halt: *const TF_HALTCOND,
+    ) -> Result<()> {
+        let doc_len = self.store.utf16.borrow().len() as isize;
+        let cur = self.end.get() as isize;
+        let next = (cur + requested as isize).clamp(0, doc_len) as usize;
+        let actual = next as i32 - self.end.get() as i32;
+        self.end.set(next);
+        if self.start.get() > next {
+            self.start.set(next);
+        }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
+        unsafe {
+            *shifted = actual;
+        }
+        Ok(())
+    }
+
+    fn IsEmpty(&self, _ec: u32) -> Result<BOOL> {
+        Ok(BOOL::from(self.start.get() == self.end.get()))
+    }
+
+    fn Collapse(&self, _ec: u32, anchor: TfAnchor) -> Result<()> {
+        if anchor == TF_ANCHOR_START {
+            self.end.set(self.start.get());
+        } else {
+            self.start.set(self.end.get());
+        }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
+        Ok(())
+    }
+
+    fn Clone(&self) -> Result<ITfRange> {
+        Ok(make_real_doc_range(
+            &self.store,
+            self.start.get(),
+            self.end.get(),
+        ))
+    }
+
+    fn GetText(
+        &self,
+        _ec: u32,
+        _flags: u32,
+        text: PWSTR,
+        max: u32,
+        count: *mut u32,
+    ) -> Result<()> {
+        if self.store.fail_get_text {
+            return Err(E_FAIL.into());
+        }
+        if self.store.empty_get_text {
+            unsafe {
+                *count = 0;
+            }
+            return Ok(());
+        }
+        let buf = self.store.utf16.borrow();
+        let start = self.start.get().min(buf.len());
+        let end = self.end.get().min(buf.len()).max(start);
+        let slice = &buf[start..end];
+        let n = slice.len().min(max as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), text.0, n);
+            *count = self.store.bogus_fetched.unwrap_or(n as u32);
+        }
+        Ok(())
+    }
+
+    fn SetText(&self, _ec: u32, _flags: u32, text: &PCWSTR, count: i32) -> Result<()> {
+        self.store
+            .set_text_calls
+            .set(self.store.set_text_calls.get() + 1);
+        if self.store.fail_set_text {
+            return Err(E_FAIL.into());
+        }
+        let replacement: Vec<u16> = unsafe {
+            if count >= 0 {
+                let raw = std::slice::from_raw_parts(text.0, count as usize);
+                raw.iter()
+                    .copied()
+                    .take_while(|&u| u != 0)
+                    .collect()
+            } else {
+                text.as_wide().to_vec()
+            }
+        };
+        let mut buf = self.store.utf16.borrow_mut();
+        let start = self.start.get().min(buf.len());
+        let end = self.end.get().min(buf.len()).max(start);
+        buf.splice(start..end, replacement.iter().copied());
+        let new_end = start + replacement.len();
+        self.start.set(start);
+        self.end.set(new_end);
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (start, new_end));
+        Ok(())
+    }
+
+    unimplemented_methods! {
+        fn GetFormattedText(&self, ec: u32) -> IDataObject;
+        fn GetEmbedded(&self, ec: u32, service: *const GUID, iid: *const GUID) -> IUnknown;
+        fn InsertEmbedded(&self, ec: u32, flags: u32, data: Option<&IDataObject>) -> ();
+        fn ShiftStartToRange(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> ();
+        fn ShiftEndToRange(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> ();
+        fn ShiftStartRegion(&self, ec: u32, direction: TfShiftDir) -> BOOL;
+        fn ShiftEndRegion(&self, ec: u32, direction: TfShiftDir) -> BOOL;
+        fn IsEqualStart(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> BOOL;
+        fn IsEqualEnd(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> BOOL;
+        fn CompareStart(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> i32;
+        fn CompareEnd(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> i32;
+        fn AdjustForInsert(&self, ec: u32, count: u32) -> BOOL;
+        fn GetGravity(&self, start: *mut TfGravity, end: *mut TfGravity) -> ();
+        fn SetGravity(&self, ec: u32, start: TfGravity, end: TfGravity) -> ();
+        fn GetContext(&self) -> ITfContext;
+    }
+}
+
+#[implement(ITfContextView)]
+struct RealDocView {
+    store: Rc<RealDocStore>,
+}
+
+impl ITfContextView_Impl for RealDocView_Impl {
+    fn GetTextExt(
+        &self,
+        _ec: u32,
+        range: Option<&ITfRange>,
+        rect: *mut RECT,
+        clipped: *mut BOOL,
+    ) -> Result<()> {
+        if self.store.fail_extent.get() {
+            return Err(E_FAIL.into());
+        }
+        let range = range.unwrap();
+        let (start, end) = self
+            .store
+            .ranges
+            .borrow()
+            .get(&(range.as_raw() as usize))
+            .copied()
+            .unwrap_or_else(|| self.store.selection.get());
+        unsafe {
+            *rect = RECT {
+                left: self.store.origin_x.get() + start as i32 * self.store.char_width,
+                top: self.store.line_top,
+                right: self.store.origin_x.get() + end as i32 * self.store.char_width,
+                bottom: self.store.line_bottom,
+            };
+            *clipped = BOOL::from(false);
+        }
+        Ok(())
+    }
+
+    fn GetWnd(&self) -> Result<HWND> {
+        Ok(HWND(1usize as *mut _))
+    }
+
+    fn GetScreenExt(&self) -> Result<RECT> {
+        Err(E_NOTIMPL.into())
+    }
+
+    unimplemented_methods! {
+        fn GetRangeFromPoint(&self, ec: u32, point: *const POINT, flags: u32) -> ITfRange;
+    }
+}
+
+#[implement(ITfContext)]
+struct RealDocContext {
+    store: Rc<RealDocStore>,
+    view: ITfContextView,
+}
+
+impl ITfContext_Impl for RealDocContext_Impl {
+    fn GetSelection(
+        &self,
+        _ec: u32,
+        index: u32,
+        count: u32,
+        selection: *mut TF_SELECTION,
+        fetched: *mut u32,
+    ) -> Result<()> {
+        assert_eq!(index, TF_DEFAULT_SELECTION);
+        assert!(count > 0);
+        if self.store.fail_get_selection {
+            return Err(E_FAIL.into());
+        }
+        let (start, end) = self.store.selection.get();
+        let range = make_real_doc_range(&self.store, start, end);
+        unsafe {
+            *selection = TF_SELECTION {
+                range: ManuallyDrop::new(Some(range)),
+                style: TF_SELECTIONSTYLE {
+                    ase: TF_AE_END,
+                    fInterimChar: BOOL(0),
+                },
+            };
+            *fetched = 1;
+        }
+        Ok(())
+    }
+
+    fn SetSelection(&self, _ec: u32, count: u32, selection: *const TF_SELECTION) -> Result<()> {
+        if count > 0 {
+            let sel = unsafe { &*selection };
+            if let Some(range) = sel.range.as_ref() {
+                if let Some(&span) = self
+                    .store
+                    .ranges
+                    .borrow()
+                    .get(&(range.as_raw() as usize))
+                {
+                    self.store.selection.set(span);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn GetActiveView(&self) -> Result<ITfContextView> {
+        Ok(self.view.clone())
+    }
+
+    unimplemented_methods! {
+        fn RequestEditSession(&self, tid: u32, session: Option<&ITfEditSession>, flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS) -> HRESULT;
+        fn InWriteSession(&self, tid: u32) -> BOOL;
+        fn GetStart(&self, ec: u32) -> ITfRange;
+        fn GetEnd(&self, ec: u32) -> ITfRange;
+        fn EnumViews(&self) -> IEnumTfContextViews;
+        fn GetStatus(&self) -> TS_STATUS;
+        fn GetProperty(&self, guid: *const GUID) -> ITfProperty;
+        fn GetAppProperty(&self, guid: *const GUID) -> ITfReadOnlyProperty;
+        fn TrackProperties(&self, props: *const *const GUID, count: u32, app_props: *const *const GUID, app_count: u32) -> ITfReadOnlyProperty;
+        fn EnumProperties(&self) -> IEnumTfProperties;
+        fn GetDocumentMgr(&self) -> ITfDocumentMgr;
+        fn CreateRangeBackup(&self, ec: u32, range: Option<&ITfRange>) -> ITfRangeBackup;
+    }
+}
+
+#[test]
+fn try_replace_surrounding_tsf_verifies_text_and_never_falls_back_on_readable_doc() {
+    use crate::panel_placement::SurroundingReplaceOutcome;
+
+    let mut correction_state = ImeState::empty();
+    correction_state.prediction = true;
+    correction_state.candidates = vec![keytao_core::Candidate {
+        text: "格式文本".into(),
+        replace: Some("格试".into()),
+        replace_tail: Some("格试文本".into()),
+        ..Default::default()
+    }];
+
+    // 1) Matching text before collapsed caret replaces in-place via SetText.
+    let doc = RealDocStore::new("前缀格试文本", (6, 6));
+    let ctx = doc.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Replaced
+    );
+    assert_eq!(doc.text(), "前缀格式文本");
+    assert_eq!(doc.selection.get(), (6, 6));
+    assert_eq!(doc.set_text_calls.get(), 1);
+
+    // 2) F2 regression: shorter text before caret ("XY") is Aborted (never NoHostText -> never Backspaces).
+    let short_doc = RealDocStore::new("XY", (2, 2));
+    let short_ctx = short_doc.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &short_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(short_doc.text(), "XY");
+    assert_eq!(short_doc.set_text_calls.get(), 0);
+    // Shared classification: probe_correction_word_rect also marks it stale.
+    assert!(super::probe_caret(0, &short_ctx, None, &correction_state, false).stale_correction);
+
+    // 3) Caret at document start (0 chars before, text following) is Aborted (never NoHostText).
+    let start_doc = RealDocStore::new("格试文本", (0, 0));
+    let start_ctx = start_doc.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &start_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(start_doc.text(), "格试文本");
+    assert_eq!(start_doc.set_text_calls.get(), 0);
+    assert!(super::probe_caret(0, &start_ctx, None, &correction_state, false).stale_correction);
+
+    // 4) Non-empty user selection is Aborted without touching text.
+    let sel_doc = RealDocStore::new("前缀格试文本", (2, 6));
+    let sel_ctx = sel_doc.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &sel_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(sel_doc.text(), "前缀格试文本");
+    assert_eq!(sel_doc.set_text_calls.get(), 0);
+
+    // 5) Different text before caret is Aborted.
+    let mismatch_doc = RealDocStore::new("前缀格式文本", (6, 6));
+    let mismatch_ctx = mismatch_doc.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &mismatch_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(mismatch_doc.text(), "前缀格式文本");
+    assert_eq!(mismatch_doc.set_text_calls.get(), 0);
+
+    // 6) GetText error is never "verified" and never falls back to Backspaces.
+    let mut err_doc = RealDocStore::new_raw("前缀格试文本", (6, 6));
+    err_doc.fail_get_text = true;
+    let err_doc = Rc::new(err_doc);
+    let err_ctx = err_doc.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &err_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(err_doc.set_text_calls.get(), 0);
+
+    // 7) GetText returning 0 units is never "verified".
+    let mut empty_read = RealDocStore::new_raw("前缀格试文本", (6, 6));
+    empty_read.empty_get_text = true;
+    let empty_read = Rc::new(empty_read);
+    let empty_read_ctx = empty_read.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &empty_read_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(empty_read.set_text_calls.get(), 0);
+
+    // 8) Corrupt GetText length (> buffer) is never "verified" and does not panic.
+    let mut bogus_read = RealDocStore::new_raw("前缀格试文本", (6, 6));
+    bogus_read.bogus_fetched = Some(300);
+    let bogus_read = Rc::new(bogus_read);
+    let bogus_read_ctx = bogus_read.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &bogus_read_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(bogus_read.set_text_calls.get(), 0);
+
+    // 9) Failed SetText returns Aborted (never NoHostText -> never Backspaces afterwards).
+    let mut fail_set = RealDocStore::new_raw("前缀格试文本", (6, 6));
+    fail_set.fail_set_text = true;
+    let fail_set = Rc::new(fail_set);
+    let fail_set_ctx = fail_set.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &fail_set_ctx, 4, 1, Some("格试文本"), "式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(fail_set.set_text_calls.get(), 1);
+    assert_eq!(fail_set.text(), "前缀格试文本");
+
+    // 10) Missing expected_original is Aborted without reading/writing.
+    let no_orig = RealDocStore::new("前缀格试文本", (6, 6));
+    let no_orig_ctx = no_orig.context();
+    assert_eq!(
+        super::try_replace_surrounding_tsf(0, &no_orig_ctx, 4, 0, None, "格式文本"),
+        SurroundingReplaceOutcome::Aborted
+    );
+    assert_eq!(no_orig.set_text_calls.get(), 0);
+}
+
+#[test]
+fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_session() {
+    use crate::panel_placement::{
+        allows_no_text_fallback, CaretMeasurementSource, ShownCorrectionAnchor,
+        SurroundingReplaceOutcome,
+    };
+
+    // Empty stub host (Chromium/Electron/WeChat/Flutter/terminal) returns NoHostText.
+    let stub = RealDocStore::new("", (0, 0));
+    let ctx = stub.context();
+    let outcome = super::try_replace_surrounding_tsf(0, &ctx, 4, 1, Some("格试文本"), "式文本");
+    assert_eq!(outcome, SurroundingReplaceOutcome::NoHostText);
+
+    // Also when ShiftStart or GetSelection is unimplemented by the host.
+    let mut no_shift = RealDocStore::new_raw("", (0, 0));
+    no_shift.fail_shift_start = true;
+    assert_eq!(
+        super::try_replace_surrounding_tsf(
+            0,
+            &Rc::new(no_shift).context(),
+            4,
+            1,
+            Some("格试文本"),
+            "式文本"
+        ),
+        SurroundingReplaceOutcome::NoHostText
+    );
+    let mut no_sel = RealDocStore::new_raw("", (0, 0));
+    no_sel.fail_get_selection = true;
+    assert_eq!(
+        super::try_replace_surrounding_tsf(
+            0,
+            &Rc::new(no_sel).context(),
+            4,
+            1,
+            Some("格试文本"),
+            "式文本"
+        ),
+        SurroundingReplaceOutcome::NoHostText
+    );
+
+    // Record live Probe caret when card is shown.
+    let initial = super::probe_caret(0, &ctx, None, &ImeState::empty(), false);
+    let initial_caret = initial
+        .position
+        .map(|(x, y)| (CaretMeasurementSource::Probe, x, initial.line_top.unwrap_or(y), y));
+    assert_eq!(
+        initial_caret,
+        Some((CaretMeasurementSource::Probe, 100, 200, 224))
+    );
+    let shown = ShownCorrectionAnchor {
+        context_raw: ctx.as_raw() as usize,
+        owner_hwnd: initial.owner_hwnd.0 as usize,
+        input_generation: 5,
+        caret: initial_caret,
+    };
+
+    // Unmoved caret in same context and generation -> allowed.
+    let re_probe = super::probe_caret(0, &ctx, None, &ImeState::empty(), false);
+    let same_caret = re_probe
+        .position
+        .map(|(x, y)| (CaretMeasurementSource::Probe, x, re_probe.line_top.unwrap_or(y), y));
+    assert!(allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        ctx.as_raw() as usize,
+        5,
+        same_caret,
+    ));
+
+    // Caret moved (e.g. mouse click) -> blocked.
+    stub.origin_x.set(160);
+    let moved_probe = super::probe_caret(0, &ctx, None, &ImeState::empty(), false);
+    let moved_caret = moved_probe.position.map(|(x, y)| {
+        (
+            CaretMeasurementSource::Probe,
+            x,
+            moved_probe.line_top.unwrap_or(y),
+            y,
+        )
+    });
+    assert!(!allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        ctx.as_raw() as usize,
+        5,
+        moved_caret,
+    ));
+
+    // Unknown caret at accept time -> counts as moved -> blocked.
+    stub.origin_x.set(100);
+    stub.fail_extent.set(true);
+    let unknown_probe = super::probe_caret(0, &ctx, None, &ImeState::empty(), false);
+    assert_eq!(unknown_probe.position, None);
+    assert!(!allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        ctx.as_raw() as usize,
+        5,
+        None,
+    ));
+
+    // Focus/context or input_generation change -> blocked.
+    stub.fail_extent.set(false);
+    assert!(!allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        ctx.as_raw() as usize,
+        6,
+        same_caret,
+    ));
+    assert!(!allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        (ctx.as_raw() as usize).wrapping_add(8),
+        5,
+        same_caret,
+    ));
+}

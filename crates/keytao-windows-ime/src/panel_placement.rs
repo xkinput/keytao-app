@@ -155,6 +155,10 @@ pub enum TailShiftStatus {
 
 /// Classify the result of `ITfRange::ShiftStart(ec, -requested_utf16, &mut shifted)`
 /// when verifying an inline correction tail before the caret.
+///
+/// Only `shifted == 0 && !has_following_text` classifies as `Empty` (host has
+/// zero TSF text). Any shorter shift, zero shift at the start of a non-empty
+/// document, or corrupt out-of-range shift classifies as `Shorter`.
 pub fn classify_tail_shift(
     requested_utf16: usize,
     shifted: i32,
@@ -163,13 +167,86 @@ pub fn classify_tail_shift(
     let want = -(requested_utf16 as i32);
     if shifted == want {
         TailShiftStatus::Full
-    } else if shifted < 0 && shifted > want {
-        TailShiftStatus::Shorter
-    } else if shifted == 0 && has_following_text {
-        TailShiftStatus::Shorter
-    } else {
+    } else if shifted == 0 && !has_following_text {
         TailShiftStatus::Empty
+    } else {
+        TailShiftStatus::Shorter
     }
+}
+
+/// Rule (a) text read-back verification: returns true only when `GetText`
+/// succeeded, returned a valid length matching `expected`, and every UTF-16
+/// code unit matches `expected`. A failed, empty, truncated, or corrupt-length
+/// read is never considered verified.
+pub fn verify_tsf_read_utf16(read_ok: bool, fetched: u32, buf: &[u16], expected: &[u16]) -> bool {
+    if !read_ok || expected.is_empty() || fetched == 0 {
+        return false;
+    }
+    clamp_utf16_fetched(fetched, buf.len())
+        .is_some_and(|len| len == expected.len() && buf[..len] == expected[..])
+}
+
+/// Live caret measurement methods usable for rule (b) no-TSF-text verification.
+/// Cached, viewport, and window fallbacks are intentionally excluded because an
+/// unknown caret position counts as moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaretMeasurementSource {
+    Probe,
+    System,
+    Accessibility,
+}
+
+/// Caret position recorded when a correction card was shown, together with the
+/// context and input generation active at that moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownCorrectionAnchor {
+    pub context_raw: usize,
+    pub owner_hwnd: usize,
+    pub input_generation: u64,
+    pub caret: Option<(CaretMeasurementSource, i32, i32, i32)>,
+}
+
+/// Result of attempting to verify and replace surrounding text through TSF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurroundingReplaceOutcome {
+    /// Verified text before a collapsed caret in TSF and replaced it via `SetText`.
+    Replaced,
+    /// TSF exposed a readable document/selection and replacement must abort
+    /// (non-empty selection, fewer/different/unverifiable chars, or failed `SetText`).
+    /// Never fall back to synthetic Backspaces.
+    Aborted,
+    /// Host exposes no TSF text at all; eligible for synthetic Backspaces only
+    /// when rule (b) holds.
+    NoHostText,
+}
+
+/// Rule (b) gate for `send_atomic_backspace_and_unicode`: allow synthetic
+/// Backspace + Unicode replacement only when the host gives no TSF text at all,
+/// the card was shown in this same context and input generation with a known
+/// live caret, and re-measuring the caret the same way right now produces the
+/// exact same `(x, top, bottom)` position. An unknown caret counts as moved.
+pub fn allows_no_text_fallback(
+    outcome: SurroundingReplaceOutcome,
+    shown: Option<ShownCorrectionAnchor>,
+    current_context_raw: usize,
+    current_input_generation: u64,
+    current_caret: Option<(CaretMeasurementSource, i32, i32, i32)>,
+) -> bool {
+    if outcome != SurroundingReplaceOutcome::NoHostText {
+        return false;
+    }
+    let Some(shown) = shown else {
+        return false;
+    };
+    let Some(shown_caret) = shown.caret else {
+        return false;
+    };
+    let Some(current_caret) = current_caret else {
+        return false;
+    };
+    shown.context_raw == current_context_raw
+        && shown.input_generation == current_input_generation
+        && shown_caret == current_caret
 }
 
 /// True when `GetTextExt` of a wrong word precedes the caret either on the same
