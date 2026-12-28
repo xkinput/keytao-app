@@ -24,14 +24,14 @@ use keytao_core::{
     ImeState,
 };
 use keytao_theme::{
-    ai_card::AiFocus,
+    ai_card::{self, AiFocus},
     panel_hit::{PanelClick as PanelHit, PanelHitAreas},
     CandidatePanelModel, ResolvedImeTheme,
 };
 use windows::{
     core::{s, w, HRESULT, Result},
     Win32::{
-        Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Foundation::{BOOL, COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Dwm::{
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
             DWMWA_SYSTEMBACKDROP_TYPE,
@@ -54,13 +54,14 @@ use windows::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DestroyWindow, GetAncestor, GetSystemMetrics, GetWindowLongPtrW, IsWindow,
             IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, UpdateLayeredWindow,
-            CW_USEDEFAULT, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
-            GA_ROOT, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE,
-            MF_STRING, OBJID_CLIENT, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SW_HIDE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
-            WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
+            UpdateLayeredWindow, CW_USEDEFAULT, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE,
+            EVENT_OBJECT_IME_SHOW, GA_ROOT, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+            MA_NOACTIVATE, MF_STRING, OBJID_CLIENT, SM_CMONITORS, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+            ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
             WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP,
             WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -75,7 +76,7 @@ use crate::{
     panel::{ai_focus_from_state, candidate_panel_model, PanelRenderer},
     panel_placement::{
         can_skip_panel_upload as placement_can_skip_upload, point_in_boxes, popup_position,
-        PanelUploadSignature, ScreenRect, UploadGeometry,
+        should_start_card_entrance, PanelUploadSignature, ScreenRect, UploadGeometry,
     },
     state::{append_diagnostic, current_theme, diagnostics_enabled, with_current_theme, WeakState},
 };
@@ -87,6 +88,8 @@ const LAYOUT_REPOSITION_TIMER_ID: usize = 3;
 const DEPLOYMENT_HINT_TIMER_ID: usize = 4;
 const DEFERRED_KEY_TIMER_ID: usize = 5;
 const PREDICTION_POLL_TIMER_ID: usize = 6;
+const CARD_ENTRANCE_TIMER_ID: usize = 7;
+const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
 const INPUT_PANE_VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -108,6 +111,7 @@ pub(crate) fn value_signature(value: &impl Debug) -> u64 {
     writer.0.finish()
 }
 
+#[cfg(test)]
 fn can_skip_panel_upload(
     visible: bool,
     previous: Option<PanelUploadSignature>,
@@ -360,6 +364,42 @@ struct CachedPanel {
     ai_focus: AiFocus,
 }
 
+fn client_area_animations_enabled() -> bool {
+    let mut enabled = BOOL::from(true);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_err() || enabled.as_bool()
+}
+
+fn is_correction_state(ime_state: &ImeState) -> bool {
+    if !ime_state.prediction {
+        return false;
+    }
+    let selected = ime_state
+        .candidates
+        .get(ime_state.highlighted_candidate_index)
+        .filter(|c| c.replace.as_deref().is_some_and(|r| !r.is_empty()));
+    selected
+        .or_else(|| ime_state.candidates.first())
+        .is_some_and(|c| c.replace.as_deref().is_some_and(|r| !r.is_empty()))
+}
+
+fn tick_card_entrance(hwnd: HWND) {
+    let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) else {
+        unsafe {
+            let _ = KillTimer(hwnd, CARD_ENTRANCE_TIMER_ID);
+        }
+        return;
+    };
+    crate::state::with_detached_windows(&state, false, |window, _| window.tick_card_entrance());
+}
+
 fn refresh_pointer(hwnd: HWND) {
     let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) else {
         return;
@@ -494,6 +534,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == CARD_ENTRANCE_TIMER_ID => {
+            tick_card_entrance(hwnd);
+            return LRESULT(0);
+        }
         // Let clicks pass through transparent areas (gap, shadow halo, and empty
         // space beside the narrower box) while keeping both panel boxes clickable.
         WM_NCHITTEST => {
@@ -571,6 +615,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, CARET_RETRY_TIMER_ID);
             let _ = KillTimer(hwnd, LAYOUT_REPOSITION_TIMER_ID);
+            let _ = KillTimer(hwnd, CARD_ENTRANCE_TIMER_ID);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if raw != 0 {
                 let target = Box::from_raw(raw as *mut ClickTarget);
@@ -745,6 +790,8 @@ pub struct CandidateWindow {
     input_pane_queried_at: Option<Instant>,
     last_upload: Option<PanelUploadSignature>,
     last_upload_geometry: UploadGeometry,
+    last_had_card: bool,
+    card_entrance_started: Option<Instant>,
     cached_panel: Option<CachedPanel>,
     surface: Option<LayeredSurface>,
 }
@@ -766,6 +813,8 @@ impl CandidateWindow {
             input_pane_queried_at: None,
             last_upload: None,
             last_upload_geometry: UploadGeometry::default(),
+            last_had_card: false,
+            card_entrance_started: None,
             cached_panel: None,
             surface: None,
         }
@@ -789,6 +838,8 @@ impl CandidateWindow {
             self.visible = false;
             self.last_upload = None;
             self.last_upload_geometry = UploadGeometry::default();
+            self.last_had_card = false;
+            self.card_entrance_started = None;
             self.cached_panel = None;
             self.surface = None;
         }
@@ -1188,11 +1239,77 @@ impl CandidateWindow {
         }
     }
 
+    fn stop_card_entrance(&mut self) {
+        self.card_entrance_started = None;
+        if self.has_live_window() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, CARD_ENTRANCE_TIMER_ID);
+            }
+        }
+    }
+
+    fn current_card_entrance(&mut self, scale: f32) -> Option<(f32, f32)> {
+        let started = self.card_entrance_started?;
+        match ai_card::entrance(started.elapsed(), scale) {
+            Some(frame) => Some(frame),
+            None => {
+                self.stop_card_entrance();
+                None
+            }
+        }
+    }
+
+    pub(crate) fn tick_card_entrance(&mut self) {
+        if !self.visible || self.card_entrance_started.is_none() || self.cached_panel.is_none() {
+            self.stop_card_entrance();
+            return;
+        }
+        let scale = self.cached_panel.as_ref().map_or(1.0, |c| c.scale);
+        let entrance = self.current_card_entrance(scale);
+        let (position, rendered) = {
+            let (Some(cached), Some(renderer), Some(target)) =
+                (&self.cached_panel, &self.renderer, click_target(self.hwnd))
+            else {
+                self.stop_card_entrance();
+                return;
+            };
+            (
+                cached.position,
+                renderer.render_with_pointer(
+                    &cached.model,
+                    cached.scale,
+                    &cached.theme,
+                    cached.available_width,
+                    cached.available_height,
+                    cached.preedit_caret,
+                    target.hovered.get(),
+                    target.pressed.get(),
+                    cached.ai_focus,
+                    entrance,
+                ),
+            )
+        };
+        unsafe {
+            self.upload_pixels(
+                &rendered.pixels,
+                rendered.width,
+                rendered.height,
+                position.x,
+                position.y,
+            );
+        }
+        if entrance.is_some() {
+            self.last_upload = None;
+        }
+    }
+
     /// Show/update the panel near caret position (screen coordinates).
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ime_state: &ImeState,
         caret_x: i32,
+        caret_top: i32,
         caret_y: i32,
         owner_hwnd: HWND,
         state: &WeakState,
@@ -1260,14 +1377,16 @@ impl CandidateWindow {
         } else {
             ai_focus_from_state(ime_state)
         };
-        let has_card_results = if ai_focus.prediction {
-            !model.candidates.is_empty()
+        let parts_preview = ai_card::split_panel(&model, ai_focus);
+        let loading_only = parts_preview.loading_only;
+        let prefer_above = deployment_hint.is_none() && is_correction_state(ime_state);
+        let anchor_top = if caret_top < caret_y {
+            caret_top
+        } else if prefer_above {
+            caret_y - (theme.font.size * 1.2 * scale).round() as i32
         } else {
-            ai_focus
-                .cloud_start
-                .is_some_and(|start| model.candidates.iter().any(|c| c.index >= start))
+            caret_y
         };
-        let loading_only = ai_focus.loading && !has_card_results;
         let mut signature = PanelUploadSignature {
             model: value_signature(&(
                 &model,
@@ -1276,6 +1395,8 @@ impl CandidateWindow {
                 preedit_caret,
                 hovered,
                 pressed,
+                prefer_above,
+                anchor_top,
             )),
             position: (0, 0),
             scale: scale.to_bits(),
@@ -1294,9 +1415,32 @@ impl CandidateWindow {
         }
         if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             self.visible = false;
+            self.last_had_card = false;
+            self.stop_card_entrance();
         }
+        let had_visible_card = self.visible && self.last_had_card;
+        if !parts_preview.shows_card || !parts_preview.shows_native {
+            self.stop_card_entrance();
+        } else if should_start_card_entrance(
+            parts_preview.shows_card,
+            parts_preview.shows_native,
+            had_visible_card,
+            client_area_animations_enabled(),
+        ) {
+            self.card_entrance_started = Some(Instant::now());
+            unsafe {
+                let _ = SetTimer(
+                    self.hwnd,
+                    CARD_ENTRANCE_TIMER_ID,
+                    CARD_ENTRANCE_TICK_MS,
+                    None,
+                );
+            }
+        }
+        let card_entrance = self.current_card_entrance(scale);
+        let animating = loading_only || card_entrance.is_some();
         let gap = (4.0 * scale).round() as i32;
-        if !loading_only {
+        if !animating {
             if let Some(previous) = self.last_upload {
                 if previous.model == signature.model
                     && previous.scale == signature.scale
@@ -1307,17 +1451,18 @@ impl CandidateWindow {
                     let position = popup_position_for_anchor(
                         work,
                         caret_x,
-                        caret_y,
+                        anchor_top,
                         caret_y,
                         geom.width,
                         geom.height,
                         gap,
                         geom.shadow_inset,
                         geom.native_x,
-                        false,
+                        prefer_above,
                     );
                     signature.position = (position.x, position.y);
-                    if can_skip_panel_upload(self.visible, self.last_upload, signature) {
+                    if placement_can_skip_upload(self.visible, animating, self.last_upload, signature)
+                    {
                         unsafe {
                             self.raise_topmost(false);
                         }
@@ -1339,16 +1484,26 @@ impl CandidateWindow {
             hovered,
             pressed,
             ai_focus,
-            None,
+            card_entrance,
         );
         let (w, h) = (rendered.width, rendered.height);
         if w == 0 || h == 0 {
+            self.stop_card_entrance();
             return false;
         }
         let inset = rendered.shadow_inset;
         let native_x = rendered.native_x;
         let position = popup_position_for_anchor(
-            work, caret_x, caret_y, caret_y, w, h, gap, inset, native_x, false,
+            work,
+            caret_x,
+            anchor_top,
+            caret_y,
+            w,
+            h,
+            gap,
+            inset,
+            native_x,
+            prefer_above,
         );
         signature.position = (position.x, position.y);
         if diagnostics_enabled() {
@@ -1372,13 +1527,15 @@ impl CandidateWindow {
             *target.hit_areas.borrow_mut() = rendered.hit_areas;
             *target.interactive_rects.borrow_mut() = rendered.interactive_rects;
         }
-        self.last_upload = Some(signature);
+        self.last_upload = (!animating).then_some(signature);
         self.last_upload_geometry = UploadGeometry {
             width: w,
             height: h,
             shadow_inset: inset,
             native_x,
         };
+        self.last_had_card = rendered.shows_card;
+        let _ = (rendered.shows_native, rendered.loading_only);
         self.cached_panel = Some(CachedPanel {
             model,
             theme,
@@ -1423,6 +1580,8 @@ impl CandidateWindow {
         let started = (self.visible && !self.click_through && runtime_log::enabled(Level::Info))
             .then(Instant::now);
         self.last_upload = None;
+        self.last_had_card = false;
+        self.stop_card_entrance();
         self.cached_panel = None;
         if let Some(target) = click_target(self.hwnd) {
             target.hovered.set(None);
@@ -1456,6 +1615,8 @@ impl CandidateWindow {
         if !self.visible {
             return;
         }
+        let scale = self.cached_panel.as_ref().map_or(1.0, |c| c.scale);
+        let card_entrance = self.current_card_entrance(scale);
         let (position, rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
@@ -1474,7 +1635,7 @@ impl CandidateWindow {
                     target.hovered.get(),
                     target.pressed.get(),
                     cached.ai_focus,
-                    None,
+                    card_entrance,
                 ),
             )
         };
@@ -2111,5 +2272,27 @@ mod tests {
         window.drop_renderer_if_stale(None, None, 0);
         assert!(window.renderer.is_none());
         crate::panel::clear_font_cache();
+    }
+
+    #[test]
+    fn card_entrance_stops_on_hide_and_after_duration_and_never_runs_when_empty() {
+        let state = crate::state::new_shared_state();
+        let weak = std::rc::Rc::downgrade(&state);
+        let mut window = super::CandidateWindow::new();
+        assert!(window.ensure_window(Default::default(), &weak));
+        assert!(window.card_entrance_started.is_none());
+
+        // An expired entrance stops itself cleanly.
+        window.card_entrance_started = Some(
+            std::time::Instant::now() - std::time::Duration::from_millis(250),
+        );
+        assert!(window.current_card_entrance(1.0).is_none());
+        assert!(window.card_entrance_started.is_none());
+
+        // Active entrance stops on hide.
+        window.card_entrance_started = Some(std::time::Instant::now());
+        window.hide();
+        assert!(window.card_entrance_started.is_none());
+        assert!(!window.last_had_card);
     }
 }

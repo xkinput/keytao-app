@@ -265,6 +265,7 @@ pub struct TsfState {
 pub struct CaretPosition {
     pub x: i32,
     pub y: i32,
+    pub top: i32,
     pub owner_hwnd: HWND,
 }
 
@@ -2054,6 +2055,7 @@ pub(crate) fn update_ime_windows(
                 if candidate_win.show(
                     ime_state,
                     caret.x,
+                    caret.top,
                     caret.y,
                     caret.owner_hwnd,
                     &weak_state,
