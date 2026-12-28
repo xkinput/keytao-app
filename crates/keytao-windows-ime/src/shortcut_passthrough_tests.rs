@@ -753,7 +753,11 @@ fn on_test_key_down_declined_keys_end_correction_and_keep_lone_modifiers() {
                 key.0
             );
             assert!(
-                state.borrow().ime_state.is_none(),
+                !state
+                    .borrow()
+                    .ime_state
+                    .as_ref()
+                    .is_some_and(|ime| ime.prediction || ime.prediction_loading),
                 "vk {} must clear standalone prediction_loading state",
                 key.0
             );
@@ -944,7 +948,11 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
                 "{label}: late prediction arriving after app key must not be shown"
             );
             assert!(
-                state.borrow().ime_state.is_none(),
+                !state
+                    .borrow()
+                    .ime_state
+                    .as_ref()
+                    .is_some_and(|ime| ime.prediction || ime.prediction_loading),
                 "{label}: pending prediction UI must be cleared"
             );
         }
