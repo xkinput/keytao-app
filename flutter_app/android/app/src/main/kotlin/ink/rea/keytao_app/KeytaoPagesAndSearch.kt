@@ -167,6 +167,29 @@ internal class KeytaoSearchLanguageSession {
     }
 }
 
+internal object KeytaoKeyPressLanguagePolicy {
+    /**
+     * Single canonical answer to "is this key press English" shared across
+     * beginKeyTouch, onChordKey, hardware chord tracking, and text/rime input.
+     * True whenever unified search is open in English, even if engine.asciiMode is false.
+     */
+    fun isKeyPressEnglish(
+        searchActive: Boolean,
+        searchEnglishMode: Boolean,
+        keyboardEnglishMode: Boolean,
+    ): Boolean = if (searchActive) searchEnglishMode else keyboardEnglishMode
+
+    fun allowsChordComposer(
+        chordComposer: Boolean,
+        searchActive: Boolean,
+        searchEnglishMode: Boolean,
+        keyboardEnglishMode: Boolean,
+        allowsChordInput: Boolean,
+    ): Boolean = chordComposer &&
+        !isKeyPressEnglish(searchActive, searchEnglishMode, keyboardEnglishMode) &&
+        allowsChordInput
+}
+
 internal object KeytaoRecentEntriesPolicy {
     const val DEFAULT_MAX_COUNT = 32
 

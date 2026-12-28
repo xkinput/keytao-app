@@ -475,12 +475,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var englishSchemaId: String? = null
     private var editorForcesEnglish = false
     private val isEnglishMode: Boolean
-        get() = if (emojiSearchQuery != null) {
-            unifiedSearchEnglishMode
-        } else {
-            editorForcesEnglish || state.asciiMode || (englishSchemaId != null &&
-                englishSchemaId == (state.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId))
-        }
+        get() = KeytaoKeyPressLanguagePolicy.isKeyPressEnglish(
+            searchActive = emojiSearchQuery != null,
+            searchEnglishMode = unifiedSearchEnglishMode,
+            keyboardEnglishMode = editorForcesEnglish || state.asciiMode || (englishSchemaId != null &&
+                englishSchemaId == (state.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId)),
+        )
     private var rimeOptionsLoading = false
     private var schemeOperationProgress: String? = null
     private var rimeSchemaSelection: Pair<KeyCommand, String>? = null
@@ -6454,8 +6454,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val mnemonicActive = config.mnemonicHintsEnabled &&
             config.hasMnemonics &&
             keyboardLayer == "letters" &&
-            !isEnglishMode &&
-            !state.asciiMode
+            !isEnglishMode
         val activeMnemonic = if (mnemonicActive) KeytaoMnemonicHints.forKey(key) else null
         val groupName = activeMnemonic?.group ?: key.group
         val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
@@ -6501,7 +6500,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return
         }
         val slots = key.slots
-        if (slots != null && slots.hasContent() && !isEnglishMode && !state.asciiMode) {
+        if (slots != null && slots.hasContent() && !isEnglishMode) {
             drawSlottedKeyContent(canvas, key, command, keyRect, label, slots, style, pressProgress)
             if (isVoiceInputOffered(key) && slots.topRight.isNullOrBlank()) {
                 drawVoiceHintIcon(canvas, keyRect, style)
@@ -7439,7 +7438,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun isTemporaryEnglishActive(): Boolean {
-        if (state.asciiMode || isEnglishMode || state.isPackageSwitcher) return false
+        if (isEnglishMode || state.isPackageSwitcher) return false
         val preedit = state.candidatePanel.preedit?.takeIf { it.isNotEmpty() } ?: state.preedit
         if (preedit.isEmpty()) return false
         val first = preedit[0]
@@ -9673,10 +9672,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             pressKeyFeedback(touch, x, y, eventTime, command)
             return true
         }
-        val chordInput = state.chordComposer && !state.asciiMode && listener?.allowsChordInput() == true
+        val keyPressEnglish = isEnglishMode
+        val chordInput = KeytaoKeyPressLanguagePolicy.allowsChordComposer(
+            chordComposer = state.chordComposer,
+            searchActive = emojiSearchQuery != null,
+            searchEnglishMode = unifiedSearchEnglishMode,
+            keyboardEnglishMode = keyPressEnglish,
+            allowsChordInput = listener?.allowsChordInput() == true,
+        )
         val chordCommand = if (chordInput) resolveCommand(key.spec, 0f, 0f) ?: command else command
         // chord_composer rejects shifted letters; keep their normal tap fallback and Shift consumption.
-        chordTouches.begin(pointerId, chordCommand, chordInput, state.asciiMode, isShiftActive())?.let { event ->
+        chordTouches.begin(pointerId, chordCommand, chordInput, keyPressEnglish, isShiftActive())?.let { event ->
             touch.chordCommand = chordCommand
             activeKeyTouches.begin(pointerId, touch)
             pressKeyFeedback(touch, x, y, eventTime, command)

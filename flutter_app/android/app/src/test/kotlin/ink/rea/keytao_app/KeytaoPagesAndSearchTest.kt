@@ -6,6 +6,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class KeytaoPagesAndSearchTest {
     @Test
@@ -298,5 +299,73 @@ class KeytaoPagesAndSearchTest {
         assertTrue(tight.letterRowGap >= 2f)
         val tightLastBottom = tight.letterStartY + 4f * (tight.letterRowHeight + tight.letterRowGap) + tight.letterRowHeight
         assertEquals(210f - tight.letterRowGap, tightLastBottom, 0.05f)
+    }
+
+    @Test
+    fun `english search never routes chord keys through state asciiMode or Chinese Rime path`() {
+        // Chord-composer scheme active with engine.asciiMode=false, unified search toggled to English.
+        assertTrue(
+            KeytaoKeyPressLanguagePolicy.isKeyPressEnglish(
+                searchActive = true,
+                searchEnglishMode = true,
+                keyboardEnglishMode = false,
+            ),
+        )
+        assertFalse(
+            KeytaoKeyPressLanguagePolicy.allowsChordComposer(
+                chordComposer = true,
+                searchActive = true,
+                searchEnglishMode = true,
+                keyboardEnglishMode = false,
+                allowsChordInput = true,
+            ),
+        )
+        val chordTouches = KeytaoChordTouches()
+        val keyPressEnglish = KeytaoKeyPressLanguagePolicy.isKeyPressEnglish(
+            searchActive = true,
+            searchEnglishMode = true,
+            keyboardEnglishMode = false,
+        )
+        val chordInput = KeytaoKeyPressLanguagePolicy.allowsChordComposer(
+            chordComposer = true,
+            searchActive = true,
+            searchEnglishMode = true,
+            keyboardEnglishMode = false,
+            allowsChordInput = true,
+        )
+        assertNull(chordTouches.begin(1, KeyCommand.input("s"), chordInput, keyPressEnglish))
+
+        // Chinese search on a chord-composer scheme keeps chord composition enabled.
+        assertFalse(
+            KeytaoKeyPressLanguagePolicy.isKeyPressEnglish(
+                searchActive = true,
+                searchEnglishMode = false,
+                keyboardEnglishMode = true,
+            ),
+        )
+        assertTrue(
+            KeytaoKeyPressLanguagePolicy.allowsChordComposer(
+                chordComposer = true,
+                searchActive = true,
+                searchEnglishMode = false,
+                keyboardEnglishMode = true,
+                allowsChordInput = true,
+            ),
+        )
+
+        val viewSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        val beginKeyTouchBody = viewSource.substringAfter("private fun beginKeyTouch(")
+            .substringBefore("private fun registerLongPress(")
+        assertFalse(
+            "beginKeyTouch must use unified isEnglishMode instead of raw state.asciiMode",
+            beginKeyTouchBody.contains("state.asciiMode"),
+        )
+        val serviceSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        val onChordKeyBody = serviceSource.substringAfter("override fun onChordKey(")
+            .substringBefore("private fun closeAiPanel(")
+        assertTrue(
+            "onChordKey must check unified English key-press state before invoking engine.processKey",
+            onChordKeyBody.contains("isKeyPressEnglish()"),
+        )
     }
 }
