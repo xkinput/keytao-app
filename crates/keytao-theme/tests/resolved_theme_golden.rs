@@ -39,12 +39,12 @@ fn default_resolved_json_matches_renderer_contract_in_both_appearances() {
     }
 }
 
-/// What KeyTao looks like until somebody chooses a theme.
+/// What KeyTao looks like until somebody chooses a theme (on desktop: 留白).
 #[test]
 fn the_look_without_a_theme_matches_its_contract_in_both_appearances() {
     for (scheme, golden) in [
-        (EffectiveColorScheme::Light, include_str!("fixtures/standard-light.json")),
-        (EffectiveColorScheme::Dark, include_str!("fixtures/standard-dark.json")),
+        (EffectiveColorScheme::Light, include_str!("fixtures/blank-light.json")),
+        (EffectiveColorScheme::Dark, include_str!("fixtures/blank-dark.json")),
     ] {
         let theme = resolve_theme_from_paths_with_system_scheme(None, None, scheme);
         let actual: Value =
