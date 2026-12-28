@@ -149,6 +149,34 @@ pub fn is_nonstarter_key(sym: u32) -> bool {
     )
 }
 
+/// Modifier and lock keysyms that do not by themselves edit document text or
+/// move the caret.
+pub fn is_modifier_keysym(sym: u32) -> bool {
+    matches!(sym, 0xffe1..=0xffee | 0xfe03 | 0xff7e | 0xff7f | 0xff14)
+}
+
+/// Keys handed to the application that change or leave the committed text tail
+/// (matching macOS `clearsPredictionContextOnBypass`, plus every chord with
+/// Control, Alt, or Super/Hyper/Meta). A modifier key alone returns `false`.
+pub fn clears_prediction_context_on_application_key(sym: u32, mods: u32) -> bool {
+    if is_modifier_keysym(sym) {
+        return false;
+    }
+    if mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) != 0 || is_system_reserved_modifier(mods) {
+        return true;
+    }
+    matches!(
+        sym,
+        XK_RETURN
+            | XK_KP_ENTER
+            | XK_BACK_SPACE
+            | XK_TAB
+            | XK_ESCAPE
+            | XK_DELETE
+            | XK_HOME..=XK_END
+    )
+}
+
 /// `Return` is never handled by the frontend on its own: librime decides,
 /// because only the schema's editor knows whether `Return` confirms the
 /// highlighted candidate or commits the raw code.
@@ -698,5 +726,73 @@ mod tests {
             0,
             &ImeState::empty()
         ));
+    }
+
+    #[test]
+    fn application_key_prediction_clear_set_matches_macos_and_chords() {
+        for sym in [
+            key_policy::XK_RETURN,
+            key_policy::XK_KP_ENTER,
+            key_policy::XK_BACK_SPACE,
+            key_policy::XK_TAB,
+            key_policy::XK_ESCAPE,
+            key_policy::XK_DELETE,
+            key_policy::XK_HOME,
+            key_policy::XK_LEFT,
+            key_policy::XK_UP,
+            key_policy::XK_RIGHT,
+            key_policy::XK_DOWN,
+            key_policy::XK_PAGE_UP,
+            key_policy::XK_PAGE_DOWN,
+            key_policy::XK_END,
+        ] {
+            assert!(
+                key_policy::clears_prediction_context_on_application_key(sym, 0),
+                "expected {sym:#x} to clear prediction context"
+            );
+        }
+
+        // Control, Alt, and Super chords always clear prediction context.
+        for mods in [RIME_MOD_CONTROL, RIME_MOD_ALT, RIME_MOD_SUPER] {
+            for sym in [b'a' as u32, b'z' as u32, b'v' as u32, b'x' as u32, key_policy::XK_LEFT] {
+                assert!(
+                    key_policy::clears_prediction_context_on_application_key(sym, mods),
+                    "expected {sym:#x} with mods {mods:#x} to clear prediction context"
+                );
+            }
+        }
+
+        // Modifier keys alone never clear prediction context, even if their own
+        // modifier bit is already set in `mods`.
+        for (sym, mods) in [
+            (0xffe1, 0),
+            (0xffe1, RIME_MOD_SHIFT),
+            (0xffe2, RIME_MOD_SHIFT),
+            (0xffe3, 0),
+            (0xffe3, RIME_MOD_CONTROL),
+            (0xffe4, RIME_MOD_CONTROL),
+            (0xffe5, RIME_MOD_LOCK),
+            (0xffe9, RIME_MOD_ALT),
+            (0xffea, RIME_MOD_ALT),
+            (0xffeb, RIME_MOD_SUPER),
+            (0xffec, RIME_MOD_SUPER),
+            (0xfe03, 0),
+        ] {
+            assert!(key_policy::is_modifier_keysym(sym));
+            assert!(!key_policy::clears_prediction_context_on_application_key(
+                sym, mods
+            ));
+        }
+
+        // Plain characters (with or without Shift) do not clear history.
+        for sym in [b'a' as u32, b'1' as u32, b' ' as u32, b'.' as u32] {
+            assert!(!key_policy::clears_prediction_context_on_application_key(
+                sym, 0
+            ));
+            assert!(!key_policy::clears_prediction_context_on_application_key(
+                sym,
+                RIME_MOD_SHIFT
+            ));
+        }
     }
 }

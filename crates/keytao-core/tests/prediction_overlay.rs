@@ -1257,3 +1257,154 @@ fn unchanged_input_policy_echo_preserves_queued_composing_and_post_commit_predic
     fixture.commit_word(1);
     fixture.expect_no_request();
 }
+
+#[test]
+fn retain_inline_corrections_keeps_highlight_on_same_candidate() {
+    let fixture = Fixture::with_files(Some(AUTO), |dir| {
+        let dictionary = dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID));
+        let text = std::fs::read_to_string(&dictionary).unwrap();
+        std::fs::write(dictionary, text.replace("甲\taa", "格试文本\taa")).unwrap();
+    });
+    fixture.type_code();
+    let commit = fixture.session.select_candidate_on_page(0).unwrap();
+    assert_eq!(commit.committed.as_deref(), Some("格试文本"));
+    fixture
+        .request("格试文本")
+        .reply
+        .send(vec![
+            PredictionItem {
+                text: "格式".into(),
+                kind: PredictionKind::Correction,
+                replace: Some("格试".into()),
+                delete_chars: Some(4),
+                commit_text: Some("格式文本".into()),
+            },
+            PredictionItem {
+                text: "继续".into(),
+                kind: PredictionKind::Phrase,
+                replace: None,
+                delete_chars: None,
+                commit_text: None,
+            },
+            PredictionItem {
+                text: "然后".into(),
+                kind: PredictionKind::Phrase,
+                replace: None,
+                delete_chars: None,
+                commit_text: None,
+            },
+        ])
+        .unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    // Move highlight from index 0 ("格式") to index 1 ("继续").
+    let moved = fixture.key(XK_DOWN);
+    assert_eq!(moved.state.highlighted_candidate_index, 1);
+    assert_eq!(moved.state.candidates[1].text, "继续");
+
+    // Strip the correction at index 0: highlight must remain on "继续" (now index 0),
+    // not jump to index 1 ("然后").
+    assert!(fixture.session.retain_inline_corrections(|_, _| false));
+    let after = fixture.session.peek_state();
+    assert_eq!(
+        after
+            .candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["继续", "然后"]
+    );
+    assert_eq!(
+        after.highlighted_candidate_index, 0,
+        "highlight must stay on 继续 when the correction before it is removed"
+    );
+}
+
+#[test]
+fn key_left_to_application_handles_modifier_clear_and_plain_keys_with_in_flight_request() {
+    use keytao_core::{RIME_MOD_ALT, RIME_MOD_SHIFT};
+
+    let fixture = Fixture::new(Some(AUTO), false);
+
+    // 1. Modifier key alone does nothing: overlay, in-flight request, and history survive.
+    fixture.commit_word(0); // "甲"
+    let req = fixture.request("甲");
+    fixture.session.key_left_to_application(0xffe1, 0); // Shift_L
+    fixture
+        .session
+        .key_left_to_application(0xffe3, RIME_MOD_CONTROL); // Control_L
+    fixture.session.key_left_to_application(0xffe9, RIME_MOD_ALT); // Alt_L
+    fixture
+        .session
+        .key_left_to_application(0xffeb, RIME_MOD_SUPER); // Super_L
+    // Late reply after modifier keys alone MUST still publish.
+    req.reply.send(items(&["后续词"])).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    assert!(fixture.session.peek_state().prediction);
+    // Modifier key alone also leaves an active overlay intact.
+    fixture
+        .session
+        .key_left_to_application(0xffe3, RIME_MOD_CONTROL);
+    assert!(fixture.session.peek_state().prediction);
+
+    // 2. Plain character cancels queued/in-flight request, advances generation,
+    // drops overlay, and keeps history.
+    fixture.session.key_left_to_application(b'x' as u32, 0);
+    assert!(
+        !fixture.session.peek_state().prediction,
+        "plain character forwarded to app must drop active overlay"
+    );
+    fixture.commit_word(1); // "乙" -> history should be "甲乙" (kept "甲"!)
+    let in_flight_plain = fixture.request("甲乙");
+    fixture
+        .session
+        .key_left_to_application(b'y' as u32, RIME_MOD_SHIFT);
+    // Reply arrives AFTER plain key was forwarded: nothing may appear.
+    in_flight_plain.reply.send(items(&["过期联想"])).unwrap();
+    assert_eq!(
+        fixture.arrivals.recv_timeout(QUIET),
+        Err(RecvTimeoutError::Timeout)
+    );
+    assert!(!fixture.session.peek_state().prediction);
+
+    // History ("甲乙") was preserved across the plain key: next commit appends to it.
+    fixture.commit_word(2); // "丙" -> history should be "甲乙丙"
+    let mut in_flight_clear = Some(fixture.request("甲乙丙"));
+
+    // 3. Editing/navigation/chord key calls invalidate_prediction_context:
+    // cancels in-flight request, drops overlay, and clears history.
+    for (sym, mask) in [
+        (XK_BACK_SPACE, 0),
+        (XK_LEFT, 0),
+        (b'a' as u32, RIME_MOD_CONTROL),
+        (b'z' as u32, RIME_MOD_CONTROL),
+        (b'v' as u32, RIME_MOD_CONTROL),
+        (b'c' as u32, RIME_MOD_SUPER),
+        (XK_LEFT, RIME_MOD_ALT),
+    ] {
+        // First iteration tests the live in-flight request from "甲乙丙".
+        if let Some(req) = in_flight_clear.take() {
+            fixture.session.key_left_to_application(sym, mask);
+            req.reply.send(items(&["已取消纠错"])).unwrap();
+            assert_eq!(
+                fixture.arrivals.recv_timeout(QUIET),
+                Err(RecvTimeoutError::Timeout)
+            );
+            assert!(!fixture.session.peek_state().prediction);
+            // History was cleared: next commit starts fresh with only "甲", not "甲乙丙甲".
+            fixture.commit_word(0);
+            let fresh = fixture.request("甲");
+            fixture.publish(fresh, &["新词"]);
+            assert!(fixture.session.peek_state().prediction);
+        } else {
+            fixture.session.key_left_to_application(sym, mask);
+            assert!(
+                !fixture.session.peek_state().prediction,
+                "key {sym:#x} (mask={mask:#x}) must drop active overlay"
+            );
+            // Verify history was cleared by checking the next commit only sends "甲".
+            fixture.commit_word(0);
+            let fresh = fixture.request("甲");
+            fixture.publish(fresh, &["新词"]);
+        }
+    }
+}
