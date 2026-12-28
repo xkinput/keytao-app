@@ -7,6 +7,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/status.dart' show LoadingPulse;
+import '../search/search_reveal.dart' show SearchMark;
 import 'theme_thumbnail.dart';
 
 /// Cards in a grid of equal columns.
@@ -16,6 +17,7 @@ class ThemeGrid extends StatefulWidget {
     required this.count,
     required this.card,
     this.current = -1,
+    this.revealIndex = -1,
     this.whole = false,
   });
   final int count;
@@ -23,6 +25,9 @@ class ThemeGrid extends StatefulWidget {
 
   /// The current theme, which has to be in sight.
   final int current;
+
+  /// A theme requested by App search, which also has to be in sight.
+  final int revealIndex;
 
   /// Shows every card at once.
   final bool whole;
@@ -41,7 +46,7 @@ class _ThemeGridState extends State<ThemeGrid> {
       const gap = AppSpace.s12;
       final columns = ((box.maxWidth + gap) / (120 + gap)).floor().clamp(2, 4);
       final first = columns * (columns == 4 ? 2 : 3);
-      if (widget.current >= first) _all = true;
+      if (widget.current >= first || widget.revealIndex >= first) _all = true;
       final shown = _all ? widget.count : math.min(first, widget.count);
       final width = (box.maxWidth - gap * (columns - 1)) / columns;
       return Column(
@@ -81,11 +86,13 @@ class ThemeStrip extends StatefulWidget {
     required this.count,
     required this.card,
     this.current = -1,
+    this.revealIndex = -1,
     this.height,
   });
   final int count;
   final IndexedWidgetBuilder card;
   final int current;
+  final int revealIndex;
   final double? height;
 
   static const _width = 152.0;
@@ -97,12 +104,30 @@ class ThemeStrip extends StatefulWidget {
 class _ThemeStripState extends State<ThemeStrip> {
   int get _rows => widget.count > 2 ? 2 : 1;
 
-  /// Opens at the current theme.
+  double _offsetFor(int index) =>
+      math.max(0, index ~/ _rows) * (ThemeStrip._width + AppSpace.s12);
+
+  /// Opens at the revealed or current theme.
   late final _scroll = ScrollController(
-    initialScrollOffset:
-        math.max(0, widget.current ~/ _rows) *
-        (ThemeStrip._width + AppSpace.s12),
+    initialScrollOffset: _offsetFor(
+      widget.revealIndex >= 0 ? widget.revealIndex : widget.current,
+    ),
   );
+
+  @override
+  void didUpdateWidget(ThemeStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.revealIndex >= 0 &&
+        widget.revealIndex != oldWidget.revealIndex) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scroll.hasClients) return;
+        final target = _offsetFor(
+          widget.revealIndex,
+        ).clamp(0.0, _scroll.position.maxScrollExtent);
+        _scroll.jumpTo(target);
+      });
+    }
+  }
 
   @override
   void dispose() {
@@ -182,8 +207,12 @@ class ThemeCard extends StatelessWidget {
     final touch = density.isTouch, current = theme.current;
     final outlined = current || base;
     const corner = Radius.circular(AppRadius.md);
-    return Stack(
-      children: [
+    return SearchMark(
+      targetId: 'theme:${theme.id}',
+      radius: AppRadius.md,
+      inset: EdgeInsets.zero,
+      child: Stack(
+        children: [
         Pressable(
           label: '应用主题 ${theme.name}',
           radius: AppRadius.md,
@@ -296,6 +325,7 @@ class ThemeCard extends StatelessWidget {
             ),
           ),
       ],
+      ),
     );
   }
 }
