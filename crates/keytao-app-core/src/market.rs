@@ -13,7 +13,9 @@ use keytao_theme::{
     editor::resolve_theme_editor_preview,
     keyboard_store::{self, KeyboardImportPreview},
     mobile_layout::KEYBOARD_SOURCE_VERSION,
-    share::{MAX_THEME_SOURCE_BYTES, canonical_json, export_theme_source_json},
+    share::{
+        MAX_THEME_SOURCE_BYTES, canonical_json, export_theme_source_json, validate_nfc_unique_keys,
+    },
     source::parse_theme_source_json,
     theme_store,
 };
@@ -39,10 +41,14 @@ const MARKET_CACHE_DIR: &str = "market-content";
 const MAX_MARKET_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_KEYBOARD_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_MARKET_JSON_DEPTH: usize = 8;
+const MAX_MARKET_KEYBOARD_KEYS: usize = 2000;
 const DEFAULT_LIST_LIMIT: u32 = 24;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -279,6 +285,74 @@ struct ItemEnvelope {
     item: MarketItem,
 }
 
+// --- Shared text cleaning (Contract Change 2) ---
+
+fn is_stripped_market_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strip C0/C1 controls, U+2028/U+2029, bidi controls, and invisible/zero-width
+/// characters per contract Change 2, then trim.
+pub fn clean_market_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !is_stripped_market_char(*c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn clean_market_item(mut item: MarketItem) -> MarketItem {
+    item.name = clean_market_text(&item.name);
+    item.description = clean_market_text(&item.description);
+    let author_name = clean_market_text(&item.author.name);
+    item.author.name = if author_name.is_empty() {
+        "键友".into()
+    } else {
+        author_name
+    };
+    item.note = item
+        .note
+        .map(|n| clean_market_text(&n))
+        .filter(|n| !n.is_empty());
+    item
+}
+
+fn clean_meta_texts(value: &mut Value, fallback_name: Option<&str>) -> Result<(), MarketError> {
+    let Some(meta) = value.get_mut("meta").and_then(Value::as_object_mut) else {
+        return Err(MarketError::invalid("缺少 meta 对象"));
+    };
+    for field in ["name", "description", "author"] {
+        if let Some(raw) = meta.get(field).and_then(Value::as_str) {
+            let cleaned = clean_market_text(raw);
+            meta.insert(field.into(), Value::String(cleaned));
+        }
+    }
+    let current_name = meta
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if current_name.is_empty() {
+        if let Some(fallback) = fallback_name.map(clean_market_text).filter(|s| !s.is_empty()) {
+            meta.insert("name".into(), Value::String(fallback));
+        } else {
+            return Err(MarketError::invalid("名称不能为空"));
+        }
+    }
+    Ok(())
+}
+
 fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -293,15 +367,17 @@ fn percent_encode(input: &str) -> String {
 }
 
 fn validate_item_id(id: &str) -> Result<String, MarketError> {
-    let trimmed = id.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
+    if id.is_empty()
+        || id != id.trim()
+        || id.len() > 128
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(MarketError::invalid("无效的市场条目 ID"));
     }
-    Ok(percent_encode(trimmed))
+    Ok(percent_encode(id))
 }
 
 fn normalize_sha256_hex(hash: &str) -> Result<String, MarketError> {
@@ -314,22 +390,24 @@ fn normalize_sha256_hex(hash: &str) -> Result<String, MarketError> {
 
 fn map_core_error(error: CoreError) -> MarketError {
     match error {
-        CoreError::Permission(message) => MarketError::new(MarketErrorCode::Unauthorized, message),
+        CoreError::Permission(message) => {
+            MarketError::new(MarketErrorCode::Unauthorized, clean_market_text(&message))
+        }
         CoreError::Network(_) => MarketError::offline("网络不可用，请检查网络连接"),
         CoreError::Other(message) => {
             if let Some(rest) = message
                 .strip_prefix("HTTP 401: ")
                 .or_else(|| message.strip_prefix("HTTP 403: "))
             {
-                MarketError::new(MarketErrorCode::Unauthorized, rest)
+                MarketError::new(MarketErrorCode::Unauthorized, clean_market_text(rest))
             } else if message.starts_with("HTTP 5") {
                 let rest = message
                     .split_once(": ")
                     .map(|(_, m)| m)
                     .unwrap_or(&message);
-                MarketError::new(MarketErrorCode::Unavailable, rest)
+                MarketError::new(MarketErrorCode::Unavailable, clean_market_text(rest))
             } else {
-                MarketError::invalid(message)
+                MarketError::invalid(clean_market_text(&message))
             }
         }
         CoreError::Io(err) => MarketError::invalid(err.to_string()),
@@ -338,15 +416,44 @@ fn map_core_error(error: CoreError) -> MarketError {
     }
 }
 
-async fn parse_error_response(response: Response) -> MarketError {
+/// Single bounded streaming body reader used for every market response (success and error).
+async fn read_body_limited(
+    response: &mut Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String), MarketError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(MarketError::too_large("内容体积超出限制"));
+    }
+    let mut bytes = Vec::new();
+    let mut digest = Sha256::new();
+    while let Some(chunk) = tokio::time::timeout(REQUEST_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| MarketError::offline("下载超时，请重试"))?
+        .map_err(|_| MarketError::offline("网络连接中断，请重试"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MarketError::too_large("内容体积超出限制"));
+        }
+        digest.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, format!("{:x}", digest.finalize())))
+}
+
+async fn parse_error_response(mut response: Response) -> MarketError {
     let status = response.status();
     let retry_after_secs = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u32>().ok());
-    let text = response.text().await.unwrap_or_default();
-    let parsed = serde_json::from_str::<Value>(&text).ok();
+    let parsed = read_body_limited(&mut response, MAX_ERROR_RESPONSE_BYTES)
+        .await
+        .ok()
+        .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok());
     let server_code = parsed
         .as_ref()
         .and_then(|v| v.get("code"))
@@ -355,7 +462,7 @@ async fn parse_error_response(response: Response) -> MarketError {
         .as_ref()
         .and_then(|v| v.get("error"))
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(clean_market_text)
         .filter(|s| !s.is_empty());
 
     let code = match server_code {
@@ -381,21 +488,19 @@ async fn parse_error_response(response: Response) -> MarketError {
             _ => MarketErrorCode::Invalid,
         },
     };
-    let message = server_message
-        .map(str::to_owned)
-        .unwrap_or_else(|| match code {
-            MarketErrorCode::Unauthorized => "请先登录 KeyTao 账号".into(),
-            MarketErrorCode::Forbidden => "没有权限执行此操作".into(),
-            MarketErrorCode::NotFound => "未找到该市场内容".into(),
-            MarketErrorCode::Invalid => "请求内容无效".into(),
-            MarketErrorCode::TextRejected => "内容未通过审核检查".into(),
-            MarketErrorCode::TooLarge => "内容体积超出限制".into(),
-            MarketErrorCode::LimitReached => "已达到数量上限".into(),
-            MarketErrorCode::RateLimited => "操作过于频繁，请稍后再试".into(),
-            MarketErrorCode::Unavailable => "市场服务暂时不可用，请稍后再试".into(),
-            MarketErrorCode::Offline => "网络不可用，请检查网络连接".into(),
-            MarketErrorCode::NeedsAppUpdate => "需要更新 App".into(),
-        });
+    let message = server_message.unwrap_or_else(|| match code {
+        MarketErrorCode::Unauthorized => "请先登录 KeyTao 账号".into(),
+        MarketErrorCode::Forbidden => "没有权限执行此操作".into(),
+        MarketErrorCode::NotFound => "未找到该市场内容".into(),
+        MarketErrorCode::Invalid => "请求内容无效".into(),
+        MarketErrorCode::TextRejected => "内容未通过审核检查".into(),
+        MarketErrorCode::TooLarge => "内容体积超出限制".into(),
+        MarketErrorCode::LimitReached => "已达到数量上限".into(),
+        MarketErrorCode::RateLimited => "操作过于频繁，请稍后再试".into(),
+        MarketErrorCode::Unavailable => "市场服务暂时不可用，请稍后再试".into(),
+        MarketErrorCode::Offline => "网络不可用，请检查网络连接".into(),
+        MarketErrorCode::NeedsAppUpdate => "需要更新 App".into(),
+    });
     MarketError {
         code,
         message,
@@ -444,26 +549,7 @@ async fn read_bounded_bytes(
     if !response.status().is_success() {
         return Err(parse_error_response(response).await);
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return Err(MarketError::too_large("内容体积超出限制"));
-    }
-    let mut bytes = Vec::new();
-    let mut digest = Sha256::new();
-    while let Some(chunk) = tokio::time::timeout(REQUEST_TIMEOUT, response.chunk())
-        .await
-        .map_err(|_| MarketError::offline("下载超时，请重试"))?
-        .map_err(|_| MarketError::offline("网络连接中断，请重试"))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(MarketError::too_large("内容体积超出限制"));
-        }
-        digest.update(&chunk);
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok((bytes, format!("{:x}", digest.finalize())))
+    read_body_limited(&mut response, max_bytes).await
 }
 
 async fn read_json_value(response: Response) -> Result<Value, MarketError> {
@@ -503,6 +589,7 @@ async fn list_at(
     let value = read_json_value(response).await?;
     let mut page: MarketListPage =
         serde_json::from_value(value).map_err(|_| MarketError::invalid("解析市场列表失败"))?;
+    page.items = page.items.into_iter().map(clean_market_item).collect();
     let blocked: HashSet<String> = blocked_authors(core).into_iter().collect();
     if !blocked.is_empty() {
         page.items
@@ -528,7 +615,9 @@ async fn get_item_at(core: &Core, api_base: &str, id: &str) -> Result<MarketItem
     };
     let value = read_json_value(response).await?;
     let item_val = value.get("item").cloned().unwrap_or(value);
-    serde_json::from_value(item_val).map_err(|_| MarketError::invalid("解析市场条目失败"))
+    let item: MarketItem =
+        serde_json::from_value(item_val).map_err(|_| MarketError::invalid("解析市场条目失败"))?;
+    Ok(clean_market_item(item))
 }
 
 pub async fn mine(core: &Core) -> Result<MarketMineResult, MarketError> {
@@ -538,7 +627,10 @@ pub async fn mine(core: &Core) -> Result<MarketMineResult, MarketError> {
 async fn mine_at(core: &Core, api_base: &str) -> Result<MarketMineResult, MarketError> {
     let response = send_authenticated(core, api_base, Method::GET, "/api/market/mine", None).await?;
     let value = read_json_value(response).await?;
-    serde_json::from_value(value).map_err(|_| MarketError::invalid("解析我的分享列表失败"))
+    let mut result: MarketMineResult =
+        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析我的分享列表失败"))?;
+    result.items = result.items.into_iter().map(clean_market_item).collect();
+    Ok(result)
 }
 
 pub async fn report(
@@ -559,11 +651,11 @@ async fn report_at(
 ) -> Result<(), MarketError> {
     let encoded_id = validate_item_id(id)?;
     let mut payload = json!({ "reason": reason });
-    if let Some(detail) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(detail) = detail.map(clean_market_text).filter(|s| !s.is_empty()) {
         if detail.chars().count() > 200 {
             return Err(MarketError::invalid("举报说明不能超过 200 个字符"));
         }
-        payload["detail"] = Value::String(detail.to_owned());
+        payload["detail"] = Value::String(detail);
     }
     let path = format!("/api/market/items/{encoded_id}/report");
     let response = send_public(core, api_base, Method::POST, &path, Some(&payload)).await?;
@@ -592,18 +684,18 @@ async fn update_at(
     let encoded_id = validate_item_id(id)?;
     let mut body = serde_json::Map::new();
     if let Some(name) = name {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        let cleaned = clean_market_text(name);
+        if cleaned.is_empty() || cleaned.chars().count() > 64 {
             return Err(MarketError::invalid("名称长度需为 1–64 个字符"));
         }
-        body.insert("name".into(), Value::String(trimmed.to_owned()));
+        body.insert("name".into(), Value::String(cleaned));
     }
     if let Some(description) = description {
-        let trimmed = description.trim();
-        if trimmed.chars().count() > 200 {
+        let cleaned = clean_market_text(description);
+        if cleaned.chars().count() > 200 {
             return Err(MarketError::invalid("简介不能超过 200 个字符"));
         }
-        body.insert("description".into(), Value::String(trimmed.to_owned()));
+        body.insert("description".into(), Value::String(cleaned));
     }
     if body.is_empty() {
         return Err(MarketError::invalid("请提供要修改的名称或简介"));
@@ -614,7 +706,9 @@ async fn update_at(
             .await?;
     let value = read_json_value(response).await?;
     let item_val = value.get("item").cloned().unwrap_or(value);
-    serde_json::from_value(item_val).map_err(|_| MarketError::invalid("解析更新响应失败"))
+    let item: MarketItem =
+        serde_json::from_value(item_val).map_err(|_| MarketError::invalid("解析更新响应失败"))?;
+    Ok(clean_market_item(item))
 }
 
 pub async fn withdraw(core: &Core, id: &str) -> Result<(), MarketError> {
@@ -759,7 +853,44 @@ fn installed_items_in(
         .collect())
 }
 
-// --- Theme background picture stripping (built-in + 4 recipes kept; own/unknown removed) ---
+fn find_live_installed_item(
+    core: &Core,
+    paths: &StorePaths,
+    item_id: &str,
+    kind: MarketKind,
+    expected_hash: &str,
+) -> Result<Option<(String, String)>, MarketError> {
+    let entry = {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_state_lossy(&core.env().data_dir)
+            .installed
+            .remove(item_id)
+    };
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    if entry.kind != kind || entry.content_hash != expected_hash {
+        return Ok(None);
+    }
+    match kind {
+        MarketKind::Theme => {
+            let found = theme_store::list_themes(&paths.theme_path)
+                .map_err(MarketError::invalid)?
+                .into_iter()
+                .find(|theme| theme.id == entry.local_id);
+            Ok(found.map(|theme| (theme.id, theme.name)))
+        }
+        MarketKind::Keyboard => {
+            let found = keyboard_store::list_keyboards(&paths.keyboard_path)
+                .map_err(MarketError::invalid)?
+                .into_iter()
+                .find(|kb| kb.id == entry.local_id);
+            Ok(found.map(|kb| (kb.id, kb.name)))
+        }
+    }
+}
+
+// --- Whole-JSON own-picture removal (themes and keyboards, known and unknown fields) ---
 
 fn get_nested<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
     let mut current = root;
@@ -807,42 +938,120 @@ fn is_empty_picture_override(value: Option<&Value>) -> bool {
     value.and_then(Value::as_str) == Some("")
 }
 
-fn is_non_bundled_picture(value: Option<&Value>) -> bool {
+fn is_own_picture_id(id: &str) -> bool {
+    id.strip_prefix("custom-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        && !theme_library::is_bundled_background(id)
+}
+
+fn is_non_bundled_background_image(value: &Value) -> bool {
     match value {
-        None => false,
-        Some(Value::String(s)) => !s.is_empty() && !theme_library::is_bundled_background(s),
-        Some(_) => true,
+        Value::String(s) => !s.is_empty() && !theme_library::is_bundled_background(s),
+        _ => true,
     }
 }
 
-/// Remove every `backgroundImage` reference that is not bundled with the App
-/// (keeping built-in ids and the four recipe ids). Also clears orphaned `""`
-/// overrides in variants when the corresponding slot loses its picture and root
-/// has no bundled picture, so an empty `dark` block does not alter appearance.
-fn strip_non_bundled_theme_backgrounds(value: &mut Value) -> bool {
-    let mut removed_any = false;
-    for slot in [
-        &["pc", "panel", "backgroundImage"][..],
-        &["mobile", "keyboard", "backgroundImage"][..],
-    ] {
-        let mut slot_removed = false;
-        if is_non_bundled_picture(get_nested(value, slot)) {
-            remove_nested_pruning(value, slot);
-            slot_removed = true;
+/// Walk the entire JSON value and remove every own picture ID (`custom-<64 hex>`,
+/// excluding the bundled recipe IDs), across both known and unknown fields.
+/// When `strip_unknown_bg_fields` is true (themes), any unknown non-bundled
+/// `backgroundImage` value is also removed so unknown IDs count as no picture.
+fn walk_strip_own_pictures(value: &mut Value, strip_unknown_bg_fields: bool) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut removed = false;
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let remove_entry = match map.get(&key) {
+                    Some(Value::String(s)) if is_own_picture_id(s) => true,
+                    Some(v)
+                        if strip_unknown_bg_fields
+                            && key == "backgroundImage"
+                            && is_non_bundled_background_image(v) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if remove_entry {
+                    map.remove(&key);
+                    removed = true;
+                    continue;
+                }
+                if let Some(child) = map.get_mut(&key) {
+                    let was_non_empty_object =
+                        child.as_object().is_some_and(|o| !o.is_empty());
+                    if walk_strip_own_pictures(child, strip_unknown_bg_fields) {
+                        removed = true;
+                        if was_non_empty_object
+                            && child.as_object().is_some_and(serde_json::Map::is_empty)
+                        {
+                            map.remove(&key);
+                        }
+                    }
+                }
+            }
+            removed
         }
+        Value::Array(items) => {
+            let mut removed = false;
+            let mut index = 0;
+            while index < items.len() {
+                if items[index].as_str().is_some_and(is_own_picture_id) {
+                    items.remove(index);
+                    removed = true;
+                    continue;
+                }
+                if walk_strip_own_pictures(&mut items[index], strip_unknown_bg_fields) {
+                    removed = true;
+                }
+                index += 1;
+            }
+            removed
+        }
+        _ => false,
+    }
+}
+
+/// Strip own pictures across the entire JSON for both themes and keyboards.
+/// For themes, preserves root bundled pictures with variant `""` overrides and
+/// cleans up orphaned `""` overrides when a theme slot loses its picture.
+fn strip_own_pictures_from_document(value: &mut Value, kind: MarketKind) -> bool {
+    if kind == MarketKind::Keyboard {
+        return walk_strip_own_pictures(value, false);
+    }
+
+    // Track known theme slots before the whole-JSON walk so variant overrides
+    // over a bundled root picture turn into `""` instead of inheriting root's picture,
+    // and orphaned `""` overrides are cleaned up when root has no bundled picture.
+    let slots: [&[&str]; 2] = [
+        &["pc", "panel", "backgroundImage"],
+        &["mobile", "keyboard", "backgroundImage"],
+    ];
+    let mut slot_had_removed = [false; 2];
+    let mut variant_needs_empty_override = Vec::new();
+    for (idx, slot) in slots.iter().enumerate() {
         let root_has_bundled = is_bundled_picture(get_nested(value, slot));
+        if get_nested(value, slot).is_some_and(is_non_bundled_background_image) {
+            slot_had_removed[idx] = true;
+        }
         for layer in ["light", "dark"] {
             let layer_path = [layer, slot[0], slot[1], slot[2]];
-            if is_non_bundled_picture(get_nested(value, &layer_path)) {
+            if get_nested(value, &layer_path).is_some_and(is_non_bundled_background_image) {
+                slot_had_removed[idx] = true;
                 if root_has_bundled {
-                    set_nested(value, &layer_path, Value::String(String::new()));
-                } else {
-                    remove_nested_pruning(value, &layer_path);
+                    variant_needs_empty_override.push(layer_path);
                 }
-                slot_removed = true;
             }
         }
-        if slot_removed && !root_has_bundled {
+    }
+
+    let removed = walk_strip_own_pictures(value, true);
+
+    for layer_path in variant_needs_empty_override {
+        set_nested(value, &layer_path, Value::String(String::new()));
+    }
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot_had_removed[idx] && !is_bundled_picture(get_nested(value, slot)) {
             if is_empty_picture_override(get_nested(value, slot)) {
                 remove_nested_pruning(value, slot);
             }
@@ -853,9 +1062,8 @@ fn strip_non_bundled_theme_backgrounds(value: &mut Value) -> bool {
                 }
             }
         }
-        removed_any |= slot_removed;
     }
-    removed_any
+    removed
 }
 
 fn theme_uses_bundled_background(value: &Value) -> bool {
@@ -876,21 +1084,116 @@ fn theme_uses_bundled_background(value: &Value) -> bool {
     false
 }
 
-fn sanitize_theme_json_for_local_use(content: &str) -> Result<(String, bool), MarketError> {
-    let mut value: Value = serde_json::from_str(content)
-        .map_err(|_| MarketError::invalid("主题内容不是有效的 JSON"))?;
-    strip_non_bundled_theme_backgrounds(&mut value);
-    let has_bundled = theme_uses_bundled_background(&value);
-    let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
-    Ok((canonical, has_bundled))
+// --- Market-door validation (Contract Change 2 parity) ---
+
+fn json_container_depth(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => 1 + map.values().map(json_container_depth).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(json_container_depth).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
-fn validate_content_version(kind: MarketKind, content: &str) -> Result<(), MarketError> {
-    let value: Value =
-        serde_json::from_str(content).map_err(|_| MarketError::invalid("内容不是有效的 JSON"))?;
+fn is_windows_reserved_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn validate_market_meta_id(kind: MarketKind, id: &str) -> Result<(), MarketError> {
+    let (min_len, allow_upper) = match kind {
+        MarketKind::Theme => (3usize, false),
+        MarketKind::Keyboard => (1usize, true),
+    };
+    if id.len() < min_len || id.len() > 64 || !id.is_ascii() {
+        return Err(MarketError::invalid("meta.id 长度或格式无效"));
+    }
+    if kind == MarketKind::Theme {
+        let first = id.as_bytes()[0];
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return Err(MarketError::invalid("主题 meta.id 必须以小写字母或数字开头"));
+        }
+    }
+    for segment in id.split('.') {
+        if segment.is_empty() || is_windows_reserved_segment(segment) {
+            return Err(MarketError::invalid("meta.id 格式无效或包含保留名称"));
+        }
+        let valid_chars = segment.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || (allow_upper && b.is_ascii_uppercase())
+                || matches!(b, b'_' | b'-')
+        });
+        if !valid_chars {
+            return Err(MarketError::invalid("meta.id 包含不支持的字符"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_count_key_rows(
+    value: &Value,
+    require_non_empty: bool,
+    total_keys: &mut usize,
+) -> Result<(), MarketError> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| MarketError::invalid("键盘按键行必须是数组"))?;
+    if require_non_empty && rows.is_empty() {
+        return Err(MarketError::invalid("键盘配置缺少有效的按键行（rows）"));
+    }
+    for row in rows {
+        let keys = row
+            .as_array()
+            .filter(|keys| !keys.is_empty())
+            .ok_or_else(|| MarketError::invalid("键盘按键行必须是非空数组"))?;
+        for key in keys {
+            let obj = key
+                .as_object()
+                .ok_or_else(|| MarketError::invalid("键盘按键必须是 JSON 对象"))?;
+            if !obj.get("label").is_some_and(Value::is_string) {
+                return Err(MarketError::invalid("键盘按键缺少字符串 label 字段"));
+            }
+            *total_keys = total_keys.saturating_add(1);
+            if *total_keys > MAX_MARKET_KEYBOARD_KEYS {
+                return Err(MarketError::invalid("键盘按键总数超过 2000 上限"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), MarketError> {
     let object = value
         .as_object()
         .ok_or_else(|| MarketError::invalid("内容根节点必须是 JSON 对象"))?;
+    if json_container_depth(value) > MAX_MARKET_JSON_DEPTH {
+        return Err(MarketError::invalid("JSON 嵌套层数超过 8 层上限"));
+    }
+    validate_nfc_unique_keys(value).map_err(MarketError::invalid)?;
+
     match kind {
         MarketKind::Theme => {
             let version = object
@@ -915,7 +1218,74 @@ fn validate_content_version(kind: MarketKind, content: &str) -> Result<(), Marke
             }
         }
     }
+
+    let meta = object
+        .get("meta")
+        .and_then(Value::as_object)
+        .ok_or_else(|| MarketError::invalid("内容缺少 meta 对象"))?;
+    let meta_id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MarketError::invalid("内容缺少字符串 meta.id"))?;
+    validate_market_meta_id(kind, meta_id)?;
+
+    if kind == MarketKind::Keyboard {
+        let mut total_keys = 0usize;
+        let rows = object
+            .get("rows")
+            .ok_or_else(|| MarketError::invalid("键盘配置缺少 rows 字段"))?;
+        validate_and_count_key_rows(rows, true, &mut total_keys)?;
+        for optional_field in [
+            "asciiRows",
+            "ascii_rows",
+            "numberRows",
+            "number_rows",
+            "symbolRows",
+            "symbol_rows",
+        ] {
+            if let Some(field_val) = object.get(optional_field).filter(|v| !v.is_null()) {
+                validate_and_count_key_rows(field_val, false, &mut total_keys)?;
+            }
+        }
+        if let Some(layers_val) = object.get("layers").filter(|v| !v.is_null()) {
+            let layers = layers_val
+                .as_object()
+                .ok_or_else(|| MarketError::invalid("键盘 layers 必须是 JSON 对象"))?;
+            for layer_rows in layers.values() {
+                validate_and_count_key_rows(layer_rows, false, &mut total_keys)?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn parse_and_validate_content(kind: MarketKind, content: &str) -> Result<Value, MarketError> {
+    let value: Value =
+        serde_json::from_str(content).map_err(|_| MarketError::invalid("内容不是有效的 JSON"))?;
+    validate_market_document(kind, &value)?;
+    Ok(value)
+}
+
+fn prepare_incoming_theme_json(
+    content: &str,
+    fallback_name: Option<&str>,
+) -> Result<(String, bool), MarketError> {
+    let mut value = parse_and_validate_content(MarketKind::Theme, content)?;
+    strip_own_pictures_from_document(&mut value, MarketKind::Theme);
+    clean_meta_texts(&mut value, fallback_name)?;
+    let has_bundled = theme_uses_bundled_background(&value);
+    let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
+    Ok((canonical, has_bundled))
+}
+
+fn prepare_incoming_keyboard_json(
+    content: &str,
+    fallback_name: Option<&str>,
+) -> Result<String, MarketError> {
+    let mut value = parse_and_validate_content(MarketKind::Keyboard, content)?;
+    strip_own_pictures_from_document(&mut value, MarketKind::Keyboard);
+    clean_meta_texts(&mut value, fallback_name)?;
+    keyboard_store::canonical_keyboard_json(&value).map_err(MarketError::invalid)
 }
 
 // --- Content cache (by content hash, <= 16 MiB, oldest removed first) ---
@@ -1022,6 +1392,7 @@ async fn fetch_verified_content(
     api_base: &str,
     item: &MarketItem,
 ) -> Result<(String, String, bool), MarketError> {
+    let encoded_id = validate_item_id(&item.id)?;
     if !item.kind.is_supported_format_version(item.format_version) {
         return Err(MarketError::needs_app_update());
     }
@@ -1033,11 +1404,10 @@ async fn fetch_verified_content(
 
     let cache_dir = cache_dir_for(core);
     if let Some(cached) = read_cached_content(&cache_dir, &expected_hash, max_bytes) {
-        validate_content_version(item.kind, &cached)?;
+        parse_and_validate_content(item.kind, &cached)?;
         return Ok((cached, expected_hash, true));
     }
 
-    let encoded_id = validate_item_id(&item.id)?;
     let path = format!("/api/market/items/{encoded_id}/content");
     let response = if core.state().authenticated_account_id().is_some() {
         match send_authenticated(core, api_base, Method::GET, &path, None).await {
@@ -1057,7 +1427,7 @@ async fn fetch_verified_content(
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| MarketError::invalid("内容不是有效的 UTF-8 文本"))?;
-    validate_content_version(item.kind, &text)?;
+    parse_and_validate_content(item.kind, &text)?;
     write_cached_content(&cache_dir, &expected_hash, text.as_bytes());
     Ok((text, expected_hash, false))
 }
@@ -1075,30 +1445,36 @@ fn prepare_share_content_in(
                 .map_err(MarketError::invalid)?;
             let mut value: Value = serde_json::from_str(&exported.json)
                 .map_err(|e| MarketError::invalid(e.to_string()))?;
-            let removed_own_pictures = strip_non_bundled_theme_backgrounds(&mut value);
+            let removed_own_pictures = strip_own_pictures_from_document(&mut value, kind);
+            validate_market_document(kind, &value)?;
             let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
             let source = parse_theme_source_json(&canonical).map_err(MarketError::invalid)?;
             let json = export_theme_source_json(&source).map_err(MarketError::invalid)?;
             if json.len() > kind.max_content_bytes() {
                 return Err(MarketError::too_large("主题内容超过 64 KiB 上限"));
             }
-            let name = source.name().to_owned();
+            let name = clean_market_text(source.name());
             Ok((json, name, removed_own_pictures))
         }
         MarketKind::Keyboard => {
             let exported = keyboard_store::export_keyboard(&paths.keyboard_path, local_id)
                 .map_err(MarketError::invalid)?;
-            if exported.json.len() > kind.max_content_bytes() {
+            let mut value: Value = serde_json::from_str(&exported.json)
+                .map_err(|e| MarketError::invalid(e.to_string()))?;
+            let removed_own_pictures = strip_own_pictures_from_document(&mut value, kind);
+            validate_market_document(kind, &value)?;
+            let json =
+                keyboard_store::canonical_keyboard_json(&value).map_err(MarketError::invalid)?;
+            if json.len() > kind.max_content_bytes() {
                 return Err(MarketError::too_large("键盘内容超过 256 KiB 上限"));
             }
-            let value: Value = serde_json::from_str(&exported.json)
-                .map_err(|e| MarketError::invalid(e.to_string()))?;
-            let name = value
-                .pointer("/meta/name")
-                .and_then(Value::as_str)
-                .unwrap_or(local_id)
-                .to_owned();
-            Ok((exported.json, name, false))
+            let name = clean_market_text(
+                value
+                    .pointer("/meta/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(local_id),
+            );
+            Ok((json, name, removed_own_pictures))
         }
     }
 }
@@ -1175,11 +1551,11 @@ async fn share_at(
     name: &str,
     description: &str,
 ) -> Result<MarketItem, MarketError> {
-    let name = name.trim();
+    let name = clean_market_text(name);
     if name.is_empty() || name.chars().count() > 64 {
         return Err(MarketError::invalid("名称长度需为 1–64 个字符"));
     }
-    let description = description.trim();
+    let description = clean_market_text(description);
     if description.chars().count() > 200 {
         return Err(MarketError::invalid("简介不能超过 200 个字符"));
     }
@@ -1195,7 +1571,7 @@ async fn share_at(
     let value = read_json_value(response).await?;
     let envelope: ItemEnvelope =
         serde_json::from_value(value).map_err(|_| MarketError::invalid("解析分享响应失败"))?;
-    Ok(envelope.item)
+    Ok(clean_market_item(envelope.item))
 }
 
 // --- Load (preview) & Install ---
@@ -1215,10 +1591,11 @@ async fn load_at(
     paths: &StorePaths,
     item: &MarketItem,
 ) -> Result<MarketLoadedItem, MarketError> {
+    validate_item_id(&item.id)?;
     let (content, content_hash, from_cache) = fetch_verified_content(core, api_base, item).await?;
     match item.kind {
         MarketKind::Theme => {
-            let (sanitized, _) = sanitize_theme_json_for_local_use(&content)?;
+            let (sanitized, _) = prepare_incoming_theme_json(&content, Some(&item.name))?;
             let light =
                 resolve_theme_editor_preview(&sanitized, false).map_err(MarketError::invalid)?;
             let dark =
@@ -1231,7 +1608,8 @@ async fn load_at(
             }))
         }
         MarketKind::Keyboard => {
-            let preview = keyboard_store::preview_keyboard_import(&paths.keyboard_path, &content)
+            let sanitized = prepare_incoming_keyboard_json(&content, Some(&item.name))?;
+            let preview = keyboard_store::preview_keyboard_import(&paths.keyboard_path, &sanitized)
                 .map_err(MarketError::invalid)?;
             Ok(MarketLoadedItem::Keyboard(MarketLoadedKeyboard {
                 preview,
@@ -1257,10 +1635,36 @@ async fn install_at(
     paths: &StorePaths,
     item: &MarketItem,
 ) -> Result<MarketInstallResult, MarketError> {
+    validate_item_id(&item.id)?;
+    if !item.kind.is_supported_format_version(item.format_version) {
+        return Err(MarketError::needs_app_update());
+    }
+    let expected_hash = normalize_sha256_hex(&item.content_hash)?;
+    if item.content_bytes > item.kind.max_content_bytes() as u64 {
+        return Err(MarketError::too_large("内容体积超出限制"));
+    }
+
+    let _install_guard = INSTALL_LOCK.lock().await;
+
+    if let Some((local_id, local_name)) =
+        find_live_installed_item(core, paths, &item.id, item.kind, &expected_hash)?
+    {
+        return Ok(MarketInstallResult {
+            item_id: item.id.clone(),
+            kind: item.kind,
+            local_id,
+            local_name: clean_market_text(&local_name),
+            disposition: "alreadyInstalled".into(),
+            content_hash: expected_hash,
+            warnings: Vec::new(),
+        });
+    }
+
     let (content, content_hash, _) = fetch_verified_content(core, api_base, item).await?;
     let (local_id, local_name, disposition, warnings) = match item.kind {
         MarketKind::Theme => {
-            let (sanitized, has_bundled) = sanitize_theme_json_for_local_use(&content)?;
+            let (sanitized, has_bundled) =
+                prepare_incoming_theme_json(&content, Some(&item.name))?;
             if has_bundled {
                 theme_library::install_theme_backgrounds(&paths.theme_path)
                     .map_err(MarketError::invalid)?;
@@ -1269,17 +1673,18 @@ async fn install_at(
                 .map_err(MarketError::invalid)?;
             (
                 imported.id,
-                imported.name,
+                clean_market_text(&imported.name),
                 imported.disposition,
                 imported.warnings,
             )
         }
         MarketKind::Keyboard => {
-            let imported = keyboard_store::import_keyboard(&paths.keyboard_path, &content, false)
+            let sanitized = prepare_incoming_keyboard_json(&content, Some(&item.name))?;
+            let imported = keyboard_store::import_keyboard(&paths.keyboard_path, &sanitized, false)
                 .map_err(MarketError::invalid)?;
             (
                 imported.id,
-                imported.name,
+                clean_market_text(&imported.name),
                 imported.disposition,
                 imported.warnings,
             )
