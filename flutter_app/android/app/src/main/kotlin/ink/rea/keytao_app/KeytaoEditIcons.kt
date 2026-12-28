@@ -1,5 +1,10 @@
 package ink.rea.keytao_app
 
+internal data class KeytaoResolvedSign(
+    val text: String,
+    val useIconFont: Boolean,
+)
+
 internal enum class KeytaoEditDrawPath {
     KEY_HINT,
     KEY_SLOT,
@@ -124,6 +129,82 @@ internal object KeytaoEditIcons {
         val hasNonTypingCommand = commands.any { it.type !in textTypingCommandTypes } ||
             (command != null && command.type !in textTypingCommandTypes)
         return if (hasNonTypingCommand) candidateGlyph else null
+    }
+
+    /**
+     * Single canonical drawing decision for every key sign path (main text, hints,
+     * slots, stack items, preview bubble, alternatives popup, press FX):
+     * - Returns `(glyph, useIconFont = true)` when [hasIconFont] and [allowIcon] are true
+     *   and [text] resolves to a Tabler icon under Amendment 10.
+     * - Otherwise returns `(text, useIconFont = false)` so the caller draws the original
+     *   readable text with the text font — never a PUA glyph on a text paint.
+     */
+    fun resolveKeySignDraw(
+        text: String,
+        key: KeySpec,
+        hasIconFont: Boolean,
+        command: KeyCommand? = null,
+        filled: Boolean = false,
+        shiftLocked: Boolean = false,
+        enterIcon: Boolean = false,
+        allowIcon: Boolean = true,
+        englishMode: Boolean? = null,
+    ): KeytaoResolvedSign {
+        if (allowIcon && hasIconFont) {
+            val glyph = if (command?.type == KeyCommandTypes.MODE && englishMode != null) {
+                KeytaoKeyboardView.modeKeyIconGlyph(key, command, englishMode)
+            } else {
+                resolveKeySignGlyph(
+                    text = text,
+                    key = key,
+                    command = command,
+                    filled = filled,
+                    shiftLocked = shiftLocked,
+                    enterIcon = enterIcon,
+                )
+            }
+            if (glyph != null) {
+                return KeytaoResolvedSign(text = glyph, useIconFont = true)
+            }
+        }
+        return KeytaoResolvedSign(text = text, useIconFont = false)
+    }
+
+    /**
+     * Keeps the original sign for an EDIT key preview so drawing resolves it once via
+     * [resolveKeySignDraw], avoiding double-resolution into a PUA tofu box.
+     */
+    fun previewEditSignText(
+        candidate: String?,
+        key: KeySpec,
+        command: KeyCommand,
+    ): String? {
+        if (candidate.isNullOrBlank()) return null
+        return if (resolveKeySignGlyph(candidate, key, command) != null) candidate else null
+    }
+
+    fun resolveToolbarEditDraw(
+        command: KeyCommand,
+        customLabel: String,
+        hasIconFont: Boolean,
+    ): KeytaoResolvedSign? {
+        val icon = toolbarIconForEditCommand(command, customLabel) ?: return null
+        return if (hasIconFont) {
+            KeytaoResolvedSign(text = icon.glyph, useIconFont = true)
+        } else {
+            KeytaoResolvedSign(text = customLabel.ifBlank { icon.defaultLabel }, useIconFont = false)
+        }
+    }
+
+    fun resolveToolbarSignDraw(
+        iconGlyph: String?,
+        fallbackLabel: String,
+        hasIconFont: Boolean,
+    ): KeytaoResolvedSign {
+        if (hasIconFont && !iconGlyph.isNullOrEmpty()) {
+            return KeytaoResolvedSign(text = iconGlyph, useIconFont = true)
+        }
+        return KeytaoResolvedSign(text = fallbackLabel, useIconFont = false)
     }
 
     /**

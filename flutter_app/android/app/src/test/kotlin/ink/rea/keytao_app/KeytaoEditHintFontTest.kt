@@ -184,6 +184,149 @@ class KeytaoEditHintFontTest {
     }
 
     @Test
+    fun resolveKeySignDrawHandlesWithAndWithoutIconFontAcrossAllDrawPaths() {
+        // 1. Hints: section G & section H signs (including PUA-mapped 🌐 and →).
+        val globeKey = KeySpec(
+            label = "123",
+            value = "",
+            hint = "🌐",
+            action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers"),
+            longPress = KeyCommand(KeyCommandTypes.NEXT_INPUT_METHOD),
+        )
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.WORLD, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("🌐", globeKey, hasIconFont = true),
+        )
+        val globeHintFallback = KeytaoEditIcons.resolveKeySignDraw("🌐", globeKey, hasIconFont = false)
+        assertEquals(KeytaoResolvedSign("🌐", useIconFont = false), globeHintFallback)
+        assertFalse(KeytaoTablerIcons.isPrivateUseGlyph(globeHintFallback.text))
+
+        val cutHintKey = KeySpec(label = "x", value = "x", hint = "✂", longPress = KeyCommand.edit("cut"))
+        assertEquals(
+            KeytaoResolvedSign(KeytaoEditIcons.GLYPH_CUT, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("✂", cutHintKey, hasIconFont = true),
+        )
+        assertEquals(
+            KeytaoResolvedSign("✂", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("✂", cutHintKey, hasIconFont = false),
+        )
+
+        // 2. Slots: built-in lssp_3x5 / lssp_4x4 't' key has slots.topRight = "→" and swipeUp = cursorRight.
+        val tSlotKey = KeySpec(
+            label = "t",
+            value = "t",
+            action = KeyCommand.input("t"),
+            swipeUp = KeyCommand.edit("cursorRight"),
+            slots = KeySlots(topRight = "→"),
+        )
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.ARROW_RIGHT, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("→", tSlotKey, hasIconFont = true),
+        )
+        val slotFallback = KeytaoEditIcons.resolveKeySignDraw("→", tSlotKey, hasIconFont = false)
+        assertEquals(KeytaoResolvedSign("→", useIconFont = false), slotFallback)
+        assertFalse(KeytaoTablerIcons.isPrivateUseGlyph(slotFallback.text))
+
+        // 3. Main text: Shift, Backspace, Enter, Mode, Edit, and allowIcon = false ("label").
+        val shiftKey = KeySpec(label = "⇧", value = "", action = KeyCommand(KeyCommandTypes.SHIFT))
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.ARROW_BIG_UP, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("⇧", shiftKey, hasIconFont = true, command = shiftKey.action),
+        )
+        assertEquals(
+            KeytaoResolvedSign("⇧", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("⇧", shiftKey, hasIconFont = false, command = shiftKey.action),
+        )
+        val backspaceKey = KeySpec(label = "⌫", value = "", action = KeyCommand(KeyCommandTypes.BACKSPACE))
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.BACKSPACE, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("⌫", backspaceKey, hasIconFont = true, command = backspaceKey.action),
+        )
+        assertEquals(
+            KeytaoResolvedSign("⌫", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("⌫", backspaceKey, hasIconFont = false, command = backspaceKey.action),
+        )
+        val modeKey = KeySpec(label = "中", value = "", action = KeyCommand(KeyCommandTypes.MODE))
+        assertEquals(
+            KeytaoResolvedSign(KeytaoKeyboardView.MODE_ICON_CHINESE, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("中", modeKey, hasIconFont = true, command = modeKey.action, englishMode = false),
+        )
+        assertEquals(
+            KeytaoResolvedSign("中", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("中", modeKey, hasIconFont = false, command = modeKey.action, englishMode = false),
+        )
+        assertEquals(
+            KeytaoResolvedSign("中", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("中", modeKey, hasIconFont = true, command = modeKey.action, allowIcon = false, englishMode = false),
+        )
+
+        // 4. Preview: keeps the original sign and resolves ONCE at drawing (never double-resolved into tofu).
+        val cursorRightCmd = tSlotKey.swipeUp!!
+        val previewOriginal = KeytaoEditIcons.previewEditSignText(tSlotKey.slots?.topRight, tSlotKey, cursorRightCmd)
+        assertEquals("preview must keep original sign, not PUA glyph", "→", previewOriginal)
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.ARROW_RIGHT, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw(previewOriginal!!, tSlotKey, hasIconFont = true, command = cursorRightCmd),
+        )
+        val previewNoFont = KeytaoEditIcons.resolveKeySignDraw(previewOriginal, tSlotKey, hasIconFont = false, command = cursorRightCmd)
+        assertEquals(KeytaoResolvedSign("→", useIconFont = false), previewNoFont)
+        assertFalse(KeytaoTablerIcons.isPrivateUseGlyph(previewNoFont.text))
+
+        val cutCmd = KeyCommand.edit("cut")
+        val cutPreviewOriginal = KeytaoEditIcons.previewEditSignText(cutHintKey.hint, cutHintKey, cutCmd)
+        assertEquals("✂", cutPreviewOriginal)
+        assertEquals(
+            KeytaoResolvedSign(KeytaoEditIcons.GLYPH_CUT, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw(cutPreviewOriginal!!, cutHintKey, hasIconFont = true, command = cutCmd),
+        )
+        assertEquals(
+            KeytaoResolvedSign("✂", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw(cutPreviewOriginal, cutHintKey, hasIconFont = false, command = cutCmd),
+        )
+
+        // 5. Alternatives popup: edit/system signs resolve with font and stay original sign without font.
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.ARROW_RIGHT, useIconFont = true),
+            KeytaoEditIcons.resolveKeySignDraw("→", tSlotKey, hasIconFont = true, command = cursorRightCmd),
+        )
+        assertEquals(
+            KeytaoResolvedSign("→", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("→", tSlotKey, hasIconFont = false, command = cursorRightCmd),
+        )
+        assertEquals(
+            KeytaoResolvedSign("剪切", useIconFont = false),
+            KeytaoEditIcons.resolveKeySignDraw("剪切", cutHintKey, hasIconFont = true, command = cutCmd),
+        )
+
+        // 6. Toolbar: edit actions and general toolbar icons resolve to glyph with font, readable text without font.
+        for ((action, expectedGlyph, expectedFallback) in listOf(
+            Triple("selectAll", KeytaoEditIcons.GLYPH_SELECT_ALL, "全选"),
+            Triple("copy", KeytaoEditIcons.GLYPH_COPY, "复制"),
+            Triple("cut", KeytaoEditIcons.GLYPH_CUT, "剪切"),
+            Triple("paste", KeytaoEditIcons.GLYPH_PASTE_TOOLBAR, "粘贴"),
+            Triple("undo", KeytaoEditIcons.GLYPH_UNDO, "撤销"),
+            Triple("redo", KeytaoEditIcons.GLYPH_REDO, "重做"),
+        )) {
+            val cmd = KeyCommand.edit(action)
+            assertEquals(
+                KeytaoResolvedSign(expectedGlyph, useIconFont = true),
+                KeytaoEditIcons.resolveToolbarEditDraw(cmd, "", hasIconFont = true),
+            )
+            val withoutFont = KeytaoEditIcons.resolveToolbarEditDraw(cmd, "", hasIconFont = false)
+            assertEquals(KeytaoResolvedSign(expectedFallback, useIconFont = false), withoutFont)
+            assertFalse(KeytaoTablerIcons.isPrivateUseGlyph(withoutFont!!.text))
+        }
+        assertEquals(
+            KeytaoResolvedSign(KeytaoTablerIcons.WORLD, useIconFont = true),
+            KeytaoEditIcons.resolveToolbarSignDraw(KeytaoTablerIcons.WORLD, "切换", hasIconFont = true),
+        )
+        assertEquals(
+            KeytaoResolvedSign("切换", useIconFont = false),
+            KeytaoEditIcons.resolveToolbarSignDraw(KeytaoTablerIcons.WORLD, "切换", hasIconFont = false),
+        )
+    }
+
+    @Test
     fun bundledIconFontMapsAllEditAndToolbarGlyphCodepoints() {
         val fontFile = File("src/main/res/font/keytao_icons.ttf")
         assertTrue("bundled keytao_icons.ttf exists", fontFile.isFile)
