@@ -1,6 +1,8 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
@@ -9,6 +11,8 @@ import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/about/licences.dart';
 import 'package:keytao/src/ui/features/about/logs_page.dart';
+import 'package:keytao/src/ui/features/search/app_search.dart';
+import 'package:keytao/src/ui/features/search/search_index.dart';
 
 import 'shots.dart';
 
@@ -481,6 +485,31 @@ Future<void> _frame(Shots s) async {
       ),
   );
   await s.shoot('shell-scheme-busy');
+
+  // App search dialog (desktop) and full page (phone).
+  if (s.phone || s.size.width >= 1200) {
+    final c = await open(page: AppPage.input);
+    final data = await loadSearchCatalogData(c);
+    Future<void> shootSearch(String name, String query) async {
+      final ctx = s.tester.element(find.byType(PageScaffold).first);
+      unawaited(
+        showAppSearch(ctx, c, initialQuery: query, catalogData: data),
+      );
+      await s.settle();
+      await s.shoot(name);
+      Navigator.of(ctx).pop();
+      await s.settle();
+    }
+
+    await shootSearch('shell-search-empty', '');
+    if (s.phone) {
+      await shootSearch('shell-search-radius', '圆角');
+    } else {
+      await shootSearch('shell-search-shadow', '阴影');
+      await shootSearch('shell-search-qinghua', '青花');
+      await shootSearch('shell-search-wusong', '雾凇');
+    }
+  }
 }
 
 void main() {
