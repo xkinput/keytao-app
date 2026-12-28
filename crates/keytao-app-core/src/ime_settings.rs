@@ -133,10 +133,10 @@ fn ime_ui_settings_from_paths(
     reload_stamp_path: Option<PathBuf>,
     message: String,
 ) -> Result<ImeUiSettings, String> {
-    if theme_path.is_file() || keytao_theme::theme_store::has_adjustments_file(&theme_path) {
-        if let Err(error) = keytao_theme::theme_store::refresh_current_theme(&theme_path) {
-            tracing::warn!(%error, "Failed to refresh theme; reading with resolver defaults");
-        }
+    if (theme_path.is_file() || keytao_theme::theme_store::has_adjustments_file(&theme_path))
+        && let Err(error) = keytao_theme::theme_store::refresh_current_theme(&theme_path)
+    {
+        tracing::warn!(%error, "Failed to refresh theme; reading with resolver defaults");
     }
     let theme = keytao_theme::ThemeResolver::new(None, Some(theme_path.clone())).current();
     if cfg!(any(target_os = "android", target_os = "ios"))

@@ -207,10 +207,10 @@ pub fn apply_synced_theme(
     adjustments_json: Option<&str>,
 ) -> Result<bool, String> {
     let path = theme_path(&host)?;
-    if theme_id.is_some_and(|id| !id.trim().is_empty()) {
-        if let Err(error) = install_theme_backgrounds(&path) {
-            tracing::warn!(%error, "Could not install theme backgrounds");
-        }
+    if theme_id.is_some_and(|id| !id.trim().is_empty())
+        && let Err(error) = install_theme_backgrounds(&path)
+    {
+        tracing::warn!(%error, "Could not install theme backgrounds");
     }
     let applied = theme_store::apply_synced_theme(&path, theme_id, adjustments_json)?;
     if applied {
@@ -341,5 +341,26 @@ mod tests {
             linux_editor_platform(&engine, true, false),
             EditorPlatform::LinuxKimpanel
         );
+    }
+
+    #[test]
+    fn theme_library_adjustments_and_synced_theme_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.yaml");
+        apply_theme_at(&path, theme_store::BLANK_THEME_ID).unwrap();
+        let rec = theme_store::set_theme_adjustment(
+            &path,
+            "accentColor",
+            Some(serde_json::json!("#D87A32")),
+        )
+        .unwrap();
+        assert_eq!(rec.accent_color.as_deref(), Some("#D87A32"));
+        assert_eq!(
+            theme_store::get_theme_adjustments(&path).unwrap().accent_color.as_deref(),
+            Some("#D87A32")
+        );
+        assert!(!theme_store::apply_synced_theme(&path, Some("my.missing"), Some("{}")).unwrap());
+        assert!(theme_store::apply_synced_theme(&path, Some(theme_store::BLANK_THEME_ID), Some("{}")).unwrap());
+        assert!(theme_store::get_theme_adjustments(&path).unwrap().is_empty());
     }
 }

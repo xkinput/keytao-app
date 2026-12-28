@@ -2297,9 +2297,9 @@ fn readable_ink_over(bgs: &[crate::RgbaColor], existing: Option<crate::RgbaColor
     let black = crate::rgba(0, 0, 0, 255);
     let cw = worst(white);
     let cd = worst(dark);
-    let ink = if cw >= 4.5 && cw >= cd {
+    let ink = if cw >= 4.55 && cw >= cd {
         white
-    } else if cd >= 4.5 {
+    } else if cd >= 4.65 {
         dark
     } else if cw >= worst(black) {
         white
@@ -2309,135 +2309,47 @@ fn readable_ink_over(bgs: &[crate::RgbaColor], existing: Option<crate::RgbaColor
     Some(crate::source::color_hex(ink))
 }
 
-fn readable_ink_hex(bg: crate::RgbaColor, existing: Option<crate::RgbaColor>) -> Option<String> {
-    readable_ink_over(&[bg], existing)
-}
-
-fn ensure_readable_fields(obj: &mut Value, bg: crate::RgbaColor, fields: &[&str]) {
-    let Some(map) = obj.as_object_mut() else {
-        return;
-    };
-    for &field in fields {
-        let existing = map
-            .get(field)
-            .and_then(Value::as_str)
-            .and_then(crate::parse_color);
-        if let Some(ink) = readable_ink_hex(bg, existing) {
-            if map.contains_key(field) || existing.is_none() {
-                map.insert(field.into(), json!(ink));
-            }
-        }
-    }
-}
+const MOBILE_KEY_GROUPS: &[(&str, &[&str])] = &[
+    ("keyTypes", &["character", "function", "shift", "backspace", "space", "enter"]),
+    ("keyClasses", &["accent"]),
+    ("keyStates", &["selected", "shiftOn"]),
+];
 
 fn apply_accent_to_matching_surfaces(
     before_layer: &Value,
     layer: &mut Value,
     old_accent: crate::RgbaColor,
     new_accent_hex: &str,
-    new_accent: crate::RgbaColor,
-    backdrop: crate::RgbaColor,
-) -> bool {
+) {
     let matches_old = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
             .and_then(crate::parse_color)
             .is_some_and(|color| color == old_accent)
     };
-    let panel_bg = layer
-        .pointer("/pc/panel/background")
-        .or_else(|| before_layer.pointer("/pc/panel/background"))
-        .and_then(Value::as_str)
-        .and_then(crate::parse_color)
-        .map(|color| composite_over(color, backdrop))
-        .unwrap_or(backdrop);
-    let kb_bg = layer
-        .pointer("/mobile/keyboard/background")
-        .or_else(|| before_layer.pointer("/mobile/keyboard/background"))
-        .and_then(Value::as_str)
-        .and_then(crate::parse_color)
-        .map(|color| composite_over(color, backdrop))
-        .unwrap_or(backdrop);
-
     let mut replaced_pc_any = false;
     let mut replaced_mobile = false;
 
-    // 1. Surface backgrounds matching old_accent -> replace with new_accent and keep text >= 4.5.
-    struct AccentSurfaceRule<'a> {
-        parent: &'a [&'a str],
-        bg: &'a str,
-        grad: Option<&'a str>,
-        text: &'a [&'a str],
-        mobile: bool,
-    }
-    let surface_rules: &[AccentSurfaceRule<'_>] = &[
-        AccentSurfaceRule {
-            parent: &["pc", "candidate"],
-            bg: "selectedBackground",
-            grad: Some("selectedBackgroundGradient"),
-            text: &["selectedForeground", "selectedLabelColor", "selectedCommentColor"],
-            mobile: false,
-        },
-        AccentSurfaceRule {
-            parent: &["pc", "candidate"],
-            bg: "pressedBackground",
-            grad: None,
-            text: &["pressedForeground"],
-            mobile: false,
-        },
-        AccentSurfaceRule {
-            parent: &["pc", "modeHint"],
-            bg: "background",
-            grad: None,
-            text: &["foreground"],
-            mobile: false,
-        },
-        AccentSurfaceRule {
-            parent: &["mobile", "keyboard", "bubble"],
-            bg: "background",
-            grad: Some("backgroundGradient"),
-            text: &["foreground"],
-            mobile: true,
-        },
-        AccentSurfaceRule {
-            parent: &["mobile", "keyboard", "key"],
-            bg: "pressedBackground",
-            grad: None,
-            text: &["pressedForeground"],
-            mobile: true,
-        },
-        AccentSurfaceRule {
-            parent: &["mobile", "keyboard", "toolbar"],
-            bg: "selectedBackground",
-            grad: None,
-            text: &["selectedForeground"],
-            mobile: true,
-        },
-        AccentSurfaceRule {
-            parent: &["mobile", "candidateBar"],
-            bg: "selectedBackground",
-            grad: Some("selectedBackgroundGradient"),
-            text: &["selectedForeground", "selectedLabelColor", "selectedCommentColor"],
-            mobile: true,
-        },
+    // 1. Surface backgrounds matching old_accent -> replace with new_accent (drop gradient).
+    let surface_rules: &[(&str, &str, Option<&str>, bool)] = &[
+        ("/pc/candidate", "selectedBackground", Some("selectedBackgroundGradient"), false),
+        ("/pc/candidate", "pressedBackground", None, false),
+        ("/pc/modeHint", "background", None, false),
+        ("/mobile/keyboard/bubble", "background", Some("backgroundGradient"), true),
+        ("/mobile/keyboard/key", "pressedBackground", None, true),
+        ("/mobile/keyboard/toolbar", "selectedBackground", None, true),
+        ("/mobile/candidateBar", "selectedBackground", Some("selectedBackgroundGradient"), true),
     ];
-    for rule in surface_rules {
-        let mut ptr = String::new();
-        for seg in rule.parent {
-            ptr.push('/');
-            ptr.push_str(seg);
-        }
-        let field_ptr = format!("{ptr}/{}", rule.bg);
-        if matches_old(before_layer.pointer(&field_ptr)) {
-            if let Some(obj) = layer.pointer_mut(&ptr) {
-                obj[rule.bg] = json!(new_accent_hex);
-                if let Some(grad) = rule.grad {
+    for &(ptr, bg, grad, is_mobile) in surface_rules {
+        if matches_old(before_layer.pointer(&format!("{ptr}/{bg}"))) {
+            if let Some(obj) = layer.pointer_mut(ptr) {
+                obj[bg] = json!(new_accent_hex);
+                if let Some(g) = grad {
                     if let Some(map) = obj.as_object_mut() {
-                        map.remove(grad);
+                        map.remove(g);
                     }
                 }
-                ensure_readable_fields(obj, new_accent, rule.text);
-                if rule.mobile {
+                if is_mobile {
                     replaced_mobile = true;
                 } else {
                     replaced_pc_any = true;
@@ -2445,15 +2357,7 @@ fn apply_accent_to_matching_surfaces(
             }
         }
     }
-
-    for (group, names) in [
-        (
-            "keyTypes",
-            &["character", "function", "shift", "backspace", "space", "enter"][..],
-        ),
-        ("keyClasses", &["accent"][..]),
-        ("keyStates", &["selected", "shiftOn"][..]),
-    ] {
+    for &(group, names) in MOBILE_KEY_GROUPS {
         for &name in names {
             let ptr = format!("/mobile/keyboard/{group}/{name}");
             if matches_old(before_layer.pointer(&format!("{ptr}/background"))) {
@@ -2462,7 +2366,6 @@ fn apply_accent_to_matching_surfaces(
                     if let Some(map) = obj.as_object_mut() {
                         map.remove("backgroundGradient");
                     }
-                    ensure_readable_fields(obj, new_accent, &["foreground", "hintForeground"]);
                     replaced_mobile = true;
                 }
             }
@@ -2471,7 +2374,16 @@ fn apply_accent_to_matching_surfaces(
             {
                 if let Some(obj) = layer.pointer_mut(&ptr) {
                     obj["pressedBackground"] = json!(new_accent_hex);
-                    ensure_readable_fields(obj, new_accent, &["pressedForeground"]);
+                    replaced_mobile = true;
+                }
+            }
+            for field in ["borderColor", "pressEffectColor"] {
+                if matches_old(before_layer.pointer(&format!("{ptr}/{field}"))) {
+                    set_optional(
+                        layer,
+                        &["mobile", "keyboard", group, name, field],
+                        Some(json!(new_accent_hex)),
+                    );
                     replaced_mobile = true;
                 }
             }
@@ -2492,8 +2404,7 @@ fn apply_accent_to_matching_surfaces(
         (&["mobile", "candidateBar", "selectedBorderColor"], true),
     ];
     for &(path, is_mobile) in mark_paths {
-        let ptr = format!("/{}", path.join("/"));
-        if matches_old(before_layer.pointer(&ptr)) {
+        if matches_old(before_layer.pointer(&format!("/{}", path.join("/")))) {
             set_optional(layer, path, Some(json!(new_accent_hex)));
             if is_mobile {
                 replaced_mobile = true;
@@ -2502,78 +2413,26 @@ fn apply_accent_to_matching_surfaces(
             }
         }
     }
-    for (group, names) in [
-        (
-            "keyTypes",
-            &["character", "function", "shift", "backspace", "space", "enter"][..],
-        ),
-        ("keyClasses", &["accent"][..]),
-        ("keyStates", &["selected", "shiftOn"][..]),
-    ] {
-        for &name in names {
-            for field in ["borderColor", "pressEffectColor"] {
-                let ptr = format!("/mobile/keyboard/{group}/{name}/{field}");
-                if matches_old(before_layer.pointer(&ptr)) {
-                    set_optional(
-                        layer,
-                        &["mobile", "keyboard", group, name, field],
-                        Some(json!(new_accent_hex)),
-                    );
-                    replaced_mobile = true;
-                }
-            }
-        }
-    }
 
-    // 3. Fallbacks for themes whose PC highlight or mobile keys do not reuse common.accentColor
-    // verbatim (e.g. macOS, GNOME, Liquid Glass, Flow): tint selectedBackground together with its
-    // foregrounds, and tint the enter key with readable ink so accent always has a visible effect.
+    // 3. Fallbacks when PC highlight or mobile keys do not reuse common.accentColor verbatim.
     if !replaced_pc_any {
-        if let Some(previous) = before_layer
-            .pointer("/pc/candidate/selectedBackground")
-            .cloned()
-        {
-            if previous
-                .as_str()
-                .and_then(crate::parse_color)
-                .is_some_and(|color| color.alpha >= 40)
-            {
-                if let Some(candidate) = layer.pointer_mut("/pc/candidate") {
-                    let next = replace_background_rgb(&previous, &json!(new_accent_hex));
-                    if let Some(parsed) = next.as_str().and_then(crate::parse_color) {
-                        candidate["selectedBackground"] = next;
-                        if let Some(map) = candidate.as_object_mut() {
-                            map.remove("selectedBackgroundGradient");
-                        }
-                        let effective = composite_over(parsed, panel_bg);
-                        ensure_readable_fields(
-                            candidate,
-                            effective,
-                            &[
-                                "selectedForeground",
-                                "selectedLabelColor",
-                                "selectedCommentColor",
-                            ],
-                        );
+        if let Some(prev) = before_layer.pointer("/pc/candidate/selectedBackground").cloned() {
+            if prev.as_str().and_then(crate::parse_color).is_some_and(|c| c.alpha >= 40) {
+                if let Some(cand) = layer.pointer_mut("/pc/candidate") {
+                    cand["selectedBackground"] = replace_background_rgb(&prev, &json!(new_accent_hex));
+                    if let Some(map) = cand.as_object_mut() {
+                        map.remove("selectedBackgroundGradient");
                     }
                 }
             }
         }
     }
     if !replaced_mobile {
-        if let Some(previous) = before_layer
-            .pointer("/mobile/keyboard/keyTypes/enter/background")
-            .cloned()
-        {
+        if let Some(prev) = before_layer.pointer("/mobile/keyboard/keyTypes/enter/background").cloned() {
             if let Some(enter) = layer.pointer_mut("/mobile/keyboard/keyTypes/enter") {
-                let next = replace_background_rgb(&previous, &json!(new_accent_hex));
-                if let Some(parsed) = next.as_str().and_then(crate::parse_color) {
-                    enter["background"] = next;
-                    if let Some(map) = enter.as_object_mut() {
-                        map.remove("backgroundGradient");
-                    }
-                    let effective = composite_over(parsed, kb_bg);
-                    ensure_readable_fields(enter, effective, &["foreground", "hintForeground"]);
+                enter["background"] = replace_background_rgb(&prev, &json!(new_accent_hex));
+                if let Some(map) = enter.as_object_mut() {
+                    map.remove("backgroundGradient");
                 }
             }
         } else if before_layer.pointer("/mobile/keyboard").is_some() {
@@ -2582,13 +2441,8 @@ fn apply_accent_to_matching_surfaces(
                 &["mobile", "keyboard", "keyTypes", "enter", "background"],
                 Some(json!(new_accent_hex)),
             );
-            if let Some(enter) = layer.pointer_mut("/mobile/keyboard/keyTypes/enter") {
-                ensure_readable_fields(enter, new_accent, &["foreground", "hintForeground"]);
-            }
         }
     }
-
-    replaced_pc_any
 }
 
 fn resolved_surface_colors(
@@ -2631,6 +2485,17 @@ fn mobile_fills(obj: &Value, key: &str, grad_key: &str, below: &[crate::RgbaColo
 }
 
 fn enforce_resolved_readability(value: &mut Value) -> Result<(), String> {
+    for _pass in 0..2 {
+        let before = value.clone();
+        enforce_resolved_readability_pass(value)?;
+        if *value == before {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn enforce_resolved_readability_pass(value: &mut Value) -> Result<(), String> {
     let candidate = parse_source_value(value.clone())?;
     let appearance = candidate
         .valid
@@ -2658,133 +2523,174 @@ fn enforce_resolved_readability(value: &mut Value) -> Result<(), String> {
             &resolved.panel.background_gradient,
             &[backdrop],
         );
-        let mut fix = |path: &[&str], bgs: &[crate::RgbaColor], fg: crate::RgbaColor| {
+        let mut fix_val = |path: &[&str], bgs: &[crate::RgbaColor], fg: crate::RgbaColor| -> crate::RgbaColor {
             if let Some(ink) = readable_ink_over(bgs, Some(fg)) {
                 let mut full = Vec::with_capacity(path.len() + 1);
                 full.push(variant);
                 full.extend_from_slice(path);
                 set_optional(value, &full, Some(json!(ink)));
+                crate::parse_color(&ink).unwrap_or(fg)
+            } else {
+                fg
             }
         };
 
-        fix(&["pc", "candidate", "foreground"], &panel_bgs, resolved.candidate.foreground);
-        fix(&["pc", "candidate", "labelColor"], &panel_bgs, resolved.candidate.label_color);
-        fix(&["pc", "candidate", "commentColor"], &panel_bgs, resolved.candidate.comment_color);
-        fix(&["pc", "navigation", "foreground"], &panel_bgs, resolved.navigation.foreground);
+        fix_val(&["pc", "candidate", "foreground"], &panel_bgs, resolved.candidate.foreground);
+        fix_val(&["pc", "candidate", "labelColor"], &panel_bgs, resolved.candidate.label_color);
+        fix_val(&["pc", "candidate", "commentColor"], &panel_bgs, resolved.candidate.comment_color);
+        fix_val(&["pc", "navigation", "foreground"], &panel_bgs, resolved.navigation.foreground);
 
         let sel_bgs = resolved_surface_colors(
             resolved.candidate.selected_background,
             &resolved.candidate.selected_background_gradient,
             &panel_bgs,
         );
-        fix(&["pc", "candidate", "selectedForeground"], &sel_bgs, resolved.candidate.selected_foreground);
-        fix(&["pc", "candidate", "selectedLabelColor"], &sel_bgs, resolved.candidate.selected_label_color);
-        fix(&["pc", "candidate", "selectedCommentColor"], &sel_bgs, resolved.candidate.selected_comment_color);
+        fix_val(&["pc", "candidate", "selectedForeground"], &sel_bgs, resolved.candidate.selected_foreground);
+        fix_val(&["pc", "candidate", "selectedLabelColor"], &sel_bgs, resolved.candidate.selected_label_color);
+        fix_val(&["pc", "candidate", "selectedCommentColor"], &sel_bgs, resolved.candidate.selected_comment_color);
 
         let pressed_bgs = resolved_surface_colors(resolved.candidate.pressed_background, &[], &panel_bgs);
-        fix(&["pc", "candidate", "pressedForeground"], &pressed_bgs, resolved.candidate.pressed_foreground);
+        fix_val(&["pc", "candidate", "pressedForeground"], &pressed_bgs, resolved.candidate.pressed_foreground);
 
         let mh_bgs = resolved_surface_colors(resolved.mode_hint.background, &[], &panel_bgs);
-        fix(&["pc", "modeHint", "foreground"], &mh_bgs, resolved.mode_hint.foreground);
+        fix_val(&["pc", "modeHint", "foreground"], &mh_bgs, resolved.mode_hint.foreground);
 
         let kb = &resolved.mobile["keyboard"];
         let kb_bgs = mobile_fills(kb, "background", "backgroundGradient", &[backdrop]);
         let bar = &resolved.mobile["candidateBar"];
         let bar_bgs = mobile_fills(bar, "background", "backgroundGradient", &kb_bgs);
-        for field in ["foreground", "labelColor", "commentColor", "preeditForeground"] {
+        let item_bgs = mobile_fills(bar, "itemBackground", "backgroundGradient", &bar_bgs);
+        let exp_bgs = mobile_fills(bar, "expandedBackground", "backgroundGradient", &[backdrop]);
+        let eff_bar_fg = bar
+            .get("foreground")
+            .and_then(crate::source::resolved_color)
+            .map(|fg| fix_val(&["mobile", "candidateBar", "foreground"], &item_bgs, fg));
+        let exp_override = eff_bar_fg.and_then(|fg| {
+            let worst = exp_bgs
+                .iter()
+                .map(|&bg| crate::contrast_ratio(bg, composite_over(fg, bg)))
+                .fold(f64::MAX, f64::min);
+            (worst < 4.5).then(|| crate::source::color_hex(item_bgs[0]))
+        });
+        for field in ["labelColor", "commentColor", "preeditForeground"] {
             if let Some(fg) = bar.get(field).and_then(crate::source::resolved_color) {
-                fix(&["mobile", "candidateBar", field], &bar_bgs, fg);
+                fix_val(&["mobile", "candidateBar", field], &bar_bgs, fg);
             }
         }
         let bar_sel_bgs = mobile_fills(bar, "selectedBackground", "selectedBackgroundGradient", &bar_bgs);
         for field in ["selectedForeground", "selectedLabelColor", "selectedCommentColor"] {
             if let Some(fg) = bar.get(field).and_then(crate::source::resolved_color) {
-                fix(&["mobile", "candidateBar", field], &bar_sel_bgs, fg);
+                fix_val(&["mobile", "candidateBar", field], &bar_sel_bgs, fg);
             }
         }
 
         let toolbar = &kb["toolbar"];
         let tb_bgs = mobile_fills(toolbar, "buttonBackground", "backgroundGradient", &kb_bgs);
-        if let Some(fg) = toolbar.get("foreground").and_then(crate::source::resolved_color) {
-            fix(&["mobile", "keyboard", "toolbar", "foreground"], &tb_bgs, fg);
-        }
+        let eff_tb_fg = toolbar
+            .get("foreground")
+            .and_then(crate::source::resolved_color)
+            .map(|fg| fix_val(&["mobile", "keyboard", "toolbar", "foreground"], &tb_bgs, fg));
         let tb_sel_bgs = mobile_fills(toolbar, "selectedBackground", "backgroundGradient", &kb_bgs);
-        if let Some(fg) = toolbar.get("selectedForeground").and_then(crate::source::resolved_color) {
-            fix(&["mobile", "keyboard", "toolbar", "selectedForeground"], &tb_sel_bgs, fg);
+        let eff_tb_sfg = toolbar
+            .get("selectedForeground")
+            .and_then(crate::source::resolved_color)
+            .map(|fg| fix_val(&["mobile", "keyboard", "toolbar", "selectedForeground"], &tb_sel_bgs, fg));
+        let mut toolbar_tints: Vec<(&str, &str)> = Vec::new();
+        if let Some(tb_fg) = eff_tb_fg {
+            for field in ["activeBackground", "pressedBackground"] {
+                let target_fg = if field == "pressedBackground"
+                    && toolbar["pressedBackground"] == toolbar["selectedBackground"]
+                {
+                    eff_tb_sfg.unwrap_or(tb_fg)
+                } else {
+                    tb_fg
+                };
+                let bgs = mobile_fills(toolbar, field, "backgroundGradient", &kb_bgs);
+                let worst = bgs
+                    .iter()
+                    .map(|&bg| crate::contrast_ratio(bg, composite_over(target_fg, bg)))
+                    .fold(f64::MAX, f64::min);
+                if worst < 4.5 {
+                    toolbar_tints.push((
+                        field,
+                        if relative_luminance(target_fg) > 0.5 {
+                            "#14161AE6"
+                        } else {
+                            "#FFFFFFE6"
+                        },
+                    ));
+                }
+            }
         }
 
         let bubble = &kb["bubble"];
         let bubble_bgs = mobile_fills(bubble, "background", "backgroundGradient", &[backdrop]);
         if let Some(fg) = bubble.get("foreground").and_then(crate::source::resolved_color) {
-            fix(&["mobile", "keyboard", "bubble", "foreground"], &bubble_bgs, fg);
+            fix_val(&["mobile", "keyboard", "bubble", "foreground"], &bubble_bgs, fg);
         }
 
         let base_key = &kb["key"];
         let key_bgs = mobile_fills(base_key, "background", "backgroundGradient", &kb_bgs);
         for field in ["foreground", "hintForeground"] {
             if let Some(fg) = base_key.get(field).and_then(crate::source::resolved_color) {
-                fix(&["mobile", "keyboard", "key", field], &key_bgs, fg);
+                fix_val(&["mobile", "keyboard", "key", field], &key_bgs, fg);
             }
         }
         let key_pressed_bgs = mobile_fills(base_key, "pressedBackground", "pressedBackgroundGradient", &kb_bgs);
         if let Some(fg) = base_key.get("pressedForeground").and_then(crate::source::resolved_color) {
-            fix(&["mobile", "keyboard", "key", "pressedForeground"], &key_pressed_bgs, fg);
+            fix_val(&["mobile", "keyboard", "key", "pressedForeground"], &key_pressed_bgs, fg);
         }
 
-        for (group, names) in [
-            (
-                "keyTypes",
-                &["character", "function", "shift", "backspace", "space", "enter"][..],
-            ),
-            ("keyClasses", &["accent"][..]),
-            ("keyStates", &["selected", "shiftOn"][..]),
-        ] {
-            for &name in names {
-                let sample = match (group, name) {
-                    ("keyTypes", "character") => json!({"label": "a", "action": {"type": "input"}}),
-                    ("keyTypes", "function") => json!({"label": "fn", "action": {"type": "mode"}}),
-                    ("keyTypes", "shift") => json!({"label": "⇧", "action": {"type": "shift"}}),
-                    ("keyTypes", "backspace") => json!({"label": "⌫", "action": {"type": "backspace"}}),
-                    ("keyTypes", "space") => json!({"label": "空格", "action": {"type": "space"}}),
-                    ("keyTypes", "enter") => json!({"label": "↵", "action": {"type": "enter"}}),
-                    ("keyClasses", "accent") => json!({"label": "a", "style": "accent", "action": {"type": "input"}}),
-                    ("keyStates", "selected") => json!({"label": "a", "action": {"type": "input"}}),
-                    ("keyStates", "shiftOn") => json!({"label": "⇧", "action": {"type": "shift"}}),
-                    _ => unreachable!(),
-                };
-                let key_def = serde_json::from_value(sample).unwrap();
-                let style = crate::mobile_theme::resolve_mobile_key_style(
-                    &resolved.mobile,
-                    &key_def,
-                    false,
-                    group == "keyStates" && name == "selected",
-                    group == "keyStates" && name == "shiftOn",
-                );
-                let style_bgs = mobile_fills(&style, "background", "backgroundGradient", &kb_bgs);
-                for field in ["foreground", "hintForeground"] {
-                    if let Some(fg) = style.get(field).and_then(crate::source::resolved_color) {
-                        fix(&["mobile", "keyboard", group, name, field], &style_bgs, fg);
-                    }
-                }
-                if group != "keyStates" {
-                    let pressed_bgs = mobile_fills(
-                        &style,
-                        "pressedBackground",
-                        "pressedBackgroundGradient",
-                        &kb_bgs,
-                    );
-                    if let Some(fg) = style
-                        .get("pressedForeground")
-                        .and_then(crate::source::resolved_color)
-                    {
-                        fix(
-                            &["mobile", "keyboard", group, name, "pressedForeground"],
-                            &pressed_bgs,
-                            fg,
-                        );
-                    }
+        const KEY_SPECS: &[(&str, &str, &str, Option<&str>)] = &[
+            ("keyTypes", "character", "input", None),
+            ("keyTypes", "function", "mode", None),
+            ("keyTypes", "shift", "shift", None),
+            ("keyTypes", "backspace", "backspace", None),
+            ("keyTypes", "space", "space", None),
+            ("keyTypes", "enter", "enter", None),
+            ("keyClasses", "accent", "input", Some("accent")),
+            ("keyStates", "selected", "input", None),
+            ("keyStates", "shiftOn", "shift", None),
+        ];
+        for &(group, name, action, style_class) in KEY_SPECS {
+            let mut sample = json!({"label": "a", "action": {"type": action}});
+            if let Some(class) = style_class {
+                sample["style"] = json!(class);
+            }
+            let key_def = serde_json::from_value(sample).unwrap();
+            let style = crate::mobile_theme::resolve_mobile_key_style(
+                &resolved.mobile,
+                &key_def,
+                false,
+                group == "keyStates" && name == "selected",
+                group == "keyStates" && name == "shiftOn",
+            );
+            let style_bgs = mobile_fills(&style, "background", "backgroundGradient", &kb_bgs);
+            for field in ["foreground", "hintForeground"] {
+                if let Some(fg) = style.get(field).and_then(crate::source::resolved_color) {
+                    fix_val(&["mobile", "keyboard", group, name, field], &style_bgs, fg);
                 }
             }
+            if group != "keyStates" {
+                let pressed_bgs = mobile_fills(&style, "pressedBackground", "pressedBackgroundGradient", &kb_bgs);
+                if let Some(fg) = style.get("pressedForeground").and_then(crate::source::resolved_color) {
+                    fix_val(&["mobile", "keyboard", group, name, "pressedForeground"], &pressed_bgs, fg);
+                }
+            }
+        }
+        if let Some(hex) = exp_override {
+            set_optional(
+                value,
+                &[variant, "mobile", "candidateBar", "expandedBackground"],
+                Some(json!(hex)),
+            );
+        }
+        for (field, tint) in toolbar_tints {
+            set_optional(
+                value,
+                &[variant, "mobile", "keyboard", "toolbar", field],
+                Some(json!(tint)),
+            );
         }
     }
     Ok(())
@@ -2845,7 +2751,6 @@ pub fn adjusted(source: &ThemeSource, record: &ThemeAdjustments) -> Result<Theme
     // 2. Accent color
     if let Some(accent_hex) = &record.accent_color {
         let accent_val = Value::String(accent_hex.clone());
-        let new_accent = crate::parse_color(accent_hex);
         for variant in [None, Some("light"), Some("dark")] {
             let before_layer = match variant {
                 Some(v) => match before.get(v) {
@@ -2861,30 +2766,16 @@ pub fn adjusted(source: &ThemeSource, record: &ThemeAdjustments) -> Result<Theme
                 },
                 None => &mut value,
             };
-            let backdrop = if variant == Some("dark") {
-                crate::rgba(20, 22, 26, 255)
-            } else {
-                crate::rgba(255, 255, 255, 255)
-            };
             if variant.is_none() || !layer["common"]["accentColor"].is_null() {
                 set_optional(layer, &["common", "accentColor"], Some(accent_val.clone()));
             }
             if !is_legacy_recipe {
-                if let Some(new_accent) = new_accent {
-                    let old_accent = before_layer["common"]["accentColor"]
-                        .as_str()
-                        .or_else(|| before["common"]["accentColor"].as_str())
-                        .and_then(crate::parse_color);
-                    if let Some(old_accent) = old_accent {
-                        apply_accent_to_matching_surfaces(
-                            before_layer,
-                            layer,
-                            old_accent,
-                            accent_hex,
-                            new_accent,
-                            backdrop,
-                        );
-                    }
+                let old_accent = before_layer["common"]["accentColor"]
+                    .as_str()
+                    .or_else(|| before["common"]["accentColor"].as_str())
+                    .and_then(crate::parse_color);
+                if let Some(old_accent) = old_accent {
+                    apply_accent_to_matching_surfaces(before_layer, layer, old_accent, accent_hex);
                 }
             }
         }
@@ -6335,5 +6226,399 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    fn all_15_theme_sources(dir: &TempDir) -> Vec<(String, ThemeSource)> {
+        set_system_palette(&dir.theme(), Some(SDK_PALETTE)).unwrap();
+        let own = parse_source_value(json!({
+            "version": 3,
+            "meta": {"id": "my.own-pastel", "name": "Own Pastel", "appearance": "both"},
+            "common": {"cornerRadius": 12, "font": {"family": "Georgia, serif", "weight": "regular"}},
+            "light": {
+                "common": {"accentColor": "#2D6A4F", "backgroundColor": "#FAF3E0"},
+                "pc": {
+                    "panel": {"background": "#FAF3E0"},
+                    "candidate": {"foreground": "#1B4332", "selectedBackground": "#2D6A4F", "selectedForeground": "#FFFFFF"}
+                },
+                "mobile": {"keyboard": {"background": "#FAF3E0", "key": {"background": "#FFFFFFB0", "foreground": "#1B4332"}}}
+            },
+            "dark": {
+                "common": {"accentColor": "#95D5B2", "backgroundColor": "#1A1D24"},
+                "pc": {
+                    "panel": {"background": "#1A1D24"},
+                    "candidate": {"foreground": "#E9ECEF", "selectedBackground": "#95D5B2", "selectedForeground": "#101815"}
+                },
+                "mobile": {"keyboard": {"background": "#1A1D24", "key": {"background": "#2A2E38B0", "foreground": "#E9ECEF"}}}
+            }
+        }))
+        .unwrap();
+        let market = parse_source_value(json!({
+            "version": 3,
+            "meta": {"id": "my.market-glass", "name": "Market Glass", "appearance": "both"},
+            "common": {"accentColor": "#6366F1", "cornerRadius": 16},
+            "light": {
+                "pc": {"panel": {"background": "#EEF2FFD8"}, "candidate": {"foreground": "#1E1B4B", "selectedBackground": "#6366F1C8", "selectedForeground": "#FFFFFF"}},
+                "mobile": {"keyboard": {"background": "#E0E7FF", "key": {"background": "#FFFFFF99", "foreground": "#1E1B4B"}}}
+            },
+            "dark": {
+                "pc": {"panel": {"background": "#1E1B4BD8"}, "candidate": {"foreground": "#EEF2FF", "selectedBackground": "#818CF8C8", "selectedForeground": "#0F172A"}},
+                "mobile": {"keyboard": {"background": "#1E1B4B", "key": {"background": "#312E8199", "foreground": "#EEF2FF"}}}
+            }
+        }))
+        .unwrap();
+        save_library_source(&dir.theme(), &own).unwrap();
+        save_library_source(&dir.theme(), &market).unwrap();
+        let mut all: Vec<(String, ThemeSource)> = BUILT_IN_THEMES
+            .iter()
+            .map(|&(id, _)| (id.to_owned(), read_source(&dir.theme(), id).unwrap()))
+            .collect();
+        all.push((own.id().to_owned(), own));
+        all.push((market.id().to_owned(), market));
+        all
+    }
+
+    fn assert_pc_contrast(name: &str, scheme: EffectiveColorScheme, theme: &ResolvedImeTheme) {
+        let backdrop = if scheme == EffectiveColorScheme::Dark {
+            crate::rgba(20, 22, 26, 255)
+        } else {
+            crate::rgba(255, 255, 255, 255)
+        };
+        let panel_bgs = resolved_surface_colors(
+            theme.panel.background,
+            &theme.panel.background_gradient,
+            &[backdrop],
+        );
+        let sel_bgs = resolved_surface_colors(
+            theme.candidate.selected_background,
+            &theme.candidate.selected_background_gradient,
+            &panel_bgs,
+        );
+        let check = |label: &str, bgs: &[crate::RgbaColor], fg: crate::RgbaColor| {
+            for &bg in bgs {
+                let ratio = crate::contrast_ratio(bg, composite_over(fg, bg));
+                assert!(ratio >= 4.5, "{name} {scheme:?} {label}: {ratio:.2} < 4.5");
+            }
+        };
+        check("candidate.foreground", &panel_bgs, theme.candidate.foreground);
+        check("candidate.labelColor", &panel_bgs, theme.candidate.label_color);
+        check("candidate.commentColor", &panel_bgs, theme.candidate.comment_color);
+        check("navigation.foreground", &panel_bgs, theme.navigation.foreground);
+        check("candidate.selectedForeground", &sel_bgs, theme.candidate.selected_foreground);
+        check("candidate.selectedLabelColor", &sel_bgs, theme.candidate.selected_label_color);
+        check("candidate.selectedCommentColor", &sel_bgs, theme.candidate.selected_comment_color);
+        let pressed_bgs = resolved_surface_colors(theme.candidate.pressed_background, &[], &panel_bgs);
+        check("candidate.pressedForeground", &pressed_bgs, theme.candidate.pressed_foreground);
+        let mh_bgs = resolved_surface_colors(theme.mode_hint.background, &[], &panel_bgs);
+        check("modeHint.foreground", &mh_bgs, theme.mode_hint.foreground);
+    }
+
+    #[test]
+    fn adjustments_core_invariants_across_all_13_own_and_market_themes() {
+        const ACCENTS: [&str; 10] = [
+            "#3B73D9", "#0F9F8F", "#D87A32", "#8B5CF6", "#16A34A",
+            "#E5484D", "#DB2777", "#FFD400", "#101010", "#475569",
+        ];
+        const BACKGROUNDS: [&str; 10] = [
+            "#1A2B3C", "#1C1D21", "#1B2A22", "#272230", "#808080",
+            "#F5EFE6", "#F6F5F2", "#EDF1F6", "#EDF3EE", "#4D7298",
+        ];
+        let controls: [(&str, Value); 7] = [
+            ("accentColor", json!("#D87A32")),
+            ("backgroundColor", json!("#1A2B3C")),
+            ("cornerRadius", json!(4.0)),
+            ("fontFamily", json!("PingFang SC, Noto Sans SC")),
+            ("fontWeight", json!("bold")),
+            ("fontSize", json!(22.0)),
+            ("orientation", json!("vertical")),
+        ];
+
+        let dir = TempDir::new();
+        let path = dir.theme();
+        let themes = all_15_theme_sources(&dir);
+        assert_eq!(themes.len(), 15);
+
+        for (id, raw) in &themes {
+            let orig_json = canonical_source_json(raw).unwrap();
+
+            // 1. Empty record = original, byte for byte.
+            let same = adjusted(raw, &ThemeAdjustments::default()).unwrap();
+            assert_eq!(canonical_source_json(&same).unwrap(), orig_json, "{id} empty record");
+
+            // 2. Set and reset each control = never set, same id, no new file, exact original look.
+            apply_theme(&path, id).unwrap();
+            let before_yaml = fs::read_to_string(&path).unwrap();
+            let before_files: Vec<_> = fs::read_dir(path.with_file_name("themes"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            for (key, val) in &controls {
+                let rec = set_theme_adjustment(&path, key, Some(val.clone())).unwrap();
+                assert!(!rec.is_empty(), "{id} set {key}");
+                assert_eq!(read_base(&path).unwrap()["themeId"], *id, "{id} kept id on {key}");
+                let rec = set_theme_adjustment(&path, key, None).unwrap();
+                assert!(rec.is_empty(), "{id} reset {key}");
+                assert_eq!(read_base(&path).unwrap()["themeId"], *id, "{id} kept id after reset {key}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), before_yaml, "{id} reset {key} == never set");
+                assert!(!adjustments_path(&path).exists(), "{id} no leftover adjustments file");
+            }
+            let after_files: Vec<_> = fs::read_dir(path.with_file_name("themes"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(before_files, after_files, "{id} no new file created");
+
+            // 3. Every pair of controls in both orders gives the exact same record and compiled yaml.
+            for i in 0..controls.len() {
+                for j in (i + 1)..controls.len() {
+                    let (ka, va) = &controls[i];
+                    let (kb, vb) = &controls[j];
+                    let mut ab = ThemeAdjustments::default();
+                    apply_single_adjustment(&mut ab, ka, Some(va.clone())).unwrap();
+                    apply_single_adjustment(&mut ab, kb, Some(vb.clone())).unwrap();
+                    let mut ba = ThemeAdjustments::default();
+                    apply_single_adjustment(&mut ba, kb, Some(vb.clone())).unwrap();
+                    apply_single_adjustment(&mut ba, ka, Some(va.clone())).unwrap();
+                    assert_eq!(ab, ba, "{id} pair ({ka}, {kb}) record");
+                    assert_eq!(
+                        compile_theme(&adjusted(raw, &ab).unwrap(), "").unwrap(),
+                        compile_theme(&adjusted(raw, &ba).unwrap(), "").unwrap(),
+                        "{id} pair ({ka}, {kb}) compiled"
+                    );
+                }
+            }
+            if matches!(id.as_str(), BLANK_THEME_ID | MACOS_THEME_ID | "my.own-pastel" | "my.market-glass") {
+                for (ka, va, kb, vb) in [
+                    ("accentColor", json!("#D87A32"), "backgroundColor", json!("#1A2B3C")),
+                    ("cornerRadius", json!(4.0), "fontWeight", json!("bold")),
+                ] {
+                    set_theme_adjustment(&path, ka, Some(va.clone())).unwrap();
+                    set_theme_adjustment(&path, kb, Some(vb.clone())).unwrap();
+                    let ab_yaml = fs::read_to_string(&path).unwrap();
+                    set_theme_adjustment(&path, ka, None).unwrap();
+                    set_theme_adjustment(&path, kb, None).unwrap();
+                    set_theme_adjustment(&path, kb, Some(vb)).unwrap();
+                    set_theme_adjustment(&path, ka, Some(va)).unwrap();
+                    assert_eq!(ab_yaml, fs::read_to_string(&path).unwrap(), "{id} disk ({ka}, {kb})");
+                    set_theme_adjustment(&path, kb, None).unwrap();
+                    set_theme_adjustment(&path, ka, None).unwrap();
+                }
+            }
+
+            // 4. Contrast >= 4.5 with 10 accents, 10 backgrounds, and combined accent+background.
+            for accent in ACCENTS {
+                let adj = adjusted(
+                    raw,
+                    &ThemeAdjustments { accent_color: Some(accent.into()), ..Default::default() },
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let r = resolve_theme_source(&adj, scheme);
+                    assert_pc_contrast(&format!("{id} accent {accent}"), scheme, &r);
+                    assert_mobile_contrast(&format!("{id} accent {accent}"), scheme, &r.mobile);
+                }
+            }
+            for bg in BACKGROUNDS {
+                let adj = adjusted(
+                    raw,
+                    &ThemeAdjustments { background_color: Some(bg.into()), ..Default::default() },
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let r = resolve_theme_source(&adj, scheme);
+                    assert_pc_contrast(&format!("{id} bg {bg}"), scheme, &r);
+                    assert_mobile_contrast(&format!("{id} bg {bg}"), scheme, &r.mobile);
+                }
+            }
+            for (accent, bg) in [("#D87A32", "#1A2B3C"), ("#FFD400", "#F5EFE6"), ("#101010", "#1C1D21")] {
+                let adj = adjusted(
+                    raw,
+                    &ThemeAdjustments {
+                        accent_color: Some(accent.into()),
+                        background_color: Some(bg.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let r = resolve_theme_source(&adj, scheme);
+                    assert_pc_contrast(&format!("{id} {accent}+{bg}"), scheme, &r);
+                    assert_mobile_contrast(&format!("{id} {accent}+{bg}"), scheme, &r.mobile);
+                }
+            }
+        }
+
+        // 5. Font family set/reset ("") restores phosphor monospace and ridge serif without setting fontWeight.
+        for (id, expected_substr) in [("keytao.phosphor", "Menlo"), ("keytao.ridge", "Noto Serif SC")] {
+            apply_theme(&path, id).unwrap();
+            set_theme_adjustment(&path, "fontFamily", Some(json!("PingFang SC"))).unwrap();
+            let changed = current_changed_controls(&path).unwrap();
+            assert!(changed.font_family && !changed.font_weight, "{id} fontFamily only");
+            set_theme_adjustment(&path, "fontFamily", Some(json!(""))).unwrap();
+            assert!(get_theme_adjustments(&path).unwrap().is_empty(), "{id} empty string resets fontFamily");
+            let r = crate::resolve_theme_from_paths_with_system_scheme(None, Some(&path), EffectiveColorScheme::Light);
+            assert!(r.font.family.as_deref().unwrap_or("").contains(expected_substr), "{id} font restored");
+        }
+    }
+
+    #[test]
+    fn adjustments_persistence_lifecycle_crash_broken_file_and_sync() {
+        let dir = TempDir::new();
+        let path = dir.theme();
+        set_system_palette(&path, Some(SDK_PALETTE)).unwrap();
+
+        // 1. Per-theme isolation: switching away and coming back restores adjustments.
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32"))).unwrap();
+        set_theme_adjustment(&path, "cornerRadius", Some(json!(4.0))).unwrap();
+        apply_theme(&path, "keytao.peach").unwrap();
+        assert!(get_theme_adjustments(&path).unwrap().is_empty());
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        assert_eq!(get_theme_adjustments(&path).unwrap().accent_color.as_deref(), Some("#D87A32"));
+        assert_eq!(get_theme_adjustments(&path).unwrap().corner_radius, Some(4.0));
+        assert_eq!(drawn(&path).ui.accent_color, crate::parse_color("#D87A32"));
+
+        // 2. Restart, refresh_current_theme, built-in upgrade, and palette change keep adjustments.
+        assert!(!refresh_current_theme(&path).unwrap());
+        // Simulate stale built-in compilation (intact compiledHash, older appearance): refresh upgrades + keeps adjustments.
+        let older_blank = parse_built_in_theme(BLANK_THEME_ID, built_in_yaml(BLANK_THEME_ID).unwrap());
+        write_compiled(&path, &older_blank, &read_base(&path).unwrap()).unwrap();
+        assert!(refresh_current_theme(&path).unwrap());
+        assert_eq!(drawn(&path).ui.accent_color, crate::parse_color("#D87A32"));
+        assert_eq!(read_base(&path).unwrap()["themeId"], BLANK_THEME_ID);
+
+        // Changed Material You palette keeps adjustments (both chosen and unchosen Android).
+        apply_theme(&path, SYSTEM_THEME_ID).unwrap();
+        set_theme_adjustment(&path, "cornerRadius", Some(json!(6.0))).unwrap();
+        let alt_palette = SDK_PALETTE.replace("#475D92", "#A40065");
+        assert!(set_system_palette_for(&path, Some(&alt_palette), "android").unwrap());
+        assert_eq!(drawn(&path).panel.corner_radius, 6.0);
+        assert_eq!(get_theme_adjustments(&path).unwrap().corner_radius, Some(6.0));
+
+        // 3. Crash between writing record and writing theme.yaml repairs on startup (chosen & unchosen).
+        let crash = TempDir::new();
+        apply_theme(&crash.theme(), BLANK_THEME_ID).unwrap();
+        write_adjustments_for(
+            &crash.theme(),
+            BLANK_THEME_ID,
+            &ThemeAdjustments { accent_color: Some("#0F9F8F".into()), ..Default::default() },
+        )
+        .unwrap();
+        // theme.yaml still has old unadjusted blank; refresh repairs it without backup.
+        assert!(refresh_current_theme(&crash.theme()).unwrap());
+        assert_eq!(drawn(&crash.theme()).ui.accent_color, crate::parse_color("#0F9F8F"));
+        assert_eq!(read_base(&crash.theme()).unwrap()["themeId"], BLANK_THEME_ID);
+        // Unchosen crash recovery.
+        let crash_unchosen = TempDir::new();
+        write_compiled_unchosen(&crash_unchosen.theme(), &json!({})).unwrap();
+        write_adjustments_for(
+            &crash_unchosen.theme(),
+            DEFAULT_ADJUSTMENTS_KEY,
+            &ThemeAdjustments { corner_radius: Some(5.0), ..Default::default() },
+        )
+        .unwrap();
+        assert!(refresh_current_theme(&crash_unchosen.theme()).unwrap());
+        assert!(is_theme_unchosen(&crash_unchosen.theme()).unwrap());
+        assert_eq!(drawn(&crash_unchosen.theme()).panel.corner_radius, 5.0);
+
+        // 4. Broken record file & unknown keys: ignored, never error, never overwritten before user edits.
+        let broken = TempDir::new();
+        apply_theme(&broken.theme(), BLANK_THEME_ID).unwrap();
+        let adj_file = adjustments_path(&broken.theme());
+        for bad in ["{not valid json", "[]", &format!("{{\"keytao.blank\":{{\"x\":\"{}\"}}}}", "a".repeat(MAX_ADJUSTMENTS_BYTES))] {
+            fs::create_dir_all(adj_file.parent().unwrap()).unwrap();
+            fs::write(&adj_file, bad).unwrap();
+            assert!(get_theme_adjustments(&broken.theme()).unwrap().is_empty());
+            assert!(!refresh_current_theme(&broken.theme()).unwrap());
+            assert_eq!(fs::read_to_string(&adj_file).unwrap(), bad, "broken file not overwritten on read");
+        }
+        // Unknown key beside valid key: valid key applied, unknown ignored, file not rewritten on read.
+        let mixed = r##"{"keytao.blank":{"accentColor":"#D87A32","futureFlag":true,"cornerRadius":"bad"}}"##;
+        fs::write(&adj_file, mixed).unwrap();
+        let rec = get_theme_adjustments(&broken.theme()).unwrap();
+        assert_eq!(rec.accent_color.as_deref(), Some("#D87A32"));
+        assert_eq!(rec.corner_radius, None);
+        assert_eq!(fs::read_to_string(&adj_file).unwrap(), mixed);
+
+        // 5. Baking boundaries: export, duplicate, first edit in editor, rename, delete, import overwrite.
+        let bake = TempDir::new();
+        let bp = bake.theme();
+        // Unchosen export & duplicate bake "default" adjustments.
+        set_theme_adjustment(&bp, "accentColor", Some(json!("#D87A32"))).unwrap();
+        let def_id = default_theme_id(Some(&bp));
+        let exp = export_theme(&bp, def_id).unwrap();
+        assert!(exp.json.contains("#D87A32"));
+        let dup_id = duplicate_theme(&bp, def_id).unwrap();
+        assert!(read_adjustments_for(&bp, &dup_id).is_empty());
+        assert_eq!(read_source(&bp, &dup_id).unwrap().value["common"]["accentColor"], "#D87A32FF");
+        // First edit in full editor on built-in forks from adjusted look and removes old record.
+        apply_theme(&bp, BLANK_THEME_ID).unwrap();
+        set_theme_adjustment(&bp, "accentColor", Some(json!("#0F9F8F"))).unwrap();
+        let snap: Value = serde_json::from_str(
+            &update_theme_editor(&bp, crate::editor::EditorPlatform::Macos, "light", "pc.candidate.paddingY", Some(json!(9))).unwrap(),
+        )
+        .unwrap();
+        let forked = snap["source"]["meta"]["id"].as_str().unwrap().to_owned();
+        assert!(forked.starts_with("my.blank-"));
+        assert_eq!(snap["source"]["common"]["accentColor"], "#0F9F8FFF");
+        assert!(read_adjustments_for(&bp, BLANK_THEME_ID).is_empty());
+        assert!(get_theme_adjustments(&bp).unwrap().is_empty());
+        // Own theme: adjust -> rename keeps adjustments without backup -> first editor edit bakes in-place and clears record.
+        set_theme_adjustment(&bp, "cornerRadius", Some(json!(7.0))).unwrap();
+        rename_theme(&bp, &forked, "Renamed Copy").unwrap();
+        assert_eq!(get_theme_adjustments(&bp).unwrap().corner_radius, Some(7.0));
+        update_theme_editor(&bp, crate::editor::EditorPlatform::Macos, "light", "pc.panel.gap", Some(json!(6))).unwrap();
+        assert!(get_theme_adjustments(&bp).unwrap().is_empty());
+        assert_eq!(read_source(&bp, &forked).unwrap().value["common"]["cornerRadius"], 7.0);
+        // Import overwrite clears record; delete clears record.
+        set_theme_adjustment(&bp, "accentColor", Some(json!("#16A34A"))).unwrap();
+        let overwrite_json = json!({"version": 3, "meta": {"id": forked, "name": "Overwritten"}}).to_string();
+        let res = import_theme(&bp, &overwrite_json, true).unwrap();
+        assert_eq!(res.disposition, "overwritten");
+        assert!(get_theme_adjustments(&bp).unwrap().is_empty());
+        set_theme_adjustment(&bp, "accentColor", Some(json!("#E5484D"))).unwrap();
+        delete_theme(&bp, &forked).unwrap();
+        assert!(read_adjustments_for(&bp, &forked).is_empty());
+
+        // 6. apply_synced_theme contract matrix.
+        let sync = TempDir::new();
+        let sp = sync.theme();
+        // Unchosen Mac -> unchosen Windows with {}: stays unchosen, no fork.
+        assert!(apply_synced_theme_for(&sp, None, Some("{}"), "windows").unwrap());
+        assert!(is_theme_unchosen(&sp).unwrap());
+        assert!(apply_synced_theme_for(&sp, None, Some(r#"{"cornerRadius":5}"#), "windows").unwrap());
+        assert_eq!(get_theme_adjustments(&sp).unwrap().corner_radius, Some(5.0));
+        // Built-in theme + record -> applied; then {} clears it; None keeps local record.
+        assert!(apply_synced_theme_for(&sp, Some(BLANK_THEME_ID), Some(r##"{"accentColor":"#D87A32"}"##), "macos").unwrap());
+        assert_eq!(read_base(&sp).unwrap()["themeId"], BLANK_THEME_ID);
+        assert_eq!(get_theme_adjustments(&sp).unwrap().accent_color.as_deref(), Some("#D87A32"));
+        assert!(apply_synced_theme_for(&sp, Some(BLANK_THEME_ID), None, "macos").unwrap());
+        assert_eq!(get_theme_adjustments(&sp).unwrap().accent_color.as_deref(), Some("#D87A32"));
+        // Remote unchosen (None) must NOT overwrite chosen local theme.
+        assert!(!apply_synced_theme_for(&sp, None, Some(r##"{"accentColor":"#101010"}"##), "macos").unwrap());
+        assert_eq!(get_theme_adjustments(&sp).unwrap().accent_color.as_deref(), Some("#D87A32"));
+        // Missing own theme or retired theme returns false and changes nothing.
+        let snap_yaml = fs::read_to_string(&sp).unwrap();
+        assert!(!apply_synced_theme_for(&sp, Some("my.only-on-other-device"), Some(r##"{"accentColor":"#101010"}"##), "macos").unwrap());
+        assert!(!apply_synced_theme_for(&sp, Some("keytao.calm"), Some(r##"{"accentColor":"#101010"}"##), "macos").unwrap());
+        assert_eq!(fs::read_to_string(&sp).unwrap(), snap_yaml);
+        // Empty {} clears record.
+        assert!(apply_synced_theme_for(&sp, Some(BLANK_THEME_ID), Some("{}"), "macos").unwrap());
+        assert!(get_theme_adjustments(&sp).unwrap().is_empty());
+
+        // 7. Existing my.* copy from 4.0.0-alpha.2 stays an ordinary own theme, nothing converted.
+        let legacy = TempDir::new();
+        let lp = legacy.theme();
+        let alpha2_copy = parse_source_value(json!({
+            "version": 3,
+            "meta": {"id": "my.blank-2", "name": "留白 2", "appearance": "both"},
+            "common": {"accentColor": "#D87A32"}
+        }))
+        .unwrap();
+        save_source_and_compile(&lp, &alpha2_copy, &json!({})).unwrap();
+        let before_file = fs::read_to_string(source_path(&lp, "my.blank-2")).unwrap();
+        assert!(!refresh_current_theme(&lp).unwrap());
+        assert_eq!(fs::read_to_string(source_path(&lp, "my.blank-2")).unwrap(), before_file);
+        assert!(get_theme_adjustments(&lp).unwrap().is_empty());
+        assert!(!adjustments_path(&lp).exists());
     }
 }

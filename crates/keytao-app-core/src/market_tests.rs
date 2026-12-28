@@ -1139,6 +1139,35 @@ async fn share_walks_whole_json_and_strips_own_pictures_in_unknown_fields_and_ke
     server.abort();
 }
 
+#[test]
+fn market_share_bakes_active_theme_adjustments_without_mutating_source_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StorePaths {
+        theme_path: dir.path().join("theme.yaml"),
+        keyboard_path: dir.path().join("keyboard.yaml"),
+    };
+    let own = sample_theme_json("my.adjusted-share", "Adjusted Share", "#336699");
+    theme_store::import_theme(&paths.theme_path, &own, false).unwrap();
+    theme_store::apply_theme(&paths.theme_path, "my.adjusted-share").unwrap();
+    let source_before =
+        std::fs::read_to_string(dir.path().join("themes/my.adjusted-share.yaml")).unwrap();
+
+    theme_store::set_theme_adjustment(
+        &paths.theme_path,
+        "accentColor",
+        Some(json!("#D87A32")),
+    )
+    .unwrap();
+    let (shared_json, _, _) =
+        prepare_share_content_in(&paths, MarketKind::Theme, "my.adjusted-share").unwrap();
+    let shared: Value = serde_json::from_str(&shared_json).unwrap();
+    assert_eq!(shared["common"]["accentColor"], "#D87A32FF");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("themes/my.adjusted-share.yaml")).unwrap(),
+        source_before
+    );
+}
+
 #[tokio::test]
 async fn error_response_body_is_bounded_and_aborts_oversized_error_stream() {
     let dir = tempfile::tempdir().unwrap();
