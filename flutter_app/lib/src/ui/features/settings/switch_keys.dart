@@ -236,6 +236,13 @@ String switcherHotkeyLabel(
   return englishSwitchKeyLabel(trimmed, isMacOs: isMacOs);
 }
 
+const voiceHotkeyDefault = 'Control+Alt+r';
+
+Map<String, String> voiceHotkeyPresets({bool isMacOs = false}) => {
+  voiceHotkeyDefault: aiShortcutLabel(voiceHotkeyDefault, isMacOs: isMacOs),
+  'disabled': '禁用',
+};
+
 String aiShortcutDefault(String action, {required bool isLinux}) =>
     switch (action) {
       'assistant' => 'Control+Alt+a',
@@ -400,6 +407,7 @@ Map<String, String> buildShortcutConflicts({
   required String aiAssistantHotkey,
   required String aiLiveTranslateHotkey,
   required String aiLivePolishHotkey,
+  String? voiceHotkey,
   String? excludeOwner,
 }) {
   final taken = <String, String>{};
@@ -433,6 +441,9 @@ Map<String, String> buildShortcutConflicts({
     add(aiAssistantHotkey, 'AI 润色与翻译');
     add(aiLiveTranslateHotkey, '边输边译');
     add(aiLivePolishHotkey, '边输边润色');
+  }
+  if (voiceHotkey != null) {
+    add(voiceHotkey, '语音输入');
   }
   return taken;
 }
