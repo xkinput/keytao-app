@@ -2201,9 +2201,11 @@ impl PanelRenderer {
         self.theme_face = None;
         self.failed_import_stamp = None;
         self.theme_face = if let Some(path) = file {
+            // Stamp first: a file replaced during the load must count as changed.
+            let stamp = imported_font_stamp(path);
             let face = load_imported_face(&self._library, path, index);
             if face.is_none() {
-                self.failed_import_stamp = Some(imported_font_stamp(path));
+                self.failed_import_stamp = Some(stamp);
             }
             face
         } else if family.is_empty() {
