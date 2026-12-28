@@ -830,8 +830,13 @@ fn serve(
     let _voice_guard = VoiceSessionGuard { voice, session_id };
     // Decided once per connection from the kernel pipe client token
     // (`pipe_client_identity`), never from the untrusted `Hello` payload.
-    let voice_allowed =
-        voice_allowed_for_connection(Some(client.is_appcontainer), voice.helper_exists());
+    // Low-integrity or unreadable integrity tokens are treated identically to
+    // AppContainer clients (no voice shortcut, Unsupported on voice RPCs).
+    let voice_allowed = voice_allowed_for_connection(
+        Some(client.is_appcontainer),
+        client.integrity_level,
+        voice.helper_exists(),
+    );
     let mut session = ClientSession {
         id: session_id,
         voice_allowed,

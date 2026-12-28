@@ -6,8 +6,9 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL},
         Security::{
-            Authorization::ConvertSidToStringSidW, GetTokenInformation, RevertToSelf,
-            TokenIsAppContainer, TokenSessionId, TokenUser, TOKEN_QUERY, TOKEN_USER,
+            Authorization::ConvertSidToStringSidW, GetSidSubAuthority, GetSidSubAuthorityCount,
+            GetTokenInformation, RevertToSelf, TokenIntegrityLevel, TokenIsAppContainer,
+            TokenSessionId, TokenUser, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         },
         System::{
             Pipes::ImpersonateNamedPipeClient,
@@ -40,6 +41,9 @@ pub struct Identity {
     pub sid: String,
     pub session_id: u32,
     pub is_appcontainer: bool,
+    /// Mandatory integrity RID from `TokenIntegrityLevel` (e.g. `0x2000` for Medium),
+    /// or `None` if the token's integrity level could not be read.
+    pub integrity_level: Option<u32>,
 }
 
 pub fn current_identity() -> Result<Identity, String> {
@@ -179,6 +183,37 @@ unsafe fn token_session_id(token: HANDLE) -> Result<u32, String> {
     Ok(session_id)
 }
 
+unsafe fn token_integrity_level(token: HANDLE) -> Option<u32> {
+    let mut size = 0u32;
+    let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut size);
+    if size < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+        return None;
+    }
+    let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+    GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buffer.as_mut_ptr().cast()),
+        size,
+        &mut size,
+    )
+    .ok()?;
+    let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+    let sid = label.Label.Sid;
+    if sid.0.is_null() {
+        return None;
+    }
+    let count_ptr = GetSidSubAuthorityCount(sid);
+    if count_ptr.is_null() || *count_ptr == 0 {
+        return None;
+    }
+    let rid_ptr = GetSidSubAuthority(sid, u32::from(*count_ptr - 1));
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(*rid_ptr)
+}
+
 fn token_identity(token: HANDLE, pid: u32) -> Result<Identity, String> {
     unsafe {
         let session_id = match token_session_id(token) {
@@ -214,10 +249,12 @@ fn token_identity(token: HANDLE, pid: u32) -> Result<Identity, String> {
             &mut size,
         )
         .map_err(|e| e.to_string())?;
+        let integrity_level = token_integrity_level(token);
         Ok(Identity {
             sid: sid.map_err(|e| e.to_string())?,
             session_id,
             is_appcontainer: appcontainer != 0,
+            integrity_level,
         })
     }
 }

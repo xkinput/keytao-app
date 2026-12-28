@@ -17,6 +17,8 @@ use parking_lot::{Condvar, Mutex};
 
 pub(crate) const VOICE_HELPER_EXE: &str = "keytao-voice.exe";
 pub(crate) const SILENT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Windows `SECURITY_MANDATORY_MEDIUM_RID` (`S-1-16-8192`).
+pub(crate) const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 const WATCHDOG_MAX_SLEEP: Duration = Duration::from_millis(500);
 
 type ModelResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -40,13 +42,17 @@ pub(crate) fn helper_available(path: Option<&Path>) -> bool {
 /// Decide once per pipe connection whether voice is enabled.
 ///
 /// Fails closed when the pipe client's token could not be read (`None`), when
-/// the caller runs in an AppContainer (`Some(true)`), or when the voice helper
-/// binary is absent (including Windows 7 installs).
+/// the caller runs in an AppContainer (`Some(true)`), when the client's token
+/// integrity level is below Medium or unreadable (`None` or `< 0x2000`), or
+/// when the voice helper binary is absent (including Windows 7 installs).
 pub(crate) fn voice_allowed_for_connection(
     token_is_appcontainer: Option<bool>,
+    integrity_level: Option<u32>,
     helper_exists: bool,
 ) -> bool {
-    matches!(token_is_appcontainer, Some(false)) && helper_exists
+    matches!(token_is_appcontainer, Some(false))
+        && integrity_level.is_some_and(|level| level >= SECURITY_MANDATORY_MEDIUM_RID)
+        && helper_exists
 }
 
 /// Strip voice capability and trigger flags from any `ImeState` response sent
@@ -232,10 +238,18 @@ impl VoiceManager {
                     dictation.cancel();
                 }
                 inner.pending_finished = None;
-            } else if inner.pending_finished.is_some()
-                && !inner.dictation.as_ref().is_some_and(Dictation::is_active)
-            {
-                inner.pending_finished = None;
+            } else if inner.owner == Some(session_id) {
+                // Amendment 1 rule 6: text that is finished but not fetched yet
+                // survives a new shortcut from the same session so the client
+                // writes it first.
+                if let Some(dictation) = inner.dictation.as_mut() {
+                    let pre = dictation.view();
+                    if let Some(text) = dictation.take_text() {
+                        if !text.is_empty() {
+                            inner.pending_finished = Some((pre.dictation, text));
+                        }
+                    }
+                }
             }
             inner.owner = Some(session_id);
             inner.last_activity = Some(Instant::now());
@@ -459,13 +473,29 @@ def write_frame(t, obj):
     }
 
     #[test]
-    fn voice_allowed_requires_non_appcontainer_token_and_existing_helper() {
-        assert!(voice_allowed_for_connection(Some(false), true));
-        assert!(!voice_allowed_for_connection(Some(true), true));
-        assert!(!voice_allowed_for_connection(None, true));
-        assert!(!voice_allowed_for_connection(Some(false), false));
-        assert!(!voice_allowed_for_connection(Some(true), false));
-        assert!(!voice_allowed_for_connection(None, false));
+    fn voice_allowed_requires_non_appcontainer_medium_integrity_token_and_existing_helper() {
+        const UNTRUSTED_RID: u32 = 0x0000;
+        const LOW_RID: u32 = 0x1000;
+        const MEDIUM_RID: u32 = SECURITY_MANDATORY_MEDIUM_RID;
+        const MEDIUM_PLUS_RID: u32 = 0x2100;
+        const HIGH_RID: u32 = 0x3000;
+
+        assert!(voice_allowed_for_connection(Some(false), Some(MEDIUM_RID), true));
+        assert!(voice_allowed_for_connection(Some(false), Some(MEDIUM_PLUS_RID), true));
+        assert!(voice_allowed_for_connection(Some(false), Some(HIGH_RID), true));
+
+        // Low integrity, below Medium, and unreadable integrity are treated as AppContainer.
+        assert!(!voice_allowed_for_connection(Some(false), Some(UNTRUSTED_RID), true));
+        assert!(!voice_allowed_for_connection(Some(false), Some(LOW_RID), true));
+        assert!(!voice_allowed_for_connection(Some(false), Some(MEDIUM_RID - 1), true));
+        assert!(!voice_allowed_for_connection(Some(false), None, true));
+
+        // AppContainer, unreadable AppContainer flag, or missing helper are rejected.
+        assert!(!voice_allowed_for_connection(Some(true), Some(MEDIUM_RID), true));
+        assert!(!voice_allowed_for_connection(None, Some(MEDIUM_RID), true));
+        assert!(!voice_allowed_for_connection(Some(false), Some(MEDIUM_RID), false));
+        assert!(!voice_allowed_for_connection(Some(true), Some(HIGH_RID), false));
+        assert!(!voice_allowed_for_connection(None, None, false));
     }
 
     #[test]
@@ -907,5 +937,71 @@ while True:
             mgr.shutdown();
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unfinished_text_survives_new_toggle_from_same_session() {
+        let dir = temp_dir("rule6-survives-toggle");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            r#"
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        write_frame(0x11, {'id': did})
+        if did == 1:
+            write_frame(0x14, {'id': did, 'text': '未取走的文本'})
+"#,
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(30),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        let _ = mgr.toggle(1);
+        // Wait for dictation 1 to finish on the helper WITHOUT polling it yet.
+        thread::sleep(Duration::from_millis(250));
+
+        // Same session presses the shortcut again before fetching dictation 1's text.
+        let Response::Voice(v2) = mgr.toggle(1) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(v2.dictation, 1);
+        assert_eq!(v2.finished.as_deref(), Some("未取走的文本"));
+
+        // Polling until dictation 2 is listening still carries dictation 1's unacked text.
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(
+                mgr.poll(1, 0),
+                Response::Voice(v)
+                    if v.phase == VoicePhase::Listening
+                        && v.dictation == 1
+                        && v.finished.as_deref() == Some("未取走的文本")
+            )
+        }));
+
+        // Acking dictation 1 clears its finished text while dictation 2 continues listening.
+        let Response::Voice(v3) = mgr.poll(1, 1) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(v3.finished, None);
+        assert_eq!(v3.dictation, 2);
+        assert_eq!(v3.phase, VoicePhase::Listening);
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
