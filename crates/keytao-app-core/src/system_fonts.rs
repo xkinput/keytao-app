@@ -224,8 +224,8 @@ pub fn load_system_font_bytes_in(
 ) -> Result<Vec<u8>, String> {
     let _operation = AppOperation::start("load_system_font_bytes");
     if let Some(entry) = find_imported_entry(fonts_dir, &family) {
-        let data = std::fs::read(&entry.preview_file)
-            .map_err(|error| format!("Failed to read imported font family {family}: {error}"))?;
+        let data = crate::user_fonts::read_imported_font_bytes(&entry.preview_file)
+            .map_err(|reason| format!("Failed to read imported font family {family}: {reason}"))?;
         return standalone_face(&data, entry.preview_index);
     }
     let catalog = catalog();
@@ -248,7 +248,11 @@ fn checksum(data: &[u8]) -> u32 {
 }
 
 fn standalone_face(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
+    let max_bytes = crate::user_fonts::MAX_FONT_BYTES;
     if ttf_parser::fonts_in_collection(data).is_none() {
+        if data.len() > max_bytes {
+            return Err("Font is too large".to_owned());
+        }
         return Ok(data.to_vec());
     }
     // FontLoader always uses face zero, so extract the selected collection face.
@@ -257,21 +261,44 @@ fn standalone_face(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
     if count == 0 {
         return Err("Font has no tables".to_owned());
     }
+    if count > keytao_theme::font_resolution::metadata::MAX_TABLES_PER_FACE {
+        return Err("Font has too many tables".to_owned());
+    }
     let table_directory_size = count
         .checked_mul(16)
         .ok_or_else(|| "Font has too many tables".to_owned())?;
     let directory_len = 12 + usize::from(table_directory_size);
     let mut font_len = directory_len;
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(usize::from(count));
+    let mut total_table_bytes = 0usize;
     for record in raw.table_records {
         let table = raw
             .table(record.tag)
             .ok_or_else(|| "Invalid font table offset".to_owned())?;
+        let start = record.offset as usize;
+        let end = start
+            .checked_add(table.len())
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "Invalid font table offset".to_owned())?;
+        if !table.is_empty() {
+            intervals.push((start, end));
+            total_table_bytes = total_table_bytes
+                .checked_add(table.len())
+                .filter(|sum| *sum <= data.len())
+                .ok_or_else(|| "Overlapping font tables".to_owned())?;
+        }
         font_len = table
             .len()
             .checked_next_multiple_of(4)
             .and_then(|len| font_len.checked_add(len))
-            .filter(|len| u32::try_from(*len).is_ok())
+            .filter(|len| *len <= max_bytes && u32::try_from(*len).is_ok())
             .ok_or_else(|| "Font is too large".to_owned())?;
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    for pair in intervals.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("Overlapping font tables".to_owned());
+        }
     }
     let mut font = Vec::new();
     font.try_reserve_exact(font_len)
