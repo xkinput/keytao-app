@@ -7,8 +7,8 @@ use keytao_core::ImeState;
 use keytao_theme::{
     panel_hit::{fit_candidate_widths, layout, PanelClick, PanelGeometry, PanelHitAreas, PanelRect},
     preedit_caret_color, resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput,
-    CandidatePanelModel, CommentPosition, PanelOrientation, PanelShadow, ResolvedImeTheme, RgbaColor,
-    ThemeCandidate, ThemeResolver, UiCapabilities,
+    CandidatePanelModel, CommentPosition, FontWeight, PanelOrientation, PanelShadow,
+    ResolvedImeTheme, RgbaColor, ThemeCandidate, ThemeResolver, UiCapabilities,
 };
 use std::{
     borrow::Cow,
@@ -92,8 +92,43 @@ use crate::{
         composite_premultiplied_rgba, text_clusters, ColorEmojiGlyph, ColorEmojiRasterizer,
     },
     globals::dll_related_dirs,
-    outline_font::{FontData, Metrics, OutlineFont},
+    outline_font::{select_collection_face, FontData, Metrics, OutlineFont},
 };
+
+pub(crate) fn css_weight(weight: FontWeight) -> u16 {
+    match weight {
+        FontWeight::UltraLight => 100,
+        FontWeight::Thin => 200,
+        FontWeight::Light => 300,
+        FontWeight::Regular => 400,
+        FontWeight::Medium => 500,
+        FontWeight::SemiBold => 600,
+        FontWeight::Bold => 700,
+        FontWeight::Heavy => 800,
+        FontWeight::Black => 900,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn lighter_weight(weight: FontWeight) -> FontWeight {
+    match weight {
+        FontWeight::Black | FontWeight::Heavy | FontWeight::Bold => FontWeight::Regular,
+        FontWeight::SemiBold | FontWeight::Medium | FontWeight::Regular => FontWeight::Light,
+        FontWeight::Light | FontWeight::Thin | FontWeight::UltraLight => FontWeight::Thin,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn emphasized_weight(weight: FontWeight) -> FontWeight {
+    match weight {
+        FontWeight::UltraLight
+        | FontWeight::Thin
+        | FontWeight::Light
+        | FontWeight::Regular
+        | FontWeight::Medium => FontWeight::SemiBold,
+        FontWeight::SemiBold | FontWeight::Bold | FontWeight::Heavy | FontWeight::Black => weight,
+    }
+}
 
 // ── Font loader ───────────────────────────────────────────────────────────────
 
@@ -164,46 +199,142 @@ impl FontCacheKey {
 pub struct FontSet {
     key: FontCacheKey,
     imported_loaded: bool,
+    imported_data: Option<FontData>,
+    primary_weight: u16,
     fonts: Vec<Arc<OutlineFont>>,
+    secondary: Mutex<HashMap<u16, Arc<[Arc<OutlineFont>]>>>,
+    allow_lazy_load: bool,
 }
 
 impl FontSet {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            key: FontCacheKey::default(),
+            imported_loaded: true,
+            imported_data: None,
+            primary_weight: 400,
+            fonts: Vec::new(),
+            secondary: Mutex::new(HashMap::new()),
+            allow_lazy_load: false,
+        }
+    }
+
     pub(crate) fn imported_loaded(&self) -> bool {
         self.imported_loaded
     }
 
-    /// First visible glyph in fallback order.
-    pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
-        if !size.is_finite() || size <= 0.0 {
-            return None;
-        }
-        let max_extent = (size * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
-        self.fonts.iter().find_map(|font| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !font.has_glyph(ch) {
-                    return None;
-                }
-                let (metrics, bitmap) = font.rasterize(ch, size);
-                let sane_advance = metrics.advance_width.is_finite()
-                    && metrics.advance_width >= 0.0
-                    && metrics.advance_width <= max_extent;
-                let sane_bitmap = (metrics.width as f32) <= max_extent
-                    && (metrics.height as f32) <= max_extent
-                    && (metrics.xmin as f32).abs() <= max_extent
-                    && (metrics.ymin as f32).abs() <= max_extent;
-                let visible = if ch.is_whitespace() {
-                    metrics.advance_width > 0.0
-                } else {
-                    metrics.width > 0
-                        && metrics.height > 0
-                        && bitmap.iter().any(|alpha| *alpha != 0)
-                };
-                (sane_advance && sane_bitmap && visible).then_some((metrics, bitmap))
-            }))
-            .ok()
-            .flatten()
-        })
+    #[cfg(test)]
+    pub(crate) fn loaded_weight_count(&self) -> usize {
+        let secondary = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
+        usize::from(!self.fonts.is_empty()) + secondary
     }
+
+    /// First visible glyph in fallback order at the set's primary weight.
+    pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
+        rasterize_from_faces(&self.fonts, ch, size)
+    }
+
+    /// First visible glyph in fallback order at `weight`, loading a secondary
+    /// weight stack only on first request.
+    pub fn rasterize_weighted(
+        &self,
+        ch: char,
+        size: f32,
+        weight: FontWeight,
+    ) -> Option<(Metrics, Vec<u8>)> {
+        let wanted = css_weight(weight);
+        if wanted == self.primary_weight || !self.allow_lazy_load {
+            return rasterize_from_faces(&self.fonts, ch, size);
+        }
+        let faces = self.secondary_faces(wanted);
+        rasterize_from_faces(&faces, ch, size)
+    }
+
+    fn line_advance(&self, size: f32, weight: FontWeight) -> f32 {
+        let wanted = css_weight(weight);
+        let compute = |faces: &[Arc<OutlineFont>]| {
+            faces
+                .iter()
+                .filter_map(|font| {
+                    let line = font.horizontal_line_metrics(size).new_line_size;
+                    line.is_finite().then_some(line)
+                })
+                .fold(size * 1.25, f32::max)
+        };
+        if wanted == self.primary_weight || !self.allow_lazy_load {
+            compute(&self.fonts)
+        } else {
+            let faces = self.secondary_faces(wanted);
+            compute(&faces)
+        }
+    }
+
+    fn secondary_faces(&self, wanted: u16) -> Arc<[Arc<OutlineFont>]> {
+        if let Some(existing) = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&wanted)
+            .cloned()
+        {
+            return existing;
+        }
+        let mut loaded = if let Some(data) = self.imported_data.as_ref() {
+            load_imported_font_from_data(data, &self.key.family, self.key.index, wanted)
+                .map(|font| vec![Arc::new(font)])
+                .unwrap_or_default()
+        } else {
+            load_family_fonts(&self.key.family, wanted)
+        };
+        loaded.extend(default_faces_for_weight(wanted));
+        let faces: Arc<[Arc<OutlineFont>]> = Arc::from(loaded);
+        let mut cache = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::clone(cache.entry(wanted).or_insert_with(|| Arc::clone(&faces)))
+    }
+}
+
+fn rasterize_from_faces(
+    faces: &[Arc<OutlineFont>],
+    ch: char,
+    size: f32,
+) -> Option<(Metrics, Vec<u8>)> {
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let max_extent = (size * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
+    faces.iter().find_map(|font| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !font.has_glyph(ch) {
+                return None;
+            }
+            let (metrics, bitmap) = font.rasterize(ch, size);
+            let sane_advance = metrics.advance_width.is_finite()
+                && metrics.advance_width >= 0.0
+                && metrics.advance_width <= max_extent;
+            let sane_bitmap = (metrics.width as f32) <= max_extent
+                && (metrics.height as f32) <= max_extent
+                && (metrics.xmin as f32).abs() <= max_extent
+                && (metrics.ymin as f32).abs() <= max_extent;
+            let visible = if ch.is_whitespace() {
+                metrics.advance_width > 0.0
+            } else {
+                metrics.width > 0
+                    && metrics.height > 0
+                    && bitmap.iter().any(|alpha| *alpha != 0)
+            };
+            (sane_advance && sane_bitmap && visible).then_some((metrics, bitmap))
+        }))
+        .ok()
+        .flatten()
+    })
 }
 
 fn open_shared_read(path: &Path) -> Option<std::fs::File> {
@@ -289,6 +420,27 @@ fn map_font(path: &Path) -> Option<FontData> {
     Some(Arc::new(data))
 }
 
+/// Share each system font file mapping process-wide so loading multiple weights
+/// or reloading themes never duplicates mapped views or copies bytes.
+fn map_system_font(path: &Path) -> Option<FontData> {
+    static MAPS: OnceLock<Mutex<HashMap<PathBuf, FontData>>> = OnceLock::new();
+    let cache = MAPS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(path)
+        .cloned()
+    {
+        return Some(existing);
+    }
+    let mapped = map_font(path)?;
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::clone(&mapped));
+    Some(Arc::clone(entry))
+}
+
 /// Map an imported font from a fixed local drive instead of copying it into
 /// private memory; read from network/removable volumes instead of mapping to
 /// avoid SEH EXCEPTION_IN_PAGE_ERROR when the volume disconnects.
@@ -310,14 +462,24 @@ fn load_imported_font_data(path: &Path) -> Option<FontData> {
     }
 }
 
-fn load_imported_font(path: &Path, index: u32) -> Option<OutlineFont> {
-    let data = load_imported_font_data(path)?;
+fn load_imported_font_from_data(
+    data: &FontData,
+    family: &str,
+    index: u32,
+    wanted_weight: u16,
+) -> Option<OutlineFont> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let face = ttf_parser::Face::parse((*data).as_ref(), index).ok()?;
+        let selected_index = select_collection_face(
+            (**data).as_ref(),
+            (!family.is_empty()).then_some(family),
+            index,
+            wanted_weight,
+        )?;
+        let face = ttf_parser::Face::parse((**data).as_ref(), selected_index).ok()?;
         if face.units_per_em() == 0 || face.number_of_glyphs() == 0 {
             return None;
         }
-        let font = OutlineFont::new(Arc::clone(&data), index)?;
+        let font = OutlineFont::with_weight(Arc::clone(data), selected_index, wanted_weight, false)?;
         font.horizontal_line_metrics(FONT_PROBE_SIZE)
             .new_line_size
             .is_finite()
@@ -325,6 +487,17 @@ fn load_imported_font(path: &Path, index: u32) -> Option<OutlineFont> {
     }))
     .ok()
     .flatten()
+}
+
+fn load_imported_font(
+    path: &Path,
+    family: &str,
+    index: u32,
+    wanted_weight: u16,
+) -> Option<(FontData, OutlineFont)> {
+    let data = load_imported_font_data(path)?;
+    let font = load_imported_font_from_data(&data, family, index, wanted_weight)?;
+    Some((data, font))
 }
 
 /// A mapping would block uninstalling or replacing a font that the user installed.
@@ -350,10 +523,20 @@ fn has_visible_sample(font: &OutlineFont, samples: &[char]) -> bool {
     })
 }
 
-fn load_font_with_samples(path: &str, samples: &[char]) -> Option<OutlineFont> {
-    let data = map_font(Path::new(path))?;
+fn load_font_with_samples(
+    path: &str,
+    samples: &[char],
+    wanted_weight: u16,
+    allow_synthetic_bold: bool,
+) -> Option<OutlineFont> {
+    let data = map_system_font(Path::new(path))?;
     for collection_index in 0..16 {
-        let Some(font) = OutlineFont::new(Arc::clone(&data), collection_index) else {
+        let Some(font) = OutlineFont::with_weight(
+            Arc::clone(&data),
+            collection_index,
+            wanted_weight,
+            allow_synthetic_bold,
+        ) else {
             if collection_index == 0 {
                 tracing::debug!("rejected unreadable font: {path}");
             }
@@ -395,29 +578,37 @@ pub(crate) fn drop_font_cache_if_stale(family: Option<&str>, file: Option<&str>,
     }
 }
 
-fn load_family_fonts(family: &str) -> Vec<Arc<OutlineFont>> {
+fn query_family_face(
+    name: &str,
+    wanted_weight: u16,
+    allow_synthetic_bold: bool,
+) -> Option<OutlineFont> {
+    let database = font_database();
+    let id = database.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(name)],
+        weight: fontdb::Weight(wanted_weight),
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    })?;
+    let (fontdb::Source::File(path), index) = database.face_source(id)? else {
+        return None;
+    };
+    let data = if is_system_font(&path) {
+        map_system_font(&path)?
+    } else {
+        read_font(&path)?
+    };
+    OutlineFont::with_weight(data, index, wanted_weight, allow_synthetic_bold)
+}
+
+fn load_family_fonts(family: &str, wanted_weight: u16) -> Vec<Arc<OutlineFont>> {
     let mut fonts = Vec::new();
     for name in family
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
     {
-        let database = font_database();
-        let Some(id) = database.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(name)],
-            ..Default::default()
-        }) else {
-            continue;
-        };
-        let Some((fontdb::Source::File(path), index)) = database.face_source(id) else {
-            continue;
-        };
-        let data = if is_system_font(&path) {
-            map_font(&path)
-        } else {
-            read_font(&path)
-        };
-        if let Some(font) = data.and_then(|data| OutlineFont::new(data, index)) {
+        if let Some(font) = query_family_face(name, wanted_weight, true) {
             fonts.push(Arc::new(font));
         }
     }
@@ -431,44 +622,54 @@ pub fn load_font(
     file: Option<&str>,
     index: u32,
 ) -> Option<Arc<FontSet>> {
-    static DEFAULT_FONTS: OnceLock<FontSet> = OnceLock::new();
+    load_font_with_weight(family, file, index, FontWeight::Regular)
+}
+
+pub(crate) fn load_font_with_weight(
+    family: Option<&str>,
+    file: Option<&str>,
+    index: u32,
+    weight: FontWeight,
+) -> Option<Arc<FontSet>> {
+    let wanted = css_weight(weight);
     let key = FontCacheKey::new(family, file, index);
     let mut cached = font_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let Some(fonts) = cached.as_ref().filter(|fonts| fonts.key == key) {
+    if let Some(fonts) = cached
+        .as_ref()
+        .filter(|fonts| fonts.key == key && fonts.primary_weight == wanted)
+    {
         return Some(Arc::clone(fonts));
     }
     // Release the previous mapping before opening the next one.
     *cached = None;
-    let (mut fonts, imported_loaded) = if let Some(path) = key.file.as_deref() {
-        if let Some(font) = load_imported_font(Path::new(path), key.index) {
-            (vec![Arc::new(font)], true)
+    let (mut fonts, imported_data, imported_loaded) = if let Some(path) = key.file.as_deref() {
+        if let Some((data, font)) = load_imported_font(Path::new(path), &key.family, key.index, wanted)
+        {
+            (vec![Arc::new(font)], Some(data), true)
         } else {
             tracing::warn!(
                 "failed to load imported font {path} (index {}); falling back",
                 key.index
             );
-            (load_family_fonts(&key.family), false)
+            (load_family_fonts(&key.family, wanted), None, false)
         }
     } else {
-        (load_family_fonts(&key.family), true)
+        (load_family_fonts(&key.family, wanted), None, true)
     };
-    if DEFAULT_FONTS.get().is_none() {
-        if let Some(defaults) = load_font_set() {
-            let _ = DEFAULT_FONTS.set(defaults);
-        }
-    }
-    if let Some(defaults) = DEFAULT_FONTS.get() {
-        fonts.extend(defaults.fonts.iter().cloned());
-    }
+    fonts.extend(default_faces_for_weight(wanted));
     if fonts.is_empty() {
         return None;
     }
     let fonts = Arc::new(FontSet {
         key,
         imported_loaded,
+        imported_data,
+        primary_weight: wanted,
         fonts,
+        secondary: Mutex::new(HashMap::new()),
+        allow_lazy_load: true,
     });
     if imported_loaded {
         *cached = Some(Arc::clone(&fonts));
@@ -476,49 +677,144 @@ pub fn load_font(
     Some(fonts)
 }
 
-fn load_font_set() -> Option<FontSet> {
-    const TEXT_PATHS: &[&str] = &[
-        r"C:\Windows\Fonts\msyh.ttc", // Microsoft YaHei
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\simsun.ttc",   // SimSun
-        r"C:\Windows\Fonts\simhei.ttf",   // SimHei
-        r"C:\Windows\Fonts\STZHONGS.TTF", // STZhongSong
-        r"C:\Windows\Fonts\NotoSansCJK-Regular.ttc",
-    ];
+fn symbol_fallback_faces() -> &'static [Arc<OutlineFont>] {
+    static SYMBOLS: OnceLock<Vec<Arc<OutlineFont>>> = OnceLock::new();
+    SYMBOLS.get_or_init(|| {
+        const SYMBOL_PATHS: &[&str] = &[
+            r"C:\Windows\Fonts\seguiemj.ttf", // Segoe UI Emoji
+            r"C:\Windows\Fonts\seguisym.ttf", // Segoe UI Symbol
+        ];
+        let fallback_samples = ['🚫', '😀', '⚠', '♥', '✓', '☯'];
+        SYMBOL_PATHS
+            .iter()
+            .filter_map(|path| load_font_with_samples(path, &fallback_samples, 400, false))
+            .map(Arc::new)
+            .collect()
+    })
+}
 
-    const FALLBACK_PATHS: &[&str] = &[
-        r"C:\Windows\Fonts\seguiemj.ttf", // Segoe UI Emoji
-        r"C:\Windows\Fonts\seguisym.ttf", // Segoe UI Symbol
-        r"C:\Windows\Fonts\segoeui.ttf",  // Segoe UI
-    ];
+fn default_faces_for_weight(wanted_weight: u16) -> Vec<Arc<OutlineFont>> {
+    static BY_WEIGHT: OnceLock<Mutex<HashMap<u16, Vec<Arc<OutlineFont>>>>> = OnceLock::new();
+    let cache = BY_WEIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(faces) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&wanted_weight)
+        .cloned()
+    {
+        return faces;
+    }
+    let loaded = load_default_faces(wanted_weight);
+    if !loaded.is_empty() {
+        cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(wanted_weight, loaded.clone());
+    }
+    loaded
+}
 
+fn load_default_faces(wanted_weight: u16) -> Vec<Arc<OutlineFont>> {
+    const DEFAULT_CJK_FAMILIES: &[&str] = &[
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "SimSun",
+        "SimHei",
+        "STZhongsong",
+        "Noto Sans CJK SC",
+    ];
+    let cjk_samples = ['中', '候'];
     let mut fonts = Vec::new();
-    for path in TEXT_PATHS {
-        if let Some(font) = load_font_with_samples(path, &['中', '候']) {
+    for family in DEFAULT_CJK_FAMILIES {
+        if let Some(font) = query_family_face(family, wanted_weight, true)
+            .filter(|font| has_visible_sample(font, &cjk_samples))
+        {
             fonts.push(Arc::new(font));
             break;
         }
     }
     if fonts.is_empty() {
+        let text_paths: &[&str] = if wanted_weight <= 350 {
+            &[
+                r"C:\Windows\Fonts\msyhl.ttc",
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyhbd.ttc",
+                r"C:\Windows\Fonts\simsun.ttc",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\STZHONGS.TTF",
+                r"C:\Windows\Fonts\NotoSansCJK-Regular.ttc",
+            ]
+        } else if wanted_weight >= 600 {
+            &[
+                r"C:\Windows\Fonts\msyhbd.ttc",
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\simsun.ttc",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\STZHONGS.TTF",
+                r"C:\Windows\Fonts\NotoSansCJK-Regular.ttc",
+            ]
+        } else {
+            &[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyhbd.ttc",
+                r"C:\Windows\Fonts\simsun.ttc",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\STZHONGS.TTF",
+                r"C:\Windows\Fonts\NotoSansCJK-Regular.ttc",
+            ]
+        };
+        for path in text_paths {
+            if let Some(font) = load_font_with_samples(path, &cjk_samples, wanted_weight, true) {
+                fonts.push(Arc::new(font));
+                break;
+            }
+        }
+    }
+    if fonts.is_empty() {
         tracing::warn!("no CJK font found; candidate text may be blank");
-        return None;
+        return fonts;
     }
 
-    let fallback_samples = ['🚫', '😀', '⚠', '♥', '✓', '☯'];
-    for path in FALLBACK_PATHS {
-        if let Some(font) = load_font_with_samples(path, &fallback_samples) {
-            fonts.push(Arc::new(font));
+    fonts.extend(symbol_fallback_faces().iter().cloned());
+
+    let latin_samples = ['A', '‹', '›', '→', '✓'];
+    if let Some(font) = query_family_face("Segoe UI", wanted_weight, true)
+        .filter(|font| has_visible_sample(font, &latin_samples))
+    {
+        fonts.push(Arc::new(font));
+    } else {
+        let segoe_paths: &[&str] = if wanted_weight <= 350 {
+            &[
+                r"C:\Windows\Fonts\segoeuil.ttf",
+                r"C:\Windows\Fonts\segoeui.ttf",
+            ]
+        } else if wanted_weight >= 650 {
+            &[
+                r"C:\Windows\Fonts\segoeuib.ttf",
+                r"C:\Windows\Fonts\seguisb.ttf",
+                r"C:\Windows\Fonts\segoeui.ttf",
+            ]
+        } else if wanted_weight >= 550 {
+            &[
+                r"C:\Windows\Fonts\seguisb.ttf",
+                r"C:\Windows\Fonts\segoeuib.ttf",
+                r"C:\Windows\Fonts\segoeui.ttf",
+            ]
+        } else {
+            &[r"C:\Windows\Fonts\segoeui.ttf"]
+        };
+        for path in segoe_paths {
+            if let Some(font) = load_font_with_samples(path, &latin_samples, wanted_weight, true) {
+                fonts.push(Arc::new(font));
+                break;
+            }
         }
     }
     if fonts.len() == 1 {
         tracing::warn!("no Windows emoji or symbol fallback font found");
     }
 
-    Some(FontSet {
-        key: FontCacheKey::default(),
-        imported_loaded: true,
-        fonts,
-    })
+    fonts
 }
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
@@ -548,7 +844,7 @@ struct CandidateMeasurements {
 pub struct PanelRenderer {
     fonts: Arc<FontSet>,
     background: RefCell<PanelBackground>,
-    glyph_cache: RefCell<HashMap<(char, u32), Option<RasterizedGlyph>>>,
+    glyph_cache: RefCell<HashMap<(char, u32, u16), Option<RasterizedGlyph>>>,
     color_glyph_cache: RefCell<HashMap<u32, HashMap<String, Option<ColorEmojiGlyph>>>>,
     color_emoji: RefCell<ColorEmojiBackend>,
     shadow_cache: RefCell<Option<(ShadowCacheKey, Pixmap, u32)>>,
@@ -640,6 +936,7 @@ impl PanelRenderer {
         let label_size = theme.font.label_size;
         let comment_size = theme.font.comment_size;
         let preedit_size = theme.font.preedit_size;
+        let font_weight = theme.font.weight;
         let panel_pad_left = theme.panel.padding_left;
         let panel_pad_right = theme.panel.padding_right;
         let panel_pad_top = theme.panel.padding_top;
@@ -664,21 +961,21 @@ impl PanelRenderer {
             .candidates
             .iter()
             .map(|candidate| {
-                let label_width = self.text_width(&candidate.label, label_size);
+                let label_width = self.text_width(&candidate.label, label_size, font_weight);
                 let wrong_width = candidate
                     .replace
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .map_or(0.0, |wrong| {
-                        self.text_width(wrong, font_size) + inline_gap * 0.6
+                        self.text_width(wrong, font_size, font_weight) + inline_gap * 0.6
                     });
                 let (text_width, text_extra_height) =
-                    self.text_block_dimensions(&candidate.text, font_size);
+                    self.text_block_dimensions(&candidate.text, font_size, font_weight);
                 let combined_text_width = wrong_width + text_width;
                 let (word_width, extra_height) = match candidate.comment.as_deref() {
                     Some(comment) => {
                         let (comment_width, comment_extra_height) =
-                            self.text_block_dimensions(comment, comment_size);
+                            self.text_block_dimensions(comment, comment_size, font_weight);
                         if comment_below {
                             (
                                 combined_text_width.max(comment_width),
@@ -771,8 +1068,10 @@ impl PanelRenderer {
         let ai_icon_size = (18.0 * scale).min(option_height * 0.72);
         let ai_sparkle_only_slot = 24.0 * scale;
         let ai_tab_font_size = label_size.max(9.0 * scale);
-        let (tab_left, tab_bottom, tab_right, tab_top) = self.text_bounds("Tab", ai_tab_font_size);
-        let tab_ink_w = (tab_right - tab_left).max(self.text_width("Tab", ai_tab_font_size));
+        let (tab_left, tab_bottom, tab_right, tab_top) =
+            self.text_bounds("Tab", ai_tab_font_size, FontWeight::Regular);
+        let tab_ink_w = (tab_right - tab_left)
+            .max(self.text_width("Tab", ai_tab_font_size, FontWeight::Regular));
         let tab_ink_h = (tab_top - tab_bottom).max(ai_tab_font_size * 0.72);
         let ai_tab_w = (tab_ink_w + 10.0 * scale).ceil();
         let ai_tab_h = ((tab_ink_h + 6.0 * scale).max(ai_tab_font_size * 1.2 + 4.0 * scale))
@@ -797,9 +1096,17 @@ impl PanelRenderer {
                 .map(|measure| padded_height(measure.content_height))
                 .collect::<Vec<_>>()
         });
-        let nav_button = theme.navigation.button_size;
+        let nav_font_size = font_size * 1.3;
         let nav_count = usize::from(model.navigation.can_go_previous)
             + usize::from(model.navigation.can_go_next);
+        let nav_button = if nav_count > 0 {
+            theme
+                .navigation
+                .button_size
+                .max(self.line_advance(nav_font_size, FontWeight::Regular))
+        } else {
+            theme.navigation.button_size
+        };
         let nav_width = if nav_count == 0 {
             0.0
         } else {
@@ -832,7 +1139,9 @@ impl PanelRenderer {
         let preedit_width = model
             .preedit
             .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
+            .map(|preedit| {
+                self.text_width(preedit, preedit_size, font_weight) + 2.0 * preedit_padding
+            })
             .unwrap_or(0.0);
         let natural_widths: Vec<_> = measurements.iter().map(|measure| measure.width).collect();
         let selected = model
@@ -841,7 +1150,7 @@ impl PanelRenderer {
             .position(|option| option.selected)
             .unwrap_or(0);
         let compute_minimum_widths = || {
-            let ellipsis_width = self.char_advance('…', font_size);
+            let ellipsis_width = self.char_advance('…', font_size, font_weight);
             model
                 .candidates
                 .iter()
@@ -853,7 +1162,7 @@ impl PanelRenderer {
                             .text
                             .chars()
                             .next()
-                            .map_or(0.0, |ch| self.char_advance(ch, font_size))
+                            .map_or(0.0, |ch| self.char_advance(ch, font_size, font_weight))
                     } else {
                         0.0
                     };
@@ -1041,6 +1350,7 @@ impl PanelRenderer {
                 preedit_top + preedit_size,
                 bgra(theme.candidate.foreground),
                 preedit_size,
+                font_weight,
                 preedit_caret
                     .map(|index| (index, bgra(preedit_caret_color(theme.candidate.foreground)))),
             );
@@ -1140,6 +1450,7 @@ impl PanelRenderer {
                         text_baseline,
                         bgra(ai_color),
                         ai_tab_font_size,
+                        FontWeight::Regular,
                     );
                 } else {
                     ai_sparkle::draw_ai_sparkle(
@@ -1254,13 +1565,18 @@ impl PanelRenderer {
                         0.0,
                     );
                 }
+                let (left, bottom, right, top) =
+                    self.text_bounds(glyph, nav_font_size, FontWeight::Regular);
+                let glyph_x = rect.x + (rect.width - (right - left)) * 0.5 - left;
+                let glyph_baseline = rect.y + (rect.height + top + bottom) * 0.5;
                 self.draw_text(
                     &mut pm,
                     glyph,
-                    rect.x + rect.width * 0.35,
-                    rect.y + (rect.height + font_size) * 0.5 - 3.0 * scale,
+                    glyph_x,
+                    glyph_baseline,
                     bgra(theme.navigation.foreground),
-                    font_size,
+                    nav_font_size,
+                    FontWeight::Regular,
                 );
             }
         }
@@ -1307,9 +1623,11 @@ impl PanelRenderer {
         scale_candidate_ui_metrics(&mut theme, scale);
         let model = theme.mode_hint_model(ascii_mode);
         let font_size = theme.mode_hint.font_size;
+        let font_weight = theme.font.weight;
         let padding = font_size / 6.0;
         let label = switch_hint.unwrap_or(&model.text);
-        let (text_left, text_bottom, text_right, text_top) = self.text_bounds(label, font_size);
+        let (text_left, text_bottom, text_right, text_top) =
+            self.text_bounds(label, font_size, font_weight);
         let text_width = text_right - text_left;
         let text_height = text_top - text_bottom;
         let width_f = theme.mode_hint.width.max(text_width + padding * 2.0);
@@ -1342,7 +1660,15 @@ impl PanelRenderer {
         let outline = theme.mode_hint_outline_color();
         let offset = (font_size * 0.04).max(1.0);
         for (dx, dy) in [(0.0, -offset), (-offset, 0.0), (offset, 0.0), (0.0, offset)] {
-            self.draw_text(&mut pm, label, x + dx, baseline + dy, bgra(outline), font_size);
+            self.draw_text(
+                &mut pm,
+                label,
+                x + dx,
+                baseline + dy,
+                bgra(outline),
+                font_size,
+                font_weight,
+            );
         }
         self.draw_text(
             &mut pm,
@@ -1351,6 +1677,7 @@ impl PanelRenderer {
             baseline,
             bgra(theme.mode_hint.foreground),
             font_size,
+            font_weight,
         );
 
         let (pm, shadow_inset) = self.with_panel_shadow(
@@ -1405,6 +1732,7 @@ impl PanelRenderer {
         let label_size = theme.font.label_size;
         let font_size = theme.font.size;
         let comment_size = theme.font.comment_size;
+        let font_weight = theme.font.weight;
         let background = if pressed {
             option.pressed_background
         } else if candidate.selected {
@@ -1466,19 +1794,20 @@ impl PanelRenderer {
         } else {
             option.comment_color
         };
-        let ellipsis_width = self.char_advance('…', font_size);
+        let ellipsis_width = self.char_advance('…', font_size, font_weight);
         if text_area < measure.text_width.min(ellipsis_width) - 0.01 {
             if width >= ellipsis_width {
                 let line = text_block_lines(&candidate.text).next().unwrap_or_default();
-                let text = self.ellipsize(line.trim(), font_size, width - 0.01);
+                let text = self.ellipsize(line.trim(), font_size, width - 0.01, font_weight);
                 let text = if text.is_empty() { "…" } else { &text };
                 self.draw_text(
                     pm,
                     text,
-                    x + (width - self.text_width(text, font_size)) * 0.5,
+                    x + (width - self.text_width(text, font_size, font_weight)) * 0.5,
                     baseline,
                     bgra(text_color),
                     font_size,
+                    font_weight,
                 );
             }
             return;
@@ -1510,6 +1839,7 @@ impl PanelRenderer {
             baseline,
             bgra(label_color),
             label_size,
+            font_weight,
         );
         let mut word_draw_x = text_x;
         let mut word_area = text_area;
@@ -1520,7 +1850,7 @@ impl PanelRenderer {
                 blue: 85,
                 alpha: 220,
             };
-            let wrong_text_w = self.text_width(wrong, font_size);
+            let wrong_text_w = self.text_width(wrong, font_size, font_weight);
             self.draw_text(
                 pm,
                 wrong,
@@ -1528,6 +1858,7 @@ impl PanelRenderer {
                 baseline,
                 bgra(strike_color),
                 font_size,
+                font_weight,
             );
             let strike_h = (1.5 * scale).max(1.0);
             let strike_y = baseline - font_size * 0.34;
@@ -1552,6 +1883,7 @@ impl PanelRenderer {
             baseline,
             bgra(text_color),
             font_size,
+            font_weight,
             word_area,
         );
         if let Some(comment) = candidate.comment.as_ref() {
@@ -1573,37 +1905,32 @@ impl PanelRenderer {
                 comment_baseline,
                 bgra(comment_color),
                 comment_size,
+                font_weight,
                 x + width - option.padding_x - comment_x,
             );
         }
     }
 
-    fn text_block_dimensions(&self, text: &str, size: f32) -> (f32, f32) {
+    fn text_block_dimensions(&self, text: &str, size: f32, weight: FontWeight) -> (f32, f32) {
         let mut width = 0.0_f32;
         let mut extra_lines = 0;
         for (index, line) in text_block_lines(text).enumerate() {
-            width = width.max(self.text_width(line, size));
+            width = width.max(self.text_width(line, size, weight));
             extra_lines = index;
         }
         let extra_height = if extra_lines == 0 {
             0.0
         } else {
-            extra_lines as f32 * self.line_advance(size)
+            extra_lines as f32 * self.line_advance(size, weight)
         };
         (width, extra_height)
     }
 
-    fn line_advance(&self, size: f32) -> f32 {
-        self.fonts
-            .fonts
-            .iter()
-            .filter_map(|font| {
-                let line = font.horizontal_line_metrics(size).new_line_size;
-                line.is_finite().then_some(line)
-            })
-            .fold(size * 1.25, f32::max)
+    fn line_advance(&self, size: f32, weight: FontWeight) -> f32 {
+        self.fonts.line_advance(size, weight)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_block(
         &self,
         pm: &mut Pixmap,
@@ -1612,28 +1939,43 @@ impl PanelRenderer {
         baseline: f32,
         color: [u8; 4],
         size: f32,
+        weight: FontWeight,
         width: f32,
     ) {
         if width <= 0.0 {
             return;
         }
         let step = if text.contains('\n') {
-            self.line_advance(size)
+            self.line_advance(size, weight)
         } else {
             0.0
         };
         for (index, line) in text_block_lines(text).enumerate() {
-            let text = self.ellipsize(line, size, width);
-            self.draw_text(pm, &text, x, baseline + index as f32 * step, color, size);
+            let text = self.ellipsize(line, size, width, weight);
+            self.draw_text(
+                pm,
+                &text,
+                x,
+                baseline + index as f32 * step,
+                color,
+                size,
+                weight,
+            );
         }
     }
 
-    fn ellipsize<'a>(&self, text: &'a str, size: f32, width: f32) -> Cow<'a, str> {
-        let ellipsis_width = self.char_advance('…', size);
+    fn ellipsize<'a>(
+        &self,
+        text: &'a str,
+        size: f32,
+        width: f32,
+        weight: FontWeight,
+    ) -> Cow<'a, str> {
+        let ellipsis_width = self.char_advance('…', size, weight);
         let mut remaining = width + 0.01;
         let mut end = 0;
         for cluster in text_clusters(text) {
-            remaining -= self.cluster_advance(&cluster, size);
+            remaining -= self.cluster_advance(&cluster, size, weight);
             if remaining < 0.0 {
                 return if ellipsis_width <= width {
                     format!("{}…", &text[..end]).into()
@@ -1648,6 +1990,7 @@ impl PanelRenderer {
         text.into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &self,
         pm: &mut Pixmap,
@@ -1656,10 +1999,12 @@ impl PanelRenderer {
         baseline: f32,
         color: [u8; 4],
         size: f32,
+        weight: FontWeight,
     ) {
-        self.draw_text_with_caret(pm, text, x, baseline, color, size, None);
+        self.draw_text_with_caret(pm, text, x, baseline, color, size, weight, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_with_caret(
         &self,
         pm: &mut Pixmap,
@@ -1668,6 +2013,7 @@ impl PanelRenderer {
         baseline: f32,
         color: [u8; 4],
         size: f32,
+        weight: FontWeight,
         caret: Option<(usize, [u8; 4])>,
     ) {
         for cluster in text_clusters(text) {
@@ -1698,7 +2044,7 @@ impl PanelRenderer {
                 if is_zero_width_emoji_component(ch) {
                     continue;
                 }
-                let Some((metrics, bitmap)) = self.rasterize_char(ch, size) else {
+                let Some((metrics, bitmap)) = self.rasterize_char(ch, size, weight) else {
                     x += size * 0.5;
                     continue;
                 };
@@ -1733,13 +2079,18 @@ impl PanelRenderer {
         }
     }
 
-    fn text_width(&self, text: &str, size: f32) -> f32 {
+    fn text_width(&self, text: &str, size: f32, weight: FontWeight) -> f32 {
         text_clusters(text)
-            .map(|cluster| self.cluster_advance(&cluster, size))
+            .map(|cluster| self.cluster_advance(&cluster, size, weight))
             .sum()
     }
 
-    fn cluster_advance(&self, cluster: &crate::color_emoji::TextCluster<'_>, size: f32) -> f32 {
+    fn cluster_advance(
+        &self,
+        cluster: &crate::color_emoji::TextCluster<'_>,
+        size: f32,
+        weight: FontWeight,
+    ) -> f32 {
         if cluster.is_emoji {
             if let Some(glyph) = self.rasterize_color_emoji(cluster.text, size) {
                 return glyph.advance_width;
@@ -1748,20 +2099,20 @@ impl PanelRenderer {
         cluster
             .text
             .chars()
-            .map(|ch| self.char_advance(ch, size))
+            .map(|ch| self.char_advance(ch, size, weight))
             .sum()
     }
 
-    fn char_advance(&self, ch: char, size: f32) -> f32 {
+    fn char_advance(&self, ch: char, size: f32, weight: FontWeight) -> f32 {
         if is_zero_width_emoji_component(ch) {
             0.0
         } else {
-            self.rasterize_char(ch, size)
+            self.rasterize_char(ch, size, weight)
                 .map_or(size * 0.5, |(metrics, _)| metrics.advance_width)
         }
     }
 
-    fn text_bounds(&self, text: &str, size: f32) -> (f32, f32, f32, f32) {
+    fn text_bounds(&self, text: &str, size: f32, weight: FontWeight) -> (f32, f32, f32, f32) {
         let mut advance = 0.0;
         let mut left = 0.0_f32;
         let mut right = 0.0_f32;
@@ -1784,7 +2135,7 @@ impl PanelRenderer {
                 if is_zero_width_emoji_component(ch) {
                     continue;
                 }
-                if let Some((metrics, _)) = self.rasterize_char(ch, size) {
+                if let Some((metrics, _)) = self.rasterize_char(ch, size, weight) {
                     if metrics.width > 0 && metrics.height > 0 {
                         left = left.min(advance + metrics.xmin as f32);
                         right = right.max(advance + metrics.xmin as f32 + metrics.width as f32);
@@ -1842,14 +2193,19 @@ impl PanelRenderer {
         glyph
     }
 
-    fn rasterize_char(&self, ch: char, size: f32) -> Option<RasterizedGlyph> {
-        let key = (ch, size.to_bits());
+    fn rasterize_char(
+        &self,
+        ch: char,
+        size: f32,
+        weight: FontWeight,
+    ) -> Option<RasterizedGlyph> {
+        let key = (ch, size.to_bits(), css_weight(weight));
         if let Some(cached) = self.glyph_cache.borrow().get(&key) {
             return cached.clone();
         }
         let glyph = self
             .fonts
-            .rasterize(ch, size)
+            .rasterize_weighted(ch, size, weight)
             .map(|(metrics, bitmap)| (metrics, Arc::from(bitmap)));
         let mut cache = self.glyph_cache.borrow_mut();
         if cache.len() >= MAX_MONO_GLYPHS {
@@ -2044,22 +2400,18 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        clear_font_cache, is_zero_width_emoji_component, load_font, state_to_panel_input,
-        AiPanelBadge, FontCacheKey, FontSet, PanelRenderer,
+        clear_font_cache, is_zero_width_emoji_component, load_font, load_font_with_weight,
+        state_to_panel_input, AiPanelBadge, FontSet, PanelRenderer,
     };
     use keytao_core::ImeState;
     use keytao_theme::{
-        CandidatePanelInput, CommentPosition, PanelOrientation, ResolvedImeTheme, ThemeCandidate,
-        UiCapabilities,
+        CandidatePanelInput, CommentPosition, FontWeight, PanelOrientation, ResolvedImeTheme,
+        ThemeCandidate, UiCapabilities,
     };
 
     #[test]
     fn selected_indicator_paints_only_in_the_selected_gutter() {
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let mut theme = ResolvedImeTheme::default();
         theme.panel.shadow = false;
         theme.candidate.padding_x = 12.0;
@@ -2110,11 +2462,7 @@ mod tests {
 
     #[test]
     fn below_comments_use_their_own_line_and_fit_the_candidate_hit_area() {
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
             let mut theme = ResolvedImeTheme::default();
             theme.panel.orientation = orientation;
@@ -2264,11 +2612,7 @@ mod tests {
 
     #[test]
     fn long_candidates_and_comments_respect_panel_and_screen_widths() {
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
             let mut theme = ResolvedImeTheme::default();
             theme.panel.orientation = orientation;
@@ -2320,11 +2664,7 @@ mod tests {
     fn horizontal_overflow_keeps_selected_neighbors_and_paging_inside_the_panel() {
         use keytao_theme::panel_hit::PanelClick;
 
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let mut theme = ResolvedImeTheme::default();
         theme.panel.orientation = PanelOrientation::Horizontal;
         theme.panel.shadow = false;
@@ -2346,7 +2686,10 @@ mod tests {
             &UiCapabilities::full_custom(),
         );
         let panel = renderer.render(&model, 1.0, theme, 400.0, None);
-        assert_eq!(renderer.ellipsize("候选词条", 20.0, 30.0), "候选…");
+        assert_eq!(
+            renderer.ellipsize("候选词条", 20.0, 30.0, FontWeight::Regular),
+            "候选…"
+        );
         let areas = &panel.hit_areas;
         assert_eq!(areas.candidates.len(), 6);
         for (index, rect) in areas.candidates.iter().enumerate() {
@@ -2371,11 +2714,7 @@ mod tests {
 
     #[test]
     fn candidate_hit_areas_scale_with_font_size_and_dpi_in_both_orientations() {
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let default_theme = ResolvedImeTheme::default();
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
             let mut theme = default_theme.clone();
@@ -2449,11 +2788,7 @@ mod tests {
             Some(path.clone()),
             Some(keytao_theme::EffectiveColorScheme::Light),
         );
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let render = || {
             let mut theme = resolver.current();
             theme.panel.shadow = false;
@@ -2503,11 +2838,7 @@ mod tests {
 
     #[test]
     fn mode_hint_uses_resolved_font_and_box_fields() {
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let mut theme = ResolvedImeTheme::default();
         theme.mode_hint.shadow = false;
         let default = renderer.render_mode_hint(false, 1.0, theme.clone(), None);
@@ -2611,11 +2942,7 @@ mod tests {
         loading.prediction_loading = true;
         assert!(!AiPanelBadge::from_state(&loading).shows_tab());
 
-        let renderer = PanelRenderer::new(Arc::new(FontSet {
-            key: FontCacheKey::default(),
-            imported_loaded: true,
-            fonts: Vec::new(),
-        }));
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let mut theme = ResolvedImeTheme::default();
         theme.panel.shadow = false;
         theme.panel.orientation = PanelOrientation::Horizontal;
@@ -2794,7 +3121,15 @@ mod tests {
                     blue: foreground[2],
                     alpha: foreground[3],
                 });
-                renderer.draw_text(&mut original, text, 4.0, 30.0, foreground, 24.0);
+                renderer.draw_text(
+                    &mut original,
+                    text,
+                    4.0,
+                    30.0,
+                    foreground,
+                    24.0,
+                    FontWeight::Regular,
+                );
                 renderer.draw_text_with_caret(
                     &mut muted,
                     text,
@@ -2802,6 +3137,7 @@ mod tests {
                     30.0,
                     foreground,
                     24.0,
+                    FontWeight::Regular,
                     Some((
                         caret_index,
                         [
@@ -2816,10 +3152,11 @@ mod tests {
                 renderer.draw_text(
                     &mut mask,
                     "|",
-                    4.0 + renderer.text_width(&prefix, 24.0),
+                    4.0 + renderer.text_width(&prefix, 24.0, FontWeight::Regular),
                     30.0,
                     foreground,
                     24.0,
+                    FontWeight::Regular,
                 );
                 let mut changed = 0;
                 for ((original, muted), mask) in original
@@ -2855,7 +3192,7 @@ mod tests {
 
         for ch in ['🚫', '😀', '⚠', '♥'] {
             let (metrics, bitmap) = renderer
-                .rasterize_char(ch, 24.0)
+                .rasterize_char(ch, 24.0, FontWeight::Regular)
                 .unwrap_or_else(|| panic!("missing visible glyph for {ch}"));
             assert!(metrics.width > 0 && metrics.height > 0);
             assert!(bitmap.iter().any(|alpha| *alpha != 0));
@@ -3456,5 +3793,152 @@ mod tests {
         clear_font_cache();
         drop(renderer);
         std::fs::remove_file(&hostile_path).expect("delete hostile font after clear");
+    }
+
+    #[test]
+    fn theme_weight_selects_real_faces_lazily_and_arrows_use_regular_1_3x() {
+        clear_font_cache();
+        let fonts = load_font_with_weight(None, None, 0, FontWeight::SemiBold)
+            .expect("load default Windows fonts at SemiBold");
+        assert_eq!(fonts.loaded_weight_count(), 1);
+        let renderer = PanelRenderer::new(Arc::clone(&fonts));
+
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.font.weight = FontWeight::SemiBold;
+        let single_page = theme.candidate_panel_model(
+            CandidatePanelInput {
+                preedit: "nihk".into(),
+                candidates: vec![ThemeCandidate {
+                    text: "你好".into(),
+                    ..ThemeCandidate::default()
+                }],
+                highlighted_candidate_index: 0,
+                page: 0,
+                is_last_page: true,
+                select_keys: None,
+            },
+            &UiCapabilities::full_custom(),
+        );
+        let semi_panel = renderer.render(&single_page, 1.0, theme.clone(), 1920.0, None);
+        // No arrows or corrections: only the initial theme weight is loaded.
+        assert_eq!(fonts.loaded_weight_count(), 1);
+
+        // Regular theme weight renders thinner glyphs than SemiBold on default Windows fonts.
+        let mut regular_theme = theme.clone();
+        regular_theme.font.weight = FontWeight::Regular;
+        let regular_panel = renderer.render(&single_page, 1.0, regular_theme, 1920.0, None);
+        assert_eq!(fonts.loaded_weight_count(), 2);
+        assert_ne!(semi_panel.pixels, regular_panel.pixels);
+
+        let ink = |weight: FontWeight| -> u64 {
+            fonts
+                .rasterize_weighted('好', 28.0, weight)
+                .expect("glyph")
+                .1
+                .iter()
+                .map(|&a| u64::from(a))
+                .sum()
+        };
+        assert!(ink(FontWeight::Light) < ink(FontWeight::Regular));
+        assert!(ink(FontWeight::Regular) < ink(FontWeight::SemiBold));
+        assert_eq!(fonts.loaded_weight_count(), 3);
+
+        // Page arrows use 1.3x text size, regular weight, and button >= arrow height.
+        let mut paged_theme = theme.clone();
+        paged_theme.navigation.button_size = 10.0;
+        let paged = paged_theme.candidate_panel_model(
+            CandidatePanelInput {
+                preedit: String::new(),
+                candidates: vec![ThemeCandidate {
+                    text: "你好".into(),
+                    ..ThemeCandidate::default()
+                }],
+                highlighted_candidate_index: 0,
+                page: 1,
+                is_last_page: false,
+                select_keys: None,
+            },
+            &UiCapabilities::full_custom(),
+        );
+        let paged_panel = renderer.render(&paged, 1.0, paged_theme.clone(), 1920.0, None);
+        let prev = paged_panel.hit_areas.previous_page.expect("prev arrow");
+        let next = paged_panel.hit_areas.next_page.expect("next arrow");
+        let expected_arrow_h = renderer.line_advance(paged_theme.font.size * 1.3, FontWeight::Regular);
+        assert!(
+            prev.height >= expected_arrow_h.floor(),
+            "arrow button {} < arrow height {}",
+            prev.height,
+            expected_arrow_h
+        );
+        assert_eq!(prev.width, next.width);
+        assert_eq!(prev.height, next.height);
+        clear_font_cache();
+    }
+
+    #[test]
+    fn imported_ttc_selects_matching_weight_face_without_embolden() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let mut reg_tables = build_test_ttf_tables("KeyTaoWeightedCol", 360, 40, 220);
+        let mut bold_tables = build_test_ttf_tables("KeyTaoWeightedCol", 820, 20, 780);
+        for (tag, data) in &mut bold_tables {
+            if tag == b"OS/2" {
+                data[4..6].copy_from_slice(&700u16.to_be_bytes());
+                data[62..64].copy_from_slice(&0x0020u16.to_be_bytes());
+            }
+        }
+        // Pack both faces into a TTC.
+        let table_sets = [reg_tables.split_off(0), bold_tables];
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_offsets.push(offsets);
+        }
+        let mut ttc = Vec::with_capacity(cursor as usize);
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&1u16.to_be_bytes());
+        ttc.extend_from_slice(&0u16.to_be_bytes());
+        ttc.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &off in &dir_offsets {
+            ttc.extend_from_slice(&off.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_offsets) {
+            write_sfnt_directory(&mut ttc, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                ttc.extend_from_slice(data);
+                while ttc.len() % 4 != 0 {
+                    ttc.push(0);
+                }
+            }
+        }
+        let path = dir.path().join("weighted.ttc");
+        std::fs::write(&path, &ttc).expect("write weighted ttc");
+
+        let fonts = load_font_with_weight(
+            Some("KeyTaoWeightedCol"),
+            path.to_str(),
+            0,
+            FontWeight::Regular,
+        )
+        .expect("load weighted imported ttc");
+        let reg = fonts.rasterize_weighted('A', 24.0, FontWeight::Regular).unwrap();
+        let bold = fonts.rasterize_weighted('A', 24.0, FontWeight::SemiBold).unwrap();
+        assert!(bold.0.advance_width > reg.0.advance_width);
+        clear_font_cache();
+        drop(fonts);
+        std::fs::remove_file(&path).expect("unmapped imported ttc removable");
     }
 }

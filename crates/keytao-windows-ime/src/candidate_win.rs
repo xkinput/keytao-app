@@ -919,7 +919,18 @@ impl CandidateWindow {
         self.input_pane_rect
     }
 
+    #[cfg(test)]
     fn ensure_renderer(&mut self, family: Option<&str>, file: Option<&str>, index: u32) -> bool {
+        self.ensure_renderer_with_weight(family, file, index, keytao_theme::FontWeight::Regular)
+    }
+
+    fn ensure_renderer_with_weight(
+        &mut self,
+        family: Option<&str>,
+        file: Option<&str>,
+        index: u32,
+        weight: keytao_theme::FontWeight,
+    ) -> bool {
         if self
             .renderer
             .as_ref()
@@ -929,7 +940,8 @@ impl CandidateWindow {
         }
         // Drop the previous renderer first so an unused imported font mapping is released.
         self.renderer = None;
-        self.renderer = crate::panel::load_font(family, file, index).map(PanelRenderer::new);
+        self.renderer =
+            crate::panel::load_font_with_weight(family, file, index, weight).map(PanelRenderer::new);
         if self.renderer.is_none() {
             tracing::warn!("candidate window: no CJK font found");
         }
@@ -1143,10 +1155,11 @@ impl CandidateWindow {
         }
         let (theme, theme_signature) = current_theme();
         if !self.ensure_window(owner_hwnd, state)
-            || !self.ensure_renderer(
+            || !self.ensure_renderer_with_weight(
                 theme.font.effective_family.as_deref(),
                 theme.font.effective_file.as_deref(),
                 theme.font.effective_index,
+                theme.font.weight,
             )
         {
             return false;
@@ -1382,10 +1395,11 @@ impl CandidateWindow {
     ) {
         let theme = with_current_theme(Clone::clone);
         if !self.ensure_window(owner_hwnd, state)
-            || !self.ensure_renderer(
+            || !self.ensure_renderer_with_weight(
                 theme.font.effective_family.as_deref(),
                 theme.font.effective_file.as_deref(),
                 theme.font.effective_index,
+                theme.font.weight,
             )
         {
             return;

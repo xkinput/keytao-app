@@ -821,10 +821,11 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
         .spawn(move || {
             let result = TsfState::build_engine(private);
             with_current_theme(|theme| {
-                let _ = crate::panel::load_font(
+                let _ = crate::panel::load_font_with_weight(
                     theme.font.effective_family.as_deref(),
                     theme.font.effective_file.as_deref(),
                     theme.font.effective_index,
+                    theme.font.weight,
                 );
             });
             match &result {
@@ -903,10 +904,11 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
         .spawn(move || {
             let bundle = TsfState::build_engine(private);
             refresh_current_theme(|theme| {
-                let _ = crate::panel::load_font(
+                let _ = crate::panel::load_font_with_weight(
                     theme.font.effective_family.as_deref(),
                     theme.font.effective_file.as_deref(),
                     theme.font.effective_index,
+                    theme.font.weight,
                 );
             });
             match &bundle {
