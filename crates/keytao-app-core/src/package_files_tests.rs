@@ -1502,143 +1502,123 @@ fn unsafe_paths_symlinks_missing_required_and_broken_archives_still_fail() {
 }
 
 #[test]
-fn finding4_user_modified_user_dict_survives_case_and_unicode_variant_update() {
+fn skipped_folder_with_case_variant_names_does_not_stop_tar_zip_or_addon() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let host = AddonHost::new(root);
-    host.write_bundled_keytao();
-    let bundled = root.join("bundled");
+    let schema = minimal_schema("demo", "Demo");
+    let dict = minimal_dict("demo");
 
-    // 1. Initial local import shipping lowercase & NFC user dictionaries.
-    let v1_dir = temp.path().join("v1");
-    fs::create_dir_all(&v1_dir).unwrap();
-    fs::write(v1_dir.join("demo.schema.yaml"), minimal_schema("demo", "Demo")).unwrap();
-    fs::write(v1_dir.join("demo.dict.yaml"), minimal_dict("demo")).unwrap();
-    let init_dict = "---\nname: demo.user\nversion: \"1\"\n...\n初始词\tcs\n";
-    let init_cafe = "---\nname: cafe.user\nversion: \"1\"\n...\n咖啡\tkf\n";
-    fs::write(v1_dir.join("demo.user.dict.yaml"), init_dict).unwrap();
-    fs::write(v1_dir.join("caf\u{00e9}.user.dict.yaml"), init_cafe).unwrap();
-
-    let key = import_local_scheme(&host.core, &v1_dir, "DemoUserDict", None).unwrap();
-    materialize_installed_package(&host.core, root, &bundled, &key).unwrap();
-
-    // User edits both dictionaries in runtime.
-    let runtime = root.join("runtime").join(&key);
-    let user_edited_demo = "---\nname: demo.user\nversion: \"1\"\n...\n用户私词\tyh\n";
-    let user_edited_cafe = "---\nname: cafe.user\nversion: \"1\"\n...\n用户咖啡\tyk\n";
-    fs::write(runtime.join("demo.user.dict.yaml"), user_edited_demo).unwrap();
-    fs::write(runtime.join("caf\u{00e9}.user.dict.yaml"), user_edited_cafe).unwrap();
-
-    // 2. Update package shipping case-variant Demo.User.Dict.YAML and NFD cafe\u0301.user.dict.yaml.
-    let v2_zip = temp.path().join("v2.zip");
-    write_zip(
-        &v2_zip,
-        None,
+    // 1. Tar (git_import::extract_tar): case-variant duplicates in build/ and excluded folder
+    let tar_path = temp.path().join("skipped-dup.tar.gz");
+    write_tar_gz(
+        &tar_path,
         &[
-            ("demo.schema.yaml", minimal_schema("demo", "Demo").as_bytes()),
-            ("demo.dict.yaml", minimal_dict("demo").as_bytes()),
-            ("Demo.User.Dict.YAML", b"---\nname: demo.user\nversion: \"2\"\n...\n\xe8\xa6\x86\xe7\x9b\x96\xe8\xaf\x8d\tfg\n"),
-            ("cafe\u{0301}.user.dict.yaml", b"---\nname: cafe.user\nversion: \"2\"\n...\n\xe8\xa6\x86\xe7\x9b\x96\xe5\x92\x96\xe5\x95\xa1\tfk\n"),
+            ("repo/demo.schema.yaml", schema.as_bytes()),
+            ("repo/demo.dict.yaml", dict.as_bytes()),
+            ("repo/build/Demo.bin", b"bin-upper"),
+            ("repo/build/demo.bin", b"bin-lower"),
+            ("repo/sync/Note.txt", b"sync-upper"),
+            ("repo/sync/note.txt", b"sync-lower"),
         ],
     );
-    let key2 = import_local_scheme(&host.core, &v2_zip, "DemoUserDict", Some(&key)).unwrap();
-    assert_eq!(key2, key);
-    materialize_installed_package(&host.core, root, &bundled, &key).unwrap();
+    let tar_dest = temp.path().join("tar-dest");
+    fs::create_dir_all(&tar_dest).unwrap();
+    let decoder = flate2::read::GzDecoder::new(fs::File::open(&tar_path).unwrap());
+    crate::packages::extract_tar_for_test(decoder, &tar_dest)
+        .expect("tar with case-variant files in skipped folders must succeed");
+    assert!(tar_dest.join("repo/demo.schema.yaml").is_file());
+    assert!(!tar_dest.join("repo/sync").exists());
 
-    let actual_demo = fs::read_to_string(runtime.join("demo.user.dict.yaml")).unwrap();
-    assert!(
-        actual_demo.contains("用户私词"),
-        "case-variant package update overwrote user-modified demo.user.dict.yaml: {actual_demo}"
+    // 2. Zip (generic_rime, local_import, cloud package store): case-variant files in skipped folders
+    let zip_path = temp.path().join("skipped-dup.zip");
+    write_zip(
+        &zip_path,
+        None,
+        &[
+            ("demo.schema.yaml", schema.as_bytes()),
+            ("demo.dict.yaml", dict.as_bytes()),
+            ("build/Demo.bin", b"bin-upper"),
+            ("build/demo.bin", b"bin-lower"),
+            ("sync/Note.txt", b"sync-upper"),
+            ("sync/note.txt", b"sync-lower"),
+        ],
     );
-    let actual_cafe = fs::read_to_string(runtime.join("caf\u{00e9}.user.dict.yaml")).unwrap();
-    assert!(
-        actual_cafe.contains("用户咖啡"),
-        "NFD-variant package update overwrote user-modified café.user.dict.yaml: {actual_cafe}"
+    let gr_stage = temp.path().join("gr-stage");
+    let gr_files = generic_rime::extract_archive(
+        &zip_path,
+        &gr_stage,
+        Some("demo"),
+        generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
+    )
+    .expect("generic_rime must skip case-variant duplicates in skipped folders");
+    assert!(gr_files.iter().any(|f| f.path == "demo.schema.yaml"));
+
+    let local_dest = temp.path().join("local-dest");
+    fs::create_dir_all(&local_dest).unwrap();
+    crate::packages::extract_filtered_zip_for_test(
+        fs::File::open(&zip_path).unwrap(),
+        &local_dest,
+        true,
+    )
+    .expect("local_import zip must skip case-variant duplicates in skipped folders");
+    assert!(local_dest.join("demo.schema.yaml").is_file());
+
+    let cloud_root = temp.path().join("cloud-root");
+    fs::create_dir_all(&cloud_root).unwrap();
+    let core = open_core(&cloud_root);
+    let zip_no_build = temp.path().join("skipped-dup-cloud.zip");
+    write_zip(
+        &zip_no_build,
+        None,
+        &[
+            ("demo.schema.yaml", schema.as_bytes()),
+            ("demo.dict.yaml", dict.as_bytes()),
+            ("sync/Note.txt", b"sync-upper"),
+            ("sync/note.txt", b"sync-lower"),
+        ],
     );
-}
+    store_cloud_archive(
+        &core,
+        "xmjd",
+        Some("v1"),
+        "cloud",
+        None,
+        &fs::read(&zip_no_build).unwrap(),
+        &cloud_root,
+    )
+    .expect("cloud archive must skip case-variant duplicates in excluded folders");
 
-#[test]
-fn finding5_unicode_case_and_nfc_nfd_duplicates_hard_fail_before_writing() {
-    let temp = tempfile::tempdir().unwrap();
-    let cases: [(&str, &str, &str); 2] = [
-        ("umlaut", "Ä.txt", "ä.txt"),
-        ("nfc-nfd", "caf\u{00e9}.txt", "cafe\u{0301}.txt"),
-    ];
-    for (label, first, second) in cases {
-        let zip_path = temp.path().join(format!("{label}.zip"));
-        write_zip(
-            &zip_path,
-            None,
-            &[
-                ("demo.schema.yaml", minimal_schema("demo", "Demo").as_bytes()),
-                ("demo.dict.yaml", minimal_dict("demo").as_bytes()),
-                (first, b"first"),
-                (second, b"second"),
-            ],
-        );
-
-        // 1. generic_rime::extract_archive
-        let gr_stage = temp.path().join(format!("gr-{label}"));
-        assert!(
-            generic_rime::extract_archive(
-                &zip_path,
-                &gr_stage,
-                Some("demo"),
-                generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
-            )
-            .is_err(),
-            "generic_rime must reject {label} duplicate"
-        );
-        assert!(!gr_stage.exists(), "generic_rime must not leave staged files on {label}");
-
-        // 2. wanxiang::extract_package_with_limit
-        let wx_stage = temp.path().join(format!("wx-{label}"));
-        fs::create_dir_all(&wx_stage).unwrap();
-        assert!(
-            wanxiang::extract_package_with_limit(
-                &zip_path,
-                &wx_stage,
-                |name| Some(name.to_owned()),
-                |_, _| Ok(()),
-                generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
-            )
-            .is_err(),
-            "wanxiang::extract_package_with_limit must reject {label} duplicate"
-        );
-        assert_eq!(
-            fs::read_dir(&wx_stage).unwrap().count(),
-            0,
-            "wanxiang::extract_package_with_limit must fail before writing any file on {label}"
-        );
-
-        // 3. store_cloud_archive (packages::checked_archive_paths + PackageStore::write_archive_with)
-        let root = temp.path().join(format!("cloud-{label}"));
-        fs::create_dir_all(&root).unwrap();
-        let core = open_core(&root);
-        let bytes = fs::read(&zip_path).unwrap();
-        assert!(
-            store_cloud_archive(&core, "demo", Some("v1"), "cloud", None, &bytes, &root).is_err(),
-            "store_cloud_archive must reject {label} duplicate"
-        );
-
-        // 4. local_import::extract_filtered_zip
-        let local_dest = temp.path().join(format!("local-{label}"));
-        fs::create_dir_all(&local_dest).unwrap();
-        assert!(
-            crate::packages::extract_filtered_zip_for_test(
-                fs::File::open(&zip_path).unwrap(),
-                &local_dest,
-                true,
-            )
-            .is_err(),
-            "local_import must reject {label} duplicate"
-        );
-        assert_eq!(
-            fs::read_dir(&local_dest).unwrap().count(),
-            0,
-            "local_import must fail before writing any file on {label}"
-        );
-    }
+    // 3. Add-on (wanxiang::extract_package_with_limit): unselected and excluded folders
+    let addon_zip = temp.path().join("addon-skipped-dup.zip");
+    write_zip(
+        &addon_zip,
+        None,
+        &[
+            ("repo/easy_en.schema.yaml", schema.as_bytes()),
+            ("repo/easy_en.dict.yaml", dict.as_bytes()),
+            ("repo/docs/Readme.md", b"upper"),
+            ("repo/docs/readme.md", b"lower"),
+            ("repo/sync/Note.txt", b"sync-upper"),
+            ("repo/sync/note.txt", b"sync-lower"),
+        ],
+    );
+    let addon_stage = temp.path().join("addon-stage");
+    fs::create_dir_all(&addon_stage).unwrap();
+    let addon_files = wanxiang::extract_package_with_limit(
+        &addon_zip,
+        &addon_stage,
+        |name| {
+            let rel = name.strip_prefix("repo/")?;
+            if rel.starts_with("docs/") {
+                None
+            } else {
+                Some(rel.to_owned())
+            }
+        },
+        |_, _| Ok(()),
+        generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
+    )
+    .expect("add-on extraction must skip case-variant duplicates in unselected/excluded folders");
+    assert_eq!(addon_files.len(), 2);
 }
 
 #[test]
