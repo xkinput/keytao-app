@@ -757,6 +757,9 @@ impl ThemeResolver {
         .map(path_signature)
         .collect::<Vec<_>>();
         if let Some(user_theme_path) = self.user_theme_path.as_deref() {
+            parts.push(path_signature(&theme_store::adjustments_path(
+                user_theme_path,
+            )));
             parts.push(font_resolution::user_fonts_dir_signature(
                 &font_resolution::user_fonts_dir(user_theme_path),
             ));
@@ -895,22 +898,30 @@ pub fn resolve_candidate_panel_preview_from_paths(
     let font_size = normalize_candidate_font_size(font_size)?;
     let corner_radius = corner_radius.map(normalize_corner_radius).transpose()?;
     let background_color = normalize_background_color(background_color)?;
-    if let Some(source) = theme_store::drawn_theme_source(user_theme_path)? {
+    if let Some((raw_source, mut record)) = theme_store::drawn_theme_source_parts(user_theme_path)? {
         let current = resolve_theme_from_paths(default_theme_path, user_theme_path);
         let current_accent = current
             .ui
             .accent_color
             .or(Some(current.candidate.selected_label_color));
-        let source = theme_store::edit_source_settings(
-            source,
-            (!theme_store::matches_shortcut_color(current_accent, &accent_color))
-                .then_some(accent_color),
-            (corner_radius != current.ui.corner_radius).then_some(corner_radius),
-            (!theme_store::matches_shortcut_color(current.ui.background_color, &background_color))
-                .then_some(background_color),
-            None,
-            (font_size != current.font.size).then_some(font_size),
-        )?;
+        if !theme_store::matches_shortcut_color(current_accent, &accent_color) {
+            record.accent_color = Some(accent_color);
+        }
+        if corner_radius != current.ui.corner_radius {
+            record.corner_radius = corner_radius;
+        }
+        if background_color.is_empty() {
+            if record.background_color.is_some() {
+                record.background_color = None;
+            }
+        } else if !theme_store::matches_shortcut_color(current.ui.background_color, &background_color)
+        {
+            record.background_color = Some(background_color);
+        }
+        if (font_size - current.font.size).abs() > 1e-6 {
+            record.font_size = Some(font_size);
+        }
+        let source = theme_store::adjusted(&raw_source, &record)?;
         let scheme = match color_scheme {
             UiColorScheme::Auto => system_scheme,
             UiColorScheme::Light => EffectiveColorScheme::Light,
@@ -2842,11 +2853,14 @@ mod tests {
     #[test]
     fn mobile_theme_writer_removes_accent_when_it_is_explicitly_cleared() {
         let path = writer_test_theme_path("clear-accent");
-        fs::write(
-            &path,
-            "ui:\n  colorScheme: dark\n  accentColor: '#123456'\n",
-        )
-        .unwrap();
+        write_theme_ui_to_path(&path, UiColorScheme::Dark, Some("#123456".into())).unwrap();
+        assert_eq!(
+            theme_store::get_theme_adjustments(&path)
+                .unwrap()
+                .accent_color
+                .as_deref(),
+            Some("#123456")
+        );
 
         write_theme_ui_to_path(&path, UiColorScheme::Auto, Some(String::new())).unwrap();
 
@@ -2854,10 +2868,10 @@ mod tests {
             serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["ui"]["colorScheme"].as_str(), Some("auto"));
         assert!(written["ui"].get("accentColor").is_none());
-        let source = theme_store::read_current_theme_source(&path)
+        assert!(theme_store::get_theme_adjustments(&path)
             .unwrap()
-            .unwrap();
-        assert!(source.value()["common"].get("accentColor").is_none());
+            .accent_color
+            .is_none());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

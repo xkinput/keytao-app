@@ -718,7 +718,6 @@ fn ensure_derived_mobile_contrast(
 ///
 /// Function subtypes inherit `function`; shift inherits `character`.
 /// States only override colors, and `shiftOn` only applies to a shift action.
-#[cfg(test)]
 pub(crate) fn resolve_mobile_key_style(
     mobile: &Value,
     key: &crate::mobile_layout::MobileKey,
@@ -733,7 +732,6 @@ pub(crate) fn resolve_mobile_key_style(
 /// after the base key type (non-shift character keys whose value is one a-z or
 /// 0-9 character) and `keyIds.<value>` after the classes. `row` is the authored
 /// row on the letters layer, else None.
-#[cfg(test)]
 pub(crate) fn resolve_mobile_key_style_at(
     mobile: &Value,
     key: &crate::mobile_layout::MobileKey,
@@ -797,7 +795,6 @@ pub(crate) fn resolve_mobile_key_style_at(
     style
 }
 
-#[cfg(test)]
 fn merge_colors(style: &mut Value, source: &Value) {
     let mut colors = Map::new();
     overlay_colors(&mut colors, source);
@@ -838,7 +835,6 @@ pub(crate) fn sanitize_mobile_number(field: &str, value: f64) -> Option<f64> {
     value.is_finite().then(|| value.clamp(min, max))
 }
 
-#[cfg(test)]
 fn effective_command_type(key: &crate::mobile_layout::MobileKey, ascii_mode: bool) -> &str {
     if ascii_mode {
         if let Some(action) = &key.ascii_action {

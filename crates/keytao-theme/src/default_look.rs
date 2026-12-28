@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 
 use crate::source::{parse_theme_source_json, ThemeSource, THEME_SOURCE_VERSION};
-use crate::{mobile_theme::relative_luminance, parse_color, EffectiveColorScheme, RgbaColor, UiTheme};
+use crate::{mobile_theme::relative_luminance, parse_color, RgbaColor};
 
 pub(crate) const OLD_DEFAULT_THEME_ID: &str = "keytao.standard";
 pub const DEFAULT_ACCENT: &str = "#3B73D9";
@@ -414,16 +414,6 @@ pub(crate) fn is_any_recipe(source: &Value) -> bool {
     VARIANTS.iter().any(|variant| is_recipe(source, &recipe, variant))
 }
 
-/// Whether the shown accent is the one that this recipe brings. A picked one also stands
-/// outside the appearances.
-pub(crate) fn brings_accent(source: &Value, ui: &UiTheme) -> bool {
-    let own = |color: Option<RgbaColor>| color == parse_color(DEFAULT_ACCENT);
-    let dark = ui.effective_color_scheme == EffectiveColorScheme::Dark;
-    own(ui.accent_color)
-        && !own(source["common"]["accentColor"].as_str().and_then(parse_color))
-        && is_recipe(source, &recipe_for(source), VARIANTS[usize::from(dark)])
-}
-
 /// Recolor what still has the colors of this recipe after an accent, ground or radius edit.
 /// Fields that the user or another theme set are left alone.
 pub(crate) fn follow_controls(before: &Value, after: &mut Value) {
@@ -459,7 +449,7 @@ pub(crate) fn follow_controls(before: &Value, after: &mut Value) {
 mod tests {
     use super::*;
     use crate::source::resolve_theme_source;
-    use crate::theme_store::{edit_source_settings, tests::assert_mobile_contrast};
+    use crate::theme_store::{adjusted, tests::assert_mobile_contrast, ThemeAdjustments};
     use crate::EffectiveColorScheme::{Dark, Light};
 
     /// What the App offers (`options.dart`), then a few harder ones.
@@ -473,8 +463,16 @@ mod tests {
     ];
 
     fn edited(accent: Option<&str>, radius: Option<f32>, ground: Option<&str>) -> ThemeSource {
-        let own = |color: Option<&str>| color.map(str::to_owned);
-        edit_source_settings(source(), own(accent), radius.map(Some), own(ground), None, None).unwrap()
+        adjusted(
+            &source(),
+            &ThemeAdjustments {
+                accent_color: accent.map(str::to_owned),
+                background_color: ground.map(str::to_owned),
+                corner_radius: radius,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     #[test]
@@ -567,20 +565,27 @@ mod tests {
         let mut own = source().value;
         own["light"]["pc"]["candidate"]["foreground"] = json!("#123456FF");
         let own = parse_theme_source_json(&own.to_string()).unwrap();
-        let edit = |source, accent: &str| {
-            edit_source_settings(source, Some(accent.into()), Some(Some(4.0)), None, None, None).unwrap()
+        let edit = |source: &ThemeSource, accent: &str| {
+            adjusted(
+                source,
+                &ThemeAdjustments {
+                    accent_color: Some(accent.into()),
+                    corner_radius: Some(4.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
         };
-        let after = edit(own.clone(), "#0F9F8F");
+        let after = edit(&own, "#0F9F8F");
         let enter = "/light/mobile/keyboard/keyTypes/enter/backgroundGradient/0";
         assert_eq!(after.value.pointer(enter).unwrap(), "#0F9F8FFF");
         assert_eq!(after.value["light"]["pc"]["candidate"]["foreground"], "#123456FF");
         assert_eq!(after.value["light"]["pc"]["candidate"]["cornerRadius"], f64::from(2.77_f32));
         assert_eq!(after.value["dark"]["pc"]["candidate"]["foreground"], "#F2F5FDFF");
-        // A second edit still finds the recipe, and clearing both goes back to the start.
-        let back = edit_source_settings(
-            edit(after, "#D87A32"), Some(String::new()), Some(None), None, None, None,
-        )
-        .unwrap();
+        // A second edit on a recolored copy still finds the recipe, and an empty record keeps the original.
+        let second = edit(&after, "#D87A32");
+        assert_eq!(second.value.pointer(enter).unwrap(), "#D87A32FF");
+        let back = adjusted(&own, &ThemeAdjustments::default()).unwrap();
         for scheme in [Light, Dark] {
             let [back, own] = [&back, &own].map(|source| resolve_theme_source(source, scheme));
             assert_eq!(back.mobile, own.mobile);
@@ -589,7 +594,7 @@ mod tests {
         // Another theme that happens to share a radius keeps it.
         let other = json!({"version": 3, "meta": {"id": "my.other", "name": "Other"},
             "light": {"pc": {"candidate": {"cornerRadius": 8}}}});
-        let other = edit(parse_theme_source_json(&other.to_string()).unwrap(), "#0F9F8F");
+        let other = edit(&parse_theme_source_json(&other.to_string()).unwrap(), "#0F9F8F");
         assert_eq!(other.value["light"]["pc"]["candidate"]["cornerRadius"], 8.0);
     }
 }

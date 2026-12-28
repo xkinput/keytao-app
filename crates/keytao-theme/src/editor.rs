@@ -292,13 +292,23 @@ pub fn edit_theme_source_field(
                 &["mobile", "keyboard", "key", "fontWeight"],
                 value.clone(),
             );
-            for &extra in crate::theme_store::FONT_WEIGHT_CONTROL_PATHS {
-                if extra != ["common", "font", "weight"]
-                    && extra != ["mobile", "keyboard", "key", "fontWeight"]
-                {
-                    remove_field(&mut next[target], extra);
-                }
+            for key_type in [
+                "character",
+                "function",
+                "shift",
+                "backspace",
+                "space",
+                "enter",
+            ] {
+                remove_field(
+                    &mut next[target],
+                    &["mobile", "keyboard", "keyTypes", key_type, "fontWeight"],
+                );
             }
+            remove_field(
+                &mut next[target],
+                &["mobile", "keyboard", "keyClasses", "accent", "fontWeight"],
+            );
         }
         // A solid color picked over a gradient without a control of its own replaces it.
         let gradient = format!("{path}Gradient");
