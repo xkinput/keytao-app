@@ -1,0 +1,25 @@
+[package]
+name = "keytao-voice-helper"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+description = "Offline desktop speech recognition helper process for KeyTao"
+
+[[bin]]
+name = "keytao-voice"
+path = "src/main.rs"
+
+[dependencies]
+keytao-speech = { path = "../keytao-speech" }
+keytao-voice = { path = "../keytao-voice" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Threading",
+] }

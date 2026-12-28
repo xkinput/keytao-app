@@ -1,0 +1,777 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use keytao_speech::audio::{
+    FRAME_SAMPLES, SAMPLE_RATE, calm_open_text, contains_speech, join_segments, split_long_audio,
+};
+use keytao_speech::{
+    Error, Recognizer, STRUCTURE_ID, Session, Update, check_model, compute_fbank,
+    recommended_threads, simd_variant,
+};
+use tempfile::NamedTempFile;
+
+fn make_wav_pcm16(path: &Path) -> Vec<i16> {
+    let bytes = fs::read(path).expect("read wav");
+    assert!(bytes.len() > 44 && &bytes[0..4] == b"RIFF", "not a RIFF wav");
+    // Locate "data" chunk.
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if tag == b"data" {
+            let end = (pos + size).min(bytes.len());
+            let mut samples = Vec::with_capacity((end - pos) / 2);
+            for &chunk in bytes[pos..end].as_chunks::<2>().0 {
+                samples.push(i16::from_le_bytes(chunk));
+            }
+            return samples;
+        }
+        pos = pos.saturating_add(size + (size & 1));
+    }
+    panic!("wav missing data chunk: {}", path.display());
+}
+
+fn make_quiet_noise(seconds: f32, amp: f32) -> Vec<i16> {
+    let n = (seconds * SAMPLE_RATE as f32) as usize;
+    let mut x: u32 = 0x9E37_79B9;
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let u = ((x >> 8) as f32 / 16777216.0) * 2.0 - 1.0;
+            (u * amp * 32767.0) as i16
+        })
+        .collect()
+}
+
+fn make_keyboard_clicks(seconds: f32, interval_s: f32) -> Vec<i16> {
+    let n = (seconds * SAMPLE_RATE as f32) as usize;
+    let mut out = vec![0i16; n];
+    let step = (interval_s * SAMPLE_RATE as f32) as usize;
+    let mut pos = SAMPLE_RATE / 4;
+    while pos + 320 < n {
+        for k in 0..192 {
+            let env = (-(k as f32) / 36.0).exp();
+            let sig = ((k as f32 * 0.9).sin() * 0.6 + (k as f32 * 2.3).cos() * 0.4) * env;
+            out[pos + k] = (sig * 14000.0) as i16;
+        }
+        pos += step;
+    }
+    out
+}
+
+fn model_path_from_env() -> PathBuf {
+    let p = std::env::var("KEYTAO_SPEECH_MODEL")
+        .expect("set KEYTAO_SPEECH_MODEL to run ignored model tests");
+    PathBuf::from(p)
+}
+
+fn sample_dir_from_env() -> PathBuf {
+    if let Ok(d) = std::env::var("KEYTAO_SPEECH_SAMPLES_DIR") {
+        return PathBuf::from(d);
+    }
+    model_path_from_env()
+        .parent()
+        .expect("model parent dir")
+        .to_path_buf()
+}
+
+fn strip_punct_for_join_check(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '。' | '，' | '？' | '！' | '.' | ',' | '?' | '!' | ' '))
+        .collect()
+}
+
+#[test]
+fn fbank_matches_official_reference() {
+    let mut pcm = Vec::with_capacity(8000);
+    for i in 0..8000 {
+        let s = (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 16000.0).sin()
+            + 4000.0 * (2.0 * std::f64::consts::PI * 1320.0 * i as f64 / 16000.0).sin())
+            as i16;
+        pcm.push(s);
+    }
+    let (frames, fb) = compute_fbank(&pcm).expect("compute_fbank");
+    assert_eq!(frames, 8);
+    assert_eq!(fb.len(), 4480);
+
+    // Reference numbers captured once from official QwenAudio/SenseVoice funasr-sensevoice.cpp.
+    let expected: &[(usize, f32)] = &[
+        (0, 11.461_09),
+        (10, 11.421_31),
+        (40, 14.059_615),
+        (79, 12.559_945),
+        (80, 11.461_09),
+        (280, 14.059_615),
+        (559, 10.786_59),
+        (1692, 19.722_095),
+        (4479, 12.559_945),
+    ];
+    for &(idx, want) in expected {
+        let diff = (fb[idx] - want).abs();
+        assert!(
+            diff < 1e-4,
+            "fbank[{idx}] mismatch: got {}, want {} (diff {diff})",
+            fb[idx],
+            want
+        );
+    }
+    let sum: f64 = fb.iter().map(|&v| f64::from(v)).sum();
+    assert!(
+        (sum - 60252.591597557).abs() < 1e-2,
+        "fbank sum mismatch: got {sum}"
+    );
+
+    // Audio shorter than one 25 ms window (400 samples) yields 0 frames without error.
+    let (f0, v0) = compute_fbank(&[0i16; 399]).expect("short fbank");
+    assert_eq!(f0, 0);
+    assert!(v0.is_empty());
+}
+
+#[test]
+fn check_model_rejects_empty_cut_damaged_and_foreign_files() {
+    // 1. Empty file
+    let f = NamedTempFile::new().unwrap();
+    assert!(matches!(check_model(f.path()), Err(Error::InvalidModel(_))));
+
+    // 2. Garbage / non-GGUF
+    let mut f = NamedTempFile::new().unwrap();
+    f.write_all(b"not a gguf model file at all 1234567890").unwrap();
+    assert!(matches!(check_model(f.path()), Err(Error::InvalidModel(_))));
+
+    // 3. Wrong GGUF version (v2)
+    let mut f = NamedTempFile::new().unwrap();
+    f.write_all(b"GGUF").unwrap();
+    f.write_all(&2u32.to_le_bytes()).unwrap();
+    f.write_all(&1u64.to_le_bytes()).unwrap();
+    f.write_all(&0u64.to_le_bytes()).unwrap();
+    assert!(matches!(check_model(f.path()), Err(Error::InvalidModel(_))));
+
+    // 4. Corrupted huge tensor count / KV count (must not OOM or crash)
+    let mut f = NamedTempFile::new().unwrap();
+    f.write_all(b"GGUF").unwrap();
+    f.write_all(&3u32.to_le_bytes()).unwrap();
+    f.write_all(&u64::MAX.to_le_bytes()).unwrap();
+    f.write_all(&u64::MAX.to_le_bytes()).unwrap();
+    assert!(matches!(check_model(f.path()), Err(Error::InvalidModel(_))));
+
+    // 5. Foreign architecture GGUF (e.g. "llama")
+    let mut f = NamedTempFile::new().unwrap();
+    f.write_all(b"GGUF").unwrap();
+    f.write_all(&3u32.to_le_bytes()).unwrap();
+    f.write_all(&1u64.to_le_bytes()).unwrap(); // n_tensors
+    f.write_all(&1u64.to_le_bytes()).unwrap(); // n_kv
+    let key = b"general.architecture";
+    f.write_all(&(key.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(key).unwrap();
+    f.write_all(&8u32.to_le_bytes()).unwrap(); // string
+    let val = b"llama";
+    f.write_all(&(val.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(val).unwrap();
+    assert!(matches!(
+        check_model(f.path()),
+        Err(Error::UnsupportedStructure(ref s)) if s == "llama"
+    ));
+
+    // 6. Truncated mid-string header
+    let mut f = NamedTempFile::new().unwrap();
+    f.write_all(b"GGUF").unwrap();
+    f.write_all(&3u32.to_le_bytes()).unwrap();
+    f.write_all(&1u64.to_le_bytes()).unwrap();
+    f.write_all(&1u64.to_le_bytes()).unwrap();
+    f.write_all(&100u64.to_le_bytes()).unwrap();
+    f.write_all(b"short").unwrap();
+    assert!(matches!(check_model(f.path()), Err(Error::InvalidModel(_))));
+
+    // 7. Missing file -> Io error
+    assert!(matches!(
+        check_model(Path::new("/nonexistent/keytao-missing-model.gguf")),
+        Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn split_long_audio_cuts_at_quietest_point_between_20s_and_30s() {
+    // 38 s loud tone with a 0.4 s quiet gap centered at 24.5 s.
+    let total = SAMPLE_RATE * 38;
+    let mut pcm = vec![12_000i16; total];
+    let gap_start = SAMPLE_RATE * 24 + SAMPLE_RATE * 3 / 10; // 24.3 s
+    let gap_end = SAMPLE_RATE * 24 + SAMPLE_RATE * 7 / 10; // 24.7 s
+    for s in &mut pcm[gap_start..gap_end] {
+        *s = 0;
+    }
+    let chunks = split_long_audio(&pcm);
+    assert_eq!(chunks.len(), 2);
+    let cut = chunks[0].len();
+    assert!(
+        cut >= gap_start && cut <= gap_end,
+        "expected cut inside 24.3..24.7 s ({gap_start}..{gap_end}), got {cut}"
+    );
+    assert_eq!(chunks[0].len() + chunks[1].len(), total);
+}
+
+#[test]
+fn silence_noise_and_clicks_rejected_by_speech_gate() {
+    assert!(!contains_speech(&[]));
+    assert!(!contains_speech(&[10_000i16; 1000])); // < 0.3 s
+    assert!(!contains_speech(&vec![0i16; SAMPLE_RATE * 2]));
+    assert!(!contains_speech(&make_quiet_noise(3.0, 0.004)));
+    assert!(!contains_speech(&make_keyboard_clicks(3.0, 0.4)));
+
+    // Sustained speech-like tone passes.
+    let tone: Vec<i16> = (0..SAMPLE_RATE)
+        .map(|i| (6000.0 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16000.0).sin()) as i16)
+        .collect();
+    assert!(contains_speech(&tone));
+}
+
+#[test]
+fn calm_open_and_join_helpers() {
+    assert_eq!(calm_open_text("你好世界。"), "你好世界");
+    assert_eq!(calm_open_text("怎么了？！"), "怎么了");
+    assert_eq!(calm_open_text("等等，"), "等等");
+    assert_eq!(join_segments("你好。", "世界。"), "你好。世界。");
+    assert_eq!(join_segments("Hello", "world"), "Hello world");
+    assert_eq!(join_segments("Hello.", "World"), "Hello. World");
+    assert!((1..=4).contains(&recommended_threads()));
+    assert!(!simd_variant().is_empty());
+}
+
+// =========================================================================
+// Model-backed integration tests (ignored by default; pass KEYTAO_SPEECH_MODEL)
+// =========================================================================
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_check_header_valid_and_truncated() {
+    let model = model_path_from_env();
+    let info = check_model(&model).expect("valid model");
+    assert_eq!(info.structure_id, STRUCTURE_ID);
+    assert_eq!(info.vocab_size, 25055);
+    assert_eq!(info.num_blocks, 50);
+    assert_eq!(info.tp_blocks, 20);
+    assert_eq!(info.tensor_count, 919);
+
+    // Truncated copy (only first 512 KB, header intact but tensor payload missing) must fail.
+    let mut trunc = NamedTempFile::new().unwrap();
+    let mut src = File::open(&model).unwrap();
+    let mut buf = vec![0u8; 512 * 1024];
+    std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+    trunc.write_all(&buf).unwrap();
+    assert!(
+        matches!(check_model(trunc.path()), Err(Error::InvalidModel(_))),
+        "truncated model must be rejected"
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_four_samples_exact_ids_and_text() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let mut rec = Recognizer::open(&model).expect("open recognizer");
+    let cancel = AtomicBool::new(false);
+
+    let cases: &[(&str, &[i32], &str)] = &[
+        (
+            "zh.wav",
+            &[
+                24884, 25004, 24993, 25016, 12227, 19359, 13161, 18926, 13153, 9931, 9699, 14487,
+                16535, 9932, 10686, 9695, 14487, 9729,
+            ],
+            "开饭时间早上9点至下午5点。",
+        ),
+        (
+            "en.wav",
+            &[
+                24885, 25004, 24993, 25016, 68, 3045, 3862, 4871, 2687, 664, 17, 3, 1701, 6, 2071,
+                92, 20, 124, 9695, 9690, 2257, 7, 1065, 9688,
+            ],
+            "The tribal chieftain called for the boy and presented him with 50 pieces of code.",
+        ),
+        (
+            "yue.wav",
+            &[
+                24888, 25004, 24993, 25016, 10880, 10482, 9957, 11767, 18387, 17282, 18191, 10995,
+                10533, 24879, 12624, 12504, 17629, 11146, 12519, 12388, 9729,
+            ],
+            "呢几个字都表达唔到，我想讲嘅意思。",
+        ),
+        (
+            "ko.wav",
+            &[
+                24896, 25004, 24993, 25016, 20199, 20288, 20084, 21814, 22157, 20372, 20089, 21845,
+                20478, 20073, 20222, 20137, 9688,
+            ],
+            "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+        ),
+    ];
+
+    for &(file, want_ids, want_text) in cases {
+        let pcm = make_wav_pcm16(&samples_dir.join(file));
+        let ids = rec.transcribe_chunk_ids(&pcm, &cancel).expect("ids");
+        assert_eq!(ids, want_ids, "IDs mismatch for {file}");
+        let text = rec.transcribe(&pcm, &cancel).expect("text");
+        assert_eq!(text, want_text, "text mismatch for {file}");
+    }
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_short_silence_noise_and_clicks_give_empty_text() {
+    let model = model_path_from_env();
+    let mut rec = Recognizer::open(&model).expect("open");
+    let cancel = AtomicBool::new(false);
+
+    assert_eq!(rec.transcribe(&[], &cancel).unwrap(), "");
+    assert_eq!(rec.transcribe(&[1000i16; 4799], &cancel).unwrap(), "");
+    assert_eq!(rec.transcribe(&vec![0i16; SAMPLE_RATE * 3], &cancel).unwrap(), "");
+    assert_eq!(
+        rec.transcribe(&make_quiet_noise(3.0, 0.004), &cancel).unwrap(),
+        ""
+    );
+    assert_eq!(
+        rec.transcribe(&make_keyboard_clicks(3.0, 0.4), &cancel).unwrap(),
+        ""
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_cancel_stops_within_100ms() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    // Build a ~22 s clip so inference runs long enough to cancel mid-graph.
+    let mut long_clip = Vec::with_capacity(SAMPLE_RATE * 24);
+    for _ in 0..4 {
+        long_clip.extend_from_slice(&zh);
+    }
+
+    let mut rec = Recognizer::open_with_threads(&model, 1).expect("open 1t");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_t = Arc::clone(&cancel);
+
+    let handle = thread::spawn(move || rec.transcribe(&long_clip, &cancel_t));
+    thread::sleep(Duration::from_millis(40));
+    let t_cancel = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+    let res = handle.join().unwrap();
+    let elapsed = t_cancel.elapsed();
+    assert!(matches!(res, Err(Error::Cancelled)), "expected Cancelled, got {res:?}");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "cancel took {:?}, expected < 100 ms",
+        elapsed
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_long_audio_over_30s_cuts_and_joins() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let en = make_wav_pcm16(&samples_dir.join("en.wav"));
+    let pause = vec![0i16; SAMPLE_RATE]; // 1 s
+
+    // 4 x zh (~22.5 s) + 1 s pause + en (~7.2 s) + 1 s pause + zh (~5.6 s) => ~37.3 s (> 30 s)
+    let mut clip = Vec::new();
+    for _ in 0..4 {
+        clip.extend_from_slice(&zh);
+    }
+    clip.extend_from_slice(&pause);
+    clip.extend_from_slice(&en);
+    clip.extend_from_slice(&pause);
+    clip.extend_from_slice(&zh);
+    assert!(clip.len() > SAMPLE_RATE * 30);
+
+    let mut rec = Recognizer::open(&model).expect("open");
+    let cancel = AtomicBool::new(false);
+    let text = rec.transcribe(&clip, &cancel).expect("transcribe >30s");
+    // All 5 zh repetitions and the en clip must survive across the 20..30 s cut.
+    let zh_matches = text.matches("9点至下午5点").count();
+    assert_eq!(
+        zh_matches, 5,
+        "expected 5 zh segments across >30s cut, got {zh_matches} in: {text}"
+    );
+    assert!(
+        text.contains("The tribal chieftain called for the boy and presented him with 50 pieces"),
+        "missing en in: {text}"
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_file_deleted_and_truncated_while_open() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let cancel = AtomicBool::new(false);
+
+    // 1. Deleted (unlinked) while open: Unix keeps the inode alive -> second run succeeds.
+    let dir = tempfile::tempdir().unwrap();
+    let copy1 = dir.path().join("model_del.gguf");
+    fs::hard_link(&model, &copy1).or_else(|_| fs::copy(&model, &copy1).map(|_| ())).unwrap();
+    let mut rec = Recognizer::open(&copy1).expect("open copy1");
+    assert_eq!(rec.transcribe(&zh, &cancel).unwrap(), "开饭时间早上9点至下午5点。");
+    fs::remove_file(&copy1).unwrap();
+    assert_eq!(
+        rec.transcribe(&zh, &cancel).unwrap(),
+        "开饭时间早上9点至下午5点。",
+        "second run after unlink must succeed without crashing"
+    );
+    drop(rec);
+
+    // 2. Truncated in place while open: detected before touching mmap -> clean Error, no SIGBUS.
+    let copy2 = dir.path().join("model_trunc.gguf");
+    fs::copy(&model, &copy2).unwrap();
+    let mut rec2 = Recognizer::open(&copy2).expect("open copy2");
+    assert_eq!(rec2.transcribe(&zh, &cancel).unwrap(), "开饭时间早上9点至下午5点。");
+    let f = fs::OpenOptions::new().write(true).open(&copy2).unwrap();
+    f.set_len(1024).unwrap();
+    drop(f);
+    let err = rec2.transcribe(&zh, &cancel);
+    assert!(
+        matches!(err, Err(Error::ModelFileChanged(_))),
+        "expected ModelFileChanged on in-place truncation, got {err:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_session_joined_samples_fast_and_realtime() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let en = make_wav_pcm16(&samples_dir.join("en.wav"));
+    let yue = make_wav_pcm16(&samples_dir.join("yue.wav"));
+    let ko = make_wav_pcm16(&samples_dir.join("ko.wav"));
+
+    let mut rec = Recognizer::open(&model).expect("open");
+
+    // Capture the single-sample texts produced by Session itself (with 200 ms pre-roll)
+    // so the joined test checks exact equality with zero loss and zero doubling across cuts.
+    let mut single_texts = Vec::new();
+    for sample in [&zh, &en, &yue, &ko] {
+        let mut s = Session::new(rec);
+        for chunk in sample.chunks(FRAME_SAMPLES) {
+            s.push(chunk);
+        }
+        let t = s.finish().expect("single session finish");
+        rec = s.into_recognizer();
+        single_texts.push(t);
+    }
+    let expected_joined = strip_punct_for_join_check(&single_texts.join(""));
+
+    for pause_ms in [200usize, 500, 1000] {
+        let pause = vec![0i16; SAMPLE_RATE * pause_ms / 1000];
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&zh);
+        combined.extend_from_slice(&pause);
+        combined.extend_from_slice(&en);
+        combined.extend_from_slice(&pause);
+        combined.extend_from_slice(&yue);
+        combined.extend_from_slice(&pause);
+        combined.extend_from_slice(&ko);
+
+        // Fast-as-possible push in 20 ms chunks
+        let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+        let updates_cb = Arc::clone(&updates);
+        let mut sess = Session::with_callback(rec, move |u| {
+            updates_cb.lock().unwrap().push(u);
+        });
+        for chunk in combined.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let text = sess.finish().expect("session finish fast");
+        rec = sess.into_recognizer();
+
+        let norm = strip_punct_for_join_check(&text);
+        assert_eq!(
+            norm, expected_joined,
+            "fast push mismatch for pause {pause_ms} ms: got '{text}'"
+        );
+        // Verify calm open rule on all updates.
+        let hist = updates.lock().unwrap();
+        assert!(!hist.is_empty());
+        for u in hist.iter() {
+            assert!(
+                !u.open.ends_with(['。', '，', '？', '！']),
+                "open must omit closing CJK punct: {:?}",
+                u.open
+            );
+        }
+    }
+
+    // Real-time push (20 ms chunks every 20 ms) with 1.0 s pause between zh and en.
+    let pause1s = vec![0i16; SAMPLE_RATE];
+    let mut rt_audio = Vec::new();
+    rt_audio.extend_from_slice(&zh);
+    rt_audio.extend_from_slice(&pause1s);
+    rt_audio.extend_from_slice(&en);
+
+    let rt_updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+    let rt_cb = Arc::clone(&rt_updates);
+    let mut sess = Session::with_callback(rec, move |u| {
+        rt_cb.lock().unwrap().push(u);
+    });
+    for chunk in rt_audio.chunks(FRAME_SAMPLES) {
+        sess.push(chunk);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let rt_text = sess.finish().expect("realtime finish");
+    let _rec = sess.into_recognizer();
+
+    let want_rt = strip_punct_for_join_check(&format!("{}{}", single_texts[0], single_texts[1]));
+    assert_eq!(
+        strip_punct_for_join_check(&rt_text),
+        want_rt,
+        "realtime push mismatch: got '{rt_text}'"
+    );
+    let hist = rt_updates.lock().unwrap();
+    assert!(
+        hist.iter().any(|u| !u.open.is_empty()),
+        "expected live non-empty `open` updates while speaking"
+    );
+    // Verify non-empty `open` is never replaced by empty while `fixed` has not changed (until finish).
+    for w in hist.windows(2) {
+        if w[0].fixed == w[1].fixed && !w[0].open.is_empty() && w[1].open.is_empty() {
+            // Only allowed on the final flush when open moves to fixed (which changes fixed unless empty).
+            panic!("open regressed from {:?} to empty without cut", w[0].open);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_session_amendment2_heard_and_silence_ms() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let mut rec = Recognizer::open(&model).expect("open");
+
+    // 1. Only quiet noise -> heard stays false, silence_ms reaches 6000, updates emitted every <=200ms, text empty.
+    let noise = make_quiet_noise(6.2, 0.004);
+    let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+    let u_cb = Arc::clone(&updates);
+    let mut sess = Session::with_callback(rec, move |u| u_cb.lock().unwrap().push(u));
+    for chunk in noise.chunks(FRAME_SAMPLES) {
+        sess.push(chunk);
+    }
+    let text = sess.finish().unwrap();
+    rec = sess.into_recognizer();
+    assert_eq!(text, "");
+    let hist = updates.lock().unwrap();
+    assert!(hist.len() >= 25, "expected periodic updates every 200 ms, got {}", hist.len());
+    assert!(hist.iter().all(|u| !u.heard), "noise must never set heard");
+    assert!(hist.last().unwrap().silence_ms >= 6000);
+
+    // 2. Speech followed by silence / quiet noise / key clicks -> silence_ms reaches 2000 within 2.0..=2.4 s of tail sound.
+    // Trim zh.wav's built-in 500 ms trailing silence so speech stops right at the end of `zh_speech`.
+    let zh_speech = &zh[..SAMPLE_RATE * 5 + SAMPLE_RATE / 10]; // up to 5.10 s (last active = 5.08 s)
+    for (label, tail) in [
+        ("silence", vec![0i16; SAMPLE_RATE * 3]),
+        ("quiet_noise", make_quiet_noise(3.0, 0.004)),
+        ("key_clicks", make_keyboard_clicks(3.0, 0.4)),
+    ] {
+        let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+        let u_cb = Arc::clone(&updates);
+        let mut sess = Session::with_callback(rec, move |u| u_cb.lock().unwrap().push(u));
+        for chunk in zh_speech.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        // Let the worker finish ingesting speech before feeding tail audio in real-time 20 ms chunks.
+        thread::sleep(Duration::from_millis(250));
+        let mut reached_at_ms = None;
+        for (i, chunk) in tail.chunks(FRAME_SAMPLES).enumerate() {
+            sess.push(chunk);
+            thread::sleep(Duration::from_millis(20));
+            if reached_at_ms.is_none()
+                && let Some(last) = updates.lock().unwrap().last()
+                && last.heard
+                && last.silence_ms >= 2000
+            {
+                reached_at_ms = Some((i + 1) * 20);
+            }
+        }
+        let text = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        assert!(
+            text.contains("早上9点至下午5点"),
+            "{label}: unexpected text '{text}'"
+        );
+        let hist = updates.lock().unwrap();
+        assert!(hist.iter().any(|u| u.heard), "{label}: heard must be true");
+        let at = reached_at_ms.unwrap_or(0);
+        assert!(
+            (2000..=2400).contains(&at),
+            "{label}: silence_ms crossed 2000 at {at} ms (want 2000..=2400)"
+        );
+    }
+
+    // 3. Normal 0.8 s pause inside a sentence does not come near 2000 ms and resets when speech resumes.
+    let pause800 = vec![0i16; SAMPLE_RATE * 8 / 10];
+    let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+    let u_cb = Arc::clone(&updates);
+    let mut sess = Session::with_callback(rec, move |u| u_cb.lock().unwrap().push(u));
+    let zh_body = &zh[SAMPLE_RATE * 7 / 10..SAMPLE_RATE * 5 + SAMPLE_RATE / 10]; // active speech only
+    for slice in [zh_body, &pause800[..], zh_body] {
+        for chunk in slice.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+    }
+    let _ = sess.finish().unwrap();
+    let _rec = sess.into_recognizer();
+    let hist = updates.lock().unwrap();
+    let max_sil = hist.iter().filter(|u| u.heard).map(|u| u.silence_ms).max().unwrap_or(0);
+    assert!(
+        max_sil < 1400,
+        "0.8 s mid-sentence pause should stay well below 2000 ms, got {max_sil} ms"
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_session_cancel_under_100ms() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let rec = Recognizer::open_with_threads(&model, 1).expect("open 1t");
+
+    let sess = Session::new(rec);
+    // Push ~11 s of speech quickly so worker is busy running inference.
+    sess.push(&zh);
+    sess.push(&zh);
+    thread::sleep(Duration::from_millis(40));
+
+    let t0 = Instant::now();
+    sess.cancel();
+    let _rec = sess.into_recognizer();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "session cancel took {:?}, expected < 100 ms",
+        elapsed
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_amendment3_damaged_real_model_variants() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let model = model_path_from_env();
+    let full_size = fs::metadata(&model).unwrap().len();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Helper: assert both check_model and Recognizer::open return Err without aborting.
+    let assert_rejected = |label: &str, p: &Path| {
+        let r1 = check_model(p);
+        assert!(r1.is_err(), "{label}: check_model must fail, got {r1:?}");
+        let r2 = Recognizer::open(p);
+        assert!(r2.is_err(), "{label}: Recognizer::open must fail");
+    };
+
+    // Read only the header + a small prefix (422,272 bytes) for fast header-mutation copies,
+    // and use full copies for tail-truncation tests.
+    let header_len: usize = 422_250;
+    let mut header_bytes = vec![0u8; header_len];
+    {
+        let mut f = File::open(&model).unwrap();
+        f.read_exact(&mut header_bytes).unwrap();
+    }
+
+    // 1. Cut right after header (422,250 bytes)
+    let cut_hdr = dir.path().join("cut_after_header.gguf");
+    fs::write(&cut_hdr, &header_bytes).unwrap();
+    assert_rejected("cut after header (422250 B)", &cut_hdr);
+
+    // 2. Cut one byte short of the end
+    let cut_end = dir.path().join("cut_one_byte_short.gguf");
+    fs::copy(&model, &cut_end).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&cut_end)
+        .unwrap()
+        .set_len(full_size - 1)
+        .unwrap();
+    assert_rejected("cut 1 byte short of end", &cut_end);
+
+    // 3. Offset of `embed.weight` changed to 999999999
+    let bad_embed_off = dir.path().join("bad_embed_offset.gguf");
+    fs::copy(&model, &bad_embed_off).unwrap();
+    {
+        let needle = b"embed.weight";
+        let pos = header_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("embed.weight in header");
+        // Layout in GGUF tensor info after name bytes: ndims(u32) + dims(2*u64) + ggml_type(u32) + rel_offset(u64)
+        let off_pos = pos + needle.len() + 4 + 16 + 4;
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bad_embed_off)
+            .unwrap();
+        f.seek(SeekFrom::Start(off_pos as u64)).unwrap();
+        f.write_all(&999_999_999u64.to_le_bytes()).unwrap();
+    }
+    assert_rejected("embed.weight offset=999999999", &bad_embed_off);
+
+    // 4. `sv.output_size` stored as INT32 (5) instead of UINT32 (4), value unchanged
+    let bad_out_type = dir.path().join("sv_output_size_int32.gguf");
+    fs::copy(&model, &bad_out_type).unwrap();
+    {
+        let needle = b"sv.output_size";
+        let pos = header_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("sv.output_size in header");
+        let type_pos = pos + needle.len();
+        assert_eq!(
+            u32::from_le_bytes(header_bytes[type_pos..type_pos + 4].try_into().unwrap()),
+            4
+        );
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bad_out_type)
+            .unwrap();
+        f.seek(SeekFrom::Start(type_pos as u64)).unwrap();
+        f.write_all(&5u32.to_le_bytes()).unwrap();
+    }
+    assert_rejected("sv.output_size as INT32", &bad_out_type);
+
+    // Helper: inject an extra u32 KV entry right after the 24-byte GGUF preamble and increment n_kv.
+    let write_with_injected_u32_kv = |out_path: &Path, key: &str, val: u32| {
+        let mut f = File::create(out_path).unwrap();
+        let mut preamble = header_bytes[..24].to_vec();
+        let old_nkv = u64::from_le_bytes(preamble[16..24].try_into().unwrap());
+        preamble[16..24].copy_from_slice(&(old_nkv + 1).to_le_bytes());
+        f.write_all(&preamble).unwrap();
+        f.write_all(&(key.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(key.as_bytes()).unwrap();
+        f.write_all(&4u32.to_le_bytes()).unwrap(); // UINT32
+        f.write_all(&val.to_le_bytes()).unwrap();
+        // Copy remainder of original file (sufficient to parse all KV & tensor table).
+        f.write_all(&header_bytes[24..]).unwrap();
+        // Pad to full_size so rejection is strictly due to the KV anomaly, not truncation.
+        f.set_len(full_size + 4096).unwrap();
+    };
+
+    // 5. `sv.blank_id` twice
+    let dup_blank = dir.path().join("dup_blank_id.gguf");
+    write_with_injected_u32_kv(&dup_blank, "sv.blank_id", 0);
+    assert_rejected("duplicate sv.blank_id", &dup_blank);
+
+    // 6. `general.alignment` = 3
+    let bad_align = dir.path().join("bad_alignment_3.gguf");
+    write_with_injected_u32_kv(&bad_align, "general.alignment", 3);
+    assert_rejected("general.alignment = 3", &bad_align);
+}

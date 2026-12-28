@@ -1,0 +1,8 @@
+Upstream: https://github.com/QwenAudio/SenseVoice
+Path: runtime/llama.cpp/funasr-sensevoice/funasr-sensevoice.cpp
+Commit: 168041843dc038c1a3f6931b56b75e744cec7579
+License: MIT (see LICENSE in this directory)
+
+keytao_sensevoice.cpp is our library wrapper derived from funasr-sensevoice.cpp
+(features, SAN-M encoder, CTC decode) with zero-copy mmap tensor binding,
+reusable graph/working memory, cancellation, and error returns instead of exit/abort.

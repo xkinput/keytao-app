@@ -1,0 +1,1082 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, ChildStdout, ExitStatus};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::process::SpawnedChild;
+use crate::protocol::{
+    ClientMessage, ErrorCode, HelperMessage, encode_client_frame, join_text, read_helper_frame,
+};
+
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+const LISTENING_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const CONVERTING_TIMEOUT: Duration = Duration::from_secs(15);
+const ERROR_HIDE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Maximum samples packed into a single `audio` frame (16 kHz * 1 s = 32 KiB, well under 1 MiB).
+const AUDIO_CHUNK_SAMPLES: usize = 16_000;
+/// Bounded queue depth for non-blocking `stdin` writes.
+const WRITER_QUEUE_CAP: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Hidden,
+    Listening,
+    Converting,
+    NoPermission,
+    NoMicrophone,
+    NoModel,
+    Failed,
+}
+
+impl Phase {
+    pub fn is_error(self) -> bool {
+        matches!(
+            self,
+            Self::NoPermission | Self::NoMicrophone | Self::NoModel | Self::Failed
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    pub epoch: u64,
+    pub dictation: u64,
+    pub phase: Phase,
+    pub text: String,
+    pub level: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub mic: bool,
+}
+
+#[derive(Debug, Clone)]
+enum InternalStage {
+    Idle,
+    Starting {
+        id: u64,
+        model: String,
+        started_at: Instant,
+        reused_child: bool,
+        retried_once: bool,
+    },
+    Listening {
+        id: u64,
+        last_frame_at: Instant,
+    },
+    Converting {
+        id: u64,
+        converting_since: Instant,
+    },
+    Error {
+        since: Instant,
+    },
+}
+
+struct SharedState {
+    epoch: u64,
+    dictation: u64,
+    phase: Phase,
+    text: String,
+    level: f32,
+    stage: InternalStage,
+    completed_text: Option<String>,
+    active_child_gen: Option<u64>,
+    active_child_pid: Option<u32>,
+    shutting_down: bool,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            dictation: 0,
+            phase: Phase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            stage: InternalStage::Idle,
+            completed_text: None,
+            active_child_gen: None,
+            active_child_pid: None,
+            shutting_down: false,
+        }
+    }
+
+    fn snapshot(&self) -> View {
+        View {
+            epoch: self.epoch,
+            dictation: self.dictation,
+            phase: self.phase,
+            text: self.text.clone(),
+            level: self.level,
+        }
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.epoch += 1;
+        }
+    }
+
+    fn set_error(&mut self, phase: Phase, now: Instant) {
+        debug_assert!(phase.is_error());
+        self.text.clear();
+        self.level = 0.0;
+        self.stage = InternalStage::Error { since: now };
+        self.set_phase(phase);
+    }
+
+    fn set_hidden_idle(&mut self) {
+        let was_starting = matches!(self.stage, InternalStage::Starting { .. });
+        self.text.clear();
+        self.level = 0.0;
+        self.stage = InternalStage::Idle;
+        if self.phase != Phase::Hidden || was_starting {
+            self.phase = Phase::Hidden;
+            self.epoch += 1;
+        }
+    }
+
+    fn advance_timeouts(&mut self, now: Instant) -> Option<u64> {
+        match &self.stage {
+            InternalStage::Starting { started_at, .. } => {
+                if now.saturating_duration_since(*started_at) >= START_TIMEOUT {
+                    let kill_gen = self.active_child_gen;
+                    self.set_error(Phase::Failed, now);
+                    return kill_gen;
+                }
+            }
+            InternalStage::Listening { last_frame_at, .. } => {
+                if now.saturating_duration_since(*last_frame_at) >= LISTENING_FRAME_TIMEOUT {
+                    let kill_gen = self.active_child_gen;
+                    self.set_error(Phase::Failed, now);
+                    return kill_gen;
+                }
+            }
+            InternalStage::Converting {
+                converting_since, ..
+            } => {
+                if now.saturating_duration_since(*converting_since) >= CONVERTING_TIMEOUT {
+                    let kill_gen = self.active_child_gen;
+                    self.set_error(Phase::Failed, now);
+                    return kill_gen;
+                }
+            }
+            InternalStage::Error { since } => {
+                if now.saturating_duration_since(*since) >= ERROR_HIDE_TIMEOUT {
+                    self.set_hidden_idle();
+                }
+            }
+            InternalStage::Idle => {}
+        }
+        None
+    }
+
+    fn on_helper_message(&mut self, child_gen: u64, msg: HelperMessage, now: Instant) {
+        if self.shutting_down || self.active_child_gen != Some(child_gen) {
+            return;
+        }
+        let msg_id = msg.id();
+        if msg_id != self.dictation {
+            // Older (or mismatched) dictation id: throw away silently.
+            return;
+        }
+
+        match msg {
+            HelperMessage::Ready { id } => {
+                if matches!(self.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
+                    self.stage = InternalStage::Listening {
+                        id,
+                        last_frame_at: now,
+                    };
+                    self.set_phase(Phase::Listening);
+                }
+            }
+            HelperMessage::Update {
+                id,
+                fixed,
+                open,
+                level,
+                heard: _,
+            } => {
+                if let InternalStage::Listening {
+                    id: lid,
+                    last_frame_at,
+                } = &mut self.stage
+                    && *lid == id
+                {
+                    *last_frame_at = now;
+                    self.text = join_text(&fixed, &open);
+                    self.level = if level.is_finite() {
+                        level.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            HelperMessage::Converting { id, text } => match self.stage {
+                InternalStage::Listening { id: lid, .. } if lid == id => {
+                    if !text.is_empty() {
+                        self.text = text;
+                    }
+                    self.level = 0.0;
+                    self.stage = InternalStage::Converting {
+                        id,
+                        converting_since: now,
+                    };
+                    self.set_phase(Phase::Converting);
+                }
+                InternalStage::Converting { id: cid, .. } if cid == id => {
+                    if !text.is_empty() {
+                        self.text = text;
+                    }
+                    self.level = 0.0;
+                }
+                _ => {}
+            },
+            HelperMessage::Done { id, text } => {
+                let valid_stage = matches!(
+                    self.stage,
+                    InternalStage::Listening { id: aid, .. }
+                        | InternalStage::Converting { id: aid, .. }
+                        if aid == id
+                );
+                if valid_stage {
+                    if !text.is_empty() {
+                        self.completed_text = Some(text);
+                    }
+                    self.set_hidden_idle();
+                }
+            }
+            HelperMessage::Error { id, code } => {
+                let valid_stage = matches!(
+                    self.stage,
+                    InternalStage::Starting { id: aid, .. }
+                        | InternalStage::Listening { id: aid, .. }
+                        | InternalStage::Converting { id: aid, .. }
+                        if aid == id
+                );
+                if valid_stage {
+                    let phase = match code {
+                        ErrorCode::NoModel => Phase::NoModel,
+                        ErrorCode::NoMicrophone => Phase::NoMicrophone,
+                        ErrorCode::NoPermission => Phase::NoPermission,
+                        ErrorCode::Failed => Phase::Failed,
+                    };
+                    self.set_error(phase, now);
+                }
+            }
+        }
+    }
+
+    /// Returns `Some((id, model))` if we should transparently retry `Start` on a fresh helper
+    /// (reused helper exited cleanly with code 0 right as we sent `start`, e.g. 60 s idle race).
+    fn on_child_exited(
+        &mut self,
+        child_gen: u64,
+        protocol_error: bool,
+        exit_status: Option<ExitStatus>,
+        now: Instant,
+    ) -> Option<(u64, String)> {
+        if self.active_child_gen != Some(child_gen) {
+            return None;
+        }
+        self.active_child_gen = None;
+        self.active_child_pid = None;
+
+        if self.shutting_down {
+            return None;
+        }
+
+        match &mut self.stage {
+            InternalStage::Starting {
+                id,
+                model,
+                reused_child,
+                retried_once,
+                ..
+            } => {
+                let clean_idle_race = !protocol_error
+                    && *reused_child
+                    && !*retried_once
+                    && exit_status.is_some_and(|s| s.success());
+                if clean_idle_race {
+                    *reused_child = false;
+                    *retried_once = true;
+                    return Some((*id, model.clone()));
+                }
+                self.set_error(Phase::Failed, now);
+            }
+            InternalStage::Listening { .. } | InternalStage::Converting { .. } => {
+                self.set_error(Phase::Failed, now);
+            }
+            InternalStage::Idle | InternalStage::Error { .. } => {
+                // Helper left while idle (e.g. 60 s timeout) or after already reporting an error:
+                // show no error; next toggle starts a fresh helper.
+            }
+        }
+        None
+    }
+}
+
+enum SupervisorCmd {
+    Start {
+        id: u64,
+        model: String,
+    },
+    Audio {
+        id: u64,
+        frame: Vec<u8>,
+    },
+    Finish {
+        id: u64,
+    },
+    Cancel {
+        id: u64,
+    },
+    KillChild {
+        child_gen: u64,
+    },
+    ChildExited {
+        child_gen: u64,
+    },
+    RetryStart {
+        id: u64,
+        model: String,
+    },
+    Shutdown,
+}
+
+struct ActiveChild {
+    generation: u64,
+    child_slot: Arc<Mutex<Option<SpawnedChild>>>,
+    writer_tx: Option<SyncSender<Vec<u8>>>,
+    audio_queued: Arc<std::sync::atomic::AtomicUsize>,
+    writer_handle: Option<JoinHandle<()>>,
+    reader_handle: Option<JoinHandle<()>>,
+}
+
+impl ActiveChild {
+    fn is_alive(&self) -> bool {
+        let mut slot = self.child_slot.lock().unwrap();
+        let Some(child) = slot.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => false,
+        }
+    }
+
+    fn kill_nonblocking(&mut self) {
+        self.writer_tx.take();
+        let mut slot = self.child_slot.lock().unwrap();
+        if let Some(child) = slot.as_mut() {
+            child.kill();
+        }
+    }
+
+    fn shutdown_and_join(mut self, allow_graceful_eof: bool) {
+        // Close stdin first so a healthy helper exits cleanly on EOF.
+        self.writer_tx.take();
+        if allow_graceful_eof {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                let done = {
+                    let mut slot = self.child_slot.lock().unwrap();
+                    match slot.as_mut() {
+                        None => true,
+                        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+                    }
+                };
+                if done || Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        {
+            let mut slot = self.child_slot.lock().unwrap();
+            if let Some(child) = slot.as_mut()
+                && matches!(child.try_wait(), Ok(None))
+            {
+                child.kill();
+            }
+        }
+        if let Some(h) = self.writer_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.reader_handle.take() {
+            let _ = h.join();
+        }
+        // Final safety reap in case reader exited before child was cleared.
+        let mut slot = self.child_slot.lock().unwrap();
+        if let Some(mut child) = slot.take() {
+            if matches!(child.try_wait(), Ok(None)) {
+                child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+pub struct Dictation {
+    spec: HelperSpec,
+    state: Arc<Mutex<SharedState>>,
+    cmd_tx: Option<Sender<SupervisorCmd>>,
+    supervisor: Option<JoinHandle<()>>,
+}
+
+impl Dictation {
+    pub fn new(spec: HelperSpec) -> Self {
+        Self {
+            spec,
+            state: Arc::new(Mutex::new(SharedState::new())),
+            cmd_tx: None,
+            supervisor: None,
+        }
+    }
+
+    fn ensure_supervisor(&mut self) -> &Sender<SupervisorCmd> {
+        if self.cmd_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let tx_retry = tx.clone();
+            let spec = self.spec.clone();
+            let state = Arc::clone(&self.state);
+            let handle = thread::Builder::new()
+                .name("keytao-voice-supervisor".into())
+                .spawn(move || supervisor_loop(spec, state, rx, tx_retry))
+                .expect("failed to spawn keytao-voice supervisor thread");
+            self.cmd_tx = Some(tx);
+            self.supervisor = Some(handle);
+        }
+        self.cmd_tx.as_ref().unwrap()
+    }
+
+    pub fn toggle(&mut self, model: Option<&Path>) {
+        self.toggle_at(Instant::now(), model);
+    }
+
+    pub fn toggle_at(&mut self, now: Instant, model: Option<&Path>) {
+        enum Action {
+            None,
+            SendStart { id: u64, model: String },
+            SendFinish { id: u64 },
+            SendCancel { id: u64 },
+            Kill { child_gen: u64 },
+            KillAndStart { kill_gen: u64, id: u64, model: String },
+        }
+
+        let action = {
+            let mut st = self.state.lock().unwrap();
+            let timeout_kill = st.advance_timeouts(now);
+
+            match &st.stage {
+                InternalStage::Converting { .. } => {
+                    // Contract: toggle during Converting does nothing.
+                    if let Some(child_gen) = timeout_kill {
+                        Action::Kill { child_gen }
+                    } else {
+                        Action::None
+                    }
+                }
+                InternalStage::Listening { id, .. } => {
+                    let id = *id;
+                    st.level = 0.0;
+                    st.stage = InternalStage::Converting {
+                        id,
+                        converting_since: now,
+                    };
+                    st.set_phase(Phase::Converting);
+                    Action::SendFinish { id }
+                }
+                InternalStage::Starting { id, .. } => {
+                    let id = *id;
+                    st.completed_text = None;
+                    st.set_hidden_idle();
+                    Action::SendCancel { id }
+                }
+                InternalStage::Idle | InternalStage::Error { .. } => {
+                    st.completed_text = None;
+                    st.dictation += 1;
+                    let id = st.dictation;
+                    match model {
+                        None => {
+                            st.text.clear();
+                            st.level = 0.0;
+                            st.stage = InternalStage::Error { since: now };
+                            st.phase = Phase::NoModel;
+                            st.epoch += 1;
+                            if let Some(child_gen) = timeout_kill {
+                                Action::Kill { child_gen }
+                            } else {
+                                Action::None
+                            }
+                        }
+                        Some(path) => {
+                            let model_str = path.to_string_lossy().into_owned();
+                            let reused_child = st.active_child_gen.is_some();
+                            st.text.clear();
+                            st.level = 0.0;
+                            st.phase = Phase::Hidden;
+                            st.epoch += 1;
+                            st.stage = InternalStage::Starting {
+                                id,
+                                model: model_str.clone(),
+                                started_at: now,
+                                reused_child,
+                                retried_once: false,
+                            };
+                            if let Some(kill_gen) = timeout_kill {
+                                Action::KillAndStart {
+                                    kill_gen,
+                                    id,
+                                    model: model_str,
+                                }
+                            } else {
+                                Action::SendStart {
+                                    id,
+                                    model: model_str,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match action {
+            Action::None => {}
+            Action::SendStart { id, model } => {
+                let tx = self.ensure_supervisor();
+                let _ = tx.send(SupervisorCmd::Start { id, model });
+            }
+            Action::SendFinish { id } => {
+                if let Some(tx) = &self.cmd_tx {
+                    let _ = tx.send(SupervisorCmd::Finish { id });
+                }
+            }
+            Action::SendCancel { id } => {
+                if let Some(tx) = &self.cmd_tx {
+                    let _ = tx.send(SupervisorCmd::Cancel { id });
+                }
+            }
+            Action::Kill { child_gen } => {
+                if let Some(tx) = &self.cmd_tx {
+                    let _ = tx.send(SupervisorCmd::KillChild { child_gen });
+                }
+            }
+            Action::KillAndStart {
+                kill_gen,
+                id,
+                model,
+            } => {
+                let tx = self.ensure_supervisor();
+                let _ = tx.send(SupervisorCmd::KillChild {
+                    child_gen: kill_gen,
+                });
+                let _ = tx.send(SupervisorCmd::Start { id, model });
+            }
+        }
+    }
+
+    pub fn push_audio(&mut self, samples: &[i16]) {
+        if self.spec.mic || samples.is_empty() {
+            return;
+        }
+        let active_id = {
+            let st = self.state.lock().unwrap();
+            match st.stage {
+                InternalStage::Starting { id, .. } | InternalStage::Listening { id, .. } => {
+                    Some(id)
+                }
+                _ => None,
+            }
+        };
+        let Some(id) = active_id else {
+            return;
+        };
+        let Some(tx) = &self.cmd_tx else {
+            return;
+        };
+        for chunk in samples.chunks(AUDIO_CHUNK_SAMPLES) {
+            if let Ok(frame) = encode_client_frame(&ClientMessage::Audio(chunk.to_vec())) {
+                let _ = tx.send(SupervisorCmd::Audio { id, frame });
+            }
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        let cancel_id = {
+            let mut st = self.state.lock().unwrap();
+            st.completed_text = None;
+            let active_id = match st.stage {
+                InternalStage::Starting { id, .. }
+                | InternalStage::Listening { id, .. }
+                | InternalStage::Converting { id, .. } => Some(id),
+                InternalStage::Idle | InternalStage::Error { .. } => None,
+            };
+            if active_id.is_some() || st.phase != Phase::Hidden {
+                st.set_hidden_idle();
+            }
+            active_id
+        };
+        if let Some(id) = cancel_id
+            && let Some(tx) = &self.cmd_tx
+        {
+            let _ = tx.send(SupervisorCmd::Cancel { id });
+        }
+    }
+
+    /// Hides an active error phase immediately (e.g. on the next key press).
+    pub fn dismiss_error(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        if matches!(st.stage, InternalStage::Error { .. }) {
+            st.set_hidden_idle();
+        }
+    }
+
+    pub fn view(&mut self) -> View {
+        self.view_at(Instant::now())
+    }
+
+    pub fn view_at(&mut self, now: Instant) -> View {
+        let (view, kill_gen) = {
+            let mut st = self.state.lock().unwrap();
+            let kill_gen = st.advance_timeouts(now);
+            (st.snapshot(), kill_gen)
+        };
+        if let Some(child_gen) = kill_gen
+            && let Some(tx) = &self.cmd_tx
+        {
+            let _ = tx.send(SupervisorCmd::KillChild { child_gen });
+        }
+        view
+    }
+
+    /// Returns finished dictation text once per dictation, then `None`.
+    pub fn take_text(&mut self) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        st.completed_text.take()
+    }
+
+    /// True while a dictation is starting, listening, converting, or showing an error bar.
+    pub fn is_active(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !matches!(st.stage, InternalStage::Idle) || st.phase != Phase::Hidden
+    }
+
+    /// Current helper child PID if a helper process is running.
+    pub fn helper_pid(&self) -> Option<u32> {
+        let st = self.state.lock().unwrap();
+        st.active_child_pid
+    }
+}
+
+impl Drop for Dictation {
+    fn drop(&mut self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.shutting_down = true;
+        }
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(SupervisorCmd::Shutdown);
+        }
+        if let Some(handle) = self.supervisor.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn supervisor_loop(
+    spec: HelperSpec,
+    state: Arc<Mutex<SharedState>>,
+    rx: Receiver<SupervisorCmd>,
+    tx_retry: Sender<SupervisorCmd>,
+) {
+    let mut current: Option<ActiveChild> = None;
+    let mut retired: Vec<ActiveChild> = Vec::new();
+    let mut next_gen: u64 = 1;
+    let mut active_audio_id: Option<u64> = None;
+
+    while let Ok(cmd) = rx.recv() {
+        reap_finished_retired(&mut retired);
+
+        match cmd {
+            SupervisorCmd::Shutdown => {
+                if let Some(child) = current.take() {
+                    child.shutdown_and_join(true);
+                }
+                for child in retired.drain(..) {
+                    child.shutdown_and_join(false);
+                }
+                break;
+            }
+            SupervisorCmd::KillChild { child_gen } => {
+                if let Some(ref mut child) = current
+                    && child.generation == child_gen
+                {
+                    child.kill_nonblocking();
+                    if let Some(c) = current.take() {
+                        retired.push(c);
+                    }
+                    active_audio_id = None;
+                }
+            }
+            SupervisorCmd::ChildExited { child_gen } => {
+                if let Some(ref child) = current
+                    && child.generation == child_gen
+                {
+                    if let Some(c) = current.take() {
+                        c.shutdown_and_join(false);
+                    }
+                    active_audio_id = None;
+                }
+            }
+            SupervisorCmd::Start { id, model } => {
+                // Skip stale starts if a newer dictation already superseded this one.
+                if !is_current_starting(&state, id) {
+                    continue;
+                }
+                start_or_reuse_child(
+                    &spec,
+                    &state,
+                    &tx_retry,
+                    &mut current,
+                    &mut retired,
+                    &mut next_gen,
+                    &mut active_audio_id,
+                    id,
+                    model,
+                    false,
+                );
+            }
+            SupervisorCmd::RetryStart { id, model } => {
+                if !is_current_starting(&state, id) {
+                    continue;
+                }
+                // Force a fresh helper process.
+                if let Some(mut old) = current.take() {
+                    old.kill_nonblocking();
+                    retired.push(old);
+                }
+                start_or_reuse_child(
+                    &spec,
+                    &state,
+                    &tx_retry,
+                    &mut current,
+                    &mut retired,
+                    &mut next_gen,
+                    &mut active_audio_id,
+                    id,
+                    model,
+                    true,
+                );
+            }
+            SupervisorCmd::Audio { id, frame } => {
+                if active_audio_id == Some(id)
+                    && let Some(ref child) = current
+                    && let Some(ref writer_tx) = child.writer_tx
+                {
+                    use std::sync::atomic::Ordering;
+                    // Reserve half the writer queue for control frames so audio never crowds
+                    // out Start/Finish/Cancel.
+                    if child.audio_queued.load(Ordering::Relaxed) < WRITER_QUEUE_CAP / 2 {
+                        child.audio_queued.fetch_add(1, Ordering::Relaxed);
+                        if writer_tx.try_send(frame).is_err() {
+                            child.audio_queued.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            SupervisorCmd::Finish { id } => {
+                if active_audio_id == Some(id) {
+                    active_audio_id = None;
+                }
+                if let Some(ref child) = current
+                    && let Some(ref writer_tx) = child.writer_tx
+                    && let Ok(frame) = encode_client_frame(&ClientMessage::Finish { id })
+                {
+                    let _ = writer_tx.try_send(frame);
+                }
+            }
+            SupervisorCmd::Cancel { id } => {
+                if active_audio_id == Some(id) {
+                    active_audio_id = None;
+                }
+                if let Some(ref child) = current
+                    && let Some(ref writer_tx) = child.writer_tx
+                    && let Ok(frame) = encode_client_frame(&ClientMessage::Cancel { id })
+                {
+                    let _ = writer_tx.try_send(frame);
+                }
+            }
+        }
+    }
+}
+
+fn is_current_starting(state: &Arc<Mutex<SharedState>>, id: u64) -> bool {
+    let st = state.lock().unwrap();
+    !st.shutting_down && matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_or_reuse_child(
+    spec: &HelperSpec,
+    state: &Arc<Mutex<SharedState>>,
+    tx_retry: &Sender<SupervisorCmd>,
+    current: &mut Option<ActiveChild>,
+    retired: &mut Vec<ActiveChild>,
+    next_gen: &mut u64,
+    active_audio_id: &mut Option<u64>,
+    id: u64,
+    model: String,
+    force_fresh: bool,
+) {
+    let start_frame = match encode_client_frame(&ClientMessage::Start {
+        id,
+        model: model.clone(),
+        mic: spec.mic,
+    }) {
+        Ok(f) => f,
+        Err(_) => {
+            let mut st = state.lock().unwrap();
+            if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
+                st.set_error(Phase::Failed, Instant::now());
+            }
+            return;
+        }
+    };
+
+    if !force_fresh && let Some(child) = current.as_mut() {
+        let can_reuse = child.is_alive() && child.writer_tx.is_some();
+        if can_reuse
+            && let Some(ref writer_tx) = child.writer_tx
+        {
+            match writer_tx.try_send(start_frame.clone()) {
+                Ok(()) => {
+                    *active_audio_id = Some(id);
+                    return;
+                }
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    // Old helper pipe closed or wedged: retire it and spawn fresh below.
+                }
+            }
+        }
+        if let Some(mut dead) = current.take() {
+            dead.kill_nonblocking();
+            retired.push(dead);
+        }
+    }
+
+    // Spawn a fresh helper child.
+    let child_gen = *next_gen;
+    *next_gen += 1;
+
+    match spawn_active_child(spec, child_gen, Arc::clone(state), tx_retry.clone()) {
+        Ok((child, pid)) => {
+            {
+                let mut st = state.lock().unwrap();
+                st.active_child_gen = Some(child_gen);
+                st.active_child_pid = Some(pid);
+                if let InternalStage::Starting {
+                    id: sid,
+                    reused_child,
+                    ..
+                } = &mut st.stage
+                    && *sid == id
+                {
+                    *reused_child = false;
+                }
+            }
+            if let Some(ref writer_tx) = child.writer_tx {
+                let _ = writer_tx.try_send(start_frame);
+            }
+            *active_audio_id = Some(id);
+            *current = Some(child);
+        }
+        Err(_) => {
+            *active_audio_id = None;
+            let mut st = state.lock().unwrap();
+            st.active_child_gen = None;
+            st.active_child_pid = None;
+            if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
+                st.set_error(Phase::Failed, Instant::now());
+            }
+        }
+    }
+}
+
+fn spawn_active_child(
+    spec: &HelperSpec,
+    child_gen: u64,
+    state: Arc<Mutex<SharedState>>,
+    tx_retry: Sender<SupervisorCmd>,
+) -> std::io::Result<(ActiveChild, u32)> {
+    let (spawned, stdin, stdout) = SpawnedChild::spawn(spec)?;
+    let pid = spawned.pid();
+    let child_slot = Arc::new(Mutex::new(Some(spawned)));
+
+    let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_QUEUE_CAP);
+    let audio_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer_audio_queued = Arc::clone(&audio_queued);
+    let writer_handle = thread::Builder::new()
+        .name(format!("keytao-voice-in-{child_gen}"))
+        .spawn(move || writer_loop(stdin, writer_rx, writer_audio_queued))
+        .expect("failed to spawn keytao-voice writer thread");
+
+    let reader_slot = Arc::clone(&child_slot);
+    let reader_handle = thread::Builder::new()
+        .name(format!("keytao-voice-out-{child_gen}"))
+        .spawn(move || reader_loop(stdout, child_gen, reader_slot, state, tx_retry))
+        .expect("failed to spawn keytao-voice reader thread");
+
+    Ok((
+        ActiveChild {
+            generation: child_gen,
+            child_slot,
+            writer_tx: Some(writer_tx),
+            audio_queued,
+            writer_handle: Some(writer_handle),
+            reader_handle: Some(reader_handle),
+        },
+        pid,
+    ))
+}
+
+fn writer_loop(
+    mut stdin: ChildStdin,
+    rx: Receiver<Vec<u8>>,
+    audio_queued: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+    while let Ok(frame) = rx.recv() {
+        if frame.first() == Some(&crate::protocol::FRAME_AUDIO) {
+            let _ = audio_queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+        }
+        if stdin.write_all(&frame).is_err() {
+            break;
+        }
+        if stdin.flush().is_err() {
+            break;
+        }
+    }
+    // Dropping `stdin` closes the child's stdin pipe so Unix helpers exit cleanly.
+}
+
+fn reader_loop(
+    mut stdout: ChildStdout,
+    child_gen: u64,
+    child_slot: Arc<Mutex<Option<SpawnedChild>>>,
+    state: Arc<Mutex<SharedState>>,
+    tx_retry: Sender<SupervisorCmd>,
+) {
+    let mut protocol_error = false;
+    loop {
+        match read_helper_frame(&mut stdout) {
+            Ok(Some(msg)) => {
+                let mut st = state.lock().unwrap();
+                st.on_helper_message(child_gen, msg, Instant::now());
+            }
+            Ok(None) => break,
+            Err(_) => {
+                protocol_error = true;
+                let mut slot = child_slot.lock().unwrap();
+                if let Some(child) = slot.as_mut() {
+                    child.kill();
+                }
+                break;
+            }
+        }
+    }
+    drop(stdout);
+
+    // Reap the child process so no zombie is ever left behind.
+    let exit_status = reap_child_slot(&child_slot, protocol_error);
+
+    let retry = {
+        let mut st = state.lock().unwrap();
+        st.on_child_exited(child_gen, protocol_error, exit_status, Instant::now())
+    };
+    if let Some((id, model)) = retry {
+        let _ = tx_retry.send(SupervisorCmd::RetryStart { id, model });
+    } else {
+        let _ = tx_retry.send(SupervisorCmd::ChildExited { child_gen });
+    }
+}
+
+fn reap_child_slot(
+    child_slot: &Arc<Mutex<Option<SpawnedChild>>>,
+    kill_immediately: bool,
+) -> Option<ExitStatus> {
+    if kill_immediately {
+        let mut slot = child_slot.lock().unwrap();
+        if let Some(mut child) = slot.take() {
+            child.kill();
+            return child.wait().ok();
+        }
+        return None;
+    }
+
+    // Wait briefly for a clean exit after stdout closed; kill if it stays stuck.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        {
+            let mut slot = child_slot.lock().unwrap();
+            let child = slot.as_mut()?;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    slot.take();
+                    return Some(status);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    slot.take();
+                    return None;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let mut slot = child_slot.lock().unwrap();
+            if let Some(mut child) = slot.take() {
+                child.kill();
+                return child.wait().ok();
+            }
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn reap_finished_retired(retired: &mut Vec<ActiveChild>) {
+    let mut i = 0;
+    while i < retired.len() {
+        let writer_done = retired[i]
+            .writer_handle
+            .as_ref()
+            .is_none_or(|h| h.is_finished());
+        let reader_done = retired[i]
+            .reader_handle
+            .as_ref()
+            .is_none_or(|h| h.is_finished());
+        if writer_done && reader_done {
+            let child = retired.swap_remove(i);
+            child.shutdown_and_join(false);
+        } else {
+            i += 1;
+        }
+    }
+}

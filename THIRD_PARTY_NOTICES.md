@@ -60,3 +60,19 @@ pinned to `v0.14.0` and licensed under GPL-3.0, on macOS, Windows, Linux, and
 Android, and statically links it on iOS. Each release package includes the full
 license text in `libjd-engine-LICENSE.txt` and the corresponding source location
 in `libjd-engine-SOURCE.txt`.
+
+## SenseVoice / FunASR and ggml
+
+KeyTao's offline speech recognition engine (`crates/keytao-speech`) uses:
+
+- SenseVoice / FunASR runtime derived from
+  [QwenAudio/SenseVoice](https://github.com/QwenAudio/SenseVoice/tree/168041843dc038c1a3f6931b56b75e744cec7579/runtime/llama.cpp/funasr-sensevoice),
+  licensed under [MIT](flutter_app/assets/licenses/sensevoice-LICENSE.txt).
+- Minimal CPU-only ggml sources from
+  [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/tree/8086439a4cea94c71a5dfb8fe4ad1546aebd640f/ggml),
+  pinned to commit `8086439a4cea94c71a5dfb8fe4ad1546aebd640f` and licensed under
+  [MIT](flutter_app/assets/licenses/ggml-LICENSE.txt).
+- Optional downloadable model: SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group
+  ([Model card](https://huggingface.co/FunAudioLLM/SenseVoiceSmall),
+  [Model license](https://github.com/QwenAudio/SenseVoice/blob/main/MODEL_LICENSE.md)).
+  The model notice is shipped in `flutter_app/assets/licenses/sensevoice-model-NOTICE.txt`.

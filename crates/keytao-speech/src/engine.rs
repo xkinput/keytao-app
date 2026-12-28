@@ -1,0 +1,514 @@
+use std::ffi::{CStr, CString, c_char};
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use memmap2::Mmap;
+
+use crate::audio::{
+    MIN_TRANSCRIBE_SAMPLES, contains_speech, join_segments, split_long_audio,
+};
+use crate::error::Error;
+use crate::gguf::{ModelInfo, parse_model_header_from_file};
+
+#[repr(C)]
+struct KeytaoSvHandle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct KeytaoSvConfig {
+    input_size: i32,
+    output_size: i32,
+    n_head: i32,
+    num_blocks: i32,
+    tp_blocks: i32,
+    kernel_size: i32,
+    vocab_size: i32,
+    blank_id: i32,
+    n_threads: i32,
+}
+
+#[repr(C)]
+struct KeytaoSvTensorDesc {
+    name: *const c_char,
+    ggml_type: i32,
+    n_dims: i32,
+    ne: [i64; 4],
+    data_offset: usize,
+}
+
+const KEYTAO_SV_OK: i32 = 0;
+const KEYTAO_SV_CANCELLED: i32 = 4;
+
+unsafe extern "C" {
+    fn keytao_sv_compute_fbank(
+        pcm: *const i16,
+        n_samples: usize,
+        out: *mut f32,
+        out_cap: usize,
+        out_frames: *mut i32,
+    ) -> i32;
+
+    fn keytao_sv_open(
+        mmap_base: *const u8,
+        mmap_len: usize,
+        cfg: *const KeytaoSvConfig,
+        query_tokens: *const i32,
+        n_query_tokens: usize,
+        tensors: *const KeytaoSvTensorDesc,
+        n_tensors: usize,
+        out_handle: *mut *mut KeytaoSvHandle,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn keytao_sv_transcribe_ids(
+        handle: *mut KeytaoSvHandle,
+        pcm: *const i16,
+        n_samples: usize,
+        cancel_flag: *const u8,
+        out_ids: *mut i32,
+        out_ids_cap: usize,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn keytao_sv_close(handle: *mut KeytaoSvHandle);
+    fn keytao_sv_simd_variant() -> *const c_char;
+}
+
+/// Returns the active runtime SIMD path selected for Q8_0 / F32 matmul kernels.
+pub fn simd_variant() -> &'static str {
+    // SAFETY: returns a static null-terminated ASCII string from C++.
+    unsafe {
+        let ptr = keytao_sv_simd_variant();
+        if ptr.is_null() {
+            "unknown"
+        } else {
+            CStr::from_ptr(ptr).to_str().unwrap_or("unknown")
+        }
+    }
+}
+
+/// Computes SenseVoice's 560-dim LFR log-mel filterbank features from 16 kHz mono PCM16.
+/// Returns `(num_frames, features)` where `features.len() == num_frames * 560`.
+pub fn compute_fbank(samples: &[i16]) -> Result<(usize, Vec<f32>), Error> {
+    let mut frames: i32 = 0;
+    let status = unsafe {
+        keytao_sv_compute_fbank(
+            samples.as_ptr(),
+            samples.len(),
+            std::ptr::null_mut(),
+            0,
+            &mut frames,
+        )
+    };
+    if status != KEYTAO_SV_OK {
+        return Err(Error::Engine("failed to query fbank frame count".into()));
+    }
+    if frames <= 0 {
+        return Ok((0, Vec::new()));
+    }
+    let frames_usize = frames as usize;
+    let mut out = vec![0.0f32; frames_usize * 560];
+    let status = unsafe {
+        keytao_sv_compute_fbank(
+            samples.as_ptr(),
+            samples.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut frames,
+        )
+    };
+    if status != KEYTAO_SV_OK {
+        return Err(Error::Engine("failed to compute fbank features".into()));
+    }
+    Ok((frames as usize, out))
+}
+
+/// Detects the number of fast (performance) CPU cores, clamped to `1..=4`.
+pub fn recommended_threads() -> usize {
+    let detected = fast_core_count().unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+    });
+    detected.clamp(1, 4)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn fast_core_count() -> Option<usize> {
+    use std::ffi::CString;
+    let name = CString::new("hw.perflevel0.physicalcpu").ok()?;
+    let mut val: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut i32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && val > 0 {
+        Some(val as usize)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fast_core_count() -> Option<usize> {
+    // On heterogeneous mobile ARM SoCs (big.LITTLE / prime+big+little), read
+    // cpuinfo_max_freq per core and count cores in the upper frequency tier (>= 80% of max).
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut freqs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("cpu")
+            || name_str.len() <= 3
+            || !name_str[3..].bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let freq_path = entry.path().join("cpufreq/cpuinfo_max_freq");
+        if let Ok(text) = std::fs::read_to_string(freq_path) {
+            if let Ok(khz) = text.trim().parse::<u64>() {
+                if khz > 0 {
+                    freqs.push(khz);
+                }
+            }
+        }
+    }
+    let &max_freq = freqs.iter().max()?;
+    let threshold = max_freq * 80 / 100;
+    let fast = freqs.iter().filter(|&&f| f >= threshold).count();
+    if fast > 0 { Some(fast) } else { None }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+)))]
+fn fast_core_count() -> Option<usize> {
+    None
+}
+
+fn open_model_file(path: &Path) -> Result<File, Error> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1): allow concurrent readers while preventing other processes
+        // from overwriting or deleting the mapped model file while this recognizer is open.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)?;
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(File::open(path)?)
+    }
+}
+
+fn c_err_string(buf: &[c_char]) -> String {
+    // SAFETY: buf is always zero-initialized and null-terminated by vsnprintf.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Offline SenseVoiceSmall speech recognizer backed by a zero-copy mmap'd GGUF model.
+pub struct Recognizer {
+    info: ModelInfo,
+    vocab: Vec<String>,
+    threads: usize,
+    // Kept open alongside the mmap so we can fstat the mapped inode before each run
+    // to detect in-place truncation or modification (preventing SIGBUS on Unix).
+    file: File,
+    expected_len: u64,
+    expected_mtime: Option<SystemTime>,
+    // Field drop order matters: `handle` borrows pointers into `_mmap`, so `handle` MUST
+    // be dropped before `_mmap`! We also explicitly close `handle` in `Drop`.
+    handle: *mut KeytaoSvHandle,
+    _mmap: Mmap,
+    id_scratch: Vec<i32>,
+}
+
+// SAFETY: `Recognizer` owns its ggml handle and mmap exclusively; `&mut self` is required
+// for transcription, so moving a `Recognizer` across threads (e.g. into a `Session` worker)
+// is sound.
+unsafe impl Send for Recognizer {}
+
+impl Drop for Recognizer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                keytao_sv_close(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Recognizer {
+    /// Opens a validated SenseVoiceSmall GGUF model using `recommended_threads()` threads.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with_threads(path, recommended_threads())
+    }
+
+    /// Opens a validated SenseVoiceSmall GGUF model with an explicit thread count (`>= 1`).
+    pub fn open_with_threads(path: impl AsRef<Path>, threads: usize) -> Result<Self, Error> {
+        let threads = threads.max(1);
+        let file = open_model_file(path.as_ref())?;
+        let meta = file.metadata()?;
+        let expected_len = meta.len();
+        let expected_mtime = meta.modified().ok();
+
+        let parsed = parse_model_header_from_file(&file, true)?;
+
+        // SAFETY: The file is kept open and we verify file length + mtime via fstat before
+        // every run; on Windows FILE_SHARE_READ prevents concurrent writes/truncation.
+        let mmap = unsafe { Mmap::map(&file)? };
+        if (mmap.len() as u64) != expected_len {
+            return Err(Error::ModelFileChanged(
+                "file size changed while mapping model".into(),
+            ));
+        }
+
+        let cfg = KeytaoSvConfig {
+            input_size: parsed.info.input_size as i32,
+            output_size: parsed.info.output_size as i32,
+            n_head: parsed.info.attention_heads as i32,
+            num_blocks: parsed.info.num_blocks as i32,
+            tp_blocks: parsed.info.tp_blocks as i32,
+            kernel_size: parsed.info.kernel_size as i32,
+            vocab_size: parsed.info.vocab_size as i32,
+            blank_id: parsed.info.blank_id as i32,
+            n_threads: threads as i32,
+        };
+
+        let c_names: Vec<CString> = parsed
+            .tensors
+            .iter()
+            .map(|t| {
+                CString::new(t.name.as_str())
+                    .map_err(|_| Error::InvalidModel(format!("nul byte in tensor name {}", t.name)))
+            })
+            .collect::<Result<_, _>>()?;
+
+        let mut descs = Vec::with_capacity(parsed.tensors.len());
+        for (t, cname) in parsed.tensors.iter().zip(c_names.iter()) {
+            let mut ne = [1i64; 4];
+            for (idx, &d) in t.dims.iter().enumerate() {
+                ne[idx] = i64::try_from(d)
+                    .map_err(|_| Error::InvalidModel("tensor dimension overflow".into()))?;
+            }
+            let data_offset = usize::try_from(t.abs_offset)
+                .map_err(|_| Error::InvalidModel("tensor offset exceeds address space".into()))?;
+            descs.push(KeytaoSvTensorDesc {
+                name: cname.as_ptr(),
+                ggml_type: t.ggml_type as i32,
+                n_dims: t.dims.len() as i32,
+                ne,
+                data_offset,
+            });
+        }
+
+        let mut handle: *mut KeytaoSvHandle = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+        let status = unsafe {
+            keytao_sv_open(
+                mmap.as_ptr(),
+                mmap.len(),
+                &cfg,
+                parsed.query_tokens.as_ptr(),
+                parsed.query_tokens.len(),
+                descs.as_ptr(),
+                descs.len(),
+                &mut handle,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if status != KEYTAO_SV_OK || handle.is_null() {
+            return Err(Error::Engine(c_err_string(&err_buf)));
+        }
+
+        Ok(Self {
+            info: parsed.info,
+            vocab: parsed.vocab,
+            threads,
+            file,
+            expected_len,
+            expected_mtime,
+            handle,
+            _mmap: mmap,
+            id_scratch: vec![0i32; 2048],
+        })
+    }
+
+    pub fn model_info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Checks that the open mapped inode has not been truncated or modified in place.
+    /// Note: on Unix, unlinking the path leaves the open inode intact and continues working;
+    /// truncating or overwriting the open inode is detected here before touching mapped pages
+    /// so we return a clean error instead of taking SIGBUS.
+    fn verify_mapping_intact(&self) -> Result<(), Error> {
+        let meta = self.file.metadata()?;
+        if meta.len() != self.expected_len {
+            return Err(Error::ModelFileChanged(format!(
+                "size changed from {} to {}",
+                self.expected_len,
+                meta.len()
+            )));
+        }
+        if let (Some(orig), Ok(now)) = (self.expected_mtime, meta.modified())
+            && now != orig
+        {
+            return Err(Error::ModelFileChanged(
+                "file modification time changed while mapped".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs a single <= 30 s chunk through SenseVoice and returns the raw greedy CTC token IDs
+    /// (including leading `<|lang|>`, `<|emo|>`, `<|event|>`, `<|itn|>` tags, matching `reference-cli --ids`).
+    pub fn transcribe_chunk_ids(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<i32>, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        self.verify_mapping_intact()?;
+        if samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out_len: usize = 0;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: AtomicBool has the exact size and alignment of u8/bool; C++ reads it
+        // atomically with relaxed ordering.
+        let cancel_ptr = (cancel as *const AtomicBool).cast::<u8>();
+        let status = unsafe {
+            keytao_sv_transcribe_ids(
+                self.handle,
+                samples.as_ptr(),
+                samples.len(),
+                cancel_ptr,
+                self.id_scratch.as_mut_ptr(),
+                self.id_scratch.len(),
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if status == KEYTAO_SV_CANCELLED {
+            return Err(Error::Cancelled);
+        }
+        if status != KEYTAO_SV_OK {
+            return Err(Error::Engine(c_err_string(&err_buf)));
+        }
+        Ok(self.id_scratch[..out_len].to_vec())
+    }
+
+    /// Converts raw CTC token IDs into UTF-8 text with `<|...|>` metadata tags stripped.
+    pub fn detokenize(&self, ids: &[i32]) -> String {
+        let mut s = String::new();
+        for &id in ids {
+            if id < 0 || (id as usize) >= self.vocab.len() {
+                continue;
+            }
+            let piece = &self.vocab[id as usize];
+            if piece.starts_with("<|") && piece.ends_with("|>") {
+                if piece == "<|nospeech|>" {
+                    return String::new();
+                }
+                continue;
+            }
+            s.push_str(piece);
+        }
+        let replaced = s.replace('\u{2581}', " ");
+        replaced.trim().to_string()
+    }
+
+    /// Transcribes 16 kHz mono PCM16 audio into text with metadata tags removed.
+    ///
+    /// - Audio shorter than 0.3 s or containing only silence/noise/clicks returns `Ok("")`.
+    /// - Audio longer than 30 s is split at the quietest point between 20 s and 30 s and joined.
+    pub fn transcribe(&mut self, samples: &[i16], cancel: &AtomicBool) -> Result<String, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        self.verify_mapping_intact()?;
+        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !contains_speech(samples) {
+            return Ok(String::new());
+        }
+        let chunks = split_long_audio(samples);
+        let mut combined = String::new();
+        for chunk in chunks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !contains_speech(chunk) {
+                continue;
+            }
+            let ids = self.transcribe_chunk_ids(chunk, cancel)?;
+            let text = self.detokenize(&ids);
+            if !text.is_empty() {
+                combined = join_segments(&combined, &text);
+            }
+        }
+        Ok(combined)
+    }
+
+    /// Transcribes a pre-gated utterance segment (used by `Session` after its speech tracker
+    /// has already isolated speech). Still enforces `< 0.3 s` and `> 30 s` chunking.
+    pub(crate) fn transcribe_segment(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<String, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        self.verify_mapping_intact()?;
+        if samples.len() < MIN_TRANSCRIBE_SAMPLES {
+            return Ok(String::new());
+        }
+        let chunks = split_long_audio(samples);
+        let mut combined = String::new();
+        for chunk in chunks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            if chunk.len() < MIN_TRANSCRIBE_SAMPLES {
+                continue;
+            }
+            let ids = self.transcribe_chunk_ids(chunk, cancel)?;
+            let text = self.detokenize(&ids);
+            if !text.is_empty() {
+                combined = join_segments(&combined, &text);
+            }
+        }
+        Ok(combined)
+    }
+}
