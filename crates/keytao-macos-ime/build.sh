@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
 done
 CARGO_PROFILE="$( [[ "$PROFILE" == "release" ]] && echo "release" || echo "debug" )"
 CARGO_FLAGS=(--profile dev)
-SWIFT_FLAGS=(-g)
+SWIFT_FLAGS=(-g -DDEBUG)
 if [ "$PROFILE" == "release" ]; then
     CARGO_FLAGS=(--release)
     SWIFT_FLAGS=(-O)
@@ -361,6 +361,7 @@ for arch in arm64 x86_64; do
         -framework InputMethodKit \
         -framework Carbon \
         -framework AVFoundation \
+        -framework AudioToolbox \
         -framework Speech \
         -framework CoreAudio \
         -I "$HEADER_DIR" \
