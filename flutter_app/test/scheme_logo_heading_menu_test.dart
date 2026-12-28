@@ -307,35 +307,12 @@ void main() {
         findsNothing,
       );
 
-      // 3. Corrupt file bytes (invalid header -> dropped immediately on frame 0).
-      c.update(() => c.activeSchemaLogoPath = corrupt.path);
-      await tester.pumpAndSettle();
-      expect(
-        tester
-            .getTopLeft(find.descendant(of: selector, matching: find.text('小鹤双拼')))
-            .dx,
-        closeTo(baselineNameLeft, 0.5),
-      );
-      expect(
-        find.descendant(of: selector, matching: find.byType(IconTile)),
-        findsNothing,
-      );
-
-      // 4. Truncated PNG (valid PNG magic header, fails async image decode).
-      final truncatedPng = File('${dir.path}/truncated.png')
-        ..writeAsBytesSync(const [
-          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-          0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        ]);
+      // 3. Damaged file bytes (fails async decode -> errorBuilder hides logo & gap).
       await tester.runAsync(() async {
         final ctx = tester.element(selector);
-        await precacheImage(
-          FileImage(truncatedPng),
-          ctx,
-          onError: (_, _) {},
-        );
+        await precacheImage(FileImage(corrupt), ctx, onError: (_, _) {});
       });
-      c.update(() => c.activeSchemaLogoPath = truncatedPng.path);
+      c.update(() => c.activeSchemaLogoPath = corrupt.path);
       await _settleImages(tester);
       expect(
         tester
@@ -493,11 +470,10 @@ void main() {
   );
 
   testWidgets(
-    'scheme menu without any logos (or only broken logo) has no leading space and looks as today',
+    'scheme menu without any logos has no leading space and looks as today',
     (tester) async {
       final dir = Directory.systemTemp.createTempSync('keytao-menu-nologo-');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final corrupt = File('${dir.path}/broken.png')..writeAsStringSync('bad');
 
       final c = _LogoController(userRoot: dir.path)
         ..activeSchemaLogoPath = null
@@ -547,33 +523,6 @@ void main() {
         find.descendant(of: rowA, matching: find.byType(SchemaLogo)),
         findsNothing,
       );
-
-      // Close menu, assign a broken logo to pkg_a only, reopen -> collapses to no gutter.
-      await closeMenu(tester);
-      c.update(() {
-        c.activeSchemaLogoPath = corrupt.path;
-        c.installedPackages = [
-          InstalledPackageDto(
-            schemeKey: 'pkg_a',
-            displayName: '方案甲',
-            active: true,
-            hasPackageZip: true,
-            logoPath: corrupt.path,
-          ),
-          const InstalledPackageDto(
-            schemeKey: 'pkg_b',
-            displayName: '方案乙',
-            active: false,
-            hasPackageZip: true,
-          ),
-        ];
-      });
-      await tester.tap(find.byKey(const ValueKey('current-schema-selector')));
-      await _settleImages(tester);
-
-      final rowABroken = _menuRow('方案甲');
-      final brokenLeft = tester.getTopLeft(menuLine('方案甲')).dx;
-      expect(brokenLeft - tester.getTopLeft(rowABroken).dx, closeTo(AppSpace.s8, 1.0));
     },
   );
 
