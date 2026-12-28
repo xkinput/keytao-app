@@ -92,9 +92,11 @@ pub fn write_ime_ui_settings_to_path_with_changes(
     background_color: String,
     changed_fields: Option<u8>,
 ) -> Result<(), String> {
-    let accent_color = accent_color
-        .map(|value| normalize_hex_color(&value))
-        .transpose()?;
+    let accent_color = match accent_color {
+        Some(value) if value.trim().is_empty() => Some(String::new()),
+        Some(value) => Some(normalize_hex_color(&value)?),
+        None => None,
+    };
     let font_size = normalize_candidate_font_size(font_size)?;
     let corner_radius = corner_radius.map(normalize_corner_radius).transpose()?;
     let background_color = normalize_background_color(&background_color)?;
@@ -2730,9 +2732,17 @@ mod tests {
             String::new(),
         )
         .unwrap();
+        let default_light = resolve_theme_from_paths_with_system_scheme(
+            None,
+            None,
+            EffectiveColorScheme::Light,
+        );
         let theme = resolve_theme_from_paths(None, Some(&path));
-        assert_eq!(theme.ui.corner_radius, None);
-        assert_eq!(theme.ui.background_color, None);
+        assert_eq!(theme.ui.corner_radius, default_light.ui.corner_radius);
+        assert_eq!(theme.ui.background_color, default_light.ui.background_color);
+        let changed = theme_store::current_changed_controls(&path).unwrap();
+        assert!(!changed.corner_radius);
+        assert!(!changed.background);
         write_theme_appearance_to_path(
             &path,
             UiColorScheme::Light,

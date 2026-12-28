@@ -26,6 +26,7 @@ class SkinStyleGroup extends StatefulWidget {
 
 class _SkinStyleGroupState extends State<SkinStyleGroup> {
   String? _error;
+  Map<String, bool>? _changedControls;
   bool _hasWeightOverride = false;
   int _snapshotGeneration = 0;
   late int _skinRevision = _controller.skinRevision;
@@ -79,11 +80,30 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
     try {
       final snapshot = await _controller.getThemeEditor();
       if (!mounted || generation != _snapshotGeneration) return;
-      final has = hasThemeWeightOverride(snapshot);
-      if (has != _hasWeightOverride) {
-        setState(() => _hasWeightOverride = has);
+      final rawChanged = snapshot['changedControls'];
+      final parsedChanged = rawChanged is Map
+          ? {
+              for (final entry in rawChanged.entries)
+                '${entry.key}': entry.value == true,
+            }
+          : null;
+      final has = parsedChanged?['fontWeight'] ?? hasThemeWeightOverride(snapshot);
+      if (has != _hasWeightOverride || !_mapsEqual(parsedChanged, _changedControls)) {
+        setState(() {
+          _changedControls = parsedChanged;
+          _hasWeightOverride = has;
+        });
       }
     } catch (_) {}
+  }
+
+  static bool _mapsEqual(Map<String, bool>? a, Map<String, bool>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
   }
 
   Future<void> _applyFont(String family) async {
@@ -181,7 +201,16 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
         ? effectiveFamily
         : family;
     final weight = _values.fontWeight ?? (font['weight'] as String? ?? 'regular');
-    final hasWeightOverride = _values.fontWeight != null || _hasWeightOverride;
+    final changed = _changedControls ?? c.changedThemeControls;
+    final hasAccentOverride =
+        changed?['accent'] ?? c.uiSettings!.accentColorOverride != null;
+    final hasBackgroundOverride =
+        changed?['background'] ?? c.uiSettings!.backgroundColor.isNotEmpty;
+    final hasCornerRadiusOverride =
+        changed?['cornerRadius'] ?? c.uiSettings!.cornerRadius != null;
+    final hasWeightOverride =
+        _values.fontWeight != null ||
+        (changed?['fontWeight'] ?? _hasWeightOverride);
     final fontCatalog = SystemFontCatalog.forController(c);
     if (weightFamily.isNotEmpty && fontCatalog.families == null) {
       unawaited(
@@ -207,6 +236,7 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
           children: [
             AccentPicker(
               controller: c,
+              hasOverride: hasAccentOverride,
               onPreview: (hex) => hex.isEmpty
                   ? _values.revert(SkinValue.accent)
                   : preview(SkinValue.accent, hex, c.uiSettings!.accentColor),
@@ -215,6 +245,7 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
             ),
             BackgroundPicker(
               controller: c,
+              hasOverride: hasBackgroundOverride,
               onPreview: (hex) => preview(
                 SkinValue.background,
                 hex,
@@ -233,7 +264,7 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
                     : null,
                 onChangeEnd: (value) => _values.save(SkinValue.radius, value),
               ),
-              onReset: canSave && c.uiSettings!.cornerRadius != null
+              onReset: canSave && hasCornerRadiusOverride
                   ? () => _values.save(SkinValue.radius, null)
                   : null,
             ),

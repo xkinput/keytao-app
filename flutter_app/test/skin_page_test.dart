@@ -344,6 +344,56 @@ void main() {
     });
   }
 
+  testWidgets(
+    'changedControls drives reset arrows and marked colour: weight-only edit keeps accent, background and radius unmarked and un-resettable',
+    (tester) async {
+      await _open(
+        tester,
+        size: const Size(1200, 1600),
+        setUp: (app) {
+          final current = app.uiSettings!;
+          app.uiSettings = ImeUiSettingsDto(
+            colorScheme: current.colorScheme,
+            effectiveColorScheme: current.effectiveColorScheme,
+            orientation: current.orientation,
+            embeddedComposition: current.embeddedComposition,
+            hideCandidatePanel: current.hideCandidatePanel,
+            showTrayModeIndicator: current.showTrayModeIndicator,
+            effectiveEmbeddedComposition: current.effectiveEmbeddedComposition,
+            accentColor: '#1C1C1A',
+            accentColorOverride: null,
+            fontSize: current.fontSize,
+            cornerRadius: 12,
+            backgroundColor: '#F5F5F2',
+            candidatePanelMaxWidth: current.candidatePanelMaxWidth,
+            themeExists: current.themeExists,
+            themePath: current.themePath,
+            message: current.message,
+          );
+          app.core.settings = app.uiSettings;
+        },
+      );
+
+      await _tap(tester, byLabel('字重：常规'));
+      await _tap(tester, find.text('粗').last);
+
+      // Only font weight changed -> only 字重 reset is active; 主题色, 背景色, 圆角 reset arrows stay disabled.
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNotNull);
+      expect(tester.widget<Pressable>(byLabel('主题色：恢复默认')).onPress, isNull);
+      expect(tester.widget<Pressable>(byLabel('背景色：恢复默认')).onPress, isNull);
+      expect(tester.widget<Pressable>(byLabel('圆角：恢复默认')).onPress, isNull);
+      // Neither a preset swatch nor the custom colour dot is marked as chosen.
+      expect(
+        tester.widget<Pressable>(byLabel(AppStrings.chooseAccentColor)).selected,
+        isFalse,
+      );
+      expect(
+        tester.widget<Pressable>(byLabel('选择背景色')).selected,
+        isFalse,
+      );
+    },
+  );
+
   testWidgets('a thumb follows the finger and the previews every 80 ms', (
     tester,
   ) async {

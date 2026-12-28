@@ -119,7 +119,15 @@ class SkinCore extends ShotCore {
 
   /// Adds a theme of the user and returns it.
   SkinTheme fork(SkinTheme from, {String? name}) {
-    final id = 'my.${themes.length}';
+    final baseId = from.id.startsWith('keytao.')
+        ? 'my.${from.id.substring(7)}'
+        : 'my.${themes.length}';
+    var n = 2;
+    var id = from.id.startsWith('keytao.') ? '$baseId-$n' : baseId;
+    while (themes.any((t) => t.id == id)) {
+      n++;
+      id = '$baseId-$n';
+    }
     final label = name ?? '${from.name}（副本）';
     final copy = SkinTheme(
       id,
@@ -342,7 +350,24 @@ class SkinCore extends ShotCore {
         return _call('update $target $path $value', () {
           _keepHandEdits();
           if (theme.builtIn) current = fork(theme).id;
-          _write(theme.source, target, path, value);
+          if (value == null && path == 'common.accentColor') {
+            final origin = _originOf(theme.id);
+            if (origin != null) {
+              for (final layer in [null, target]) {
+                final origVal = _readAt(origin.source, layer, path);
+                _write(
+                  theme.source,
+                  layer ?? 'base',
+                  path,
+                  origVal == null ? null : jsonEncode(origVal),
+                );
+              }
+            } else {
+              _write(theme.source, target, path, null);
+            }
+          } else {
+            _write(theme.source, target, path, value);
+          }
           return jsonEncode(editor());
         });
       case #crateApiCoreResolveThemeEditorPreview:
@@ -359,8 +384,28 @@ class SkinCore extends ShotCore {
   /// Set by the controller.
   ImeUiSettingsDto? settings;
 
+  SkinTheme? _originOf(String id) {
+    if (!id.startsWith('my.')) return null;
+    final rest = id.substring(3);
+    final dash = rest.lastIndexOf('-');
+    final slug =
+        dash > 0 && RegExp(r'^\d+$').hasMatch(rest.substring(dash + 1))
+        ? rest.substring(0, dash)
+        : rest;
+    return themes.where((t) => t.id == 'keytao.$slug').firstOrNull;
+  }
+
+  Object? _readAt(Map<String, dynamic> root, String? layer, String path) {
+    Object? node = layer == null ? root : root[layer];
+    for (final part in path.split('.')) {
+      node = node is Map ? node[part] : null;
+    }
+    return node;
+  }
+
   String? _accentOverride() {
     if (theme.builtIn) return null;
+    if (_changedControls(theme.source)['accent'] == false) return null;
     final own =
         (theme.source['common'] as Map?)?['accentColor'] as String? ??
         (theme.source['light'] as Map?)?['common']?['accentColor'] as String?;
@@ -396,12 +441,54 @@ class SkinCore extends ShotCore {
     );
   }
 
+  Map<String, bool> _changedControls(Map<String, dynamic> source) {
+    final currentTheme = _handEdited ?? theme;
+    if (currentTheme.builtIn) {
+      return const {
+        'accent': false,
+        'background': false,
+        'cornerRadius': false,
+        'fontWeight': false,
+        'orientation': false,
+        'fontSize': false,
+      };
+    }
+    final origin = _originOf(currentTheme.id);
+
+    bool differs(List<String> paths) {
+      for (final path in paths) {
+        for (final layer in const [null, 'light', 'dark']) {
+          final cur = _readAt(source, layer, path);
+          final orig = origin == null ? null : _readAt(origin.source, layer, path);
+          if (jsonEncode(cur) != jsonEncode(orig)) return true;
+        }
+      }
+      return false;
+    }
+
+    return {
+      'accent': differs(const ['common.accentColor']),
+      'background': differs(const ['common.backgroundColor']),
+      'cornerRadius': differs(const [
+        'common.cornerRadius',
+        'pc.panel.cornerRadius',
+      ]),
+      'fontWeight': differs(const [
+        'common.font.weight',
+        'mobile.keyboard.key.fontWeight',
+      ]),
+      'orientation': differs(const ['pc.panel.orientation']),
+      'fontSize': differs(const ['pc.font.size']),
+    };
+  }
+
   Map<String, dynamic> editor() => {
     // A copy, as from the core.
     'source': _copy((_handEdited ?? theme).source),
     'resolvedLight': resolve((_handEdited ?? theme).source, false),
     'resolvedDark': resolve((_handEdited ?? theme).source, true),
     'colorScheme': 'auto',
+    'changedControls': _changedControls((_handEdited ?? theme).source),
     'capabilities': phone
         ? {
             'platform': 'ios',

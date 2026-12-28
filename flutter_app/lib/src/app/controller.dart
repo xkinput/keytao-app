@@ -1460,6 +1460,7 @@ class AppController extends ChangeNotifier {
   final Set<String> syncedSchemes = {};
   String? lastSchemeSyncAt;
   String? activeThemeId;
+  Map<String, bool>? changedThemeControls;
   List<Map<String, dynamic>> cloudPackages = [];
   bool schemeSyncBusy = false;
   String? schemeSyncError;
@@ -7696,16 +7697,29 @@ class AppController extends ChangeNotifier {
     ),
   ) as Map<String, dynamic>;
 
+  Future<void> _refreshChangedThemeControls() async {
+    try {
+      final decoded = jsonDecode(await core.getThemeEditor());
+      if (decoded is Map && decoded['changedControls'] is Map) {
+        changedThemeControls = {
+          for (final entry in (decoded['changedControls'] as Map).entries)
+            '${entry.key}': entry.value == true,
+        };
+      }
+    } catch (_) {}
+  }
+
   Future<void> _refreshActiveThemeId() async {
     try {
       final themes = await core.getThemeLibrary();
       for (final theme in themes) {
         if (theme.current) {
           activeThemeId = theme.id;
-          return;
+          break;
         }
       }
     } catch (_) {}
+    await _refreshChangedThemeControls();
   }
 
   /// Signals listeners that a theme was added or changed outside
@@ -7736,6 +7750,8 @@ class AppController extends ChangeNotifier {
         uiSettings = await core.getImeUiSettings();
         if (appliedThemeId == null) {
           await _refreshActiveThemeId();
+        } else {
+          await _refreshChangedThemeControls();
         }
         skinRevision++;
       }
@@ -8120,13 +8136,7 @@ class AppController extends ChangeNotifier {
   });
 
   Future<bool> saveFontWeight(String? weight) => _saveAppearance(() async {
-    final targets = weight == null
-        ? themeWeightOverrideTargets(
-            (jsonDecode(await core.getThemeEditor())
-                as Map<String, dynamic>)['source'],
-          )
-        : const ['light', 'dark'];
-    for (final target in targets) {
+    for (final target in const ['light', 'dark']) {
       await core.updateThemeEditor(
         target: target,
         path: 'common.font.weight',

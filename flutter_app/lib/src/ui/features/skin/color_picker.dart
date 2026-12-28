@@ -127,11 +127,13 @@ class AccentPicker extends StatelessWidget {
     this.onPreview,
     this.background = false,
     this.onChanged,
+    this.hasOverride,
   });
   final AppController controller;
   final ValueChanged<String>? onPreview;
   final bool background;
   final Future<void> Function(String)? onChanged;
+  final bool? hasOverride;
 
   String get _selected => background
       ? controller.uiSettings!.backgroundColor
@@ -236,21 +238,27 @@ class AccentPicker extends StatelessWidget {
         ),
       ),
     );
+    final effectiveOverride =
+        hasOverride ??
+        (background
+            ? chosen.isNotEmpty
+            : controller.uiSettings!.accentColorOverride != null);
+    final marked = effectiveOverride ? chosen : '';
     final swatches = Wrap(
       children: [
         for (final MapEntry(key: hex, value: name) in presets.entries)
           swatch(
             label: '$name $hex',
             value: hex,
-            selected: chosen == hex,
-            icon: chosen == hex ? AppIcons.check : null,
+            selected: marked == hex,
+            icon: marked == hex ? AppIcons.check : null,
             onPress: () => _save(hex),
           ),
         Builder(
           builder: (context) => swatch(
             label: _chooseLabel,
             value: own,
-            selected: chosen.isNotEmpty && !presets.containsKey(chosen),
+            selected: marked.isNotEmpty && !presets.containsKey(marked),
             icon: AppIcons.colorPicker,
             radio: false,
             onPress: () => _choose(context, own),
@@ -264,13 +272,10 @@ class AccentPicker extends StatelessWidget {
       padding: EdgeInsets.only(left: inset),
       child: Text(_name, style: AppDensity.of(context).labelStyle),
     );
-    final hasOverride = background
-        ? chosen.isNotEmpty
-        : controller.uiSettings!.accentColorOverride != null;
     final reset = AppIconButton(
       AppIcons.arrowBackUp,
       label: '$_name：恢复默认',
-      onPress: canSave && hasOverride ? () => _save('') : null,
+      onPress: canSave && effectiveOverride ? () => _save('') : null,
     );
     return SearchMark(
       label: _name,
@@ -335,5 +340,6 @@ class BackgroundPicker extends AccentPicker {
     required super.controller,
     super.onPreview,
     super.onChanged,
+    super.hasOverride,
   }) : super(background: true);
 }
