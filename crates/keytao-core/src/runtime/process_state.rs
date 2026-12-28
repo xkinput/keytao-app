@@ -113,6 +113,7 @@ impl ProcessRimeState {
             inner: Arc::downgrade(&session.inner),
             policy: Arc::downgrade(&session.policy),
             context_ascii_mode: Arc::downgrade(&session.context_ascii_mode),
+            voice_available: Arc::downgrade(&session.voice_available),
             pending: Arc::downgrade(&session.pending),
             prediction: Arc::downgrade(&session.prediction),
         });
