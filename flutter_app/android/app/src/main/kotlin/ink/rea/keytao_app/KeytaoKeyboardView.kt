@@ -734,6 +734,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
     }
+    private val symbolInkBounds = android.graphics.Rect()
 
     fun updateConfig(next: KeytaoAndroidImeConfig) {
         if (config.keyboardHeightScale != next.keyboardHeightScale ||
@@ -5573,9 +5574,35 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             } else {
                 item.text
             }
-            canvas.drawText(text, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
+            val drawX = rect.centerX() + symbolOpticalOffsetX(
+                text = text,
+                isEmoji = item.isEmoji,
+                isWide = item.isWide,
+                cellWidth = rect.width(),
+            )
+            canvas.drawText(text, drawX, rect.centerY() + textBaselineOffset(textPaint), textPaint)
         }
         canvas.restore()
+    }
+
+    private fun symbolOpticalOffsetX(
+        text: String,
+        isEmoji: Boolean,
+        isWide: Boolean,
+        cellWidth: Float,
+    ): Float {
+        if (isEmoji || isWide || text.isEmpty()) return 0f
+        val advance = textPaint.measureText(text)
+        textPaint.getTextBounds(text, 0, text.length, symbolInkBounds)
+        return KeytaoSymbolOpticalCenter.horizontalOffsetPx(
+            text = text,
+            isEmoji = isEmoji,
+            isWide = isWide,
+            advanceWidthPx = advance,
+            inkLeftPx = symbolInkBounds.left.toFloat(),
+            inkRightPx = symbolInkBounds.right.toFloat(),
+            cellWidthPx = cellWidth,
+        )
     }
 
     private fun drawSearchMagnifier(canvas: Canvas, rect: RectF, color: Int) {
@@ -6147,7 +6174,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 } else {
                     label
                 }
-                canvas.drawText(fitted, keyRect.rect.centerX(), keyRect.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+                val drawX = keyRect.rect.centerX() + symbolOpticalOffsetX(
+                    text = fitted,
+                    isEmoji = isEmojiPage,
+                    isWide = keyRect.isWideCell,
+                    cellWidth = keyRect.rect.width(),
+                )
+                canvas.drawText(fitted, drawX, keyRect.rect.centerY() + textBaselineOffset(textPaint), textPaint)
             } else {
                 val pressed = activeKeyTouches.values.any { it.keyIndex == index }
                 drawKey(canvas, index, keyRect, keyPressProgress(index, pressed), fx)

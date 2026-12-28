@@ -341,6 +341,30 @@ internal object KeytaoRecentEntriesPolicy {
     }
 }
 
+internal object KeytaoSymbolOpticalCenter {
+    /**
+     * Horizontal X offset (for Paint.Align.CENTER) that centers a symbol's ink bounds
+     * inside its cell while keeping the common baseline unchanged.
+     * Emoji, kaomoji / wide cells, empty ink bounds, and entries wider than the cell
+     * stay at offset 0f.
+     */
+    fun horizontalOffsetPx(
+        text: String,
+        isEmoji: Boolean,
+        isWide: Boolean,
+        advanceWidthPx: Float,
+        inkLeftPx: Float,
+        inkRightPx: Float,
+        cellWidthPx: Float,
+    ): Float {
+        if (isEmoji || isWide || text.isEmpty()) return 0f
+        val inkWidth = inkRightPx - inkLeftPx
+        if (advanceWidthPx <= 0f || inkWidth <= 0f || cellWidthPx <= 0f) return 0f
+        if (advanceWidthPx > cellWidthPx || inkWidth > cellWidthPx) return 0f
+        return advanceWidthPx * 0.5f - (inkLeftPx + inkRightPx) * 0.5f
+    }
+}
+
 internal object KeytaoPageLayout {
     const val RECENT_LABEL_HEIGHT_DP = 20f
     const val CELL_HEIGHT_DP = 42f

@@ -517,4 +517,73 @@ class KeytaoPagesAndSearchTest {
         assertFalse(session.toggle(hasComposition = false).searchEnglishMode)
         assertTrue(session.exit())
     }
+
+    @Test
+    fun `symbol page recent row and search strip optically center full-width punctuation horizontally`() {
+        val cellWidth = 90f
+        val advance = 60f
+        // Opening full-width signs (ink on right half: 30..54, center 42 vs advance/2=30 -> shift -12)
+        for (sign in listOf("【", "《", "「", "（")) {
+            val offset = KeytaoSymbolOpticalCenter.horizontalOffsetPx(
+                text = sign, isEmoji = false, isWide = false,
+                advanceWidthPx = advance, inkLeftPx = 30f, inkRightPx = 54f, cellWidthPx = cellWidth,
+            )
+            assertEquals("opening sign $sign", -12f, offset, 0.01f)
+            // Verify resulting ink center lands at cellCenter:
+            val cellCenter = 150f
+            val leftOrigin = (cellCenter + offset) - advance * 0.5f
+            assertEquals(cellCenter, leftOrigin + (30f + 54f) * 0.5f, 0.01f)
+        }
+        // Closing full-width signs and left-leaning punctuation (ink on left half: 6..30 -> shift +12)
+        for (sign in listOf("】", "》", "」", "）", "：", "；", "！", "？")) {
+            val offset = KeytaoSymbolOpticalCenter.horizontalOffsetPx(
+                text = sign, isEmoji = false, isWide = false,
+                advanceWidthPx = advance, inkLeftPx = 6f, inkRightPx = 30f, cellWidthPx = cellWidth,
+            )
+            assertEquals("closing/punct sign $sign", 12f, offset, 0.01f)
+        }
+        // Symmetric sign: zero shift.
+        assertEquals(
+            0f,
+            KeytaoSymbolOpticalCenter.horizontalOffsetPx("¥", false, false, 60f, 6f, 54f, cellWidth),
+            0.01f,
+        )
+        // Kaomoji / wide cell and emoji stay untouched.
+        assertEquals(
+            0f,
+            KeytaoSymbolOpticalCenter.horizontalOffsetPx("(^_^)", isEmoji = false, isWide = true, 80f, 10f, 78f, 160f),
+            0.01f,
+        )
+        assertEquals(
+            0f,
+            KeytaoSymbolOpticalCenter.horizontalOffsetPx("😀", isEmoji = true, isWide = false, 70f, 8f, 68f, cellWidth),
+            0.01f,
+        )
+        // Entry wider than cell stays untouched.
+        assertEquals(
+            0f,
+            KeytaoSymbolOpticalCenter.horizontalOffsetPx("......", isEmoji = false, isWide = false, 95f, 5f, 92f, cellWidth),
+            0.01f,
+        )
+
+        val viewSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        val bodyDraw = viewSource.substringAfter("private fun drawCategorizedBodyKeys(")
+            .substringBefore("private fun drawStickyFooterKeys(")
+        assertTrue(
+            "drawCategorizedBodyKeys must optically center symbol cells horizontally",
+            bodyDraw.contains("symbolOpticalOffsetX("),
+        )
+        val stripDraw = viewSource.substringAfter("private fun drawSearchResultStrip(")
+            .substringBefore("private fun symbolOpticalOffsetX(")
+        assertTrue(
+            "drawSearchResultStrip must optically center symbol entries horizontally",
+            stripDraw.contains("symbolOpticalOffsetX("),
+        )
+        val helperBody = viewSource.substringAfter("private fun symbolOpticalOffsetX(")
+            .substringBefore("private fun drawSearchMagnifier(")
+        assertTrue(
+            "symbolOpticalOffsetX must delegate to KeytaoSymbolOpticalCenter.horizontalOffsetPx",
+            helperBody.contains("KeytaoSymbolOpticalCenter.horizontalOffsetPx"),
+        )
+    }
 }
