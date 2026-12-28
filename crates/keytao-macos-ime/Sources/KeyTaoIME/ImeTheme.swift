@@ -330,7 +330,8 @@ final class ImeThemeManager {
         let colorScheme = systemColorScheme()
         pushSystemColorSchemeLocked(colorScheme)
         let defaultSignature = defaultThemePath.map { fileSignature(for: $0) } ?? "missing"
-        let signature = "\(defaultSignature)|\(fileSignature(for: userThemePath))|\(fontsDirectorySignature())|\(colorScheme.rawValue)"
+        let fontsStamp = ThemeImportedFontRegistry.directoryMtimeSignature(at: fontsDirectory.path)
+        let signature = "\(defaultSignature)|\(fileSignature(for: userThemePath))|\(fontsStamp)|\(colorScheme.rawValue)"
 
         if signature == cachedSignature {
             return cachedTheme
@@ -341,7 +342,12 @@ final class ImeThemeManager {
             userPath: userThemePath,
             systemColorScheme: colorScheme
         ) ?? .default
-        ThemeImportedFontRegistry.shared.activate(file: theme.font.effectiveFile)
+        ThemeImportedFontRegistry.shared.activate(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            directoryStamp: fontsStamp
+        )
         cachedSignature = signature
         cachedTheme = theme
         return theme
@@ -423,17 +429,6 @@ final class ImeThemeManager {
         let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         return "\(modified):\(size)"
-    }
-
-    private func fontsDirectorySignature() -> String {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: fontsDirectory.path) else {
-            return "missing"
-        }
-        return entries
-            .filter { !$0.hasPrefix(".") }
-            .sorted()
-            .map { name in "\(name):\(fileSignature(for: fontsDirectory.appendingPathComponent(name).path))" }
-            .joined(separator: ";")
     }
 
     private func systemColorScheme() -> EffectiveThemeColorScheme {

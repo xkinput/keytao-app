@@ -1,5 +1,6 @@
 import Cocoa
 import CoreText
+import Darwin
 
 enum ThemeFontWeight: String, Codable {
     case ultraLight = "ultralight"
@@ -53,102 +54,189 @@ enum ThemeFontWeight: String, Codable {
 final class ThemeImportedFontRegistry {
     static let shared = ThemeImportedFontRegistry()
 
-    private struct ActiveFont {
+    private struct RequestKey: Equatable {
         let path: String
-        let url: URL
-        let descriptors: [CTFontDescriptor]
-        let weightRanges: [Int: ClosedRange<Double>]
+        let family: String?
+        let index: Int
+        let directoryStamp: String?
+
+        func matchesLookup(path: String, family: String?, index: Int) -> Bool {
+            self.path == path && self.family == family && self.index == index
+        }
+    }
+
+    private struct KeptFace {
+        let descriptor: CTFontDescriptor
+        let weightTrait: Double
+        let weightAxisRange: ClosedRange<Double>?
+    }
+
+    private enum State {
+        case none
+        case active(key: RequestKey, url: URL, faces: [KeptFace])
+        case unusable(key: RequestKey)
     }
 
     private static let weightAxisTag = NSNumber(value: 0x77676874) // 'wght'
 
     private let lock = NSLock()
-    private var active: ActiveFont?
+    private var state: State = .none
+    private(set) var registerAttemptCount = 0
+    private(set) var descriptorLoadCount = 0
+
+    var registerFontURL: (URL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Bool = { url, error in
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, error)
+    }
+    var unregisterFontURL: (URL) -> Bool = { url in
+        CTFontManagerUnregisterFontsForURL(url as CFURL, .process, nil)
+    }
+    var createDescriptorsForURL: (URL) -> [CTFontDescriptor]? = { url in
+        CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor]
+    }
+
+    /// Single `stat` of the fonts directory's modification time; never lists entries.
+    static func directoryMtimeSignature(at path: String) -> String {
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return "missing"
+        }
+        return "\(st.st_mtimespec.tv_sec):\(st.st_mtimespec.tv_nsec)"
+    }
 
     @discardableResult
-    func activate(file path: String?) -> Bool {
+    func activate(
+        family: String? = nil,
+        file path: String?,
+        index: Int? = nil,
+        directoryStamp: String? = nil
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        return activateLocked(family: family, file: path, index: index, directoryStamp: directoryStamp)
+    }
 
-        let normalized = path.flatMap { $0.isEmpty ? nil : $0 }
-        if active?.path == normalized {
-            return true
-        }
+    private func activateLocked(
+        family: String?,
+        file path: String?,
+        index: Int?,
+        directoryStamp: String?
+    ) -> Bool {
+        let normalizedPath = path.flatMap { $0.isEmpty ? nil : $0 }
+        let normalizedFamily = Self.normalizeFamily(family)
+        let normalizedIndex = max(0, index ?? 0)
 
-        if let previous = active {
-            CTFontManagerUnregisterFontsForURL(previous.url as CFURL, .process, nil)
-            active = nil
-        }
-
-        guard let normalized else {
-            return true
-        }
-
-        let url = URL(fileURLWithPath: normalized)
-        var cfError: Unmanaged<CFError>?
-        let registered = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &cfError)
-        let alreadyRegistered: Bool
-        if registered {
-            alreadyRegistered = false
-        } else if let error = cfError?.takeRetainedValue() {
-            alreadyRegistered = CFErrorGetDomain(error) as String == kCTFontManagerErrorDomain as String
-                && CFErrorGetCode(error) == CTFontManagerError.alreadyRegistered.rawValue
-        } else {
-            alreadyRegistered = false
-        }
-        guard registered || alreadyRegistered else {
-            return false
-        }
-
-        guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-              !descriptors.isEmpty else {
-            if registered {
-                CTFontManagerUnregisterFontsForURL(url as CFURL, .process, nil)
+        guard let normalizedPath else {
+            if case .active(_, let previousURL, _) = state {
+                _ = unregisterFontURL(previousURL)
             }
+            state = .none
+            return true
+        }
+
+        let request = RequestKey(
+            path: normalizedPath,
+            family: normalizedFamily,
+            index: normalizedIndex,
+            directoryStamp: directoryStamp
+        )
+
+        switch state {
+        case .active(let currentKey, _, _) where currentKey == request:
+            return true
+        case .unusable(let failedKey) where failedKey == request:
+            return false
+        default:
+            break
+        }
+
+        var reusableRegisteredURL: URL?
+        if case .active(let oldKey, let oldURL, _) = state {
+            if oldKey.path == normalizedPath && oldKey.directoryStamp == directoryStamp {
+                reusableRegisteredURL = oldURL
+            } else {
+                _ = unregisterFontURL(oldURL)
+            }
+        }
+
+        let url = reusableRegisteredURL ?? URL(fileURLWithPath: normalizedPath)
+        if reusableRegisteredURL == nil {
+            registerAttemptCount += 1
+            var cfError: Unmanaged<CFError>?
+            let registered = registerFontURL(url, &cfError)
+            let alreadyRegistered: Bool
+            if registered {
+                alreadyRegistered = false
+            } else if let error = cfError?.takeRetainedValue() {
+                alreadyRegistered = CFErrorGetDomain(error) as String == kCTFontManagerErrorDomain as String
+                    && CFErrorGetCode(error) == CTFontManagerError.alreadyRegistered.rawValue
+            } else {
+                alreadyRegistered = false
+            }
+            guard registered || alreadyRegistered else {
+                state = .unusable(key: request)
+                return false
+            }
+        }
+
+        descriptorLoadCount += 1
+        guard let allDescriptors = createDescriptorsForURL(url), !allDescriptors.isEmpty else {
+            _ = unregisterFontURL(url)
+            state = .unusable(key: request)
             return false
         }
 
-        active = ActiveFont(
-            path: normalized,
+        let selectedDescriptors = Self.selectDescriptors(
+            allDescriptors,
             url: url,
-            descriptors: descriptors,
-            weightRanges: Self.variationWeightRanges(for: descriptors)
+            targetFamily: normalizedFamily,
+            faceIndex: normalizedIndex
         )
+        guard !selectedDescriptors.isEmpty else {
+            _ = unregisterFontURL(url)
+            state = .unusable(key: request)
+            return false
+        }
+
+        let faces = Self.buildKeptFaces(from: selectedDescriptors)
+        state = .active(key: request, url: url, faces: faces)
         return true
     }
 
-    func font(file path: String, index: Int?, size: CGFloat, weight: ThemeFontWeight) -> NSFont? {
+    func font(
+        family: String? = nil,
+        file path: String,
+        index: Int?,
+        size: CGFloat,
+        weight: ThemeFontWeight
+    ) -> NSFont? {
+        let normalizedFamily = Self.normalizeFamily(family)
+        let normalizedIndex = max(0, index ?? 0)
+
         lock.lock()
-        let cached = active?.path == path ? active : nil
+        let faces: [KeptFace]?
+        switch state {
+        case .active(let activeKey, _, let kept)
+            where activeKey.matchesLookup(path: path, family: normalizedFamily, index: normalizedIndex):
+            faces = kept
+        case .unusable(let failedKey)
+            where failedKey.matchesLookup(path: path, family: normalizedFamily, index: normalizedIndex):
+            faces = nil
+        default:
+            if activateLocked(family: family, file: path, index: index, directoryStamp: nil),
+               case .active(_, _, let kept) = state {
+                faces = kept
+            } else {
+                faces = nil
+            }
+        }
         lock.unlock()
 
-        let descriptors: [CTFontDescriptor]
-        let weightRanges: [Int: ClosedRange<Double>]
-        if let cached {
-            descriptors = cached.descriptors
-            weightRanges = cached.weightRanges
-        } else {
-            let url = URL(fileURLWithPath: path)
-            guard let loaded = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-                  !loaded.isEmpty else {
-                return nil
-            }
-            descriptors = loaded
-            weightRanges = Self.variationWeightRanges(for: loaded)
-        }
-
-        let baseIndex = max(0, index ?? 0)
-        guard baseIndex < descriptors.count else {
+        guard let faces, let chosen = Self.bestFace(in: faces, targetWeight: Double(weight.nsWeight.rawValue)) else {
             return nil
         }
 
-        let selectedIndex = Self.bestFaceIndex(
-            in: descriptors,
-            baseIndex: baseIndex,
-            targetWeight: Double(weight.nsWeight.rawValue)
-        )
-        var descriptor = descriptors[selectedIndex]
-        if let range = weightRanges[selectedIndex] {
+        var descriptor = chosen.descriptor
+        if let range = chosen.weightAxisRange {
             let clamped = min(max(weight.cssWeight, range.lowerBound), range.upperBound)
             descriptor = CTFontDescriptorCreateCopyWithVariation(
                 descriptor,
@@ -159,32 +247,136 @@ final class ThemeImportedFontRegistry {
         return CTFontCreateWithFontDescriptor(descriptor, size, nil) as NSFont
     }
 
-    private static func bestFaceIndex(
-        in descriptors: [CTFontDescriptor],
-        baseIndex: Int,
-        targetWeight: Double
-    ) -> Int {
-        guard descriptors.count > 1 else { return baseIndex }
-        let base = descriptors[baseIndex]
-        guard let baseFamily = CTFontDescriptorCopyAttribute(base, kCTFontFamilyNameAttribute) as? String else {
-            return baseIndex
+    private static func normalizeFamily(_ family: String?) -> String? {
+        guard let trimmed = family?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
         }
-        let baseItalic = isItalic(base)
-        var bestIndex = baseIndex
-        var bestDistance = abs(weightTrait(base) - targetWeight)
-        for index in descriptors.indices where index != baseIndex {
-            let candidate = descriptors[index]
-            guard (CTFontDescriptorCopyAttribute(candidate, kCTFontFamilyNameAttribute) as? String) == baseFamily,
-                  isItalic(candidate) == baseItalic else {
-                continue
+        return trimmed
+    }
+
+    private static func selectDescriptors(
+        _ descriptors: [CTFontDescriptor],
+        url: URL,
+        targetFamily: String?,
+        faceIndex: Int
+    ) -> [CTFontDescriptor] {
+        if let targetFamily {
+            var englishMatches: [CTFontDescriptor] = []
+            var groupOrder: [String] = []
+            var groupsByEnglish: [String: [CTFontDescriptor]] = [:]
+            var ungrouped: [CTFontDescriptor] = []
+
+            for descriptor in descriptors {
+                if let eng = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute) as? String {
+                    if eng.caseInsensitiveCompare(targetFamily) == .orderedSame {
+                        englishMatches.append(descriptor)
+                    }
+                    if groupsByEnglish[eng] == nil {
+                        groupOrder.append(eng)
+                        groupsByEnglish[eng] = [descriptor]
+                    } else {
+                        groupsByEnglish[eng]?.append(descriptor)
+                    }
+                } else {
+                    ungrouped.append(descriptor)
+                }
             }
-            let distance = abs(weightTrait(candidate) - targetWeight)
+            if !englishMatches.isEmpty {
+                return englishMatches
+            }
+
+            // Check OS-localized family name once per unique English family group.
+            var localizedMatches: [CTFontDescriptor] = []
+            for key in groupOrder {
+                guard let group = groupsByEnglish[key], let first = group.first else { continue }
+                if let loc = CTFontDescriptorCopyLocalizedAttribute(first, kCTFontFamilyNameAttribute, nil) as? String,
+                   loc.caseInsensitiveCompare(targetFamily) == .orderedSame {
+                    localizedMatches.append(contentsOf: group)
+                }
+            }
+            for descriptor in ungrouped {
+                if let loc = CTFontDescriptorCopyLocalizedAttribute(descriptor, kCTFontFamilyNameAttribute, nil) as? String,
+                   loc.caseInsensitiveCompare(targetFamily) == .orderedSame {
+                    localizedMatches.append(descriptor)
+                }
+            }
+            if !localizedMatches.isEmpty {
+                return localizedMatches
+            }
+
+            // Check all localized name-table entries (e.g. CJK family name on an English-locale OS).
+            var nameTableMatches: [CTFontDescriptor] = []
+            for key in groupOrder {
+                guard let group = groupsByEnglish[key], let first = group.first else { continue }
+                if fontNameTableMatchesFamily(first, targetFamily: targetFamily) {
+                    nameTableMatches.append(contentsOf: group)
+                }
+            }
+            for descriptor in ungrouped {
+                if fontNameTableMatchesFamily(descriptor, targetFamily: targetFamily) {
+                    nameTableMatches.append(descriptor)
+                }
+            }
+            if !nameTableMatches.isEmpty {
+                return nameTableMatches
+            }
+        }
+
+        // Index fallback only when no name matched and CoreText did not expand named instances.
+        guard let faceCount = sfntFaceCount(at: url),
+              descriptors.count == faceCount,
+              faceIndex < descriptors.count else {
+            return []
+        }
+        let chosen = descriptors[faceIndex]
+        if let chosenFamily = CTFontDescriptorCopyAttribute(chosen, kCTFontFamilyNameAttribute) as? String {
+            let sameFamily = descriptors.filter {
+                (CTFontDescriptorCopyAttribute($0, kCTFontFamilyNameAttribute) as? String) == chosenFamily
+            }
+            if !sameFamily.isEmpty {
+                return sameFamily
+            }
+        }
+        return [chosen]
+    }
+
+    private static func buildKeptFaces(from descriptors: [CTFontDescriptor]) -> [KeptFace] {
+        let upright = descriptors.filter { !isItalic($0) }
+        let kept = upright.isEmpty ? descriptors : upright
+
+        var cachedVariableRange: ClosedRange<Double>?
+        var probedVariableRange = false
+        var faces: [KeptFace] = []
+        faces.reserveCapacity(kept.count)
+
+        for descriptor in kept {
+            let weight = weightTrait(descriptor)
+            let range: ClosedRange<Double>?
+            if CTFontDescriptorCopyAttribute(descriptor, kCTFontVariationAttribute) != nil {
+                if !probedVariableRange {
+                    cachedVariableRange = variationWeightRange(for: descriptor)
+                    probedVariableRange = true
+                }
+                range = cachedVariableRange
+            } else {
+                range = variationWeightRange(for: descriptor)
+            }
+            faces.append(KeptFace(descriptor: descriptor, weightTrait: weight, weightAxisRange: range))
+        }
+        return faces
+    }
+
+    private static func bestFace(in faces: [KeptFace], targetWeight: Double) -> KeptFace? {
+        guard var best = faces.first else { return nil }
+        var bestDistance = abs(best.weightTrait - targetWeight)
+        for face in faces.dropFirst() {
+            let distance = abs(face.weightTrait - targetWeight)
             if distance + 1e-6 < bestDistance {
                 bestDistance = distance
-                bestIndex = index
+                best = face
             }
         }
-        return bestIndex
+        return best
     }
 
     private static func weightTrait(_ descriptor: CTFontDescriptor) -> Double {
@@ -203,24 +395,89 @@ final class ThemeImportedFontRegistry {
         return (symbolic & CTFontSymbolicTraits.traitItalic.rawValue) != 0
     }
 
-    private static func variationWeightRanges(for descriptors: [CTFontDescriptor]) -> [Int: ClosedRange<Double>] {
-        var ranges: [Int: ClosedRange<Double>] = [:]
-        for (index, descriptor) in descriptors.enumerated() {
-            let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
-            guard let axes = CTFontCopyVariationAxes(ctFont) as? [[CFString: Any]] else { continue }
-            for axis in axes {
-                guard let id = axis[kCTFontVariationAxisIdentifierKey] as? Int,
-                      id == Self.weightAxisTag.intValue,
-                      let minValue = axis[kCTFontVariationAxisMinimumValueKey] as? Double,
-                      let maxValue = axis[kCTFontVariationAxisMaximumValueKey] as? Double,
-                      minValue <= maxValue else {
-                    continue
-                }
-                ranges[index] = minValue...maxValue
-                break
+    private static func variationWeightRange(for descriptor: CTFontDescriptor) -> ClosedRange<Double>? {
+        let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
+        guard let axes = CTFontCopyVariationAxes(ctFont) as? [[CFString: Any]] else { return nil }
+        for axis in axes {
+            guard let id = axis[kCTFontVariationAxisIdentifierKey] as? Int,
+                  id == Self.weightAxisTag.intValue,
+                  let minValue = axis[kCTFontVariationAxisMinimumValueKey] as? Double,
+                  let maxValue = axis[kCTFontVariationAxisMaximumValueKey] as? Double,
+                  minValue <= maxValue else {
+                continue
+            }
+            return minValue...maxValue
+        }
+        return nil
+    }
+
+    private static func fontNameTableMatchesFamily(_ descriptor: CTFontDescriptor, targetFamily: String) -> Bool {
+        let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
+        guard let table = CTFontCopyTable(ctFont, CTFontTableTag(kCTFontTableName), []) as Data?,
+              table.count >= 6 else {
+            return false
+        }
+        func u16(_ offset: Int) -> Int {
+            Int(table[offset]) << 8 | Int(table[offset + 1])
+        }
+        let count = u16(2)
+        let stringOffset = u16(4)
+        guard stringOffset <= table.count else { return false }
+        for i in 0..<count {
+            let rec = 6 + i * 12
+            guard rec + 12 <= table.count else { break }
+            let nameID = u16(rec + 6)
+            guard nameID == 1 || nameID == 16 else { continue }
+            let platformID = u16(rec)
+            let encodingID = u16(rec + 2)
+            let length = u16(rec + 8)
+            let offset = u16(rec + 10)
+            let start = stringOffset + offset
+            guard length > 0, start >= stringOffset, start + length <= table.count else { continue }
+            let slice = table[start..<(start + length)]
+            let decoded: String?
+            if platformID == 0 || platformID == 3 {
+                decoded = String(data: slice, encoding: .utf16BigEndian)
+            } else if platformID == 1 && encodingID == 0 {
+                decoded = String(data: slice, encoding: .macOSRoman)
+            } else {
+                decoded = nil
+            }
+            if let name = decoded?.trimmingCharacters(in: .whitespacesAndNewlines),
+               name.caseInsensitiveCompare(targetFamily) == .orderedSame {
+                return true
             }
         }
-        return ranges
+        return false
+    }
+
+    private static func sfntFaceCount(at url: URL) -> Int? {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var header = [UInt8](repeating: 0, count: 12)
+        let count = header.withUnsafeMutableBytes { buf in
+            read(fd, buf.baseAddress, buf.count)
+        }
+        guard count >= 4 else { return nil }
+        if header[0] == 0x74, header[1] == 0x74, header[2] == 0x63, header[3] == 0x66 {
+            guard count >= 12 else { return nil }
+            let faces = (UInt32(header[8]) << 24)
+                | (UInt32(header[9]) << 16)
+                | (UInt32(header[10]) << 8)
+                | UInt32(header[11])
+            return faces > 0 ? Int(faces) : nil
+        }
+        let tag = (UInt32(header[0]) << 24)
+            | (UInt32(header[1]) << 16)
+            | (UInt32(header[2]) << 8)
+            | UInt32(header[3])
+        switch tag {
+        case 0x00010000, 0x4F54544F, 0x74727565, 0x74797031:
+            return 1
+        default:
+            return nil
+        }
     }
 }
 
@@ -234,6 +491,7 @@ extension NSFont {
     ) -> NSFont {
         if let file, !file.isEmpty {
             return ThemeImportedFontRegistry.shared.font(
+                family: family,
                 file: file,
                 index: index,
                 size: size,
@@ -252,6 +510,7 @@ extension NSFont {
     ) -> NSFont {
         if let file, !file.isEmpty {
             return ThemeImportedFontRegistry.shared.font(
+                family: family,
                 file: file,
                 index: index,
                 size: size,
