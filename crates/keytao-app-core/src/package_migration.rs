@@ -692,8 +692,11 @@ fn preserved_during_migration(name: &str) -> bool {
             | "theme-backgrounds"
             | crate::grammar_models::MODELS_DIR
             | "keyboard.yaml"
+            | "keyboard.yaml.bak"
+            | ".keyboard.seed"
             | "keyboards"
             | "keyboard-layout.yaml"
+            | "clipboard"
             | "libjd"
             | "runtime-log.json"
             | "android_ime.json"
@@ -704,7 +707,10 @@ fn preserved_during_migration(name: &str) -> bool {
             | ".rime-data.lock"
             | ".rime-data.staging"
             | ".rime-data.previous"
+            | ".rime-data-staging"
+            | ".rime-data-previous"
             | "auth-tokens.json"
+            | crate::account::CLOUD_PREDICTION_AUTH
             | keytao_core::RELOAD_STAMP_FILE_NAME
             | keytao_core::english_mode::SETTINGS_FILE
             | crate::account::USER_DICTIONARY
@@ -718,6 +724,16 @@ fn preserved_during_migration(name: &str) -> bool {
         || crate::grammar_models::CATALOG
             .iter()
             .any(|model| lower == model.manifest_file)
+        || [
+            crate::ime_settings::mobile_key_sounds_dir(Path::new("")),
+            keytao_theme::font_resolution::user_fonts_dir(Path::new("theme.yaml")),
+        ]
+        .iter()
+        .any(|dir| {
+            dir.file_name()
+                .and_then(|entry| entry.to_str())
+                .is_some_and(|entry| entry.eq_ignore_ascii_case(&lower))
+        })
 }
 
 pub(crate) fn control_entry(name: &str) -> bool {
@@ -1338,5 +1354,98 @@ mod tests {
                 .exists()
         );
         drop(held);
+    }
+
+    #[test]
+    fn migration_preserves_sounds_fonts_auth_themes_keyboards_and_mobile_files() {
+        let _serial = crate::wanxiang::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let core = fixture(&temp.path().join("data"), "4.0.0");
+        let root = temp.path().join("rime");
+        fs::create_dir_all(&root).unwrap();
+
+        // Legacy flat scheme files trigger migration.
+        put(&root, "default.yaml", b"schema_list: [{schema: xmjd6}]\n");
+        put(&root, "xmjd6.schema.yaml", b"schema: {schema_id: xmjd6}\n");
+
+        crate::ime_settings::ensure_builtin_key_sounds_materialized(&root, "system").unwrap();
+        let sounds_dir = crate::ime_settings::mobile_key_sounds_dir(&root);
+        fs::write(sounds_dir.join("custom-click.wav"), b"RIFFcustom-sound").unwrap();
+        fs::write(
+            sounds_dir.join("library.json"),
+            br#"{"items":[{"filename":"custom-click.wav","name":"Click"}]}"#,
+        )
+        .unwrap();
+
+        let fonts_dir = keytao_theme::font_resolution::user_fonts_dir(&root.join("theme.yaml"));
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::write(fonts_dir.join("0123456789abcdef.ttf"), b"font-bytes").unwrap();
+
+        crate::account::sync_prediction_auth(&root, Some("test-token"));
+
+        for (relative, bytes) in [
+            ("theme.yaml", b"ui: {}\n".as_slice()),
+            ("themes/my.custom.yaml", b"id: my.custom\n"),
+            ("theme-backgrounds/dune-light.png", b"png-bytes"),
+            ("keyboard.yaml", b"layers: {}\n"),
+            ("keyboards/my.custom.yaml", b"id: my.custom\n"),
+            (".keyboard.seed", b"0123456789abcdef"),
+            ("keyboard.yaml.bak", b"old-keyboard\n"),
+            ("clipboard/history.json", b"[]"),
+            ("clipboard/item-1.png", b"clip-img"),
+            (".rime-data-staging/default.yaml", b"staged"),
+            (".rime-data-previous/default.yaml", b"previous"),
+        ] {
+            put(&root, relative, bytes);
+        }
+
+        let mut expected = BTreeMap::new();
+        for entry in fs::read_dir(&sounds_dir).unwrap() {
+            let entry = entry.unwrap();
+            let relative = format!("key-sounds/{}", entry.file_name().to_string_lossy());
+            expected.insert(relative, fs::read(entry.path()).unwrap());
+        }
+        for relative in [
+            "fonts/0123456789abcdef.ttf",
+            "cloud-prediction-auth.json",
+            "theme.yaml",
+            "themes/my.custom.yaml",
+            "theme-backgrounds/dune-light.png",
+            "keyboard.yaml",
+            "keyboards/my.custom.yaml",
+            ".keyboard.seed",
+            "keyboard.yaml.bak",
+            "clipboard/history.json",
+            "clipboard/item-1.png",
+            ".rime-data-staging/default.yaml",
+            ".rime-data-previous/default.yaml",
+        ] {
+            expected.insert(relative.into(), fs::read(root.join(relative)).unwrap());
+        }
+
+        assert!(RuntimeDirs::needs_migration(&root));
+        start_app(&core, &root).unwrap();
+        assert!(!RuntimeDirs::needs_migration(&root));
+        assert!(RuntimeDirs::migration_complete(&root));
+
+        let backup = root.join("migrations/4.0.0");
+        assert!(backup.join("default.yaml").is_file());
+        assert!(backup.join("xmjd6.schema.yaml").is_file());
+
+        for (relative, bytes) in expected {
+            assert_eq!(
+                fs::read(root.join(&relative)).unwrap_or_else(|error| {
+                    panic!("{relative} was not preserved in root: {error}")
+                }),
+                bytes,
+                "{relative} bytes changed during migration"
+            );
+            assert!(
+                !backup.join(&relative).exists(),
+                "{relative} must not be moved into migrations backup"
+            );
+        }
     }
 }
