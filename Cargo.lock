@@ -1820,6 +1820,7 @@ dependencies = [
  "keytao-app-core",
  "keytao-core",
  "keytao-theme",
+ "keytao-voice",
  "ksni",
  "libc",
  "memmap2 0.9.10",

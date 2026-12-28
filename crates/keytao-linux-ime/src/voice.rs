@@ -1,0 +1,1710 @@
+//! Shared Linux voice-input controller used by every backend (X11/XIM,
+//! wlroots Wayland, KDE Wayland, IBus shim with X11 overlay or Kimpanel, and
+//! GNOME IBus engine).
+//!
+//! All dictation lifecycle rules, helper discovery, field ownership, Esc
+//! interception, composition deferral, retry timeout, fade animation timing,
+//! GNOME/Kimpanel auxiliary text formatting, and Linux button filtering live
+//! here so no backend carries its own copy of the rules.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use keytao_theme::{
+    voice_bar::{
+        self, fade_state, layout_voice_bar, Rect, Size, VoiceBarButtonAction, VoiceBarInput,
+        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
+        VOICE_MODEL_DOWNLOAD_URI,
+    },
+    FontWeight,
+};
+use keytao_voice::{Dictation, HelperSpec, Phase};
+
+/// Executable name of the offline speech recognition helper sitting beside
+/// `keytao-ime`.
+pub const HELPER_BIN_NAME: &str = "keytao-voice";
+
+/// X11 / XKB / IBus keysym for Escape.
+pub const XK_ESCAPE: u32 = 0xff1b;
+
+/// Non-animated poll cadence while voice is active (listening in background,
+/// starting, error countdown, or waiting for composition / commit retry).
+pub const POLL_VIEW_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Animation tick cadence while fading in/out or animating level bars/spinner.
+pub const POLL_ANIM_INTERVAL: Duration = Duration::from_millis(16);
+
+/// How long finished text waits for an open composition to close (before force-
+/// committing the composition) or for a refusing application to accept it.
+pub const PENDING_TEXT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const RIME_MOD_CONTROL: u32 = 1 << 2;
+const RIME_MOD_ALT: u32 = 1 << 3;
+const RIME_MOD_SUPER: u32 = 1 << 26;
+
+/// Identifies the input field / context that owns an active dictation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum FieldId {
+    WaylandWlroots(u64),
+    WaylandKde(u64),
+    X11 {
+        client_win: u32,
+        im_id: u16,
+        ic_id: u16,
+    },
+    IbusContext(u64),
+    GnomeEngine(u64),
+}
+
+/// Result of inspecting a key press against the active voice state before
+/// handing the key to librime / the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyIntercept {
+    /// Esc during `Listening` or `Converting`: dictation cancelled and key
+    /// (plus its release) must be swallowed.
+    CancelAndSwallow,
+    /// A visible error bar was dismissed by this key; the key itself proceeds
+    /// untouched.
+    DismissedError,
+    /// Voice did not intercept the key.
+    PassThrough,
+}
+
+/// Result of handling a `voice_toggle` key event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToggleOutcome {
+    /// Password/PIN/hidden-text field or daemon disabled: shortcut does nothing.
+    Ignored,
+    /// Helper binary is not installed: voice does not exist; forward shortcut to
+    /// the application and show nothing.
+    HelperMissing,
+    /// Toggle was accepted by the voice controller; caller swallows key/release
+    /// and applies the returned tick.
+    Handled(VoiceTick),
+}
+
+/// Snapshot of what the floating voice bar should render right now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceBarFrame {
+    pub phase: VoiceBarPhase,
+    pub text: String,
+    pub level: f32,
+    pub anim_time: Duration,
+    pub opacity: f32,
+    pub offset_y: f32,
+    pub reduce_motion: bool,
+}
+
+/// Finished recognition text ready to be written into the owner field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingCommit {
+    pub id: u64,
+    pub text: String,
+    /// True when finished text waited >= 10 s while a composition stayed open:
+    /// commit the open composition before writing `text`.
+    pub commit_composition_first: bool,
+}
+
+/// Output of one non-blocking voice tick for the owner field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceTick {
+    /// Visual bar frame to display, or `None` when the bar must be hidden.
+    pub bar: Option<VoiceBarFrame>,
+    /// Auxiliary text for GNOME / Kimpanel-only mode (`None` when hidden or
+    /// when a composition is open).
+    pub auxiliary_text: Option<String>,
+    /// Finished text ready to commit into the owner field, if any.
+    pub commit: Option<PendingCommit>,
+    /// Delay until the next tick, or `None` when completely idle (no timer).
+    pub next_poll: Option<Duration>,
+}
+
+impl VoiceTick {
+    pub fn idle() -> Self {
+        Self {
+            bar: None,
+            auxiliary_text: None,
+            commit: None,
+            next_poll: None,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn poll_timeout_ms(&self) -> i32 {
+        self.next_poll
+            .map(|d| d.as_millis().min(i32::MAX as u128) as i32)
+            .unwrap_or(-1)
+    }
+}
+
+/// Convert `keytao_voice::Phase` into `keytao_theme::voice_bar::VoiceBarPhase`.
+pub const fn phase_to_bar_phase(phase: Phase) -> VoiceBarPhase {
+    match phase {
+        Phase::Hidden => VoiceBarPhase::Hidden,
+        Phase::Listening => VoiceBarPhase::Listening,
+        Phase::Converting => VoiceBarPhase::Converting,
+        Phase::NoPermission => VoiceBarPhase::NoPermission,
+        Phase::NoMicrophone => VoiceBarPhase::NoMicrophone,
+        Phase::NoModel => VoiceBarPhase::NoModel,
+        Phase::Failed => VoiceBarPhase::Failed,
+    }
+}
+
+/// Auxiliary text for GNOME (`draws_candidates() == false`) and Kimpanel-only
+/// fallback. Never called while a composition is open.
+pub fn auxiliary_text(phase: Phase, text: &str) -> Option<String> {
+    auxiliary_text_for_bar_phase(phase_to_bar_phase(phase), text)
+}
+
+pub fn auxiliary_text_for_bar_phase(phase: VoiceBarPhase, text: &str) -> Option<String> {
+    match phase {
+        VoiceBarPhase::Hidden => None,
+        VoiceBarPhase::Listening | VoiceBarPhase::Converting => {
+            if text.trim().is_empty() {
+                Some("🎤 …".to_owned())
+            } else {
+                Some(format!("🎤 {text}"))
+            }
+        }
+        VoiceBarPhase::NoPermission => Some("🎤 没有麦克风权限".to_owned()),
+        VoiceBarPhase::NoModel => Some("🎤 还没有语音模型".to_owned()),
+        VoiceBarPhase::NoMicrophone => Some("🎤 没有找到麦克风".to_owned()),
+        VoiceBarPhase::Failed => Some("🎤 没有识别成功".to_owned()),
+    }
+}
+
+/// Lay out the voice bar for Linux using the shared `keytao_theme::voice_bar`
+/// layout, omitting the `[去开启]` button on `NoPermission` because Linux has
+/// no common microphone permission settings page.
+pub fn layout_linux_voice_bar<F>(
+    input: &VoiceBarInput<'_>,
+    measure_text: F,
+) -> Option<VoiceBarLayout>
+where
+    F: FnMut(&str, f32, FontWeight) -> Size,
+{
+    let mut layout = layout_voice_bar(input, measure_text)?;
+    if input.phase == VoiceBarPhase::NoPermission {
+        let before_len = layout.items.len();
+        layout.items.retain(|item| {
+            !matches!(
+                item,
+                VoiceBarItem::Button {
+                    action: VoiceBarButtonAction::OpenMicrophoneSettings,
+                    ..
+                }
+            )
+        });
+        if layout.items.len() != before_len {
+            let s = if input.scale.is_finite() && input.scale > 0.0 {
+                input.scale
+            } else {
+                1.0
+            };
+            let pad_x = BAR_PADDING_X * s;
+            let max_w = BAR_MAX_WIDTH * s;
+            let mut content_right = pad_x;
+            for item in &mut layout.items {
+                match item {
+                    VoiceBarItem::Icon { rect, .. } => {
+                        content_right = content_right.max(rect.right());
+                    }
+                    VoiceBarItem::LevelBars { rects, .. } => {
+                        if let Some(last) = rects.last() {
+                            content_right = content_right.max(last.right());
+                        }
+                    }
+                    VoiceBarItem::Text {
+                        x,
+                        width,
+                        clip,
+                        fade_left,
+                        ..
+                    } => {
+                        let available = (max_w - clip.x - pad_x).max(0.0);
+                        let new_slot = (*width).min(available);
+                        clip.width = new_slot;
+                        if *width > new_slot + 0.25 {
+                            *x = clip.x + clip.width - *width;
+                            *fade_left = (voice_bar::TEXT_FADE_LEFT_WIDTH * s).min(clip.width);
+                        } else {
+                            *x = clip.x;
+                            *fade_left = 0.0;
+                        }
+                        content_right = content_right.max(clip.right());
+                    }
+                    VoiceBarItem::Button { rect, .. } => {
+                        content_right = content_right.max(rect.right());
+                    }
+                }
+            }
+            layout.size.width = (content_right + pad_x).min(max_w);
+        }
+    }
+    Some(layout)
+}
+
+/// Command executed when clicking a voice bar button on Linux.
+pub fn button_action_command(action: VoiceBarButtonAction) -> Option<(&'static str, &'static str)> {
+    match action {
+        VoiceBarButtonAction::OpenModelDownload => Some(("keytao-app", VOICE_MODEL_DOWNLOAD_URI)),
+        VoiceBarButtonAction::OpenMicrophoneSettings => None,
+    }
+}
+
+/// Launch the Linux action for a voice bar button (opens `keytao://ime/voice`
+/// via `keytao-app`, matching `ai_actions.rs`).
+#[cfg(target_os = "linux")]
+pub fn launch_button_action(action: VoiceBarButtonAction) {
+    let Some((program, uri)) = button_action_command(action) else {
+        return;
+    };
+    match std::process::Command::new(program).arg(uri).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => tracing::warn!(%error, uri, "could not launch voice action"),
+    }
+}
+
+/// Return button rectangles in layout coordinates (for X11/Wayland input region
+/// restriction: no input region outside buttons).
+pub fn layout_button_rects(layout: &VoiceBarLayout) -> Vec<Rect> {
+    layout
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            VoiceBarItem::Button { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolve the `keytao-voice` helper binary sitting next to `current_exe` after
+/// resolving symlinks. Returns an absolute path to an executable regular file.
+pub fn resolve_helper_path(current_exe: &Path) -> Option<PathBuf> {
+    let resolved_exe = std::fs::canonicalize(current_exe).ok()?;
+    let candidate = resolved_exe.parent()?.join(HELPER_BIN_NAME);
+    if !is_executable_file(&candidate) {
+        return None;
+    }
+    let resolved_helper = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    resolved_helper.is_absolute().then_some(resolved_helper)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Discover the default `HelperSpec` (`mic: true`) for the running daemon.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn resolve_default_helper_spec() -> Option<HelperSpec> {
+    let exe = std::env::current_exe().ok()?;
+    let program = resolve_helper_path(&exe)?;
+    Some(HelperSpec {
+        program,
+        args: Vec::new(),
+        mic: true,
+    })
+}
+
+/// Read the Linux desktop reduced-motion preference without blocking or adding
+/// dependencies.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn system_reduce_motion() -> bool {
+    if let Ok(val) = std::env::var("KEYTAO_REDUCE_MOTION") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    if let Ok(val) = std::env::var("GTK_ENABLE_ANIMATIONS") {
+        if matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false") {
+            return true;
+        }
+    }
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
+        });
+    let Some(config_dir) = config_dir else {
+        return false;
+    };
+    if let Ok(contents) = std::fs::read_to_string(config_dir.join("gtk-3.0/settings.ini")) {
+        if parse_gtk_animations_disabled(&contents) {
+            return true;
+        }
+    }
+    if let Ok(contents) = std::fs::read_to_string(config_dir.join("kdeglobals")) {
+        if parse_kde_animations_disabled(&contents) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_gtk_animations_disabled(contents: &str) -> bool {
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("gtk-enable-animations") {
+                let v = value.trim().to_ascii_lowercase();
+                return matches!(v.as_str(), "0" | "false");
+            }
+        }
+    }
+    false
+}
+
+fn parse_kde_animations_disabled(contents: &str) -> bool {
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "AnimationDurationFactor" {
+                if let Ok(factor) = value.trim().parse::<f32>() {
+                    return factor <= 0.0;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+struct VisibleContent {
+    phase: VoiceBarPhase,
+    text: String,
+    level: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FadeState {
+    Hidden,
+    FadingIn { started: Instant },
+    Shown,
+    FadingOut { started: Instant },
+}
+
+#[derive(Clone, Debug)]
+struct PendingText {
+    id: u64,
+    text: String,
+    since: Instant,
+    attempts: u32,
+}
+
+struct VoiceInner {
+    dictation: Option<Dictation>,
+    owner: Option<FieldId>,
+    composition_open: bool,
+    pending_text: Option<PendingText>,
+    next_pending_id: u64,
+    shown_since: Option<Instant>,
+    fade: FadeState,
+    last_visible: Option<VisibleContent>,
+    reduce_motion: bool,
+}
+
+impl Default for VoiceInner {
+    fn default() -> Self {
+        Self {
+            dictation: None,
+            owner: None,
+            composition_open: false,
+            pending_text: None,
+            next_pending_id: 1,
+            shown_since: None,
+            fade: FadeState::Hidden,
+            last_visible: None,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// Daemon-wide voice controller owning a single lazy `keytao_voice::Dictation`
+/// shared across every Linux backend.
+pub struct DaemonVoice {
+    inner: Mutex<VoiceInner>,
+    helper_resolver: Box<dyn Fn() -> Option<HelperSpec> + Send + Sync>,
+    model_resolver: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    reduce_motion_resolver: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+static GLOBAL_VOICE: std::sync::OnceLock<DaemonVoice> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn global() -> &'static DaemonVoice {
+    GLOBAL_VOICE.get_or_init(DaemonVoice::new_default)
+}
+
+/// Cancel any running dictation and terminate the helper process.
+/// Called during daemon shutdown and `hot_update` restart.
+#[cfg(target_os = "linux")]
+pub fn shutdown_global() {
+    if let Some(voice) = GLOBAL_VOICE.get() {
+        voice.shutdown();
+    }
+}
+
+impl DaemonVoice {
+    #[cfg(target_os = "linux")]
+    pub fn new_default() -> Self {
+        Self::with_resolvers(
+            resolve_default_helper_spec,
+            || {
+                keytao_core::speech_models::read_default_installed(
+                    keytao_core::speech_models::SENSEVOICE_SMALL_ID,
+                )
+                .map(|installed| installed.model_path)
+            },
+            system_reduce_motion,
+        )
+    }
+
+    pub fn with_resolvers<H, M, R>(helper_resolver: H, model_resolver: M, reduce_motion: R) -> Self
+    where
+        H: Fn() -> Option<HelperSpec> + Send + Sync + 'static,
+        M: Fn() -> Option<PathBuf> + Send + Sync + 'static,
+        R: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self {
+            inner: Mutex::new(VoiceInner::default()),
+            helper_resolver: Box::new(helper_resolver),
+            model_resolver: Box::new(model_resolver),
+            reduce_motion_resolver: Box::new(reduce_motion),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VoiceInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// True if a helper binary is available (or a `Dictation` is already alive).
+    /// Does NOT spawn any process or thread.
+    pub fn is_available(&self) -> bool {
+        let inner = self.lock();
+        inner.dictation.is_some() || (self.helper_resolver)().is_some()
+    }
+
+    /// True when the controller has never initialized `Dictation` (zero process,
+    /// zero thread).
+    #[cfg(test)]
+    pub fn has_dictation_instance(&self) -> bool {
+        self.lock().dictation.is_some()
+    }
+
+    /// True while `field` owns an active dictation, visible/fading bar, or
+    /// pending text commit (used to decide whether backend timers stay armed).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn is_active_for(&self, field: FieldId) -> bool {
+        let mut inner = self.lock();
+        if inner.owner != Some(field) {
+            return false;
+        }
+        if inner.pending_text.is_some() || !matches!(inner.fade, FadeState::Hidden) {
+            return true;
+        }
+        inner
+            .dictation
+            .as_mut()
+            .is_some_and(|d| d.is_active() || d.view().phase != Phase::Hidden)
+    }
+
+    /// Handle a key press BEFORE librime / app sees it.
+    /// - Esc (without Ctrl/Alt/Super) during `Listening` or `Converting` cancels
+    ///   dictation and must be swallowed (press and release).
+    /// - Any non-modifier key (other than the voice shortcut itself) dismisses a
+    ///   visible error bar and passes through untouched.
+    pub fn on_key_press(
+        &self,
+        field: FieldId,
+        keysym: u32,
+        mods: u32,
+        is_modifier: bool,
+        is_voice_shortcut: bool,
+    ) -> KeyIntercept {
+        self.on_key_press_at(
+            field,
+            keysym,
+            mods,
+            is_modifier,
+            is_voice_shortcut,
+            Instant::now(),
+        )
+    }
+
+    pub fn on_key_press_at(
+        &self,
+        field: FieldId,
+        keysym: u32,
+        mods: u32,
+        is_modifier: bool,
+        is_voice_shortcut: bool,
+        now: Instant,
+    ) -> KeyIntercept {
+        let mut inner = self.lock();
+        if inner.owner.is_some_and(|o| o != field) {
+            Self::cancel_locked(&mut inner, true);
+            return KeyIntercept::PassThrough;
+        }
+        if inner.owner != Some(field) {
+            return KeyIntercept::PassThrough;
+        }
+        let phase = inner
+            .dictation
+            .as_mut()
+            .map_or(Phase::Hidden, |d| d.view().phase);
+        let has_command_mods = mods & (RIME_MOD_CONTROL | RIME_MOD_ALT | RIME_MOD_SUPER) != 0;
+        if keysym == XK_ESCAPE
+            && !has_command_mods
+            && matches!(phase, Phase::Listening | Phase::Converting)
+        {
+            if let Some(d) = inner.dictation.as_mut() {
+                d.cancel();
+            }
+            inner.pending_text = None;
+            Self::begin_fade_out_or_hide(&mut inner, now, false);
+            return KeyIntercept::CancelAndSwallow;
+        }
+        if phase.is_error() && !is_modifier && !is_voice_shortcut {
+            if let Some(d) = inner.dictation.as_mut() {
+                d.dismiss_error();
+            }
+            Self::hide_immediately(&mut inner);
+            if inner.pending_text.is_none() {
+                inner.owner = None;
+            }
+            return KeyIntercept::DismissedError;
+        }
+        KeyIntercept::PassThrough
+    }
+
+    /// Handle a `voice_toggle` shortcut trigger for `field`.
+    pub fn on_voice_toggle(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+    ) -> ToggleOutcome {
+        self.on_voice_toggle_at(field, policy_composing, engine_enabled, Instant::now())
+    }
+
+    pub fn on_voice_toggle_at(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+        now: Instant,
+    ) -> ToggleOutcome {
+        if !policy_composing || !engine_enabled {
+            return ToggleOutcome::Ignored;
+        }
+        let mut inner = self.lock();
+        if inner.dictation.is_none() {
+            let Some(spec) = (self.helper_resolver)() else {
+                return ToggleOutcome::HelperMissing;
+            };
+            inner.dictation = Some(Dictation::new(spec));
+        }
+        if inner.owner.is_some_and(|o| o != field) {
+            Self::cancel_locked(&mut inner, true);
+        }
+        inner.reduce_motion = (self.reduce_motion_resolver)();
+        let model = (self.model_resolver)();
+        inner.owner = Some(field);
+        inner.composition_open = false;
+        if let Some(d) = inner.dictation.as_mut() {
+            d.toggle(model.as_deref());
+        }
+        let tick = Self::tick_locked(&mut inner, field, false, now);
+        ToggleOutcome::Handled(tick)
+    }
+
+    /// Focus moved into `field`. Cancels any dictation owned by another field.
+    pub fn on_focus_in(&self, field: FieldId) -> bool {
+        let mut inner = self.lock();
+        if inner.owner.is_some_and(|o| o != field) {
+            Self::cancel_locked(&mut inner, true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Focus left `field` (`focus_out`, `unset_focus`, `deactivate`, `destroy`,
+    /// `disable`, or `reset`). Cancels immediately and drops any pending text.
+    pub fn on_focus_out(&self, field: FieldId) -> bool {
+        let mut inner = self.lock();
+        if inner.owner == Some(field) {
+            Self::cancel_locked(&mut inner, true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The field turned into a password, PIN, or hidden-text input.
+    pub fn on_sensitive_field(&self, field: FieldId) -> bool {
+        self.on_focus_out(field)
+    }
+
+    /// The input method daemon was switched off.
+    pub fn on_daemon_disabled(&self) -> bool {
+        let mut inner = self.lock();
+        if inner.owner.is_some()
+            || inner.pending_text.is_some()
+            || inner.dictation.as_ref().is_some_and(Dictation::is_active)
+        {
+            Self::cancel_locked(&mut inner, true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dismiss any visible error phase for `field` (e.g. after clicking `[去下载]`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn dismiss_error(&self, field: FieldId) -> bool {
+        let mut inner = self.lock();
+        if inner.owner != Some(field) {
+            return false;
+        }
+        if let Some(d) = inner.dictation.as_mut() {
+            d.dismiss_error();
+        }
+        Self::hide_immediately(&mut inner);
+        if inner.pending_text.is_none() {
+            inner.owner = None;
+        }
+        true
+    }
+
+    /// Advance the non-blocking voice state machine for `field`.
+    pub fn tick(&self, field: FieldId, composition_open: bool) -> VoiceTick {
+        self.tick_at(field, composition_open, Instant::now())
+    }
+
+    pub fn tick_at(&self, field: FieldId, composition_open: bool, now: Instant) -> VoiceTick {
+        let mut inner = self.lock();
+        Self::tick_locked(&mut inner, field, composition_open, now)
+    }
+
+    /// Report whether the application accepted committing `pending_id`.
+    /// When refused, the text is retained and retried until 10 s have passed.
+    pub fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
+        self.report_commit_result_at(field, pending_id, accepted, Instant::now());
+    }
+
+    pub fn report_commit_result_at(
+        &self,
+        field: FieldId,
+        pending_id: u64,
+        accepted: bool,
+        now: Instant,
+    ) {
+        let mut inner = self.lock();
+        if inner.owner != Some(field) {
+            return;
+        }
+        let drop_pending = if let Some(pending) = inner.pending_text.as_mut() {
+            if pending.id != pending_id {
+                return;
+            }
+            if accepted {
+                true
+            } else {
+                pending.attempts = pending.attempts.saturating_add(1);
+                now.saturating_duration_since(pending.since) >= PENDING_TEXT_TIMEOUT
+            }
+        } else {
+            return;
+        };
+        if drop_pending {
+            inner.pending_text = None;
+            let still_running = inner
+                .dictation
+                .as_mut()
+                .is_some_and(|d| d.is_active() || d.view().phase != Phase::Hidden);
+            if !still_running && matches!(inner.fade, FadeState::Hidden) {
+                inner.owner = None;
+            }
+        }
+    }
+
+    /// End any running dictation and tear down the helper process immediately.
+    pub fn shutdown(&self) {
+        let mut inner = self.lock();
+        if let Some(mut d) = inner.dictation.take() {
+            d.cancel();
+            drop(d);
+        }
+        inner.owner = None;
+        inner.composition_open = false;
+        inner.pending_text = None;
+        Self::hide_immediately(&mut inner);
+    }
+
+    fn cancel_locked(inner: &mut VoiceInner, immediate_hide: bool) {
+        if let Some(d) = inner.dictation.as_mut() {
+            d.cancel();
+            let _ = d.take_text();
+        }
+        inner.pending_text = None;
+        inner.owner = None;
+        inner.composition_open = false;
+        if immediate_hide {
+            Self::hide_immediately(inner);
+        }
+    }
+
+    fn hide_immediately(inner: &mut VoiceInner) {
+        inner.fade = FadeState::Hidden;
+        inner.last_visible = None;
+        inner.shown_since = None;
+    }
+
+    fn begin_fade_out_or_hide(inner: &mut VoiceInner, now: Instant, immediate: bool) {
+        if immediate || inner.reduce_motion || inner.last_visible.is_none() {
+            Self::hide_immediately(inner);
+            return;
+        }
+        match inner.fade {
+            FadeState::Hidden => {
+                inner.last_visible = None;
+                inner.shown_since = None;
+            }
+            FadeState::FadingOut { .. } => {}
+            FadeState::FadingIn { .. } | FadeState::Shown => {
+                inner.fade = FadeState::FadingOut { started: now };
+            }
+        }
+    }
+
+    fn tick_locked(
+        inner: &mut VoiceInner,
+        field: FieldId,
+        composition_open: bool,
+        now: Instant,
+    ) -> VoiceTick {
+        if inner.owner != Some(field) {
+            return VoiceTick::idle();
+        }
+        inner.composition_open = composition_open;
+
+        let (view, is_active, taken_text) = match inner.dictation.as_mut() {
+            Some(d) => {
+                let view = d.view();
+                let active = d.is_active();
+                let text = d.take_text();
+                (view, active, text)
+            }
+            None => {
+                Self::hide_immediately(inner);
+                inner.owner = None;
+                inner.pending_text = None;
+                return VoiceTick::idle();
+            }
+        };
+
+        if let Some(text) = taken_text.filter(|t| !t.is_empty()) {
+            let id = inner.next_pending_id;
+            inner.next_pending_id = inner.next_pending_id.saturating_add(1);
+            inner.pending_text = Some(PendingText {
+                id,
+                text,
+                since: now,
+                attempts: 0,
+            });
+        }
+
+        // Decide whether pending finished text should be committed now.
+        let mut commit = None;
+        let mut drop_expired = false;
+        if let Some(pending) = inner.pending_text.as_ref() {
+            let elapsed = now.saturating_duration_since(pending.since);
+            let expired = elapsed >= PENDING_TEXT_TIMEOUT;
+            if composition_open {
+                if expired {
+                    commit = Some(PendingCommit {
+                        id: pending.id,
+                        text: pending.text.clone(),
+                        commit_composition_first: true,
+                    });
+                }
+            } else if expired && pending.attempts > 0 {
+                drop_expired = true;
+            } else {
+                commit = Some(PendingCommit {
+                    id: pending.id,
+                    text: pending.text.clone(),
+                    commit_composition_first: false,
+                });
+            }
+        }
+        if drop_expired {
+            inner.pending_text = None;
+        }
+
+        let target_visible = view.phase != Phase::Hidden && !composition_open;
+        let reduce_motion = inner.reduce_motion;
+        if target_visible {
+            let content = VisibleContent {
+                phase: phase_to_bar_phase(view.phase),
+                text: view.text.clone(),
+                level: view.level,
+            };
+            inner.last_visible = Some(content);
+            if inner.shown_since.is_none() {
+                inner.shown_since = Some(now);
+            }
+            match inner.fade {
+                FadeState::Hidden | FadeState::FadingOut { .. } => {
+                    inner.fade = if reduce_motion {
+                        FadeState::Shown
+                    } else {
+                        FadeState::FadingIn { started: now }
+                    };
+                }
+                FadeState::FadingIn { .. } | FadeState::Shown => {}
+            }
+        } else {
+            // Opening a composition hides the bar immediately so the candidate
+            // panel has the place without overlap; natural end / Esc fades out.
+            Self::begin_fade_out_or_hide(inner, now, composition_open);
+        }
+
+        let mut fade_animating = false;
+        let bar = match inner.fade {
+            FadeState::Hidden => None,
+            FadeState::Shown => inner.last_visible.as_ref().map(|content| VoiceBarFrame {
+                phase: content.phase,
+                text: content.text.clone(),
+                level: content.level,
+                anim_time: inner
+                    .shown_since
+                    .map_or(Duration::ZERO, |s| now.saturating_duration_since(s)),
+                opacity: 1.0,
+                offset_y: 0.0,
+                reduce_motion,
+            }),
+            FadeState::FadingIn { started } => {
+                let (opacity, offset_y, next) =
+                    fade_state(now.saturating_duration_since(started), true, reduce_motion);
+                if next.is_none() {
+                    inner.fade = FadeState::Shown;
+                } else {
+                    fade_animating = true;
+                }
+                inner.last_visible.as_ref().map(|content| VoiceBarFrame {
+                    phase: content.phase,
+                    text: content.text.clone(),
+                    level: content.level,
+                    anim_time: inner
+                        .shown_since
+                        .map_or(Duration::ZERO, |s| now.saturating_duration_since(s)),
+                    opacity,
+                    offset_y,
+                    reduce_motion,
+                })
+            }
+            FadeState::FadingOut { started } => {
+                let (opacity, offset_y, next) =
+                    fade_state(now.saturating_duration_since(started), false, reduce_motion);
+                if next.is_none() || opacity <= 0.001 {
+                    Self::hide_immediately(inner);
+                    None
+                } else {
+                    fade_animating = true;
+                    inner.last_visible.as_ref().map(|content| VoiceBarFrame {
+                        phase: content.phase,
+                        text: content.text.clone(),
+                        level: content.level,
+                        anim_time: inner
+                            .shown_since
+                            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s)),
+                        opacity,
+                        offset_y,
+                        reduce_motion,
+                    })
+                }
+            }
+        };
+
+        let auxiliary_text = if target_visible {
+            auxiliary_text(view.phase, &view.text)
+        } else {
+            None
+        };
+
+        let bar_animating = target_visible
+            && matches!(view.phase, Phase::Listening | Phase::Converting)
+            && !reduce_motion;
+        let next_poll = if fade_animating || bar_animating {
+            Some(POLL_ANIM_INTERVAL)
+        } else if is_active || view.phase != Phase::Hidden || inner.pending_text.is_some() {
+            Some(POLL_VIEW_INTERVAL)
+        } else {
+            inner.owner = None;
+            None
+        };
+
+        VoiceTick {
+            bar,
+            auxiliary_text,
+            commit,
+            next_poll,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    const FIELD_A: FieldId = FieldId::X11 {
+        client_win: 100,
+        im_id: 1,
+        ic_id: 1,
+    };
+    const FIELD_B: FieldId = FieldId::X11 {
+        client_win: 200,
+        im_id: 1,
+        ic_id: 2,
+    };
+
+    fn fake_helper_script(body: &str) -> (PathBuf, PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-linux-voice-test-{}-{seq}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-helper.py");
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        (dir, script)
+    }
+
+    fn helper_spec(script: &Path) -> HelperSpec {
+        HelperSpec {
+            program: PathBuf::from("/usr/bin/env"),
+            args: vec!["python3".into(), "-u".into(), script.display().to_string()],
+            mic: true,
+        }
+    }
+
+    fn python_helper_common() -> &'static str {
+        r#"import json, struct, sys, time
+FRAME_START, FRAME_AUDIO, FRAME_FINISH, FRAME_CANCEL = 0x01, 0x02, 0x03, 0x04
+FRAME_READY, FRAME_UPDATE, FRAME_CONVERTING, FRAME_DONE, FRAME_ERROR = 0x11, 0x12, 0x13, 0x14, 0x15
+def read_frame():
+    hdr = sys.stdin.buffer.read(5)
+    if len(hdr) < 5:
+        return None
+    kind, length = struct.unpack('<BI', hdr)
+    payload = sys.stdin.buffer.read(length)
+    if len(payload) < length:
+        return None
+    return kind, json.loads(payload.decode('utf-8')) if kind != FRAME_AUDIO else payload
+def send_frame(kind, obj):
+    data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+    sys.stdout.buffer.write(struct.pack('<BI', kind, len(data)) + data)
+    sys.stdout.buffer.flush()
+"#
+    }
+
+    fn wait_tick<F>(voice: &DaemonVoice, field: FieldId, comp: bool, mut pred: F) -> VoiceTick
+    where
+        F: FnMut(&VoiceTick) -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let tick = voice.tick(field, comp);
+            if pred(&tick) {
+                return tick;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for voice tick: {tick:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn resolve_helper_follows_symlinks_and_requires_executable_sibling() {
+        let base = std::env::temp_dir().join(format!(
+            "keytao-resolve-helper-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lib_dir = base.join("usr/lib/KeyTao");
+        let bin_dir = base.join("usr/bin");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let daemon = lib_dir.join("keytao-ime");
+        std::fs::write(&daemon, "#!/bin/sh\n").unwrap();
+        let symlink = bin_dir.join("keytao-ime");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../lib/KeyTao/keytao-ime", &symlink).unwrap();
+
+        // Missing helper returns None.
+        assert_eq!(resolve_helper_path(&symlink), None);
+
+        // Non-executable helper returns None.
+        let helper = lib_dir.join("keytao-voice");
+        std::fs::write(&helper, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(resolve_helper_path(&symlink), None);
+
+        // Executable helper resolves to canonical absolute path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = resolve_helper_path(&symlink).expect("helper should resolve");
+        assert!(found.is_absolute());
+        assert_eq!(found, std::fs::canonicalize(&helper).unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gnome_and_kimpanel_auxiliary_text_matches_contract() {
+        assert_eq!(auxiliary_text(Phase::Hidden, ""), None);
+        assert_eq!(auxiliary_text(Phase::Listening, "").as_deref(), Some("🎤 …"));
+        assert_eq!(
+            auxiliary_text(Phase::Listening, "   ").as_deref(),
+            Some("🎤 …")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::Listening, "明天三点").as_deref(),
+            Some("🎤 明天三点")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::Converting, "明天三点").as_deref(),
+            Some("🎤 明天三点")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::NoPermission, "").as_deref(),
+            Some("🎤 没有麦克风权限")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::NoModel, "").as_deref(),
+            Some("🎤 还没有语音模型")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::NoMicrophone, "").as_deref(),
+            Some("🎤 没有找到麦克风")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::Failed, "").as_deref(),
+            Some("🎤 没有识别成功")
+        );
+    }
+
+    #[test]
+    fn linux_layout_omits_no_permission_button_and_keeps_download_button() {
+        let theme = keytao_theme::ResolvedImeTheme::default();
+        let measure = |text: &str, px: f32, _: FontWeight| Size {
+            width: text.chars().count() as f32 * px * 0.9,
+            height: px * 1.2,
+        };
+        let no_perm = layout_linux_voice_bar(
+            &VoiceBarInput {
+                theme: &theme,
+                scale: 2.0,
+                phase: VoiceBarPhase::NoPermission,
+                text: "",
+                level: 0.0,
+                time: Duration::ZERO,
+                reduce_motion: false,
+            },
+            measure,
+        )
+        .unwrap();
+        assert!(
+            layout_button_rects(&no_perm).is_empty(),
+            "Linux must omit the [去开启] button"
+        );
+        assert!(no_perm.items.iter().any(|i| matches!(
+            i,
+            VoiceBarItem::Text { text, .. } if text == "没有麦克风权限"
+        )));
+
+        let no_model = layout_linux_voice_bar(
+            &VoiceBarInput {
+                theme: &theme,
+                scale: 2.0,
+                phase: VoiceBarPhase::NoModel,
+                text: "",
+                level: 0.0,
+                time: Duration::ZERO,
+                reduce_motion: false,
+            },
+            measure,
+        )
+        .unwrap();
+        assert_eq!(layout_button_rects(&no_model).len(), 1);
+        assert_eq!(
+            button_action_command(VoiceBarButtonAction::OpenModelDownload),
+            Some(("keytao-app", "keytao://ime/voice"))
+        );
+        assert_eq!(
+            button_action_command(VoiceBarButtonAction::OpenMicrophoneSettings),
+            None
+        );
+    }
+
+    #[test]
+    fn helper_missing_means_voice_does_not_exist_and_starts_nothing() {
+        let voice = DaemonVoice::with_resolvers(|| None, || None, || false);
+        assert!(!voice.is_available());
+        assert!(!voice.has_dictation_instance());
+        assert_eq!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::HelperMissing
+        );
+        assert!(!voice.has_dictation_instance());
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+    }
+
+    #[test]
+    fn password_field_and_disabled_daemon_ignore_shortcut() {
+        let (dir, script) = fake_helper_script(&format!(
+            "{}while True:\n    f = read_frame()\n    if not f: break\n",
+            python_helper_common()
+        ));
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        assert_eq!(
+            voice.on_voice_toggle(FIELD_A, false, true),
+            ToggleOutcome::Ignored
+        );
+        assert_eq!(
+            voice.on_voice_toggle(FIELD_A, true, false),
+            ToggleOutcome::Ignored
+        );
+        assert!(!voice.has_dictation_instance());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_model_shows_error_and_dismisses_on_next_key_without_swallowing_esc() {
+        let (dir, script) = fake_helper_script(&format!(
+            "{}while True:\n    f = read_frame()\n    if not f: break\n",
+            python_helper_common()
+        ));
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || None,
+            || true,
+        );
+        let ToggleOutcome::Handled(tick) = voice.on_voice_toggle(FIELD_A, true, true) else {
+            panic!("expected Handled");
+        };
+        assert_eq!(tick.bar.as_ref().map(|b| b.phase), Some(VoiceBarPhase::NoModel));
+        assert_eq!(tick.auxiliary_text.as_deref(), Some("🎤 还没有语音模型"));
+        assert_eq!(tick.next_poll, Some(POLL_VIEW_INTERVAL));
+
+        // Esc during error dismisses error and is NOT swallowed (untouched).
+        assert_eq!(
+            voice.on_key_press(FIELD_A, XK_ESCAPE, 0, false, false),
+            KeyIntercept::DismissedError
+        );
+        let after = voice.tick(FIELD_A, false);
+        assert_eq!(after, VoiceTick::idle());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_text_end_writes_once_and_toggle_again_works() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': '你好', 'open': '世界', 'level': 0.6, 'heard': True}})
+    elif kind == FRAME_FINISH:
+        did = msg['id']
+        send_frame(FRAME_CONVERTING, {{'id': did, 'text': '你好世界'}})
+        send_frame(FRAME_DONE, {{'id': did, 'text': f'第{{did}}次识别。'}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        // Nothing exists before first use.
+        assert!(!voice.has_dictation_instance());
+
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        let listening = wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening && b.text == "你好世界")
+        });
+        assert_eq!(listening.auxiliary_text.as_deref(), Some("🎤 你好世界"));
+        assert_eq!(listening.commit, None);
+
+        // Second toggle finishes dictation.
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        let done = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
+        let commit = done.commit.clone().unwrap();
+        assert_eq!(commit.text, "第1次识别。");
+        assert!(!commit.commit_composition_first);
+        voice.report_commit_result(FIELD_A, commit.id, true);
+
+        // Must never write twice and timer must stop once hidden.
+        let idle = voice.tick(FIELD_A, false);
+        assert_eq!(idle.commit, None);
+        assert_eq!(idle.next_poll, None);
+
+        // Toggle again starts dictation #2 cleanly.
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        let done2 = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
+        let commit2 = done2.commit.unwrap();
+        assert_eq!(commit2.text, "第2次识别。");
+        voice.report_commit_result(FIELD_A, commit2.id, true);
+        assert_eq!(voice.tick(FIELD_A, false).next_poll, None);
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esc_cancels_and_swallows_during_listening_and_converting_only() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': '测试', 'open': '', 'level': 0.4, 'heard': True}})
+    elif kind == FRAME_FINISH:
+        did = msg['id']
+        send_frame(FRAME_CONVERTING, {{'id': did, 'text': '测试'}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+
+        // Idle: Esc is untouched.
+        assert_eq!(
+            voice.on_key_press(FIELD_A, XK_ESCAPE, 0, false, false),
+            KeyIntercept::PassThrough
+        );
+
+        // Listening: Esc cancels and is swallowed.
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        assert_eq!(
+            voice.on_key_press(FIELD_A, XK_ESCAPE, 0, false, false),
+            KeyIntercept::CancelAndSwallow
+        );
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+
+        // Converting: Esc cancels and is swallowed.
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Converting)
+        });
+        assert_eq!(
+            voice.on_key_press(FIELD_A, XK_ESCAPE, 0, false, false),
+            KeyIntercept::CancelAndSwallow
+        );
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_change_and_sensitive_field_cancel_and_write_nothing() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': '机密', 'open': '', 'level': 0.5, 'heard': True}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+
+        // Focus into another field cancels.
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        assert!(voice.on_focus_in(FIELD_B));
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+        assert_eq!(voice.tick(FIELD_B, false), VoiceTick::idle());
+
+        // Sensitive field cancels.
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        assert!(voice.on_sensitive_field(FIELD_A));
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+
+        // Daemon disabled cancels.
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        assert!(voice.on_daemon_disabled());
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composition_while_listening_hides_bar_waits_and_forces_after_10s() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': '等待', 'open': '', 'level': 0.5, 'heard': True}})
+        time.sleep(0.08)
+        send_frame(FRAME_DONE, {{'id': did, 'text': '等待写入'}})
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+
+        // Case 1: composition opens while listening, closes before 10 s -> writes cleanly.
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        // Composition opens: bar & aux hidden immediately.
+        let hidden = voice.tick(FIELD_A, true);
+        assert_eq!(hidden.bar, None);
+        assert_eq!(hidden.auxiliary_text, None);
+        // Wait for helper Done while composition stays open: commit must wait!
+        std::thread::sleep(Duration::from_millis(200));
+        let waiting = voice.tick(FIELD_A, true);
+        assert_eq!(waiting.bar, None);
+        assert_eq!(waiting.commit, None);
+        assert!(waiting.next_poll.is_some());
+        // Composition ends -> text released immediately.
+        let ready = voice.tick(FIELD_A, false);
+        let commit = ready.commit.expect("text should release when composition ends");
+        assert_eq!(commit.text, "等待写入");
+        assert!(!commit.commit_composition_first);
+        voice.report_commit_result(FIELD_A, commit.id, true);
+
+        // Case 2: composition stays open past 10 s -> commit_composition_first = true!
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        let waiting2 = voice.tick_at(FIELD_A, true, t0);
+        assert_eq!(waiting2.commit, None);
+        let forced = voice.tick_at(FIELD_A, true, t0 + PENDING_TEXT_TIMEOUT);
+        let forced_commit = forced
+            .commit
+            .expect("after 10 s waiting, text must commit with composition first");
+        assert!(forced_commit.commit_composition_first);
+        assert_eq!(forced_commit.text, "等待写入");
+        voice.report_commit_result_at(
+            FIELD_A,
+            forced_commit.id,
+            true,
+            t0 + PENDING_TEXT_TIMEOUT,
+        );
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_commit_retries_until_10s_then_drops() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_DONE, {{'id': did, 'text': '重试文本'}})
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let script_clone = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script_clone)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+
+        voice.on_voice_toggle(FIELD_A, true, true);
+        let first = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
+        let c1 = first.commit.unwrap();
+        let t0 = Instant::now();
+        voice.report_commit_result_at(FIELD_A, c1.id, false, t0);
+
+        // Still retried at +5 s.
+        let retry = voice.tick_at(FIELD_A, false, t0 + Duration::from_secs(5));
+        assert_eq!(retry.commit.as_ref().map(|c| c.text.as_str()), Some("重试文本"));
+        voice.report_commit_result_at(FIELD_A, c1.id, false, t0 + Duration::from_secs(5));
+
+        // Refused past 10 s -> dropped.
+        voice.report_commit_result_at(FIELD_A, c1.id, false, t0 + Duration::from_secs(11));
+        let after = voice.tick_at(FIELD_A, false, t0 + Duration::from_secs(11));
+        assert_eq!(after.commit, None);
+        assert_eq!(after.next_poll, None);
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_dies_and_sends_nonsense_result_in_failed_phase() {
+        let body_crash = format!(
+            r#"{}f = read_frame()
+if f:
+    send_frame(FRAME_READY, {{'id': f[1]['id']}})
+    sys.exit(1)
+"#,
+            python_helper_common()
+        );
+        let (dir1, script1) = fake_helper_script(&body_crash);
+        let s1 = script1.clone();
+        let voice1 = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s1)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        voice1.on_voice_toggle(FIELD_A, true, true);
+        let failed = wait_tick(&voice1, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Failed)
+        });
+        assert_eq!(failed.auxiliary_text.as_deref(), Some("🎤 没有识别成功"));
+        voice1.shutdown();
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        let body_garbage = format!(
+            r#"{}f = read_frame()
+if f:
+    sys.stdout.buffer.write(b'\x99\xff\xff\x00\x00not-json')
+    sys.stdout.buffer.flush()
+    time.sleep(1)
+"#,
+            python_helper_common()
+        );
+        let (dir2, script2) = fake_helper_script(&body_garbage);
+        let s2 = script2.clone();
+        let voice2 = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s2)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        voice2.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice2, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Failed)
+        });
+        voice2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn fade_in_out_and_reduce_motion_cadence() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let reduce = Arc::new(AtomicBool::new(false));
+        let s1 = script.clone();
+        let r1 = reduce.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s1)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            move || r1.load(Ordering::Relaxed),
+        );
+
+        voice.on_voice_toggle(FIELD_A, true, true);
+        let listening = wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        assert_eq!(listening.next_poll, Some(POLL_ANIM_INTERVAL));
+
+        // Esc starts 140 ms fade-out when reduce_motion is false.
+        let t_cancel = Instant::now();
+        assert_eq!(
+            voice.on_key_press_at(FIELD_A, XK_ESCAPE, 0, false, false, t_cancel),
+            KeyIntercept::CancelAndSwallow
+        );
+        let mid = voice.tick_at(FIELD_A, false, t_cancel + Duration::from_millis(70));
+        let bar = mid.bar.expect("should still be fading out at 70 ms");
+        assert!(bar.opacity > 0.2 && bar.opacity < 0.8);
+        assert_eq!(mid.next_poll, Some(POLL_ANIM_INTERVAL));
+        let done = voice.tick_at(FIELD_A, false, t_cancel + Duration::from_millis(160));
+        assert_eq!(done, VoiceTick::idle());
+
+        // With reduce_motion = true: instant show/hide and 80 ms poll cadence.
+        reduce.store(true, Ordering::Relaxed);
+        voice.on_voice_toggle(FIELD_A, true, true);
+        let listening_rm = wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
+        assert_eq!(listening_rm.bar.as_ref().unwrap().opacity, 1.0);
+        assert_eq!(listening_rm.next_poll, Some(POLL_VIEW_INTERVAL));
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_reduced_motion_configs() {
+        assert!(parse_gtk_animations_disabled(
+            "[Settings]\ngtk-enable-animations=false\n"
+        ));
+        assert!(parse_gtk_animations_disabled("gtk-enable-animations = 0"));
+        assert!(!parse_gtk_animations_disabled("gtk-enable-animations=true"));
+        assert!(parse_kde_animations_disabled(
+            "[KDE]\nAnimationDurationFactor=0\n"
+        ));
+        assert!(!parse_kde_animations_disabled("AnimationDurationFactor=1"));
+    }
+}
