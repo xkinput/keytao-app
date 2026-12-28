@@ -653,7 +653,7 @@ void main() {
           ),
       ];
       final core = MarketCore(themeSeeds: seeds200, pageSize: 200);
-      await _pumpMarketApp(
+      final (:app, core: _) = await _pumpMarketApp(
         tester,
         size: const Size(1200, 840),
         core: core,
