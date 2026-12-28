@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 
 use crate::audio::{
     FRAME_SAMPLES, SAMPLE_RATE, calm_open_text, find_quietest_cut, is_speech_like_frame,
@@ -54,10 +54,19 @@ pub struct Update {
     pub silence_ms: u32,
 }
 
+/// Incoming backlog threshold (1 s) above which live passes are skipped to catch up.
+const BACKLOG_SKIP_LIVE_BATCH_SAMPLES: usize = SAMPLE_RATE; // 16_000
+
+/// Soft capacity cap kept on reusable worker buffers during a session (2 s = 64 KB).
+const WORKER_BUF_SHRINK_CAP: usize = SAMPLE_RATE * 2;
+
 struct SharedState {
     incoming: Vec<i16>,
     finishing: bool,
     cancelled: bool,
+    closed_for_poll: bool,
+    in_callback: bool,
+    callback_thread: Option<ThreadId>,
     worker_done: bool,
     latest_update: Option<Update>,
     update_seq: u64,
@@ -65,14 +74,64 @@ struct SharedState {
     recognizer: Option<Recognizer>,
 }
 
-/// Streaming dictation session running recognition on one dedicated worker thread.
-pub struct Session {
+/// Lock-free / short-lock control handle for an active [`Session`], safe to clone across threads
+/// and safe to use from inside an update callback.
+#[derive(Clone)]
+pub(crate) struct SessionControl {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     cancel_flag: Arc<AtomicBool>,
     live_abort: Arc<AtomicBool>,
+    worker_tid: ThreadId,
+}
+
+impl SessionControl {
+    pub(crate) fn push(&self, samples: &[i16]) {
+        if samples.is_empty() || self.cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.finishing || st.cancelled || st.worker_done {
+            return;
+        }
+        st.incoming.extend_from_slice(samples);
+        cv.notify_one();
+    }
+
+    /// Cancels the session and waits for any currently executing callback to finish,
+    /// without waiting for a recognition pass and without deadlocking if called from
+    /// inside the callback itself.
+    pub(crate) fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        self.live_abort.store(true, Ordering::Release);
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        st.closed_for_poll = true;
+        st.latest_update = None;
+        cv.notify_all();
+        let me = thread::current().id();
+        while st.in_callback && st.callback_thread != Some(me) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(crate) fn is_worker_thread(&self) -> bool {
+        thread::current().id() == self.worker_tid
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+}
+
+/// Streaming dictation session running recognition on one dedicated worker thread.
+pub struct Session {
+    control: SessionControl,
     worker: Option<JoinHandle<()>>,
     last_polled_seq: u64,
     cached_recognizer: Option<Recognizer>,
+    cached_final: Option<Result<String, bool>>,
 }
 
 /// Pure-Rust frame-level speech/pause tracker shared by cuts and `Update::{heard, silence_ms}`.
@@ -245,6 +304,9 @@ impl SpeechTracker {
             self.pre_roll.extend(&self.open_pcm[tail_start..]);
 
             self.open_pcm.clear();
+            if self.open_pcm.capacity() > SAMPLE_RATE * 6 {
+                self.open_pcm.shrink_to(SAMPLE_RATE * 4);
+            }
             self.in_utterance = false;
             self.utterance_silence_samples = 0;
             self.onset_frames = 0;
@@ -299,6 +361,9 @@ impl Session {
                 incoming: Vec::new(),
                 finishing: false,
                 cancelled: false,
+                closed_for_poll: false,
+                in_callback: false,
+                callback_thread: None,
                 worker_done: false,
                 latest_update: None,
                 update_seq: 0,
@@ -321,35 +386,41 @@ impl Session {
             })
             .expect("failed to spawn keytao-speech worker thread");
 
-        Self {
+        let worker_tid = worker.thread().id();
+        let control = SessionControl {
             shared,
             cancel_flag,
             live_abort,
+            worker_tid,
+        };
+
+        Self {
+            control,
             worker: Some(worker),
             last_polled_seq: 0,
             cached_recognizer: None,
+            cached_final: None,
         }
+    }
+
+    pub(crate) fn control(&self) -> SessionControl {
+        self.control.clone()
     }
 
     /// Pushes 16 kHz mono PCM16 samples from the recording thread.
     /// Cheap and never blocks on inference.
     pub fn push(&self, samples: &[i16]) {
-        if samples.is_empty() || self.cancel_flag.load(Ordering::Relaxed) {
-            return;
-        }
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        if st.finishing || st.cancelled || st.worker_done {
-            return;
-        }
-        st.incoming.extend_from_slice(samples);
-        cv.notify_one();
+        self.control.push(samples);
     }
 
     /// Returns the newest [`Update`] if one has arrived since the previous `poll()`.
+    /// Returns `None` after `cancel()` or `finish()` has returned.
     pub fn poll(&mut self) -> Option<Update> {
-        let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap();
+        let (lock, _) = &*self.control.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled || st.closed_for_poll {
+            return None;
+        }
         if st.update_seq > self.last_polled_seq {
             self.last_polled_seq = st.update_seq;
             st.latest_update.clone()
@@ -359,36 +430,54 @@ impl Session {
     }
 
     /// Signals end-of-audio, finishes recognizing any remaining open utterance within one run,
-    /// and returns the complete final text.
+    /// and returns the complete final text. Calling `finish()` again returns the same text.
     pub fn finish(&mut self) -> Result<String, Error> {
+        if let Some(ref cached) = self.cached_final {
+            return match cached {
+                Ok(text) => Ok(text.clone()),
+                Err(true) => Err(Error::Cancelled),
+                Err(false) => Ok(String::new()),
+            };
+        }
         // Abort any stale in-flight live hypothesis pass so the single final pass starts
         // immediately (< 5 ms), guaranteeing `finish` completes within one run.
-        self.live_abort.store(true, Ordering::Relaxed);
+        self.control.live_abort.store(true, Ordering::Release);
         {
-            let (lock, cv) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            let (lock, cv) = &*self.control.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.finishing = true;
-            cv.notify_one();
+            cv.notify_all();
         }
         self.join_worker();
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let (lock, _) = &*self.control.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed_for_poll = true;
+        st.latest_update = None;
         if self.cached_recognizer.is_none() {
             self.cached_recognizer = st.recognizer.take();
         }
-        st.final_result
-            .take()
-            .unwrap_or_else(|| Ok(String::new()))
+        match st.final_result.take() {
+            Some(Ok(text)) => {
+                self.cached_final = Some(Ok(text.clone()));
+                Ok(text)
+            }
+            Some(Err(Error::Cancelled)) => {
+                self.cached_final = Some(Err(true));
+                Err(Error::Cancelled)
+            }
+            Some(Err(e)) => Err(e),
+            None => {
+                self.cached_final = Some(Ok(String::new()));
+                Ok(String::new())
+            }
+        }
     }
 
     /// Cancels any active computation (stopping within < 100 ms) and stops the session.
+    /// Waits for a currently executing callback to return (if called from another thread),
+    /// but does not wait for an active recognition pass.
     pub fn cancel(&self) {
-        self.cancel_flag.store(true, Ordering::Relaxed);
-        self.live_abort.store(true, Ordering::Relaxed);
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        st.cancelled = true;
-        cv.notify_one();
+        self.control.cancel();
     }
 
     /// Stops the session (cancelling if not yet finished) and returns the underlying
@@ -396,8 +485,8 @@ impl Session {
     pub fn into_recognizer(mut self) -> Recognizer {
         if self.worker.is_some() {
             let need_cancel = {
-                let (lock, _) = &*self.shared;
-                let st = lock.lock().unwrap();
+                let (lock, _) = &*self.control.shared;
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 !st.finishing && !st.worker_done
             };
             if need_cancel {
@@ -408,15 +497,17 @@ impl Session {
         if let Some(rec) = self.cached_recognizer.take() {
             return rec;
         }
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let (lock, _) = &*self.control.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.recognizer
             .take()
             .expect("recognizer missing after worker exit")
     }
 
     fn join_worker(&mut self) {
-        if let Some(handle) = self.worker.take() {
+        if let Some(handle) = self.worker.take()
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }
@@ -431,20 +522,45 @@ impl Drop for Session {
     }
 }
 
+struct CallbackGuard<'a> {
+    shared: &'a (Mutex<SharedState>, Condvar),
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_callback = false;
+        st.callback_thread = None;
+        cv.notify_all();
+    }
+}
+
 fn emit_update(
     shared: &(Mutex<SharedState>, Condvar),
+    cancel_flag: &AtomicBool,
     callback: &mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
     update: Update,
-) {
+) -> bool {
+    let has_cb = callback.is_some();
     {
         let (lock, _) = shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled || cancel_flag.load(Ordering::Acquire) {
+            return false;
+        }
         st.latest_update = Some(update.clone());
         st.update_seq = st.update_seq.wrapping_add(1);
+        if has_cb {
+            st.in_callback = true;
+            st.callback_thread = Some(thread::current().id());
+        }
     }
     if let Some(cb) = callback.as_mut() {
+        let _guard = CallbackGuard { shared };
         cb(update);
     }
+    true
 }
 
 struct WorkerTextState<'a> {
@@ -462,7 +578,7 @@ fn process_cuts(
     ws: &mut WorkerTextState<'_>,
 ) -> Result<(), Error> {
     for cut_seg in cuts.drain(..) {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         let seg_text = recognizer.transcribe_segment(&cut_seg, cancel_flag)?;
@@ -471,8 +587,9 @@ fn process_cuts(
         }
         ws.open_text.clear();
         ws.tracker.samples_since_emit = 0;
-        emit_update(
+        if !emit_update(
             ws.shared,
+            cancel_flag,
             ws.callback,
             Update {
                 fixed: ws.fixed.clone(),
@@ -481,7 +598,9 @@ fn process_cuts(
                 heard: ws.tracker.heard,
                 silence_ms: ws.tracker.silence_ms(),
             },
-        );
+        ) {
+            return Err(Error::Cancelled);
+        }
     }
     Ok(())
 }
@@ -502,17 +621,24 @@ fn worker_loop(
     let final_res: Result<String, Error> = loop {
         let (finishing, cancelled) = {
             let (lock, cv) = &*shared;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.incoming.is_empty() && !st.finishing && !st.cancelled {
-                st = cv.wait(st).unwrap();
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::swap(&mut local_in, &mut st.incoming);
-            (st.finishing, st.cancelled)
+            if st.cancelled {
+                (st.finishing, true)
+            } else {
+                std::mem::swap(&mut local_in, &mut st.incoming);
+                (st.finishing, false)
+            }
         };
 
-        if cancelled || cancel_flag.load(Ordering::Relaxed) {
+        if cancelled || cancel_flag.load(Ordering::Acquire) {
             break Err(Error::Cancelled);
         }
+
+        let ingested_batch = local_in.len();
+        let mut ran_cuts = false;
 
         // Ingest incoming audio in slices of <= 200 ms so periodic status updates
         // (`heard`, `silence_ms`, `level`) are emitted at least every 200 ms of pushed sound
@@ -520,11 +646,16 @@ fn worker_loop(
         let mut had_err: Option<Error> = None;
         let mut offset = 0usize;
         while offset < local_in.len() {
+            if cancel_flag.load(Ordering::Acquire) {
+                had_err = Some(Error::Cancelled);
+                break;
+            }
             let step = (local_in.len() - offset).min(UPDATE_CADENCE_SAMPLES);
             tracker.ingest(&local_in[offset..offset + step], &mut pending_cuts);
             offset += step;
 
             if !pending_cuts.is_empty() {
+                ran_cuts = true;
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
@@ -543,8 +674,9 @@ fn worker_loop(
                 }
             } else if tracker.samples_since_emit >= UPDATE_CADENCE_SAMPLES && offset < local_in.len() {
                 tracker.samples_since_emit = 0;
-                emit_update(
+                if !emit_update(
                     &shared,
+                    &cancel_flag,
                     callback,
                     Update {
                         fixed: fixed.clone(),
@@ -553,10 +685,16 @@ fn worker_loop(
                         heard: tracker.heard,
                         silence_ms: tracker.silence_ms(),
                     },
-                );
+                ) {
+                    had_err = Some(Error::Cancelled);
+                    break;
+                }
             }
         }
         local_in.clear();
+        if local_in.capacity() > WORKER_BUF_SHRINK_CAP {
+            local_in.shrink_to(WORKER_BUF_SHRINK_CAP);
+        }
         if let Some(e) = had_err {
             break Err(e);
         }
@@ -565,8 +703,8 @@ fn worker_loop(
             // Drain any remaining samples that arrived during cut processing.
             {
                 let (lock, _) = &*shared;
-                let mut st = lock.lock().unwrap();
-                if st.cancelled {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if st.cancelled || cancel_flag.load(Ordering::Acquire) {
                     break Err(Error::Cancelled);
                 }
                 std::mem::swap(&mut local_in, &mut st.incoming);
@@ -605,8 +743,9 @@ fn worker_loop(
                 tracker.open_pcm.clear();
                 open_text.clear();
             }
-            emit_update(
+            let _ = emit_update(
                 &shared,
+                &cancel_flag,
                 callback,
                 Update {
                     fixed: fixed.clone(),
@@ -619,10 +758,26 @@ fn worker_loop(
             break Ok(fixed.clone());
         }
 
+        // Check whether audio is arriving faster than we can run live passes.
+        // When falling behind, skip live hypothesis passes first so cuts and ingestion
+        // keep up without ever dropping any audio.
+        let (queued_backlog, pending_finish, pending_cancel) = {
+            let (lock, _) = &*shared;
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (st.incoming.len(), st.finishing, st.cancelled)
+        };
+        if pending_cancel || cancel_flag.load(Ordering::Acquire) {
+            break Err(Error::Cancelled);
+        }
+        let falling_behind = pending_finish
+            || queued_backlog >= UPDATE_CADENCE_SAMPLES
+            || ingested_batch >= BACKLOG_SKIP_LIVE_BATCH_SAMPLES
+            || (ran_cuts && queued_backlog > 0);
+
         // Live pass: start when >= 300 ms of new speech audio accumulated; never queue.
         let mut emitted = false;
         let new_open = tracker.open_pcm.len().saturating_sub(tracker.last_live_len);
-        if tracker.in_utterance && new_open >= LIVE_STEP_SAMPLES {
+        if !falling_behind && tracker.in_utterance && new_open >= LIVE_STEP_SAMPLES {
             let run_len = tracker.open_pcm.len();
             match recognizer.transcribe_segment(&tracker.open_pcm, &live_abort) {
                 Ok(raw_text) => {
@@ -633,8 +788,9 @@ fn worker_loop(
                     }
                     tracker.samples_since_emit = 0;
                     emitted = true;
-                    emit_update(
+                    if !emit_update(
                         &shared,
+                        &cancel_flag,
                         callback,
                         Update {
                             fixed: fixed.clone(),
@@ -643,10 +799,12 @@ fn worker_loop(
                             heard: tracker.heard,
                             silence_ms: tracker.silence_ms(),
                         },
-                    );
+                    ) {
+                        break Err(Error::Cancelled);
+                    }
                 }
                 Err(Error::Cancelled) => {
-                    if cancel_flag.load(Ordering::Relaxed) {
+                    if cancel_flag.load(Ordering::Acquire) {
                         break Err(Error::Cancelled);
                     }
                     // Aborted by `finish()` so we immediately loop around to the single final pass.
@@ -659,8 +817,9 @@ fn worker_loop(
         // Periodic status update at least every 200 ms of pushed audio even when text is unchanged.
         if !emitted && tracker.samples_since_emit >= UPDATE_CADENCE_SAMPLES {
             tracker.samples_since_emit = 0;
-            emit_update(
+            if !emit_update(
                 &shared,
+                &cancel_flag,
                 callback,
                 Update {
                     fixed: fixed.clone(),
@@ -669,12 +828,20 @@ fn worker_loop(
                     heard: tracker.heard,
                     silence_ms: tracker.silence_ms(),
                 },
-            );
+            ) {
+                break Err(Error::Cancelled);
+            }
         }
     };
 
+    // Release all session-local audio buffers before exiting so memory returns to the allocator.
+    drop(tracker);
+    drop(pending_cuts);
+    drop(local_in);
+
     let (lock, cv) = &*shared;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    st.incoming = Vec::new();
     st.final_result = Some(final_res);
     st.recognizer = Some(recognizer);
     st.worker_done = true;

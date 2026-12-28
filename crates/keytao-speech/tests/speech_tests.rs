@@ -945,3 +945,96 @@ fn model_matrix_weight_types_q8_f16_f32_all_run() {
     let text = rec.transcribe(&zh, &cancel).expect("mixed matrix model must transcribe");
     assert_eq!(text, "开饭时间早上9点至下午5点。");
 }
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_session_no_updates_after_cancel_or_finish_and_finish_twice() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let mut rec = Recognizer::open_with_threads(&model, 1).expect("open 1t");
+
+    // 1. Cancel during callback: cancel waits for that one callback, then 0 callbacks & poll()==None.
+    let in_first_cb = Arc::new(AtomicBool::new(false));
+    let cb_done = Arc::new(AtomicBool::new(false));
+    let cancelled_at = Arc::new(AtomicBool::new(false));
+    let leaked_after_cancel = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let in_first_cb_c = Arc::clone(&in_first_cb);
+    let cb_done_c = Arc::clone(&cb_done);
+    let cancelled_at_c = Arc::clone(&cancelled_at);
+    let leaked_c = Arc::clone(&leaked_after_cancel);
+
+    let mut sess = Session::with_callback(rec, move |_u| {
+        if cancelled_at_c.load(Ordering::Acquire) {
+            leaked_c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if !in_first_cb_c.swap(true, Ordering::AcqRel) {
+            thread::sleep(Duration::from_millis(60));
+            cb_done_c.store(true, Ordering::Release);
+        }
+    });
+
+    // Push 10 s of audio so there would be ~50 periodic updates if not stopped.
+    let silence_10s = vec![0i16; SAMPLE_RATE * 10];
+    sess.push(&silence_10s);
+    let wait_start = Instant::now();
+    while !in_first_cb.load(Ordering::Acquire) {
+        assert!(wait_start.elapsed() < Duration::from_secs(2), "first callback never fired");
+        thread::sleep(Duration::from_millis(2));
+    }
+    sess.cancel();
+    // cancel() MUST have waited for the in-flight first callback to finish.
+    assert!(cb_done.load(Ordering::Acquire), "cancel returned before active callback finished");
+    cancelled_at.store(true, Ordering::Release);
+    assert!(sess.poll().is_none(), "poll() must return None after cancel()");
+    // Wait briefly to ensure worker emits no further updates after cancel() returned.
+    thread::sleep(Duration::from_millis(50));
+    rec = sess.into_recognizer();
+    assert_eq!(
+        leaked_after_cancel.load(Ordering::Relaxed),
+        0,
+        "no callback may fire after cancel() returns"
+    );
+
+    // 2. Finish twice returns the same final text, and poll() returns None after finish().
+    let finished_flag = Arc::new(AtomicBool::new(false));
+    let leaked_after_finish = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ff = Arc::clone(&finished_flag);
+    let lf = Arc::clone(&leaked_after_finish);
+    let mut sess2 = Session::with_callback(rec, move |_u| {
+        if ff.load(Ordering::Acquire) {
+            lf.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    for chunk in zh.chunks(FRAME_SAMPLES) {
+        sess2.push(chunk);
+    }
+    let r1 = sess2.finish().expect("first finish");
+    finished_flag.store(true, Ordering::Release);
+    assert!(!r1.is_empty());
+    assert!(sess2.poll().is_none(), "poll() must return None after finish()");
+    let r2 = sess2.finish().expect("second finish");
+    assert_eq!(r1, r2, "second finish() must return the same final text");
+    assert_eq!(leaked_after_finish.load(Ordering::Relaxed), 0);
+    rec = sess2.into_recognizer();
+
+    // 3. Cancel during an in-flight recognition pass (no callback running) returns immediately
+    // without waiting for the pass to complete.
+    let mut long_clip = Vec::with_capacity(SAMPLE_RATE * 16);
+    for _ in 0..3 {
+        long_clip.extend_from_slice(&zh);
+    }
+    let sess3 = Session::new(rec);
+    sess3.push(&long_clip);
+    thread::sleep(Duration::from_millis(40));
+    let t_cancel = Instant::now();
+    sess3.cancel();
+    let cancel_return_dt = t_cancel.elapsed();
+    assert!(
+        cancel_return_dt < Duration::from_millis(25),
+        "cancel() must not wait for a recognition pass, took {cancel_return_dt:?}"
+    );
+    let _rec = sess3.into_recognizer();
+}
