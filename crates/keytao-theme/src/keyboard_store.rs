@@ -626,9 +626,15 @@ fn sanitize_json_key_gaps(root: &mut Value) {
                 clean_rows(rows);
             }
         }
-        if let Some(layers) = obj.get_mut("layers").and_then(Value::as_object_mut) {
-            for rows in layers.values_mut() {
-                clean_rows(rows);
+        for field in ["layers", "pages", "keyboards"] {
+            if let Some(layers) = obj.get_mut(field).and_then(Value::as_object_mut) {
+                for layer in layers.values_mut() {
+                    if let Some(rows) = layer.as_object_mut().and_then(|map| map.get_mut("rows")) {
+                        clean_rows(rows);
+                    } else {
+                        clean_rows(layer);
+                    }
+                }
             }
         }
     }
@@ -1816,6 +1822,14 @@ mod tests {
         import_obj["rows"][0][0]["label"] = serde_json::json!("imported_custom");
         import_obj["rows"][0][0]["gapLeft"] = serde_json::json!("0.5");
         import_obj["rows"][0][0]["gapRight"] = serde_json::json!(5.0);
+        import_obj["layers"] = serde_json::json!({
+            "obj_layer": {
+                "rows": [[
+                    {"label": "c", "value": "c", "gapLeft": "bad_in_obj_layer", "gapRight": 4.5},
+                    {"label": "d", "value": "d", "gapLeft": 0.75}
+                ]]
+            }
+        });
         let preview = preview_keyboard_import(&path, &import_obj.to_string()).unwrap();
         let preview_json: Value = serde_json::from_str(&preview.preview_layout_json).unwrap();
         assert_eq!(preview_json["rows"][0][0]["label"], "imported_custom");
@@ -1823,6 +1837,15 @@ mod tests {
         assert!(preview_json["rows"][0][0].get("gapRight").is_none());
 
         let imported_bad = import_keyboard(&path, &import_obj.to_string(), false).unwrap();
+        let raw_saved_yaml: serde_yaml::Value = serde_yaml::from_str(
+            &fs::read_to_string(keyboards_dir(&path).join(format!("{}.yaml", imported_bad.id)))
+                .unwrap(),
+        )
+        .unwrap();
+        let raw_obj_row = &raw_saved_yaml["layers"]["obj_layer"]["rows"][0];
+        assert!(raw_obj_row[0].get("gapLeft").is_none());
+        assert!(raw_obj_row[0].get("gapRight").is_none());
+        assert_eq!(raw_obj_row[1]["gapLeft"].as_f64(), Some(0.75));
         let imported_bad_json: Value = serde_json::from_str(
             &get_keyboard_document(&path, &imported_bad.id)
                 .unwrap()
