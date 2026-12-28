@@ -89,13 +89,17 @@ enum KeyTaoNavigationAction {
     }
 }
 
-struct KeyTaoKeyboardNavigation {
+struct KeyTaoKeyboardNavigation: Equatable {
     private(set) var layer = KeyTaoKeyboardLayer.letters
     private(set) var returnLayer = KeyTaoKeyboardLayer.letters
     private(set) var panel: KeyTaoNavigationPanel?
     private(set) var lastSymbolCategory = KeyTaoKeyboardLayer.symbols
     private(set) var lastEmojiCategory = KeyTaoKeyboardLayer("symbols_emoji_face")
     var shift = KeyTaoShiftState.off
+
+    static func redirectLegacyRecentEmoji(_ layer: KeyTaoKeyboardLayer) -> KeyTaoKeyboardLayer {
+        layer.id == "symbols_emoji_recent" ? KeyTaoKeyboardLayer("symbols_emoji_face") : layer
+    }
 
     mutating func setSymbolLanguage(english: Bool, hasEnglishSymbols: Bool) {
         let englishSymbols = KeyTaoKeyboardLayer("symbols_en")
@@ -111,8 +115,8 @@ struct KeyTaoKeyboardNavigation {
         switch value {
         case "back": return layer == .numbers ? .letters : returnLayer
         case "symbols:last": return lastSymbolCategory
-        case "emoji:last": return lastEmojiCategory
-        default: return KeyTaoKeyboardLayer(value ?? "letters")
+        case "emoji:last": return Self.redirectLegacyRecentEmoji(lastEmojiCategory)
+        default: return Self.redirectLegacyRecentEmoji(KeyTaoKeyboardLayer(value ?? "letters"))
         }
     }
 
@@ -122,7 +126,7 @@ struct KeyTaoKeyboardNavigation {
             panel = next
             return
         case .reset(let forcedLayer):
-            layer = forcedLayer
+            layer = Self.redirectLegacyRecentEmoji(forcedLayer)
             returnLayer = .letters
             panel = nil
             shift = .off
@@ -134,7 +138,8 @@ struct KeyTaoKeyboardNavigation {
             }
             layer = resolve("back")
             returnLayer = .letters
-        case .layer(let next):
+        case .layer(let rawNext):
+            let next = Self.redirectLegacyRecentEmoji(rawNext)
             if next == .letters {
                 returnLayer = .letters
             } else if next != layer, !(layer.isInputPage && next.isInputPage) {
@@ -286,45 +291,388 @@ struct KeyTaoClipboardHistory {
     }
 }
 
-struct KeyTaoEmojiSearchIndex {
-    private let entries: [(emoji: String, keywords: [String])]
+struct KeyTaoCharacterSearchEntry: Equatable {
+    let text: String
+    let keywords: [String]
+}
 
-    init(keywords: [String: [String]]) {
-        entries = keywords.map { emoji, terms in
-            (emoji, ([emoji] + terms).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        }
+/// Unified search index shared by both emoji and symbols (Contract E).
+struct KeyTaoCharacterSearchIndex {
+    static let defaultLimit = 40
+
+    private struct IndexedEntry {
+        let text: String
+        let firstKeyword: String?
+        let words: [String]
+        let order: Int
     }
 
-    func search(query: String, recents: [String], limit: Int = 60) -> [String] {
+    private let entries: [IndexedEntry]
+    private let firstKeywordByText: [String: String]
+
+    init(entries: [KeyTaoCharacterSearchEntry]) {
+        var seen = Set<String>()
+        var built: [IndexedEntry] = []
+        var firstByText: [String: String] = [:]
+        for raw in entries {
+            let text = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(text).inserted else { continue }
+            let cleanedKeywords = raw.keywords
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let first = cleanedKeywords.first
+            if let first { firstByText[text] = first }
+            var wordSet = Set<String>()
+            var words: [String] = []
+            for word in [text] + cleanedKeywords {
+                let lowered = word.lowercased()
+                if wordSet.insert(lowered).inserted {
+                    words.append(lowered)
+                }
+            }
+            built.append(IndexedEntry(text: text, firstKeyword: first, words: words, order: built.count))
+        }
+        self.entries = built
+        self.firstKeywordByText = firstByText
+    }
+
+    init(keywords: [String: [String]], orderedKeys: [String]? = nil) {
+        let keys = orderedKeys ?? keywords.keys.sorted()
+        var entries: [KeyTaoCharacterSearchEntry] = []
+        var seen = Set<String>()
+        for key in keys where seen.insert(key).inserted {
+            entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
+        }
+        for key in keywords.keys.sorted() where seen.insert(key).inserted {
+            entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
+        }
+        self.init(entries: entries)
+    }
+
+    func firstKeyword(for text: String) -> String? {
+        firstKeywordByText[text]
+    }
+
+    func search(query: String, recents: [String] = [], limit: Int = defaultLimit) -> [String] {
         guard limit > 0 else { return [] }
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var recentRanks: [String: Int] = [:]
         var uniqueRecents: [String] = []
-        for emoji in recents where recentRanks[emoji] == nil {
-            recentRanks[emoji] = uniqueRecents.count
-            uniqueRecents.append(emoji)
+        for item in recents where !item.isEmpty && recentRanks[item] == nil {
+            recentRanks[item] = uniqueRecents.count
+            uniqueRecents.append(item)
         }
-        guard !query.isEmpty else { return Array(uniqueRecents.prefix(limit)) }
-        var matches: [(emoji: String, rank: Int, recent: Int)] = []
+        guard !trimmed.isEmpty else {
+            return Array(uniqueRecents.prefix(limit))
+        }
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else {
+            return Array(uniqueRecents.prefix(limit))
+        }
+
+        func tokenRank(_ token: String, in words: [String]) -> Int? {
+            if words.contains(token) { return 0 }
+            if words.contains(where: { $0.hasPrefix(token) }) { return 1 }
+            if token.count >= 2, words.contains(where: { $0.contains(token) }) { return 2 }
+            return nil
+        }
+
+        var matches: [(text: String, rank: Int, recent: Int, order: Int)] = []
         for entry in entries {
-            let rank: Int
-            if entry.keywords.contains(query) {
-                rank = 0
-            } else if entry.keywords.contains(where: { $0.hasPrefix(query) }) {
-                rank = 1
-            } else if entry.keywords.contains(where: { $0.contains(query) }) {
-                rank = 2
+            let rank: Int?
+            if tokens.count == 1 {
+                rank = tokenRank(tokens[0], in: entry.words)
             } else {
-                continue
+                let wholeRank = tokenRank(trimmed, in: entry.words)
+                var tokenMax: Int? = 0
+                for token in tokens {
+                    guard let r = tokenRank(token, in: entry.words) else {
+                        tokenMax = nil
+                        break
+                    }
+                    tokenMax = max(tokenMax ?? 0, r)
+                }
+                switch (wholeRank, tokenMax) {
+                case let (w?, t?): rank = min(w, t)
+                case let (w?, nil): rank = w
+                case let (nil, t?): rank = t
+                case (nil, nil): rank = nil
+                }
             }
-            matches.append((entry.emoji, rank, recentRanks[entry.emoji] ?? Int.max))
+            guard let rank else { continue }
+            matches.append((entry.text, rank, recentRanks[entry.text] ?? Int.max, entry.order))
         }
         matches.sort {
             if $0.rank != $1.rank { return $0.rank < $1.rank }
             if $0.recent != $1.recent { return $0.recent < $1.recent }
-            return $0.emoji < $1.emoji
+            return $0.order < $1.order
         }
-        return matches.prefix(limit).map(\.emoji)
+        return matches.prefix(limit).map(\.text)
+    }
+}
+
+struct KeyTaoBrowseGridCell: Equatable {
+    let index: Int
+    let rect: CGRect
+    let wide: Bool
+}
+
+struct KeyTaoBrowseGridResult: Equatable {
+    let recentLabelRect: CGRect?
+    let recentCells: [KeyTaoBrowseGridCell]
+    let dividerY: CGFloat?
+    let mainCells: [KeyTaoBrowseGridCell]
+    let contentHeight: CGFloat
+}
+
+enum KeyTaoBrowseGridLayout {
+    static let cellHeight: CGFloat = 42
+    static let recentLabelHeight: CGFloat = 20
+    static let dividerMargin: CGFloat = 4
+    static let dividerThickness: CGFloat = 1
+
+    static func regularColumns(bodyWidth: CGFloat) -> Int {
+        max(8, Int(floor(max(0, bodyWidth) / 56)))
+    }
+
+    static func wideColumns(bodyWidth: CGFloat) -> Int {
+        max(4, Int(floor(max(0, bodyWidth) / 112)))
+    }
+
+    static func isLongEntry(_ text: String) -> Bool {
+        text.count > 3
+    }
+
+    static func layout(
+        bodyWidth: CGFloat,
+        recentTexts: [String],
+        mainTexts: [String],
+        forceWideMain: Bool = false
+    ) -> KeyTaoBrowseGridResult {
+        guard bodyWidth > 0 else {
+            return KeyTaoBrowseGridResult(
+                recentLabelRect: nil,
+                recentCells: [],
+                dividerY: nil,
+                mainCells: [],
+                contentHeight: 0
+            )
+        }
+        let regCols = regularColumns(bodyWidth: bodyWidth)
+        let wCols = wideColumns(bodyWidth: bodyWidth)
+
+        func placeSection(
+            _ texts: [String],
+            forceWide: Bool,
+            maxRows: Int?,
+            startY: CGFloat
+        ) -> (cells: [KeyTaoBrowseGridCell], endY: CGFloat) {
+            var cells: [KeyTaoBrowseGridCell] = []
+            var y = startY
+            var col = 0
+            var rowWide = false
+            var rowsUsed = 0
+            for (index, raw) in texts.enumerated() {
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let wide = forceWide || isLongEntry(text)
+                let cols = wide ? wCols : regCols
+                if col > 0 && (rowWide != wide || col >= cols) {
+                    y += cellHeight
+                    col = 0
+                    rowsUsed += 1
+                }
+                if let maxRows, rowsUsed >= maxRows {
+                    break
+                }
+                if col == 0 {
+                    rowWide = wide
+                }
+                let cellWidth = bodyWidth / CGFloat(cols)
+                cells.append(
+                    KeyTaoBrowseGridCell(
+                        index: index,
+                        rect: CGRect(x: CGFloat(col) * cellWidth, y: y, width: cellWidth, height: cellHeight),
+                        wide: wide
+                    )
+                )
+                col += 1
+                if col >= cols {
+                    y += cellHeight
+                    col = 0
+                    rowsUsed += 1
+                }
+            }
+            if col > 0 {
+                y += cellHeight
+            }
+            return (cells, y)
+        }
+
+        let hasRecents = recentTexts.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        var recentLabelRect: CGRect?
+        var recentCells: [KeyTaoBrowseGridCell] = []
+        var dividerY: CGFloat?
+        var mainStartY: CGFloat = 0
+
+        if hasRecents {
+            recentLabelRect = CGRect(x: 0, y: 0, width: bodyWidth, height: recentLabelHeight)
+            let placedRecents = placeSection(recentTexts, forceWide: false, maxRows: 2, startY: recentLabelHeight)
+            recentCells = placedRecents.cells
+            if !recentCells.isEmpty {
+                dividerY = placedRecents.endY + dividerMargin
+                mainStartY = placedRecents.endY + dividerMargin * 2 + dividerThickness
+            } else {
+                recentLabelRect = nil
+            }
+        }
+
+        let placedMain = placeSection(mainTexts, forceWide: forceWideMain, maxRows: nil, startY: mainStartY)
+        return KeyTaoBrowseGridResult(
+            recentLabelRect: recentLabelRect,
+            recentCells: recentCells,
+            dividerY: dividerY,
+            mainCells: placedMain.cells,
+            contentHeight: max(mainStartY, placedMain.endY)
+        )
+    }
+}
+
+enum KeyTaoBrowseFooterSlotKind: Equatable {
+    case abc
+    case numbers
+    case segmentEmoji
+    case segmentSymbol
+    case space
+    case backspace
+    case enter
+}
+
+struct KeyTaoBrowseFooterSlot: Equatable {
+    let kind: KeyTaoBrowseFooterSlotKind
+    let rect: CGRect
+}
+
+struct KeyTaoBrowseFooterResult: Equatable {
+    let segmentTrackRect: CGRect?
+    let slots: [KeyTaoBrowseFooterSlot]
+}
+
+enum KeyTaoBrowseFooterLayout {
+    static let defaultHeight: CGFloat = 44
+    static let minimumHeight: CGFloat = 36
+    static let segmentTrackInset: CGFloat = 3
+    static let segmentGap: CGFloat = 2
+    static let totalWeight: CGFloat = 10.2
+
+    static func footerHeight(
+        totalHeight: CGFloat,
+        headerBottom: CGFloat,
+        verticalGap: CGFloat
+    ) -> CGFloat {
+        let available = totalHeight - headerBottom - 2 * verticalGap
+        let bodyWithDefault = available - defaultHeight - verticalGap
+        if bodyWithDefault >= 60 { return defaultHeight }
+        return max(minimumHeight, min(defaultHeight, available - 60 - verticalGap))
+    }
+
+    static func layout(
+        width: CGFloat,
+        outerInset: CGFloat,
+        horizontalGap: CGFloat,
+        top: CGFloat,
+        height: CGFloat,
+        hasBothPages: Bool
+    ) -> KeyTaoBrowseFooterResult {
+        let innerWidth = max(0, width - 2 * outerInset)
+        let items: [(KeyTaoBrowseFooterSlotKind?, CGFloat)] = hasBothPages
+            ? [(.abc, 1.15), (.numbers, 1.15), (nil, 2.3), (.space, 3.2), (.backspace, 1.15), (.enter, 1.25)]
+            : [(.abc, 1.15), (.numbers, 1.15), (.space, 5.5), (.backspace, 1.15), (.enter, 1.25)]
+        let totalGap = horizontalGap * CGFloat(max(0, items.count - 1))
+        let unit = max(0, innerWidth - totalGap) / totalWeight
+        var x = outerInset
+        var slots: [KeyTaoBrowseFooterSlot] = []
+        var segmentTrackRect: CGRect?
+        for (kind, weight) in items {
+            let w = unit * weight
+            let rect = CGRect(x: x, y: top, width: w, height: height)
+            if let kind {
+                slots.append(KeyTaoBrowseFooterSlot(kind: kind, rect: rect))
+            } else {
+                segmentTrackRect = rect
+                let innerSegW = max(0, (w - 2 * segmentTrackInset - segmentGap) / 2)
+                let segH = max(0, height - 2 * segmentTrackInset)
+                let leftRect = CGRect(
+                    x: x + segmentTrackInset,
+                    y: top + segmentTrackInset,
+                    width: innerSegW,
+                    height: segH
+                )
+                let rightRect = CGRect(
+                    x: leftRect.maxX + segmentGap,
+                    y: top + segmentTrackInset,
+                    width: innerSegW,
+                    height: segH
+                )
+                slots.append(KeyTaoBrowseFooterSlot(kind: .segmentEmoji, rect: leftRect))
+                slots.append(KeyTaoBrowseFooterSlot(kind: .segmentSymbol, rect: rightRect))
+            }
+            x += w + horizontalGap
+        }
+        return KeyTaoBrowseFooterResult(segmentTrackRect: segmentTrackRect, slots: slots)
+    }
+}
+
+enum KeyTaoRecentCharactersPolicy {
+    static let maxCount = 32
+
+    static func canStore(isSensitive: Bool, learningEnabled: Bool) -> Bool {
+        !isSensitive && learningEnabled
+    }
+
+    static func visible(_ stored: [String], isSensitive: Bool, learningEnabled: Bool) -> [String] {
+        canStore(isSensitive: isSensitive, learningEnabled: learningEnabled) ? stored : []
+    }
+
+    static func record(
+        _ item: String,
+        into current: [String],
+        isSensitive: Bool,
+        learningEnabled: Bool
+    ) -> [String] {
+        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canStore(isSensitive: isSensitive, learningEnabled: learningEnabled), !trimmed.isEmpty else {
+            return current
+        }
+        return Array(([trimmed] + current.filter { $0 != trimmed }).prefix(maxCount))
+    }
+}
+
+struct KeyTaoSearchSession: Equatable {
+    var originNavigation: KeyTaoKeyboardNavigation
+    var originScrollY: CGFloat
+    var originTabScrollX: CGFloat
+    var savedKeyboardEnglish: Bool
+    var searchEnglish: Bool
+    var query: String = ""
+
+    init(
+        originNavigation: KeyTaoKeyboardNavigation,
+        originScrollY: CGFloat = 0,
+        originTabScrollX: CGFloat = 0,
+        keyboardEnglish: Bool
+    ) {
+        self.originNavigation = originNavigation
+        self.originScrollY = originScrollY
+        self.originTabScrollX = originTabScrollX
+        self.savedKeyboardEnglish = keyboardEnglish
+        self.searchEnglish = keyboardEnglish
+    }
+
+    @discardableResult
+    mutating func toggleLanguage() -> Bool {
+        searchEnglish.toggle()
+        return searchEnglish
     }
 }
 
@@ -356,156 +704,6 @@ enum KeyTaoMotion {
         let inv = 1.0 - u
         let by = 3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
         return CGFloat(max(0.0, min(1.0, by)))
-    }
-}
-
-struct KeyTaoSymbolSearchIndex {
-    static let defaultKeywords: [String: [String]] = [
-        "【": ["括号", "中括号", "方括号", "左括号", "bracket"],
-        "】": ["括号", "中括号", "方括号", "右括号", "bracket"],
-        "《": ["书名号", "左书名号", "括号", "book"],
-        "》": ["书名号", "右书名号", "括号", "book"],
-        "「": ["引号", "直角引号", "括号", "quote"],
-        "」": ["引号", "直角引号", "括号", "quote"],
-        "（": ["括号", "小括号", "圆括号", "左括号", "paren"],
-        "）": ["括号", "小括号", "圆括号", "右括号", "paren"],
-        "(": ["括号", "小括号", "英文括号", "paren"],
-        ")": ["括号", "小括号", "英文括号", "paren"],
-        "[": ["括号", "中括号", "方括号", "bracket"],
-        "]": ["括号", "中括号", "方括号", "bracket"],
-        "{": ["括号", "大括号", "花括号", "brace"],
-        "}": ["括号", "大括号", "花括号", "brace"],
-        "、": ["顿号", "标点", "中文"],
-        "：": ["冒号", "标点", "colon"],
-        "；": ["分号", "标点", "semicolon"],
-        "？": ["问号", "疑问", "question"],
-        "！": ["感叹号", "叹号", "exclamation"],
-        "…": ["省略号", "点点点", "ellipsis"],
-        "……": ["省略号", "点点点", "ellipsis"],
-        "—": ["破折号", "横线", "dash"],
-        "——": ["破折号", "长横线", "dash"],
-        "·": ["间隔号", "中点", "点", "dot"],
-        "～": ["波浪号", "波浪线", "tilde"],
-        "~": ["波浪号", "波浪线", "tilde"],
-        "+": ["加", "加号", "数学", "plus", "add"],
-        "-": ["减", "减号", "横线", "数学", "minus"],
-        "×": ["乘", "乘号", "叉", "数学", "multiply"],
-        "÷": ["除", "除号", "数学", "divide"],
-        "=": ["等于", "等号", "数学", "equal"],
-        "≠": ["不等于", "数学", "neq"],
-        "≈": ["约等于", "大约", "数学", "approx"],
-        "≤": ["小于等于", "数学", "le"],
-        "≥": ["大于等于", "数学", "ge"],
-        "±": ["正负", "加减", "数学", "pm"],
-        "√": ["根号", "开方", "对勾", "勾", "打勾", "数学", "sqrt", "check"],
-        "∞": ["无穷", "无限", "无穷大", "数学", "infinity"],
-        "π": ["圆周率", "派", "数学", "pi"],
-        "∑": ["求和", "西格玛", "数学", "sum", "sigma"],
-        "∫": ["积分", "数学", "integral"],
-        "°": ["度", "度数", "角度", "温度", "degree"],
-        "℃": ["摄氏度", "温度", "度", "celsius"],
-        "℉": ["华氏度", "温度", "度", "fahrenheit"],
-        "‰": ["千分号", "千分之", "数学", "permille"],
-        "%": ["百分号", "百分比", "percent"],
-        "¥": ["人民币", "元", "货币", "钱", "rmb", "cny", "yen"],
-        "￥": ["人民币", "元", "货币", "钱", "rmb", "cny"],
-        "$": ["美元", "美金", "货币", "钱", "dollar", "usd"],
-        "€": ["欧元", "货币", "钱", "euro", "eur"],
-        "£": ["英镑", "货币", "钱", "pound", "gbp"],
-        "→": ["右箭头", "箭头", "向右", "arrow", "right"],
-        "←": ["左箭头", "箭头", "向左", "arrow", "left"],
-        "↑": ["上箭头", "箭头", "向上", "arrow", "up"],
-        "↓": ["下箭头", "箭头", "向下", "arrow", "down"],
-        "↔": ["双向箭头", "左右箭头", "箭头", "arrow"],
-        "↗": ["右上箭头", "箭头", "arrow"],
-        "↘": ["右下箭头", "箭头", "arrow"],
-        "★": ["星星", "五角星", "实心星", "star"],
-        "☆": ["星星", "五角星", "空心星", "star"],
-        "♥": ["爱心", "心", "红心", "心形", "heart", "love"],
-        "♡": ["爱心", "空心", "心形", "heart"],
-        "✓": ["对勾", "打勾", "勾", "正确", "对", "check", "tick"],
-        "✔": ["对勾", "打勾", "勾", "正确", "对", "check", "tick"],
-        "✕": ["叉", "叉号", "错", "关闭", "cross", "x"],
-        "✖": ["叉", "叉号", "错", "乘", "cross"],
-        "✗": ["叉", "叉号", "错", "cross"],
-        "©": ["版权", "copyright"],
-        "®": ["注册商标", "商标", "registered"],
-        "™": ["商标", "tm", "trademark"],
-        "§": ["章节", "节号", "section"],
-        "※": ["参考", "米号", "注意", "note"],
-        "♪": ["音符", "音乐", "music", "note"],
-        "♫": ["音符", "音乐", "music"],
-        "☀": ["太阳", "晴天", "sun"],
-        "☁": ["云", "多云", "cloud"],
-        "☂": ["雨伞", "下雨", "umbrella"],
-        "❄": ["雪花", "下雪", "snow"],
-        "✿": ["花", "小花", "flower"],
-        "❀": ["花", "小花", "flower"],
-        "①": ["序号", "一", "圆圈", "数字", "1"],
-        "②": ["序号", "二", "圆圈", "数字", "2"],
-        "③": ["序号", "三", "圆圈", "数字", "3"],
-        "④": ["序号", "四", "圆圈", "数字", "4"],
-        "⑤": ["序号", "五", "圆圈", "数字", "5"],
-        "⑥": ["序号", "六", "圆圈", "数字", "6"],
-        "⑦": ["序号", "七", "圆圈", "数字", "7"],
-        "⑧": ["序号", "八", "圆圈", "数字", "8"],
-        "⑨": ["序号", "九", "圆圈", "数字", "9"],
-        "⑩": ["序号", "十", "圆圈", "数字", "10"],
-        "Ⅰ": ["罗马", "序号", "一", "roman", "1"],
-        "Ⅱ": ["罗马", "序号", "二", "roman", "2"],
-        "Ⅲ": ["罗马", "序号", "三", "roman", "3"],
-        "Ⅳ": ["罗马", "序号", "四", "roman", "4"],
-        "Ⅴ": ["罗马", "序号", "五", "roman", "5"],
-    ]
-
-    private let entries: [(symbol: String, keywords: [String])]
-
-    init(entries: [(symbol: String, keywords: [String])]) {
-        self.entries = entries.map { item in
-            (item.symbol, item.keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        }
-    }
-
-    func search(query: String, limit: Int = 24) -> [String] {
-        guard limit > 0, !entries.isEmpty else { return [] }
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if needle.isEmpty {
-            var seen = Set<String>()
-            var result: [String] = []
-            for entry in entries where seen.insert(entry.symbol).inserted {
-                result.append(entry.symbol)
-                if result.count >= limit { break }
-            }
-            return result
-        }
-        var matches: [(symbol: String, rank: Int, order: Int)] = []
-        for (order, entry) in entries.enumerated() {
-            let sym = entry.symbol.lowercased()
-            let rank: Int
-            if sym == needle {
-                rank = 0
-            } else if entry.keywords.contains(needle) {
-                rank = 1
-            } else if sym.hasPrefix(needle) || entry.keywords.contains(where: { $0.hasPrefix(needle) }) {
-                rank = 2
-            } else if sym.contains(needle) || entry.keywords.contains(where: { $0.contains(needle) }) {
-                rank = 3
-            } else {
-                continue
-            }
-            matches.append((entry.symbol, rank, order))
-        }
-        matches.sort {
-            if $0.rank != $1.rank { return $0.rank < $1.rank }
-            return $0.order < $1.order
-        }
-        var seen = Set<String>()
-        var result: [String] = []
-        for match in matches where seen.insert(match.symbol).inserted {
-            result.append(match.symbol)
-            if result.count >= limit { break }
-        }
-        return result
     }
 }
 

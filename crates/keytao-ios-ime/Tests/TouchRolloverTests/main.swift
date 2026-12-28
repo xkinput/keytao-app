@@ -199,6 +199,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     var englishSchemaID: String?
     var currentRimeSchemaID: String?
     var isEmojiSearching = false
+    var isSearchEnglish = false
     var activeTouches = KeyTaoTouchRolloverStateMachine<ActiveTouch>()
     var chordTouches = KeyTaoChordTouchStateMachine<ObjectIdentifier>()
     var pointerSlotsByTouchIdentifier: [ObjectIdentifier: Int] = [:]
@@ -236,6 +237,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     func backspaceGestureMode() -> KeyTaoBackspaceGestureMode { .immediate }
     func settleBackspaceDeletionPreview() {}
     func isVisibleKey(_ key: KeyRect, at point: CGPoint) -> Bool { true }
+    func canRetargetKey(_ key: KeyRect) -> Bool { true }
     func activateStackItem(_ item: Int) {}
     func isConfirmationCommand(_ command: KeyTaoKeyCommand) -> Bool { false }
     func performSelectionFeedback(playSound: Bool) {}

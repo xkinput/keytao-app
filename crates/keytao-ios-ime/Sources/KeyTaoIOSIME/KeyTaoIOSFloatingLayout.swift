@@ -56,13 +56,14 @@ enum KeyTaoIOSKeyboardSizing {
         rowCount: Int,
         verticalGap: CGFloat,
         barHeight: CGFloat,
-        minimumRowHeight: CGFloat = minimumPortraitKeyHeight
+        minimumRowHeight: CGFloat = minimumPortraitKeyHeight,
+        includeStartOffset: Bool = true
     ) -> KeyTaoIOSRowLayout {
         let rows = CGFloat(max(1, rowCount))
         let height = max(0, availableHeight)
         let configuredGap = max(0, verticalGap)
         let initialBar = barGeometry(barHeight: barHeight, verticalGap: configuredGap)
-        let initialStart = max(0, configuredGap - initialBar.inset)
+        let initialStart = includeStartOffset ? max(0, configuredGap - initialBar.inset) : 0
         let initialRowHeight = (height - initialStart - rows * configuredGap) / rows
         if initialRowHeight >= minimumRowHeight {
             return KeyTaoIOSRowLayout(
@@ -75,7 +76,7 @@ enum KeyTaoIOSKeyboardSizing {
         let floorGap = min(configuredGap, 2)
         let fittedGap = min(configuredGap, max(floorGap, (height - rows * minimumRowHeight) / rows))
         let fittedBar = barGeometry(barHeight: barHeight, verticalGap: fittedGap)
-        let fittedStart = max(0, fittedGap - fittedBar.inset)
+        let fittedStart = includeStartOffset ? max(0, fittedGap - fittedBar.inset) : 0
         let fittedRowHeight = max(0, (height - fittedStart - rows * fittedGap) / rows)
         return KeyTaoIOSRowLayout(
             startOffset: fittedStart,

@@ -34,6 +34,10 @@ private func expectNear(_ actual: CGFloat, _ expected: CGFloat, tolerance: CGFlo
 
 final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     var triggeredCommands: [KeyTaoKeyCommand] = []
+    var committedSearchResults: [String] = []
+    var searchLanguageChanges: [(english: Bool, dropComposition: Bool)] = []
+    var searchEndRestores: [Bool] = []
+    var selectedCandidates: [(index: Int, global: Bool)] = []
 
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { true }
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
@@ -41,7 +45,9 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
         triggeredCommands.append(command)
     }
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {}
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {
+        selectedCandidates.append((index, global))
+    }
     func keyboardView(_ view: KeyTaoIOSKeyboardView, candidateIsUserPhrase index: Int) -> Bool { false }
     func candidateWordRequest(globalIndex: Int, word: String, schema: String) -> KeyTaoCandidateWordRequest? { nil }
     func performCandidateWordAction(globalIndex: Int, request: KeyTaoCandidateWordRequest, action: String) {}
@@ -50,8 +56,16 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     func keyboardView(_ view: KeyTaoIOSKeyboardView, requestClipboardHistory completion: @escaping ([ClipboardEntry]) -> Void) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteClipboardEntry key: String, media: Bool) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, toggleClipboardPin key: String) {}
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {
+        committedSearchResults.append(text)
+    }
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchLanguageDidChange english: Bool, dropComposition: Bool) {
+        searchLanguageChanges.append((english, dropComposition))
+    }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchDidEnd restoreEnglish: Bool) {
+        searchEndRestores.append(restoreEnglish)
+    }
     func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, previewSetting key: String, value: String) {}
@@ -531,6 +545,180 @@ do {
         .compactMap { $0 as? UIAccessibilityElement }
         .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "英文" }
     expect(modeEnKey?.accessibilityHint == "点按切换到中文", "layout mode key reports 英文 and switch hint in English mode")
+}
+
+// =========================================================================
+// 5. Step 2: unified emoji & symbol browse page + unified search on real view
+// =========================================================================
+do {
+    KeyTaoIOSKeywordStore.shared.overrideForTesting(
+        emoji: [
+            "😂": ["笑哭", "smile", "laugh"],
+            "😀": ["笑脸", "smile", "grin"],
+            "⭐": ["星星", "星", "star"],
+        ],
+        symbol: [
+            "→": ["右箭头", "箭头", "arrow"],
+            "★": ["星号", "星", "star"],
+            "☺": ["笑脸符号", "smile"],
+        ]
+    )
+
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+
+    var cfg = config
+    cfg.keyboardHeightDp = 238
+    cfg.candidateBarHeightDp = 50
+    cfg.verticalGapDp = 6
+    cfg.horizontalGapDp = 4
+    cfg.symbolRows = [
+        [
+            KeyTaoKeySpec(label: "中文", action: kbMode("symbols")),
+            KeyTaoKeySpec(label: "英文", action: kbMode("symbols_en")),
+            KeyTaoKeySpec(label: "颜文", action: kbMode("symbols_kaomoji")),
+            KeyTaoKeySpec(label: "Emoji", action: kbMode("emoji:last")),
+        ],
+        [
+            KeyTaoKeySpec(label: "→", value: "→", action: .directInput("→")),
+            KeyTaoKeySpec(label: "", value: "", action: .directInput("")),
+            KeyTaoKeySpec(label: "★", value: "★", action: .directInput("★")),
+            KeyTaoKeySpec(label: "☺", value: "☺", action: .directInput("☺")),
+        ],
+        [
+            KeyTaoKeySpec(label: "返回", action: kbMode("back")),
+        ],
+    ]
+    cfg.customRows["symbols_kaomoji"] = [
+        cfg.symbolRows[0],
+        [
+            KeyTaoKeySpec(label: "(^_^)", value: "(^_^)", action: .directInput("(^_^)")),
+            KeyTaoKeySpec(label: "ʕ•ᴥ•ʔ", value: "ʕ•ᴥ•ʔ", action: .directInput("ʕ•ᴥ•ʔ")),
+        ],
+        cfg.symbolRows[2],
+    ]
+    cfg.customRows["symbols_emoji_face"] = [
+        [
+            KeyTaoKeySpec(label: "最近", action: kbMode("symbols_emoji_recent")),
+            KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+            KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand")),
+        ],
+        [
+            KeyTaoKeySpec(label: "😂", value: "😂", action: .directInput("😂")),
+            KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀")),
+            KeyTaoKeySpec(label: "⭐", value: "⭐", action: .directInput("⭐")),
+        ],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    cfg.customRows["symbols_emoji_hand"] = [
+        cfg.customRows["symbols_emoji_face"]![0],
+        [KeyTaoKeySpec(label: "👍", value: "👍", action: .directInput("👍"))],
+        cfg.customRows["symbols_emoji_face"]![2],
+    ]
+
+    let spy = SpyDelegate()
+    var zhState = KeyTaoImeState.empty
+    zhState.asciiMode = false
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: zhState)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    kb.setRecentCharactersForTesting(emojis: ["😂"], symbols: ["→"])
+
+    // Open emoji page via legacy symbols_emoji_recent -> redirects to symbols_emoji_face, no "最近" tab
+    kb.setLayer("symbols_emoji_recent")
+    kb.layoutSubviews()
+    let emojiElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(emojiElems.allSatisfy { $0.accessibilityLabel != "最近" }, "separate 最近 tab must be removed")
+    let faceTab = emojiElems.first { $0.accessibilityLabel == "表情" && $0.accessibilityFrameInContainerSpace.minY < 50 }
+    expect(faceTab?.accessibilityTraits.contains(.selected) == true, "active emoji tab reports selected")
+    let emojiSeg = emojiElems.first { $0.accessibilityLabel == "表情" && $0.accessibilityFrameInContainerSpace.minY > 200 }
+    let symSeg = emojiElems.first { $0.accessibilityLabel == "符号" && $0.accessibilityFrameInContainerSpace.minY > 200 }
+    expect(emojiSeg?.accessibilityTraits.contains(.selected) == true, "表情 segment reports selected on emoji page")
+    expect(symSeg?.accessibilityTraits.contains(.selected) == false, "符号 segment not selected on emoji page")
+    let smileCell = emojiElems.first { $0.accessibilityLabel == "笑哭" }
+    expect(smileCell != nil, "emoji cell exposes first keyword as VoiceOver label")
+
+    // Switch to symbols page -> Emoji tab filtered out since footer has segment, kaomoji uses 4 wide cols
+    kb.setLayer("symbols")
+    kb.layoutSubviews()
+    let symElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(symElems.allSatisfy { $0.accessibilityLabel != "Emoji" }, "Emoji tab removed from symbol header when segment exists")
+    let arrowCell = symElems.first { $0.accessibilityLabel == "右箭头" }
+    expect(arrowCell != nil, "symbol cell exposes first keyword as VoiceOver label")
+    let symFooterSeg = symElems.first { $0.accessibilityLabel == "符号" && $0.accessibilityFrameInContainerSpace.minY > 200 }
+    expect(symFooterSeg?.accessibilityTraits.contains(.selected) == true, "符号 segment reports selected on symbol page")
+
+    kb.setLayer("symbols_kaomoji")
+    kb.layoutSubviews()
+    let kaoElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let kaoCell = kaoElems.first { $0.accessibilityLabel == "(^_^)" }
+    expect(kaoCell != nil, "kaomoji cell visible")
+    if let kaoCell {
+        expectNear(kaoCell.accessibilityFrameInContainerSpace.width, (390 - 12) / 4.0, "kaomoji cell uses 4-column width")
+    }
+
+    // Open unified search from symbols_kaomoji
+    kb.beginSearch()
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288 + kb.emojiSearchExtraHeight)
+    kb.layoutSubviews()
+    expect(kb.isEmojiSearching, "search is active")
+    expect(!kb.isSearchEnglish, "search starts in keyboard Chinese mode")
+    let searchEmptyElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let searchField = searchEmptyElems.first { $0.accessibilityTraits.contains(.searchField) }
+    expect(searchField != nil, "search field exposes .searchField trait")
+
+    // Toggle language during Chinese composition -> drops composition, keeps query, switches to English
+    _ = kb.appendEmojiSearchText("星")
+    var composing = zhState
+    composing.preedit = "xing"
+    composing.candidatePanel.preedit = "xing"
+    composing.candidatePanel.candidates = [
+        KeyTaoPanelCandidate(index: 0, label: "1", text: "星", comment: nil, selected: true),
+        KeyTaoPanelCandidate(index: 1, label: "2", text: "行", comment: nil, selected: false),
+    ]
+    kb.update(state: composing)
+    kb.layoutSubviews()
+    kb.toggleSearchLanguage()
+    expect(kb.isSearchEnglish, "search toggled to English")
+    expect(kb.searchQueryText == "星", "toggling search language keeps existing query")
+    expect(spy.searchLanguageChanges.last?.english == true && spy.searchLanguageChanges.last?.dropComposition == true,
+           "toggling language with open composition drops preedit")
+
+    // Search English "smile" -> finds both emoji and symbol results; tapping commits and keeps search open
+    kb.update(state: zhState)
+    kb.setSearchQueryForTesting("smile")
+    kb.layoutSubviews()
+    let smileSearchElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(smileSearchElems.contains(where: { $0.accessibilityLabel == "笑哭" }), "English query finds matching emoji")
+    expect(smileSearchElems.contains(where: { $0.accessibilityLabel == "笑脸符号" }), "English query finds matching symbol")
+    if let symResult = smileSearchElems.first(where: { $0.accessibilityLabel == "笑脸符号" }) {
+        expect(symResult.accessibilityActivate(), "tapping search result activates")
+        expect(spy.committedSearchResults == ["☺"], "search result commits to host app")
+        expect(kb.isEmojiSearching, "search stays open after tapping result")
+        expect(kb.currentRecentSymbols.first == "☺", "tapped symbol recorded at front of recent symbols")
+    }
+
+    // End search -> restores origin layer and restores original Chinese keyboard mode
+    kb.endSearch()
+    expect(!kb.isEmojiSearching, "endSearch closes search")
+    expect(spy.searchEndRestores.last == false, "endSearch restores original Chinese keyboard mode")
+    let restoredElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(restoredElems.contains(where: { $0.accessibilityLabel == "(^_^)" }), "endSearch returns to origin kaomoji tab")
+
+    // Plain tabless symbol layer stays ordinary Contract A rows with toolbar
+    var plainCfg = config
+    plainCfg.symbolRows = [
+        [KeyTaoKeySpec(label: "【", value: "【"), KeyTaoKeySpec(label: "】", value: "】")],
+        [KeyTaoKeySpec(label: "，", value: "，"), KeyTaoKeySpec(label: "。", value: "。")],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    let plainKb = KeyTaoIOSKeyboardView(engine: engine, config: plainCfg, theme: theme, state: zhState)
+    plainKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    plainKb.setLayer("symbols")
+    plainKb.layoutSubviews()
+    let plainElems = (plainKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(plainElems.contains(where: { $0.accessibilityLabel == "Rime" }), "plain tabless symbol layer keeps toolbar under Contract A")
 }
 
 print("PASS: RimeSwitchPanelTests")

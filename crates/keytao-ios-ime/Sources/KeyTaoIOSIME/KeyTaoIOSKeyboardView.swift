@@ -17,6 +17,8 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardView(_ view: KeyTaoIOSKeyboardView, toggleClipboardPin key: String)
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String)
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView)
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchLanguageDidChange english: Bool, dropComposition: Bool)
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchDidEnd restoreEnglish: Bool)
     func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView)
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String)
     func keyboardView(_ view: KeyTaoIOSKeyboardView, previewSetting key: String, value: String)
@@ -42,20 +44,17 @@ private enum KeyTaoNavigationDestination {
     case functionPanel(KeyTaoFunctionPanelMode)
     case emptyCandidates
     case reset(String?)
-    case beginEmojiSearch
-    case beginSymbolSearch
-    case endEmojiSearch
+    case beginSearch
+    case endSearch
 }
 
 private enum KeyTaoKeyVisualRole {
     case key
     case tabItem
     case tabAction
-}
-
-private enum KeyTaoInlineSearchMode {
-    case emoji
-    case symbol
+    case browseCell
+    case browseSegment
+    case searchResult
 }
 
 private enum KeyTaoContentTransitionMode {
@@ -67,11 +66,103 @@ private enum KeyTaoCandidateBarContent {
     case candidateMenu
     case statusMessage
     case functionPanel
+    case unifiedSearch
     case fullHeightSymbolKeyboard
     case candidates
     case backspaceHint
     case clipboardSuggestion
     case toolbar
+}
+
+final class KeyTaoIOSKeywordStore {
+    static let shared = KeyTaoIOSKeywordStore()
+
+    private let queue = DispatchQueue(label: "ink.rea.keytao.keyboard.keywords", qos: .utility)
+    private let lock = NSLock()
+    private var loaded = false
+    private var loading = false
+    private var emojiKeywordsMap: [String: [String]] = [:]
+    private var symbolKeywordsMap: [String: [String]] = [:]
+    private var completionHandlers: [() -> Void] = []
+
+    var isLoaded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return loaded
+    }
+
+    func snapshot() -> (emoji: [String: [String]], symbol: [String: [String]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (emojiKeywordsMap, symbolKeywordsMap)
+    }
+
+    func preload(completion: @escaping () -> Void) {
+        lock.lock()
+        if loaded {
+            lock.unlock()
+            return
+        }
+        completionHandlers.append(completion)
+        if loading {
+            lock.unlock()
+            return
+        }
+        loading = true
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            let emoji = Self.loadMap(named: "emoji-keywords-zh")
+            let symbol = Self.loadMap(named: "symbol-keywords")
+            self.lock.lock()
+            if !self.loaded {
+                self.emojiKeywordsMap = emoji
+                self.symbolKeywordsMap = symbol
+                self.loaded = true
+            }
+            self.loading = false
+            let handlers = self.completionHandlers
+            self.completionHandlers.removeAll()
+            self.lock.unlock()
+            DispatchQueue.main.async {
+                for handler in handlers { handler() }
+            }
+        }
+    }
+
+    func loadSynchronouslyIfNeeded() {
+        lock.lock()
+        if loaded {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        let emoji = Self.loadMap(named: "emoji-keywords-zh")
+        let symbol = Self.loadMap(named: "symbol-keywords")
+        lock.lock()
+        if !loaded {
+            emojiKeywordsMap = emoji
+            symbolKeywordsMap = symbol
+            loaded = true
+            loading = false
+        }
+        lock.unlock()
+    }
+
+    func overrideForTesting(emoji: [String: [String]], symbol: [String: [String]]) {
+        lock.lock()
+        emojiKeywordsMap = emoji
+        symbolKeywordsMap = symbol
+        loaded = true
+        loading = false
+        lock.unlock()
+    }
+
+    private static func loadMap(named name: String) -> [String: [String]] {
+        KeyTaoIOSBundle.url(forResource: name, withExtension: "json")
+            .flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
+    }
 }
 
 private enum KeyTaoPanelItemStyle {
@@ -166,6 +257,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         var rect: CGRect
         var sticky: Bool = false
         var role: KeyTaoKeyVisualRole = .key
+        var isWideBrowseCell: Bool = false
+        var isEmojiResult: Bool = false
     }
 
     private struct ActiveTouch {
@@ -405,9 +498,24 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var englishSchemaID: String?
     private var lastLayoutWasEnglish = false
     private var stackOffsets: [Int: CGFloat] = [:]
-    private var isEnglishMode: Bool {
+    private var rawKeyboardEnglishMode: Bool {
         let schemaID = state.schemaId.isEmpty ? currentRimeSchemaID : state.schemaId
         return hostTraits.bypassesRime || state.asciiMode || (englishSchemaID != nil && schemaID == englishSchemaID)
+    }
+    private var isEnglishMode: Bool {
+        if isEmojiSearching { return isSearchEnglish }
+        let schemaID = state.schemaId.isEmpty ? currentRimeSchemaID : state.schemaId
+        return hostTraits.bypassesRime || state.asciiMode || (englishSchemaID != nil && schemaID == englishSchemaID)
+    }
+    var learningEnabled: Bool = true {
+        didSet {
+            if oldValue != learningEnabled {
+                visibleRecentEmojis = visibleRecentList(recentEmojis)
+                visibleRecentSymbols = visibleRecentList(recentSymbols)
+                refreshSearchResults()
+                invalidateLayoutAndDisplay()
+            }
+        }
     }
     private var rimeOptionsLoading = false
     private var schemeOperationProgress: String?
@@ -573,78 +681,178 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var statusMessageDismissRect: CGRect?
     private var statusMessageDismissPressed = false
     private let emojiPreferences = KeyTaoIOSAppGroup.resolve()?.defaults ?? .standard
-    private lazy var recentEmojis: [String] = loadRecentEmojis()
+    private lazy var recentEmojis: [String] = loadRecentList(forKey: Self.recentEmojiPreferenceKey)
+    private lazy var recentSymbols: [String] = loadRecentList(forKey: Self.recentSymbolPreferenceKey)
     private var visibleRecentEmojis: [String] = []
-    private var emojiSearchOrigin: KeyTaoKeyboardNavigation?
-    private var inlineSearchMode: KeyTaoInlineSearchMode = .emoji
-    private static let emojiSearchFieldCommand = KeyTaoKeyCommand.panel("emojiSearchField")
-    private var emojiSearchQuery = ""
-    private var emojiSearchResults: [String] = []
-    var isEmojiSearching: Bool { emojiSearchOrigin != nil }
-    var emojiSearchExtraHeight: CGFloat { isEmojiSearching ? Self.emojiSearchRowHeight : 0 }
-    private static let emojiSearchRowHeight: CGFloat = 44
-    private var cachedEmojiSearchIndex: KeyTaoEmojiSearchIndex?
-    private var cachedSymbolSearchIndex: KeyTaoSymbolSearchIndex?
-    private var emojiSearchIndex: KeyTaoEmojiSearchIndex {
-        if let cachedEmojiSearchIndex { return cachedEmojiSearchIndex }
-        let keywords = KeyTaoIOSBundle.url(forResource: "emoji-keywords-zh", withExtension: "json")
-            .flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
-        let index = KeyTaoEmojiSearchIndex(keywords: keywords)
-        cachedEmojiSearchIndex = index
-        return index
+    private var visibleRecentSymbols: [String] = []
+    private var browseTabScrollXEmoji: CGFloat = 0
+    private var browseTabScrollXSymbol: CGFloat = 0
+    private var browseTabContentWidth: CGFloat = 0
+    private var browseTabViewport: CGRect = .zero
+    private var browseTabTouchActive = false
+    private var browseTabDragging = false
+    private var browseTabTouchStartX: CGFloat = 0
+    private var browseTabTouchStartScrollX: CGFloat = 0
+    private var browseTabTouchIdentifier: ObjectIdentifier?
+    private var browseTabWidthCacheKey = ""
+    private var browseTabWidthCache: [CGFloat] = []
+    private var browseTabNeedsScrollToActive = false
+    private var browseGridLayout: KeyTaoBrowseGridResult?
+    private var browseSegmentRect: CGRect?
+    private var browseHeaderTop: CGFloat = 0
+    private var browseHeaderHeight: CGFloat = 38
+    private var searchSession: KeyTaoSearchSession?
+    private var searchEmojiResults: [String] = []
+    private var searchSymbolResults: [String] = []
+    private var searchResultScrollX: CGFloat = 0
+    private var searchResultContentWidth: CGFloat = 0
+    private var searchResultViewport: CGRect = .zero
+    private var searchResultDividerX: CGFloat?
+    private var searchResultTouchActive = false
+    private var searchResultDragging = false
+    private var searchResultTouchStartX: CGFloat = 0
+    private var searchResultTouchStartScrollX: CGFloat = 0
+    private var searchResultTouchIdentifier: ObjectIdentifier?
+    private var searchFieldRect: CGRect = .zero
+    private var searchClearRect: CGRect?
+    private var searchClearPressed = false
+    private var searchCandidateScrollX: CGFloat = 0
+    private var searchCandidateContentWidth: CGFloat = 0
+    private var searchCandidateRects: [CandidateRect] = []
+    private var searchCandidateTouchActive = false
+    private var searchCandidateDragging = false
+    private var searchCandidateTouchStartScrollX: CGFloat = 0
+    private var pressedSearchCandidate: CandidateRect?
+    var isEmojiSearching: Bool { searchSession != nil }
+    var isSearchEnglish: Bool { searchSession?.searchEnglish ?? false }
+    var searchQueryText: String { searchSession?.query ?? "" }
+    var emojiSearchExtraHeight: CGFloat { isEmojiSearching ? Self.searchResultRowHeight + keyboardVerticalGap() : 0 }
+    private static let searchResultRowHeight: CGFloat = 44
+    private var cachedEmojiSearchIndex: KeyTaoCharacterSearchIndex?
+    private var cachedSymbolSearchIndex: KeyTaoCharacterSearchIndex?
+    private var cachedIndexKeywordsLoaded = false
+
+    private func ensureSearchIndexes() -> (emoji: KeyTaoCharacterSearchIndex, symbol: KeyTaoCharacterSearchIndex) {
+        let storeLoaded = KeyTaoIOSKeywordStore.shared.isLoaded
+        if let emoji = cachedEmojiSearchIndex, let symbol = cachedSymbolSearchIndex, cachedIndexKeywordsLoaded == storeLoaded {
+            return (emoji, symbol)
+        }
+        let snapshot = KeyTaoIOSKeywordStore.shared.snapshot()
+        let emojiIndex = buildEmojiSearchIndex(keywords: snapshot.emoji)
+        let symbolIndex = buildSymbolSearchIndex(keywords: snapshot.symbol)
+        cachedEmojiSearchIndex = emojiIndex
+        cachedSymbolSearchIndex = symbolIndex
+        cachedIndexKeywordsLoaded = storeLoaded
+        return (emojiIndex, symbolIndex)
     }
-    private var symbolSearchIndex: KeyTaoSymbolSearchIndex {
-        if let cachedSymbolSearchIndex { return cachedSymbolSearchIndex }
-        var entries: [(symbol: String, keywords: [String])] = []
+
+    private func buildEmojiSearchIndex(keywords: [String: [String]]) -> KeyTaoCharacterSearchIndex {
+        var entries: [KeyTaoCharacterSearchEntry] = []
         var seen = Set<String>()
-        func categoryKeywords(for layerId: String) -> [String] {
-            switch layerId {
-            case "symbols": return ["常用", "中文", "标点", "符号"]
-            case "symbols_en": return ["英文", "标点", "符号", "english", "ascii"]
-            case "symbols_math": return ["数学", "计算", "公式", "math"]
-            case "symbols_special": return ["特殊", "装饰", "符号", "special"]
-            case "symbols_arrow": return ["箭头", "方向", "arrow"]
-            case "symbols_bracket": return ["括号", "括弧", "bracket"]
-            case "symbols_number": return ["数字", "序号", "编号", "number"]
-            case "symbols_currency": return ["货币", "钱", "币", "currency"]
-            case "symbols_pinyin": return ["拼音", "声调", "注音", "pinyin"]
-            case "symbols_greek": return ["希腊", "字母", "greek"]
-            case "symbols_russian": return ["俄文", "俄语", "russian"]
-            default: return ["符号", layerId]
+        let tabLabels = browseTabLabelMap(emoji: true)
+        let emojiLayerIDs = orderedBrowseLayerIDs(emoji: true)
+        for layerID in emojiLayerIDs {
+            let rows = config.rows(for: KeyTaoKeyboardLayer(layerID), english: false)
+            let bodyRows = hasCategoryTabs(rows) ? Array(rows.dropFirst().dropLast()) : rows
+            let tabLabel = tabLabels[layerID]
+            for row in bodyRows {
+                for key in row where key.isTextInputKey {
+                    let emoji = (key.value?.isEmpty == false ? key.value! : key.label)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !emoji.isEmpty, seen.insert(emoji).inserted else { continue }
+                    var words = keywords[emoji] ?? []
+                    if let tabLabel, !tabLabel.isEmpty { words.append(tabLabel) }
+                    entries.append(KeyTaoCharacterSearchEntry(text: emoji, keywords: words))
+                }
             }
         }
-        func collect(layerId: String, rows: [[KeyTaoKeySpec]]) {
-            let bodyRows = rows.count >= 3 ? Array(rows.dropFirst().dropLast()) : rows
-            let catKeywords = categoryKeywords(for: layerId)
+        for key in keywords.keys.sorted() where seen.insert(key).inserted {
+            entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
+        }
+        return KeyTaoCharacterSearchIndex(entries: entries)
+    }
+
+    private func buildSymbolSearchIndex(keywords: [String: [String]]) -> KeyTaoCharacterSearchIndex {
+        var entries: [KeyTaoCharacterSearchEntry] = []
+        var seen = Set<String>()
+        let tabLabels = browseTabLabelMap(emoji: false)
+        let symbolLayerIDs = orderedBrowseLayerIDs(emoji: false)
+        for layerID in symbolLayerIDs {
+            let rows = config.rows(for: KeyTaoKeyboardLayer(layerID), english: false)
+            let bodyRows = hasCategoryTabs(rows) ? Array(rows.dropFirst().dropLast()) : rows
+            let tabLabel = tabLabels[layerID]
             for row in bodyRows {
                 for key in row where key.isTextInputKey {
                     let sym = (key.value?.isEmpty == false ? key.value! : key.label)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !sym.isEmpty, seen.insert(sym).inserted else { continue }
-                    var kw = catKeywords
-                    if let extra = KeyTaoSymbolSearchIndex.defaultKeywords[sym] {
-                        kw.append(contentsOf: extra)
-                    }
-                    if !key.label.isEmpty && key.label != sym {
-                        kw.append(key.label)
-                    }
-                    entries.append((symbol: sym, keywords: kw))
+                    var words = keywords[sym] ?? []
+                    if let tabLabel, !tabLabel.isEmpty { words.append(tabLabel) }
+                    if !key.label.isEmpty && key.label != sym { words.append(key.label) }
+                    entries.append(KeyTaoCharacterSearchEntry(text: sym, keywords: words))
                 }
             }
         }
-        collect(layerId: "symbols", rows: config.symbolRows)
-        for layerId in config.customRows.keys.sorted() where layerId.isSymbolLayer && !layerId.hasPrefix("symbols_emoji_") {
-            if let rows = config.customRows[layerId] {
-                collect(layerId: layerId, rows: rows)
+        for key in keywords.keys.sorted() where seen.insert(key).inserted {
+            entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
+        }
+        return KeyTaoCharacterSearchIndex(entries: entries)
+    }
+
+    private func browseTabLabelMap(emoji: Bool) -> [String: String] {
+        var map: [String: String] = [:]
+        let sourceRows: [[KeyTaoKeySpec]]
+        if emoji {
+            let firstEmoji = config.customRows["symbols_emoji_face"]
+                ?? config.customRows.keys.sorted().first(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" }).flatMap { config.customRows[$0] }
+            sourceRows = firstEmoji ?? []
+        } else {
+            sourceRows = config.symbolRows
+        }
+        guard hasCategoryTabs(sourceRows), let header = sourceRows.first else { return map }
+        for key in header where key.action?.type == KeyTaoCommandType.keyboardMode {
+            if let val = key.action?.value, !val.isEmpty {
+                map[val] = key.label.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        for (sym, kw) in KeyTaoSymbolSearchIndex.defaultKeywords where seen.insert(sym).inserted {
-            entries.append((symbol: sym, keywords: kw))
+        return map
+    }
+
+    private func orderedBrowseLayerIDs(emoji: Bool) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        func add(_ id: String) {
+            if seen.insert(id).inserted { result.append(id) }
         }
-        let index = KeyTaoSymbolSearchIndex(entries: entries)
-        cachedSymbolSearchIndex = index
-        return index
+        let headerRows: [[KeyTaoKeySpec]]
+        if emoji {
+            headerRows = config.customRows["symbols_emoji_face"]
+                ?? config.customRows.keys.sorted().first(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" }).flatMap { config.customRows[$0] }
+                ?? []
+        } else {
+            headerRows = config.symbolRows
+        }
+        if hasCategoryTabs(headerRows), let header = headerRows.first {
+            for key in header where key.action?.type == KeyTaoCommandType.keyboardMode {
+                guard let val = key.action?.value else { continue }
+                if emoji {
+                    if val.hasPrefix("symbols_emoji_") && val != "symbols_emoji_recent" { add(val) }
+                } else {
+                    if val.isSymbolLayer && !val.hasPrefix("symbols_emoji_") { add(val) }
+                }
+            }
+        }
+        if emoji {
+            for id in config.customRows.keys.sorted() where id.hasPrefix("symbols_emoji_") && id != "symbols_emoji_recent" {
+                add(id)
+            }
+        } else {
+            add("symbols")
+            for id in config.customRows.keys.sorted() where id.isSymbolLayer && !id.hasPrefix("symbols_emoji_") {
+                add(id)
+            }
+        }
+        return result
     }
     private var touchStartScrollY: CGFloat = 0
     private var pendingExpandedCandidateWorkItem: DispatchWorkItem?
@@ -700,7 +908,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             clearCandidateOrPanelTouchState()
         }
         self.config = config
+        cachedEmojiSearchIndex = nil
         cachedSymbolSearchIndex = nil
+        browseTabWidthCacheKey = ""
         customKeySoundPlayer.update(userRoot: themeRoot, config: config, fullAccess: hapticsAvailable)
         scheduleClipboardSuggestionExpiry()
         if !config.hapticsEnabled {
@@ -877,7 +1087,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         if state.candidatePanel.candidates.isEmpty && !functionPanelActive {
             navigate(to: .emptyCandidates)
         }
+        let prevSig = candidateSignature(self.state)
         self.state = state
+        if isEmojiSearching {
+            if candidateSignature(state) != prevSig {
+                searchCandidateScrollX = 0
+                searchResultScrollX = 0
+            }
+            refreshSearchResults()
+        }
         syncAiSparkleAnimation()
         invalidateLayoutAndDisplay()
         prunePressFxSnapshots()
@@ -1020,6 +1238,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if isEnglishMode, hostTraits.autocapitalizationType == .allCharacters {
             shiftState = .locked
         }
+        visibleRecentEmojis = visibleRecentList(recentEmojis)
+        visibleRecentSymbols = visibleRecentList(recentSymbols)
+        refreshSearchResults()
         invalidateLayoutAndDisplay()
     }
 
@@ -1045,6 +1266,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         cachedLogoImage = nil
         schemaLogoImage = nil
         cachedEmojiSearchIndex = nil
+        cachedSymbolSearchIndex = nil
         customKeySoundPlayer.release()
         layer.contents = nil
         invalidateLayoutAndDisplay()
@@ -1205,22 +1427,77 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    func beginSearch() {
+        navigate(to: .beginSearch)
+    }
+
+    func endSearch() {
+        navigate(to: .endSearch)
+    }
+
+    func toggleSearchLanguage() {
+        guard var session = searchSession else { return }
+        let hadComposition = hasActiveComposition
+        session.toggleLanguage()
+        searchSession = session
+        searchCandidateScrollX = 0
+        searchResultScrollX = 0
+        delegate?.keyboardView(self, searchLanguageDidChange: session.searchEnglish, dropComposition: hadComposition)
+        refreshSearchResults()
+        invalidateLayoutAndDisplay()
+    }
+
+    func setSearchQueryForTesting(_ query: String) {
+        guard searchSession != nil else { return }
+        searchSession?.query = query
+        searchResultScrollX = 0
+        refreshSearchResults()
+        invalidateLayoutAndDisplay()
+    }
+
+    func setRecentCharactersForTesting(emojis: [String], symbols: [String]) {
+        recentEmojis = emojis
+        recentSymbols = symbols
+        visibleRecentEmojis = visibleRecentList(emojis)
+        visibleRecentSymbols = visibleRecentList(symbols)
+        refreshSearchResults()
+        invalidateLayoutAndDisplay()
+    }
+
+    var currentRecentSymbols: [String] { recentSymbols }
+    var currentRecentEmojis: [String] { recentEmojis }
+
     @discardableResult
     func appendEmojiSearchText(_ text: String) -> Bool {
-        guard isEmojiSearching else { return false }
-        emojiSearchQuery += text
-        refreshEmojiSearchResults()
+        guard searchSession != nil else { return false }
+        searchSession?.query += text
+        searchResultScrollX = 0
+        refreshSearchResults()
         invalidateLayoutAndDisplay()
+        announceSearchResultsIfNeeded()
         return true
     }
 
     @discardableResult
     func deleteEmojiSearchText() -> Bool {
-        guard isEmojiSearching else { return false }
-        if !emojiSearchQuery.isEmpty { emojiSearchQuery.removeLast() }
-        refreshEmojiSearchResults()
+        guard searchSession != nil else { return false }
+        if searchSession?.query.isEmpty == false {
+            searchSession?.query.removeLast()
+        }
+        searchResultScrollX = 0
+        refreshSearchResults()
         invalidateLayoutAndDisplay()
+        announceSearchResultsIfNeeded()
         return true
+    }
+
+    private func announceSearchResultsIfNeeded() {
+        guard UIAccessibility.isVoiceOverRunning, isEmojiSearching else { return }
+        let total = searchEmojiResults.count + searchSymbolResults.count
+        let liveQuery = effectiveSearchQuery().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !liveQuery.isEmpty else { return }
+        let message = total == 0 ? "没有找到" : "找到 \(total) 个结果"
+        UIAccessibility.post(notification: .announcement, argument: message)
     }
 
     override func didMoveToSuperview() {
@@ -1628,6 +1905,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                 updateCandidateOrPanelTouchMove(at: point)
                 continue
             }
+            if identifier == browseTabTouchIdentifier {
+                updateBrowseTabTouchMove(identifier: identifier, at: point)
+                continue
+            }
+            if identifier == searchResultTouchIdentifier {
+                updateSearchResultTouchMove(identifier: identifier, at: point)
+                continue
+            }
             if identifier == keyboardScrollTouchIdentifier {
                 updateKeyboardScrollTouchMove(identifier: identifier, at: point)
                 if keyboardDragging {
@@ -1653,6 +1938,26 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             if identifier == candidateGestureTouchIdentifier {
                 finishCandidateOrPanelTouch(at: point)
+                continue
+            }
+            if identifier == browseTabTouchIdentifier {
+                let wasDragging = browseTabDragging
+                clearBrowseTabTouchState()
+                if wasDragging {
+                    cancelActiveTouch(identifier)
+                } else {
+                    finishKeyTouch(identifier: identifier, point: point)
+                }
+                continue
+            }
+            if identifier == searchResultTouchIdentifier {
+                let wasDragging = searchResultDragging
+                clearSearchResultTouchState()
+                if wasDragging {
+                    cancelActiveTouch(identifier)
+                } else {
+                    finishKeyTouch(identifier: identifier, point: point)
+                }
                 continue
             }
             if identifier == keyboardScrollTouchIdentifier {
@@ -1689,6 +1994,16 @@ final class KeyTaoIOSKeyboardView: UIView {
                 clearCandidateOrPanelTouchState()
                 continue
             }
+            if identifier == browseTabTouchIdentifier {
+                clearBrowseTabTouchState()
+                cancelActiveTouch(identifier)
+                continue
+            }
+            if identifier == searchResultTouchIdentifier {
+                clearSearchResultTouchState()
+                cancelActiveTouch(identifier)
+                continue
+            }
             cancelActiveTouch(identifier)
             if identifier == keyboardScrollTouchIdentifier {
                 settleVerticalScrollAfterCancellation()
@@ -1721,6 +2036,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         mediumHapticGenerator.prepare()
         selectionHapticGenerator.prepare()
         notificationHapticGenerator.prepare()
+        KeyTaoIOSKeywordStore.shared.preload { [weak self] in
+            guard let self else { return }
+            self.cachedEmojiSearchIndex = nil
+            self.cachedSymbolSearchIndex = nil
+            self.accessibilityElementsDirty = true
+            if self.isEmojiSearching {
+                self.refreshSearchResults()
+                self.invalidateLayoutAndDisplay()
+            }
+        }
     }
 
     @objc private func dismissKeyboard() {
@@ -1745,9 +2070,11 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func invalidateLayoutAndDisplay() {
         if lastLayoutWasEnglish != isEnglishMode {
             lastLayoutWasEnglish = isEnglishMode
-            navigation.setSymbolLanguage(english: isEnglishMode, hasEnglishSymbols: config.hasLayer(KeyTaoKeyboardLayer("symbols_en")))
+            if !isEmojiSearching {
+                navigation.setSymbolLanguage(english: isEnglishMode, hasEnglishSymbols: config.hasLayer(KeyTaoKeyboardLayer("symbols_en")))
+                resetKeyboardScroll()
+            }
             clearActiveTouches()
-            resetKeyboardScroll()
         }
         backgroundColor = .clear
         rebuildInteractiveRects()
@@ -1776,6 +2103,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         toolbarTouchActive = false
         toolbarDragging = false
         toolbarLongPressConsumed = false
+        searchClearPressed = false
+        searchCandidateTouchActive = false
+        searchCandidateDragging = false
+        pressedSearchCandidate = nil
         expandedScrollWasAnimatingAtDown = false
         activeSettingItem = nil
         activeSettingRect = nil
@@ -1783,6 +2114,49 @@ final class KeyTaoIOSKeyboardView: UIView {
         activeSettingValue = nil
         candidateGestureTouchIdentifier = nil
         setNeedsDisplay()
+    }
+
+    private func clearBrowseTabTouchState() {
+        browseTabTouchActive = false
+        browseTabDragging = false
+        browseTabTouchIdentifier = nil
+    }
+
+    private func clearSearchResultTouchState() {
+        searchResultTouchActive = false
+        searchResultDragging = false
+        searchResultTouchIdentifier = nil
+    }
+
+    private func updateBrowseTabTouchMove(identifier: ObjectIdentifier, at point: CGPoint) {
+        let deltaX = point.x - browseTabTouchStartX
+        if !browseTabDragging, abs(deltaX) > 6 {
+            browseTabDragging = true
+            cancelActiveTouch(identifier)
+        }
+        if browseTabDragging {
+            let maxScroll = max(0, browseTabContentWidth - browseTabViewport.width)
+            let next = max(0, min(maxScroll, browseTabTouchStartScrollX - deltaX))
+            if isEmojiLayer {
+                browseTabScrollXEmoji = next
+            } else {
+                browseTabScrollXSymbol = next
+            }
+            refreshScrollLayoutAndDisplay()
+        }
+    }
+
+    private func updateSearchResultTouchMove(identifier: ObjectIdentifier, at point: CGPoint) {
+        let deltaX = point.x - searchResultTouchStartX
+        if !searchResultDragging, abs(deltaX) > 6 {
+            searchResultDragging = true
+            cancelActiveTouch(identifier)
+        }
+        if searchResultDragging {
+            let maxScroll = max(0, searchResultContentWidth - searchResultViewport.width)
+            searchResultScrollX = max(0, min(maxScroll, searchResultTouchStartScrollX - deltaX))
+            refreshScrollLayoutAndDisplay()
+        }
     }
 
     private func clearKeyboardScrollTouchState() {
@@ -1807,6 +2181,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let beginsCandidateOrPanelTouch = (!usesFullHeightSymbolKeyboard() && point.y < config.candidateBarHeightDp) ||
             (candidatePanelExpanded && point.y >= config.candidateBarHeightDp && point.y < keyboardBottom())
+        let beginsBrowseTabTouch = keyRectsCategorized
+            && browseTabContentWidth > browseTabViewport.width
+            && browseTabViewport.contains(point)
+        let beginsSearchResultTouch = isEmojiSearching
+            && !candidatePanelExpanded
+            && searchResultContentWidth > searchResultViewport.width
+            && searchResultViewport.contains(point)
         let beginsKeyboardScrollTouch = keyRectsCategorized &&
             maxKeyboardScroll() > 0 &&
             point.y >= keyboardScrollViewportTop &&
@@ -1816,6 +2197,28 @@ final class KeyTaoIOSKeyboardView: UIView {
             if beginAuxiliaryTouch(at: point) {
                 candidateGestureTouchIdentifier = identifier
                 setNeedsDisplay()
+            }
+            return
+        }
+        if beginsBrowseTabTouch, browseTabTouchIdentifier == nil {
+            browseTabTouchIdentifier = identifier
+            browseTabTouchActive = true
+            browseTabDragging = false
+            browseTabTouchStartX = point.x
+            browseTabTouchStartScrollX = isEmojiLayer ? browseTabScrollXEmoji : browseTabScrollXSymbol
+            if let keyIndex = hitKeyIndex(at: point) {
+                beginKeyTouch(identifier: identifier, key: keyRects[keyIndex], keyIndex: keyIndex, point: point)
+            }
+            return
+        }
+        if beginsSearchResultTouch, searchResultTouchIdentifier == nil {
+            searchResultTouchIdentifier = identifier
+            searchResultTouchActive = true
+            searchResultDragging = false
+            searchResultTouchStartX = point.x
+            searchResultTouchStartScrollX = searchResultScrollX
+            if let keyIndex = hitKeyIndex(at: point) {
+                beginKeyTouch(identifier: identifier, key: keyRects[keyIndex], keyIndex: keyIndex, point: point)
             }
             return
         }
@@ -1858,6 +2261,21 @@ final class KeyTaoIOSKeyboardView: UIView {
             pressedCandidateMenuAction = candidateMenuActionRects.first { $0.rect.contains(point) }
             return true
         }
+        let barContent = candidateBarContent()
+        if barContent == .unifiedSearch {
+            searchClearPressed = searchClearRect?.contains(point) == true
+            if searchClearPressed { return true }
+            pressedToolbar = toolbarRects.first { $0.rect.contains(point) }
+            if pressedToolbar != nil { return true }
+            if isSearchComposing && searchFieldRect.contains(point) {
+                searchCandidateTouchActive = true
+                searchCandidateDragging = false
+                searchCandidateTouchStartScrollX = searchCandidateScrollX
+                pressedSearchCandidate = searchCandidateRects.first { $0.rect.contains(point) }
+                return true
+            }
+            return false
+        }
         candidateTouchStartScrollX = candidateScrollX
         toolbarTouchStartScrollX = toolbarScrollX
         expandedDragging = false
@@ -1870,7 +2288,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             && point.y < config.candidateBarHeightDp
             && candidateExpandRect?.contains(point) == true
         pressedToolbar = point.y < config.candidateBarHeightDp ? toolbarRects.first {
-            $0.action.command != Self.emojiSearchFieldCommand && $0.rect.contains(point)
+            $0.rect.contains(point)
         } : nil
         toolbarTouchActive = candidateBarContent() == .toolbar
             && !toolbarRects.isEmpty
@@ -1947,6 +2365,28 @@ final class KeyTaoIOSKeyboardView: UIView {
         if candidateMenu != nil {
             if let pressed = pressedCandidateMenuAction, !pressed.rect.contains(point) {
                 pressedCandidateMenuAction = nil
+                setNeedsDisplay()
+            }
+            return
+        }
+        if searchClearPressed {
+            searchClearPressed = searchClearRect?.contains(point) == true
+            setNeedsDisplay()
+            return
+        }
+        if searchCandidateTouchActive {
+            let deltaX = point.x - gestureTouchStart.x
+            let dragSlop = KeyTaoIMEInteractionTuning.candidateDragSlop
+            if !searchCandidateDragging, abs(deltaX) > dragSlop {
+                searchCandidateDragging = true
+                pressedSearchCandidate = nil
+            }
+            if searchCandidateDragging {
+                let maxScroll = max(0, searchCandidateContentWidth - searchFieldRect.width)
+                searchCandidateScrollX = max(0, min(maxScroll, searchCandidateTouchStartScrollX - deltaX))
+                invalidateLayoutAndDisplay()
+            } else if let pressed = pressedSearchCandidate, !pressed.rect.contains(point) {
+                pressedSearchCandidate = nil
                 setNeedsDisplay()
             }
             return
@@ -2088,6 +2528,28 @@ final class KeyTaoIOSKeyboardView: UIView {
                 activateCandidateMenuAction(action.action)
             }
             invalidateLayoutAndDisplay()
+            return
+        }
+        if searchClearPressed || searchClearRect?.contains(gestureTouchStart) == true {
+            let activate = searchClearPressed && searchClearRect?.contains(point) == true
+            clearCandidateOrPanelTouchState()
+            if activate {
+                performSelectionFeedback(playSound: false)
+                searchSession?.query = ""
+                searchResultScrollX = 0
+                refreshSearchResults()
+                invalidateLayoutAndDisplay()
+            }
+            return
+        }
+        if searchCandidateTouchActive {
+            let candidate = pressedSearchCandidate
+            let wasDragging = searchCandidateDragging
+            clearCandidateOrPanelTouchState()
+            if !wasDragging, let candidate, candidate.rect.contains(point), isSelectable(candidate) {
+                performSelectionFeedback()
+                delegate?.keyboardView(self, didSelectCandidate: candidate.selectIndex, global: candidate.global)
+            }
             return
         }
         if toolbarTouchActive {
@@ -2747,8 +3209,14 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
+    private func canRetargetKey(_ key: KeyRect) -> Bool {
+        key.role == .key
+    }
+
     private func retargetKeyIfNeeded(identifier: ObjectIdentifier, at point: CGPoint) -> Bool {
         guard let touch = activeTouches[identifier],
+              canRetargetKey(touch.originKey),
+              canRetargetKey(touch.key),
               isCharacterKey(touch.originKey.spec),
               !horizontalSwipeEnabled(touch.originKey.spec),
               isCharacterKey(touch.key.spec) else {
@@ -2759,7 +3227,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             dy: -KeyTaoIMEInteractionTuning.slideRetargetHysteresis
         )
         guard !retainedRect.contains(point),
-              let targetIndex = keyHitLayout.firstIndex(where: { isVisibleKey($0, at: point) && $0.rect.contains(point) }),
+              let targetIndex = keyHitLayout.firstIndex(where: { canRetargetKey($0) && isVisibleKey($0, at: point) && $0.rect.contains(point) }),
               targetIndex != touch.keyIndex,
               isCharacterKey(keyRects[targetIndex].spec) else {
             return false
@@ -3071,10 +3539,18 @@ final class KeyTaoIOSKeyboardView: UIView {
             x: candidateBarContentWidth, y: 0, width: bounds.width - candidateBarContentWidth,
             height: config.candidateBarHeightDp
         )
-        dismissKeyboardButton.isHidden = replacesToolbarWithCloudBar || barContent == .fullHeightSymbolKeyboard
+        dismissKeyboardButton.isHidden = replacesToolbarWithCloudBar
+            || barContent == .fullHeightSymbolKeyboard
+            || barContent == .unifiedSearch
         candidateExpandRect = barContent == .candidates ? expandButtonRect() : nil
+        searchFieldRect = .zero
+        searchClearRect = nil
+        searchCandidateRects = []
+        searchCandidateContentWidth = 0
         toolbarRects = if replacesToolbarWithCloudBar {
             []
+        } else if barContent == .unifiedSearch {
+            unifiedSearchBarLayout()
         } else if barContent == .clipboardSuggestion {
             clipboardSuggestionToolbarLayout()
         } else if barContent == .functionPanel || barContent == .toolbar {
@@ -3150,6 +3626,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if candidateMenu != nil { return .candidateMenu }
         if message != nil { return .statusMessage }
         if functionPanelActive { return .functionPanel }
+        if isEmojiSearching { return .unifiedSearch }
         if !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() { return .fullHeightSymbolKeyboard }
         if !state.candidatePanel.candidates.isEmpty { return .candidates }
         if backspacePreviewText?.isEmpty == false { return .backspaceHint }
@@ -3246,8 +3723,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             return elements
         }
         let viewport = CGRect(x: 0, y: keyboardScrollViewportTop, width: bounds.width, height: keyboardScrollViewportHeight)
+        let keywordSnapshot = KeyTaoIOSKeywordStore.shared.snapshot()
         for (keyIndex, key) in keyRects.enumerated() {
-            let visibleRect = key.sticky || !keyRectsCategorized ? key.rect : key.rect.intersection(viewport)
+            let visibleRect: CGRect
+            switch key.role {
+            case .tabItem:
+                visibleRect = key.rect.intersection(browseTabViewport)
+            case .browseCell:
+                visibleRect = key.rect.intersection(viewport)
+            case .searchResult:
+                visibleRect = key.rect.intersection(searchResultViewport)
+            default:
+                visibleRect = key.sticky || !keyRectsCategorized ? key.rect : key.rect.intersection(viewport)
+            }
             guard !visibleRect.isEmpty else { continue }
             if let stack = key.spec.stack, !stack.isEmpty {
                 let layout = stackLayout(key)
@@ -3284,12 +3772,24 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
             element.accessibilityFrameInContainerSpace = visibleRect
-            element.accessibilityTraits = isUnsupportedEditKey(key.spec)
+            var traits: UIAccessibilityTraits = isUnsupportedEditKey(key.spec)
                 ? [.button, .keyboardKey, .notEnabled]
                 : [.button, .keyboardKey]
+            if key.role == .tabItem || key.role == .browseSegment || key.role == .tabAction {
+                traits = .button
+            }
+            if isActiveKey(key.spec) { traits.insert(.selected) }
+            element.accessibilityTraits = traits
             element.accessibilityIdentifier = keyAccessibilityIdentifier(key.spec)
-            if isActiveKey(key.spec) { element.accessibilityTraits.insert(.selected) }
-            element.accessibilityLabel = keyAccessibilityLabel(key.spec)
+            if key.role == .browseCell || key.role == .searchResult {
+                let ch = (key.spec.value?.isEmpty == false ? key.spec.value! : key.spec.label)
+                let isEmoji = key.role == .searchResult ? key.isEmojiResult : isEmojiLayer
+                let primaryKeyword = (isEmoji ? keywordSnapshot.emoji[ch] : keywordSnapshot.symbol[ch])?
+                    .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                element.accessibilityLabel = primaryKeyword ?? ch
+            } else {
+                element.accessibilityLabel = keyAccessibilityLabel(key.spec)
+            }
             if actionForMode(key.spec).type == KeyTaoCommandType.mode {
                 let modeValue = actionForMode(key.spec).value
                 if modeValue == nil || modeValue == "toggle" {
@@ -3390,15 +3890,49 @@ final class KeyTaoIOSKeyboardView: UIView {
             )
             elements.append(element)
         }
-        for toolbar in toolbarRects {
-            if toolbar.action.command == Self.emojiSearchFieldCommand {
-                let query = UIAccessibilityElement(accessibilityContainer: self)
-                query.accessibilityFrameInContainerSpace = toolbar.drawingRect ?? toolbar.rect
-                query.accessibilityTraits = .staticText
-                query.accessibilityLabel = "搜索 Emoji：\(toolbar.action.label)"
-                elements.append(query)
-                continue
+        if candidateBarContent() == .unifiedSearch {
+            if isSearchComposing {
+                for cand in searchCandidateRects {
+                    let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+                    element.accessibilityFrameInContainerSpace = cand.rect
+                    element.accessibilityTraits = isSelectable(cand) ? .button : .staticText
+                    if cand.selected { element.accessibilityTraits.insert(.selected) }
+                    element.accessibilityLabel = cand.label
+                    element.activation = { [weak self] in
+                        guard let self, self.isSelectable(cand) else { return false }
+                        self.performSelectionFeedback()
+                        self.delegate?.keyboardView(self, didSelectCandidate: cand.selectIndex, global: cand.global)
+                        return true
+                    }
+                    elements.append(element)
+                }
+            } else if !searchFieldRect.isEmpty {
+                let field = UIAccessibilityElement(accessibilityContainer: self)
+                field.accessibilityFrameInContainerSpace = searchFieldRect
+                field.accessibilityTraits = .searchField
+                field.accessibilityLabel = "搜索表情和符号"
+                field.accessibilityValue = searchSession?.query ?? ""
+                field.accessibilityIdentifier = "keytao-search-field"
+                elements.append(field)
+                if let clearRect = searchClearRect {
+                    let clear = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+                    clear.accessibilityFrameInContainerSpace = clearRect
+                    clear.accessibilityTraits = .button
+                    clear.accessibilityLabel = "清除搜索"
+                    clear.accessibilityIdentifier = "keytao-search-clear"
+                    clear.activation = { [weak self] in
+                        guard let self else { return false }
+                        self.searchSession?.query = ""
+                        self.searchResultScrollX = 0
+                        self.refreshSearchResults()
+                        self.invalidateLayoutAndDisplay()
+                        return true
+                    }
+                    elements.append(clear)
+                }
             }
+        }
+        for toolbar in toolbarRects {
             let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
             element.accessibilityFrameInContainerSpace = toolbar.rect
             element.accessibilityTraits = .button
@@ -3518,6 +4052,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         case .functionPanel:
             drawFunctionPanelBar()
+            return
+        case .unifiedSearch:
+            drawUnifiedSearchBar()
             return
         case .fullHeightSymbolKeyboard:
             return
@@ -3721,43 +4258,410 @@ final class KeyTaoIOSKeyboardView: UIView {
         return textWidth("…", size: candidateLabelSize()) <= availableWidth ? "…" : ""
     }
 
-    private func drawEmojiSearchQuery(_ query: String, in rect: CGRect) {
-        guard rect.width > 16 else { return }
-        let placeholder = inlineSearchMode == .symbol ? "输入关键词搜索符号" : "输入关键词搜索表情"
-        drawTruncatedText(query.isEmpty ? placeholder : query,
-                          in: rect.insetBy(dx: 8, dy: 0),
-                          color: query.isEmpty ? theme.mobile.candidateBar.commentColor.uiColor : theme.mobile.candidateBar.foreground.uiColor,
-                          size: 16, alignment: .left)
+    private var isSearchComposing: Bool {
+        guard isEmojiSearching, !isSearchEnglish else { return false }
+        let preedit = state.candidatePanel.preedit ?? state.preedit
+        return !preedit.isEmpty || !state.candidatePanel.candidates.isEmpty
     }
 
-    private func emojiSearchDisplayText() -> String {
-        emojiSearchQuery + (state.candidatePanel.preedit ?? state.preedit)
+    private func effectiveSearchQuery() -> String {
+        let base = searchSession?.query ?? ""
+        guard isSearchComposing else { return base }
+        if let selected = state.candidatePanel.candidates.first(where: \.selected)?.text ?? state.candidatePanel.candidates.first?.text,
+           !selected.isEmpty {
+            return base + selected
+        }
+        return base + (state.candidatePanel.preedit ?? state.preedit)
     }
 
-    private func refreshEmojiSearchResults() {
-        guard isEmojiSearching else { return }
-        let query = emojiSearchDisplayText()
-        if inlineSearchMode == .symbol {
-            emojiSearchResults = symbolSearchIndex.search(query: query)
+    private func unifiedSearchRow1Metrics() -> (top: CGFloat, height: CGFloat) {
+        let bar = candidateBarItemMetrics()
+        let height = max(30, bar.itemHeight)
+        let top = max(0, min(bar.itemTop, (config.candidateBarHeightDp - height) / 2))
+        return (top, height)
+    }
+
+    private func unifiedSearchRow2Top() -> CGFloat {
+        let row1 = unifiedSearchRow1Metrics()
+        return max(config.candidateBarHeightDp, row1.top + row1.height + keyboardVerticalGap())
+    }
+
+    private func unifiedSearchBarLayout() -> [ToolbarRect] {
+        guard bounds.width > 0 else { return [] }
+        let outerInset = keyboardOuterInset()
+        let row1 = unifiedSearchRow1Metrics()
+        let a = row1.height
+        let y = row1.top
+        let backRect = CGRect(x: outerInset, y: y, width: a, height: a)
+        let langAction = ToolbarAction(
+            label: isSearchEnglish ? "英" : "中",
+            command: .panel("searchToggleLanguage"),
+            icon: isSearchEnglish ? .languageLatin : .languageChinese,
+            id: "language",
+            accessibilityLabel: isSearchEnglish ? "英文" : "中文",
+            accessibilityHint: isSearchEnglish ? "点按切换到中文" : "点按切换到英文"
+        )
+        let langW = min(toolbarChipWidth(langAction), max(a, bounds.width * 0.18))
+        let langRect = CGRect(x: bounds.width - outerInset - langW, y: y, width: langW, height: a)
+        let fieldX = backRect.maxX + 4
+        let fieldW = max(0, langRect.minX - 6 - fieldX)
+        searchFieldRect = CGRect(x: fieldX, y: y, width: fieldW, height: a)
+
+        let query = searchSession?.query ?? ""
+        if isSearchComposing {
+            searchClearRect = nil
+            layoutSearchCandidates()
         } else {
-            emojiSearchResults = emojiSearchIndex.search(query: query,
-                                                         recents: hostTraits.isSensitive ? [] : recentEmojis)
+            searchCandidateRects = []
+            searchCandidateContentWidth = 0
+            if !query.isEmpty, fieldW > 56 {
+                let clearW = min(32, max(26, a - 6))
+                searchClearRect = CGRect(x: searchFieldRect.maxX - clearW - 2, y: y, width: clearW, height: a)
+            } else {
+                searchClearRect = nil
+            }
+        }
+        return [
+            ToolbarRect(
+                action: ToolbarAction(label: "返回", command: .panel("emojiSearchCancel"), icon: .back, accessibilityLabel: "返回"),
+                rect: CGRect(x: backRect.minX, y: 0, width: backRect.width, height: config.candidateBarHeightDp),
+                drawingRect: backRect
+            ),
+            ToolbarRect(
+                action: langAction,
+                rect: CGRect(x: langRect.minX, y: 0, width: langRect.width, height: config.candidateBarHeightDp),
+                drawingRect: langRect
+            ),
+        ]
+    }
+
+    private func layoutSearchCandidates() {
+        let field = searchFieldRect
+        guard !field.isEmpty else {
+            searchCandidateRects = []
+            searchCandidateContentWidth = 0
+            return
+        }
+        let query = searchSession?.query ?? ""
+        let preedit = state.candidatePanel.preedit ?? state.preedit
+        let prefixText = query + preedit
+        let prefixW = prefixText.isEmpty ? 0 : ceil(textWidth(prefixText, size: 13)) + 8
+        let candidates = state.candidatePanel.candidates
+        let gap: CGFloat = 2
+        var totalW = prefixW
+        var widths: [CGFloat] = []
+        for (idx, cand) in candidates.enumerated() {
+            let font = themedFont(size: 18, weight: cand.selected || idx == 0 ? .semiBold : theme.font.weight)
+            let w = ceil((cand.text as NSString).size(withAttributes: [.font: font]).width) + 24
+            widths.append(w)
+            totalW += w + (idx > 0 ? gap : 0)
+        }
+        searchCandidateContentWidth = totalW
+        let maxScroll = max(0, totalW - field.width)
+        searchCandidateScrollX = max(0, min(maxScroll, searchCandidateScrollX))
+
+        var x = field.minX - searchCandidateScrollX + prefixW
+        var rects: [CandidateRect] = []
+        let hasExplicitSelection = candidates.contains(where: \.selected)
+        for (idx, cand) in candidates.enumerated() {
+            let w = widths[idx]
+            let drawRect = CGRect(x: x, y: field.minY, width: w, height: field.height)
+            let hitRect = drawRect.intersection(field)
+            if !hitRect.isNull, hitRect.width > 0 {
+                rects.append(CandidateRect(
+                    identifierIndex: cand.index,
+                    selectIndex: idx,
+                    rect: hitRect,
+                    global: false,
+                    command: nil,
+                    drawingRect: drawRect,
+                    pageIndex: cand.index,
+                    label: cand.text,
+                    comment: nil,
+                    selected: hasExplicitSelection ? cand.selected : idx == 0
+                ))
+            }
+            x += w + gap
+        }
+        searchCandidateRects = rects
+    }
+
+    private func drawUnifiedSearchBar() {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        let toolbar = theme.mobile.keyboard.toolbar
+        let keyStyle = theme.mobile.keyboard.key
+        let effectiveKbBg = effectiveKeyboardBackgroundRgba()
+
+        // Back icon button (left) & Language chip button (right)
+        for item in toolbarRects {
+            let rect = item.drawingRect ?? item.rect
+            let pressed = pressedToolbar?.action.command == item.action.command
+            if item.action.icon == .back {
+                if pressed {
+                    toolbar.pressedBackground.uiColor.setFill()
+                    UIBezierPath(roundedRect: rect, cornerRadius: min(9, toolbar.buttonCornerRadius)).fill()
+                }
+                let iconColor = KeyTaoColorMath.readableForeground(
+                    preferred: (pressed ? toolbar.selectedForeground : toolbar.foreground).rgba,
+                    over: effectiveKbBg,
+                    fallbacks: [keyStyle.foreground.rgba, theme.mobile.candidateBar.foreground.rgba],
+                    minRatio: 4.5
+                ).uiColor
+                drawChevronBackIcon(in: rect, color: iconColor, size: 20)
+            } else {
+                drawToolbarSurface(rect, pressed: pressed, active: true, selected: false)
+                let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
+                if let icon = item.action.icon {
+                    drawToolbarIcon(icon, in: rect, color: color)
+                }
+            }
+        }
+
+        // Middle field or Chinese composing candidate strip
+        guard !searchFieldRect.isEmpty else { return }
+        let field = searchFieldRect
+        if isSearchComposing {
+            context.saveGState()
+            UIBezierPath(rect: field).addClip()
+            let query = searchSession?.query ?? ""
+            let preedit = state.candidatePanel.preedit ?? state.preedit
+            let prefixText = query + preedit
+            if !prefixText.isEmpty {
+                let prefixW = ceil(textWidth(prefixText, size: 13)) + 8
+                let prefixRect = CGRect(x: field.minX - searchCandidateScrollX + 2, y: field.minY, width: prefixW - 2, height: field.height)
+                drawText(prefixText, in: prefixRect, color: theme.mobile.candidateBar.commentColor.uiColor, size: 13, weight: .regular, alignment: .left)
+            }
+            let pillBg = resolvedTabSelectedBackground(over: effectiveKbBg)
+            let pillFg = KeyTaoColorMath.readableForeground(
+                preferred: toolbar.selectedForeground.rgba,
+                over: pillBg.effective,
+                fallbacks: [theme.mobile.candidateBar.selectedForeground.rgba, toolbar.foreground.rgba, keyStyle.foreground.rgba],
+                minRatio: 4.5
+            ).uiColor
+            let normalFg = KeyTaoColorMath.readableForeground(
+                preferred: theme.mobile.candidateBar.foreground.rgba,
+                over: effectiveKbBg,
+                fallbacks: [toolbar.foreground.rgba, keyStyle.foreground.rgba],
+                minRatio: 4.5
+            ).uiColor
+            for cand in searchCandidateRects {
+                let rect = cand.drawingRect ?? cand.rect
+                let pressed = pressedSearchCandidate?.selectIndex == cand.selectIndex && !searchCandidateDragging
+                if cand.selected || pressed {
+                    let fill = pressed ? toolbar.pressedBackground.uiColor : pillBg.fill.uiColor
+                    fill.setFill()
+                    UIBezierPath(roundedRect: rect, cornerRadius: min(9, rect.height / 2)).fill()
+                }
+                drawText(
+                    cand.label,
+                    in: rect.insetBy(dx: 4, dy: 0),
+                    color: (cand.selected || pressed) ? pillFg : normalFg,
+                    size: 18,
+                    weight: cand.selected ? .semiBold : theme.font.weight,
+                    alignment: .center
+                )
+            }
+            context.restoreGState()
+        } else {
+            let fieldRadius: CGFloat = 9
+            let fieldPath = UIBezierPath(roundedRect: field, cornerRadius: fieldRadius)
+            keyStyle.background.uiColor.setFill()
+            fieldPath.fill()
+            if keyStyle.borderWidth > 0 {
+                keyStyle.borderColor.uiColor.setStroke()
+                fieldPath.lineWidth = keyStyle.borderWidth
+                fieldPath.stroke()
+            }
+            let effectiveFieldBg = KeyTaoColorMath.compositeOver(keyStyle.background.rgba, background: effectiveKbBg)
+            let mutedColor = KeyTaoColorMath.readableForeground(
+                preferred: theme.mobile.candidateBar.commentColor.rgba,
+                over: effectiveFieldBg,
+                fallbacks: [keyStyle.hintForeground.rgba, keyStyle.foreground.rgba],
+                minRatio: 3.0
+            ).uiColor
+            let textColor = KeyTaoColorMath.readableForeground(
+                preferred: keyStyle.foreground.rgba,
+                over: effectiveFieldBg,
+                fallbacks: [theme.mobile.candidateBar.foreground.rgba],
+                minRatio: 4.5
+            ).uiColor
+            let iconRect = CGRect(x: field.minX + 9, y: field.midY - 8.5, width: 17, height: 17)
+            drawMagnifierIcon(in: iconRect, color: mutedColor, lineWidth: 1.7)
+
+            let query = searchSession?.query ?? ""
+            let textLeft = iconRect.maxX + 7
+            let textRight = (searchClearRect?.minX ?? (field.maxX - 9)) - 4
+            let textArea = CGRect(x: textLeft, y: field.minY, width: max(0, textRight - textLeft), height: field.height)
+            let caretColor = (theme.ui.accentColor ?? toolbar.activeBorderColor).uiColor
+            let caretH: CGFloat = min(17, max(12, field.height - 12))
+            let caretY = field.midY - caretH / 2
+
+            context.saveGState()
+            UIBezierPath(rect: textArea).addClip()
+            if query.isEmpty {
+                caretColor.setFill()
+                UIBezierPath(roundedRect: CGRect(x: textArea.minX, y: caretY, width: 1.5, height: caretH), cornerRadius: 0.75).fill()
+                let placeholderRect = CGRect(x: textArea.minX + 4, y: textArea.minY, width: max(0, textArea.width - 4), height: textArea.height)
+                drawTruncatedText("搜索表情和符号", in: placeholderRect, color: mutedColor, size: 15, alignment: .left)
+            } else {
+                let font = themedFont(size: 15, weight: theme.font.weight)
+                let measured = (query as NSString).size(withAttributes: [.font: font])
+                let maxTextW = max(0, textArea.width - 4)
+                let drawX = measured.width > maxTextW ? textArea.minX - (measured.width - maxTextW) : textArea.minX
+                (query as NSString).draw(
+                    at: CGPoint(x: drawX, y: textArea.midY - measured.height / 2),
+                    withAttributes: [.font: font, .foregroundColor: textColor]
+                )
+                let caretX = min(textArea.maxX - 2, drawX + measured.width + 1.5)
+                caretColor.setFill()
+                UIBezierPath(roundedRect: CGRect(x: caretX, y: caretY, width: 1.5, height: caretH), cornerRadius: 0.75).fill()
+            }
+            context.restoreGState()
+
+            if let clearRect = searchClearRect {
+                if searchClearPressed {
+                    toolbar.pressedBackground.uiColor.setFill()
+                    UIBezierPath(roundedRect: clearRect.insetBy(dx: 2, dy: 4), cornerRadius: 6).fill()
+                }
+                drawCloseXIcon(in: clearRect, color: mutedColor, size: 14)
+            }
         }
     }
 
-    private func appendEmojiSearchKeys(to keys: inout [KeyRect]) {
-        guard !candidatePanelExpanded, isEmojiSearching else { return }
+    private func drawChevronBackIcon(in rect: CGRect, color: UIColor, size: CGFloat) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.setStrokeColor(color.cgColor)
+        context.setLineWidth(1.9)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        let s = min(size, min(rect.width, rect.height) * 0.55) * 0.48
+        let cx = rect.midX
+        let cy = rect.midY
+        context.move(to: CGPoint(x: cx + s * 0.45, y: cy - s))
+        context.addLine(to: CGPoint(x: cx - s * 0.55, y: cy))
+        context.addLine(to: CGPoint(x: cx + s * 0.45, y: cy + s))
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private func drawMagnifierIcon(in rect: CGRect, color: UIColor, lineWidth: CGFloat = 1.9) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.setStrokeColor(color.cgColor)
+        context.setLineWidth(lineWidth)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        let side = min(rect.width, rect.height)
+        let r = side * 0.27
+        let cx = rect.midX - r * 0.25
+        let cy = rect.midY - r * 0.25
+        context.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+        context.strokePath()
+        let offset = r * 0.72
+        context.move(to: CGPoint(x: cx + offset, y: cy + offset))
+        context.addLine(to: CGPoint(x: cx + offset + r * 0.78, y: cy + offset + r * 0.78))
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private func drawCloseXIcon(in rect: CGRect, color: UIColor, size: CGFloat) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.setStrokeColor(color.cgColor)
+        context.setLineWidth(1.8)
+        context.setLineCap(.round)
+        let r = min(size, min(rect.width, rect.height) * 0.45) * 0.42
+        let cx = rect.midX
+        let cy = rect.midY
+        context.move(to: CGPoint(x: cx - r, y: cy - r))
+        context.addLine(to: CGPoint(x: cx + r, y: cy + r))
+        context.move(to: CGPoint(x: cx + r, y: cy - r))
+        context.addLine(to: CGPoint(x: cx - r, y: cy + r))
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private func refreshSearchResults() {
+        guard isEmojiSearching else {
+            searchEmojiResults = []
+            searchSymbolResults = []
+            return
+        }
+        let recEmoji = visibleRecentList(recentEmojis)
+        let recSymbol = visibleRecentList(recentSymbols)
+        let query = effectiveSearchQuery().trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty {
+            searchEmojiResults = recEmoji
+            searchSymbolResults = recSymbol
+            return
+        }
+        let indexes = ensureSearchIndexes()
+        searchEmojiResults = indexes.emoji.search(query: query, recents: recEmoji)
+        searchSymbolResults = indexes.symbol.search(query: query, recents: recSymbol)
+    }
+
+    private func appendUnifiedSearchResultKeys(to keys: inout [KeyRect]) {
+        searchResultDividerX = nil
+        searchResultContentWidth = 0
+        guard !candidatePanelExpanded, isEmojiSearching else {
+            searchResultViewport = .zero
+            return
+        }
         let inset = keyboardOuterInset()
-        let width = max(0, bounds.width - inset * 2)
-        let height = Self.emojiSearchRowHeight
-        let columns = max(1, Int(width / 44))
-        let results = emojiSearchResults.prefix(columns)
-        let cellWidth = width / CGFloat(columns)
-        for (index, item) in results.enumerated() {
-            keys.append(KeyRect(spec: KeyTaoKeySpec(label: item, action: .panel("emojiSearchResult:\(item)")),
-                                rect: CGRect(x: inset + CGFloat(index) * cellWidth + 2,
-                                             y: config.candidateBarHeightDp + 2, width: cellWidth - 4,
-                                             height: height - 4), sticky: true))
+        let width = max(1, bounds.width - inset * 2)
+        let row2Top = unifiedSearchRow2Top()
+        let rowH = Self.searchResultRowHeight
+        searchResultViewport = CGRect(x: inset, y: row2Top, width: width, height: rowH)
+        let cols = KeyTaoBrowseGridLayout.regularColumns(bodyWidth: width)
+        let cellW = width / CGFloat(cols)
+
+        var totalW: CGFloat = 0
+        var symbolWidths: [CGFloat] = []
+        totalW += CGFloat(searchEmojiResults.count) * cellW
+        let hasDivider = !searchEmojiResults.isEmpty && !searchSymbolResults.isEmpty
+        if hasDivider { totalW += 13 }
+        for sym in searchSymbolResults {
+            let w: CGFloat
+            if KeyTaoBrowseGridLayout.isLongEntry(sym) {
+                w = max(cellW * 1.5, min(cellW * 2.2, ceil(textWidth(sym, size: 14)) + 16))
+            } else {
+                w = cellW
+            }
+            symbolWidths.append(w)
+            totalW += w
+        }
+        searchResultContentWidth = totalW
+        let maxScroll = max(0, totalW - width)
+        searchResultScrollX = max(0, min(maxScroll, searchResultScrollX))
+
+        var x = inset - searchResultScrollX
+        for emoji in searchEmojiResults {
+            keys.append(KeyRect(
+                spec: KeyTaoKeySpec(label: emoji, value: emoji, action: .panel("searchResultEmoji:\(emoji)")),
+                rect: CGRect(x: x, y: row2Top, width: cellW, height: rowH),
+                sticky: true,
+                role: .searchResult,
+                isWideBrowseCell: false,
+                isEmojiResult: true
+            ))
+            x += cellW
+        }
+        if hasDivider {
+            searchResultDividerX = x + 6
+            x += 13
+        }
+        for (idx, sym) in searchSymbolResults.enumerated() {
+            let w = symbolWidths[idx]
+            keys.append(KeyRect(
+                spec: KeyTaoKeySpec(label: sym, value: sym, action: .panel("searchResultSymbol:\(sym)")),
+                rect: CGRect(x: x, y: row2Top, width: w, height: rowH),
+                sticky: true,
+                role: .searchResult,
+                isWideBrowseCell: KeyTaoBrowseGridLayout.isLongEntry(sym),
+                isEmojiResult: false
+            ))
+            x += w
         }
     }
 
@@ -3826,10 +4730,12 @@ final class KeyTaoIOSKeyboardView: UIView {
                 context.setAlpha(0.25 + 0.75 * eased)
                 context.translateBy(x: slideX, y: 0)
             }
-            drawKeys(in: tabBodyAnimating ? viewport : dirtyRect.intersection(viewport), sticky: false, role: .key)
+            drawBrowseBodyChrome(context: context, viewport: viewport)
+            drawBrowseCells(in: tabBodyAnimating ? viewport : dirtyRect.intersection(viewport), activeTouches: activeTouchSnapshot)
             context.restoreGState()
-            // Footer & top tab bar remain motionless during tab switches (zero flicker)
+            // Footer & top tab bar remain motionless during tab switches
             drawKeys(in: dirtyRect, sticky: true, role: .key)
+            drawBrowseSegment(context: context, activeTouches: activeTouchSnapshot)
             drawCategoryTabBar(context: context, activeTouches: activeTouchSnapshot)
             drawVerticalScrollIndicator(
                 viewportTop: keyboardScrollViewportTop,
@@ -3840,15 +4746,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             )
         } else {
             drawKeys(in: dirtyRect, role: .key)
-            if isEmojiSearching && emojiSearchResults.isEmpty && !emojiSearchDisplayText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let emptyRect = CGRect(x: keyboardOuterInset(), y: config.candidateBarHeightDp + 2,
-                                       width: max(0, bounds.width - keyboardOuterInset() * 2),
-                                       height: Self.emojiSearchRowHeight - 4)
-                drawTruncatedText(inlineSearchMode == .symbol ? "无匹配符号" : "无匹配表情",
-                                  in: emptyRect,
-                                  color: theme.mobile.candidateBar.commentColor.uiColor,
-                                  size: 14,
-                                  alignment: .center)
+            if isEmojiSearching {
+                drawSearchResultStrip(context: context, activeTouches: activeTouchSnapshot)
             }
         }
         if panelAnimating, let context {
@@ -3856,209 +4755,309 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private func resolvedTabSelectedBackground(over background: KeyTaoRgba) -> (fill: KeyTaoRgba, effective: KeyTaoRgba) {
+        let toolbar = theme.mobile.keyboard.toolbar
+        let primary = toolbar.selectedBackground.rgba.withAlpha(max(toolbar.selectedBackground.alpha, 218))
+        let primaryEff = KeyTaoColorMath.compositeOver(primary, background: background)
+        let candidate = theme.mobile.candidateBar.selectedBackground.rgba.withAlpha(max(theme.mobile.candidateBar.selectedBackground.alpha, 218))
+        let candidateEff = KeyTaoColorMath.compositeOver(candidate, background: background)
+        if KeyTaoColorMath.contrastRatio(primaryEff, background) < 1.18
+            && KeyTaoColorMath.contrastRatio(candidateEff, background) > KeyTaoColorMath.contrastRatio(primaryEff, background) {
+            return (candidate, candidateEff)
+        }
+        return (primary, primaryEff)
+    }
+
+    private func browseSeparatorColor() -> UIColor {
+        if let sep = theme.mobile.candidateBar.separatorColor {
+            return sep.uiColor
+        }
+        return theme.mobile.keyboard.key.borderColor.uiColor.withAlphaComponent(0.45)
+    }
+
+    private func drawBrowseBodyChrome(context: CGContext, viewport: CGRect) {
+        guard let grid = browseGridLayout, grid.recentLabelRect != nil else { return }
+        let bodyX = keyboardOuterInset()
+        let bodyTop = keyboardScrollViewportTop
+        let scrollY = keyboardVisualScrollY()
+        if let labelRect = grid.recentLabelRect {
+            let shifted = labelRect.offsetBy(dx: bodyX, dy: bodyTop - scrollY)
+            if shifted.intersects(viewport) {
+                let textRect = CGRect(x: shifted.minX + 4, y: shifted.minY + 2, width: max(0, shifted.width - 8), height: max(0, shifted.height - 2))
+                let mutedColor = KeyTaoColorMath.readableForeground(
+                    preferred: theme.mobile.candidateBar.commentColor.rgba,
+                    over: effectiveKeyboardBackgroundRgba(),
+                    fallbacks: [theme.mobile.keyboard.toolbar.foreground.rgba, theme.mobile.keyboard.key.foreground.rgba],
+                    minRatio: 3.0
+                ).uiColor
+                drawText("最近", in: textRect, color: mutedColor, size: 12, weight: .regular, alignment: .left)
+            }
+        }
+        if let dividerY = grid.dividerY {
+            let y = bodyTop + dividerY - scrollY
+            if y >= viewport.minY - 2 && y <= viewport.maxY + 2 {
+                context.saveGState()
+                browseSeparatorColor().setFill()
+                let inset = bodyX + 4
+                UIRectFill(CGRect(x: inset, y: y, width: max(0, bounds.width - inset * 2), height: max(0.5, pixel)))
+                context.restoreGState()
+            }
+        }
+    }
+
+    private func drawBrowseCells(in rect: CGRect, activeTouches: [ActiveTouch]) {
+        guard !rect.isEmpty else { return }
+        let keyStyle = theme.mobile.keyboard.key
+        let effectiveKbBg = effectiveKeyboardBackgroundRgba()
+        let textColor = KeyTaoColorMath.readableForeground(
+            preferred: keyStyle.foreground.rgba,
+            over: effectiveKbBg,
+            fallbacks: [theme.mobile.keyboard.toolbar.foreground.rgba],
+            minRatio: 4.5
+        ).uiColor
+        let pressedFill = keyStyle.pressedBackground.uiColor
+        let pressedColor = KeyTaoColorMath.readableForeground(
+            preferred: keyStyle.pressedForeground.rgba,
+            over: KeyTaoColorMath.compositeOver(keyStyle.pressedBackground.rgba, background: effectiveKbBg),
+            fallbacks: [keyStyle.foreground.rgba],
+            minRatio: 4.5
+        ).uiColor
+
+        for (index, item) in keyRects.enumerated() where item.role == .browseCell {
+            guard item.rect.intersects(rect) else { continue }
+            let pressed = activeTouchState(forKeyAt: index, in: activeTouches).pressed
+            if pressed {
+                pressedFill.setFill()
+                UIBezierPath(roundedRect: item.rect.insetBy(dx: 1, dy: 1), cornerRadius: 8).fill()
+            }
+            let text = displayLabel(item.spec)
+            let color = pressed ? pressedColor : textColor
+            if item.isWideBrowseCell {
+                drawTruncatedText(text, in: item.rect.insetBy(dx: 4, dy: 0), color: color, size: 14, alignment: .center)
+            } else {
+                let size: CGFloat = isEmojiLayer ? 26 : 21
+                drawText(
+                    text,
+                    in: item.rect.insetBy(dx: 2, dy: 0),
+                    color: color,
+                    font: fittedFont(for: text, size: size, maxWidth: max(8, item.rect.width - 4), weight: .regular),
+                    alignment: .center
+                )
+            }
+        }
+    }
+
+    private func drawBrowseSegment(context: CGContext, activeTouches: [ActiveTouch]) {
+        guard let trackRect = browseSegmentRect else { return }
+        let segments = keyRects.enumerated().filter { $0.element.role == .browseSegment }
+        guard !segments.isEmpty else { return }
+        let toolbar = theme.mobile.keyboard.toolbar
+        let keyStyle = theme.mobile.keyboard.key
+        let effectiveKbBg = effectiveKeyboardBackgroundRgba()
+        let isDark = theme.ui.effectiveColorScheme == "dark"
+
+        let selectedFillRgba = isDark ? toolbar.selectedBackground.rgba : keyStyle.background.rgba
+        let buttonTrackCandidate = toolbar.buttonBackground.alpha >= 60
+            ? toolbar.buttonBackground.rgba
+            : keyStyle.background.rgba.withAlpha(max(90, Int((Double(keyStyle.background.alpha) * 0.45).rounded())))
+        let buttonTrackEff = KeyTaoColorMath.compositeOver(buttonTrackCandidate, background: effectiveKbBg)
+        let selectedEffOverButton = KeyTaoColorMath.compositeOver(selectedFillRgba, background: buttonTrackEff)
+        let activeTrackCandidate = toolbar.activeBackground.rgba
+        let activeTrackEff = KeyTaoColorMath.compositeOver(activeTrackCandidate, background: effectiveKbBg)
+        let selectedEffOverActive = KeyTaoColorMath.compositeOver(selectedFillRgba, background: activeTrackEff)
+        let trackColor: KeyTaoRgba
+        if !isDark
+            && KeyTaoColorMath.contrastRatio(selectedEffOverButton, buttonTrackEff) < 1.08
+            && KeyTaoColorMath.contrastRatio(selectedEffOverActive, activeTrackEff)
+                > KeyTaoColorMath.contrastRatio(selectedEffOverButton, buttonTrackEff) {
+            trackColor = activeTrackCandidate
+        } else {
+            trackColor = buttonTrackCandidate
+        }
+        trackColor.uiColor.setFill()
+        let trackRadius = min(9, toolbar.buttonCornerRadius, trackRect.height / 2)
+        UIBezierPath(roundedRect: trackRect, cornerRadius: trackRadius).fill()
+
+        let effectiveTrackBg = KeyTaoColorMath.compositeOver(trackColor, background: effectiveKbBg)
+        let effectiveSelBg = KeyTaoColorMath.compositeOver(selectedFillRgba, background: effectiveTrackBg)
+        let selectedFg = KeyTaoColorMath.readableForeground(
+            preferred: (isDark ? toolbar.selectedForeground : keyStyle.foreground).rgba,
+            over: effectiveSelBg,
+            fallbacks: [keyStyle.foreground.rgba, toolbar.foreground.rgba],
+            minRatio: 4.5
+        ).uiColor
+        let mutedFg = KeyTaoColorMath.readableForeground(
+            preferred: theme.mobile.candidateBar.commentColor.rgba,
+            over: effectiveTrackBg,
+            fallbacks: [toolbar.foreground.rgba, keyStyle.foreground.rgba],
+            minRatio: 3.5
+        ).uiColor
+
+        for (index, item) in segments {
+            let selected = isActiveKey(item.spec)
+            let pressed = activeTouchState(forKeyAt: index, in: activeTouches).pressed
+            let pillRect = item.rect
+            let pillRadius = min(7, pillRect.height / 2)
+            if selected {
+                if !isDark {
+                    drawSurfaceShadow(pillRect, pressed: false, cornerRadius: pillRadius)
+                }
+                selectedFillRgba.uiColor.setFill()
+                UIBezierPath(roundedRect: pillRect, cornerRadius: pillRadius).fill()
+            } else if pressed {
+                toolbar.pressedBackground.uiColor.withAlphaComponent(0.65).setFill()
+                UIBezierPath(roundedRect: pillRect, cornerRadius: pillRadius).fill()
+            }
+            let label = item.spec.label
+            drawText(
+                label,
+                in: pillRect.insetBy(dx: 2, dy: 0),
+                color: selected ? selectedFg : mutedFg,
+                font: fittedFont(for: label, size: 13, maxWidth: max(8, pillRect.width - 4), weight: selected ? .semiBold : .regular),
+                alignment: .center
+            )
+        }
+    }
+
+    private func drawSearchResultStrip(context: CGContext?, activeTouches: [ActiveTouch]) {
+        guard let context, !searchResultViewport.isEmpty else { return }
+        let viewport = searchResultViewport
+        let keyStyle = theme.mobile.keyboard.key
+        let effectiveKbBg = effectiveKeyboardBackgroundRgba()
+
+        if searchEmojiResults.isEmpty && searchSymbolResults.isEmpty {
+            let liveQuery = effectiveSearchQuery().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !liveQuery.isEmpty {
+                let mutedColor = KeyTaoColorMath.readableForeground(
+                    preferred: theme.mobile.candidateBar.commentColor.rgba,
+                    over: effectiveKbBg,
+                    fallbacks: [theme.mobile.keyboard.toolbar.foreground.rgba, keyStyle.foreground.rgba],
+                    minRatio: 3.0
+                ).uiColor
+                drawTruncatedText("没有找到", in: viewport, color: mutedColor, size: 14, alignment: .center)
+            }
+            return
+        }
+
+        context.saveGState()
+        UIBezierPath(rect: viewport).addClip()
+        let textColor = KeyTaoColorMath.readableForeground(
+            preferred: keyStyle.foreground.rgba,
+            over: effectiveKbBg,
+            fallbacks: [theme.mobile.keyboard.toolbar.foreground.rgba],
+            minRatio: 4.5
+        ).uiColor
+        let pressedFill = keyStyle.pressedBackground.uiColor
+        let pressedColor = KeyTaoColorMath.readableForeground(
+            preferred: keyStyle.pressedForeground.rgba,
+            over: KeyTaoColorMath.compositeOver(keyStyle.pressedBackground.rgba, background: effectiveKbBg),
+            fallbacks: [keyStyle.foreground.rgba],
+            minRatio: 4.5
+        ).uiColor
+
+        for (index, item) in keyRects.enumerated() where item.role == .searchResult {
+            guard item.rect.intersects(viewport) else { continue }
+            let pressed = activeTouchState(forKeyAt: index, in: activeTouches).pressed
+            if pressed {
+                pressedFill.setFill()
+                UIBezierPath(roundedRect: item.rect.insetBy(dx: 1, dy: 2), cornerRadius: 8).fill()
+            }
+            let text = item.spec.label
+            let color = pressed ? pressedColor : textColor
+            if item.isWideBrowseCell {
+                drawTruncatedText(text, in: item.rect.insetBy(dx: 4, dy: 0), color: color, size: 14, alignment: .center)
+            } else {
+                let size: CGFloat = item.isEmojiResult ? 26 : 21
+                drawText(
+                    text,
+                    in: item.rect.insetBy(dx: 2, dy: 0),
+                    color: color,
+                    font: fittedFont(for: text, size: size, maxWidth: max(8, item.rect.width - 4), weight: .regular),
+                    alignment: .center
+                )
+            }
+        }
+        if let divX = searchResultDividerX, divX >= viewport.minX && divX <= viewport.maxX {
+            browseSeparatorColor().setFill()
+            UIRectFill(CGRect(x: divX, y: viewport.midY - 11, width: max(1, pixel), height: 22))
+        }
+        context.restoreGState()
+    }
+
     private func drawCategoryTabBar(context: CGContext, activeTouches: [ActiveTouch]) {
         let tabItems = keyRects.enumerated().filter { $0.element.role == .tabItem }
         let tabActions = keyRects.enumerated().filter { $0.element.role == .tabAction }
         guard !tabItems.isEmpty || !tabActions.isEmpty else { return }
 
-        let allRects = tabItems.map(\.element.rect) + tabActions.map(\.element.rect)
-        let barTop = allRects.map(\.minY).min() ?? 0
-        let barBottom = allRects.map(\.maxY).max() ?? 0
         let toolbar = theme.mobile.keyboard.toolbar
         let keyStyle = theme.mobile.keyboard.key
-
-        // Subtle hairline divider below the tab bar
-        context.saveGState()
-        keyStyle.borderColor.uiColor.withAlphaComponent(0.35).setStroke()
-        context.setLineWidth(max(0.5, pixel))
-        let dividerY = barBottom + max(2, keyboardVerticalGap() * 0.5)
-        context.move(to: CGPoint(x: keyboardOuterInset(), y: dividerY))
-        context.addLine(to: CGPoint(x: bounds.width - keyboardOuterInset(), y: dividerY))
-        context.strokePath()
-        context.restoreGState()
-
-        // Recessed translucent pill track behind tab items
         let effectiveKbBg = effectiveKeyboardBackgroundRgba()
-        let trackFillAlpha = Int((Double(keyStyle.background.alpha) * 0.34).rounded())
-        let trackFillRgba = keyStyle.background.rgba.withAlpha(trackFillAlpha)
-        let effectiveTrackBg = KeyTaoColorMath.compositeOver(trackFillRgba, background: effectiveKbBg)
-        if let firstTab = tabItems.first?.element.rect, let lastTab = tabItems.last?.element.rect {
-            let trackRect = CGRect(
-                x: firstTab.minX - 2,
-                y: barTop + 2,
-                width: max(0, lastTab.maxX - firstTab.minX + 4),
-                height: max(0, barBottom - barTop - 4)
-            )
-            let trackRadius = min(10, trackRect.height / 2)
-            trackFillRgba.uiColor.setFill()
-            UIBezierPath(roundedRect: trackRect, cornerRadius: trackRadius).fill()
-        }
 
-        // Resolve guaranteed-contrast active tab pill & ink across every light/dark/glass/DIY skin
-        let primaryPill = toolbar.selectedBackground.rgba.withAlpha(max(toolbar.selectedBackground.alpha, 218))
-        let primaryPillEff = KeyTaoColorMath.compositeOver(primaryPill, background: effectiveTrackBg)
-        let candidatePill = theme.mobile.candidateBar.selectedBackground.rgba.withAlpha(max(theme.mobile.candidateBar.selectedBackground.alpha, 218))
-        let candidatePillEff = KeyTaoColorMath.compositeOver(candidatePill, background: effectiveTrackBg)
-        let activePillRgba: KeyTaoRgba
-        let effectivePillBg: KeyTaoRgba
-        if KeyTaoColorMath.contrastRatio(primaryPillEff, effectiveTrackBg) < 1.18
-            && KeyTaoColorMath.contrastRatio(candidatePillEff, effectiveTrackBg) > KeyTaoColorMath.contrastRatio(primaryPillEff, effectiveTrackBg) {
-            activePillRgba = candidatePill
-            effectivePillBg = candidatePillEff
-        } else {
-            activePillRgba = primaryPill
-            effectivePillBg = primaryPillEff
-        }
-        let activeTextRgba = KeyTaoColorMath.readableForeground(
+        let selectedPill = resolvedTabSelectedBackground(over: effectiveKbBg)
+        let activeTextColor = KeyTaoColorMath.readableForeground(
             preferred: toolbar.selectedForeground.rgba,
-            over: effectivePillBg,
+            over: selectedPill.effective,
             fallbacks: [
                 theme.mobile.candidateBar.selectedForeground.rgba,
                 toolbar.foreground.rgba,
                 keyStyle.foreground.rgba,
             ],
             minRatio: 4.5
-        )
-        let preferredAccentRgba = (theme.ui.accentColor ?? toolbar.activeBorderColor).rgba
-        let indicatorBarRgba = KeyTaoColorMath.readableAccent(
-            candidates: [preferredAccentRgba, toolbar.activeBorderColor.rgba, activeTextRgba],
-            over: effectivePillBg,
-            fallbackForeground: activeTextRgba,
-            minRatio: 3.0
-        )
+        ).uiColor
+        let inactiveTextColor = KeyTaoColorMath.readableForeground(
+            preferred: theme.mobile.candidateBar.commentColor.rgba,
+            over: effectiveKbBg,
+            fallbacks: [toolbar.foreground.rgba, keyStyle.foreground.rgba],
+            minRatio: 3.5
+        ).uiColor
 
-        // Gliding active tab indicator pill + crisp contrasting bottom accent bar
-        if let activeEntry = tabItems.first(where: { isActiveKey($0.element.spec) }) {
-            let targetRect = activeEntry.element.rect
-            let indicatorRect: CGRect
-            if contentTransitionMode == .tabBody,
-               contentTransitionProgress < 0.999,
-               let fromRect = tabIndicatorFromRect {
-                let eased = KeyTaoMotion.easeOut(contentTransitionProgress)
-                indicatorRect = CGRect(
-                    x: fromRect.minX + (targetRect.minX - fromRect.minX) * eased,
-                    y: fromRect.minY + (targetRect.minY - fromRect.minY) * eased,
-                    width: fromRect.width + (targetRect.width - fromRect.width) * eased,
-                    height: fromRect.height + (targetRect.height - fromRect.height) * eased
-                )
-            } else {
-                indicatorRect = targetRect
-            }
-            let pillRect = indicatorRect.insetBy(dx: 1, dy: 3.5)
-            let pillRadius = min(8.5, pillRect.height / 2)
-            activePillRgba.uiColor.setFill()
-            let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillRadius)
-            pillPath.fill()
-
-            let borderCandidate = KeyTaoColorMath.compositeOver(toolbar.activeBorderColor.rgba, background: effectiveTrackBg)
-            let pillBorderColor = KeyTaoColorMath.contrastRatio(borderCandidate, effectiveTrackBg) >= 1.35
-                ? toolbar.activeBorderColor.uiColor
-                : activeTextRgba.uiColor.withAlphaComponent(0.24)
-            pillBorderColor.setStroke()
-            pillPath.lineWidth = max(pixel, 0.85)
-            pillPath.stroke()
-
-            let barWidth = min(max(14, pillRect.width * 0.44), max(14, pillRect.width - 10))
-            let underline = CGRect(
-                x: pillRect.midX - barWidth / 2,
-                y: pillRect.maxY - 3,
-                width: barWidth,
-                height: 2.2
-            )
-            indicatorBarRgba.uiColor.withAlphaComponent(0.92).setFill()
-            UIBezierPath(roundedRect: underline, cornerRadius: 1.1).fill()
-        }
-
-        // Draw borderless tab labels with guaranteed contrast on both active and inactive tabs
-        let inactiveBaseRgba = KeyTaoColorMath.readableForeground(
-            preferred: toolbar.foreground.rgba,
-            over: effectiveTrackBg,
-            fallbacks: [keyStyle.foreground.rgba, theme.mobile.candidateBar.foreground.rgba],
-            minRatio: 4.5
-        )
-        let inactiveSoftRgba = inactiveBaseRgba.withAlpha(Int((Double(inactiveBaseRgba.alpha) * 0.76).rounded()))
-        let inactiveTextColor = KeyTaoColorMath.contrastRatio(
-            KeyTaoColorMath.compositeOver(inactiveSoftRgba, background: effectiveTrackBg),
-            effectiveTrackBg
-        ) >= 4.5 ? inactiveSoftRgba.uiColor : inactiveBaseRgba.uiColor
-
+        // Clip horizontally-scrolling tabs to the header tabs viewport
+        context.saveGState()
+        UIBezierPath(rect: browseTabViewport).addClip()
+        let tabCorner = min(9, toolbar.buttonCornerRadius, browseTabViewport.height / 2)
         for (index, item) in tabItems {
+            guard item.rect.intersects(browseTabViewport) else { continue }
             let active = isActiveKey(item.spec)
             let pressed = activeTouchState(forKeyAt: index, in: activeTouches).pressed
-            var labelColor = active ? activeTextRgba.uiColor : inactiveTextColor
-            if pressed && !active {
-                let pressFillRgba = toolbar.pressedBackground.rgba.withAlpha(max(Int((Double(toolbar.pressedBackground.alpha) * 0.65).rounded()), 140))
-                pressFillRgba.uiColor.setFill()
-                let pressRect = item.rect.insetBy(dx: 1, dy: 3.5)
-                UIBezierPath(roundedRect: pressRect, cornerRadius: min(8.5, pressRect.height / 2)).fill()
-                let effectivePressedBg = KeyTaoColorMath.compositeOver(pressFillRgba, background: effectiveTrackBg)
-                labelColor = KeyTaoColorMath.readableForeground(
-                    preferred: toolbar.selectedForeground.rgba,
-                    over: effectivePressedBg,
-                    fallbacks: [toolbar.foreground.rgba, keyStyle.foreground.rgba],
-                    minRatio: 4.5
-                ).uiColor
+            if active {
+                selectedPill.fill.uiColor.setFill()
+                UIBezierPath(roundedRect: item.rect, cornerRadius: tabCorner).fill()
+            } else if pressed {
+                toolbar.pressedBackground.uiColor.setFill()
+                UIBezierPath(roundedRect: item.rect, cornerRadius: tabCorner).fill()
             }
             let label = displayLabel(item.spec)
-            let labelRect = item.rect.insetBy(dx: 2, dy: 2)
-            let baseSize: CGFloat = containsCJK(label) ? 13 : 16
-            let weight: KeyTaoThemeFontWeight = active ? .semiBold : theme.font.weight
+            let weight: KeyTaoThemeFontWeight = active ? .semiBold : .regular
             drawText(
                 label,
-                in: labelRect,
-                color: labelColor,
-                font: fittedFont(for: label, size: baseSize, maxWidth: max(8, labelRect.width), weight: weight),
+                in: item.rect.insetBy(dx: 4, dy: 0),
+                color: active ? activeTextColor : inactiveTextColor,
+                font: fittedFont(for: label, size: 14, maxWidth: max(8, item.rect.width - 8), weight: weight),
                 alignment: .center
             )
         }
+        context.restoreGState()
 
-        // Draw compact Back (‹) and Search (🔍) action buttons
+        // Draw borderless Back (<) and Search (magnifying glass) header icon buttons
+        let iconColor = KeyTaoColorMath.readableForeground(
+            preferred: toolbar.foreground.rgba,
+            over: effectiveKbBg,
+            fallbacks: [keyStyle.foreground.rgba, theme.mobile.candidateBar.foreground.rgba],
+            minRatio: 4.5
+        ).uiColor
         for (index, item) in tabActions {
             let pressed = activeTouchState(forKeyAt: index, in: activeTouches).pressed
-            let pill = item.rect.insetBy(dx: 1, dy: 3)
-            let pillRadius = min(9, pill.height / 2)
-            let btnBgRgba: KeyTaoRgba
+            let rect = item.rect
             if pressed {
-                btnBgRgba = toolbar.pressedBackground.rgba.withAlpha(max(toolbar.pressedBackground.alpha, 210))
-            } else if toolbar.buttonBackground.alpha >= 80 {
-                btnBgRgba = toolbar.buttonBackground.rgba
-            } else {
-                btnBgRgba = keyStyle.background.rgba.withAlpha(max(Int((Double(keyStyle.background.alpha) * 0.45).rounded()), 96))
+                toolbar.pressedBackground.uiColor.setFill()
+                UIBezierPath(roundedRect: rect, cornerRadius: min(9, toolbar.buttonCornerRadius, rect.height / 2)).fill()
             }
-            btnBgRgba.uiColor.setFill()
-            UIBezierPath(roundedRect: pill, cornerRadius: pillRadius).fill()
-
-            let effectiveBtnBg = KeyTaoColorMath.compositeOver(btnBgRgba, background: effectiveKbBg)
-            let iconColor = KeyTaoColorMath.readableForeground(
-                preferred: (pressed ? toolbar.selectedForeground : toolbar.foreground).rgba,
-                over: effectiveBtnBg,
-                fallbacks: [toolbar.foreground.rgba, keyStyle.foreground.rgba],
-                minRatio: 4.5
-            ).uiColor
-            context.saveGState()
-            context.setStrokeColor(iconColor.cgColor)
-            context.setLineWidth(1.8)
-            context.setLineCap(.round)
-            context.setLineJoin(.round)
-            let cx = pill.midX
-            let cy = pill.midY
+            let color = pressed ? activeTextColor : iconColor
             if item.spec.action?.type == KeyTaoCommandType.keyboardMode && item.spec.action?.value == "back" {
-                let sz = min(pill.width, pill.height) * 0.24
-                context.move(to: CGPoint(x: cx + sz * 0.45, y: cy - sz))
-                context.addLine(to: CGPoint(x: cx - sz * 0.55, y: cy))
-                context.addLine(to: CGPoint(x: cx + sz * 0.45, y: cy + sz))
-                context.strokePath()
+                drawChevronBackIcon(in: rect, color: color, size: 20)
             } else {
-                let r = min(pill.width, pill.height) * 0.21
-                let circleCenter = CGPoint(x: cx - r * 0.28, y: cy - r * 0.28)
-                context.addArc(center: circleCenter, radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-                context.strokePath()
-                let handleOffset = r * 0.72
-                context.move(to: CGPoint(x: circleCenter.x + handleOffset, y: circleCenter.y + handleOffset))
-                context.addLine(to: CGPoint(x: circleCenter.x + handleOffset + r * 0.72, y: circleCenter.y + handleOffset + r * 0.72))
-                context.strokePath()
+                drawMagnifierIcon(in: rect.insetBy(dx: rect.width * 0.22, dy: rect.height * 0.22), color: color)
             }
-            context.restoreGState()
         }
     }
 
@@ -5307,10 +6306,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         let rect = item.drawingRect ?? item.rect
         let aiActive = item.action.icon == .ai && isAiWorking
         drawToolbarSurface(rect, pressed: pressed, active: isAccentToolbar(item.action) || aiActive, selected: item.action.selected)
-        if item.action.command == Self.emojiSearchFieldCommand {
-            drawEmojiSearchQuery(item.action.label, in: rect)
-            return
-        }
         let color = (selected ? toolbar.selectedForeground : toolbar.foreground).uiColor
         if let icon = item.action.icon {
             drawToolbarIcon(icon, in: rect, color: color)
@@ -5381,7 +6376,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func isAccentToolbar(_ action: ToolbarAction) -> Bool {
-        action.command != Self.emojiSearchFieldCommand
+        true
     }
 
     static let iconFont: UIFont? = {
@@ -5993,6 +6988,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func previewText(for touch: ActiveTouch) -> String? {
         guard config.keyPreviewEnabled,
+              touch.key.role == .key,
               !touch.longPressConsumed,
               !keyboardDragging,
               !functionPanelActive else {
@@ -6468,34 +7464,35 @@ final class KeyTaoIOSKeyboardView: UIView {
 
         if categorized {
             activeRowVerticalGap = nil
-            let targetVisibleRows = CGFloat(min(5, rows.count))
-            let minimumRowHeight = compactLandscape ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight : 40
-            let rowHeight = min(
-                max(minimumRowHeight, (availableHeight - verticalGapFloor * (targetVisibleRows + 1)) / targetVisibleRows),
-                keyboardMaxKeyHeight()
-            )
+            let outerInset = keyboardOuterInset()
             let verticalGap = verticalGapFloor
-            let headerRow = rows.first ?? []
-            let bodyRows = Array(rows.dropFirst().dropLast())
-            let footerRow = Array(rows.suffix(1))
-            let footerTop = bottom - verticalGap - rowHeight
-            let tabHeight = min(max(36, rowHeight * 0.88), 44)
-            let headerTop = top + verticalGap
-            keyboardScrollViewportTop = headerTop + tabHeight + verticalGap
+            let bar = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: config.candidateBarHeightDp, verticalGap: verticalGap)
+            let rawHeaderH = max(30, bar.itemHeight)
+            let headerTopGuess = max(0, min(bar.itemTop, (config.candidateBarHeightDp - rawHeaderH) / 2))
+            let footerH = KeyTaoBrowseFooterLayout.footerHeight(
+                totalHeight: availableHeight,
+                headerBottom: headerTopGuess + rawHeaderH,
+                verticalGap: verticalGap
+            )
+            let headerH = min(rawHeaderH, max(30, availableHeight - footerH - verticalGap * 4 - 42))
+            let headerTop = max(0, min(bar.itemTop, (config.candidateBarHeightDp - headerH) / 2))
+            browseHeaderTop = headerTop
+            browseHeaderHeight = headerH
+
+            let footerTop = bottom - verticalGap - footerH
+            keyboardScrollViewportTop = headerTop + headerH + verticalGap
             keyboardScrollViewportBottom = max(keyboardScrollViewportTop, footerTop - verticalGap)
             keyboardScrollViewportHeight = max(0, keyboardScrollViewportBottom - keyboardScrollViewportTop)
-            keyboardScrollContentHeight = max(
-                0,
-                CGFloat(bodyRows.count) * rowHeight + CGFloat(max(0, bodyRows.count - 1)) * verticalGap
-            )
-            keyboardScrollY = max(0, min(maxKeyboardScroll(), keyboardScrollY))
 
-            // Unified top bar: [Compact Back ‹] | [Tab Strip] | [Compact Search 🔍]
-            let outerInset = keyboardOuterInset()
-            let actionWidth = min(40, max(32, maximumRowWidth * 0.105))
-            let actionGap: CGFloat = 6
-            let backRect = CGRect(x: outerInset, y: headerTop, width: actionWidth, height: tabHeight)
-            let searchRect = CGRect(x: bounds.width - outerInset - actionWidth, y: headerTop, width: actionWidth, height: tabHeight)
+            // Header: Back (a) · Tabs (scrolling sideways) · Search (a), 4pt gaps
+            let backRect = CGRect(x: outerInset, y: headerTop, width: headerH, height: headerH)
+            let searchRect = CGRect(x: bounds.width - outerInset - headerH, y: headerTop, width: headerH, height: headerH)
+            browseTabViewport = CGRect(
+                x: backRect.maxX + 4,
+                y: headerTop,
+                width: max(0, searchRect.minX - 4 - (backRect.maxX + 4)),
+                height: headerH
+            )
             next.append(KeyRect(
                 spec: KeyTaoKeySpec(
                     label: "返回",
@@ -6505,56 +7502,232 @@ final class KeyTaoIOSKeyboardView: UIView {
                 sticky: true,
                 role: .tabAction
             ))
+            let headerRow = rows.first ?? []
+            let bothPages = hasBothBrowsePages
             let tabSpecs = headerRow.filter { key in
-                let action = key.action
-                if action?.type == KeyTaoCommandType.keyboardMode && (action?.value == "back" || action?.value == "letters") {
+                guard let action = key.action else { return false }
+                if action.type == KeyTaoCommandType.panel && (action.value == "emojiSearch" || action.value == "symbolSearch") {
                     return false
                 }
-                if action?.type == KeyTaoCommandType.panel && (action?.value == "emojiSearch" || action?.value == "symbolSearch") {
-                    return false
+                guard action.type == KeyTaoCommandType.keyboardMode else { return false }
+                let val = action.value ?? ""
+                if val == "back" || val == "letters" || val == "symbols_emoji_recent" { return false }
+                if key.label.trimmingCharacters(in: .whitespacesAndNewlines) == "最近" { return false }
+                if bothPages {
+                    if !isEmojiLayer && (val == "emoji:last" || val.hasPrefix("symbols_emoji_")) { return false }
+                    if isEmojiLayer && (val == "symbols" || val == "symbols:last") { return false }
                 }
                 return true
             }
-            let tabsLeft = backRect.maxX + actionGap
-            let tabsRight = searchRect.minX - actionGap
-            let tabsTotalWidth = max(1, tabsRight - tabsLeft)
-            if !tabSpecs.isEmpty {
-                let totalTabWeight = max(1, tabSpecs.reduce(CGFloat(0)) { $0 + keyWeight($1) })
-                var tabX = tabsLeft
-                for spec in tabSpecs {
-                    let w = tabsTotalWidth * (keyWeight(spec) / totalTabWeight)
-                    next.append(KeyRect(
-                        spec: spec,
-                        rect: CGRect(x: tabX, y: headerTop, width: w, height: tabHeight),
-                        sticky: true,
-                        role: .tabItem
-                    ))
-                    tabX += w
+            let tabLabels = tabSpecs.map { displayLabel($0) }
+            let cacheKey = tabLabels.joined(separator: "\u{1F}") + "|\(Int((config.candidateFontScale * 100).rounded()))"
+            let tabWidths: [CGFloat]
+            if browseTabWidthCacheKey == cacheKey, browseTabWidthCache.count == tabLabels.count {
+                tabWidths = browseTabWidthCache
+            } else {
+                let tabFont = themedFont(size: 14, weight: .semiBold)
+                tabWidths = tabLabels.map { label in
+                    ceil((label as NSString).size(withAttributes: [.font: tabFont]).width) + 22
+                }
+                browseTabWidthCacheKey = cacheKey
+                browseTabWidthCache = tabWidths
+            }
+            let tabGap: CGFloat = 2
+            browseTabContentWidth = tabWidths.reduce(0, +) + CGFloat(max(0, tabWidths.count - 1)) * tabGap
+            let maxTabScroll = max(0, browseTabContentWidth - browseTabViewport.width)
+            var tabScrollX = max(0, min(maxTabScroll, isEmojiLayer ? browseTabScrollXEmoji : browseTabScrollXSymbol))
+            if browseTabNeedsScrollToActive {
+                browseTabNeedsScrollToActive = false
+                var cursor: CGFloat = 0
+                for (idx, spec) in tabSpecs.enumerated() {
+                    let w = tabWidths[idx]
+                    if isActiveKey(spec) {
+                        if cursor < tabScrollX {
+                            tabScrollX = cursor
+                        } else if cursor + w > tabScrollX + browseTabViewport.width {
+                            tabScrollX = max(0, cursor + w - browseTabViewport.width)
+                        }
+                        break
+                    }
+                    cursor += w + tabGap
                 }
             }
+            tabScrollX = max(0, min(maxTabScroll, tabScrollX))
+            if isEmojiLayer {
+                browseTabScrollXEmoji = tabScrollX
+            } else {
+                browseTabScrollXSymbol = tabScrollX
+            }
+            var tabX = browseTabViewport.minX - tabScrollX
+            for (idx, spec) in tabSpecs.enumerated() {
+                let w = tabWidths[idx]
+                next.append(KeyRect(
+                    spec: spec,
+                    rect: CGRect(x: tabX, y: headerTop, width: w, height: headerH),
+                    sticky: true,
+                    role: .tabItem
+                ))
+                tabX += w + tabGap
+            }
             next.append(KeyRect(
-                spec: KeyTaoKeySpec(label: "搜索", action: .panel(isEmojiLayer ? "emojiSearch" : "symbolSearch")),
+                spec: KeyTaoKeySpec(label: "搜索", action: .panel("emojiSearch")),
                 rect: searchRect,
                 sticky: true,
                 role: .tabAction
             ))
-            appendRows(
-                bodyRows,
-                rowIndexOffset: 1,
-                startY: keyboardScrollViewportTop - keyboardVisualScrollY(),
-                rowHeight: rowHeight,
-                verticalGap: verticalGap,
-                sticky: false
+
+            // Body: Recent section (up to 2 rows) + divider + main grid in reading order, skipping empty fillers
+            let bodyRows = Array(rows.dropFirst().dropLast())
+            var mainSpecs: [KeyTaoKeySpec] = []
+            for row in bodyRows {
+                for key in row where key.isTextInputKey {
+                    let text = (key.value?.isEmpty == false ? key.value! : key.label)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    mainSpecs.append(key)
+                }
+            }
+            let mainEntries = mainSpecs.map { ($0.value?.isEmpty == false ? $0.value! : $0.label) }
+            let recentSource = isEmojiLayer ? visibleRecentEmojis : visibleRecentSymbols
+            let recentEntries = KeyTaoRecentCharactersPolicy.visible(
+                recentSource,
+                isSensitive: hostTraits.isSensitive,
+                learningEnabled: learningEnabled
             )
-            appendRows(
-                footerRow,
-                rowIndexOffset: rows.count - 1,
-                startY: footerTop,
-                rowHeight: rowHeight,
-                verticalGap: verticalGap,
-                sticky: true
+            let activeTabTitle = tabSpecs.first(where: { isActiveKey($0) })?.label ?? ""
+            let forceWideMain = layerMode.id == "symbols_kaomoji"
+                || activeTabTitle == "颜文"
+                || activeTabTitle == "颜文字"
+            let grid = KeyTaoBrowseGridLayout.layout(
+                bodyWidth: maximumRowWidth,
+                recentTexts: recentEntries,
+                mainTexts: mainEntries,
+                forceWideMain: forceWideMain
             )
+            browseGridLayout = grid
+            keyboardScrollContentHeight = grid.contentHeight
+            keyboardScrollY = max(0, min(maxKeyboardScroll(), keyboardScrollY))
+            let visualScrollY = keyboardVisualScrollY()
+
+            for cell in grid.recentCells {
+                let text = recentEntries[cell.index]
+                next.append(KeyRect(
+                    spec: KeyTaoKeySpec(label: text, value: text, action: .directInput(text)),
+                    rect: cell.rect.offsetBy(dx: outerInset, dy: keyboardScrollViewportTop - visualScrollY),
+                    sticky: false,
+                    role: .browseCell,
+                    isWideBrowseCell: cell.wide
+                ))
+            }
+            for cell in grid.mainCells {
+                let spec = mainSpecs[cell.index]
+                next.append(KeyRect(
+                    spec: spec,
+                    rect: cell.rect.offsetBy(dx: outerInset, dy: keyboardScrollViewportTop - visualScrollY),
+                    sticky: false,
+                    role: .browseCell,
+                    isWideBrowseCell: cell.wide
+                ))
+            }
+
+            // Footer: ABC · 123 · [表情 | 符号] · 空格 · ⌫ · ↵
+            let footerResult = KeyTaoBrowseFooterLayout.layout(
+                width: bounds.width,
+                outerInset: outerInset,
+                horizontalGap: horizontalGap,
+                top: footerTop,
+                height: footerH,
+                hasBothPages: bothPages
+            )
+            browseSegmentRect = footerResult.segmentTrackRect
+            for slot in footerResult.slots {
+                switch slot.kind {
+                case .abc:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "ABC",
+                            weight: 1.15,
+                            style: "function",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "letters", fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .key
+                    ))
+                case .numbers:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "123",
+                            weight: 1.15,
+                            style: "function",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "numbers", fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .key
+                    ))
+                case .segmentEmoji:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "表情",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "emoji:last", fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .browseSegment
+                    ))
+                case .segmentSymbol:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "符号",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols:last", fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .browseSegment
+                    ))
+                case .space:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "空格",
+                            weight: bothPages ? 3.2 : 5.5,
+                            style: "space",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.space, value: nil, fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .key
+                    ))
+                case .backspace:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "⌫",
+                            weight: 1.15,
+                            style: "function",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .key
+                    ))
+                case .enter:
+                    next.append(KeyRect(
+                        spec: KeyTaoKeySpec(
+                            label: "↵",
+                            weight: 1.25,
+                            style: "accent",
+                            action: KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil)
+                        ),
+                        rect: slot.rect,
+                        sticky: true,
+                        role: .key
+                    ))
+                }
+            }
         } else {
+            browseGridLayout = nil
+            browseSegmentRect = nil
+            browseTabViewport = .zero
             let minimumRowHeight = compactLandscape
                 ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight
                 : KeyTaoIOSKeyboardSizing.minimumPortraitKeyHeight
@@ -6563,7 +7736,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 rowCount: rows.count,
                 verticalGap: verticalGapFloor,
                 barHeight: config.candidateBarHeightDp,
-                minimumRowHeight: minimumRowHeight
+                minimumRowHeight: minimumRowHeight,
+                includeStartOffset: !isEmojiSearching
             )
             activeRowVerticalGap = layout.verticalGap
             let rowHeight = layout.rowHeight
@@ -6583,7 +7757,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 sticky: false
             )
         }
-        appendEmojiSearchKeys(to: &next)
+        appendUnifiedSearchResultKeys(to: &next)
         return (next, categorized)
     }
 
@@ -7229,20 +8403,19 @@ final class KeyTaoIOSKeyboardView: UIView {
         let top = bar.itemTop
         let viewport = toolbarViewportRect()
         let actions = toolbarActions()
-        let naturalWidths = actions.map { $0.command == Self.emojiSearchFieldCommand ? 0 : toolbarChipWidth($0) }
+        let naturalWidths = actions.map { toolbarChipWidth($0) }
         let naturalGap: CGFloat = 6
         let naturalTotal = naturalWidths.reduce(0, +) + naturalGap * CGFloat(max(0, actions.count - 1))
         let compression = naturalTotal > 0 ? max(0.85, min(1, viewport.width / naturalTotal)) : 1
         let gap = naturalGap * compression
         let widths = naturalWidths.map { max(44, $0 * compression) }
-        toolbarContentWidth = isEmojiSearching ? viewport.width : widths.reduce(0, +) + gap * CGFloat(max(0, actions.count - 1))
+        toolbarContentWidth = widths.reduce(0, +) + gap * CGFloat(max(0, actions.count - 1))
         toolbarScrollX = max(0, min(maxToolbarScroll(), toolbarScrollX))
         var x = viewport.minX - toolbarScrollX
         var rects: [ToolbarRect] = []
         for (action, chipWidth) in zip(actions, widths) {
-            let width = action.command == Self.emojiSearchFieldCommand ? max(0, viewport.maxX - x) : chipWidth
-            let drawingRect = CGRect(x: x, y: top, width: width, height: chipHeight)
-            let hitRect = CGRect(x: x, y: 0, width: width, height: barHeight).intersection(viewport)
+            let drawingRect = CGRect(x: x, y: top, width: chipWidth, height: chipHeight)
+            let hitRect = CGRect(x: x, y: 0, width: chipWidth, height: barHeight).intersection(viewport)
             if !hitRect.isNull, hitRect.width > 0 {
                 rects.append(ToolbarRect(action: action, rect: hitRect, drawingRect: drawingRect))
             }
@@ -7253,7 +8426,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func toolbarViewportRect() -> CGRect {
         let left = panelGap * 1.5
-        let right = isEmojiSearching ? candidateBarContentWidth - left : logoRect().minX - (bounds.width < 300 ? 4 : 8)
+        let right = logoRect().minX - (bounds.width < 300 ? 4 : 8)
         return CGRect(x: left, y: 0, width: max(0, right - left), height: config.candidateBarHeightDp)
     }
 
@@ -7819,24 +8992,14 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func activeRows() -> [[KeyTaoKeySpec]] {
         var rows = config.rows(for: layerMode, english: isEnglishMode)
-        if !hostTraits.isSensitive,
-           layerMode.id == Self.emojiRecentLayer,
-           !visibleRecentEmojis.isEmpty,
-           rows.count >= 3 {
-            let columns = max(1, rows.dropFirst().dropLast().map(\.count).max() ?? 1)
-            let recentRows = stride(from: 0, to: visibleRecentEmojis.count, by: columns).map { start -> [KeyTaoKeySpec] in
-                let end = min(start + columns, visibleRecentEmojis.count)
-                return visibleRecentEmojis[start..<end].map { emoji in
-                    KeyTaoKeySpec(label: emoji, value: emoji, action: .directInput(emoji))
-                }
-            }
-            rows.insert(contentsOf: recentRows, at: 1)
-        }
         if layerMode == .letters {
             if config.numberRowEnabled, config.numberRow != "hidden",
                isEnglishMode || config.numberRow == "auto", !rows.isEmpty {
                 rows.insert(persistentNumberRow(), at: 0)
             }
+        }
+        if usesCategorizedSymbolKeyboard(rows) {
+            return rows
         }
         return applyInputModeSwitchKey(to: applyEngineCapabilities(to: rows))
     }
@@ -7932,13 +9095,6 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func toolbarActions() -> [ToolbarAction] {
-        if isEmojiSearching {
-            return [
-                ToolbarAction(label: "返回", command: .panel("emojiSearchCancel")),
-                languageToggleAction(),
-                ToolbarAction(label: emojiSearchDisplayText(), command: Self.emojiSearchFieldCommand),
-            ]
-        }
         let base = baseToolbarActions()
         if !config.toolbarButtons.isEmpty {
             return buildCustomToolbarActions(base: base)
@@ -8238,9 +9394,19 @@ final class KeyTaoIOSKeyboardView: UIView {
         let returnsAfterPaste = functionPanelActive && functionPanelMode == .clipboard
             && config.clipboardReturnAfterPaste && command.type == KeyTaoCommandType.edit && command.value == "paste"
         if command.type == KeyTaoCommandType.keyboardMode {
-            navigate(to: isEmojiSearching && command.value == "back" ? .endEmojiSearch : .layer(command.value))
+            if isEmojiSearching {
+                if command.value == "numbers" || command.value == "letters" {
+                    navigate(to: .layer(command.value))
+                } else if command.value == "back" && layerMode == .numbers {
+                    navigate(to: .layer("letters"))
+                } else {
+                    navigate(to: .endSearch)
+                }
+            } else {
+                navigate(to: .layer(command.value))
+            }
         } else if !handlePanelCommand(command) {
-            rememberRecentEmoji(command)
+            rememberRecentBrowseCharacter(command)
             delegate?.keyboardView(self, didTrigger: command)
         }
         if returnsAfterPaste { closeCandidatePanel() }
@@ -8262,11 +9428,23 @@ final class KeyTaoIOSKeyboardView: UIView {
             return true
         }
         if command.type == KeyTaoCommandType.panel {
+            if let value = command.value, value.hasPrefix("searchResultEmoji:") {
+                let result = String(value.dropFirst("searchResultEmoji:".count))
+                rememberEmoji(result)
+                delegate?.keyboardView(self, commitEmojiSearchResult: result)
+                invalidateLayoutAndDisplay()
+                return true
+            }
+            if let value = command.value, value.hasPrefix("searchResultSymbol:") {
+                let result = String(value.dropFirst("searchResultSymbol:".count))
+                rememberSymbol(result)
+                delegate?.keyboardView(self, commitEmojiSearchResult: result)
+                invalidateLayoutAndDisplay()
+                return true
+            }
             if let value = command.value, value.hasPrefix("emojiSearchResult:") {
                 let result = String(value.dropFirst("emojiSearchResult:".count))
-                if inlineSearchMode == .emoji {
-                    rememberEmoji(result)
-                }
+                rememberEmoji(result)
                 delegate?.keyboardView(self, commitEmojiSearchResult: result)
                 invalidateLayoutAndDisplay()
                 return true
@@ -8278,12 +9456,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                 return true
             }
             switch command.value {
-            case "emojiSearch":
-                navigate(to: .beginEmojiSearch)
-            case "symbolSearch":
-                navigate(to: .beginSymbolSearch)
+            case "emojiSearch", "symbolSearch":
+                navigate(to: .beginSearch)
             case "emojiSearchCancel":
-                navigate(to: .endEmojiSearch)
+                navigate(to: .endSearch)
+            case "searchToggleLanguage":
+                toggleSearchLanguage()
+                performSelectionFeedback()
+                return true
             case "close":
                 closeCandidatePanel()
             case "rime":
@@ -8353,8 +9533,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func navigate(to destination: KeyTaoNavigationDestination) {
         if isEmojiSearching {
             switch destination {
-            case .layer, .functionPanel:
-                navigate(to: .endEmojiSearch)
+            case .layer(let value):
+                let target = config.normalizedLayer(navigation.resolve(value).id)
+                if target != .letters && target != .numbers {
+                    navigate(to: .endSearch)
+                    guard !isEmojiSearching else { return }
+                }
+            case .functionPanel:
+                navigate(to: .endSearch)
                 guard !isEmojiSearching else { return }
             default: break
             }
@@ -8371,41 +9557,54 @@ final class KeyTaoIOSKeyboardView: UIView {
         let previousActiveTabIndex = previousTabItems.firstIndex(where: { isActiveKey($0.spec) })
         let previousActiveTabRect = previousActiveTabIndex.map { previousTabItems[$0].rect }
 
+        var restoredScrollY: CGFloat?
+        var restoredTabScrollX: CGFloat?
+        var restoredSearchEndEnglish: Bool?
+
         let action: KeyTaoNavigationAction
         switch destination {
-        case .beginEmojiSearch:
-            guard !isEmojiSearching, isEmojiLayer,
+        case .beginSearch:
+            guard !isEmojiSearching,
                   delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
-            inlineSearchMode = .emoji
-            emojiSearchOrigin = navigation
-            emojiSearchQuery = ""
-            refreshEmojiSearchResults()
+            let tabScroll = isEmojiLayer ? browseTabScrollXEmoji : browseTabScrollXSymbol
+            searchSession = KeyTaoSearchSession(
+                originNavigation: navigation,
+                originScrollY: keyboardScrollY,
+                originTabScrollX: tabScroll,
+                keyboardEnglish: rawKeyboardEnglishMode
+            )
+            searchResultScrollX = 0
+            searchCandidateScrollX = 0
+            visibleRecentEmojis = visibleRecentList(recentEmojis)
+            visibleRecentSymbols = visibleRecentList(recentSymbols)
+            refreshSearchResults()
             action = .layer(.letters)
-        case .beginSymbolSearch:
-            guard !isEmojiSearching, layerMode.id.isSymbolLayer, !isEmojiLayer,
-                  delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
-            inlineSearchMode = .symbol
-            emojiSearchOrigin = navigation
-            emojiSearchQuery = ""
-            refreshEmojiSearchResults()
-            action = .layer(.letters)
-        case .endEmojiSearch:
-            guard let origin = emojiSearchOrigin,
-                  delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
-            navigation = origin
-            visibleRecentEmojis = recentEmojis
-            emojiSearchOrigin = nil
-            inlineSearchMode = .emoji
-            emojiSearchQuery = ""
-            emojiSearchResults = []
+        case .endSearch:
+            guard let session = searchSession else { return }
+            let savedEnglish = session.savedKeyboardEnglish
+            navigation = session.originNavigation
+            restoredScrollY = session.originScrollY
+            restoredTabScrollX = session.originTabScrollX
+            restoredSearchEndEnglish = savedEnglish
+            visibleRecentEmojis = visibleRecentList(recentEmojis)
+            visibleRecentSymbols = visibleRecentList(recentSymbols)
+            searchSession = nil
+            searchEmojiResults = []
+            searchSymbolResults = []
+            searchResultScrollX = 0
+            searchCandidateScrollX = 0
             action = .panel(nil)
         case .layer(let value):
             action = value == "back" ? .back : .layer(config.normalizedLayer(navigation.resolve(value).id))
         case .reset(let value):
-            emojiSearchOrigin = nil
-            inlineSearchMode = .emoji
-            emojiSearchQuery = ""
-            emojiSearchResults = []
+            if let session = searchSession {
+                restoredSearchEndEnglish = session.savedKeyboardEnglish
+            }
+            searchSession = nil
+            searchEmojiResults = []
+            searchSymbolResults = []
+            searchResultScrollX = 0
+            searchCandidateScrollX = 0
             action = .reset(config.normalizedLayer(value))
         case .emptyCandidates:
             guard navigation.panel == .candidates else { return }
@@ -8419,12 +9618,18 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .functionPanel(let mode):
             action = .panel(.function(mode))
         }
-        if action.requiresCompositionCommit {
+        if !isEmojiSearching && action.requiresCompositionCommit {
             guard delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
         }
         navigation.navigate(to: action)
-        if isEmojiLayer, !previousLayer.isEmoji {
-            visibleRecentEmojis = recentEmojis
+        if let restoreEnglish = restoredSearchEndEnglish {
+            delegate?.keyboardView(self, searchDidEnd: restoreEnglish)
+        }
+        if isEmojiLayer, !previousLayer.isEmoji || previousLayer != layerMode {
+            visibleRecentEmojis = visibleRecentList(recentEmojis)
+        }
+        if layerMode.isSymbol && !isEmojiLayer, !(previousLayer.isSymbol && !previousLayer.isEmoji) || previousLayer != layerMode {
+            visibleRecentSymbols = visibleRecentList(recentSymbols)
         }
         settingsColorPickerOpen = false
         colorPickerEntryAccent = nil
@@ -8456,6 +9661,23 @@ final class KeyTaoIOSKeyboardView: UIView {
         if case .reset = action {
             toolbarScrollX = 0
             lastShiftTap = .distantPast
+        }
+        if let restoredScrollY, let restoredTabScrollX {
+            clearActiveTouches()
+            pressedToolbar = nil
+            keyboardScrollY = restoredScrollY
+            if isEmojiLayer {
+                browseTabScrollXEmoji = restoredTabScrollX
+            } else {
+                browseTabScrollXSymbol = restoredTabScrollX
+            }
+            browseTabNeedsScrollToActive = false
+        } else {
+            switch action {
+            case .layer, .back, .reset:
+                browseTabNeedsScrollToActive = layerMode.isSymbol
+            default: break
+            }
         }
         if navigation.panel == .candidates {
             requestExpandedCandidatesAsync()
@@ -9800,6 +11022,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             return label
         }
         if key.action?.type == KeyTaoCommandType.space {
+            if keyRectsCategorized { return "空格" }
+            if isEmojiSearching && isSearchEnglish { return "English" }
             return state.schemaName.isEmpty ? key.label : state.schemaName
         }
         if key.action?.type == KeyTaoCommandType.mode {
@@ -9811,7 +11035,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if key.action?.type == KeyTaoCommandType.keyboardMode,
            key.action?.value == "letters",
            key.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "abc" {
-            return "键盘"
+            return keyRectsCategorized ? "ABC" : "键盘"
         }
         let label = isEnglishMode ? (key.asciiLabel ?? key.asciiValue ?? key.label) : key.label
         let value = isEnglishMode ? (key.asciiValue ?? key.value ?? key.label) : (key.value ?? key.label)
@@ -9868,6 +11092,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         if command.type == KeyTaoCommandType.shift { return isShiftKeyHighlighted }
         guard command.type == KeyTaoCommandType.keyboardMode,
               let value = command.value, value != "back" else { return false }
+        if value == "emoji:last" { return isEmojiLayer }
+        if value == "symbols:last" { return layerMode.isSymbol && !isEmojiLayer }
         return config.normalizedLayer(navigation.resolve(value).id) == layerMode
     }
 
@@ -9924,7 +11150,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func keyboardTop() -> CGFloat {
-        if isEmojiSearching { return config.candidateBarHeightDp + emojiSearchExtraHeight }
+        if isEmojiSearching {
+            return unifiedSearchRow2Top() + Self.searchResultRowHeight + keyboardVerticalGap()
+        }
         if usesFullHeightSymbolKeyboard() {
             return 0
         }
@@ -9935,46 +11163,118 @@ final class KeyTaoIOSKeyboardView: UIView {
         bounds.height
     }
 
+    private func hasCategoryTabs(_ rows: [[KeyTaoKeySpec]]) -> Bool {
+        guard rows.count >= 3, let firstRow = rows.first else { return false }
+        let tabCount = firstRow.filter { key in
+            key.action?.type == KeyTaoCommandType.keyboardMode
+                && key.action?.value != "back"
+                && key.action?.value != "letters"
+        }.count
+        return tabCount >= 2
+    }
+
+    private var hasEmojiBrowsePage: Bool {
+        config.customRows.keys.contains(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" })
+    }
+
+    private var hasSymbolBrowsePage: Bool {
+        hasCategoryTabs(config.symbolRows)
+            || config.customRows.contains(where: {
+                $0.key.isSymbolLayer && !$0.key.hasPrefix("symbols_emoji_") && hasCategoryTabs($0.value)
+            })
+    }
+
+    private var hasBothBrowsePages: Bool {
+        hasEmojiBrowsePage && hasSymbolBrowsePage
+    }
+
     private func usesFullHeightSymbolKeyboard() -> Bool {
-        layerMode.id.isSymbolLayer && !candidatePanelExpanded && !functionPanelActive
+        guard layerMode.id.isSymbolLayer, !candidatePanelExpanded, !functionPanelActive, !isEmojiSearching else {
+            return false
+        }
+        return hasCategoryTabs(config.rows(for: layerMode, english: isEnglishMode))
     }
 
     private func usesCategorizedSymbolKeyboard(_ rows: [[KeyTaoKeySpec]]) -> Bool {
-        usesFullHeightSymbolKeyboard() && rows.count >= 3
+        usesFullHeightSymbolKeyboard() && hasCategoryTabs(rows)
     }
 
     private var isEmojiLayer: Bool {
         layerMode.id.hasPrefix("symbols_emoji_")
     }
 
-    private func rememberRecentEmoji(_ command: KeyTaoKeyCommand) {
-        guard !hostTraits.isSensitive,
-              isEmojiLayer,
-              [KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput].contains(command.type),
-              let emoji = command.value,
-              !emoji.isEmpty else {
+    private func visibleRecentList(_ stored: [String]) -> [String] {
+        KeyTaoRecentCharactersPolicy.visible(
+            stored,
+            isSensitive: hostTraits.isSensitive,
+            learningEnabled: learningEnabled
+        )
+    }
+
+    private func rememberRecentBrowseCharacter(_ command: KeyTaoKeyCommand) {
+        guard [KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput].contains(command.type),
+              let value = command.value,
+              !value.isEmpty else {
             return
         }
-        rememberEmoji(emoji)
+        if isEmojiLayer {
+            rememberEmoji(value)
+        } else if layerMode.isSymbol {
+            rememberSymbol(value)
+        }
     }
 
     private func rememberEmoji(_ emoji: String) {
-        guard !hostTraits.isSensitive, !emoji.isEmpty else { return }
-        recentEmojis = ([emoji] + recentEmojis.filter { $0 != emoji }).prefix(Self.maxRecentEmojiCount).map { $0 }
+        let updated = KeyTaoRecentCharactersPolicy.record(
+            emoji,
+            into: recentEmojis,
+            isSensitive: hostTraits.isSensitive,
+            learningEnabled: learningEnabled
+        )
+        guard updated != recentEmojis else { return }
+        recentEmojis = updated
         emojiPreferences.set(recentEmojis, forKey: Self.recentEmojiPreferenceKey)
-        refreshEmojiSearchResults()
+        if isEmojiSearching {
+            visibleRecentEmojis = visibleRecentList(recentEmojis)
+            refreshSearchResults()
+        }
     }
 
-    private func loadRecentEmojis() -> [String] {
-        let values = emojiPreferences.stringArray(forKey: Self.recentEmojiPreferenceKey) ?? []
+    private func rememberSymbol(_ symbol: String) {
+        let updated = KeyTaoRecentCharactersPolicy.record(
+            symbol,
+            into: recentSymbols,
+            isSensitive: hostTraits.isSensitive,
+            learningEnabled: learningEnabled
+        )
+        guard updated != recentSymbols else { return }
+        recentSymbols = updated
+        emojiPreferences.set(recentSymbols, forKey: Self.recentSymbolPreferenceKey)
+        if isEmojiSearching {
+            visibleRecentSymbols = visibleRecentList(recentSymbols)
+            refreshSearchResults()
+        }
+    }
+
+    private func loadRecentList(forKey key: String) -> [String] {
+        let values = emojiPreferences.stringArray(forKey: key) ?? []
         var seen = Set<String>()
         return values.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(Self.maxRecentEmojiCount).map { $0 }
     }
 
     private func isVisibleKey(_ key: KeyRect, at point: CGPoint) -> Bool {
-        key.sticky
-            || !keyRectsCategorized
-            || (point.y >= keyboardScrollViewportTop && point.y < keyboardScrollViewportBottom)
+        switch key.role {
+        case .tabItem:
+            return browseTabViewport.contains(point) && key.rect.intersects(browseTabViewport)
+        case .browseCell:
+            return point.y >= keyboardScrollViewportTop && point.y < keyboardScrollViewportBottom
+        case .searchResult:
+            return searchResultViewport.contains(point) && key.rect.intersects(searchResultViewport)
+        default:
+            return key.sticky
+                || !keyRectsCategorized
+                || (point.y >= keyboardScrollViewportTop && point.y < keyboardScrollViewportBottom)
+        }
     }
 
     func hitKeyLabel(at point: CGPoint) -> String? {
@@ -9985,15 +11285,36 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let exact = keyHitLayout.firstIndex(where: { isVisibleKey($0, at: point) && $0.rect.contains(point) }) {
             return exact
         }
-        guard !candidatePanelExpanded,
-              !keyRectsCategorized,
-              point.y >= keyboardTop(),
-              point.y < keyboardBottom() else {
+        guard !candidatePanelExpanded else { return nil }
+        if isEmojiSearching && searchResultViewport.contains(point) {
+            return nearestKeyIndex(at: point, matching: { $0.role == .searchResult && isVisibleKey($0, at: point) })
+        }
+        if keyRectsCategorized {
+            if point.y < keyboardScrollViewportTop {
+                if browseTabViewport.contains(point) {
+                    return nearestKeyIndex(at: point, matching: { $0.role == .tabItem && $0.rect.intersects(browseTabViewport) })
+                }
+                return nearestKeyIndex(at: point, matching: { $0.role == .tabAction })
+            }
+            if point.y >= keyboardScrollViewportBottom {
+                return nearestKeyIndex(at: point, matching: {
+                    ($0.role == .key || $0.role == .browseSegment) && $0.sticky
+                })
+            }
+            return nearestKeyIndex(at: point, matching: {
+                $0.role == .browseCell && $0.rect.maxY > keyboardScrollViewportTop && $0.rect.minY < keyboardScrollViewportBottom
+            })
+        }
+        guard point.y >= keyboardTop(), point.y < keyboardBottom() else {
             return nil
         }
+        return nearestKeyIndex(at: point, matching: { $0.role == .key && isVisibleKey($0, at: point) })
+    }
+
+    private func nearestKeyIndex(at point: CGPoint, matching predicate: (KeyRect) -> Bool) -> Int? {
         var bestSameRow: (index: Int, dx: CGFloat)?
         var bestAny: (index: Int, dy: CGFloat, dx: CGFloat)?
-        for (index, key) in keyRects.enumerated() where key.role == .key && isVisibleKey(key, at: point) {
+        for (index, key) in keyRects.enumerated() where predicate(key) {
             let rect = key.rect
             let dx = max(rect.minX - point.x, max(0, point.x - rect.maxX))
             let dy = max(rect.minY - point.y, max(0, point.y - rect.maxY))
@@ -10539,8 +11860,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     private static let expandedCandidateLoadDelayMs = 180
     private static let backspacePreviewDuration: TimeInterval = 2
     private static let maxBackspaceGestureUnitsPerGesture = 96
-    private static let emojiRecentLayer = "symbols_emoji_face"
     private static let recentEmojiPreferenceKey = "recent_emoji"
+    private static let recentSymbolPreferenceKey = "recent_symbol"
     private static let maxRecentEmojiCount = 32
     private static let accentPresets = ["#3B73D9", "#0F9F8F", "#D87A32", "#8B5CF6"]
     /// Sentinel occupying the last 主题色 swatch: opens the custom colour picker instead of applying a colour.

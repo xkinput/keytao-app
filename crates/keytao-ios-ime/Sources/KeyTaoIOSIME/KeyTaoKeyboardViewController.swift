@@ -706,7 +706,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case KeyTaoCommandType.previousCandidatePage:
             changeCandidatePage(backward: true)
         case KeyTaoCommandType.reset:
-            apply(engine.reset())
+            if keyboardView?.isEmojiSearching == true {
+                if currentState.hasComposition {
+                    apply(engine.reset())
+                } else {
+                    keyboardView?.endSearch()
+                }
+            } else {
+                apply(engine.reset())
+            }
         case KeyTaoCommandType.rimeMenu:
             guard inputAvailable else {
                 updateUnavailableRimeOptions()
@@ -764,10 +772,33 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {
         defer { releaseMemoryIfNeeded() }
-        guard refreshInputDocumentIfNeeded(), view.isEmojiSearching,
-              commitPendingComposition() else { return }
+        guard refreshInputDocumentIfNeeded(), view.isEmojiSearching else { return }
+        if currentState.hasComposition {
+            clearHostMarkedText()
+            apply(engine.reset())
+        }
         invalidatePredictionBeforeHostEdit()
         _ = insertHostText(text, intoSearch: false)
+    }
+
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchLanguageDidChange searchEnglish: Bool, dropComposition: Bool) {
+        if dropComposition && currentState.hasComposition {
+            clearHostMarkedText()
+            apply(engine.reset())
+        }
+        if !searchEnglish && isEnglishMode {
+            handleMode("chinese")
+        }
+    }
+
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchDidEnd restoreEnglish: Bool) {
+        if currentState.hasComposition {
+            clearHostMarkedText()
+            apply(engine.reset())
+        }
+        if isEnglishMode != restoreEnglish {
+            handleMode(restoreEnglish ? "ascii" : "chinese")
+        }
     }
 
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {
@@ -1202,8 +1233,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView.update(settingsConfig: settingsConfig)
         keyboardView.update(config: presented)
         if currentState.prediction { cloudBarHeight?.constant = max(KeyTaoIOSCloudBar.height, presented.candidateBarHeightDp) }
+        let extraSearch = searchExtraHeight(for: presented, presentation: presentation)
         let keyboardHeight = presented.effectiveKeyboardHeightDp + presented.candidateBarHeightDp
-            + keyboardView.emojiSearchExtraHeight + (keyboardCloudInset?.constant ?? 0)
+            + extraSearch + (keyboardCloudInset?.constant ?? 0)
         keyboardHeightConstraint?.constant = keyboardHeight
         let margin = presentation.isCompact ? config.floating.marginDp : 0
         heightConstraint?.constant = keyboardHeight + (presentation.isCompact ? margin * 2 : 0)
@@ -1253,6 +1285,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let fallbackText = fallbackValue ?? text
+        if keyboardView?.isSearchEnglish == true {
+            _ = keyboardView?.appendEmojiSearchText(fallbackText)
+            return
+        }
         // Secure and non-composing hosts (D9) are the only bypass: the session
         // policy already refuses to compose there, so do not even build a key.
         if hostTraits.bypassesRime {
@@ -1279,6 +1315,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let fallbackText = fallbackValue ?? sequence
+        if keyboardView?.isSearchEnglish == true {
+            _ = keyboardView?.appendEmojiSearchText(fallbackText)
+            return
+        }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
         if hostTraits.bypassesRime {
@@ -1629,6 +1669,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// and `full_shape` turns it into U+3000, so Rime decides even when there is
     /// no composition to select from.
     private func handleSpace() {
+        if keyboardView?.isSearchEnglish == true {
+            _ = keyboardView?.appendEmojiSearchText(" ")
+            return
+        }
         if confirmQuickAdd() { return }
         let config = keyboardView?.currentConfig() ?? .fallback
         let contextBefore = textDocumentProxy.documentContextBeforeInput ?? ""
@@ -3243,9 +3287,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             equalTo: self.view.widthAnchor,
             multiplier: presentation.isCompact ? normalized.scale : 1
         )
+        let extraSearch = searchExtraHeight(for: presentedConfig, presentation: presentation)
         keyboardHeightConstraint = container.heightAnchor.constraint(
             equalToConstant: presentedConfig.effectiveKeyboardHeightDp + presentedConfig.candidateBarHeightDp
-                + keyboardView.emojiSearchExtraHeight + (keyboardCloudInset?.constant ?? 0)
+                + extraSearch + (keyboardCloudInset?.constant ?? 0)
         )
         keyboardLeadingConstraint = container.leadingAnchor.constraint(
             equalTo: self.view.leadingAnchor
@@ -3257,7 +3302,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         heightConstraint = self.view.heightAnchor.constraint(
             equalToConstant: presentedConfig.effectiveKeyboardHeightDp
                 + presentedConfig.candidateBarHeightDp
-                + keyboardView.emojiSearchExtraHeight
+                + extraSearch
                 + (keyboardCloudInset?.constant ?? 0)
                 + (presentation.isCompact ? margin * 2 : 0)
         )
@@ -3384,6 +3429,30 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard idiom == .pad || (idiom == .phone && !isLandscape) else { return config }
         let bounds = view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
         return config.fittedToDefaultHeight(screenHeight: bounds.height, wide: isWideTabletKeyboard)
+    }
+
+    private func searchExtraHeight(
+        for presentedConfig: KeyTaoIOSImeConfig,
+        presentation: KeyTaoIOSKeyboardLayoutPresentation
+    ) -> CGFloat {
+        guard let keyboardView, keyboardView.isEmojiSearching else { return 0 }
+        let wanted = keyboardView.emojiSearchExtraHeight
+        guard wanted > 0 else { return 0 }
+        let baseTotal = presentedConfig.effectiveKeyboardHeightDp + presentedConfig.candidateBarHeightDp
+        let isCompactLandscape = presentation.mode == .full
+            && traitCollection.userInterfaceIdiom == .phone
+            && traitCollection.verticalSizeClass == .compact
+            && currentInterfaceIsLandscape()
+        if isCompactLandscape {
+            let screenH = (view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds).height
+            let maxTotal = screenH > 0 ? screenH * 0.55 : baseTotal
+            return max(0, min(wanted, maxTotal - baseTotal))
+        }
+        if presentation.isCompact {
+            return 0
+        }
+        let maxAllowedTotal = 420 + presentedConfig.candidateBarHeightDp
+        return max(0, min(wanted, maxAllowedTotal - baseTotal))
     }
 
     private func presentedKeyboardConfig(
