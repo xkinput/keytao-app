@@ -470,8 +470,7 @@ class _MineCard extends StatelessWidget {
             ),
           ],
         ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
+        Wrap(
           children: [
             Text(
               '${item.kind == MarketKindDto.theme ? '主题' : '键盘'} ·\u00A0',
