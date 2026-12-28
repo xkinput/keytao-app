@@ -756,55 +756,59 @@ fn emit_update(
 }
 
 struct RepeatGuard {
-    key: Option<String>,
-    count: usize,
-    has_other_speech: bool,
+    last_sparse_key: Option<String>,
 }
 
 impl RepeatGuard {
     fn new() -> Self {
         Self {
-            key: None,
-            count: 0,
-            has_other_speech: false,
+            last_sparse_key: None,
         }
     }
 
     /// Applies a finalized segment to `fixed` and `confirmed_heard`.
-    /// Suppresses repeated identical single short words coming from long sparse non-speech
-    /// pieces (e.g. "The. The. The." over 60 s music) without dropping real speech.
+    /// `fixed` only ever grows: if a doubtful single short word from a long sparse piece
+    /// repeats identically, omit the repetition and keep the first.
     fn apply(&mut self, seg: SegmentDecode, fixed: &mut String, confirmed_heard: &mut bool) {
         if seg.text.is_empty() {
             return;
         }
-        if let Some(key) = seg.sparse_single_word
-            && !self.has_other_speech
-        {
-            if self.key.as_deref() == Some(key.as_str()) {
-                self.count += 1;
-                // Repeated identical sparse single word across >= 2 long pieces -> no speech.
-                fixed.clear();
-                *confirmed_heard = false;
-                return;
-            } else if self.key.is_none() {
-                self.key = Some(key);
-                self.count = 1;
-                *confirmed_heard = true;
-                *fixed = join_segments(fixed, &seg.text);
+        if let Some(key) = seg.sparse_single_word {
+            if self.last_sparse_key.as_deref() == Some(key.as_str()) {
                 return;
             }
+            self.last_sparse_key = Some(key);
+        } else {
+            self.last_sparse_key = None;
         }
-        self.has_other_speech = true;
-        self.key = None;
-        self.count = 0;
         *confirmed_heard = true;
         *fixed = join_segments(fixed, &seg.text);
+    }
+}
+
+/// Minimum character drop for a true-prefix `open` shrink to wait one update before displaying.
+const OPEN_PREFIX_SHRINK_MIN_CHARS: usize = 6;
+
+fn apply_open_hypothesis(open_text: &mut String, pending_shrink: &mut bool, calm: String) {
+    if calm.is_empty() {
+        return;
+    }
+    let is_prefix_drop = !open_text.is_empty()
+        && open_text.starts_with(&calm)
+        && open_text.chars().count().saturating_sub(calm.chars().count())
+            >= OPEN_PREFIX_SHRINK_MIN_CHARS;
+    if is_prefix_drop && !*pending_shrink {
+        *pending_shrink = true;
+    } else {
+        *open_text = calm;
+        *pending_shrink = false;
     }
 }
 
 struct WorkerTextState<'a> {
     fixed: &'a mut String,
     open_text: &'a mut String,
+    pending_open_shrink: &'a mut bool,
     confirmed_heard: &'a mut bool,
     repeat_guard: &'a mut RepeatGuard,
     tracker: &'a mut SpeechTracker,
@@ -862,6 +866,7 @@ fn process_cuts(
         ws.repeat_guard
             .apply(seg, ws.fixed, ws.confirmed_heard);
         ws.open_text.clear();
+        *ws.pending_open_shrink = false;
         ws.tracker.samples_since_emit = 0;
         if !emit_update(
             ws.shared,
@@ -891,6 +896,7 @@ fn worker_loop(
     let mut tracker = SpeechTracker::new();
     let mut fixed = String::new();
     let mut open_text = String::new();
+    let mut pending_open_shrink = false;
     let mut confirmed_heard = false;
     let mut repeat_guard = RepeatGuard::new();
     let mut pending_cuts: Vec<CutSegment> = Vec::new();
@@ -936,6 +942,7 @@ fn worker_loop(
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
+                    pending_open_shrink: &mut pending_open_shrink,
                     confirmed_heard: &mut confirmed_heard,
                     repeat_guard: &mut repeat_guard,
                     tracker: &mut tracker,
@@ -996,6 +1003,7 @@ fn worker_loop(
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
+                    pending_open_shrink: &mut pending_open_shrink,
                     confirmed_heard: &mut confirmed_heard,
                     repeat_guard: &mut repeat_guard,
                     tracker: &mut tracker,
@@ -1075,7 +1083,7 @@ fn worker_loop(
                     let calm = calm_open_text(&raw_text);
                     if !calm.is_empty() {
                         confirmed_heard = true;
-                        open_text = calm;
+                        apply_open_hypothesis(&mut open_text, &mut pending_open_shrink, calm);
                     }
                     tracker.samples_since_emit = 0;
                     emitted = true;
@@ -1488,5 +1496,136 @@ mod tests {
             dt >= Duration::from_millis(180) && dt < Duration::from_millis(500),
             "cancel must wait at most ~200 ms for a blocked callback, took {dt:?}"
         );
+    }
+
+    #[test]
+    fn repeat_guard_never_shrinks_fixed_and_omits_doubtful_repetitions() {
+        // Exact check4 case: "Right." repeated 3 times with 6 s noise gaps (sparse doubtful word).
+        // `fixed` must only ever grow, never clear to empty, keep the first, and omit repetitions.
+        let mut guard = RepeatGuard::new();
+        let mut fixed = String::new();
+        let mut heard = false;
+        let seg = || SegmentDecode {
+            text: "Right.".into(),
+            sparse_single_word: Some("right".into()),
+        };
+
+        guard.apply(seg(), &mut fixed, &mut heard);
+        assert_eq!(fixed, "Right.");
+        assert!(heard);
+
+        guard.apply(seg(), &mut fixed, &mut heard);
+        assert_eq!(fixed, "Right.", "fixed must not shrink and doubtful repeat must be omitted");
+        assert!(heard, "heard must never revert to false");
+
+        guard.apply(seg(), &mut fixed, &mut heard);
+        assert_eq!(fixed, "Right.");
+        assert!(heard);
+
+        // Fails if RepeatGuard is switched off: repeated doubtful "The." across empty cuts
+        // must stay at a single "The." instead of accumulating "The. The. The.".
+        let mut guard2 = RepeatGuard::new();
+        let mut fixed2 = String::new();
+        let mut heard2 = false;
+        for seg in [
+            SegmentDecode {
+                text: "The.".into(),
+                sparse_single_word: Some("the".into()),
+            },
+            SegmentDecode::default(),
+            SegmentDecode {
+                text: "The.".into(),
+                sparse_single_word: Some("the".into()),
+            },
+            SegmentDecode {
+                text: "The.".into(),
+                sparse_single_word: Some("the".into()),
+            },
+        ] {
+            let prev = fixed2.clone();
+            guard2.apply(seg, &mut fixed2, &mut heard2);
+            assert!(fixed2.starts_with(&prev), "fixed must only grow: {prev:?} -> {fixed2:?}");
+        }
+        assert_eq!(fixed2, "The.");
+        assert!(heard2);
+
+        // Different doubtful sparse words both appear; non-doubtful repetitions all appear.
+        let mut guard3 = RepeatGuard::new();
+        let mut fixed3 = String::new();
+        let mut heard3 = false;
+        guard3.apply(
+            SegmentDecode {
+                text: "Right.".into(),
+                sparse_single_word: Some("right".into()),
+            },
+            &mut fixed3,
+            &mut heard3,
+        );
+        guard3.apply(
+            SegmentDecode {
+                text: "Sure.".into(),
+                sparse_single_word: Some("sure".into()),
+            },
+            &mut fixed3,
+            &mut heard3,
+        );
+        assert_eq!(fixed3, "Right. Sure.");
+
+        for _ in 0..2 {
+            guard3.apply(
+                SegmentDecode {
+                    text: "Yes.".into(),
+                    sparse_single_word: None,
+                },
+                &mut fixed3,
+                &mut heard3,
+            );
+        }
+        assert_eq!(fixed3, "Right. Sure. Yes. Yes.");
+    }
+
+    #[test]
+    fn open_hypothesis_holds_one_update_on_large_prefix_drop_only() {
+        let mut open = String::new();
+        let mut pending = false;
+
+        // Exact check4 26 -> 16 char language-change prefix flicker: wait 1 update, recover cleanly.
+        let full_26 = "呢几个字都表达唔到，我想讲嘅意思，开放时间早上九点至";
+        let short_16 = "呢几个字都表达唔到，我想讲嘅意思";
+        let recovered_28 = "呢几个字都表达唔到，我想讲嘅意思，开放时间早上九点至下午";
+
+        apply_open_hypothesis(&mut open, &mut pending, full_26.into());
+        assert_eq!(open, full_26);
+        assert!(!pending);
+
+        apply_open_hypothesis(&mut open, &mut pending, short_16.into());
+        assert_eq!(open, full_26, "single-update >=6-char prefix drop must be held");
+        assert!(pending);
+
+        apply_open_hypothesis(&mut open, &mut pending, recovered_28.into());
+        assert_eq!(open, recovered_28, "recovery must display immediately");
+        assert!(!pending);
+
+        // Sustained prefix drop: second consecutive drop is accepted after waiting one update.
+        apply_open_hypothesis(&mut open, &mut pending, short_16.into());
+        assert_eq!(open, recovered_28);
+        assert!(pending);
+        apply_open_hypothesis(&mut open, &mut pending, short_16.into());
+        assert_eq!(open, short_16, "second update confirms the shorter prefix");
+        assert!(!pending);
+
+        // Small prefix drop (< 6 chars) and non-prefix rewrite display with zero delay.
+        let base = "开饭时间早上九点至下午";
+        apply_open_hypothesis(&mut open, &mut pending, base.into());
+        assert_eq!(open, base);
+        let drop_5 = "开饭时间早上"; // 11 -> 6 (5 chars shorter)
+        apply_open_hypothesis(&mut open, &mut pending, drop_5.into());
+        assert_eq!(open, drop_5, "<6-char prefix drop must not wait");
+        assert!(!pending);
+
+        let rewrite = "好"; // not a prefix of drop_5
+        apply_open_hypothesis(&mut open, &mut pending, rewrite.into());
+        assert_eq!(open, rewrite, "non-prefix replacement must not wait");
+        assert!(!pending);
     }
 }

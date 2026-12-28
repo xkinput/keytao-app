@@ -443,6 +443,20 @@ const MIN_CONTENT_PROB_DENSE: f32 = 0.36;
 /// on a single very short syllable (e.g. Cantonese "好。" at p1 = 0.948..0.996 vs non-speech <= 0.915).
 const FIRST_PASS_HIGH_CONF_FALLBACK: f32 = 0.94;
 
+/// Returns true when an already-accepted Pass 1 should be kept after Pass 2 is rejected:
+/// - Pass 2 came back empty (e.g. crop clipped a boundary word),
+/// - Pass 1 already had multiple content tokens (e.g. two short words spanning an inner pause
+///   that stays sparse in Pass 2; single-token music hallucinations have `written_tokens == 1`), or
+/// - Pass 1 was unmistakably high-confidence (`>= 0.94`, above all single-token non-speech <= 0.915).
+pub(crate) fn should_keep_accepted_pass1(
+    pass1_stats: &ContentDecodeStats,
+    pass2_text: &str,
+) -> bool {
+    pass2_text.is_empty()
+        || pass1_stats.written_tokens >= 2
+        || pass1_stats.mean_token_prob >= FIRST_PASS_HIGH_CONF_FALLBACK
+}
+
 /// Decoded single-segment result carrying metadata used for cross-piece repetition filtering.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SegmentDecode {
@@ -896,12 +910,10 @@ impl Recognizer {
                     sparse_single_word: key,
                 });
             }
-            // Keep Pass 1 if Pass 2 came back empty and Pass 1 passed the rule, or if Pass 1 was
-            // unmistakably high-confidence (>= 0.94, above all non-speech <= 0.915) and tight
-            // cropping caused a short-syllable language flip (e.g. Cantonese "好。").
-            if p1_accepted
-                && (text2.is_empty() || stats1.mean_token_prob >= FIRST_PASS_HIGH_CONF_FALLBACK)
-            {
+            // Keep an accepted Pass 1 when Pass 2 fails due to an empty crop, multi-token inner
+            // pause, or high-confidence single-syllable language flip, while still allowing Pass 2
+            // to reject single-token (< 0.94) music/hum hallucinations.
+            if p1_accepted && should_keep_accepted_pass1(&stats1, &text2) {
                 let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
                 return Ok(SegmentDecode {
                     text: text1,
@@ -1190,6 +1202,43 @@ mod tests {
         p2_high.mean_token_prob = 0.95;
         assert!(sparse_single_word_key("好。", SAMPLE_RATE * 15, &sparse, &p2_high).is_none());
         assert!(sparse_single_word_key("The.", SAMPLE_RATE * 2, &sparse, &p2_low).is_none());
+
+        // Accepted Pass 1 fallback rules:
+        // - Multi-token accepted Pass 1 (e.g. two words separated by 3 s pause) is kept.
+        let multi_p1 = ContentDecodeStats {
+            total_audio_frames: 95,
+            blank_frames: 92,
+            written_tokens: 3,
+            mean_token_prob: 0.821,
+            first_content_frame: Some(15),
+            last_content_frame: Some(74),
+            lang_id: 24884,
+            nospeech_prob: 0.001,
+        };
+        assert!(
+            should_keep_accepted_pass1(&multi_p1, "明白。"),
+            "multi-token accepted Pass 1 must be kept when Pass 2 is rejected"
+        );
+        // - Single-token Pass 1 below 0.94 with non-empty Pass 2 stays rejected (plucked music).
+        let music_p1 = ContentDecodeStats {
+            total_audio_frames: 83,
+            blank_frames: 82,
+            written_tokens: 1,
+            mean_token_prob: 0.915,
+            first_content_frame: Some(40),
+            last_content_frame: Some(40),
+            lang_id: 24885,
+            nospeech_prob: 0.016,
+        };
+        assert!(
+            !should_keep_accepted_pass1(&music_p1, "The."),
+            "single-token < 0.94 music hallucination must not bypass Pass 2 rejection"
+        );
+        // - Empty Pass 2 or >= 0.94 Pass 1 keeps Pass 1.
+        assert!(should_keep_accepted_pass1(&music_p1, ""));
+        let mut high_p1 = music_p1;
+        high_p1.mean_token_prob = 0.95;
+        assert!(should_keep_accepted_pass1(&high_p1, "系。"));
     }
 
     #[test]

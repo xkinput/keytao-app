@@ -2248,4 +2248,38 @@ fn model_short_answers_after_room_noise_and_music_hum_rejection() {
         assert_eq!(t_se, "", "{label}: Session must stay empty, got {t_se:?}");
         assert!(!heard_any.load(Ordering::Relaxed), "{label}: heard must remain false");
     }
+
+    // 4. Repeated short word separated by 6 s of -50 dBFS noise must keep `fixed` strictly
+    //    monotonic across all updates and never finish empty.
+    {
+        let word = short_cuts[1].1; // zh_zaoshang
+        let gap = 6 * SAMPLE_RATE;
+        let total = gap + word.len() + gap + word.len() + gap + word.len() + SAMPLE_RATE;
+        let mut clip = make_white(total, 0.00316, 0x4242_0001);
+        let mut off = gap;
+        for _ in 0..3 {
+            for (i, &s) in word.iter().enumerate() {
+                clip[off + i] = clip[off + i].saturating_add(s);
+            }
+            off += word.len() + gap;
+        }
+        let prev = Arc::new(Mutex::new((String::new(), false, 0usize)));
+        let pc = Arc::clone(&prev);
+        let mut sess = Session::with_callback(rec, move |u| {
+            let mut st = pc.lock().unwrap();
+            if !u.fixed.starts_with(&st.0) || (st.1 && !u.heard) {
+                st.2 += 1;
+            }
+            st.0 = u.fixed;
+            st.1 = u.heard;
+        });
+        for chunk in clip.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let final_text = sess.finish().unwrap();
+        let _rec = sess.into_recognizer();
+        let violations = prev.lock().unwrap().2;
+        assert_eq!(violations, 0, "fixed/heard must be strictly monotonic across repeated words");
+        assert!(!final_text.is_empty(), "repeated spoken word must never end empty");
+    }
 }
