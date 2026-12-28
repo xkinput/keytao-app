@@ -117,7 +117,7 @@ pub(super) fn open_installer(
     }
     result.map_err(|error| {
         if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-            "已取消 Windows 安装授权".into()
+            keytao_core::runtime_log::WINDOWS_INSTALL_AUTH_CANCELLED.into()
         } else {
             format!("无法启动 KeyTao 安装程序：{error}")
         }

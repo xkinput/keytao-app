@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub const DOWNLOAD_CANCELLED: &str = "下载已取消";
+pub use keytao_core::runtime_log::DOWNLOAD_CANCELLED;
 const STALE_SCRATCH_AGE: Duration = Duration::from_secs(10 * 60);
 const STALE_SCRATCH_DIR_PREFIXES: &[&str] = &[
     ".tmp",

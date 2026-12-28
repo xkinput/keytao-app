@@ -81,7 +81,7 @@ pub(super) fn can_install() -> bool {
 fn format_osascript_error(stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.contains("(-128)") || trimmed.contains("User canceled") {
-        return "已取消 macOS 安装授权".into();
+        return keytao_core::runtime_log::MACOS_INSTALL_AUTH_CANCELLED.into();
     }
     let cleaned = trimmed
         .split_once("execution error:")
