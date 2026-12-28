@@ -460,7 +460,7 @@ impl Session {
 
     fn start_internal(
         recognizer: Recognizer,
-        mut callback: Option<Box<dyn FnMut(Update) + Send + 'static>>,
+        callback: Option<Box<dyn FnMut(Update) + Send + 'static>>,
     ) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedState {
@@ -488,7 +488,10 @@ impl Session {
         let worker = thread::Builder::new()
             .name("keytao-speech-session".into())
             .spawn(move || {
-                worker_loop(recognizer, shared_w, cancel_w, live_w, &mut callback);
+                let _exit_guard = WorkerExitGuard {
+                    shared: Arc::clone(&shared_w),
+                };
+                worker_loop(recognizer, shared_w, cancel_w, live_w, callback);
             })
             .expect("failed to spawn keytao-speech worker thread");
 
@@ -666,6 +669,20 @@ impl Drop for Session {
     }
 }
 
+struct WorkerExitGuard {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.incoming = Vec::new();
+        st.worker_done = true;
+        cv.notify_all();
+    }
+}
+
 struct CallbackGuard<'a> {
     shared: &'a (Mutex<SharedState>, Condvar),
 }
@@ -764,7 +781,7 @@ fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     cancel_flag: Arc<AtomicBool>,
     live_abort: Arc<AtomicBool>,
-    callback: &mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
+    mut callback: Option<Box<dyn FnMut(Update) + Send + 'static>>,
 ) {
     let mut tracker = SpeechTracker::new();
     let mut fixed = String::new();
@@ -816,7 +833,7 @@ fn worker_loop(
                     confirmed_heard: &mut confirmed_heard,
                     tracker: &mut tracker,
                     shared: &shared,
-                    callback,
+                    callback: &mut callback,
                 };
                 if let Err(e) = process_cuts(
                     &mut recognizer,
@@ -832,7 +849,7 @@ fn worker_loop(
                 if !emit_update(
                     &shared,
                     &cancel_flag,
-                    callback,
+                    &mut callback,
                     Update {
                         fixed: fixed.clone(),
                         open: open_text.clone(),
@@ -875,7 +892,7 @@ fn worker_loop(
                     confirmed_heard: &mut confirmed_heard,
                     tracker: &mut tracker,
                     shared: &shared,
-                    callback,
+                    callback: &mut callback,
                 };
                 if let Err(e) = process_cuts(
                     &mut recognizer,
@@ -903,7 +920,7 @@ fn worker_loop(
             let _ = emit_update(
                 &shared,
                 &cancel_flag,
-                callback,
+                &mut callback,
                 Update {
                     fixed: fixed.clone(),
                     open: String::new(),
@@ -948,7 +965,7 @@ fn worker_loop(
                     if !emit_update(
                         &shared,
                         &cancel_flag,
-                        callback,
+                        &mut callback,
                         Update {
                             fixed: fixed.clone(),
                             open: open_text.clone(),
@@ -977,7 +994,7 @@ fn worker_loop(
             if !emit_update(
                 &shared,
                 &cancel_flag,
-                callback,
+                &mut callback,
                 Update {
                     fixed: fixed.clone(),
                     open: open_text.clone(),
@@ -991,10 +1008,12 @@ fn worker_loop(
         }
     };
 
-    // Release all session-local audio buffers before exiting so memory returns to the allocator.
+    // Release all session-local audio buffers and drop the callback (invoking any C user_data
+    // release hook after the last callback has returned) before marking the worker done.
     drop(tracker);
     drop(pending_cuts);
     drop(local_in);
+    drop(callback);
 
     let (lock, cv) = &*shared;
     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());

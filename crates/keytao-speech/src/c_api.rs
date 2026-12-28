@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::engine::simd_variant;
 use crate::gguf::check_model;
@@ -27,6 +28,77 @@ pub struct KeytaoSpeechUpdate {
 /// Callback type invoked from the session's worker thread.
 pub type KeytaoSpeechUpdateCallback =
     Option<unsafe extern "C" fn(update: *const KeytaoSpeechUpdate, user_data: *mut c_void)>;
+
+/// Optional release callback invoked once per successful `keytao_speech_session_start`
+/// after the last update callback has returned.
+pub type KeytaoSpeechReleaseCallback = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
+
+struct ReleaseInner {
+    started: bool,
+    worker_done: bool,
+    released: bool,
+    user_data: usize,
+    release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl ReleaseInner {
+    fn take_if_ready(&mut self) -> Option<(usize, unsafe extern "C" fn(*mut c_void))> {
+        if self.started && self.worker_done && !self.released {
+            self.released = true;
+            self.release.map(|rel| (self.user_data, rel))
+        } else {
+            None
+        }
+    }
+}
+
+struct ReleaseSlot(Arc<Mutex<ReleaseInner>>);
+
+impl ReleaseSlot {
+    fn new(user_data: *mut c_void, release: KeytaoSpeechReleaseCallback) -> Self {
+        Self(Arc::new(Mutex::new(ReleaseInner {
+            started: false,
+            worker_done: false,
+            released: false,
+            user_data: user_data as usize,
+            release,
+        })))
+    }
+
+    fn worker_guard(&self) -> WorkerReleaseGuard {
+        WorkerReleaseGuard(Arc::clone(&self.0))
+    }
+
+    fn mark_started(&self) {
+        let to_call = {
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.started = true;
+            st.take_if_ready()
+        };
+        if let Some((ud, rel)) = to_call {
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                rel(ud as *mut c_void);
+            }));
+        }
+    }
+}
+
+struct WorkerReleaseGuard(Arc<Mutex<ReleaseInner>>);
+
+impl Drop for WorkerReleaseGuard {
+    fn drop(&mut self) {
+        let to_call = {
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.worker_done = true;
+            st.take_if_ready()
+        };
+        if let Some((ud, rel)) = to_call {
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                rel(ud as *mut c_void);
+            }));
+        }
+    }
+}
 
 fn id_to_ptr(id: usize) -> *mut KeytaoSpeechRecognizer {
     std::ptr::without_provenance_mut(id)
@@ -193,13 +265,19 @@ pub unsafe extern "C" fn keytao_speech_transcribe(
 /// Starts a streaming dictation session on `handle`. Returns 0 on success, non-zero on error.
 ///
 /// # Safety
-/// `user_data` must remain valid until `keytao_speech_session_finish`, `keytao_speech_cancel`,
-/// or `keytao_speech_close` returns.
+/// - Without `release` (`None`), `user_data` must live forever (a callback waiting on a caller
+///   lock can still run after `keytao_speech_cancel` or `keytao_speech_close` returns at 200 ms).
+/// - With `release` (`Some(rel)`), `user_data` must remain valid until `rel(user_data)` is
+///   called. `rel` is invoked exactly once per successful start (`0` return), after the last
+///   update callback has returned and never while a callback is running, on whichever thread
+///   finishes last (close, cancel, finish, drop of the recognizer, replaced session, or worker
+///   panic). A failed start never invokes `rel`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn keytao_speech_session_start(
     handle: *mut KeytaoSpeechRecognizer,
     callback: KeytaoSpeechUpdateCallback,
     user_data: *mut c_void,
+    release: KeytaoSpeechReleaseCallback,
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> i32 {
@@ -210,26 +288,47 @@ pub unsafe extern "C" fn keytao_speech_session_start(
             return -1;
         }
         let ud = user_data as usize;
+        let slot = release.map(|_| ReleaseSlot::new(user_data, release));
         let res = match callback {
-            Some(cb) => handles::start(
-                id,
-                Some(move |u: Update| {
-                    let c_fixed = CString::new(u.fixed.replace('\0', "")).unwrap_or_default();
-                    let c_open = CString::new(u.open.replace('\0', "")).unwrap_or_default();
-                    let raw = KeytaoSpeechUpdate {
-                        fixed: c_fixed.as_ptr(),
-                        open: c_open.as_ptr(),
-                        level: u.level,
-                        heard: u.heard,
-                        silence_ms: u.silence_ms,
-                    };
-                    unsafe { cb(&raw, ud as *mut c_void) };
-                }),
-            ),
-            None => handles::start::<fn(Update)>(id, None),
+            Some(cb) => {
+                let guard = slot.as_ref().map(ReleaseSlot::worker_guard);
+                handles::start(
+                    id,
+                    Some(move |u: Update| {
+                        let _keep = &guard;
+                        let c_fixed = CString::new(u.fixed.replace('\0', "")).unwrap_or_default();
+                        let c_open = CString::new(u.open.replace('\0', "")).unwrap_or_default();
+                        let raw = KeytaoSpeechUpdate {
+                            fixed: c_fixed.as_ptr(),
+                            open: c_open.as_ptr(),
+                            level: u.level,
+                            heard: u.heard,
+                            silence_ms: u.silence_ms,
+                        };
+                        unsafe { cb(&raw, ud as *mut c_void) };
+                    }),
+                )
+            }
+            None => match slot.as_ref() {
+                Some(s) => {
+                    let guard = s.worker_guard();
+                    handles::start(
+                        id,
+                        Some(move |_u: Update| {
+                            let _keep = &guard;
+                        }),
+                    )
+                }
+                None => handles::start::<fn(Update)>(id, None),
+            },
         };
         match res {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(s) = slot {
+                    s.mark_started();
+                }
+                0
+            }
             Err(e) => {
                 write_err(err_buf, err_cap, &e.to_string());
                 -1
@@ -352,7 +451,35 @@ mod tests {
         unsafe {
             assert!(keytao_speech_transcribe(std::ptr::null_mut(), std::ptr::null(), 0, err.as_mut_ptr(), err.len()).is_null());
             assert!(keytao_speech_transcribe(fake, std::ptr::null(), 0, err.as_mut_ptr(), err.len()).is_null());
-            assert_eq!(keytao_speech_session_start(fake, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()), -1);
+            let mut rel_calls = 0usize;
+            unsafe extern "C" fn count_rel(ud: *mut c_void) {
+                unsafe {
+                    *(ud as *mut usize) += 1;
+                }
+            }
+            assert_eq!(
+                keytao_speech_session_start(
+                    fake,
+                    None,
+                    (&mut rel_calls as *mut usize).cast(),
+                    Some(count_rel),
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                -1
+            );
+            assert_eq!(
+                keytao_speech_session_start(
+                    std::ptr::null_mut(),
+                    None,
+                    (&mut rel_calls as *mut usize).cast(),
+                    Some(count_rel),
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                -1
+            );
+            assert_eq!(rel_calls, 0, "failed start must never invoke release");
             assert!(keytao_speech_session_finish(fake, err.as_mut_ptr(), err.len()).is_null());
             keytao_speech_session_push(fake, std::ptr::null(), 0);
             keytao_speech_cancel(fake);
@@ -360,5 +487,49 @@ mod tests {
             keytao_speech_close(std::ptr::null_mut());
             assert!(!CStr::from_ptr(keytao_speech_simd_variant()).to_str().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn release_slot_invokes_exactly_once_on_whichever_thread_is_last_and_never_on_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn inc_atomic(ud: *mut c_void) {
+            let c = unsafe { &*(ud as *const AtomicUsize) };
+            c.fetch_add(1, Ordering::AcqRel);
+        }
+
+        // 1. Failed start: worker guard dropped without mark_started -> 0 calls.
+        let c1 = AtomicUsize::new(0);
+        {
+            let slot = ReleaseSlot::new((&c1 as *const AtomicUsize) as *mut c_void, Some(inc_atomic));
+            let guard = slot.worker_guard();
+            drop(guard);
+        }
+        assert_eq!(c1.load(Ordering::Acquire), 0);
+
+        // 2. Normal order: mark_started then worker drops (including via panic unwind) -> 1 call.
+        let c2 = AtomicUsize::new(0);
+        {
+            let slot = ReleaseSlot::new((&c2 as *const AtomicUsize) as *mut c_void, Some(inc_atomic));
+            let guard = slot.worker_guard();
+            slot.mark_started();
+            assert_eq!(c2.load(Ordering::Acquire), 0);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _g = guard;
+                panic!("simulated worker panic");
+            }));
+        }
+        assert_eq!(c2.load(Ordering::Acquire), 1);
+
+        // 3. Reverse order: worker finishes before mark_started runs -> 1 call on caller thread.
+        let c3 = AtomicUsize::new(0);
+        {
+            let slot = ReleaseSlot::new((&c3 as *const AtomicUsize) as *mut c_void, Some(inc_atomic));
+            let guard = slot.worker_guard();
+            drop(guard);
+            assert_eq!(c3.load(Ordering::Acquire), 0);
+            slot.mark_started();
+        }
+        assert_eq!(c3.load(Ordering::Acquire), 1);
     }
 }

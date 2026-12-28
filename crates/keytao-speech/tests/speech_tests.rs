@@ -271,6 +271,7 @@ fn c_api_unknown_handles_and_utf8_error_truncation() {
                 fake,
                 None,
                 std::ptr::null_mut(),
+                None,
                 err.as_mut_ptr(),
                 err.len()
             ),
@@ -1189,7 +1190,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
         assert!(!h.is_null());
         assert_eq!(
-            keytao_speech_session_start(h, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            keytao_speech_session_start(h, None, std::ptr::null_mut(), None, err.as_mut_ptr(), err.len()),
             0
         );
         let mut long_clip = Vec::with_capacity(SAMPLE_RATE * 20);
@@ -1224,7 +1225,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
         assert!(!h.is_null());
         assert_eq!(
-            keytao_speech_session_start(h, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            keytao_speech_session_start(h, None, std::ptr::null_mut(), None, err.as_mut_ptr(), err.len()),
             0
         );
         let mut long_clip = Vec::with_capacity(SAMPLE_RATE * 20);
@@ -1282,7 +1283,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
                 unsafe { CStr::from_ptr(e.as_ptr()) }.to_string_lossy().into_owned();
             e.fill(0);
             let r_st = unsafe {
-                keytao_speech_session_start(h, None, std::ptr::null_mut(), e.as_mut_ptr(), e.len())
+                keytao_speech_session_start(h, None, std::ptr::null_mut(), None, e.as_mut_ptr(), e.len())
             };
             st.start_errored.store(r_st != 0, Ordering::Release);
             *st.start_err.lock().unwrap() =
@@ -1326,7 +1327,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         });
         let ud = (&*cb_state as *const CbState) as *mut c_void;
         assert_eq!(
-            keytao_speech_session_start(h, Some(reentrant_cb), ud, err.as_mut_ptr(), err.len()),
+            keytao_speech_session_start(h, Some(reentrant_cb), ud, None, err.as_mut_ptr(), err.len()),
             0
         );
         let silence = vec![0i16; SAMPLE_RATE];
@@ -1386,7 +1387,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         });
         let ud = (&*cb_state as *const CbState) as *mut c_void;
         assert_eq!(
-            keytao_speech_session_start(h, Some(reentrant_cb), ud, err.as_mut_ptr(), err.len()),
+            keytao_speech_session_start(h, Some(reentrant_cb), ud, None, err.as_mut_ptr(), err.len()),
             0
         );
         let silence = vec![0i16; SAMPLE_RATE];
@@ -1419,7 +1420,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         });
         let ud = (&*cb_state as *const CbState) as *mut c_void;
         assert_eq!(
-            keytao_speech_session_start(h, Some(reentrant_cb), ud, err.as_mut_ptr(), err.len()),
+            keytao_speech_session_start(h, Some(reentrant_cb), ud, None, err.as_mut_ptr(), err.len()),
             0
         );
         let silence = vec![0i16; SAMPLE_RATE * 2];
@@ -1431,7 +1432,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         }
         // While callback is sleeping then calling push(), replace session via start().
         assert_eq!(
-            keytao_speech_session_start(h, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            keytao_speech_session_start(h, None, std::ptr::null_mut(), None, err.as_mut_ptr(), err.len()),
             0
         );
         keytao_speech_close(h);
@@ -1463,7 +1464,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
             });
             let ud = (&*st as *const UiLockState) as *mut c_void;
             assert_eq!(
-                keytao_speech_session_start(h, Some(ui_lock_cb), ud, err.as_mut_ptr(), err.len()),
+                keytao_speech_session_start(h, Some(ui_lock_cb), ud, None, err.as_mut_ptr(), err.len()),
                 0
             );
 
@@ -1507,6 +1508,156 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
                 keytao_speech_close(h);
             }
         }
+    }
+
+    // 6. user_data release callback lifecycle across finish, cancel, close, replaced session,
+    //    null callback, failed start, UI-lock 200 ms timeout, and worker panic.
+    use std::sync::atomic::AtomicUsize;
+
+    struct RelCtx {
+        ui_lock: Mutex<u64>,
+        entered: AtomicBool,
+        in_cb: AtomicBool,
+        overlap_detected: AtomicBool,
+        cb_calls: AtomicUsize,
+        rel_calls: Arc<AtomicUsize>,
+        rel_while_in_cb: Arc<AtomicBool>,
+        block_on_ui_lock: bool,
+    }
+    unsafe extern "C" fn rel_update_cb(_u: *const KeytaoSpeechUpdate, ud: *mut c_void) {
+        let ctx = unsafe { &*(ud as *const RelCtx) };
+        ctx.in_cb.store(true, Ordering::Release);
+        ctx.entered.store(true, Ordering::Release);
+        ctx.cb_calls.fetch_add(1, Ordering::AcqRel);
+        if ctx.block_on_ui_lock {
+            let _g = ctx.ui_lock.lock().unwrap();
+        }
+        ctx.in_cb.store(false, Ordering::Release);
+    }
+    unsafe extern "C" fn rel_free_cb(ud: *mut c_void) {
+        let ctx = unsafe { Box::from_raw(ud as *mut RelCtx) };
+        if ctx.in_cb.load(Ordering::Acquire) {
+            ctx.rel_while_in_cb.store(true, Ordering::Release);
+            ctx.overlap_detected.store(true, Ordering::Release);
+        }
+        ctx.rel_calls.fetch_add(1, Ordering::AcqRel);
+        // Box<RelCtx> is freed here.
+    }
+
+    let make_ctx = |block_on_ui_lock: bool| -> (*mut c_void, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let rel_calls = Arc::new(AtomicUsize::new(0));
+        let rel_while_in_cb = Arc::new(AtomicBool::new(false));
+        let b = Box::new(RelCtx {
+            ui_lock: Mutex::new(0),
+            entered: AtomicBool::new(false),
+            in_cb: AtomicBool::new(false),
+            overlap_detected: AtomicBool::new(false),
+            cb_calls: AtomicUsize::new(0),
+            rel_calls: Arc::clone(&rel_calls),
+            rel_while_in_cb: Arc::clone(&rel_while_in_cb),
+            block_on_ui_lock,
+        });
+        (Box::into_raw(b).cast(), rel_calls, rel_while_in_cb)
+    };
+
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null());
+
+        // 6a: finish calls release once
+        let (ud, rc, ov) = make_ctx(false);
+        assert_eq!(keytao_speech_session_start(h, Some(rel_update_cb), ud, Some(rel_free_cb), err.as_mut_ptr(), err.len()), 0);
+        let sil = vec![0i16; SAMPLE_RATE / 2];
+        keytao_speech_session_push(h, sil.as_ptr(), sil.len());
+        let fin = keytao_speech_session_finish(h, err.as_mut_ptr(), err.len());
+        assert!(!fin.is_null());
+        keytao_speech_string_free(fin);
+        assert_eq!(rc.load(Ordering::Acquire), 1, "finish must call release once");
+        assert!(!ov.load(Ordering::Acquire));
+
+        // 6b: callback == NULL with release != NULL calls release once
+        let (ud, rc, _) = make_ctx(false);
+        assert_eq!(keytao_speech_session_start(h, None, ud, Some(rel_free_cb), err.as_mut_ptr(), err.len()), 0);
+        let fin = keytao_speech_session_finish(h, err.as_mut_ptr(), err.len());
+        assert!(!fin.is_null());
+        keytao_speech_string_free(fin);
+        assert_eq!(rc.load(Ordering::Acquire), 1, "null callback with release must still release once");
+
+        // 6c: replaced session releases old user_data once, then cancel releases new one once
+        let (ud1, rc1, ov1) = make_ctx(false);
+        let (ud2, rc2, ov2) = make_ctx(false);
+        assert_eq!(keytao_speech_session_start(h, Some(rel_update_cb), ud1, Some(rel_free_cb), err.as_mut_ptr(), err.len()), 0);
+        assert_eq!(keytao_speech_session_start(h, Some(rel_update_cb), ud2, Some(rel_free_cb), err.as_mut_ptr(), err.len()), 0);
+        assert_eq!(rc1.load(Ordering::Acquire), 1, "replaced session must release previous user_data");
+        assert!(!ov1.load(Ordering::Acquire));
+        keytao_speech_cancel(h);
+        let w0 = Instant::now();
+        while rc2.load(Ordering::Acquire) == 0 {
+            assert!(w0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rc2.load(Ordering::Acquire), 1, "cancel must release user_data once");
+        assert!(!ov2.load(Ordering::Acquire));
+
+        // 6d: close while callback is blocked on ui_lock (200 ms timeout) does NOT release until
+        //     caller unlocks and callback returns!
+        let (ud_uaf, rc_uaf, ov_uaf) = make_ctx(true);
+        let ctx_ref = &*(ud_uaf as *const RelCtx);
+        assert_eq!(keytao_speech_session_start(h, Some(rel_update_cb), ud_uaf, Some(rel_free_cb), err.as_mut_ptr(), err.len()), 0);
+        let lock_guard = ctx_ref.ui_lock.lock().unwrap();
+        let sil2 = vec![0i16; SAMPLE_RATE * 2];
+        keytao_speech_session_push(h, sil2.as_ptr(), sil2.len());
+        let w0 = Instant::now();
+        while !ctx_ref.entered.load(Ordering::Acquire) {
+            assert!(w0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(10));
+        keytao_speech_close(h);
+        assert_eq!(rc_uaf.load(Ordering::Acquire), 0, "release must NOT fire while callback is still blocked");
+        // Unlocking lets callback finish and drop Box<RelCtx> in release.
+        drop(lock_guard);
+        let w1 = Instant::now();
+        while rc_uaf.load(Ordering::Acquire) == 0 {
+            assert!(w1.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rc_uaf.load(Ordering::Acquire), 1, "release must fire once after blocked callback returns");
+        assert!(!ov_uaf.load(Ordering::Acquire), "release must never run while callback runs");
+
+        // 6e: failed start on closed handle must NOT call release
+        let (ud_fail, rc_fail, _) = make_ctx(false);
+        assert_eq!(keytao_speech_session_start(h, Some(rel_update_cb), ud_fail, Some(rel_free_cb), err.as_mut_ptr(), err.len()), -1);
+        assert_eq!(rc_fail.load(Ordering::Acquire), 0, "failed start on closed handle must not call release");
+        drop(Box::from_raw(ud_fail as *mut RelCtx));
+
+        // 6f: worker panic (unwinding inside Session worker) drops callback guard after
+        //     CallbackGuard clears in_callback, invoking release once without hanging drop().
+        let rec_p = Recognizer::open(&model).expect("open for panic test");
+        let (ud_p, rc_p, ov_p) = make_ctx(false);
+        struct DropRel(*mut c_void);
+        unsafe impl Send for DropRel {}
+        impl Drop for DropRel {
+            fn drop(&mut self) {
+                unsafe { rel_free_cb(self.0) };
+            }
+        }
+        let drop_rel = DropRel(ud_p);
+        let sess_p = Session::with_callback(rec_p, move |_u| {
+            let _keep = &drop_rel;
+            panic!("intentional worker panic to test release drop");
+        });
+        sess_p.push(&sil);
+        let w2 = Instant::now();
+        while rc_p.load(Ordering::Acquire) == 0 {
+            assert!(w2.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rc_p.load(Ordering::Acquire), 1, "worker panic must still call release once");
+        assert!(!ov_p.load(Ordering::Acquire));
+        let t_drop = Instant::now();
+        drop(sess_p);
+        assert!(t_drop.elapsed() < Duration::from_millis(150), "drop after worker panic must not wait 200 ms");
     }
 }
 
