@@ -17,6 +17,12 @@ name: IME regressions
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
   workflow_dispatch:
+    inputs:
+      panel_pictures:
+        description: 'Only render and upload panel pictures'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -148,12 +154,30 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-librime-windows.ps1 -Arch x64
       - name: Test Windows IME
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.panel_pictures) }}
         shell: pwsh
         run: |
           . ./vendor/librime/windows-x64/env.ps1
           cargo test --locked --no-fail-fast -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -- --test-threads=1
+      - name: Render Windows panel pictures
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: pwsh
+        env:
+          KEYTAO_PANEL_SHOTS: ${{ runner.temp }}\panel-windows
+        run: |
+          . ./vendor/librime/windows-x64/env.ps1
+          New-Item -ItemType Directory -Force -Path $env:KEYTAO_PANEL_SHOTS | Out-Null
+          cargo test --locked -p keytao-windows-ime --lib panel::tests::panel_pictures -- --exact --nocapture
+      - name: Upload Windows panel pictures
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: panel-windows
+          path: ${{ runner.temp }}\panel-windows
+          if-no-files-found: error
 
   apple-policy:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.panel_pictures) }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7

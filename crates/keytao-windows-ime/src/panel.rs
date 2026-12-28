@@ -3941,4 +3941,87 @@ mod tests {
         drop(fonts);
         std::fs::remove_file(&path).expect("unmapped imported ttc removable");
     }
+
+    #[test]
+    fn panel_pictures() {
+        let Some(out_dir) = std::env::var_os("KEYTAO_PANEL_SHOTS")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        std::fs::create_dir_all(&out_dir).expect("create KEYTAO_PANEL_SHOTS directory");
+        let raw: serde_yaml::Value = serde_yaml::from_str(include_str!(
+            "../../keytao-theme/fixtures/panel_scenes.json"
+        ))
+        .expect("parse panel_scenes.json");
+        let scenes = raw.as_sequence().expect("panel_scenes.json array");
+        clear_font_cache();
+        for (scheme_name, scheme) in [
+            ("light", keytao_theme::EffectiveColorScheme::Light),
+            ("dark", keytao_theme::EffectiveColorScheme::Dark),
+        ] {
+            let base_theme =
+                keytao_theme::resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            let fonts = load_font_with_weight(
+                base_theme.font.effective_family.as_deref(),
+                base_theme.font.effective_file.as_deref(),
+                base_theme.font.effective_index,
+                base_theme.font.weight,
+            )
+            .expect("load real Windows system font");
+            let renderer = PanelRenderer::new(fonts);
+            for (orientation_name, orientation) in [
+                ("horizontal", PanelOrientation::Horizontal),
+                ("vertical", PanelOrientation::Vertical),
+            ] {
+                let mut theme = base_theme.clone();
+                theme.panel.orientation = orientation;
+                for scene in scenes {
+                    let name = scene
+                        .get("name")
+                        .and_then(serde_yaml::Value::as_str)
+                        .expect("scene name");
+                    let state: ImeState = serde_yaml::from_value(
+                        scene.get("state").expect("scene state").clone(),
+                    )
+                    .expect("deserialize ImeState");
+                    let model = super::candidate_panel_model(&state, false, &theme);
+                    let preedit_caret = model.preedit.as_ref().map(|preedit| {
+                        state
+                            .cursor
+                            .min(preedit.chars().count().saturating_sub(1))
+                    });
+                    let badge = AiPanelBadge::from_state(&state);
+                    let rendered = renderer.render_with_pointer(
+                        &model,
+                        2.0,
+                        &theme,
+                        1920.0 * 2.0,
+                        preedit_caret,
+                        None,
+                        None,
+                        badge,
+                    );
+                    assert!(
+                        rendered.width > 0 && rendered.height > 0,
+                        "empty render for {name}-{orientation_name}-{scheme_name}"
+                    );
+                    let mut rgba = rendered.pixels;
+                    for px in rgba.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    let pixmap = tiny_skia::Pixmap::from_vec(
+                        rgba,
+                        tiny_skia::IntSize::from_wh(rendered.width, rendered.height)
+                            .expect("non-zero pixmap size"),
+                    )
+                    .expect("construct pixmap from rendered panel");
+                    let path = out_dir.join(format!("{name}-{orientation_name}-{scheme_name}.png"));
+                    pixmap.save_png(&path).expect("write panel screenshot PNG");
+                }
+            }
+        }
+        clear_font_cache();
+    }
 }
