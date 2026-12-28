@@ -250,5 +250,11 @@ tasks.register("stageKeytaoSpeechLibs") {
 }
 
 tasks.named("preBuild") {
-    dependsOn("syncKeytaoAndroidAssets", "bundleKeytaoLibjdEngine", "stageKeytaoSpeechLibs")
+    dependsOn("syncKeytaoAndroidAssets", "bundleKeytaoLibjdEngine")
+}
+
+tasks.matching {
+    it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") && !it.name.contains("AndroidTest")
+}.configureEach {
+    dependsOn("stageKeytaoSpeechLibs")
 }

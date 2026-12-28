@@ -6,6 +6,3 @@
 -keep interface ink.rea.keytao_app.speech.SpeechUpdateListener {
     void onUpdate(java.lang.String, java.lang.String, float, boolean, int);
 }
--keepclassmembers class * implements ink.rea.keytao_app.speech.SpeechUpdateListener {
-    public void onUpdate(java.lang.String, java.lang.String, float, boolean, int);
-}
