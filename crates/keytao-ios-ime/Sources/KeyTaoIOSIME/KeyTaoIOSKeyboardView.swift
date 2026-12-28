@@ -216,6 +216,14 @@ final class KeyTaoIOSKeyboardView: UIView {
         var comment: String?
         var clipboardKey: String? = nil
         var selected: Bool = false
+        var isRimeToggle: Bool = false
+    }
+
+    private struct ExpandedChoiceGroupChrome {
+        var title: String
+        var titleRect: CGRect
+        var clippedTitleRect: CGRect?
+        var trackRect: CGRect?
     }
 
     private struct CandidateMenuState {
@@ -434,10 +442,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         set { keyHitLayout.rebuild(newValue) }
     }
     private var keyRectsCategorized = false
+    private var activeRowVerticalGap: CGFloat?
     private var accessibilityElementsDirty = true
     private var inlineCandidateRects: [CandidateRect] = []
     private var expandedCandidateRects: [CandidateRect] = []
     private var expandedSectionRects: [Int: CGRect] = [:]
+    private var expandedChoiceGroups: [ExpandedChoiceGroupChrome] = []
+    private var expandedSegmentedChoiceIDs: Set<Int> = []
     private var clipboardDeleteRects: [ClipboardDeleteRect] = []
     private var candidateRects: [CandidateRect] {
         inlineCandidateRects + expandedCandidateRects
@@ -1423,6 +1434,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                     let chip = isSettingsFooterItem(item) ? rect : settingsChoiceRect(item, in: rect)
                     placeToolbarGlass(chip.intersection(panel),
                                       selected: !isSettingsSegmentedItem(item) && item.selected)
+                } else if showsFunctionPage && functionPanelMode == .rime && item.style == .option {
+                    placeCandidateGlass(rect.intersection(panel), selected: false)
+                } else if showsFunctionPage && functionPanelMode == .rime
+                            && item.style == .radioOption
+                            && expandedSegmentedChoiceIDs.contains(item.identifierIndex) {
+                    if item.selected {
+                        placeCandidateGlass(rect.intersection(panel), selected: true)
+                    }
                 } else {
                     placeCandidateGlass(rect.intersection(panel), selected: item.selected)
                 }
@@ -1796,7 +1815,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             return
         }
-        let hit = keyHitLayout.firstIndex(where: { isVisibleKey($0, at: point) && $0.rect.contains(point) })
+        let hit = hitKeyIndex(at: point)
         let hitsStack = hit.flatMap { keyRects[$0].spec.stack }?.isEmpty == false
         if beginsKeyboardScrollTouch, keyboardDragging {
             return
@@ -3072,6 +3091,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else {
             expandedCandidateRects = []
             expandedSectionRects = [:]
+            expandedChoiceGroups = []
+            expandedSegmentedChoiceIDs = []
             clipboardDeleteRects = []
         }
         candidateMenuActionRects = barContent == .candidateMenu ? candidateMenuLayout() : []
@@ -3092,10 +3113,25 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private var candidateBarContentWidth: CGFloat { max(0, bounds.width - 44) }
 
+    private func candidateBarItemMetrics() -> KeyTaoIOSBarGeometry {
+        let gap = (!candidatePanelExpanded && !keyRectsCategorized)
+            ? (activeRowVerticalGap ?? keyboardVerticalGap())
+            : keyboardVerticalGap()
+        return KeyTaoIOSKeyboardSizing.barGeometry(
+            barHeight: config.candidateBarHeightDp,
+            verticalGap: gap
+        )
+    }
+
     private var dismissKeyboardChipRect: CGRect {
         let frame = dismissKeyboardButton.frame
-        let insetY = max(6, (frame.height - 34) / 2)
-        return frame.insetBy(dx: 4, dy: insetY)
+        let bar = candidateBarItemMetrics()
+        return CGRect(
+            x: frame.minX + 4,
+            y: bar.itemTop,
+            width: max(0, frame.width - 8),
+            height: bar.itemHeight
+        )
     }
 
     private var showsFunctionPage: Bool { candidatePanelExpanded && functionPanelActive }
@@ -3123,8 +3159,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard let menu = candidateMenu else { return [] }
         let gap = max(4, panelGap)
         let leftPadding = panelGap * 1.5
-        let top: CGFloat = 7
-        let bottom = config.candidateBarHeightDp - 7
+        let bar = candidateBarItemMetrics()
+        let top = bar.itemTop
+        let height = bar.itemHeight
         let buttons = menu.actions
         let buttonWidth = min(48, max(0, (candidateBarContentWidth - 2 * leftPadding) / CGFloat(buttons.count + 2)))
         let maxCodeWidth = candidateBarContentWidth - 2 * leftPadding - CGFloat(buttons.count) * buttonWidth - gap / 2
@@ -3134,7 +3171,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             x: leftPadding,
             y: top,
             width: codeWidth,
-            height: max(0, bottom - top)
+            height: height
         )
         var actions = [CandidateMenuActionRect(action: "close", rect: codeRect)]
         for (index, action) in buttons.enumerated() {
@@ -3146,7 +3183,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                         x: left + gap / 2,
                         y: top,
                         width: max(0, buttonWidth - gap / 2),
-                        height: max(0, bottom - top)
+                        height: height
                     )
                 )
             )
@@ -3157,8 +3194,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func backspacePreviewLayout() -> (preview: CGRect, dismiss: CGRect?)? {
         guard backspacePreviewText?.isEmpty == false else { return nil }
         let gap = max(KeyTaoIMEInteractionTuning.backspacePreviewMinimumHorizontalInset, panelGap)
-        let verticalInset = KeyTaoIMEInteractionTuning.backspacePreviewVerticalInset
-        let height = max(0, config.candidateBarHeightDp - verticalInset * 2)
+        let bar = candidateBarItemMetrics()
+        let verticalInset = bar.itemTop
+        let height = bar.itemHeight
         if !backspacePreviewPendingSelection {
             let dismissWidth: CGFloat = 40
             let dismissX = max(gap, candidateBarContentWidth - gap - dismissWidth)
@@ -3178,13 +3216,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard availabilityMessage?.isEmpty != false, switchHintMessage?.isEmpty == false else {
             return nil
         }
-        let barHeight = config.candidateBarHeightDp
+        let bar = candidateBarItemMetrics()
         let leftPadding = panelGap * 1.5
-        let dismissHeight = min(34, max(0, barHeight - 10))
+        let dismissHeight = bar.itemHeight
         let dismissWidth = min(40, max(0, candidateBarContentWidth - leftPadding * 2))
         let dismissX = max(leftPadding, candidateBarContentWidth - leftPadding - dismissWidth)
-        let dismissY = (barHeight - dismissHeight) / 2
-        return CGRect(x: dismissX, y: dismissY, width: dismissWidth, height: dismissHeight)
+        return CGRect(x: dismissX, y: bar.itemTop, width: dismissWidth, height: dismissHeight)
     }
 
     private func makeAccessibilityElements() -> [Any] {
@@ -3258,6 +3295,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             elements.append(element)
         }
+        for group in expandedChoiceGroups {
+            guard !group.title.isEmpty, let frame = group.clippedTitleRect else { continue }
+            let element = UIAccessibilityElement(accessibilityContainer: self)
+            element.accessibilityFrameInContainerSpace = frame
+            element.accessibilityTraits = .staticText
+            element.accessibilityLabel = group.title
+            elements.append(element)
+        }
         for candidate in candidateRects {
             let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
             element.accessibilityFrameInContainerSpace = candidate.rect
@@ -3267,6 +3312,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             element.accessibilityTraits = isSelectable(candidate) ? .button : .staticText
             if candidate.selected {
                 element.accessibilityTraits.insert(.selected)
+            }
+            if candidate.isRimeToggle {
+                element.accessibilityValue = candidate.selected ? "开" : "关"
             }
             element.accessibilityIdentifier = "keytao-candidate-\(candidate.identifierIndex)"
             element.accessibilityLabel = [candidate.label, candidate.comment]
@@ -4054,6 +4102,23 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
 
         let stacked = items.contains { belowComment($0) != nil }
+        for group in expandedChoiceGroups {
+            if !group.title.isEmpty {
+                drawTruncatedText(
+                    group.title,
+                    in: group.titleRect,
+                    color: theme.mobile.candidateBar.commentColor.uiColor,
+                    size: panelSecondaryTextSize(),
+                    alignment: .left
+                )
+            }
+            if let trackRect = group.trackRect {
+                let trackRadius = min(theme.mobile.candidateBar.cornerRadius, 10)
+                let trackColor = theme.mobile.candidateBar.foreground.uiColor.withAlphaComponent(theme.mobile.isDark ? 0.14 : 0.08)
+                trackColor.setFill()
+                UIBezierPath(roundedRect: trackRect, cornerRadius: trackRadius).fill()
+            }
+        }
         for item in items {
             let drawingRect = expandedCandidateRects
                 .first(where: { $0.identifierIndex == item.identifierIndex })
@@ -4126,6 +4191,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawRimeEmptyState(item, rect: rect)
             return
         }
+        if item.style == .option {
+            drawRimeToggleRow(item, rect: rect, pressed: pressed)
+            return
+        }
+        if item.style == .radioOption, expandedSegmentedChoiceIDs.contains(item.identifierIndex) {
+            drawRimeSegmentedChoiceCell(item, rect: rect, pressed: pressed)
+            return
+        }
         let selected = item.selected || pressed
         let candidateBar = theme.mobile.candidateBar
         let glass = keyGlassGroup?.isHidden == false
@@ -4164,10 +4237,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         switch item.style {
         case .schema:
             drawRimeSchemaRow(displayItem, rect: rect)
-        case .option:
-            drawRimeOptionPill(displayItem, rect: rect)
         case .radioOption:
-            drawRimeRadioOptionCell(displayItem, rect: rect)
+            drawRimeWrappedChoiceCell(displayItem, rect: rect)
         case .slider:
             drawSettingsSlider(displayItem, rect: rect)
         case .swatches:
@@ -4823,61 +4894,146 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
     }
 
-    private func drawRimeRadioOptionCell(_ item: CandidateDrawItem, rect: CGRect) {
-        let center = CGPoint(x: rect.minX + 15, y: rect.midY)
-        let radio = UIBezierPath(arcCenter: center, radius: 5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
-        radio.lineWidth = item.selected ? 2 : 1.4
-        (item.selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.commentColor.uiColor).setStroke()
-        radio.stroke()
-        if item.selected {
-            theme.mobile.candidateBar.selectedForeground.uiColor.setFill()
-            UIBezierPath(arcCenter: center, radius: 2.5, startAngle: 0, endAngle: .pi * 2, clockwise: true).fill()
+    private func drawRimeSegmentedChoiceCell(_ item: CandidateDrawItem, rect: CGRect, pressed: Bool) {
+        let selected = item.selected || pressed
+        let candidateBar = theme.mobile.candidateBar
+        let glass = keyGlassGroup?.isHidden == false
+        let radius = min(max(6, candidateBar.cornerRadius - 2), rect.height / 2)
+        if selected {
+            if !glass {
+                drawSurfaceShadow(rect, pressed: pressed, cornerRadius: radius)
+            }
+            if !glass, let stops = candidateBar.selectedBackgroundGradient, let gradient = keyGradients[stops] {
+                fillGradient(
+                    gradient,
+                    angle: candidateBar.selectedBackgroundGradientAngle,
+                    rect: rect,
+                    path: UIBezierPath(roundedRect: rect, cornerRadius: radius)
+                )
+            } else if !glass || pressed {
+                let color = candidateBar.selectedBackground.uiColor
+                color.withAlphaComponent(color.cgColor.alpha * (glass ? 0.45 : 1)).setFill()
+                UIBezierPath(roundedRect: rect, cornerRadius: radius).fill()
+            }
+            if !glass && candidateBar.selectedBorderWidth > 0 {
+                let outline = rect.insetBy(dx: candidateBar.selectedBorderWidth / 2, dy: candidateBar.selectedBorderWidth / 2)
+                let path = UIBezierPath(roundedRect: outline, cornerRadius: radius)
+                path.lineWidth = candidateBar.selectedBorderWidth
+                candidateBar.selectedBorderColor.uiColor.setStroke()
+                path.stroke()
+            }
         }
-        let textLeft = rect.minX + 26
-        let textWidth = max(0, rect.maxX - 10 - textLeft)
-        drawTruncatedText(
-            item.text,
-            in: CGRect(x: textLeft, y: rect.minY, width: textWidth, height: rect.height),
-            color: item.selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
-            size: panelPrimaryTextSize(),
-            alignment: .left
+        let color = selected ? candidateBar.selectedForeground.uiColor : candidateBar.commentColor.uiColor
+        let size = panelSecondaryTextSize()
+        let weight: KeyTaoThemeFontWeight = selected ? .medium : theme.font.weight
+        let font = themedFont(size: size, weight: weight)
+        let insetRect = rect.insetBy(dx: 3, dy: 0)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byTruncatingTail
+        let lineRect = CGRect(x: insetRect.minX, y: insetRect.midY - font.lineHeight / 2, width: insetRect.width, height: font.lineHeight)
+        item.text.draw(
+            with: lineRect,
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph],
+            context: nil
         )
     }
 
-    private func drawRimeOptionPill(_ item: CandidateDrawItem, rect: CGRect) {
-        let statusRect = CGRect(x: rect.maxX - 50, y: rect.midY - 11, width: 42, height: 22)
-        let textLeft = rect.minX + 10
-        let textWidth = max(0, statusRect.minX - 8 - textLeft)
+    private func drawRimeWrappedChoiceCell(_ item: CandidateDrawItem, rect: CGRect) {
+        let color = item.selected
+            ? theme.mobile.candidateBar.selectedForeground.uiColor
+            : theme.mobile.candidateBar.foreground.uiColor
+        drawTruncatedText(
+            item.text,
+            in: rect.insetBy(dx: 8, dy: 0),
+            color: color,
+            size: panelPrimaryTextSize(),
+            alignment: .center
+        )
+    }
+
+    private func drawRimeToggleRow(_ item: CandidateDrawItem, rect: CGRect, pressed: Bool) {
+        let candidateBar = theme.mobile.candidateBar
+        let glass = keyGlassGroup?.isHidden == false
+        if !glass || pressed {
+            let bg = pressed ? candidateBar.selectedBackground : candidateBar.itemBackground
+            if bg.alpha > 0 {
+                let color = bg.uiColor
+                color.withAlphaComponent(color.cgColor.alpha * (glass ? 0.45 : 1)).setFill()
+                UIBezierPath(roundedRect: rect, cornerRadius: candidateBar.cornerRadius).fill()
+            }
+        }
+        if !glass && candidateBar.borderWidth > 0 {
+            let outline = rect.insetBy(dx: candidateBar.borderWidth / 2, dy: candidateBar.borderWidth / 2)
+            let path = UIBezierPath(roundedRect: outline, cornerRadius: candidateBar.cornerRadius)
+            path.lineWidth = candidateBar.borderWidth
+            candidateBar.borderColor.uiColor.setStroke()
+            path.stroke()
+        }
+
+        let switchWidth: CGFloat = 42
+        let switchHeight: CGFloat = 25
+        let switchRect = CGRect(
+            x: rect.maxX - 8 - switchWidth,
+            y: rect.midY - switchHeight / 2,
+            width: switchWidth,
+            height: switchHeight
+        )
+        let textLeft = rect.minX + 8
+        let textWidth = max(0, switchRect.minX - 8 - textLeft)
         drawTruncatedText(
             item.label,
-            in: CGRect(x: textLeft, y: rect.minY + 3, width: textWidth, height: 23),
-            color: item.selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
+            in: CGRect(x: textLeft, y: rect.minY, width: textWidth, height: rect.height),
+            color: candidateBar.foreground.uiColor,
             size: panelPrimaryTextSize(),
             alignment: .left
         )
-        drawTruncatedText(
-            item.text,
-            in: CGRect(x: textLeft, y: rect.midY, width: textWidth, height: 19),
-            color: (item.selected ? theme.mobile.candidateBar.selectedCommentColor : theme.mobile.candidateBar.commentColor).uiColor,
-            size: panelSecondaryTextSize(),
-            alignment: .left
-        )
-        let unselectedPillBg = theme.mobile.candidateBar.foreground.uiColor.withAlphaComponent(0.12)
-        (item.selected ? theme.mobile.candidateBar.selectedForeground.uiColor : unselectedPillBg).setFill()
-        UIBezierPath(roundedRect: statusRect, cornerRadius: 11).fill()
-        drawText(
-            item.statusLabel ?? (item.selected ? "ON" : "OFF"),
-            in: statusRect,
-            // Over the panel, because the selection may be translucent.
-            color: item.selected
-                ? KeyTaoColorMath.compositeOver(
-                    theme.mobile.candidateBar.selectedBackground.rgba, background: effectiveExpandedBackgroundRgba()
-                ).uiColor
-                : theme.mobile.candidateBar.foreground.uiColor.withAlphaComponent(0.78),
-            size: panelBadgeTextSize(),
-            weight: theme.font.weight,
-            alignment: .center
-        )
+
+        let expandedBg = effectiveExpandedBackgroundRgba()
+        let accentTrackColor: UIColor = {
+            var candidates: [KeyTaoRgba] = []
+            if let accent = theme.ui.accentColor { candidates.append(accent.rgba) }
+            if theme.mobile.isDark {
+                if candidateBar.selectedBorderColor.alpha >= 180 { candidates.append(candidateBar.selectedBorderColor.rgba) }
+                if candidateBar.selectedLabelColor.alpha >= 180 { candidates.append(candidateBar.selectedLabelColor.rgba) }
+            } else {
+                if candidateBar.selectedLabelColor.alpha >= 180 { candidates.append(candidateBar.selectedLabelColor.rgba) }
+                if candidateBar.selectedBorderColor.alpha >= 180 { candidates.append(candidateBar.selectedBorderColor.rgba) }
+            }
+            return KeyTaoColorMath.readableAccent(
+                candidates: candidates,
+                over: expandedBg,
+                fallbackForeground: candidateBar.foreground.rgba,
+                minRatio: 2.5
+            ).uiColor
+        }()
+        let trackColor = item.selected
+            ? accentTrackColor
+            : candidateBar.foreground.uiColor.withAlphaComponent(theme.mobile.isDark ? 0.22 : 0.16)
+        trackColor.setFill()
+        UIBezierPath(roundedRect: switchRect, cornerRadius: switchHeight / 2).fill()
+
+        let thumbInset: CGFloat = 3
+        let thumbDiameter = switchHeight - thumbInset * 2
+        let thumbX = item.selected
+            ? switchRect.maxX - thumbInset - thumbDiameter
+            : switchRect.minX + thumbInset
+        let thumbRect = CGRect(x: thumbX, y: switchRect.minY + thumbInset, width: thumbDiameter, height: thumbDiameter)
+        if let context = UIGraphicsGetCurrentContext() {
+            context.saveGState()
+            context.setShadow(
+                offset: CGSize(width: 0, height: 1),
+                blur: 2,
+                color: UIColor.black.withAlphaComponent(0.25).cgColor
+            )
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: thumbRect).fill()
+            context.restoreGState()
+        } else {
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: thumbRect).fill()
+        }
     }
 
     private func drawCandidateGridCell(_ item: CandidateDrawItem, rect: CGRect) {
@@ -5078,10 +5234,10 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func clipboardSuggestionToolbarLayout() -> [ToolbarRect] {
         guard let text = visibleClipboardSuggestion else { return [] }
-        let barHeight = config.candidateBarHeightDp
+        let bar = candidateBarItemMetrics()
         let leftPadding = panelGap * 1.5
-        let chipHeight = min(36, max(24, barHeight - 10))
-        let top = (barHeight - chipHeight) / 2
+        let chipHeight = bar.itemHeight
+        let top = bar.itemTop
         let gap: CGFloat = 6
         let contentRight = max(leftPadding, candidateBarContentWidth - leftPadding)
         let backWidth = min(40, max(0, contentRight - leftPadding))
@@ -6168,14 +6324,15 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func keyboardLayout() -> (keys: [KeyRect], categorized: Bool) {
         let rows = activeRows()
         guard !rows.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            activeRowVerticalGap = nil
             return ([], false)
         }
         let categorized = usesCategorizedSymbolKeyboard(rows)
+        let ignoreGaps = categorized
         let top = keyboardTop()
         let bottom = keyboardBottom()
         let horizontalGap = keyboardHorizontalGap()
         let verticalGapFloor = keyboardVerticalGap()
-        let rowCount = CGFloat(rows.count)
         let availableHeight = max(0, bottom - top)
         let screenBounds = window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
         let compactLandscape = layoutPresentation.mode == .full
@@ -6184,7 +6341,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             && screenBounds.width > screenBounds.height
         var next: [KeyRect] = []
         let maximumRowWidth = max(1, bounds.width - keyboardOuterInset() * 2)
-        let referenceUnitWidth = keyboardReferenceUnitWidth(rows: rows, horizontalGap: horizontalGap)
+        let referenceUnitWidth = keyboardReferenceUnitWidth(rows: rows, horizontalGap: horizontalGap, ignoreGaps: ignoreGaps)
 
         func appendSplitRow(
             _ row: [KeyTaoKeySpec],
@@ -6207,7 +6364,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             let rightKeys = Array(row[splitIndex...])
             let centerGap = min(96, max(52, bounds.width * 0.10))
             let groupAvailableWidth = max(1, (maximumRowWidth - centerGap) / 2)
-            let referenceWeight = max(rowWeight(leftKeys), rowWeight(rightKeys))
+            let referenceWeight = max(
+                rowPlaceWeight(leftKeys, ignoreGaps: ignoreGaps),
+                rowPlaceWeight(rightKeys, ignoreGaps: ignoreGaps)
+            )
             let referenceCount = max(leftKeys.count, rightKeys.count)
             let referenceGapWidth = horizontalGap * CGFloat(max(0, referenceCount - 1))
             let unitWidth = max(1, (groupAvailableWidth - referenceGapWidth) / referenceWeight)
@@ -6215,14 +6375,16 @@ final class KeyTaoIOSKeyboardView: UIView {
             func appendGroup(_ keys: [KeyTaoKeySpec], startX: CGFloat) {
                 var x = startX
                 for key in keys {
+                    let gapLeft = keyGapLeft(key, ignoreGaps: ignoreGaps)
+                    let gapRight = keyGapRight(key, ignoreGaps: ignoreGaps)
                     let width = unitWidth * keyWeight(key)
-                    let rect = CGRect(x: x, y: y, width: width, height: rowHeight)
+                    let rect = CGRect(x: x + unitWidth * gapLeft, y: y, width: width, height: rowHeight)
                     next.append(KeyRect(spec: key, rect: rect, sticky: sticky))
-                    x = rect.maxX + horizontalGap
+                    x = rect.maxX + unitWidth * gapRight + horizontalGap
                 }
             }
 
-            let rightWidth = unitWidth * rowWeight(rightKeys)
+            let rightWidth = unitWidth * rowPlaceWeight(rightKeys, ignoreGaps: ignoreGaps)
                 + horizontalGap * CGFloat(max(0, rightKeys.count - 1))
             appendGroup(leftKeys, startX: keyboardOuterInset())
             appendGroup(rightKeys, startX: bounds.width - keyboardOuterInset() - rightWidth)
@@ -6259,7 +6421,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     continue
                 }
                 let leadingWeight = activeLeadingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
-                let totalWeight = max(1, leadingWeight + rowWeight(row))
+                let totalWeight = max(1, leadingWeight + rowPlaceWeight(row, ignoreGaps: ignoreGaps))
                 let effectiveKeyCount = activeLeadingSpans.count + row.count
                 let isCategoryRow = categorized && rowIndex == 0
                 let rowGap = isCategoryRow && maximumRowWidth >= CGFloat(effectiveKeyCount) * 44
@@ -6289,17 +6451,24 @@ final class KeyTaoIOSKeyboardView: UIView {
                 var nextLeadingSpans: [ActiveRowSpan] = []
                 var acceptingLeadingSpan = true
                 for key in row {
+                    let gapLeft = keyGapLeft(key, ignoreGaps: ignoreGaps)
+                    let gapRight = keyGapRight(key, ignoreGaps: ignoreGaps)
                     let width = unitWidth * keyWeight(key)
                     let spanRows = keyRowSpan(key)
                     let height = rowHeight * CGFloat(spanRows) + verticalGap * CGFloat(spanRows - 1)
-                    let rect = CGRect(x: x, y: y, width: width, height: height)
+                    let rect = CGRect(x: x + unitWidth * gapLeft, y: y, width: width, height: height)
                     next.append(KeyRect(spec: key, rect: rect, sticky: sticky))
                     if acceptingLeadingSpan && spanRows > 1 {
-                        nextLeadingSpans.append(ActiveRowSpan(weight: keyWeight(key), remainingRows: spanRows - 1))
+                        nextLeadingSpans.append(
+                            ActiveRowSpan(
+                                weight: keyPlaceWeight(key, ignoreGaps: ignoreGaps),
+                                remainingRows: spanRows - 1
+                            )
+                        )
                     } else {
                         acceptingLeadingSpan = false
                     }
-                    x = rect.maxX + rowGap
+                    x = rect.maxX + unitWidth * gapRight + rowGap
                 }
                 activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
                 activeLeadingSpans.append(contentsOf: nextLeadingSpans)
@@ -6308,6 +6477,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
 
         if categorized {
+            activeRowVerticalGap = nil
             let targetVisibleRows = CGFloat(min(5, rows.count))
             let minimumRowHeight = compactLandscape ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight : 40
             let rowHeight = min(
@@ -6395,14 +6565,20 @@ final class KeyTaoIOSKeyboardView: UIView {
                 sticky: true
             )
         } else {
-            let minimumRowHeight = compactLandscape ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight : 36
-            let naturalRowHeight = max(
-                minimumRowHeight,
-                (availableHeight - verticalGapFloor * (rowCount + 1)) / rowCount
+            let minimumRowHeight = compactLandscape
+                ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight
+                : KeyTaoIOSKeyboardSizing.minimumPortraitKeyHeight
+            let layout = KeyTaoIOSKeyboardSizing.rowLayout(
+                availableHeight: availableHeight,
+                rowCount: rows.count,
+                verticalGap: verticalGapFloor,
+                barHeight: config.candidateBarHeightDp,
+                minimumRowHeight: minimumRowHeight
             )
-            let rowHeight = min(naturalRowHeight, keyboardMaxKeyHeight())
-            let verticalGap = max(verticalGapFloor, (availableHeight - rowHeight * rowCount) / (rowCount + 1))
-            let startY = top + verticalGap
+            activeRowVerticalGap = layout.verticalGap
+            let rowHeight = layout.rowHeight
+            let verticalGap = layout.verticalGap
+            let startY = top + layout.startOffset
             keyboardScrollY = 0
             keyboardScrollContentHeight = availableHeight
             keyboardScrollViewportHeight = availableHeight
@@ -6422,14 +6598,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func inlineCandidateLayout(trailingSpace: CGFloat) -> [CandidateRect] {
-        let barHeight = config.candidateBarHeightDp
         let gap = panelGap
         let viewport = inlineCandidateViewport
         candidateViewportWidth = viewport.width
         let items = candidateDrawItems(inlineOnly: true)
         let stacked = items.contains { belowComment($0) != nil }
-        let candidateHeight = inlineCandidateHeight(stacked: stacked)
-        let top = (barHeight - candidateHeight) / 2
+        let bar = candidateBarItemMetrics()
+        let candidateHeight = bar.itemHeight
+        let top = bar.itemTop
         let itemWidths = items.map { candidateWidth($0, stacked: stacked) }
         candidateContentWidth = itemWidths.reduce(0, +) + gap * CGFloat(max(0, itemWidths.count - 1)) + trailingSpace
         coerceCandidateScroll()
@@ -6485,6 +6661,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         let items = expandedCandidateItems()
         let visualScrollY = expandedCandidateVisualScrollY()
         if functionPanelActive, functionPanelMode == .settings {
+            expandedChoiceGroups = []
+            expandedSegmentedChoiceIDs = []
             return settingsPanelLayout(top: top, bottom: bottom, visualScrollY: visualScrollY, items: items)
         }
         let gap: CGFloat = 7
@@ -6509,9 +6687,25 @@ final class KeyTaoIOSKeyboardView: UIView {
         var contentBottom = top + gap
         var rects: [CandidateRect] = []
         var sectionRects: [Int: CGRect] = [:]
+        var choiceGroups: [ExpandedChoiceGroupChrome] = []
+        var segmentedChoiceIDs = Set<Int>()
         var deleteRects: [ClipboardDeleteRect] = []
         let panelBounds = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bottom - top))
         let structuredRime = functionPanelActive && functionPanelMode == .rime
+        let choiceTitleSize = panelSecondaryTextSize()
+        let choiceTitleColumnWidth: CGFloat = {
+            guard structuredRime else { return 0 }
+            var seen = Set<Int>()
+            var titles: [String] = []
+            for item in items where item.style == .radioOption && seen.insert(item.radioGroupID).inserted {
+                if !item.label.isEmpty { titles.append(item.label) }
+            }
+            return KeyTaoRimeSwitchPanel.choiceTitleColumnWidth(
+                titles: titles,
+                availableWidth: max(0, right - left),
+                measureTitle: { [self] title in self.textWidth(title, size: choiceTitleSize) }
+            )
+        }()
         var index = 0
         while index < items.count {
             let item = items[index]
@@ -6524,30 +6718,47 @@ final class KeyTaoIOSKeyboardView: UIView {
                     index += 1
                 }
                 let groupItems = Array(items[groupStart..<index])
+                let groupTitle = groupItems.first?.label ?? ""
                 if x > left {
                     x = left
-                    y += KeyTaoRimeSwitchPanel.radioRowHeight + gap
+                    y += KeyTaoRimeSwitchPanel.toggleRowHeight + gap
                 }
                 let primarySize = panelPrimaryTextSize()
-                let placements = KeyTaoRimeSwitchPanel.layoutRadioGroupCells(
+                let layout = KeyTaoRimeSwitchPanel.layoutChoiceGroup(
                     labels: groupItems.map(\.text),
                     availableWidth: max(0, right - left),
-                    gap: gap,
+                    titleColumnWidth: choiceTitleColumnWidth,
                     rowHeight: KeyTaoRimeSwitchPanel.radioRowHeight,
+                    gap: gap,
                     horizontalChrome: KeyTaoRimeSwitchPanel.radioHorizontalChrome,
                     minCellWidth: KeyTaoRimeSwitchPanel.radioMinCellWidth,
-                    measureText: { [self] label in self.textWidth(label, size: primarySize) }
+                    measureSegmentText: { [self] label in self.textWidth(label, size: choiceTitleSize) },
+                    measureWrappedText: { [self] label in self.textWidth(label, size: primarySize) }
                 )
-                var groupBottom = y
-                for placement in placements {
+                let groupBottom = y + layout.totalHeight
+                if groupBottom >= top && y <= bottom {
+                    let titleRect = layout.titleRect.offsetBy(dx: left, dy: y)
+                    let clippedTitle = titleRect.intersection(panelBounds)
+                    choiceGroups.append(
+                        ExpandedChoiceGroupChrome(
+                            title: groupTitle,
+                            titleRect: titleRect,
+                            clippedTitleRect: (!clippedTitle.isNull && !clippedTitle.isEmpty) ? clippedTitle : nil,
+                            trackRect: layout.trackRect?.offsetBy(dx: left, dy: y)
+                        )
+                    )
+                }
+                for placement in layout.cells {
                     let groupItem = groupItems[placement.index]
+                    if !layout.wrapped {
+                        segmentedChoiceIDs.insert(groupItem.identifierIndex)
+                    }
                     let drawingRect = CGRect(
                         x: left + placement.left,
                         y: y + placement.top,
                         width: placement.width,
                         height: placement.height
                     )
-                    groupBottom = max(groupBottom, drawingRect.maxY)
                     if drawingRect.maxY >= top && drawingRect.minY <= bottom {
                         let clippedRect = drawingRect.intersection(panelBounds)
                         if !clippedRect.isNull && !clippedRect.isEmpty {
@@ -6677,7 +6888,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                                     : item.text,
                                 comment: item.comment,
                                 clipboardKey: item.clipboardKey,
-                                selected: item.selected
+                                selected: item.selected,
+                                isRimeToggle: structuredRime && item.style == .option
                             )
                         )
                     }
@@ -6707,6 +6919,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         expandedCandidateContentHeight = max(contentBottom - top + gap, expandedCandidatePanelHeight())
         expandedSectionRects = sectionRects
+        expandedChoiceGroups = choiceGroups
+        expandedSegmentedChoiceIDs = segmentedChoiceIDs
         clipboardDeleteRects = deleteRects
         let previousScrollY = expandedCandidateScrollY
         coerceExpandedCandidateScroll()
@@ -6897,8 +7111,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if functionPanelActive {
             let barHeight = config.candidateBarHeightDp
             let leftPadding = panelGap * 1.5
-            let chipHeight = min(34, barHeight - 12)
-            let top = (barHeight - chipHeight) / 2
+            let bar = candidateBarItemMetrics()
+            let chipHeight = bar.itemHeight
+            let top = bar.itemTop
             let backCommand: String
             if settingsColorPickerOpen {
                 backCommand = "colorPickerCancel"
@@ -7019,8 +7234,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if !config.hostMarkedTextEnabled, !preedit.isEmpty {
             return []
         }
-        let chipHeight = min(34, barHeight - 12)
-        let top = (barHeight - chipHeight) / 2
+        let bar = candidateBarItemMetrics()
+        let chipHeight = bar.itemHeight
+        let top = bar.itemTop
         let viewport = toolbarViewportRect()
         let actions = toolbarActions()
         let naturalWidths = actions.map { $0.command == Self.emojiSearchFieldCommand ? 0 : toolbarChipWidth($0) }
@@ -7055,10 +7271,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard !state.candidatePanel.candidates.isEmpty else {
             return nil
         }
-        let barHeight = config.candidateBarHeightDp
+        let bar = candidateBarItemMetrics()
         let leftPadding = panelGap * 1.5
-        let size = min(38, barHeight - 10)
-        return CGRect(x: candidateBarContentWidth - leftPadding - size, y: (barHeight - size) / 2, width: size, height: size)
+        let height = bar.itemHeight
+        let width = min(38, max(30, height))
+        return CGRect(x: candidateBarContentWidth - leftPadding - width, y: bar.itemTop, width: width, height: height)
     }
 
     private func logoRect() -> CGRect {
@@ -7258,36 +7475,35 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
                 for entry in switchEntries {
                     switch entry {
-                    case let .toggle(name, states, enabled):
+                    case let .toggle(title, optionName, action, enabled):
                         let itemIndex = allocItemIndex()
                         items.append(
                             CandidateDrawItem(
                                 identifierIndex: itemIndex,
                                 selectIndex: itemIndex,
-                                label: states.prefix(2).joined(separator: " / "),
-                                text: KeyTaoRimeSwitchPanel.toggleStateLabel(states: states, enabled: enabled),
+                                label: title,
+                                text: "",
                                 comment: nil,
                                 selected: enabled,
                                 global: false,
                                 command: KeyTaoKeyCommand(
                                     type: KeyTaoCommandType.rimeOption,
-                                    value: name,
-                                    fallbackValue: String(!enabled)
+                                    value: optionName,
+                                    fallbackValue: action
                                 ),
                                 style: .option
                             )
                         )
-                    case let .radioGroup(options, allRawOptions):
+                    case let .choiceGroup(title, options, _):
                         let groupID = nextRadioGroupID
                         nextRadioGroupID += 1
-                        let action = KeyTaoRimeSwitchPanel.encodeRadioGroupAction(allRawOptions)
                         for option in options {
                             let itemIndex = allocItemIndex()
                             items.append(
                                 CandidateDrawItem(
                                     identifierIndex: itemIndex,
                                     selectIndex: itemIndex,
-                                    label: "",
+                                    label: title,
                                     text: option.label,
                                     comment: nil,
                                     selected: option.selected,
@@ -7295,7 +7511,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                                     command: KeyTaoKeyCommand(
                                         type: KeyTaoCommandType.rimeOption,
                                         value: option.optionName,
-                                        fallbackValue: action
+                                        fallbackValue: option.action
                                     ),
                                     style: .radioOption,
                                     radioGroupID: groupID
@@ -7592,7 +7808,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func inlineCandidateHeight(stacked: Bool) -> CGFloat {
-        min(stacked ? stackedCandidateHeight : 38, config.candidateBarHeightDp - panelGap * 1.8)
+        _ = stacked
+        return candidateBarItemMetrics().itemHeight
     }
 
     private func stackedCandidateTextScale() -> CGFloat {
@@ -9735,6 +9952,43 @@ final class KeyTaoIOSKeyboardView: UIView {
             || (point.y >= keyboardScrollViewportTop && point.y < keyboardScrollViewportBottom)
     }
 
+    func hitKeyLabel(at point: CGPoint) -> String? {
+        hitKeyIndex(at: point).map { keyRects[$0].spec.label }
+    }
+
+    private func hitKeyIndex(at point: CGPoint) -> Int? {
+        if let exact = keyHitLayout.firstIndex(where: { isVisibleKey($0, at: point) && $0.rect.contains(point) }) {
+            return exact
+        }
+        guard !candidatePanelExpanded,
+              !keyRectsCategorized,
+              point.y >= keyboardTop(),
+              point.y < keyboardBottom() else {
+            return nil
+        }
+        var bestSameRow: (index: Int, dx: CGFloat)?
+        var bestAny: (index: Int, dy: CGFloat, dx: CGFloat)?
+        for (index, key) in keyRects.enumerated() where key.role == .key && isVisibleKey(key, at: point) {
+            let rect = key.rect
+            let dx = max(rect.minX - point.x, max(0, point.x - rect.maxX))
+            let dy = max(rect.minY - point.y, max(0, point.y - rect.maxY))
+            if dy == 0 {
+                if bestSameRow == nil || dx < bestSameRow!.dx {
+                    bestSameRow = (index, dx)
+                }
+            } else if bestSameRow == nil {
+                if let current = bestAny {
+                    if dy < current.dy || (dy == current.dy && dx < current.dx) {
+                        bestAny = (index, dy, dx)
+                    }
+                } else {
+                    bestAny = (index, dy, dx)
+                }
+            }
+        }
+        return bestSameRow?.index ?? bestAny?.index
+    }
+
     private func keyboardHorizontalGap() -> CGFloat {
         config.horizontalGapDp
     }
@@ -9841,7 +10095,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func candidateFontHeightLimit() -> CGFloat {
-        let inlineHeight = max(24, min(38, config.candidateBarHeightDp - panelGap * 1.8))
+        let inlineHeight = max(24, candidateBarItemMetrics().itemHeight)
         return inlineHeight * 0.72
     }
 
@@ -9888,8 +10142,20 @@ final class KeyTaoIOSKeyboardView: UIView {
         max(key.weight ?? 1, 0.25)
     }
 
-    private func rowWeight(_ row: [KeyTaoKeySpec]) -> CGFloat {
-        max(1, row.reduce(CGFloat(0)) { $0 + keyWeight($1) })
+    private func keyGapLeft(_ key: KeyTaoKeySpec, ignoreGaps: Bool = false) -> CGFloat {
+        ignoreGaps ? 0 : (KeyTaoIOSKeyboardSizing.sanitizedKeyGap(key.gapLeft) ?? 0)
+    }
+
+    private func keyGapRight(_ key: KeyTaoKeySpec, ignoreGaps: Bool = false) -> CGFloat {
+        ignoreGaps ? 0 : (KeyTaoIOSKeyboardSizing.sanitizedKeyGap(key.gapRight) ?? 0)
+    }
+
+    private func keyPlaceWeight(_ key: KeyTaoKeySpec, ignoreGaps: Bool = false) -> CGFloat {
+        keyGapLeft(key, ignoreGaps: ignoreGaps) + keyWeight(key) + keyGapRight(key, ignoreGaps: ignoreGaps)
+    }
+
+    private func rowPlaceWeight(_ row: [KeyTaoKeySpec], ignoreGaps: Bool = false) -> CGFloat {
+        max(1, row.reduce(CGFloat(0)) { $0 + keyPlaceWeight($1, ignoreGaps: ignoreGaps) })
     }
 
     private func keyRowSpan(_ key: KeyTaoKeySpec) -> Int {
@@ -9910,7 +10176,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         config.outerInsetDp
     }
 
-    private func keyboardReferenceUnitWidth(rows: [[KeyTaoKeySpec]], horizontalGap: CGFloat) -> CGFloat {
+    private func keyboardReferenceUnitWidth(
+        rows: [[KeyTaoKeySpec]],
+        horizontalGap: CGFloat,
+        ignoreGaps: Bool = false
+    ) -> CGFloat {
         var activeLeadingSpans: [ActiveRowSpan] = []
         var referenceKeyCount = 0
         var referenceWeight = CGFloat(1)
@@ -9918,7 +10188,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             let effectiveKeyCount = activeLeadingSpans.count + row.count
             let effectiveWeight = max(
                 CGFloat(1),
-                activeLeadingSpans.reduce(CGFloat(0)) { $0 + $1.weight } + rowWeight(row)
+                activeLeadingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
+                    + rowPlaceWeight(row, ignoreGaps: ignoreGaps)
             )
             if effectiveKeyCount > referenceKeyCount ||
                 (effectiveKeyCount == referenceKeyCount && effectiveWeight > referenceWeight) {
@@ -9926,7 +10197,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 referenceWeight = effectiveWeight
             }
             let nextLeadingSpans = row.prefix { keyRowSpan($0) > 1 }.map {
-                ActiveRowSpan(weight: keyWeight($0), remainingRows: keyRowSpan($0) - 1)
+                ActiveRowSpan(weight: keyPlaceWeight($0, ignoreGaps: ignoreGaps), remainingRows: keyRowSpan($0) - 1)
             }
             activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
             activeLeadingSpans.append(contentsOf: nextLeadingSpans)

@@ -205,6 +205,8 @@ public struct KeyTaoKeySpec: Codable, Equatable {
     /// Bottom hint text; display only, never a gesture fallback.
     public var bottomHint: String?
     public var weight: CGFloat?
+    public var gapLeft: CGFloat?
+    public var gapRight: CGFloat?
     public var style: String?
     public var group: String?
     public var slots: KeyTaoKeySlots?
@@ -235,6 +237,8 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         hint: String? = nil,
         bottomHint: String? = nil,
         weight: CGFloat? = nil,
+        gapLeft: CGFloat? = nil,
+        gapRight: CGFloat? = nil,
         style: String? = nil,
         group: String? = nil,
         slots: KeyTaoKeySlots? = nil,
@@ -262,6 +266,8 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         self.hint = hint
         self.bottomHint = bottomHint
         self.weight = weight
+        self.gapLeft = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(gapLeft)
+        self.gapRight = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(gapRight)
         self.style = style
         self.group = group
         self.slots = slots
@@ -1186,6 +1192,8 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             row.map { source in
                 var key = source
                 key.row = index
+                key.gapLeft = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(key.gapLeft)
+                key.gapRight = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(key.gapRight)
                 switch key.label {
                 case "，":
                     return key.withAsciiVariant(label: ",", value: ",")

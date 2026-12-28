@@ -20,13 +20,19 @@ func load(_ json: String) -> KeyTaoIOSImeConfig? {
 
 // Decode: the new fields parse, unknown values fall back, and unknown keys never fail the file.
 let full = load(#"""
-{"id":"test.kb","hintAlign":"center","bottomHintAlign":"sideways",
- "rows":[[{"label":"q","hint":"1","bottomHint":"Q","futureField":{"x":1}}]],
- "asciiRows":[[{"label":"a","bottomHint":"@"}],[{"label":"b"}]]}
+{"id":"test.kb","maxKeyHeight":54,"hintAlign":"center","bottomHintAlign":"sideways",
+ "rows":[[{"label":"q","hint":"1","bottomHint":"Q","gapLeft":0.5,"gapRight":5,"futureField":{"x":1}},{"label":"w","gapLeft":0,"gapRight":-2}]],
+ "asciiRows":[[{"label":"a","bottomHint":"@","gapRight":1}],[{"label":"b"}]]}
 """#)
 expect(full?.id, "test.kb", "a keyboard with the new fields still decodes")
+expect(full?.maxKeyHeightDp, 54, "maxKeyHeight stays readable in keyboard files")
 expect(full?.rows.first?.first?.bottomHint, "Q", "bottomHint is read on a Chinese key")
+expect(full?.rows.first?.first?.gapLeft, 0.5, "gapLeft decodes on a Chinese key")
+expect(full?.rows.first?.first?.gapRight, 3.0, "gapRight clamps to 3")
+expect(full?.rows.first?.dropFirst().first?.gapLeft, nil as CGFloat?, "zero gapLeft drops to nil")
+expect(full?.rows.first?.dropFirst().first?.gapRight, nil as CGFloat?, "negative gapRight drops to nil")
 expect(full?.asciiRows.first?.first?.bottomHint, "@", "bottomHint is read on an English key")
+expect(full?.asciiRows.first?.first?.gapRight, 1.0, "gapRight decodes on an English key")
 expect(full?.rows.first?.first?.hint, "1", "hint keeps its meaning")
 expect(full?.hintAlign, "center", "a known hintAlign is kept")
 expect(full?.bottomHintAlign, "right", "an unknown bottomHintAlign means right")
@@ -39,10 +45,17 @@ expect(load(#"{"id":"test.kb","bottomHintAlign":"left","rows":[[{"label":"q"}]]}
        "bottomHintAlign can move left")
 
 if let full {
-    let decoded = try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: JSONEncoder().encode(full))
+    let encodedData = try? JSONEncoder().encode(full)
+    let decoded = encodedData.flatMap { try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: $0) }
     expect(decoded?.hintAlign, "center", "the config round trip keeps hintAlign")
     expect(decoded?.bottomHintAlign, "right", "the config round trip keeps bottomHintAlign")
     expect(decoded?.rows.first?.first?.bottomHint, "Q", "the config round trip keeps bottomHint")
+    expect(decoded?.rows.first?.first?.gapLeft, 0.5, "the config round trip keeps gapLeft")
+    expect(decoded?.rows.first?.first?.gapRight, 3.0, "the config round trip keeps clamped gapRight")
+    expect(decoded?.asciiRows.first?.first?.gapRight, 1.0, "the config round trip keeps asciiRows gapRight")
+    let jsonObj = encodedData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let encodedRow0 = (jsonObj?["rows"] as? [[[String: Any]]])?.first
+    expect(encodedRow0?[1]["gapLeft"] == nil && encodedRow0?[1]["gapRight"] == nil, true, "zero gaps are not written")
 }
 
 // Compact landscape counts the taller of the Chinese and English letter layers.

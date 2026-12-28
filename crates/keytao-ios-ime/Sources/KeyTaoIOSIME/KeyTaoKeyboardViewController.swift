@@ -1835,7 +1835,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 name: "ascii_punct",
                 options: [],
                 states: ["中文标点", "英文标点"],
-                reset: nil
+                reset: nil,
+                title: "标点",
+                toggle: false
             ))
         }
         var optionStates: [String: Bool] = [:]

@@ -766,7 +766,6 @@ public enum KeyTaoIMEInteractionTuning {
     static let repeatTimerToleranceFraction = 0.2
     static let repeatTimerMaximumToleranceSeconds = 0.01
     static let backspacePreviewMinimumHorizontalInset: CGFloat = 4
-    static let backspacePreviewVerticalInset: CGFloat = 6
     static let backspacePreviewTextHorizontalPadding: CGFloat = 8
     static let backspacePreviewMaxTailGraphemes = 18
     public static let colorPreviewThrottleMs: TimeInterval = 0.05

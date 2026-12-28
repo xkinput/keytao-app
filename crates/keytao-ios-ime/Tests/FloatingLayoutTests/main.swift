@@ -152,13 +152,16 @@ let compactPortrait = KeyTaoIOSKeyboardSizing.defaultHeights(
     screenHeight: 667, candidateBarHeight: 50, rowCount: 4, verticalGap: 6, bottomInset: 0
 )
 expectScale(compactPortrait.keyboard + 50, 252, "SE3 portrait keeps more room for the host")
-expectScale((compactPortrait.keyboard - compactPortrait.verticalGap * 5) / 4, 44, "SE3 letter rows keep a 44pt target")
+expect(
+    (compactPortrait.keyboard - compactPortrait.verticalGap * 4) / 4 >= 44 - 0.0001,
+    "SE3 letter rows keep at least a 44pt target"
+)
 
 let compactPortraitNumberRow = KeyTaoIOSKeyboardSizing.defaultHeights(
     screenHeight: 667, candidateBarHeight: 50, rowCount: 5, verticalGap: 6, bottomInset: 0
 )
 expectScale(compactPortraitNumberRow.keyboard, compactPortrait.keyboard, "SE3 number row shares the default height")
-expectScale((compactPortraitNumberRow.keyboard - compactPortraitNumberRow.verticalGap * 6) / 5, 36, "five rows keep a 36pt target")
+expectScale((compactPortraitNumberRow.keyboard - compactPortraitNumberRow.verticalGap * 5) / 5, 36, "five rows keep a 36pt target")
 
 let tallPortrait = KeyTaoIOSKeyboardSizing.defaultHeights(
     screenHeight: 874, candidateBarHeight: 50, rowCount: 4, verticalGap: 6, bottomInset: 0
@@ -174,14 +177,17 @@ let landscapeHeights = KeyTaoIOSKeyboardSizing.compactLandscapeHeights(
     screenHeight: 375, keyboardHeight: 266, candidateBarHeight: 52, rowCount: 4, verticalGap: 5
 )
 expectScale(landscapeHeights.keyboard + landscapeHeights.candidateBar, 206.25, "SE3 full keyboard uses 55% of the landscape screen")
-let landscapeRowHeight = (landscapeHeights.keyboard - landscapeHeights.verticalGap * 5) / 4
+let landscapeRowHeight = (landscapeHeights.keyboard - landscapeHeights.verticalGap * 4) / 4
 expect(landscapeRowHeight >= 32, "SE3 letter rows remain tappable")
 expect(landscapeHeights.candidateBar >= 32, "landscape toolbar remains tappable")
 
 let numberRowHeights = KeyTaoIOSKeyboardSizing.compactLandscapeHeights(
     screenHeight: 375, keyboardHeight: 332.5, candidateBarHeight: 52, rowCount: 5, verticalGap: 5
 )
-expectScale((numberRowHeights.keyboard - numberRowHeights.verticalGap * 6) / 5, 32, "number row keeps the 32pt minimum")
+expect(
+    (numberRowHeights.keyboard - numberRowHeights.verticalGap * 5) / 5 >= 32 - 0.0001,
+    "number row keeps at least the 32pt minimum"
+)
 expectScale(numberRowHeights.keyboard + numberRowHeights.candidateBar, 206.25, "SE3 number row respects the screen cap")
 
 let alreadyShortHeights = KeyTaoIOSKeyboardSizing.compactLandscapeHeights(
@@ -193,13 +199,82 @@ expectScale(alreadyShortHeights.candidateBar, 36, "already short toolbars keep t
 let shortNumberRowHeights = KeyTaoIOSKeyboardSizing.compactLandscapeHeights(
     screenHeight: 375, keyboardHeight: 170, candidateBarHeight: 36, rowCount: 5, verticalGap: 5
 )
-expectScale((shortNumberRowHeights.keyboard - shortNumberRowHeights.verticalGap * 6) / 5, 32, "small height settings cannot squeeze number keys below 32pt")
+expectScale((shortNumberRowHeights.keyboard - shortNumberRowHeights.verticalGap * 5) / 5, 32, "small height settings cannot squeeze number keys below 32pt")
 
 let largeGapHeights = KeyTaoIOSKeyboardSizing.compactLandscapeHeights(
     screenHeight: 375, keyboardHeight: 160, candidateBarHeight: 36, rowCount: 6, verticalGap: 24
 )
 expectScale(largeGapHeights.keyboard + largeGapHeights.candidateBar, 228, "large gaps cannot inflate the keyboard beyond the tappable row minimum")
 expectScale(largeGapHeights.verticalGap, 0, "large gaps yield to tappable keys")
+
+// Contract A: even row stack and bar item geometry across heights, row counts, and row gaps.
+for height in [160, 238, 280, 340, 420] as [CGFloat] {
+    for rowCount in [3, 4, 5] {
+        for gap in [0, 6, 20] as [CGFloat] {
+            let barHeight: CGFloat = 50
+            let layout = KeyTaoIOSKeyboardSizing.rowLayout(
+                availableHeight: height,
+                rowCount: rowCount,
+                verticalGap: gap,
+                barHeight: barHeight
+            )
+            let bar = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: barHeight, verticalGap: layout.verticalGap)
+            expectScale(layout.barInset, bar.inset, "barInset matches barGeometry for H=\(height) R=\(rowCount) G=\(gap)")
+            expectScale(bar.itemHeight, barHeight - 2 * bar.inset, "bar item height for H=\(height) R=\(rowCount) G=\(gap)")
+            expectScale(bar.itemTop, bar.inset, "bar item centred for H=\(height) R=\(rowCount) G=\(gap)")
+            let sum = layout.startOffset + CGFloat(rowCount) * layout.rowHeight + CGFloat(rowCount) * layout.verticalGap
+            expectScale(sum, height, "row stack fits exactly for H=\(height) R=\(rowCount) G=\(gap)")
+            let spaceBelowBar = (barHeight - (bar.itemTop + bar.itemHeight)) + layout.startOffset
+            if layout.verticalGap >= bar.inset {
+                expectScale(spaceBelowBar, layout.verticalGap, "gap below bar equals row gap for H=\(height) R=\(rowCount) G=\(gap)")
+            } else {
+                expectScale(spaceBelowBar, bar.inset, "small gap keeps minimum bar inset for H=\(height) R=\(rowCount) G=\(gap)")
+                expectScale(layout.startOffset, 0, "small gap starts row 0 at bar bottom for H=\(height) R=\(rowCount) G=\(gap)")
+            }
+        }
+    }
+}
+
+// Contract A exact examples ("Little room" and uncapped tall heights).
+let tight4 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 160, rowCount: 4, verticalGap: 6, barHeight: 50)
+expectScale(tight4.verticalGap, 4, "160 with 4 rows and G=6 shrinks gap to 4")
+expectScale(tight4.rowHeight, 36, "160 with 4 rows and G=6 keeps 36pt rows")
+expectScale(tight4.startOffset, 0, "160 with 4 rows and G=6 has startOffset 0")
+
+let tight5 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 160, rowCount: 5, verticalGap: 6, barHeight: 50)
+expectScale(tight5.verticalGap, 2, "160 with 5 rows and G=6 shrinks gap to 2")
+expectScale(tight5.rowHeight, 30, "160 with 5 rows and G=6 shares room at 30pt")
+
+let tightLargeGap5 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 238, rowCount: 5, verticalGap: 20, barHeight: 50)
+expectScale(tightLargeGap5.verticalGap, 11.6, "238 with 5 rows and G=20 shrinks gap to 11.6")
+expectScale(tightLargeGap5.startOffset, 1.6, "238 with 5 rows and G=20 starts at 1.6")
+expectScale(tightLargeGap5.rowHeight, 35.68, "238 with 5 rows and G=20 gives 35.68pt rows")
+
+let tall4 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 420, rowCount: 4, verticalGap: 6, barHeight: 50)
+expectScale(tall4.verticalGap, 6, "420 keeps configured gap 6")
+expectScale(tall4.rowHeight, 99, "420 grows rows evenly without 54pt cap")
+
+let zeroGap4 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 160, rowCount: 5, verticalGap: 0, barHeight: 50)
+expectScale(zeroGap4.verticalGap, 0, "configured gap 0 is never inflated to 2")
+expectScale(zeroGap4.rowHeight, 32, "160 with 5 rows and G=0 gives 32pt rows")
+
+// Contract C: sanitized key gaps and place width.
+expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(nil) == nil, "nil gap stays nil")
+expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(0) == nil, "zero gap drops to nil")
+expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(-1) == nil, "negative gap drops to nil")
+expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(.nan) == nil, "NaN gap drops to nil")
+expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(.infinity) == nil, "infinite gap drops to nil")
+expectScale(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(1.25) ?? 0, 1.25, "valid gap survives")
+expectScale(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(5.0) ?? 0, 3.0, "gap clamps at 3")
+
+let tenKeyRow = Array(repeating: KeyTaoIOSKeySlot(weight: 1), count: 10)
+var nineKeyRowWithBlank = Array(repeating: KeyTaoIOSKeySlot(weight: 1), count: 9)
+nineKeyRowWithBlank[4] = KeyTaoIOSKeySlot(weight: 1, gapRight: 1)
+expectScale(
+    nineKeyRowWithBlank.reduce(0) { $0 + $1.placeWeight },
+    tenKeyRow.reduce(0) { $0 + $1.placeWeight },
+    "9-key row with a blank of 1 has the same place weight as a 10-key row"
+)
 
 #if canImport(UIKit)
 // Include KeyTaoIOSConfig.swift and its dependencies when running on iOS.

@@ -26,6 +26,12 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String, fil
     }
 }
 
+private func expectNear(_ actual: CGFloat, _ expected: CGFloat, tolerance: CGFloat = 0.5, _ message: String, file: StaticString = #file, line: UInt = #line) {
+    if abs(actual - expected) > tolerance {
+        fail("\(message) (expected \(expected), got \(actual))", file: file, line: line)
+    }
+}
+
 final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     var triggeredCommands: [KeyTaoKeyCommand] = []
 
@@ -66,17 +72,198 @@ defer { try? FileManager.default.removeItem(at: tmpRoot) }
 let engine = KeyTaoIOSEngine(userRoot: tmpRoot)
 let config = KeyTaoIOSImeConfig.load(userConfigURL: URL(fileURLWithPath: kbJsonPath))
 
+// =========================================================================
+// 1. Contract A on real KeyTaoIOSKeyboardView: heights 160, 238, 280, 340, 420
+//    x 3, 4, 5 rows x row gaps 0, 6, 20; candidates & split rows.
+// =========================================================================
+do {
+    let baseRows = KeyTaoIOSImeConfig.fallback.rows
+    let numberRow = "1234567890".map { KeyTaoKeySpec(label: String($0), value: String($0)) }
+    let rowSets: [(Int, [[KeyTaoKeySpec]])] = [
+        (3, [baseRows[0], baseRows[1], baseRows[3]]),
+        (4, baseRows),
+        (5, [numberRow] + baseRows),
+    ]
+    for (rowCount, rows) in rowSets {
+        for h in [160, 238, 280, 340, 420] as [CGFloat] {
+            for gap in [0, 6, 20] as [CGFloat] {
+                var cfg = config
+                cfg.rows = rows
+                cfg.keyboardHeightDp = h
+                cfg.candidateBarHeightDp = 50
+                cfg.verticalGapDp = gap
+                let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+                kb.frame = CGRect(x: 0, y: 0, width: 390, height: h + 50)
+                kb.layoutSubviews()
+                let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                let keyFrames = elems
+                    .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+                    .map(\.accessibilityFrameInContainerSpace)
+                let expected = KeyTaoIOSKeyboardSizing.rowLayout(
+                    availableHeight: h,
+                    rowCount: rowCount,
+                    verticalGap: gap,
+                    barHeight: 50
+                )
+                let distinctYs = Array(Set(keyFrames.map { ($0.minY * 100).rounded() / 100 })).sorted()
+                expect(distinctYs.count == rowCount, "expected \(rowCount) rows for H=\(h) G=\(gap), got \(distinctYs.count)")
+                expectNear(distinctYs[0] - 50, expected.startOffset, "row 0 startOffset for H=\(h) R=\(rowCount) G=\(gap)")
+                for r in 0..<rowCount {
+                    let rowFrame = keyFrames.first { abs($0.minY - distinctYs[r]) < 0.5 }!
+                    expectNear(rowFrame.height, expected.rowHeight, "row \(r) height for H=\(h) R=\(rowCount) G=\(gap)")
+                    if r > 0 {
+                        let prevFrame = keyFrames.first { abs($0.minY - distinctYs[r - 1]) < 0.5 }!
+                        expectNear(rowFrame.minY - prevFrame.maxY, expected.verticalGap, "row gap for H=\(h) R=\(rowCount) G=\(gap)")
+                    }
+                }
+                let bottomMaxY = keyFrames.map(\.maxY).max() ?? 0
+                expectNear((h + 50) - bottomMaxY, expected.verticalGap, "bottom gap equals row gap for H=\(h) R=\(rowCount) G=\(gap)")
+            }
+        }
+    }
+
+    // Candidate bar item frames match barGeometry (bar - 2 * inset, centred).
+    var candCfg = config
+    candCfg.keyboardHeightDp = 280
+    candCfg.candidateBarHeightDp = 50
+    candCfg.verticalGapDp = 6
+    let candState = KeyTaoImeState(
+        preedit: "ni", cursor: 2, selStart: 0, selEnd: 0,
+        candidates: [KeyTaoCandidate(text: "你", comment: nil), KeyTaoCandidate(text: "拟", comment: nil)],
+        highlightedCandidateIndex: 0, pageSize: 5, page: 0, isLastPage: true,
+        committed: "", selectKeys: "", asciiMode: false, schemaName: "键道6", accepted: true,
+        candidatePanel: KeyTaoPanelModel(
+            preedit: "ni",
+            candidates: [
+                KeyTaoPanelCandidate(index: 0, label: "1", text: "你", comment: nil, selected: true),
+                KeyTaoPanelCandidate(index: 1, label: "2", text: "拟", comment: nil, selected: false),
+            ],
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+    )
+    let candView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: candState)
+    candView.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    candView.layoutSubviews()
+    let candElems = (candView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let firstCand = candElems.first { $0.accessibilityLabel == "你" }!
+    let firstKey = candElems.first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "q" }!
+    expectNear(firstCand.accessibilityFrameInContainerSpace.height, 38, "inline candidate height = bar - 2*inset = 38")
+    expectNear(firstCand.accessibilityFrameInContainerSpace.minY, 6, "inline candidate centred at inset 6")
+    expectNear(firstKey.accessibilityFrameInContainerSpace.minY - firstCand.accessibilityFrameInContainerSpace.maxY, 6, "gap below candidate equals row gap 6")
+
+    // Split layout uses the exact same even row stack.
+    let splitView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: .empty)
+    splitView.updateLayoutPresentation(KeyTaoIOSKeyboardLayoutPresentation(mode: .split, alternativeMode: .split, side: .right))
+    splitView.frame = CGRect(x: 0, y: 0, width: 700, height: 330)
+    splitView.layoutSubviews()
+    let splitKeys = (splitView.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+    let splitQ = splitKeys.first { $0.accessibilityLabel == "q" }!.accessibilityFrameInContainerSpace
+    let splitA = splitKeys.first { $0.accessibilityLabel == "a" }!.accessibilityFrameInContainerSpace
+    expectNear(splitQ.minY, 50, "split row 0 starts at bar bottom")
+    expectNear(splitQ.height, 64, "split row height = (280 - 24)/4 = 64")
+    expectNear(splitA.minY - splitQ.maxY, 6, "split row gap stays 6")
+}
+
+// =========================================================================
+// 2. Contract C on real KeyTaoIOSKeyboardView: blank beside a key (gapLeft/gapRight)
+// =========================================================================
+do {
+    let baseRows = KeyTaoIOSImeConfig.fallback.rows
+    for hg in [0, 4] as [CGFloat] {
+        var gapRows = baseRows
+        // 9-key row 1 with blank of 1 after the 5th key ("g").
+        gapRows[1][4].gapRight = 1
+        var gapCfg = config
+        gapCfg.rows = gapRows
+        gapCfg.horizontalGapDp = hg
+        gapCfg.verticalGapDp = 6
+        gapCfg.keyboardHeightDp = 238
+        gapCfg.candidateBarHeightDp = 50
+        let v = KeyTaoIOSKeyboardView(engine: engine, config: gapCfg, theme: theme, state: .empty)
+        v.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+        v.layoutSubviews()
+        let keys = (v.accessibilityElements ?? [])
+            .compactMap { $0 as? UIAccessibilityElement }
+            .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+        func keyRect(_ label: String) -> CGRect {
+            keys.first { $0.accessibilityLabel == label }!.accessibilityFrameInContainerSpace
+        }
+        let q = keyRect("q")
+        let p = keyRect("p")
+        let a = keyRect("a")
+        let g = keyRect("g")
+        let h = keyRect("h")
+        let l = keyRect("l")
+        expectNear(a.width, q.width, "9-key row keys keep exact 10-key width (hg=\(hg))")
+        expectNear(g.width, q.width, "key with gapRight keeps its drawn width (hg=\(hg))")
+        expectNear(h.minX - g.maxX, q.width + hg, "blank of 1 between g and h equals 1 key width + column gap (hg=\(hg))")
+        let row0Span = p.maxX - q.minX
+        let row1Span = l.maxX - a.minX
+        expectNear(row1Span, row0Span - hg, "9-key row with blank of 1 matches 10-key row width modulo 1 column gap (hg=\(hg))")
+        // Touch inside the blank goes to the nearer key, never a dead zone.
+        let blankLeft = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.25, y: g.midY)
+        let blankRight = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.75, y: g.midY)
+        expect(v.hitKeyLabel(at: blankLeft) == "g", "left half of blank hits g (hg=\(hg))")
+        expect(v.hitKeyLabel(at: blankRight) == "h", "right half of blank hits h (hg=\(hg))")
+    }
+}
+
+// =========================================================================
+// 3. Contract B: decoding title & toggle, older-core fallback, ordering,
+//    two-column toggles, fixed-width title column choices, wrapped fallback,
+//    and clipped panel edge.
+// =========================================================================
+
+// Older-core JSON (no title, no toggle) + new-core JSON (with title and toggle).
+let mixedSwitchJson = """
+[
+  {"name":"ascii_mode","options":[],"states":["中文","英文"],"title":"中英文","toggle":false},
+  {"name":"emoji","options":[],"states":["表情关","表情开"],"reset":1,"title":"表情","toggle":true},
+  {"name":"legacy_toggle","options":[],"states":["旧关","旧开"]},
+  {"options":["","opt_b","opt_c"],"states":["忽略","乙","丙"]}
+]
+""".data(using: .utf8)!
+let decodedSwitches = try JSONDecoder().decode([KeyTaoRimeSchemaSwitch].self, from: mixedSwitchJson)
+expect(decodedSwitches[0].title == "中英文" && decodedSwitches[0].toggle == false, "decodes title and toggle=false")
+expect(decodedSwitches[1].title == "表情" && decodedSwitches[1].toggle == true, "decodes title and toggle=true")
+expect(decodedSwitches[2].title == nil && decodedSwitches[2].toggle == nil, "older core JSON without title/toggle decodes as nil")
+expect(decodedSwitches[3].options == ["", "opt_b", "opt_c"], "JSON decoding keeps empty option slots")
+expect(decodedSwitches[3].optionNames == ["opt_b", "opt_c"], "optionNames omits blank slots")
+
+let fallbackResolved = KeyTaoRimeSwitchPanel.resolveEntries(
+    switches: decodedSwitches,
+    options: ["emoji": true, "legacy_toggle": false, "opt_c": true],
+    hideAsciiMode: false
+)
+expect(fallbackResolved.count == 4, "all 4 visible switches resolved")
+if case let .toggle(title, opt, _, enabled) = fallbackResolved[0] {
+    expect(title == "表情" && opt == "emoji" && enabled == true, "toggles come first with core title")
+} else { fail("entry 0 must be toggle 表情") }
+if case let .toggle(title, opt, _, enabled) = fallbackResolved[1] {
+    expect(title == "旧开" && opt == "legacy_toggle" && enabled == false, "older-core toggle falls back to second state")
+} else { fail("entry 1 must be legacy toggle") }
+if case let .choiceGroup(title, opts, _) = fallbackResolved[2] {
+    expect(title == "中英文" && opts.map(\.label) == ["中文", "英文"], "boolean choice with toggle=false resolves as choice group")
+} else { fail("entry 2 must be choice group 中英文") }
+if case let .choiceGroup(title, opts, _) = fallbackResolved[3] {
+    expect(title == "乙 / 丙" && opts.map(\.label) == ["乙", "丙"] && opts[1].selected, "older-core choice falls back to ' / ' joined states")
+} else { fail("entry 3 must be legacy choice group") }
+
+// Full Wanxiang-style panel test on real KeyTaoIOSKeyboardView.
 let switches: [KeyTaoRimeSchemaSwitch] = [
-    KeyTaoRimeSchemaSwitch(name: "ascii_mode", options: [], states: ["中文", "英文"], reset: nil),
+    KeyTaoRimeSchemaSwitch(name: "ascii_mode", options: [], states: ["中文", "英文"], reset: nil, title: "中英文", toggle: false),
     KeyTaoRimeSchemaSwitch(name: "hidden_flag", options: [], states: [], reset: 1),
-    KeyTaoRimeSchemaSwitch(name: "emoji", options: [], states: ["💀", "😄", "多余"], reset: 1),
+    KeyTaoRimeSchemaSwitch(name: "emoji", options: [], states: ["💀", "😄", "多余"], reset: 1, title: "表情", toggle: true),
     KeyTaoRimeSchemaSwitch(name: "one_state", options: [], states: ["仅一态"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["user_predict_off", "user_predict_reorder", "user_predict_post"], states: ["关闭预测", "上下文调频", "弹出预测"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["raw_input", "tone_display", "full_pinyin"], states: ["原编码", "有声调", "无声调"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["s2s", "s2t", "s2hk", "s2tw"], states: ["简体", "通繁", "港繁"], reset: nil),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["user_predict_off", "user_predict_reorder", "user_predict_post"], states: ["关闭预测", "上下文调频", "弹出预测"], reset: nil, title: "输入预测", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["raw_input", "tone_display", "full_pinyin"], states: ["原编码", "有声调", "无声调"], reset: nil, title: "编码显示", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["s2s", "s2t", "s2hk", "s2tw"], states: ["简体", "通繁", "港繁"], reset: nil, title: "简繁", toggle: false),
     KeyTaoRimeSchemaSwitch(name: nil, options: ["gap_a", "gap_b", "gap_c"], states: ["", "乙", "丙"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["only_a", "hidden_b"], states: ["仅此项"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: "ascii_punct", options: [], states: ["中文标点", "英文标点"], reset: nil),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["only_a", "hidden_b"], states: ["仅此项"], reset: nil, title: "单项", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: "ascii_punct", options: [], states: ["中标", "英标"], reset: nil, title: "标点", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: "english", options: [], states: ["英文关", "英文开"], reset: nil, title: "英文候选", toggle: true),
 ]
 let optionsMap: [String: Bool] = [
     "ascii_mode": false,
@@ -98,6 +285,7 @@ let optionsMap: [String: Bool] = [
     "only_a": false,
     "hidden_b": false,
     "ascii_punct": false,
+    "english": true,
 ]
 
 let rimeOptions = KeyTaoRimeOptionsState(
@@ -130,36 +318,74 @@ func elem(_ label: String) -> UIAccessibilityElement? {
     elems.first { $0.accessibilityLabel == label }
 }
 
-// Hidden unlabelled switch must not be shown; no 未选择 / 切换 text.
+// Hidden unlabelled switch must not be shown; no 未选择 / 切换 / ON / OFF text.
 expect(elems.allSatisfy { !($0.accessibilityLabel ?? "").contains("hidden_flag") }, "unlabelled switch must be hidden")
 expect(elems.allSatisfy { !($0.accessibilityLabel ?? "").contains("未选择") }, "must not show 未选择")
 expect(elems.allSatisfy { !($0.accessibilityLabel ?? "").contains("切换") }, "must not show 切换")
+expect(elems.allSatisfy {
+    let label = $0.accessibilityLabel ?? ""
+    return !label.contains("ON") && !label.contains("OFF")
+}, "toggles must not contain ON/OFF text")
 
-// Every labelled option of every radio group is a separate VoiceOver button with correct selected trait.
-for label in ["关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项"] {
-    expect(elem(label) != nil, "expected radio option element '\(label)'")
+// Toggles appear first in two columns, with title only and 开/关 accessibilityValue.
+let emojiToggle = elem("表情")!
+let oneStateToggle = elem("仅一态")!
+let englishToggle = elem("英文候选")!
+expect(emojiToggle.accessibilityTraits.contains(.selected) && emojiToggle.accessibilityValue == "开", "enabled toggle reports selected and 开")
+expect(!oneStateToggle.accessibilityTraits.contains(.selected) && oneStateToggle.accessibilityValue == "关", "disabled single-state toggle reports 关")
+expect(abs(emojiToggle.accessibilityFrameInContainerSpace.minY - oneStateToggle.accessibilityFrameInContainerSpace.minY) < 1, "first two toggles stand in two columns")
+expect(oneStateToggle.accessibilityFrameInContainerSpace.minX > emojiToggle.accessibilityFrameInContainerSpace.maxX, "second toggle is in column 2")
+expect(englishToggle.accessibilityFrameInContainerSpace.minY > emojiToggle.accessibilityFrameInContainerSpace.maxY, "third toggle wraps to next toggle row")
+
+// Choice titles appear after all toggles, share a fixed left column <= 30% width.
+let titleZhEn = elem("中英文")!
+let titlePredict = elem("输入预测")!
+let titleRaw = elem("编码显示")!
+let titleS2S = elem("简繁")!
+let titleFallback = elem("乙 / 丙")!
+expect(titleZhEn.accessibilityFrameInContainerSpace.minY > englishToggle.accessibilityFrameInContainerSpace.maxY, "choices follow all toggles")
+expectNear(titleZhEn.accessibilityFrameInContainerSpace.minX, titlePredict.accessibilityFrameInContainerSpace.minX, "choice titles align in left column")
+expectNear(titleZhEn.accessibilityFrameInContainerSpace.width, titlePredict.accessibilityFrameInContainerSpace.width, "choice titles share fixed column width")
+expect(titlePredict.accessibilityFrameInContainerSpace.width <= (390 - 21) * 0.30 + 0.5, "title column width <= 30% of panel width")
+expect(titleFallback.accessibilityTraits == .staticText, "choice title is exposed as staticText")
+
+// Every labelled option of every choice group is a separate VoiceOver button with correct selected trait.
+for label in ["中文", "英文", "关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项", "中标", "英标"] {
+    expect(elem(label) != nil, "expected choice option element '\(label)'")
 }
 // Unlabelled s2tw and gap_a are omitted.
-expect(elem("s2tw") == nil && elem("gap_a") == nil, "unlabelled radio options must be omitted")
+expect(elem("s2tw") == nil && elem("gap_a") == nil, "unlabelled choice options must be omitted")
 
-// Selected traits match librime (none on -> index 0 selected: 原编码, 仅此项).
+// Selected traits match librime (none on -> index 0 selected: 中文, 原编码, 仅此项, 中标).
+expect(elem("中文")!.accessibilityTraits.contains(.selected), "中文 must be selected")
+expect(!elem("英文")!.accessibilityTraits.contains(.selected), "英文 must not be selected")
 expect(elem("上下文调频")!.accessibilityTraits.contains(.selected), "上下文调频 must be selected")
 expect(!elem("关闭预测")!.accessibilityTraits.contains(.selected), "关闭预测 must not be selected")
 expect(elem("原编码")!.accessibilityTraits.contains(.selected), "原编码 must default to selected when none is on")
 expect(!elem("有声调")!.accessibilityTraits.contains(.selected), "有声调 must not be selected")
 expect(elem("通繁")!.accessibilityTraits.contains(.selected), "通繁 must be selected")
 expect(elem("丙")!.accessibilityTraits.contains(.selected), "丙 must be selected (positional alignment preserved)")
-expect(elem("仅此项")!.accessibilityTraits.contains(.selected), "single labelled radio option must be selected")
+expect(elem("仅此项")!.accessibilityTraits.contains(.selected), "single labelled option must be selected")
 
-// Radio groups start on their own line and next entries start on a new line.
+// Single-line segmented choices stand to the right of their title on one row, and next choice starts on a new line.
 let predict0 = elem("关闭预测")!.accessibilityFrameInContainerSpace
 let predict2 = elem("弹出预测")!.accessibilityFrameInContainerSpace
 let raw0 = elem("原编码")!.accessibilityFrameInContainerSpace
 let s2s0 = elem("简体")!.accessibilityFrameInContainerSpace
 expect(abs(predict0.minY - predict2.minY) < 1, "predict group fits on one row at 390pt")
-expect(raw0.minY > predict0.maxY, "next radio group starts on a new line")
-expect(abs(raw0.minX - predict0.minX) < 1, "radio group starts at left edge")
+expect(predict0.minX > titlePredict.accessibilityFrameInContainerSpace.maxX, "choices sit to the right of title column")
+expect(raw0.minY > predict0.maxY, "next choice group starts on a new line")
+expectNear(raw0.minX, predict0.minX, "segmented tracks align vertically across choice rows")
 expect(s2s0.minY > raw0.maxY, "s2s group starts on a new line")
+expect(titleS2S.accessibilityFrameInContainerSpace.minY > titleRaw.accessibilityFrameInContainerSpace.maxY, "choice titles advance per row")
+
+// Tapping a boolean choice option dispatches rimeOption true/false.
+spy.triggeredCommands.removeAll()
+expect(elem("英文")!.accessibilityActivate(), "activate 英文")
+expect(
+    spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeOption, value: "ascii_mode", fallbackValue: "true"),
+    "activating 英文 dispatches ascii_mode=true, got \(String(describing: spy.triggeredCommands.last))"
+)
 
 // Tapping a radio option dispatches rimeOption carrying ALL raw options (including unlabelled s2tw).
 spy.triggeredCommands.removeAll()
@@ -172,14 +398,6 @@ let fallback = cmd.fallbackValue ?? ""
 expect(fallback.contains("s2s") && fallback.contains("s2t") && fallback.contains("s2hk") && fallback.contains("s2tw"),
        "radio command must carry all raw group options including unlabelled s2tw, got '\(fallback)'")
 
-// Decoding JSON preserves empty positions, and buildRadioOptionUpdates turns off every other option.
-let json = """
-[{"options":["","opt_b","opt_c"],"states":["忽略","乙","丙"]}]
-""".data(using: .utf8)!
-let decodedSwitches = try JSONDecoder().decode([KeyTaoRimeSchemaSwitch].self, from: json)
-expect(decodedSwitches[0].options == ["", "opt_b", "opt_c"], "JSON decoding must keep empty option slots")
-expect(decodedSwitches[0].optionNames == ["opt_b", "opt_c"], "optionNames must omit blank slots")
-
 let updates = KeyTaoRimeSwitchPanel.buildRadioOptionUpdates(
     selectedOption: "s2hk",
     allGroupOptions: KeyTaoRimeSwitchPanel.decodeRadioGroupAction(fallback)!
@@ -188,24 +406,22 @@ expect(updates.count == 4, "all 4 options updated")
 expect(updates.filter { $0.1 }.map(\.0) == ["s2hk"], "exactly one option enabled")
 expect(Set(updates.filter { !$0.1 }.map(\.0)) == Set(["s2s", "s2t", "s2tw"]), "all other options disabled including unlabelled s2tw")
 
-// Long labels wrap onto multiple rows instead of squeezing narrower than their natural width.
+// Long labels wrap onto multiple rows with the title placed ABOVE them.
 let longLabels = ["关闭辅助码提示", "仅首字显示辅助码提示", "全词显示辅助码与声调提示"]
-let longCells = KeyTaoRimeSwitchPanel.layoutRadioGroupCells(
+let longLayout = KeyTaoRimeSwitchPanel.layoutChoiceGroup(
     labels: longLabels,
     availableWidth: 369,
+    titleColumnWidth: 60,
     gap: 7,
-    rowHeight: 44,
-    horizontalChrome: 36,
-    minCellWidth: 56,
-    measureText: { CGFloat($0.count) * 14 }
+    measureSegmentText: { CGFloat($0.count) * 13 },
+    measureWrappedText: { CGFloat($0.count) * 14 }
 )
-expect(longCells.count == 3 && longCells[2].top > longCells[0].top, "long labels wrap onto new row")
-for (idx, cell) in longCells.enumerated() {
-    expect(cell.width >= CGFloat(longLabels[idx].count) * 14 + 36 - 0.5, "cell \(idx) must not cut label")
+expect(longLayout.wrapped && longLayout.trackRect == nil, "long labels fall back to wrapped layout")
+expect(longLayout.cells.count == 3 && longLayout.cells[2].top > longLayout.cells[0].top, "long labels wrap onto new row")
+expect(longLayout.cells[0].top >= longLayout.titleRect.maxY, "title sits above wrapped choices")
+for (idx, cell) in longLayout.cells.enumerated() {
+    expect(cell.width >= CGFloat(longLabels[idx].count) * 14 + KeyTaoRimeSwitchPanel.radioHorizontalChrome - 0.5, "cell \(idx) must not cut label")
 }
-
-// Single-state toggle is shown (matching librime has_state_label(option, 0)).
-expect(elems.contains { ($0.accessibilityLabel ?? "").contains("仅一态") }, "single-state toggle must be shown")
 
 // Chinese switch snapshot covers radio groups and unlabelled hidden switches.
 let snap = keyTaoChineseSwitchSnapshot(
@@ -221,10 +437,13 @@ expect(snap["s2t"] == true && snap["s2tw"] == false, "radio options preserved in
 view.frame = CGRect(x: 0, y: 0, width: 390, height: 300)
 view.layoutSubviews()
 let compactElems = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
-let panelElems = compactElems.filter { elem in
-    let label = elem.accessibilityLabel ?? ""
-    return ["关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项"].contains(label)
-}
+let panelLabels: Set<String> = [
+    "表情", "仅一态", "英文候选", "中英文", "中文", "英文",
+    "输入预测", "关闭预测", "上下文调频", "弹出预测",
+    "编码显示", "原编码", "有声调", "无声调",
+    "简繁", "简体", "通繁", "港繁",
+]
+let panelElems = compactElems.filter { panelLabels.contains($0.accessibilityLabel ?? "") }
 expect(!panelElems.isEmpty, "expected visible panel elements at 390x300")
 for element in panelElems {
     let frame = element.accessibilityFrameInContainerSpace
@@ -233,14 +452,19 @@ for element in panelElems {
     expect(frame.maxY <= 300.0 + 0.5,
            "VoiceOver frame for '\(element.accessibilityLabel ?? "")' extended past keyboardBottom (300): \(frame)")
 }
-let straddling = panelElems.first { $0.accessibilityLabel == "关闭预测" }!
-expect(abs(straddling.accessibilityFrameInContainerSpace.maxY - 300.0) < 0.5,
-       "straddling cell must be clipped flush to keyboardBottom (300): \(straddling.accessibilityFrameInContainerSpace)")
-// Touch below keyboardBottom() must not reach the clipped-out lower portion of the cell.
-expect(!view.beginAuxiliaryTouch(at: CGPoint(x: straddling.accessibilityFrameInContainerSpace.midX, y: 310)),
-       "touch below keyboardBottom must be ignored")
-// Touch inside the visible upper portion above keyboardBottom() still hits the panel.
-expect(view.beginAuxiliaryTouch(at: CGPoint(x: straddling.accessibilityFrameInContainerSpace.midX, y: 290)),
-       "touch inside visible clipped rect must still hit panel")
+let straddling = panelElems.first {
+    $0.accessibilityTraits.contains(.button)
+        && abs($0.accessibilityFrameInContainerSpace.maxY - 300.0) < 0.5
+}
+expect(straddling != nil, "expected a button straddling keyboardBottom (300)")
+if let straddling {
+    let f = straddling.accessibilityFrameInContainerSpace
+    // Touch below keyboardBottom() must not reach the clipped-out lower portion of the cell.
+    expect(!view.beginAuxiliaryTouch(at: CGPoint(x: f.midX, y: 310)),
+           "touch below keyboardBottom must be ignored")
+    // Touch inside the visible upper portion above keyboardBottom() still hits the panel.
+    expect(view.beginAuxiliaryTouch(at: CGPoint(x: f.midX, y: min(f.midY, 295))),
+           "touch inside visible clipped rect must still hit panel")
+}
 
 print("PASS: RimeSwitchPanelTests")
