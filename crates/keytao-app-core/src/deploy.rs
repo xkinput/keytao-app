@@ -1610,6 +1610,7 @@ pub(crate) fn deploy_active_package_standalone(data_dir: &Path, root: &Path) -> 
     deploy_active_package_standalone_with(
         data_dir,
         root,
+        std::time::Duration::from_secs(60),
         |root, shared, targets, on_progress| {
             keytao_core::isolated_deploy::deploy_packages(root, shared, None, targets, on_progress)
         },
@@ -1620,6 +1621,7 @@ pub(crate) fn deploy_active_package_standalone(data_dir: &Path, root: &Path) -> 
 fn deploy_active_package_standalone_with(
     data_dir: &Path,
     root: &Path,
+    lock_wait: std::time::Duration,
     deploy_rime: impl FnOnce(
         &Path,
         &Path,
@@ -1633,7 +1635,7 @@ fn deploy_active_package_standalone_with(
     }
 
     let plan = crate::packages::safe_path(root, ANDROID_DEPLOY_PLAN_FILE)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + lock_wait;
     let plan_lock = loop {
         match try_isolated_plan_lock(root) {
             Ok(lock) => {
@@ -1644,7 +1646,7 @@ fn deploy_active_package_standalone_with(
                 }
                 break lock;
             }
-            Err(PlanLockError::Busy(error)) => {
+            Err(PlanLockError::Busy(_)) => {
                 if plan.try_exists().map_err(|err| err.to_string())? {
                     // Pause briefly so the App's queued deploy request can arrive in
                     // KeytaoRimeDeployService before this batch finishes with busy.
@@ -1652,7 +1654,7 @@ fn deploy_active_package_standalone_with(
                     return Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned());
                 }
                 if std::time::Instant::now() >= deadline {
-                    return Err(error);
+                    return Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -2280,6 +2282,7 @@ mod tests {
         deploy_active_package_standalone_with(
             &data_dir,
             &root,
+            std::time::Duration::from_secs(60),
             |root, _shared, targets, on_progress| {
                 assert_eq!(targets.len(), 1);
                 assert_eq!(targets[0].package_key, "builtin/keytao");
@@ -2352,6 +2355,7 @@ mod tests {
         let result = deploy_active_package_standalone_with(
             &data_dir,
             &root,
+            std::time::Duration::from_secs(60),
             |_root, _shared, targets, on_progress| {
                 on_progress(DeployProgress {
                     package_key: targets[0].package_key.clone(),
@@ -2384,9 +2388,14 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let result = deploy_active_package_standalone_with(&data_dir, &root, |_, _, _, _| {
-            panic!("standalone deploy must not run when App plan appears");
-        });
+        let result = deploy_active_package_standalone_with(
+            &data_dir,
+            &root,
+            std::time::Duration::from_secs(60),
+            |_, _, _, _| {
+                panic!("standalone deploy must not run when App plan appears");
+            },
+        );
         let elapsed = started.elapsed();
         writer.join().unwrap();
 
@@ -2400,6 +2409,31 @@ mod tests {
     }
 
     #[test]
+    fn standalone_android_deploy_returns_busy_after_lock_wait_without_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, root) = setup_standalone_android_fixture(dir.path());
+        let _held = isolated_plan_lock(&root).unwrap();
+
+        let started = std::time::Instant::now();
+        let result = deploy_active_package_standalone_with(
+            &data_dir,
+            &root,
+            std::time::Duration::from_millis(200),
+            |_, _, _, _| {
+                panic!("standalone deploy must not run while plan lock is held");
+            },
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= std::time::Duration::from_millis(150)
+                && elapsed < std::time::Duration::from_secs(2),
+            "expected lock wait without plan to time out promptly, took {elapsed:?}: {result:?}"
+        );
+        assert_eq!(result, Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned()));
+    }
+
+    #[test]
     fn standalone_android_deploy_removes_orphaned_plan_when_lock_is_free() {
         let dir = tempfile::tempdir().unwrap();
         let (data_dir, root) = setup_standalone_android_fixture(dir.path());
@@ -2410,6 +2444,7 @@ mod tests {
         let result = deploy_active_package_standalone_with(
             &data_dir,
             &root,
+            std::time::Duration::from_secs(60),
             |_root, _shared, targets, on_progress| {
                 ran_standalone = true;
                 on_progress(DeployProgress {
@@ -2461,9 +2496,14 @@ mod tests {
             false,
             |_, _| panic!("IME request must never claim App plan"),
             || {
-                deploy_active_package_standalone_with(&data_dir, &root, |_, _, _, _| {
-                    panic!("standalone deploy must not compile while App plan is active");
-                })
+                deploy_active_package_standalone_with(
+                    &data_dir,
+                    &root,
+                    std::time::Duration::from_secs(60),
+                    |_, _, _, _| {
+                        panic!("standalone deploy must not compile while App plan is active");
+                    },
+                )
             },
         );
         let elapsed = started.elapsed();
@@ -2487,6 +2527,7 @@ mod tests {
                 deploy_active_package_standalone_with(
                     &data_dir,
                     &root,
+                    std::time::Duration::from_secs(60),
                     |_root, _shared, targets, on_progress| {
                         ran_standalone = true;
                         on_progress(DeployProgress {
@@ -2521,6 +2562,7 @@ mod tests {
             deploy_active_package_standalone_with(
                 &data_clone,
                 &root_clone,
+                std::time::Duration::from_secs(60),
                 |_root, _shared, targets, on_progress| {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
