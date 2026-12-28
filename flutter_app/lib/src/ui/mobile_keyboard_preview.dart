@@ -1025,11 +1025,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       }.contains(action);
       final label = switch (action) {
         'space' when schemeName.isNotEmpty => schemeName,
-        'mode' =>
-          asciiMode
-              ? (theme['modeHint']['englishText'] as String? ?? '英')
-              : (theme['modeHint']['chineseText'] as String? ??
-                    (shiftedLabel.isNotEmpty ? shiftedLabel : '中')),
+        'mode' => shiftedLabel,
         _ => shiftedLabel,
       };
       final activeMnemonic = showMnemonics ? spec.mnemonic : null;
@@ -1052,6 +1048,8 @@ class MobileKeyboardPreview extends StatelessWidget {
         ('backspace', 'filled') => AppIcons.backspaceFilled,
         ('backspace', _) => AppIcons.backspace,
         ('shift', _) => AppIcons.arrowBigUp,
+        ('mode', _) when shiftedLabel.isEmpty =>
+          asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
         _ => null,
       };
       final keyId = asciiMode
@@ -2212,35 +2210,29 @@ class MobileKeyboardPreview extends StatelessWidget {
               )
             else if (showToolbar)
               () {
-                Widget buildLanguageTile(double tileWidth) {
-                  final fontSize =
-                      18.0 * (barItemHeight / 38.0).clamp(0.75, 1.2);
-                  return SizedBox(
-                    width: tileWidth,
-                    child: tile(
-                      Semantics(
-                        label: asciiMode ? '英文' : '中文',
-                        hint: asciiMode ? '点按切换到中文' : '点按切换到英文',
-                        excludeSemantics: true,
-                        child: edit(
-                          Text(
-                            asciiMode ? '英' : '中',
-                            key: const ValueKey('mobile-toolbar-language'),
-                            textScaler: TextScaler.noScaling,
-                            style: textStyle(
-                              fontSize,
-                              _color(toolbar, 'foreground'),
-                              FontWeight.w600,
-                            ),
-                          ),
-                          '${toolbarPath}foreground',
-                          '中英切换字色',
+                Widget buildLanguageTile(double tileWidth) => SizedBox(
+                  width: tileWidth,
+                  child: tile(
+                    Semantics(
+                      label: asciiMode ? '英文' : '中文',
+                      hint: asciiMode ? '点按切换到中文' : '点按切换到英文',
+                      excludeSemantics: true,
+                      child: edit(
+                        Icon(
+                          asciiMode
+                              ? AppIcons.alphabetLatin
+                              : AppIcons.alphabetChinese,
+                          key: const ValueKey('mobile-toolbar-language'),
+                          size: 22,
+                          color: _color(toolbar, 'foreground'),
                         ),
+                        '${toolbarPath}foreground',
+                        '中英切换图标字色',
                       ),
-                      active: true,
                     ),
-                  );
-                }
+                    active: true,
+                  ),
+                );
                 Widget buildTextChip(String text, double minWidth) =>
                     ConstrainedBox(
                       constraints: BoxConstraints(minWidth: minWidth),

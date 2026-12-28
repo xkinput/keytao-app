@@ -506,10 +506,13 @@ void main() {
   );
 
   testWidgets(
-    'toolbar language key shows only current 中/英 at icon width without En',
+    'toolbar language key and unlabelled mode keys show alphabetChinese/alphabetLatin icons',
     (tester) async {
       configureScreen(tester);
-      for (final (ascii, expected) in const [(false, '中'), (true, '英')]) {
+      for (final (ascii, expectedIcon) in const [
+        (false, AppIcons.alphabetChinese),
+        (true, AppIcons.alphabetLatin),
+      ]) {
         await tester.pumpWidget(
           KeyTaoTheme(
             platform: BridgePlatform.android,
@@ -524,6 +527,19 @@ void main() {
                   showToolbar: true,
                   showCandidates: false,
                   fullHeight: true,
+                  layoutOverride: const {
+                    'height': 238.0,
+                    'candidateBarHeight': 50.0,
+                    'verticalGap': 6.0,
+                    'horizontalGap': 4.0,
+                    'outerInset': 6.0,
+                    'rows': [
+                      [
+                        {'label': '', 'action': {'type': 'mode', 'value': 'toggle'}},
+                        {'label': '自定义', 'action': {'type': 'mode', 'value': 'toggle'}},
+                      ],
+                    ],
+                  },
                 ),
               ),
             ),
@@ -531,13 +547,15 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final langText = tester.widget<Text>(
+        final langIcon = tester.widget<Icon>(
           find.byKey(const ValueKey('mobile-toolbar-language')),
         );
-        expect(langText.data, expected);
-        expect(langText.style?.fontWeight, FontWeight.w600);
-        expect(langText.style?.fontSize, closeTo(18.0, 0.5));
+        expect(langIcon.icon, expectedIcon);
+        expect(langIcon.size, 22);
         expect(find.text('En'), findsNothing);
+        // Unlabelled mode key also uses the alphabet icon; labelled mode key keeps its label.
+        expect(find.byIcon(expectedIcon), findsNWidgets(2));
+        expect(find.text('自定义'), findsOneWidget);
       }
     },
     variant: platform,
