@@ -474,8 +474,9 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
     assert_eq!(sent_bundled.pointer("/dark/pc/panel/backgroundImage"), Some(&json!("sky-night-panel")));
     assert_eq!(sent_bundled.pointer("/dark/mobile/keyboard/backgroundImage"), Some(&json!("leaves-night")));
 
-    // Retired bundled pictures (ink-mist, tidal-blue, dune-light, old recipe hashes) are now
-    // treated like the user's own pictures and stripped on market share.
+    // Retired bundled pictures (ink-mist, tidal-blue, dune-light, old recipe hashes) are kept
+    // on the user's local theme, and treated like own pictures (stripped everywhere, including
+    // non-backgroundImage unknown fields) on market share.
     let retired_pics = json!({
         "version": 3,
         "meta": { "id": "my.retiredpics", "name": "Retired Pics" },
@@ -486,10 +487,20 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
         "dark": {
             "pc": { "panel": { "backgroundImage": "tidal-blue" } },
             "mobile": { "keyboard": { "backgroundImage": "dune-light" } }
+        },
+        "extension": {
+            "backdrop": "ink-mist",
+            "alternates": ["tidal-blue", "dune-light"]
         }
     })
     .to_string();
     theme_store::import_theme(&paths.theme_path, &retired_pics, false).unwrap();
+    // Local theme keeps its retired pictures intact.
+    let local_export = theme_store::export_theme(&paths.theme_path, "my.retiredpics").unwrap();
+    let local_val: Value = serde_json::from_str(&local_export.json).unwrap();
+    assert_eq!(local_val.pointer("/light/pc/panel/backgroundImage"), Some(&json!("ink-mist")));
+    assert_eq!(local_val.pointer("/dark/pc/panel/backgroundImage"), Some(&json!("tidal-blue")));
+    assert_eq!(local_val.pointer("/dark/mobile/keyboard/backgroundImage"), Some(&json!("dune-light")));
     let (stripped_json, _, removed_retired) =
         prepare_share_content_in(&paths, MarketKind::Theme, "my.retiredpics").unwrap();
     assert!(removed_retired);
@@ -499,9 +510,15 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
         "/light/mobile/keyboard/backgroundImage",
         "/dark/pc/panel/backgroundImage",
         "/dark/mobile/keyboard/backgroundImage",
+        "/extension/backdrop",
     ] {
         assert!(stripped_val.pointer(ptr).is_none(), "retired image leaked at {ptr}");
     }
+    assert_eq!(
+        stripped_val.pointer("/extension/alternates"),
+        Some(&json!([])),
+        "retired image ids in non-backgroundImage arrays must also be stripped"
+    );
 
     // Theme 3: light/root loses own picture -> dark must NOT keep empty "" override that changes look.
     let light_with_dark_empty = json!({
