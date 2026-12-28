@@ -89,6 +89,19 @@ final class KeyTaoAppDelegate: NSObject, NSApplicationDelegate {
     // Bring the shared runtime up before the first client connects, so librime
     // initialization never happens inside a synchronous IMKit callback.
     KeyTaoRuntime.shared.start()
+    VoiceDictationCoordinator.configureRuntimeHooks(
+      refreshEngineChoice: {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return KeyTaoVoiceEngineStore.shared.refresh(userDir: resolveUserDataDir(home: home))
+      },
+      openAppAction: { url in
+        KeyTaoRuntime.openAppAction(url)
+      }
+    )
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    KeyTaoInputController.prepareForShutdown()
   }
 }
 

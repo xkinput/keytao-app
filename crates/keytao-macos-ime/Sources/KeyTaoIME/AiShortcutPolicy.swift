@@ -55,6 +55,7 @@ struct KeyTaoAiShortcuts: Decodable, Equatable {
     var assistant: KeyTaoAiShortcutBinding?
     var liveTranslate: KeyTaoAiShortcutBinding?
     var livePolish: KeyTaoAiShortcutBinding?
+    var voice: KeyTaoAiShortcutBinding?
 
     static let defaults = KeyTaoAiShortcuts(
         assistant: KeyTaoAiShortcutBinding(
@@ -76,6 +77,13 @@ struct KeyTaoAiShortcuts: Decodable, Equatable {
             spec: "Control+Alt+p",
             display: "⌃⌥P",
             key: 0x70,
+            modifiers: rimeModifierControl | rimeModifierAlt
+        ),
+        voice: KeyTaoAiShortcutBinding(
+            isDefault: true,
+            spec: "Control+Alt+r",
+            display: "⌃⌥R",
+            key: 0x72,
             modifiers: rimeModifierControl | rimeModifierAlt
         )
     )
@@ -108,6 +116,15 @@ struct KeyTaoAiShortcuts: Decodable, Equatable {
             return .polish
         }
         return nil
+    }
+
+    func matchesVoice(_ event: NSEvent) -> Bool {
+        matchesVoice(KeyTaoAiKeyEvent(event))
+    }
+
+    func matchesVoice(_ event: KeyTaoAiKeyEvent) -> Bool {
+        guard let binding = voice else { return false }
+        return Self.matches(binding, defaultKeyCode: kVK_ANSI_R, event: event)
     }
 
     func menuTitle(base: String, binding: KeyTaoAiShortcutBinding?) -> String {
@@ -246,6 +263,82 @@ final class KeyTaoAiShortcutsStore {
         shortcuts = next
         lock.unlock()
         return changed
+    }
+}
+
+enum KeyTaoVoiceEngine: String, Equatable {
+    case system = "system"
+    case senseVoice = "sensevoice"
+
+    static func fromSetting(_ raw: String?) -> KeyTaoVoiceEngine {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return .system
+        }
+        return trimmed == "sensevoice" ? .senseVoice : .system
+    }
+
+    static func read(fromUserDir userDir: String) -> KeyTaoVoiceEngine {
+        let url = URL(fileURLWithPath: userDir).appendingPathComponent("keytao-ime.json")
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true,
+              let size = values.fileSize,
+              size > 0, size <= 256 * 1024,
+              let data = try? Data(contentsOf: url),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return .system
+        }
+        return fromSetting(object["voiceEngine"] as? String)
+    }
+}
+
+final class KeyTaoVoiceEngineStore {
+    static let shared = KeyTaoVoiceEngineStore()
+
+    private let lock = NSLock()
+    private var engine: KeyTaoVoiceEngine = .system
+    private var lastStamp: (path: String, mtime: Date?, size: Int?)?
+
+    private init() {}
+
+    var current: KeyTaoVoiceEngine {
+        lock.lock()
+        defer { lock.unlock() }
+        return engine
+    }
+
+    @discardableResult
+    func update(_ next: KeyTaoVoiceEngine) -> Bool {
+        lock.lock()
+        let changed = engine != next
+        engine = next
+        lock.unlock()
+        return changed
+    }
+
+    @discardableResult
+    func refresh(userDir: String) -> KeyTaoVoiceEngine {
+        let path = (userDir as NSString).appendingPathComponent("keytao-ime.json")
+        let url = URL(fileURLWithPath: path)
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let mtime = values?.contentModificationDate
+        let size = values?.fileSize
+
+        lock.lock()
+        if let stamp = lastStamp, stamp.path == path, stamp.mtime == mtime, stamp.size == size {
+            let cached = engine
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = KeyTaoVoiceEngine.read(fromUserDir: userDir)
+        lock.lock()
+        engine = resolved
+        lastStamp = (path, mtime, size)
+        lock.unlock()
+        return resolved
     }
 }
 
