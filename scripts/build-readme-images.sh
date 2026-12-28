@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RAW_DIR="${README_SHOTS_DIR:-$ROOT/target/readme-shots}"
+SHOWCASE_DIR="$ROOT/docs/images/showcase"
+DEMO_DIR="$ROOT/docs/images/demo"
+
+for cmd in flutter cwebp magick ffmpeg; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Missing required tool: $cmd" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$RAW_DIR" "$SHOWCASE_DIR" "$DEMO_DIR"
+
+echo "==> Running Flutter screenshot & animation generator"
+(
+  cd "$ROOT/flutter_app"
+  SCREENSHOTS=1 README_SHOTS_DIR="$RAW_DIR" \
+    timeout 300 flutter test --concurrency=2 test/screenshots/readme_showcase_test.dart
+)
+
+echo "==> Converting stills to WebP"
+STILLS=(
+  desktop
+  phone
+  keyboard
+  candidate
+  skin
+  editor-desktop
+  editor-phone
+  layout-editor
+  library
+  ai
+)
+for name in "${STILLS[@]}"; do
+  for mode in light dark; do
+    src="$RAW_DIR/stills/${name}-${mode}.png"
+    dst="$SHOWCASE_DIR/${name}-${mode}.webp"
+    if [ -f "$src" ]; then
+      cwebp -quiet -q 88 -m 6 "$src" -o "$dst"
+    fi
+  done
+done
+
+echo "==> Converting Hero artwork to JPEG"
+for hero in showcase showcase-dark; do
+  src="$RAW_DIR/hero/${hero}.png"
+  dst="$ROOT/docs/images/${hero}.jpg"
+  if [ -f "$src" ]; then
+    magick "$src" -quality 92 -sampling-factor 4:4:4 -strip "$dst"
+  fi
+done
+
+echo "==> Encoding animations to GIF and poster WebP"
+DEMOS=(press-effects theme-editing ai)
+FPS=25
+for name in "${DEMOS[@]}"; do
+  frame_dir="$RAW_DIR/demo/${name}"
+  if [ ! -d "$frame_dir" ]; then
+    continue
+  fi
+  first_frame="$frame_dir/frame_0000.png"
+  if [ -f "$first_frame" ]; then
+    cwebp -quiet -q 88 -m 6 "$first_frame" -o "$DEMO_DIR/${name}.webp"
+  fi
+  palette="$RAW_DIR/demo/${name}-palette.png"
+  out_gif="$DEMO_DIR/${name}.gif"
+  ffmpeg -v error -y -framerate "$FPS" -i "$frame_dir/frame_%04d.png" \
+    -vf "palettegen=max_colors=256:stats_mode=diff" \
+    "$palette"
+  ffmpeg -v error -y -framerate "$FPS" -i "$frame_dir/frame_%04d.png" -i "$palette" \
+    -lavfi "paletteuse=dither=sierra2_4a:diff_mode=rectangle" \
+    -loop 0 "$out_gif"
+  rm -f "$palette"
+done
+
+echo "==> Cleaning temporary raw frames"
+rm -rf "$RAW_DIR"
+
+echo "==> Output sizes"
+ls -lh "$ROOT/docs/images/showcase.jpg" "$ROOT/docs/images/showcase-dark.jpg" \
+  "$SHOWCASE_DIR"/*.webp "$DEMO_DIR"/*.gif "$DEMO_DIR"/*.webp 2>/dev/null || true
