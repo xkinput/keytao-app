@@ -38,7 +38,7 @@ const ONSET_FRAMES: usize = 4; // 80 ms
 const RESUME_FRAMES: usize = 3; // 60 ms
 
 /// Minimum trailing silence before requiring `RESUME_FRAMES` confirmation again.
-const PAUSE_CONFIRM_GATE_SAMPLES: usize = FRAME_SAMPLES * 12; // 240 ms
+const PAUSE_CONFIRM_GATE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
 
 /// Live status snapshot emitted by a streaming [`Session`].
 #[derive(Debug, Clone, PartialEq)]
@@ -148,8 +148,8 @@ pub struct Session {
     cached_final: Option<Result<String, bool>>,
 }
 
-/// Recent stationary window for fast adaptation to quiet background noise after speech (300 ms).
-const QUIET_FLOOR_WINDOW_FRAMES: usize = 15;
+/// Recent stationary window for fast adaptation to quiet background noise after speech (240 ms).
+const QUIET_FLOOR_WINDOW_FRAMES: usize = 12;
 
 /// Sliding window length for upward noise-floor adaptation to loud steady noise (~0.8 s).
 const FLOOR_WINDOW_FRAMES: usize = 40;
@@ -250,7 +250,7 @@ impl SpeechTracker {
             let p50 = recent[QUIET_FLOOR_WINDOW_FRAMES / 2];
             let p90 = recent[QUIET_FLOOR_WINDOW_FRAMES * 90 / 100];
             if p50 > self.noise_floor && p15 <= 0.008 && p90 <= p15 * 1.35 {
-                self.noise_floor = self.noise_floor * 0.55 + p50 * 0.45;
+                self.noise_floor = self.noise_floor * 0.45 + p50 * 0.55;
             }
         }
 
