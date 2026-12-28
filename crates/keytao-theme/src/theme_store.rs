@@ -806,33 +806,8 @@ fn save_library_source(theme_path: &Path, source: &ThemeSource) -> Result<(), St
 }
 
 fn write_store_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
-    let temporary = path.with_file_name(format!(
-        ".{}.{}.{}.tmp",
-        path.file_stem().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|error| {
-            format!(
-                "Create theme temporary file {}: {error}",
-                temporary.display()
-            )
-        })?;
-    let result = (|| {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|error| format!("Write theme store file {}: {error}", path.display()))
+    crate::write_file_atomic(path, content.as_bytes())
+        .map_err(|error| format!("Write theme store file {}: {error}", path.display()))
 }
 
 /// Duplicate into the editable namespace without changing the active theme.
