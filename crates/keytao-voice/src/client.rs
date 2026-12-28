@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, ExitStatus};
@@ -90,7 +91,7 @@ struct SharedState {
     text: String,
     level: f32,
     stage: InternalStage,
-    completed_text: Option<String>,
+    completed_texts: VecDeque<String>,
     active_child_gen: Option<u64>,
     active_child_pid: Option<u32>,
     shutting_down: bool,
@@ -105,7 +106,7 @@ impl SharedState {
             text: String::new(),
             level: 0.0,
             stage: InternalStage::Idle,
-            completed_text: None,
+            completed_texts: VecDeque::new(),
             active_child_gen: None,
             active_child_pid: None,
             shutting_down: false,
@@ -254,7 +255,7 @@ impl SharedState {
                 );
                 if valid_stage {
                     if !text.is_empty() {
-                        self.completed_text = Some(text);
+                        self.completed_texts.push_back(text);
                     }
                     self.set_hidden_idle();
                 }
@@ -352,6 +353,7 @@ enum SupervisorCmd {
         child_gen: u64,
     },
     RetryStart {
+        child_gen: u64,
         id: u64,
         model: String,
     },
@@ -379,19 +381,11 @@ impl ActiveChild {
         }
     }
 
-    fn kill_nonblocking(&mut self) {
-        self.writer_tx.take();
-        let mut slot = self.child_slot.lock().unwrap();
-        if let Some(child) = slot.as_mut() {
-            child.kill();
-        }
-    }
-
     fn shutdown_and_join(mut self, allow_graceful_eof: bool) {
         // Close stdin first so a healthy helper exits cleanly on EOF.
         self.writer_tx.take();
         if allow_graceful_eof {
-            let deadline = Instant::now() + Duration::from_millis(200);
+            let deadline = Instant::now() + Duration::from_millis(100);
             loop {
                 let done = {
                     let mut slot = self.child_slot.lock().unwrap();
@@ -435,7 +429,6 @@ pub struct Dictation {
     spec: HelperSpec,
     state: Arc<Mutex<SharedState>>,
     cmd_tx: Option<Sender<SupervisorCmd>>,
-    supervisor: Option<JoinHandle<()>>,
 }
 
 impl Dictation {
@@ -444,7 +437,6 @@ impl Dictation {
             spec,
             state: Arc::new(Mutex::new(SharedState::new())),
             cmd_tx: None,
-            supervisor: None,
         }
     }
 
@@ -454,12 +446,11 @@ impl Dictation {
             let tx_retry = tx.clone();
             let spec = self.spec.clone();
             let state = Arc::clone(&self.state);
-            let handle = thread::Builder::new()
+            let _ = thread::Builder::new()
                 .name("keytao-voice-supervisor".into())
                 .spawn(move || supervisor_loop(spec, state, rx, tx_retry))
                 .expect("failed to spawn keytao-voice supervisor thread");
             self.cmd_tx = Some(tx);
-            self.supervisor = Some(handle);
         }
         self.cmd_tx.as_ref().unwrap()
     }
@@ -503,12 +494,10 @@ impl Dictation {
                 }
                 InternalStage::Starting { id, .. } => {
                     let id = *id;
-                    st.completed_text = None;
                     st.set_hidden_idle();
                     Action::SendCancel { id }
                 }
                 InternalStage::Idle | InternalStage::Error { .. } => {
-                    st.completed_text = None;
                     st.dictation += 1;
                     let id = st.dictation;
                     match model {
@@ -620,7 +609,7 @@ impl Dictation {
     pub fn cancel(&mut self) {
         let cancel_id = {
             let mut st = self.state.lock().unwrap();
-            st.completed_text = None;
+            st.completed_texts.clear();
             let active_id = match st.stage {
                 InternalStage::Starting { id, .. }
                 | InternalStage::Listening { id, .. }
@@ -665,10 +654,10 @@ impl Dictation {
         view
     }
 
-    /// Returns finished dictation text once per dictation, then `None`.
+    /// Returns finished dictation texts in FIFO order, once each, then `None`.
     pub fn take_text(&mut self) -> Option<String> {
         let mut st = self.state.lock().unwrap();
-        st.completed_text.take()
+        st.completed_texts.pop_front()
     }
 
     /// True while a dictation is starting, listening, converting, or showing an error bar.
@@ -693,10 +682,22 @@ impl Drop for Dictation {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(SupervisorCmd::Shutdown);
         }
-        if let Some(handle) = self.supervisor.take() {
-            let _ = handle.join();
+    }
+}
+
+fn end_and_reap(
+    child: ActiveChild,
+    state: &Arc<Mutex<SharedState>>,
+    allow_graceful_eof: bool,
+) {
+    {
+        let mut st = state.lock().unwrap();
+        if st.active_child_gen == Some(child.generation) {
+            st.active_child_gen = None;
+            st.active_child_pid = None;
         }
     }
+    child.shutdown_and_join(allow_graceful_eof);
 }
 
 fn supervisor_loop(
@@ -706,83 +707,81 @@ fn supervisor_loop(
     tx_retry: Sender<SupervisorCmd>,
 ) {
     let mut current: Option<ActiveChild> = None;
-    let mut retired: Vec<ActiveChild> = Vec::new();
     let mut next_gen: u64 = 1;
     let mut active_audio_id: Option<u64> = None;
+    let mut last_started_id: u64 = 0;
 
     while let Ok(cmd) = rx.recv() {
-        reap_finished_retired(&mut retired);
-
         match cmd {
             SupervisorCmd::Shutdown => {
                 if let Some(child) = current.take() {
-                    child.shutdown_and_join(true);
-                }
-                for child in retired.drain(..) {
-                    child.shutdown_and_join(false);
+                    end_and_reap(child, &state, true);
                 }
                 break;
             }
             SupervisorCmd::KillChild { child_gen } => {
-                if let Some(ref mut child) = current
-                    && child.generation == child_gen
-                {
-                    child.kill_nonblocking();
+                if current.as_ref().is_some_and(|c| c.generation == child_gen) {
                     if let Some(c) = current.take() {
-                        retired.push(c);
+                        end_and_reap(c, &state, false);
                     }
                     active_audio_id = None;
                 }
             }
             SupervisorCmd::ChildExited { child_gen } => {
-                if let Some(ref child) = current
-                    && child.generation == child_gen
-                {
+                if current.as_ref().is_some_and(|c| c.generation == child_gen) {
                     if let Some(c) = current.take() {
-                        c.shutdown_and_join(false);
+                        end_and_reap(c, &state, false);
                     }
                     active_audio_id = None;
                 }
             }
             SupervisorCmd::Start { id, model } => {
-                // Skip stale starts if a newer dictation already superseded this one.
-                if !is_current_starting(&state, id) {
+                // Skip stale or already-started dictations (e.g. RetryStart ran first).
+                if !is_current_starting(&state, id) || id <= last_started_id {
                     continue;
                 }
-                start_or_reuse_child(
+                if start_or_reuse_child(
                     &spec,
                     &state,
                     &tx_retry,
                     &mut current,
-                    &mut retired,
                     &mut next_gen,
                     &mut active_audio_id,
                     id,
                     model,
                     false,
-                );
+                ) {
+                    last_started_id = id;
+                }
             }
-            SupervisorCmd::RetryStart { id, model } => {
+            SupervisorCmd::RetryStart {
+                child_gen,
+                id,
+                model,
+            } => {
                 if !is_current_starting(&state, id) {
                     continue;
                 }
-                // Force a fresh helper process.
-                if let Some(mut old) = current.take() {
-                    old.kill_nonblocking();
-                    retired.push(old);
+                // Only retry for the exact child generation that exited; leave a newer child alone.
+                if current.as_ref().is_some_and(|c| c.generation != child_gen) {
+                    continue;
                 }
-                start_or_reuse_child(
+                if let Some(old) = current.take() {
+                    end_and_reap(old, &state, false);
+                }
+                if start_or_reuse_child(
                     &spec,
                     &state,
                     &tx_retry,
                     &mut current,
-                    &mut retired,
                     &mut next_gen,
                     &mut active_audio_id,
                     id,
                     model,
                     true,
-                );
+                ) {
+                    last_started_id = id;
+                }
             }
             SupervisorCmd::Audio { id, frame } => {
                 if active_audio_id == Some(id)
@@ -804,25 +803,47 @@ fn supervisor_loop(
                 if active_audio_id == Some(id) {
                     active_audio_id = None;
                 }
-                if let Some(ref child) = current
-                    && let Some(ref writer_tx) = child.writer_tx
-                    && let Ok(frame) = encode_client_frame(&ClientMessage::Finish { id })
-                {
-                    let _ = writer_tx.try_send(frame);
+                let sent = current
+                    .as_ref()
+                    .and_then(|c| c.writer_tx.as_ref())
+                    .and_then(|tx| {
+                        encode_client_frame(&ClientMessage::Finish { id })
+                            .ok()
+                            .map(|frame| tx.try_send(frame).is_ok())
+                    })
+                    .unwrap_or(false);
+                if !sent {
+                    if let Some(old) = current.take() {
+                        end_and_reap(old, &state, false);
+                    }
+                    let mut st = state.lock().unwrap();
+                    if matches!(st.stage, InternalStage::Converting { id: cid, .. } if cid == id) {
+                        st.set_error(Phase::Failed, Instant::now());
+                    }
                 }
             }
             SupervisorCmd::Cancel { id } => {
                 if active_audio_id == Some(id) {
                     active_audio_id = None;
                 }
-                if let Some(ref child) = current
-                    && let Some(ref writer_tx) = child.writer_tx
-                    && let Ok(frame) = encode_client_frame(&ClientMessage::Cancel { id })
-                {
-                    let _ = writer_tx.try_send(frame);
+                let sent = current
+                    .as_ref()
+                    .and_then(|c| c.writer_tx.as_ref())
+                    .and_then(|tx| {
+                        encode_client_frame(&ClientMessage::Cancel { id })
+                            .ok()
+                            .map(|frame| tx.try_send(frame).is_ok())
+                    })
+                    .unwrap_or(false);
+                if !sent && let Some(old) = current.take() {
+                    end_and_reap(old, &state, false);
                 }
             }
         }
+    }
+
+    if let Some(child) = current.take() {
+        end_and_reap(child, &state, true);
     }
 }
 
@@ -837,13 +858,12 @@ fn start_or_reuse_child(
     state: &Arc<Mutex<SharedState>>,
     tx_retry: &Sender<SupervisorCmd>,
     current: &mut Option<ActiveChild>,
-    retired: &mut Vec<ActiveChild>,
     next_gen: &mut u64,
     active_audio_id: &mut Option<u64>,
     id: u64,
     model: String,
     force_fresh: bool,
-) {
+) -> bool {
     let start_frame = match encode_client_frame(&ClientMessage::Start {
         id,
         model: model.clone(),
@@ -855,7 +875,7 @@ fn start_or_reuse_child(
             if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
                 st.set_error(Phase::Failed, Instant::now());
             }
-            return;
+            return false;
         }
     };
 
@@ -867,17 +887,22 @@ fn start_or_reuse_child(
             match writer_tx.try_send(start_frame.clone()) {
                 Ok(()) => {
                     *active_audio_id = Some(id);
-                    return;
+                    return true;
                 }
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                    // Old helper pipe closed or wedged: retire it and spawn fresh below.
+                    // Old helper pipe closed or wedged: end and reap it before spawning fresh.
                 }
             }
         }
-        if let Some(mut dead) = current.take() {
-            dead.kill_nonblocking();
-            retired.push(dead);
-        }
+    }
+
+    // Always end and reap any previous helper before spawning a replacement so two never coexist.
+    if let Some(old) = current.take() {
+        end_and_reap(old, state, false);
+    }
+
+    if !is_current_starting(state, id) {
+        return false;
     }
 
     // Spawn a fresh helper child.
@@ -900,11 +925,23 @@ fn start_or_reuse_child(
                     *reused_child = false;
                 }
             }
-            if let Some(ref writer_tx) = child.writer_tx {
-                let _ = writer_tx.try_send(start_frame);
+            let queued = child
+                .writer_tx
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(start_frame).is_ok());
+            if queued {
+                *active_audio_id = Some(id);
+                *current = Some(child);
+                true
+            } else {
+                end_and_reap(child, state, false);
+                *active_audio_id = None;
+                let mut st = state.lock().unwrap();
+                if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
+                    st.set_error(Phase::Failed, Instant::now());
+                }
+                false
             }
-            *active_audio_id = Some(id);
-            *current = Some(child);
         }
         Err(_) => {
             *active_audio_id = None;
@@ -914,6 +951,7 @@ fn start_or_reuse_child(
             if matches!(st.stage, InternalStage::Starting { id: sid, .. } if sid == id) {
                 st.set_error(Phase::Failed, Instant::now());
             }
+            false
         }
     }
 }
@@ -1012,7 +1050,11 @@ fn reader_loop(
         st.on_child_exited(child_gen, protocol_error, exit_status, Instant::now())
     };
     if let Some((id, model)) = retry {
-        let _ = tx_retry.send(SupervisorCmd::RetryStart { id, model });
+        let _ = tx_retry.send(SupervisorCmd::RetryStart {
+            child_gen,
+            id,
+            model,
+        });
     } else {
         let _ = tx_retry.send(SupervisorCmd::ChildExited { child_gen });
     }
@@ -1061,22 +1103,77 @@ fn reap_child_slot(
     }
 }
 
-fn reap_finished_retired(retired: &mut Vec<ActiveChild>) {
-    let mut i = 0;
-    while i < retired.len() {
-        let writer_done = retired[i]
-            .writer_handle
-            .as_ref()
-            .is_none_or(|h| h.is_finished());
-        let reader_done = retired[i]
-            .reader_handle
-            .as_ref()
-            .is_none_or(|h| h.is_finished());
-        if writer_done && reader_done {
-            let child = retired.swap_remove(i);
-            child.shutdown_and_join(false);
-        } else {
-            i += 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_retry_start_leaves_newer_child_alone() {
+        let state = Arc::new(Mutex::new(SharedState::new()));
+        let (tx, rx) = mpsc::channel();
+        let tx_retry = tx.clone();
+
+        // Use /bin/sleep on Unix to simulate a live child that writes nothing yet,
+        // so `is_current_starting` stays true.
+        #[cfg(unix)]
+        let spec = HelperSpec {
+            program: PathBuf::from("/bin/sleep"),
+            args: vec!["60".into()],
+            mic: true,
+        };
+        #[cfg(not(unix))]
+        return;
+
+        {
+            let mut st = state.lock().unwrap();
+            st.dictation = 1;
+            st.stage = InternalStage::Starting {
+                id: 1,
+                model: "/fake/model.gguf".into(),
+                started_at: Instant::now(),
+                reused_child: false,
+                retried_once: true,
+            };
         }
+
+        let state_sup = Arc::clone(&state);
+        let handle = thread::spawn(move || supervisor_loop(spec, state_sup, rx, tx_retry));
+
+        // 1. Spawn gen 1 for dictation 1.
+        tx.send(SupervisorCmd::Start {
+            id: 1,
+            model: "/fake/model.gguf".into(),
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pid1 = loop {
+            if let Some(pid) = state.lock().unwrap().active_child_pid {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for gen 1");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(state.lock().unwrap().active_child_gen, Some(1));
+
+        // 2. Send a stale RetryStart naming an older child_gen (0 != 1) while still Starting.
+        tx.send(SupervisorCmd::RetryStart {
+            child_gen: 0,
+            id: 1,
+            model: "/fake/model.gguf".into(),
+        })
+        .unwrap();
+        // Send a no-op Cancel for a non-matching id or wait briefly so RetryStart is processed.
+        thread::sleep(Duration::from_millis(80));
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.active_child_gen, Some(1), "newer child gen must be left alone");
+            assert_eq!(st.active_child_pid, Some(pid1), "newer child pid must be left alone");
+            assert_ne!(st.phase, Phase::Failed, "stale RetryStart must not fail dictation");
+        }
+
+        tx.send(SupervisorCmd::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 }

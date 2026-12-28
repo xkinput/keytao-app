@@ -35,6 +35,11 @@ fn main() {
         ("leaves_while_idle", test_leaves_while_idle),
         ("toggle_50_times_quickly", test_toggle_50_times_quickly),
         ("no_thread_and_no_process_left_afterwards", test_no_thread_and_no_process_left),
+        ("drop_returns_under_5ms_for_bad_helpers", test_drop_returns_under_5ms_for_bad_helpers),
+        ("control_frames_kill_wedged_helper", test_control_frames_kill_wedged_helper),
+        ("no_two_helpers_coexist_on_restart", test_no_two_helpers_coexist_on_restart),
+        ("completed_text_survives_toggle_and_cleared_by_cancel", test_completed_text_survives_toggle_and_cleared_by_cancel),
+        ("relative_helper_path_rejected", test_relative_helper_path_rejected),
     ];
 
     let mut ran = 0usize;
@@ -532,6 +537,196 @@ fn test_no_thread_and_no_process_left() {
     }
 }
 
+fn test_drop_returns_under_5ms_for_bad_helpers() {
+    let model = Path::new("/fake/model.gguf");
+    for mode in ["hang_starting", "hang_listening", "hang_converting", "flood_stdout"] {
+        let mut d = Dictation::new(fake_spec(mode, true));
+        d.toggle(Some(model));
+        assert!(wait_until(Duration::from_secs(2), || d.helper_pid().is_some()));
+        if mode == "hang_listening" || mode == "hang_converting" {
+            assert!(wait_until(Duration::from_secs(2), || {
+                d.view().phase == Phase::Listening
+            }));
+        }
+        if mode == "hang_converting" {
+            d.toggle(Some(model));
+            assert_eq!(d.view().phase, Phase::Converting);
+        }
+        let pid = d.helper_pid().unwrap();
+        let t0 = Instant::now();
+        drop(d);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "Dictation::drop blocked for {elapsed:?} in mode {mode}"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || !process_exists(pid)),
+            "helper pid {pid} survived drop in mode {mode}"
+        );
+    }
+}
+
+fn test_control_frames_kill_wedged_helper() {
+    let model = Path::new("/fake/model.gguf");
+    let chunk = vec![7i16; 16_000]; // 32 KiB per audio frame
+
+    // 1. Cancel when writer_tx (cap 64) is full must kill the wedged helper.
+    let mut d_cancel = Dictation::new(fake_spec("wedged_stdin", false));
+    d_cancel.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d_cancel.view().phase == Phase::Listening
+    }));
+    let pid_c = d_cancel.helper_pid().unwrap();
+    // Fill kernel pipe + block writer_loop in write_all, then fill 32 audio slots of writer_tx.
+    for _ in 0..40 {
+        d_cancel.push_audio(&chunk);
+    }
+    thread::sleep(Duration::from_millis(60));
+    // Fill remaining 32 control slots with 16 cancel+toggle pairs (ending on Start 17 in slot 64).
+    for _ in 0..16 {
+        d_cancel.cancel();
+        d_cancel.toggle(Some(model));
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(d_cancel.helper_pid(), Some(pid_c), "same wedged child should still be active");
+    // Final cancel overflows slot 65 -> must kill the wedged helper.
+    d_cancel.cancel();
+    assert_eq!(d_cancel.view().phase, Phase::Hidden);
+    assert!(
+        wait_until(Duration::from_secs(2), || !process_exists(pid_c)),
+        "wedged helper pid {pid_c} stayed alive after Cancel overflow"
+    );
+
+    // 2. Finish when writer_tx (cap 64) is full must kill helper and transition to Phase::Failed.
+    let mut d_fin = Dictation::new(fake_spec("wedged_stdin_multi_ready", false));
+    d_fin.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d_fin.view().phase == Phase::Listening
+    }));
+    let pid_f = d_fin.helper_pid().unwrap();
+    for _ in 0..40 {
+        d_fin.push_audio(&chunk);
+    }
+    thread::sleep(Duration::from_millis(60));
+    for _ in 0..16 {
+        d_fin.cancel();
+        d_fin.toggle(Some(model));
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Fake helper emits Ready for id=17 without reading stdin; wait for Listening.
+    assert!(wait_until(Duration::from_secs(2), || {
+        d_fin.view().phase == Phase::Listening
+    }));
+    assert_eq!(d_fin.helper_pid(), Some(pid_f), "same wedged child should still be active");
+    // Press toggle (Finish) while writer_tx is full -> child killed -> Phase::Failed.
+    d_fin.toggle(Some(model));
+    assert!(
+        wait_until(Duration::from_secs(2), || d_fin.view().phase == Phase::Failed),
+        "Finish on full writer queue must enter Phase::Failed, got {:?}",
+        d_fin.view().phase
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !process_exists(pid_f)),
+        "wedged helper pid {pid_f} stayed alive after Finish overflow"
+    );
+}
+
+fn test_no_two_helpers_coexist_on_restart() {
+    let model = Path::new("/fake/model.gguf");
+    let mut d = Dictation::new(fake_spec("hang_listening", true));
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening
+    }));
+    let pid1 = d.helper_pid().unwrap();
+
+    // Trigger listening timeout -> Failed + KillChild, immediately toggle to start helper 2.
+    let t_expired = Instant::now() + Duration::from_secs(6);
+    assert_eq!(d.view_at(t_expired).phase, Phase::Failed);
+    d.toggle_at(t_expired, Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.helper_pid().is_some_and(|p| p != pid1)
+    }));
+    // Old helper MUST already be dead and reaped the instant the new helper PID appears.
+    assert!(
+        !process_exists(pid1),
+        "old helper pid {pid1} still existed when new helper {:?} started",
+        d.helper_pid()
+    );
+}
+
+fn test_completed_text_survives_toggle_and_cleared_by_cancel() {
+    let model = Path::new("/fake/model.gguf");
+    let mut d = Dictation::new(fake_spec("numbered_done", true));
+
+    // Dictation 1 finishes with "text-1"; do NOT call take_text() yet.
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening
+    }));
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+
+    // Start dictation 2 BEFORE calling take_text() -> "text-1" must NOT be wiped!
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening && d.view().dictation == 2
+    }));
+    // Finish dictation 2 with "text-2".
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+
+    // Texts come out in FIFO order.
+    assert_eq!(d.take_text().as_deref(), Some("text-1"));
+    assert_eq!(d.take_text().as_deref(), Some("text-2"));
+    assert_eq!(d.take_text(), None);
+
+    // Dictation 3 finishes with "text-3", then cancel() throws away untaken text.
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Listening
+    }));
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+    d.cancel();
+    assert_eq!(d.take_text(), None, "cancel must discard untaken text");
+}
+
+fn test_relative_helper_path_rejected() {
+    let model = Path::new("/fake/model.gguf");
+    let marker = std::env::temp_dir().join(format!(
+        "keytao-voice-rel-marker-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let mut d = Dictation::new(HelperSpec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("touch '{}'", marker.display()),
+        ],
+        mic: true,
+    });
+    d.toggle(Some(model));
+    assert!(wait_until(Duration::from_secs(2), || {
+        d.view().phase == Phase::Failed
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !marker.exists(),
+        "relative helper program 'sh' must never be executed"
+    );
+    let _ = std::fs::remove_file(&marker);
+}
+
 // ── Fake helper implementation ────────────────────────────────────────────────
 
 fn fake_helper_main(mode: &str) {
@@ -731,6 +926,41 @@ fn fake_helper_main(mode: &str) {
                     "exit_after_one" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
                     }
+                    "flood_stdout" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                        loop {
+                            let _ = write_helper_frame(
+                                &mut out,
+                                &HelperMessage::Update {
+                                    id,
+                                    fixed: "x".repeat(4096),
+                                    open: String::new(),
+                                    level: 0.5,
+                                    heard: true,
+                                },
+                            );
+                        }
+                    }
+                    "wedged_stdin" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                        // Stop reading stdin completely so the kernel pipe + writer_tx fill up.
+                        loop {
+                            thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                    "wedged_stdin_multi_ready" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                        // Stop reading stdin, wait briefly for client to queue 16 toggle cycles,
+                        // then emit Ready for id+16 so the client enters Listening while writer_tx is full.
+                        thread::sleep(Duration::from_millis(220));
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id: id + 16 });
+                        loop {
+                            thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                    "numbered_done" => {
+                        let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
+                    }
                     _ => {}
                 }
             }
@@ -822,6 +1052,15 @@ fn fake_helper_main(mode: &str) {
                         },
                     );
                     return;
+                }
+                "numbered_done" => {
+                    let _ = write_helper_frame(
+                        &mut out,
+                        &HelperMessage::Done {
+                            id,
+                            text: format!("text-{id}"),
+                        },
+                    );
                 }
                 _ => {}
             },
