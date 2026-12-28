@@ -160,26 +160,13 @@ impl WlrootsFieldSnapshot {
         last_popup_transition: Option<Instant>,
         now: Instant,
     ) -> bool {
-        if !wlroots_content_type_composing(new_content_type.0, new_content_type.1)
-            || new_content_type != self.content_type
-        {
-            return false;
-        }
-        let within_popup_grace = || {
-            last_popup_transition
+        // Two fields can hold the same text. Only our own popup, shown or hidden
+        // just now, makes a compositor leave and enter the same field again.
+        wlroots_content_type_composing(new_content_type.0, new_content_type.1)
+            && new_content_type == self.content_type
+            && *new_surrounding == self.surrounding
+            && last_popup_transition
                 .is_some_and(|t| now.saturating_duration_since(t) <= WLROOTS_POPUP_GRACE)
-        };
-        match (&self.surrounding, new_surrounding) {
-            (Some(before), Some(after)) if before == after => {
-                if before.0.is_empty() {
-                    within_popup_grace()
-                } else {
-                    true
-                }
-            }
-            (None, None) => within_popup_grace(),
-            _ => false,
-        }
     }
 }
 
@@ -1343,7 +1330,8 @@ mod tests {
         wl.on_done(t0, &voice);
         let epoch1 = wl.field_epoch;
 
-        // 1) Transient deactivate + activate within 180 ms with SAME surrounding & content type -> CONTINUES!
+        // 1) Our popup appeared, then deactivate + activate within 180 ms with SAME surrounding & content type -> CONTINUES!
+        wl.note_popup_mapped(t0 + Duration::from_millis(10));
         wl.on_deactivate();
         wl.on_done(t0 + Duration::from_millis(20), &voice);
         assert!(wl.deactivate_deadline.is_some());
@@ -1403,6 +1391,20 @@ mod tests {
         assert!(!eff5.continued_field);
         assert!(eff5.voice_ended);
         assert_ne!(wl.field_epoch, epoch3);
+
+        // Another field with the SAME non-empty text and no popup transition -> CANCELS!
+        wl.on_surrounding_text("0".into(), 1, 1);
+        wl.on_done(t0 + Duration::from_millis(720), &voice);
+        let epoch_same_text = wl.field_epoch;
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(740), &voice);
+        wl.on_activate();
+        wl.on_surrounding_text("0".into(), 1, 1);
+        wl.on_content_type(0, 0);
+        let eff_same_text = wl.on_done(t0 + Duration::from_millis(760), &voice);
+        assert!(!eff_same_text.continued_field);
+        assert!(eff_same_text.voice_ended);
+        assert_ne!(wl.field_epoch, epoch_same_text);
 
         // 5) Deactivate with NO activate within 180 ms -> deadline expires and CANCELS!
         let epoch4 = wl.field_epoch;
