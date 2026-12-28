@@ -20,6 +20,30 @@ pub const THEME_SHARE_FILE_THRESHOLD: usize = 4000;
 pub const THEME_SHARE_MAX_TEXT_BYTES: usize = 96 * 1024;
 const SHARE_PREFIX: &str = "keytao-theme:3:";
 
+/// Reject JSON objects whose keys collide after Unicode NFC normalization.
+pub fn validate_nfc_unique_keys(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            let mut seen = std::collections::HashSet::with_capacity(map.len());
+            for (key, child) in map {
+                let normalized: String = key.nfc().collect();
+                if !seen.insert(normalized) {
+                    return Err("JSON object keys collide after NFC normalization".into());
+                }
+                validate_nfc_unique_keys(child)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_nfc_unique_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// NFC + RFC 8785 JSON, including UTF-16 key order and ECMAScript numbers.
 /// Unknown fields participate; ambiguous keys after NFC normalization fail.
 pub fn canonical_json(value: &Value) -> Result<String, String> {
