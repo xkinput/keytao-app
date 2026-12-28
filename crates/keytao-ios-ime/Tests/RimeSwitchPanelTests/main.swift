@@ -1537,4 +1537,379 @@ do {
            "when an alternate types ✂, hint ✂ must stay text")
 }
 
+// =========================================================================
+// 14. Review round 2 (1): Bounded cell hit areas in Unified Search Row 2
+//     and Browse Body (one result, two results, last incomplete row of a
+//     short category, landscape 844 pt, tap 4 pt above 'p', between two
+//     cells, drag from an empty place).
+// =========================================================================
+do {
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    KeyTaoIOSKeywordStore.shared.overrideForTesting(
+        emoji: ["☕": ["咖啡", "cof", "coffee"], "⚰️": ["棺材", "cof", "coffin"]],
+        symbol: ["→": ["箭头", "arr", "cof"]]
+    )
+    defer { KeyTaoIOSKeywordStore.shared.release() }
+
+    let emojiHeader = [
+        KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+        KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand")),
+        KeyTaoKeySpec(label: "动物", action: kbMode("symbols_emoji_animal")),
+        KeyTaoKeySpec(label: "食物", action: kbMode("symbols_emoji_food")),
+    ]
+    let shortTen = ["😀", "😂", "😎", "❤️", "🔥", "⭐", "🎉", "🐱", "🐶", "🍎"].map {
+        KeyTaoKeySpec(label: $0, value: $0, action: .directInput($0))
+    }
+    let longFifty = (0..<50).map { i in
+        let e = ["😀", "😂", "😎", "❤️", "🔥", "⭐", "🎉", "🐱", "🐶", "🍎"][i % 10]
+        return KeyTaoKeySpec(label: e, value: e, action: .directInput(e))
+    }
+
+    func makeCfg(gap: CGFloat = 6, outerInset: CGFloat = 6) -> KeyTaoIOSImeConfig {
+        var cfg = config
+        cfg.candidateBarHeightDp = 50
+        cfg.keyboardHeightDp = 238
+        cfg.verticalGapDp = gap
+        cfg.outerInsetDp = outerInset
+        cfg.customRows["symbols_emoji_face"] = [emojiHeader, shortTen, [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        cfg.customRows["symbols_emoji_hand"] = [emojiHeader, longFifty, [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        cfg.customRows["symbols_emoji_animal"] = [emojiHeader, [KeyTaoKeySpec(label: "🐱", value: "🐱", action: .directInput("🐱"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        cfg.customRows["symbols_emoji_food"] = [emojiHeader, [KeyTaoKeySpec(label: "🍎", value: "🍎", action: .directInput("🍎"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        return cfg
+    }
+
+    func keyRect(_ kb: KeyTaoIOSKeyboardView, label: String) -> CGRect {
+        let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        guard let elem = elems.first(where: { $0.accessibilityLabel == label }) else {
+            fail("missing accessibility element '\(label)'")
+        }
+        return elem.accessibilityFrameInContainerSpace
+    }
+
+    // (14a) One result ('咖啡' -> ☕) on portrait 390 pt + tap 300 pt right + tap 4 pt above 'p'
+    do {
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 6)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("咖啡")
+        kb.layoutSubviews()
+
+        let pRect = keyRect(kb, label: "p")
+        // Inside ☕ and left outer edge belong to ☕
+        expect(kb.hitKeyLabel(at: CGPoint(x: 24, y: 72)) == "☕", "inside sole result hits ☕")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 2, y: 72)) == "☕", "left outer edge of sole result hits ☕")
+
+        // 300 pt to the right is empty: no hit, no press state, no commit
+        let farRight = CGPoint(x: 350, y: 72)
+        expect(kb.hitKeyLabel(at: farRight) == nil,
+               "one result: tap 300 pt right must be empty, got \(kb.hitKeyLabel(at: farRight) ?? "nil")")
+        spy.committedSearchResults.removeAll()
+        spy.triggeredCommands.removeAll()
+        let emptyTok = NSObject()
+        let emptyID = ObjectIdentifier(emptyTok)
+        kb.touchDownForTesting(id: emptyID, at: farRight, timestamp: 100.0)
+        expect(!kb.hasActiveKeyTouchForTesting, "empty result row touch down must not activate press state or feedback")
+        kb.touchUpForTesting(id: emptyID, at: farRight, timestamp: 100.05)
+        expect(spy.committedSearchResults.isEmpty && spy.triggeredCommands.isEmpty,
+               "one result: tapping empty right space must not write text")
+
+        // Tap 4 pt above 'p' (G=6, half row gap = 3 pt): must NOT write ☕ (empty)
+        let fourAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 4)
+        expect(kb.hitKeyLabel(at: fourAboveP) == nil,
+               "one result (G=6): tap 4 pt above p must not hit ☕, got \(kb.hitKeyLabel(at: fourAboveP) ?? "nil")")
+        spy.committedSearchResults.removeAll()
+        spy.triggeredCommands.removeAll()
+        kb.tapForTesting(at: fourAboveP, timestamp: 101.0)
+        expect(spy.committedSearchResults.isEmpty && spy.triggeredCommands.isEmpty,
+               "one result (G=6): tapping 4 pt above p must not commit ☕")
+
+        // Tap within half the row gap above 'p' (2 pt above p <= 3 pt) belongs to 'p'
+        let twoAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 2)
+        expect(kb.hitKeyLabel(at: twoAboveP) == "p",
+               "empty result row within half row gap of p must hit p, got \(kb.hitKeyLabel(at: twoAboveP) ?? "nil")")
+    }
+
+    // (14a2) G=12 (half row gap = 6 pt): tap 4 pt above 'p' is within half the row gap -> belongs to 'p'
+    do {
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 12, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 12)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("咖啡")
+        kb.layoutSubviews()
+
+        let pRect = keyRect(kb, label: "p")
+        let fourAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 4)
+        expect(kb.hitKeyLabel(at: fourAboveP) == "p",
+               "one result (G=12): tap 4 pt above p (within half row gap 6 pt) must hit p, got \(kb.hitKeyLabel(at: fourAboveP) ?? "nil")")
+        let eightAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 8)
+        expect(kb.hitKeyLabel(at: eightAboveP) == nil,
+               "one result (G=12): tap 8 pt above p (outside half row gap) must be empty, got \(kb.hitKeyLabel(at: eightAboveP) ?? "nil")")
+    }
+
+    // (14b) Two results + between two cells (adjacent and across 13pt emoji/symbol divider)
+    do {
+        KeyTaoIOSKeywordStore.shared.overrideForTesting(
+            emoji: ["☕": ["cof"], "⚰️": ["cof"]],
+            symbol: [:]
+        )
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 6)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("cof")
+        kb.layoutSubviews()
+
+        let cols = KeyTaoBrowseGridLayout.regularColumns(bodyWidth: 390 - 12)
+        let cellW = (390 - 12) / CGFloat(cols)
+        let seamX = 6 + cellW
+        // Between two adjacent results: zero dead point
+        for dx in [-0.5, 0.0, 0.5] as [CGFloat] {
+            let hit = kb.hitKeyLabel(at: CGPoint(x: seamX + dx, y: 72))
+            expect(hit == "☕" || hit == "⚰️", "between two adjacent results must have no dead point, got \(hit ?? "nil")")
+        }
+        // Empty right side beyond two results
+        let rightOfTwo = CGPoint(x: 6 + cellW * 2 + 24, y: 72)
+        expect(kb.hitKeyLabel(at: rightOfTwo) == nil,
+               "two results: empty space to the right must be empty, got \(kb.hitKeyLabel(at: rightOfTwo) ?? "nil")")
+        spy.committedSearchResults.removeAll()
+        kb.tapForTesting(at: rightOfTwo, timestamp: 102.0)
+        expect(spy.committedSearchResults.isEmpty, "two results: tapping empty right space must not commit")
+
+        // Across 13pt divider between emoji and symbol results: zero dead point
+        KeyTaoIOSKeywordStore.shared.overrideForTesting(
+            emoji: ["☕": ["divq"]],
+            symbol: ["→": ["divq"]]
+        )
+        let divKb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        divKb.delegate = spy
+        divKb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 6)
+        divKb.setLayer("symbols_emoji_face")
+        divKb.beginSearch()
+        divKb.setSearchQueryForTesting("divq")
+        divKb.layoutSubviews()
+        let emojiEndX = 6 + cellW
+        for x in stride(from: emojiEndX, through: emojiEndX + 13, by: 0.5) {
+            let hit = divKb.hitKeyLabel(at: CGPoint(x: x, y: 72))
+            expect(hit == "☕" || hit == "→",
+                   "divider between emoji and symbol at x=\(x) must have no dead point, got \(hit ?? "nil")")
+        }
+        expect(divKb.hitKeyLabel(at: CGPoint(x: 350, y: 72)) == nil,
+               "empty space right of emoji+symbol results must be empty")
+    }
+
+    // (14c) Landscape 844 pt (sparse search result + tap 4 pt above 'p')
+    do {
+        KeyTaoIOSKeywordStore.shared.overrideForTesting(
+            emoji: ["☕": ["咖啡"]],
+            symbol: [:]
+        )
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 844, height: 238 + 50 + 44 + 6)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("咖啡")
+        kb.layoutSubviews()
+
+        let pRect = keyRect(kb, label: "p")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 2, y: 72)) == "☕", "landscape 844: left outer edge hits ☕")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 750, y: 72)) == nil,
+               "landscape 844: tap 700 pt right of sole result must be empty, got \(kb.hitKeyLabel(at: CGPoint(x: 750, y: 72)) ?? "nil")")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 840, y: 72)) == nil,
+               "landscape 844: right outer edge of sparse result row must be empty")
+        expect(kb.hitKeyLabel(at: CGPoint(x: pRect.midX, y: pRect.minY - 4)) == nil,
+               "landscape 844 (G=6): tap 4 pt above p must not hit ☕")
+        expect(kb.hitKeyLabel(at: CGPoint(x: pRect.midX, y: pRect.minY - 2)) == "p",
+               "landscape 844 (G=6): tap within half row gap above p must hit p")
+        spy.committedSearchResults.removeAll()
+        kb.tapForTesting(at: CGPoint(x: 750, y: 72), timestamp: 103.0)
+        expect(spy.committedSearchResults.isEmpty, "landscape 844: empty result row tap must not commit")
+    }
+
+    // (14d) Last incomplete row of a short browse category (portrait 390 pt + landscape 844 pt)
+    //       + between two browse cells + drag from an empty place still scrolls
+    do {
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 12), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.setRecentCharactersForTesting(emojis: ["😀", "😎"], symbols: [])
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+        kb.setLayer("symbols_emoji_face")
+        kb.layoutSubviews()
+
+        let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let bodyCells = elems.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+        let recentRowY = bodyCells.map { $0.accessibilityFrameInContainerSpace.minY }.min()!
+        let mainRow0Y = bodyCells.map { $0.accessibilityFrameInContainerSpace.minY }.filter { $0 > recentRowY + 5 }.min()!
+        let mainRow1Y = bodyCells.map { $0.accessibilityFrameInContainerSpace.minY }.filter { $0 > mainRow0Y + 5 }.min()!
+        let row0Cells = bodyCells.filter { abs($0.accessibilityFrameInContainerSpace.minY - mainRow0Y) < 1 }
+            .sorted { $0.accessibilityFrameInContainerSpace.minX < $1.accessibilityFrameInContainerSpace.minX }
+        let row1Cells = bodyCells.filter { abs($0.accessibilityFrameInContainerSpace.minY - mainRow1Y) < 1 }
+            .sorted { $0.accessibilityFrameInContainerSpace.minX < $1.accessibilityFrameInContainerSpace.minX }
+        expect(row0Cells.count == 8 && row1Cells.count == 2, "short category has full row 0 (8) and incomplete row 1 (2)")
+
+        // Between two adjacent cells horizontally and vertically: zero dead points
+        let c0 = row0Cells[0].accessibilityFrameInContainerSpace
+        for dx in [-0.5, 0.0, 0.5] as [CGFloat] {
+            expect(kb.hitKeyLabel(at: CGPoint(x: c0.maxX + dx, y: c0.midY)) != nil,
+                   "between two horizontal browse cells must not be a dead point")
+        }
+        for dy in [-0.5, 0.0, 0.5] as [CGFloat] {
+            expect(kb.hitKeyLabel(at: CGPoint(x: c0.midX, y: c0.maxY + dy)) != nil,
+                   "between two vertical browse cells must not be a dead point")
+        }
+        // Across the 9pt Recent/Main divider: zero dead points
+        let recentCell0 = bodyCells.first { abs($0.accessibilityFrameInContainerSpace.minY - recentRowY) < 1 }!.accessibilityFrameInContainerSpace
+        for y in stride(from: recentCell0.maxY, through: mainRow0Y, by: 0.5) {
+            expect(kb.hitKeyLabel(at: CGPoint(x: recentCell0.midX, y: y)) != nil,
+                   "recent/main divider at y=\(y) must have no dead point")
+        }
+        // Outer edges next to populated cells belong to those cells
+        expect(kb.hitKeyLabel(at: CGPoint(x: 2, y: c0.midY)) != nil, "left outer edge of browse row hits cell 0")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 388, y: c0.midY)) != nil, "right outer edge of full browse row hits last cell")
+
+        // Empty space to the right of incomplete row 1 and below row 1 must be empty
+        let lastRow1Cell = row1Cells.last!.accessibilityFrameInContainerSpace
+        let rightOfIncomplete = CGPoint(x: 350, y: lastRow1Cell.midY)
+        let rightEdgeOfIncomplete = CGPoint(x: 388, y: lastRow1Cell.midY)
+        let belowShortCategory = CGPoint(x: 350, y: min(228, lastRow1Cell.maxY + 24))
+        expect(kb.hitKeyLabel(at: rightOfIncomplete) == nil,
+               "incomplete browse row: empty right space must be empty, got \(kb.hitKeyLabel(at: rightOfIncomplete) ?? "nil")")
+        expect(kb.hitKeyLabel(at: rightEdgeOfIncomplete) == nil,
+               "incomplete browse row: right outer edge with no cell must be empty, got \(kb.hitKeyLabel(at: rightEdgeOfIncomplete) ?? "nil")")
+        expect(kb.hitKeyLabel(at: belowShortCategory) == nil,
+               "short browse category: empty space below last row must be empty, got \(kb.hitKeyLabel(at: belowShortCategory) ?? "nil")")
+        spy.triggeredCommands.removeAll()
+        kb.tapForTesting(at: rightOfIncomplete, timestamp: 104.0)
+        kb.tapForTesting(at: belowShortCategory, timestamp: 105.0)
+        expect(spy.triggeredCommands.isEmpty, "tapping empty space in browse body must not commit any cell")
+
+        // Landscape 844 pt short category: 10 items on 14 cols -> single incomplete row
+        kb.frame = CGRect(x: 0, y: 0, width: 844, height: 288)
+        kb.layoutSubviews()
+        expect(kb.hitKeyLabel(at: CGPoint(x: 780, y: mainRow0Y + 20)) == nil,
+               "landscape 844 browse incomplete row: empty right space must be empty")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 400, y: 210)) == nil,
+               "landscape 844 short browse category: empty space below last row must be empty")
+
+        // Drag starting on an empty place in a scrollable browse category still scrolls and commits nothing
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+        kb.setLayer("symbols_emoji_hand") // 50 items (scrollable) + 2 recents (cols 2..7 of recent row are empty)
+        kb.layoutSubviews()
+        let elemsBefore = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let bodyBefore = elemsBefore.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+        let firstRecentYBefore = bodyBefore.map { $0.accessibilityFrameInContainerSpace.minY }.min()!
+        let emptyScrollStart = CGPoint(x: 350, y: firstRecentYBefore + 20)
+        expect(kb.hitKeyLabel(at: emptyScrollStart) == nil,
+               "empty right side of incomplete recent row in scrollable category must be empty before drag")
+        spy.triggeredCommands.removeAll()
+        let dragTok = NSObject()
+        let dragID = ObjectIdentifier(dragTok)
+        kb.touchDownForTesting(id: dragID, at: emptyScrollStart, timestamp: 110.0)
+        kb.touchMoveForTesting(id: dragID, at: CGPoint(x: 350, y: emptyScrollStart.y - 45))
+        kb.touchUpForTesting(id: dragID, at: CGPoint(x: 350, y: emptyScrollStart.y - 45), timestamp: 110.1)
+        kb.layoutSubviews()
+        let elemsAfter = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let bodyAfter = elemsAfter.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+        let minYAfter = bodyAfter.map { $0.accessibilityFrameInContainerSpace.minY }.min()!
+        expect(minYAfter < firstRecentYBefore - 10 || bodyAfter.count != bodyBefore.count,
+               "dragging from an empty place in scrollable browse body must still scroll")
+        expect(spy.triggeredCommands.isEmpty,
+               "dragging from an empty place in browse body must not commit any cell")
+    }
+}
+
+// =========================================================================
+// 15. Review round 2 (2): AI panel unselected segment text has >= 4.5:1
+//     contrast over its real ground across themes (including frosted-glass-dark).
+// =========================================================================
+do {
+    let fixturesDir = URL(fileURLWithPath: lightThemePath).deletingLastPathComponent()
+    let fixtureNames = [
+        "default-ios-light.json",
+        "default-ios-dark.json",
+        "default-light.json",
+        "default-dark.json",
+        "standard-light.json",
+        "standard-dark.json",
+    ]
+    var themesToTest: [(String, KeyTaoImeTheme)] = []
+    for name in fixtureNames {
+        let data = try Data(contentsOf: fixturesDir.appendingPathComponent(name))
+        themesToTest.append((name, try JSONDecoder().decode(KeyTaoImeTheme.self, from: data)))
+    }
+    // Synthetic frosted-glass-dark matching presets/frosted-glass.yaml dark
+    var frostedDark = themesToTest.first(where: { $0.0 == "default-ios-dark.json" })!.1
+    frostedDark.mobile.isDark = true
+    frostedDark.mobile.keyboard.background = KeyTaoThemeColor(red: 0x19, green: 0x2A, blue: 0x38, alpha: 0xE8)
+    frostedDark.mobile.keyboard.pageBackground = KeyTaoThemeColor(red: 0x24, green: 0x36, blue: 0x45, alpha: 0xFF)
+    frostedDark.mobile.keyboard.key.background = KeyTaoThemeColor(red: 0xE1, green: 0xF1, blue: 0xFF, alpha: 0x24)
+    frostedDark.mobile.keyboard.toolbar.buttonBackground = KeyTaoThemeColor(red: 0xE1, green: 0xF1, blue: 0xFF, alpha: 0x26)
+    frostedDark.mobile.keyboard.toolbar.foreground = KeyTaoThemeColor(red: 0xF1, green: 0xF8, blue: 0xFE, alpha: 0xFF)
+    frostedDark.mobile.candidateBar.foreground = KeyTaoThemeColor(red: 0xF1, green: 0xF8, blue: 0xFE, alpha: 0xFF)
+    frostedDark.mobile.candidateBar.commentColor = KeyTaoThemeColor(red: 0xCC, green: 0xDC, blue: 0xE9, alpha: 0xFF)
+    themesToTest.append(("frosted-glass-dark", frostedDark))
+
+    func findButtons(in view: UIView) -> [UIButton] {
+        var result: [UIButton] = []
+        if let b = view as? UIButton { result.append(b) }
+        for sub in view.subviews { result.append(contentsOf: findButtons(in: sub)) }
+        return result
+    }
+    func rgbaOf(_ color: UIColor) -> KeyTaoRgba {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return KeyTaoRgba(
+            red: Int(max(0, min(255, (r * 255).rounded()))),
+            green: Int(max(0, min(255, (g * 255).rounded()))),
+            blue: Int(max(0, min(255, (b * 255).rounded()))),
+            alpha: Int(max(0, min(255, (a * 255).rounded())))
+        )
+    }
+
+    MainActor.assumeIsolated {
+        for (name, t) in themesToTest {
+            let panel = KeyTaoIOSAiPanel(
+                theme: t,
+                capture: { nil },
+                write: { _, _, _ in false },
+                hasFullAccess: { true },
+                modeChanged: {},
+                openSubscription: { _ in },
+                close: {}
+            )
+            panel.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+            panel.setPreviewStateForTesting(sourceText: "今天天气不错", resultText: nil, statusText: "", translates: true)
+            panel.layoutIfNeeded()
+            let panelBg = rgbaOf(panel.backgroundColor ?? .black)
+            let buttons = findButtons(in: panel)
+            guard let unselectedSeg = buttons.first(where: { $0.configuration?.title == "润色" }),
+                  let trackView = unselectedSeg.superview?.superview else {
+                fail("AI panel (\(name)) must contain unselected segment '润色' inside track")
+            }
+            let trackBg = KeyTaoColorMath.compositeOver(rgbaOf(trackView.backgroundColor ?? .clear), background: panelBg)
+            var attrs = AttributeContainer()
+            if let transformer = unselectedSeg.configuration?.titleTextAttributesTransformer {
+                attrs = transformer.transform(attrs)
+            }
+            let fgColor = attrs.foregroundColor ?? unselectedSeg.configuration?.baseForegroundColor ?? .clear
+            let effectiveFg = KeyTaoColorMath.compositeOver(rgbaOf(fgColor), background: trackBg)
+            let ratio = KeyTaoColorMath.contrastRatio(effectiveFg, trackBg)
+            expect(ratio >= 4.5,
+                   "AI unselected segment '润色' (\(name)) contrast over track must be >= 4.5:1, got \(String(format: "%.2f", ratio)):1")
+        }
+    }
+}
+
 print("PASS: RimeSwitchPanelTests")

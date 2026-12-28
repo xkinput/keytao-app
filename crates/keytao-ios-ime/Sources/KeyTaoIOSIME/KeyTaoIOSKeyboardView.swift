@@ -981,6 +981,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     var searchQueryText: String { searchSession?.query ?? "" }
     var emojiSearchExtraHeight: CGFloat { isEmojiSearching ? Self.searchResultRowHeight + keyboardVerticalGap() : 0 }
     private static let searchResultRowHeight: CGFloat = 44
+    private static let searchResultDividerWidth: CGFloat = 13
+    private static let searchResultCellHalfGap: CGFloat = searchResultDividerWidth / 2
+    private static let browseCellHalfGap: CGFloat =
+        (KeyTaoBrowseGridLayout.dividerMargin * 2 + KeyTaoBrowseGridLayout.dividerThickness) / 2
     private var cachedEmojiSearchIndex: KeyTaoCharacterSearchIndex?
     private var cachedSymbolSearchIndex: KeyTaoCharacterSearchIndex?
     private var cachedIndexKeywordsLoaded = false
@@ -2220,6 +2224,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             handleTouchBegan(identifier: ObjectIdentifier(touch), point: touch.location(in: self), timestamp: touch.timestamp)
         }
     }
+
+    var hasActiveKeyTouchForTesting: Bool { !activeTouches.isEmpty }
 
     func touchDownForTesting(id: ObjectIdentifier, at point: CGPoint, timestamp: TimeInterval = 0) {
         handleTouchBegan(identifier: id, point: point, timestamp: timestamp)
@@ -4990,7 +4996,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var symbolWidths: [CGFloat] = []
         totalW += CGFloat(searchEmojiResults.count) * cellW
         let hasDivider = !searchEmojiResults.isEmpty && !searchSymbolResults.isEmpty
-        if hasDivider { totalW += 13 }
+        if hasDivider { totalW += Self.searchResultDividerWidth }
         for sym in searchSymbolResults {
             let w: CGFloat
             if KeyTaoBrowseGridLayout.isLongEntry(sym) {
@@ -5019,7 +5025,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         if hasDivider {
             searchResultDividerX = x + 6
-            x += 13
+            x += Self.searchResultDividerWidth
         }
         for (idx, sym) in searchSymbolResults.enumerated() {
             let w = symbolWidths[idx]
@@ -11881,7 +11887,21 @@ final class KeyTaoIOSKeyboardView: UIView {
             if point.y < row2Bottom {
                 return nearestKeyIndex(
                     at: point,
-                    matching: { $0.role == .searchResult && $0.rect.intersects(searchResultViewport) },
+                    matching: {
+                        guard $0.role == .searchResult && $0.rect.intersects(searchResultViewport) else {
+                            return false
+                        }
+                        let clipped = $0.rect.intersection(searchResultViewport)
+                        return isPointInBoundedCell(
+                            point,
+                            rect: clipped,
+                            margin: Self.searchResultCellHalfGap,
+                            outerLeftEdge: searchResultViewport.minX,
+                            outerRightEdge: searchResultViewport.maxX,
+                            minYOverride: row1Bottom,
+                            maxYOverride: row2Bottom
+                        )
+                    },
                     rectFor: { $0.rect.intersection(searchResultViewport) }
                 )
             }
@@ -11912,12 +11932,23 @@ final class KeyTaoIOSKeyboardView: UIView {
                 width: bounds.width,
                 height: max(0, keyboardScrollViewportBottom - keyboardScrollViewportTop)
             )
+            let outerInset = keyboardOuterInset()
             return nearestKeyIndex(
                 at: point,
                 matching: {
-                    $0.role == .browseCell
+                    guard $0.role == .browseCell
                         && $0.rect.maxY > keyboardScrollViewportTop
-                        && $0.rect.minY < keyboardScrollViewportBottom
+                        && $0.rect.minY < keyboardScrollViewportBottom else {
+                        return false
+                    }
+                    let clipped = $0.rect.intersection(bodyViewport)
+                    return isPointInBoundedCell(
+                        point,
+                        rect: clipped,
+                        margin: Self.browseCellHalfGap,
+                        outerLeftEdge: outerInset,
+                        outerRightEdge: bounds.width - outerInset
+                    )
                 },
                 rectFor: { $0.rect.intersection(bodyViewport) }
             )
@@ -11926,6 +11957,22 @@ final class KeyTaoIOSKeyboardView: UIView {
             return nil
         }
         return nearestKeyIndex(at: point, matching: { $0.role == .key && isVisibleKey($0, at: point) })
+    }
+
+    private func isPointInBoundedCell(
+        _ point: CGPoint,
+        rect: CGRect,
+        margin: CGFloat,
+        outerLeftEdge: CGFloat,
+        outerRightEdge: CGFloat,
+        minYOverride: CGFloat? = nil,
+        maxYOverride: CGFloat? = nil
+    ) -> Bool {
+        let minX = rect.minX <= outerLeftEdge + 0.5 ? 0 : rect.minX - margin
+        let maxX = rect.maxX >= outerRightEdge - 0.5 ? bounds.width : rect.maxX + margin
+        let minY = minYOverride ?? (rect.minY - margin)
+        let maxY = maxYOverride ?? (rect.maxY + margin)
+        return point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY
     }
 
     private func nearestKeyIndex(

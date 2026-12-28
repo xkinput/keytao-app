@@ -235,6 +235,7 @@ final class KeyTaoIOSAiPanel: UIView {
         let cardBorder: UIColor
         let cardBorderWidth: CGFloat
         let segmentBg: UIColor
+        let segmentFg: UIColor
         let segmentBorder: UIColor
         let foreground: UIColor
         let muted: UIColor
@@ -358,9 +359,17 @@ final class KeyTaoIOSAiPanel: UIView {
             return fgRgba.uiColor.withAlphaComponent(0.14)
         }()
         let segmentTrackRaw = toolbar.buttonBackground.alpha > 0
-            ? toolbar.buttonBackground.rgba.withAlpha(max(96, Int((Double(toolbar.buttonBackground.alpha) * 0.72).rounded())))
+            ? toolbar.buttonBackground.rgba.withAlpha(
+                min(toolbar.buttonBackground.alpha, max(96, Int((Double(toolbar.buttonBackground.alpha) * 0.72).rounded())))
+            )
             : fgRgba.withAlpha(theme.mobile.isDark ? 26 : 18)
         let segmentTrack = KeyTaoColorMath.compositeOver(segmentTrackRaw, background: pageBase)
+        let segmentFgRgba = KeyTaoColorMath.readableForeground(
+            preferred: mutedRgba,
+            over: segmentTrack,
+            fallbacks: [fgRgba, buttonFgRgba],
+            minRatio: 4.5
+        )
 
         let sparkleCandidates = [
             theme.ui.accentColor?.rgba,
@@ -415,6 +424,7 @@ final class KeyTaoIOSAiPanel: UIView {
             cardBorder: cardBorderColor,
             cardBorderWidth: keyboard.key.borderWidth > 0 ? max(pixel, keyboard.key.borderWidth) : pixel,
             segmentBg: segmentTrack.uiColor,
+            segmentFg: segmentFgRgba.uiColor,
             segmentBorder: buttonBorderColor,
             foreground: fgRgba.uiColor,
             muted: mutedRgba.uiColor,
@@ -707,12 +717,11 @@ final class KeyTaoIOSAiPanel: UIView {
                 fallback: "↻",
                 accessibilityLabel: "重试",
                 size: 32,
+                enabled: !loading,
                 colors: colors
             ) { [weak self] in
                 self?.load()
             }
-            retryBtn.isEnabled = !loading
-            retryBtn.alpha = loading ? 0.42 : 1.0
             actionsRow.addArrangedSubview(replaceBtn)
             actionsRow.addArrangedSubview(insertBtn)
             actionsRow.addArrangedSubview(copyBtn)
@@ -861,12 +870,14 @@ final class KeyTaoIOSAiPanel: UIView {
         var config = UIButton.Configuration.filled()
         config.title = title
         config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+        let fgColor = selected ? colors.accentFg : colors.segmentFg
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
             attributes.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .medium)
+            attributes.foregroundColor = fgColor
             return attributes
         }
-        config.baseForegroundColor = selected ? colors.accentFg : colors.muted
+        config.baseForegroundColor = fgColor
         config.baseBackgroundColor = selected ? colors.accentBg : .clear
         config.background.cornerRadius = max(6, colors.buttonRadius)
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
@@ -918,23 +929,35 @@ final class KeyTaoIOSAiPanel: UIView {
         fallback: String,
         accessibilityLabel: String,
         size: CGFloat,
+        enabled: Bool = true,
         colors: Palette,
         action: @escaping () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
         let iconSize: CGFloat = size <= 26 ? 15 : 17
+        let fgColor = enabled ? colors.buttonFg : colors.disabledButtonFg
+        let bgColor = enabled ? colors.buttonBg : colors.disabledButtonBg
+        let borderColor = enabled ? colors.buttonBorder : colors.disabledButtonBorder
         if let img = KeyTaoTablerIcons.templateImage(glyph, pointSize: iconSize) {
             config.image = img
         } else {
             config.title = fallback
         }
-        config.baseForegroundColor = colors.buttonFg
-        config.baseBackgroundColor = colors.buttonBg
+        config.baseForegroundColor = fgColor
+        config.baseBackgroundColor = bgColor
+        if !enabled {
+            config.imageColorTransformer = UIConfigurationColorTransformer { _ in fgColor }
+            config.background.backgroundColor = bgColor
+            config.background.backgroundColorTransformer = UIConfigurationColorTransformer { _ in bgColor }
+        }
         config.cornerStyle = .capsule
         config.contentInsets = .zero
-        config.background.strokeColor = colors.buttonBorder
+        config.background.strokeColor = borderColor
+        config.background.strokeColorTransformer = UIConfigurationColorTransformer { _ in borderColor }
         config.background.strokeWidth = colors.buttonBorderWidth
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        btn.isEnabled = enabled
+        btn.alpha = 1.0
         btn.accessibilityLabel = accessibilityLabel
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
