@@ -46,6 +46,7 @@ internal object KeytaoSpeechContract {
     const val NO_SPEECH_END_MS = 6_000
     const val AUDIO_STALL_TIMEOUT_MS = 1_000L
     const val AUDIO_POLL_PAUSE_MS = 10L
+    const val STOP_TAIL_MS = 150L
     const val SILENCED_ZERO_SAMPLES = SAMPLE_RATE_HZ * 2 // 2 s of all-zero PCM
     const val RMS_EMIT_MIN_INTERVAL_MS = 50L
 

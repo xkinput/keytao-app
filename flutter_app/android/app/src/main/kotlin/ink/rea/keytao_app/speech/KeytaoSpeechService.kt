@@ -1,10 +1,7 @@
 package ink.rea.keytao_app.speech
 
 import android.app.Service
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
@@ -16,7 +13,6 @@ import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import android.speech.SpeechRecognizer
-import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -31,7 +27,6 @@ class KeytaoSpeechService : Service() {
     private val callbackExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "KeyTao-Speech-AudioCb").apply { isDaemon = true }
     }
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var controller: KeytaoSpeechSessionController
     private lateinit var messenger: Messenger
@@ -40,16 +35,6 @@ class KeytaoSpeechService : Service() {
     private var isBound = false
     private var currentClientBinder: IBinder? = null
     private var currentDeathRecipient: IBinder.DeathRecipient? = null
-
-    private var destroyed = false
-    private var screenOffReceiverRegistered = false
-    private val screenOffReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                controller.stopActive()
-            }
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -66,9 +51,6 @@ class KeytaoSpeechService : Service() {
             nowMs = SystemClock::elapsedRealtime,
             onRecordingThreadStart = {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-            },
-            onRecordingActiveChanged = { active ->
-                mainHandler.post { updateScreenOffReceiver(active) }
             },
         )
         messenger = Messenger(IncomingHandler(Looper.getMainLooper()))
@@ -101,32 +83,11 @@ class KeytaoSpeechService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        destroyed = true
-        updateScreenOffReceiver(false)
         unlinkClientDeathLocked()
         controller.shutdown()
         callbackExecutor.shutdownNow()
         // End the isolated `:speech` process immediately so mapped weights and scratch buffers are freed.
         Process.killProcess(Process.myPid())
-    }
-
-    private fun updateScreenOffReceiver(active: Boolean) {
-        if (active && !destroyed) {
-            if (!screenOffReceiverRegistered) {
-                runCatching {
-                    ContextCompat.registerReceiver(
-                        this,
-                        screenOffReceiver,
-                        IntentFilter(Intent.ACTION_SCREEN_OFF),
-                        ContextCompat.RECEIVER_NOT_EXPORTED,
-                    )
-                    screenOffReceiverRegistered = true
-                }
-            }
-        } else if (screenOffReceiverRegistered) {
-            screenOffReceiverRegistered = false
-            runCatching { unregisterReceiver(screenOffReceiver) }
-        }
     }
 
     private fun resolveAllowedModelPath(rawPath: String): String? =
