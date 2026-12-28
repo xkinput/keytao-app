@@ -327,11 +327,6 @@ Map<String, String> buildShortcutConflicts({
     if (chord != null) taken.putIfAbsent(chord, () => owner);
   }
 
-  if (includeAiShortcuts) {
-    add(aiAssistantHotkey, 'AI 润色与翻译');
-    add(aiLiveTranslateHotkey, '边输边译');
-    add(aiLivePolishHotkey, '边输边润色');
-  }
   if (switcherHotkey.trim().isEmpty ||
       switcherHotkey.trim().toLowerCase() == 'schema') {
     for (final key in schemaSwitcherHotkeys) {
@@ -340,14 +335,22 @@ Map<String, String> buildShortcutConflicts({
   } else {
     add(switcherHotkey, '方案选单快捷键');
   }
+  final fKeyPattern = RegExp(r'^[fF]([1-9]|1\d|2[0-4])$');
   if (englishSwitchKey.trim().isEmpty ||
       englishSwitchKey.trim().toLowerCase() == 'schema') {
     for (final key in schemaEnglishSwitchKeys) {
-      if (key.contains('+')) add(key, '切换中英键');
+      if (key.contains('+') || fKeyPattern.hasMatch(key.trim())) {
+        add(key, '切换中英键');
+      }
     }
   } else if (englishSwitchKey.contains('+') ||
-      RegExp(r'^[fF]([1-9]|1\d|2[0-4])$').hasMatch(englishSwitchKey.trim())) {
+      fKeyPattern.hasMatch(englishSwitchKey.trim())) {
     add(englishSwitchKey, '切换中英键');
+  }
+  if (includeAiShortcuts) {
+    add(aiAssistantHotkey, 'AI 润色与翻译');
+    add(aiLiveTranslateHotkey, '边输边译');
+    add(aiLivePolishHotkey, '边输边润色');
   }
   return taken;
 }

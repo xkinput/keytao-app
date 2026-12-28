@@ -487,4 +487,22 @@ void main() {
       expect(find.text('Ctrl + Alt + K'), findsOneWidget);
     },
   );
+
+  test('buildShortcutConflicts gives switcher and schema English keys precedence over AI defaults', () {
+    final conflicts = buildShortcutConflicts(
+      englishSwitchKey: 'schema',
+      schemaEnglishSwitchKeys: const ['Shift_L', 'F9', 'Control+Alt+p'],
+      switcherHotkey: 'Control+Alt+a',
+      schemaSwitcherHotkeys: const ['F4'],
+      includeAiShortcuts: true,
+      aiAssistantHotkey: 'Control+Alt+a',
+      aiLiveTranslateHotkey: 'Control+Alt+t',
+      aiLivePolishHotkey: 'Control+Alt+p',
+      excludeOwner: '边输边译',
+    );
+    expect(conflicts['Control+Alt+a'], '方案选单快捷键');
+    expect(conflicts['Control+Alt+p'], '切换中英键');
+    expect(conflicts['F9'], '切换中英键');
+    expect(conflicts.containsKey('Control+Alt+t'), isFalse);
+  });
 }
