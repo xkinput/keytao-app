@@ -2495,6 +2495,362 @@ fn enforce_resolved_readability(value: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedTextSurface {
+    PcCandidate,
+    PcSelectedCandidate,
+    PcPressedCandidate,
+    PcPanel,
+    PcPanelDisabled,
+    PcModeHint,
+    MobileCandidateItem,
+    MobileCandidatePreedit,
+    MobileCandidateSelected,
+    MobileToolbarButton,
+    MobileToolbarSelected,
+    MobileBubble,
+    MobileBaseKey,
+    MobileBaseKeySwipeHint,
+    MobileBaseKeyPressed,
+    MobileKeyLayer { pressed: bool },
+}
+
+/// Map every resolved JSON text-color pointer (`*foreground*`, `*labelColor*`, `*commentColor*`)
+/// derived from `ResolvedImeTheme` and `mobile_theme` to the surface drawn behind it.
+fn resolved_foreground_surface(pointer: &str) -> Option<ResolvedTextSurface> {
+    match pointer {
+        "/candidate/foreground" | "/candidate/labelColor" | "/candidate/commentColor" => {
+            Some(ResolvedTextSurface::PcCandidate)
+        }
+        "/candidate/selectedForeground"
+        | "/candidate/selectedLabelColor"
+        | "/candidate/selectedCommentColor" => Some(ResolvedTextSurface::PcSelectedCandidate),
+        "/candidate/pressedForeground" => Some(ResolvedTextSurface::PcPressedCandidate),
+        "/navigation/foreground" => Some(ResolvedTextSurface::PcPanel),
+        "/navigation/disabledForeground" => Some(ResolvedTextSurface::PcPanelDisabled),
+        "/modeHint/foreground" => Some(ResolvedTextSurface::PcModeHint),
+        "/mobile/candidateBar/foreground"
+        | "/mobile/candidateBar/labelColor"
+        | "/mobile/candidateBar/commentColor" => Some(ResolvedTextSurface::MobileCandidateItem),
+        "/mobile/candidateBar/preeditForeground" => {
+            Some(ResolvedTextSurface::MobileCandidatePreedit)
+        }
+        "/mobile/candidateBar/selectedForeground"
+        | "/mobile/candidateBar/selectedLabelColor"
+        | "/mobile/candidateBar/selectedCommentColor" => {
+            Some(ResolvedTextSurface::MobileCandidateSelected)
+        }
+        "/mobile/keyboard/toolbar/foreground" => Some(ResolvedTextSurface::MobileToolbarButton),
+        "/mobile/keyboard/toolbar/selectedForeground" => {
+            Some(ResolvedTextSurface::MobileToolbarSelected)
+        }
+        "/mobile/keyboard/bubble/foreground" => Some(ResolvedTextSurface::MobileBubble),
+        "/mobile/keyboard/key/foreground" | "/mobile/keyboard/key/hintForeground" => {
+            Some(ResolvedTextSurface::MobileBaseKey)
+        }
+        "/mobile/keyboard/key/swipeHintForeground" => {
+            Some(ResolvedTextSurface::MobileBaseKeySwipeHint)
+        }
+        "/mobile/keyboard/key/pressedForeground" => Some(ResolvedTextSurface::MobileBaseKeyPressed),
+        _ => {
+            let rest = pointer.strip_prefix("/mobile/keyboard/")?;
+            let mut parts = rest.split('/');
+            let group = parts.next()?;
+            let _name = parts.next()?;
+            let field = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            if !matches!(
+                group,
+                "keyTypes" | "keyClasses" | "keyStates" | "keyRows" | "keyIds"
+            ) {
+                return None;
+            }
+            match field {
+                "foreground" | "hintForeground" => {
+                    Some(ResolvedTextSurface::MobileKeyLayer { pressed: false })
+                }
+                "pressedForeground" => Some(ResolvedTextSurface::MobileKeyLayer { pressed: true }),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Walk a resolved theme JSON object and collect every text-color JSON pointer
+/// (`*foreground*` case-insensitive, plus `labelColor`/`commentColor` variants).
+fn collect_resolved_text_pointers(value: &Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(map) = value.as_object() {
+        for (key, child) in map {
+            let ptr = format!("{prefix}/{key}");
+            let lower = key.to_ascii_lowercase();
+            if child.is_object() && child.get("red").is_some() && child.get("alpha").is_some() {
+                if lower.contains("foreground")
+                    || matches!(
+                        key.as_str(),
+                        "labelColor"
+                            | "selectedLabelColor"
+                            | "commentColor"
+                            | "selectedCommentColor"
+                    )
+                {
+                    out.push(ptr);
+                }
+            } else {
+                collect_resolved_text_pointers(child, &ptr, out);
+            }
+        }
+    }
+}
+
+/// Convert a resolved theme JSON pointer to its source path under a variant (`light`/`dark`).
+fn resolved_pointer_to_source_path(pointer: &str) -> Vec<&str> {
+    let parts: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
+    if matches!(
+        parts.first().copied(),
+        Some("candidate" | "navigation" | "modeHint")
+    ) {
+        let mut out = Vec::with_capacity(parts.len() + 1);
+        out.push("pc");
+        out.extend(parts);
+        out
+    } else {
+        parts
+    }
+}
+
+struct ResolvedSurfaces {
+    panel_bgs: Vec<crate::RgbaColor>,
+    cand_bgs: Vec<crate::RgbaColor>,
+    sel_bgs: Vec<crate::RgbaColor>,
+    pressed_bgs: Vec<crate::RgbaColor>,
+    mh_bgs: Vec<crate::RgbaColor>,
+    kb_bgs: Vec<crate::RgbaColor>,
+    item_bgs: Vec<crate::RgbaColor>,
+    exp_bgs: Vec<crate::RgbaColor>,
+    preedit_bgs: Vec<crate::RgbaColor>,
+    bar_sel_bgs: Vec<crate::RgbaColor>,
+    tb_bar_bgs: Vec<crate::RgbaColor>,
+    tb_bgs: Vec<crate::RgbaColor>,
+    tb_sel_bgs: Vec<crate::RgbaColor>,
+    bubble_bgs: Vec<crate::RgbaColor>,
+    key_bgs: Vec<crate::RgbaColor>,
+    swipe_bgs: Vec<crate::RgbaColor>,
+    key_pressed_bgs: Vec<crate::RgbaColor>,
+    char_key_def: crate::mobile_layout::MobileKey,
+}
+
+impl ResolvedSurfaces {
+    fn from_resolved(resolved: &ResolvedImeTheme, scheme: EffectiveColorScheme) -> Self {
+        let backdrop = if scheme == EffectiveColorScheme::Dark {
+            crate::rgba(20, 22, 26, 255)
+        } else {
+            crate::rgba(255, 255, 255, 255)
+        };
+        let panel_bgs = resolved_surface_colors(
+            resolved.panel.background,
+            &resolved.panel.background_gradient,
+            &[backdrop],
+        );
+        let cand_bgs = resolved_surface_colors(resolved.candidate.background, &[], &panel_bgs);
+        let sel_bgs = resolved_surface_colors(
+            resolved.candidate.selected_background,
+            &resolved.candidate.selected_background_gradient,
+            &panel_bgs,
+        );
+        let pressed_bgs =
+            resolved_surface_colors(resolved.candidate.pressed_background, &[], &panel_bgs);
+        let mut mh_below = panel_bgs.clone();
+        if !mh_below.contains(&backdrop) {
+            mh_below.push(backdrop);
+        }
+        let mh_bgs = resolved_surface_colors(resolved.mode_hint.background, &[], &mh_below);
+
+        let kb = &resolved.mobile["keyboard"];
+        let kb_bgs = mobile_fills(kb, "background", "backgroundGradient", &[backdrop]);
+        let bar = &resolved.mobile["candidateBar"];
+        let bar_bgs = mobile_fills(bar, "background", "", &kb_bgs);
+        let item_bgs = mobile_fills(bar, "itemBackground", "", &bar_bgs);
+        let exp_bgs = mobile_fills(bar, "expandedBackground", "", &kb_bgs);
+        let preedit_bgs = mobile_fills(bar, "preeditBackground", "", &bar_bgs);
+        let bar_sel_bgs = mobile_fills(
+            bar,
+            "selectedBackground",
+            "selectedBackgroundGradient",
+            &bar_bgs,
+        );
+        let toolbar = &kb["toolbar"];
+        let tb_bar_bgs = mobile_fills(toolbar, "background", "", &kb_bgs);
+        let tb_bgs = mobile_fills(toolbar, "buttonBackground", "", &tb_bar_bgs);
+        let tb_sel_bgs = mobile_fills(toolbar, "selectedBackground", "", &tb_bar_bgs);
+        let bubble = &kb["bubble"];
+        let bubble_bgs = mobile_fills(bubble, "background", "backgroundGradient", &[backdrop]);
+        let base_key = &kb["key"];
+        let key_bgs = mobile_fills(base_key, "background", "backgroundGradient", &kb_bgs);
+        let key_pressed_bgs = mobile_fills(base_key, "pressedBackground", "", &kb_bgs);
+        let char_key_def: crate::mobile_layout::MobileKey =
+            serde_json::from_value(json!({"label": "a", "action": {"type": "input"}})).unwrap();
+        let char_style = crate::mobile_theme::resolve_mobile_key_style(
+            &resolved.mobile,
+            &char_key_def,
+            false,
+            false,
+            false,
+        );
+        let mut swipe_bgs = key_bgs.clone();
+        for bg in mobile_fills(&char_style, "background", "backgroundGradient", &kb_bgs) {
+            if !swipe_bgs.contains(&bg) {
+                swipe_bgs.push(bg);
+            }
+        }
+        Self {
+            panel_bgs,
+            cand_bgs,
+            sel_bgs,
+            pressed_bgs,
+            mh_bgs,
+            kb_bgs,
+            item_bgs,
+            exp_bgs,
+            preedit_bgs,
+            bar_sel_bgs,
+            tb_bar_bgs,
+            tb_bgs,
+            tb_sel_bgs,
+            bubble_bgs,
+            key_bgs,
+            swipe_bgs,
+            key_pressed_bgs,
+            char_key_def,
+        }
+    }
+
+    fn colors_for(
+        &self,
+        resolved: &ResolvedImeTheme,
+        ptr: &str,
+        surface: ResolvedTextSurface,
+    ) -> Vec<crate::RgbaColor> {
+        match surface {
+            ResolvedTextSurface::PcCandidate => self.cand_bgs.clone(),
+            ResolvedTextSurface::PcSelectedCandidate => self.sel_bgs.clone(),
+            ResolvedTextSurface::PcPressedCandidate => self.pressed_bgs.clone(),
+            ResolvedTextSurface::PcPanel | ResolvedTextSurface::PcPanelDisabled => {
+                self.panel_bgs.clone()
+            }
+            ResolvedTextSurface::PcModeHint => self.mh_bgs.clone(),
+            ResolvedTextSurface::MobileCandidateItem => self.item_bgs.clone(),
+            ResolvedTextSurface::MobileCandidatePreedit => self.preedit_bgs.clone(),
+            ResolvedTextSurface::MobileCandidateSelected => self.bar_sel_bgs.clone(),
+            ResolvedTextSurface::MobileToolbarButton => self.tb_bgs.clone(),
+            ResolvedTextSurface::MobileToolbarSelected => self.tb_sel_bgs.clone(),
+            ResolvedTextSurface::MobileBubble => self.bubble_bgs.clone(),
+            ResolvedTextSurface::MobileBaseKey => self.key_bgs.clone(),
+            ResolvedTextSurface::MobileBaseKeySwipeHint => self.swipe_bgs.clone(),
+            ResolvedTextSurface::MobileBaseKeyPressed => self.key_pressed_bgs.clone(),
+            ResolvedTextSurface::MobileKeyLayer { pressed } => {
+                let rest = ptr.strip_prefix("/mobile/keyboard/").unwrap_or("");
+                let parts: Vec<_> = rest.split('/').collect();
+                let (group, name) = (parts[0], parts[1]);
+                let style = self.resolve_layer_style(resolved, group, name);
+                if pressed {
+                    mobile_fills(&style, "pressedBackground", "", &self.kb_bgs)
+                } else {
+                    let mut bgs =
+                        mobile_fills(&style, "background", "backgroundGradient", &self.kb_bgs);
+                    if group == "keyStates" && name == "selected" {
+                        if let Some(soft) = resolved.mobile["keyboard"]["keyStates"]["selected"]
+                            .get("softBackground")
+                            .and_then(crate::source::resolved_color)
+                        {
+                            for bg in resolved_surface_colors(soft, &[], &self.kb_bgs) {
+                                if !bgs.contains(&bg) {
+                                    bgs.push(bg);
+                                }
+                            }
+                        }
+                    }
+                    bgs
+                }
+            }
+        }
+    }
+
+    fn resolve_layer_style(&self, resolved: &ResolvedImeTheme, group: &str, name: &str) -> Value {
+        match group {
+            "keyTypes" => {
+                let action = match name {
+                    "character" => "input",
+                    "function" => "mode",
+                    other => other,
+                };
+                let kd =
+                    serde_json::from_value(json!({"label": "a", "action": {"type": action}}))
+                        .unwrap();
+                crate::mobile_theme::resolve_mobile_key_style(
+                    &resolved.mobile,
+                    &kd,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            "keyClasses" => {
+                let kd = serde_json::from_value(
+                    json!({"label": "a", "action": {"type": "input"}, "style": name}),
+                )
+                .unwrap();
+                crate::mobile_theme::resolve_mobile_key_style(
+                    &resolved.mobile,
+                    &kd,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            "keyStates" => {
+                let action = if name == "shiftOn" { "shift" } else { "input" };
+                let kd =
+                    serde_json::from_value(json!({"label": "a", "action": {"type": action}}))
+                        .unwrap();
+                crate::mobile_theme::resolve_mobile_key_style(
+                    &resolved.mobile,
+                    &kd,
+                    false,
+                    name == "selected",
+                    name == "shiftOn",
+                )
+            }
+            "keyRows" => {
+                let row = name.parse::<usize>().ok();
+                crate::mobile_theme::resolve_mobile_key_style_at(
+                    &resolved.mobile,
+                    &self.char_key_def,
+                    row,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            "keyIds" => {
+                let kd = serde_json::from_value(
+                    json!({"label": name, "value": name, "action": {"type": "input"}}),
+                )
+                .unwrap();
+                crate::mobile_theme::resolve_mobile_key_style(
+                    &resolved.mobile,
+                    &kd,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            _ => Value::Null,
+        }
+    }
+}
+
 fn enforce_resolved_readability_pass(value: &mut Value) -> Result<(), String> {
     let candidate = parse_source_value(value.clone())?;
     let appearance = candidate
@@ -2513,88 +2869,196 @@ fn enforce_resolved_readability_pass(value: &mut Value) -> Result<(), String> {
 
     for &(variant, scheme) in variants {
         let resolved = resolve_theme_source(&candidate, scheme);
-        let backdrop = if scheme == EffectiveColorScheme::Dark {
-            crate::rgba(20, 22, 26, 255)
-        } else {
-            crate::rgba(255, 255, 255, 255)
-        };
-        let panel_bgs = resolved_surface_colors(
-            resolved.panel.background,
-            &resolved.panel.background_gradient,
-            &[backdrop],
-        );
-        let mut fix_val = |path: &[&str], bgs: &[crate::RgbaColor], fg: crate::RgbaColor| -> crate::RgbaColor {
-            if let Some(ink) = readable_ink_over(bgs, Some(fg)) {
-                let mut full = Vec::with_capacity(path.len() + 1);
-                full.push(variant);
-                full.extend_from_slice(path);
-                set_optional(value, &full, Some(json!(ink)));
-                crate::parse_color(&ink).unwrap_or(fg)
+        let resolved_json = serde_json::to_value(&resolved).map_err(|e| e.to_string())?;
+        let surfaces = ResolvedSurfaces::from_resolved(&resolved, scheme);
+        let mut pointers = Vec::new();
+        collect_resolved_text_pointers(&resolved_json, "", &mut pointers);
+
+        let mut updates: Vec<(Vec<String>, String)> = Vec::new();
+        let mut eff_bar_items: Vec<crate::RgbaColor> = Vec::new();
+        let mut eff_tb_fg: Option<crate::RgbaColor> = None;
+        let mut eff_tb_sfg: Option<crate::RgbaColor> = None;
+
+        for ptr in &pointers {
+            let Some(surface) = resolved_foreground_surface(ptr) else {
+                continue;
+            };
+            let Some(fg) = resolved_json
+                .pointer(ptr)
+                .and_then(crate::source::resolved_color)
+            else {
+                continue;
+            };
+            let bgs = surfaces.colors_for(&resolved, ptr, surface);
+            let eff_fg = if surface == ResolvedTextSurface::PcPanelDisabled {
+                if let Some(ink_hex) = readable_ink_over(&bgs, Some(crate::opaque(fg))) {
+                    if let Some(ink) = crate::parse_color(&ink_hex) {
+                        let muted = crate::with_alpha(ink, fg.alpha.max(0x60));
+                        let mut full = vec![variant.to_owned()];
+                        full.extend(
+                            resolved_pointer_to_source_path(ptr)
+                                .into_iter()
+                                .map(str::to_owned),
+                        );
+                        updates.push((full, crate::source::color_hex(muted)));
+                        muted
+                    } else {
+                        fg
+                    }
+                } else {
+                    fg
+                }
+            } else if let Some(ink) = readable_ink_over(&bgs, Some(fg)) {
+                let mut full = vec![variant.to_owned()];
+                full.extend(
+                    resolved_pointer_to_source_path(ptr)
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+                let parsed = crate::parse_color(&ink).unwrap_or(fg);
+                updates.push((full, ink));
+                parsed
             } else {
                 fg
+            };
+            match surface {
+                ResolvedTextSurface::MobileCandidateItem => eff_bar_items.push(eff_fg),
+                ResolvedTextSurface::MobileToolbarButton => eff_tb_fg = Some(eff_fg),
+                ResolvedTextSurface::MobileToolbarSelected => eff_tb_sfg = Some(eff_fg),
+                _ => {}
             }
-        };
+        }
 
-        fix_val(&["pc", "candidate", "foreground"], &panel_bgs, resolved.candidate.foreground);
-        fix_val(&["pc", "candidate", "labelColor"], &panel_bgs, resolved.candidate.label_color);
-        fix_val(&["pc", "candidate", "commentColor"], &panel_bgs, resolved.candidate.comment_color);
-        fix_val(&["pc", "navigation", "foreground"], &panel_bgs, resolved.navigation.foreground);
-
-        let sel_bgs = resolved_surface_colors(
-            resolved.candidate.selected_background,
-            &resolved.candidate.selected_background_gradient,
-            &panel_bgs,
-        );
-        fix_val(&["pc", "candidate", "selectedForeground"], &sel_bgs, resolved.candidate.selected_foreground);
-        fix_val(&["pc", "candidate", "selectedLabelColor"], &sel_bgs, resolved.candidate.selected_label_color);
-        fix_val(&["pc", "candidate", "selectedCommentColor"], &sel_bgs, resolved.candidate.selected_comment_color);
-
-        let pressed_bgs = resolved_surface_colors(resolved.candidate.pressed_background, &[], &panel_bgs);
-        fix_val(&["pc", "candidate", "pressedForeground"], &pressed_bgs, resolved.candidate.pressed_foreground);
-
-        let mh_bgs = resolved_surface_colors(resolved.mode_hint.background, &[], &panel_bgs);
-        fix_val(&["pc", "modeHint", "foreground"], &mh_bgs, resolved.mode_hint.foreground);
-
+        // Also ensure inherited keyTypes/keyClasses/keyStates/keyRows/keyIds whose
+        // layer overrides background (without explicit foreground) get readable ink.
+        const KEY_SPECS: &[(&str, &str)] = &[
+            ("keyTypes", "character"),
+            ("keyTypes", "function"),
+            ("keyTypes", "shift"),
+            ("keyTypes", "backspace"),
+            ("keyTypes", "space"),
+            ("keyTypes", "enter"),
+            ("keyClasses", "accent"),
+            ("keyStates", "selected"),
+            ("keyStates", "shiftOn"),
+        ];
         let kb = &resolved.mobile["keyboard"];
-        let kb_bgs = mobile_fills(kb, "background", "backgroundGradient", &[backdrop]);
-        let bar = &resolved.mobile["candidateBar"];
-        let bar_bgs = mobile_fills(bar, "background", "backgroundGradient", &kb_bgs);
-        let item_bgs = mobile_fills(bar, "itemBackground", "backgroundGradient", &bar_bgs);
-        let exp_bgs = mobile_fills(bar, "expandedBackground", "backgroundGradient", &[backdrop]);
-        let eff_bar_fg = bar
-            .get("foreground")
-            .and_then(crate::source::resolved_color)
-            .map(|fg| fix_val(&["mobile", "candidateBar", "foreground"], &item_bgs, fg));
-        let exp_override = eff_bar_fg.and_then(|fg| {
-            let worst = exp_bgs
-                .iter()
-                .map(|&bg| crate::contrast_ratio(bg, composite_over(fg, bg)))
-                .fold(f64::MAX, f64::min);
-            (worst < 4.5).then(|| crate::source::color_hex(item_bgs[0]))
-        });
-        for field in ["labelColor", "commentColor", "preeditForeground"] {
-            if let Some(fg) = bar.get(field).and_then(crate::source::resolved_color) {
-                fix_val(&["mobile", "candidateBar", field], &bar_bgs, fg);
+        for &(group, name) in KEY_SPECS {
+            let style = surfaces.resolve_layer_style(&resolved, group, name);
+            let ptr_fg = format!("/mobile/keyboard/{group}/{name}/foreground");
+            let style_bgs = surfaces.colors_for(
+                &resolved,
+                &ptr_fg,
+                ResolvedTextSurface::MobileKeyLayer { pressed: false },
+            );
+            for field in ["foreground", "hintForeground"] {
+                if kb[group][name].get(field).is_some() {
+                    continue;
+                }
+                if let Some(fg) = style.get(field).and_then(crate::source::resolved_color) {
+                    if let Some(ink) = readable_ink_over(&style_bgs, Some(fg)) {
+                        updates.push((
+                            vec![
+                                variant.to_owned(),
+                                "mobile".into(),
+                                "keyboard".into(),
+                                group.into(),
+                                name.into(),
+                                field.into(),
+                            ],
+                            ink,
+                        ));
+                    }
+                }
+            }
+            if group != "keyStates" && kb[group][name].get("pressedForeground").is_none() {
+                let pressed_bgs = mobile_fills(&style, "pressedBackground", "", &surfaces.kb_bgs);
+                if let Some(fg) = style
+                    .get("pressedForeground")
+                    .and_then(crate::source::resolved_color)
+                {
+                    if let Some(ink) = readable_ink_over(&pressed_bgs, Some(fg)) {
+                        updates.push((
+                            vec![
+                                variant.to_owned(),
+                                "mobile".into(),
+                                "keyboard".into(),
+                                group.into(),
+                                name.into(),
+                                "pressedForeground".into(),
+                            ],
+                            ink,
+                        ));
+                    }
+                }
             }
         }
-        let bar_sel_bgs = mobile_fills(bar, "selectedBackground", "selectedBackgroundGradient", &bar_bgs);
-        for field in ["selectedForeground", "selectedLabelColor", "selectedCommentColor"] {
-            if let Some(fg) = bar.get(field).and_then(crate::source::resolved_color) {
-                fix_val(&["mobile", "candidateBar", field], &bar_sel_bgs, fg);
+        for (group, names) in [
+            ("keyRows", kb.get("keyRows").and_then(Value::as_object)),
+            ("keyIds", kb.get("keyIds").and_then(Value::as_object)),
+        ] {
+            for name in names.into_iter().flat_map(Map::keys) {
+                let style = surfaces.resolve_layer_style(&resolved, group, name);
+                let style_bgs =
+                    mobile_fills(&style, "background", "backgroundGradient", &surfaces.kb_bgs);
+                for field in ["foreground", "hintForeground"] {
+                    if kb[group][name].get(field).is_some() {
+                        continue;
+                    }
+                    if let Some(fg) = style.get(field).and_then(crate::source::resolved_color) {
+                        if let Some(ink) = readable_ink_over(&style_bgs, Some(fg)) {
+                            updates.push((
+                                vec![
+                                    variant.to_owned(),
+                                    "mobile".into(),
+                                    "keyboard".into(),
+                                    group.into(),
+                                    name.clone(),
+                                    field.into(),
+                                ],
+                                ink,
+                            ));
+                        }
+                    }
+                }
+                if kb[group][name].get("pressedForeground").is_none() {
+                    let pressed_bgs =
+                        mobile_fills(&style, "pressedBackground", "", &surfaces.kb_bgs);
+                    if let Some(fg) = style
+                        .get("pressedForeground")
+                        .and_then(crate::source::resolved_color)
+                    {
+                        if let Some(ink) = readable_ink_over(&pressed_bgs, Some(fg)) {
+                            updates.push((
+                                vec![
+                                    variant.to_owned(),
+                                    "mobile".into(),
+                                    "keyboard".into(),
+                                    group.into(),
+                                    name.clone(),
+                                    "pressedForeground".into(),
+                                ],
+                                ink,
+                            ));
+                        }
+                    }
+                }
             }
         }
+
+        let exp_override = eff_bar_items
+            .iter()
+            .any(|&fg| {
+                surfaces
+                    .exp_bgs
+                    .iter()
+                    .map(|&bg| crate::contrast_ratio(bg, composite_over(fg, bg)))
+                    .fold(f64::MAX, f64::min)
+                    < 4.5
+            })
+            .then(|| crate::source::color_hex(surfaces.item_bgs[0]));
 
         let toolbar = &kb["toolbar"];
-        let tb_bgs = mobile_fills(toolbar, "buttonBackground", "backgroundGradient", &kb_bgs);
-        let eff_tb_fg = toolbar
-            .get("foreground")
-            .and_then(crate::source::resolved_color)
-            .map(|fg| fix_val(&["mobile", "keyboard", "toolbar", "foreground"], &tb_bgs, fg));
-        let tb_sel_bgs = mobile_fills(toolbar, "selectedBackground", "backgroundGradient", &kb_bgs);
-        let eff_tb_sfg = toolbar
-            .get("selectedForeground")
-            .and_then(crate::source::resolved_color)
-            .map(|fg| fix_val(&["mobile", "keyboard", "toolbar", "selectedForeground"], &tb_sel_bgs, fg));
         let mut toolbar_tints: Vec<(&str, &str)> = Vec::new();
         if let Some(tb_fg) = eff_tb_fg {
             for field in ["activeBackground", "pressedBackground"] {
@@ -2605,7 +3069,7 @@ fn enforce_resolved_readability_pass(value: &mut Value) -> Result<(), String> {
                 } else {
                     tb_fg
                 };
-                let bgs = mobile_fills(toolbar, field, "backgroundGradient", &kb_bgs);
+                let bgs = mobile_fills(toolbar, field, "", &surfaces.tb_bar_bgs);
                 let worst = bgs
                     .iter()
                     .map(|&bg| crate::contrast_ratio(bg, composite_over(target_fg, bg)))
@@ -2623,60 +3087,9 @@ fn enforce_resolved_readability_pass(value: &mut Value) -> Result<(), String> {
             }
         }
 
-        let bubble = &kb["bubble"];
-        let bubble_bgs = mobile_fills(bubble, "background", "backgroundGradient", &[backdrop]);
-        if let Some(fg) = bubble.get("foreground").and_then(crate::source::resolved_color) {
-            fix_val(&["mobile", "keyboard", "bubble", "foreground"], &bubble_bgs, fg);
-        }
-
-        let base_key = &kb["key"];
-        let key_bgs = mobile_fills(base_key, "background", "backgroundGradient", &kb_bgs);
-        for field in ["foreground", "hintForeground"] {
-            if let Some(fg) = base_key.get(field).and_then(crate::source::resolved_color) {
-                fix_val(&["mobile", "keyboard", "key", field], &key_bgs, fg);
-            }
-        }
-        let key_pressed_bgs = mobile_fills(base_key, "pressedBackground", "pressedBackgroundGradient", &kb_bgs);
-        if let Some(fg) = base_key.get("pressedForeground").and_then(crate::source::resolved_color) {
-            fix_val(&["mobile", "keyboard", "key", "pressedForeground"], &key_pressed_bgs, fg);
-        }
-
-        const KEY_SPECS: &[(&str, &str, &str, Option<&str>)] = &[
-            ("keyTypes", "character", "input", None),
-            ("keyTypes", "function", "mode", None),
-            ("keyTypes", "shift", "shift", None),
-            ("keyTypes", "backspace", "backspace", None),
-            ("keyTypes", "space", "space", None),
-            ("keyTypes", "enter", "enter", None),
-            ("keyClasses", "accent", "input", Some("accent")),
-            ("keyStates", "selected", "input", None),
-            ("keyStates", "shiftOn", "shift", None),
-        ];
-        for &(group, name, action, style_class) in KEY_SPECS {
-            let mut sample = json!({"label": "a", "action": {"type": action}});
-            if let Some(class) = style_class {
-                sample["style"] = json!(class);
-            }
-            let key_def = serde_json::from_value(sample).unwrap();
-            let style = crate::mobile_theme::resolve_mobile_key_style(
-                &resolved.mobile,
-                &key_def,
-                false,
-                group == "keyStates" && name == "selected",
-                group == "keyStates" && name == "shiftOn",
-            );
-            let style_bgs = mobile_fills(&style, "background", "backgroundGradient", &kb_bgs);
-            for field in ["foreground", "hintForeground"] {
-                if let Some(fg) = style.get(field).and_then(crate::source::resolved_color) {
-                    fix_val(&["mobile", "keyboard", group, name, field], &style_bgs, fg);
-                }
-            }
-            if group != "keyStates" {
-                let pressed_bgs = mobile_fills(&style, "pressedBackground", "pressedBackgroundGradient", &kb_bgs);
-                if let Some(fg) = style.get("pressedForeground").and_then(crate::source::resolved_color) {
-                    fix_val(&["mobile", "keyboard", group, name, "pressedForeground"], &pressed_bgs, fg);
-                }
-            }
+        for (path, hex) in updates {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            set_optional(value, &refs, Some(json!(hex)));
         }
         if let Some(hex) = exp_override {
             set_optional(
@@ -2709,6 +3122,14 @@ pub fn adjusted(source: &ThemeSource, record: &ThemeAdjustments) -> Result<Theme
     // 1. Background color
     if let Some(bg_hex) = &record.background_color {
         let bg_val = Value::String(bg_hex.clone());
+        let had_pc_image = [None, Some("light"), Some("dark")].into_iter().any(|v| {
+            let layer = v.and_then(|k| before.get(k)).unwrap_or(&before);
+            layer.pointer("/pc/panel/backgroundImage").is_some()
+        });
+        let had_mobile_image = [None, Some("light"), Some("dark")].into_iter().any(|v| {
+            let layer = v.and_then(|k| before.get(k)).unwrap_or(&before);
+            layer.pointer("/mobile/keyboard/backgroundImage").is_some()
+        });
         for variant in [None, Some("light"), Some("dark")] {
             let layer = match variant {
                 Some(v) => match value.get_mut(v) {
@@ -2719,25 +3140,58 @@ pub fn adjusted(source: &ThemeSource, record: &ThemeAdjustments) -> Result<Theme
             };
             let previous = &layer["common"]["backgroundColor"];
             if variant.is_none() || !previous.is_null() {
-                let next = replace_background_rgb(previous, &bg_val);
+                let next = if had_pc_image || had_mobile_image {
+                    bg_val.clone()
+                } else {
+                    replace_background_rgb(previous, &bg_val)
+                };
                 set_optional(layer, &["common", "backgroundColor"], Some(next));
             }
             if let Some(previous) = layer.pointer("/pc/panel/background").cloned() {
-                let next = replace_background_rgb(&previous, &bg_val);
+                let next = if had_pc_image {
+                    bg_val.clone()
+                } else {
+                    replace_background_rgb(&previous, &bg_val)
+                };
                 set_optional(layer, &["pc", "panel", "background"], Some(next));
             }
+            remove_field(layer, &["pc", "panel", "backgroundImage"]);
             remove_field(layer, &["pc", "panel", "backgroundGradient"]);
+            remove_field(layer, &["pc", "panel", "backgroundGradientAngle"]);
             if !is_legacy_recipe {
                 if let Some(previous) = layer.pointer("/mobile/keyboard/background").cloned() {
-                    let next = replace_background_rgb(&previous, &bg_val);
+                    let next = if had_mobile_image {
+                        bg_val.clone()
+                    } else {
+                        replace_background_rgb(&previous, &bg_val)
+                    };
                     set_optional(layer, &["mobile", "keyboard", "background"], Some(next));
                 }
+                if let Some(previous) = layer.pointer("/mobile/keyboard/pageBackground").cloned() {
+                    let next = if had_mobile_image {
+                        bg_val.clone()
+                    } else {
+                        replace_background_rgb(&previous, &bg_val)
+                    };
+                    set_optional(
+                        layer,
+                        &["mobile", "keyboard", "pageBackground"],
+                        Some(next),
+                    );
+                }
+                remove_field(layer, &["mobile", "keyboard", "backgroundImage"]);
+                remove_field(layer, &["mobile", "keyboard", "backgroundOpacity"]);
                 remove_field(layer, &["mobile", "keyboard", "backgroundGradient"]);
+                remove_field(layer, &["mobile", "keyboard", "backgroundGradientAngle"]);
                 if let Some(previous) = layer
                     .pointer("/mobile/candidateBar/expandedBackground")
                     .cloned()
                 {
-                    let next = replace_background_rgb(&previous, &bg_val);
+                    let next = if had_mobile_image {
+                        bg_val.clone()
+                    } else {
+                        replace_background_rgb(&previous, &bg_val)
+                    };
                     set_optional(
                         layer,
                         &["mobile", "candidateBar", "expandedBackground"],
@@ -6620,5 +7074,421 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(source_path(&lp, "my.blank-2")).unwrap(), before_file);
         assert!(get_theme_adjustments(&lp).unwrap().is_empty());
         assert!(!adjustments_path(&lp).exists());
+    }
+
+    fn assert_all_resolved_text_roles(
+        label: &str,
+        scheme: EffectiveColorScheme,
+        resolved: &ResolvedImeTheme,
+    ) {
+        let json = serde_json::to_value(resolved).unwrap();
+        let mut pointers = Vec::new();
+        collect_resolved_text_pointers(&json, "", &mut pointers);
+        assert!(!pointers.is_empty(), "{label}: no text pointers found");
+
+        let surfaces = ResolvedSurfaces::from_resolved(resolved, scheme);
+
+        for ptr in pointers {
+            let surface = resolved_foreground_surface(&ptr)
+                .unwrap_or_else(|| panic!("{label} {scheme:?}: unassigned text role {ptr}"));
+            let fg = crate::source::resolved_color(json.pointer(&ptr).unwrap())
+                .unwrap_or_else(|| panic!("{label} {scheme:?}: invalid color at {ptr}"));
+            let mut bgs = surfaces.colors_for(resolved, &ptr, surface);
+            if surface == ResolvedTextSurface::PcPanelDisabled {
+                for bg in bgs {
+                    let ratio = crate::contrast_ratio(bg, crate::opaque(fg));
+                    assert!(
+                        ratio >= 4.5,
+                        "{label} {scheme:?} {ptr} (opaque ink): {ratio:.2} < 4.5"
+                    );
+                }
+                continue;
+            }
+            if surface == ResolvedTextSurface::MobileCandidateItem {
+                bgs.extend_from_slice(&surfaces.exp_bgs);
+            }
+            for bg in bgs {
+                let ratio = crate::contrast_ratio(bg, composite_over(fg, bg));
+                assert!(
+                    ratio >= 4.5,
+                    "{label} {scheme:?} {ptr}: {ratio:.2} < 4.5 (fg={fg:?}, bg={bg:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_color_strips_images_and_overlays_and_reset_restores_them() {
+        let dir = TempDir::new();
+        let path = dir.theme();
+        let market_image = parse_source_value(json!({
+            "version": 3,
+            "meta": {"id": "my.market-image", "name": "Market Image", "appearance": "both"},
+            "common": {"accentColor": "#2F6690", "cornerRadius": 12},
+            "light": {
+                "pc": {
+                    "panel": {
+                        "backgroundImage": "sky-day-panel",
+                        "background": "#F5F7FA66",
+                        "backgroundGradient": ["#F5F7FA", "#DCE8F7"],
+                        "backgroundGradientAngle": 135
+                    }
+                },
+                "mobile": {
+                    "keyboard": {
+                        "backgroundImage": "sky-day",
+                        "backgroundOpacity": 0.55,
+                        "background": "#EAF0F680",
+                        "backgroundGradient": ["#EAF0F6", "#C8DCF2"],
+                        "backgroundGradientAngle": 180,
+                        "pageBackground": "#EAF0F680",
+                        "key": {
+                            "background": "#FFFFFF80",
+                            "foreground": "#102030",
+                            "hintForeground": "#203040",
+                            "swipeHintForeground": "#304050"
+                        }
+                    },
+                    "candidateBar": {
+                        "background": "#FFFFFF60",
+                        "foreground": "#102030",
+                        "preeditBackground": "#1D2430",
+                        "preeditForeground": "#F7F9FC",
+                        "expandedBackground": "#EAF0F6"
+                    }
+                }
+            },
+            "dark": {
+                "pc": {
+                    "panel": {
+                        "backgroundImage": "sky-night-panel",
+                        "background": "#12182666",
+                        "backgroundGradient": ["#121826", "#1D2A44"],
+                        "backgroundGradientAngle": 135
+                    }
+                },
+                "mobile": {
+                    "keyboard": {
+                        "backgroundImage": "sky-night",
+                        "backgroundOpacity": 0.55,
+                        "background": "#10182680",
+                        "backgroundGradient": ["#101826", "#1B2540"],
+                        "backgroundGradientAngle": 180,
+                        "pageBackground": "#10182680",
+                        "key": {
+                            "background": "#141A2E80",
+                            "foreground": "#F0F4FF",
+                            "hintForeground": "#C4D0EE",
+                            "swipeHintForeground": "#A8B8DE"
+                        }
+                    },
+                    "candidateBar": {
+                        "background": "#0E122070",
+                        "foreground": "#F0F4FF",
+                        "preeditBackground": "#F0F4FA",
+                        "preeditForeground": "#141820",
+                        "expandedBackground": "#101826"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        save_library_source(&path, &market_image).unwrap();
+
+        let image_themes = [
+            ("keytao.ridge", read_source(&path, "keytao.ridge").unwrap()),
+            ("keytao.sky", read_source(&path, "keytao.sky").unwrap()),
+            ("keytao.leaves", read_source(&path, "keytao.leaves").unwrap()),
+            ("my.market-image", market_image),
+        ];
+
+        for (id, raw) in &image_themes {
+            // Without chosen backgroundColor (only accentColor / cornerRadius): picture and overlay stay.
+            let no_bg = adjusted(
+                raw,
+                &ThemeAdjustments {
+                    accent_color: Some("#D87A32".into()),
+                    corner_radius: Some(16.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let raw_r = resolve_theme_source(raw, scheme);
+                let no_bg_r = resolve_theme_source(&no_bg, scheme);
+                assert_eq!(
+                    no_bg_r.panel.background_image, raw_r.panel.background_image,
+                    "{id} {scheme:?} panel image kept without backgroundColor"
+                );
+                assert_eq!(
+                    no_bg_r.mobile["keyboard"]["backgroundImage"],
+                    raw_r.mobile["keyboard"]["backgroundImage"],
+                    "{id} {scheme:?} keyboard image kept without backgroundColor"
+                );
+                assert_eq!(
+                    no_bg_r.mobile["keyboard"]["backgroundOpacity"],
+                    raw_r.mobile["keyboard"]["backgroundOpacity"],
+                    "{id} {scheme:?} keyboard backgroundOpacity kept without backgroundColor"
+                );
+            }
+
+            // With chosen backgroundColor: picture, gradient, and overlay fields are removed;
+            // user sees the solid chosen color and every text role stays readable.
+            for bg_hex in ["#EAF0F6", "#1E2433", "#FFFFFF", "#12151C"] {
+                let expected_bg = crate::parse_color(bg_hex).unwrap();
+                let adj = adjusted(
+                    raw,
+                    &ThemeAdjustments {
+                        background_color: Some(bg_hex.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let r = resolve_theme_source(&adj, scheme);
+                    assert_eq!(
+                        r.panel.background_image, None,
+                        "{id} {scheme:?} {bg_hex}: panel backgroundImage must be removed"
+                    );
+                    assert!(
+                        r.panel.background_gradient.is_empty(),
+                        "{id} {scheme:?} {bg_hex}: panel backgroundGradient must be removed"
+                    );
+                    assert_eq!(
+                        r.panel.background, expected_bg,
+                        "{id} {scheme:?} {bg_hex}: panel background must equal chosen color"
+                    );
+                    assert!(
+                        r.mobile["keyboard"].get("backgroundImage").is_none(),
+                        "{id} {scheme:?} {bg_hex}: keyboard backgroundImage must be removed"
+                    );
+                    assert!(
+                        r.mobile["keyboard"].get("backgroundGradient").is_none()
+                            || r.mobile["keyboard"]["backgroundGradient"]
+                                .as_array()
+                                .is_some_and(Vec::is_empty),
+                        "{id} {scheme:?} {bg_hex}: keyboard backgroundGradient must be removed"
+                    );
+                    assert_eq!(
+                        r.mobile["keyboard"]["backgroundOpacity"].as_f64().unwrap_or(1.0),
+                        1.0,
+                        "{id} {scheme:?} {bg_hex}: keyboard backgroundOpacity must reset to 1.0"
+                    );
+                    assert_eq!(
+                        crate::source::resolved_color(&r.mobile["keyboard"]["background"]),
+                        Some(expected_bg),
+                        "{id} {scheme:?} {bg_hex}: keyboard background must equal chosen color"
+                    );
+                    assert_all_resolved_text_roles(&format!("{id} bg={bg_hex}"), scheme, &r);
+                }
+            }
+
+            // Reset brings picture and overlays back byte-for-byte.
+            apply_theme(&path, id).unwrap();
+            let untouched_yaml = fs::read_to_string(&path).unwrap();
+            set_theme_adjustment(&path, "backgroundColor", Some(json!("#EAF0F6"))).unwrap();
+            set_theme_adjustment(&path, "backgroundColor", None).unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                untouched_yaml,
+                "{id}: reset must restore picture and overlays byte-for-byte"
+            );
+        }
+    }
+
+    #[test]
+    fn all_resolved_foreground_fields_have_assigned_surfaces_and_readable_contrast() {
+        // Populate every optional resolved text role (preeditBackground, swipeHintForeground,
+        // keyRows, keyIds, keyStates, keyTypes, keyClasses, bubble, toolbar, modeHint, navigation).
+        let rich = parse_source_value(json!({
+            "version": 3,
+            "meta": {"id": "my.rich-text-roles", "name": "Rich Roles", "appearance": "both"},
+            "common": {"accentColor": "#2D6A4F", "backgroundColor": "#FAF3E0"},
+            "light": {
+                "pc": {
+                    "panel": {"background": "#FAF3E0"},
+                    "candidate": {
+                        "background": "#EFE8D2",
+                        "foreground": "#1B4332",
+                        "labelColor": "#2D6A4F",
+                        "commentColor": "#3B5B4A",
+                        "selectedBackground": "#2D6A4F",
+                        "selectedForeground": "#FFFFFF",
+                        "selectedLabelColor": "#FFFFFF",
+                        "selectedCommentColor": "#EAF4EE",
+                        "pressedBackground": "#1B4332",
+                        "pressedForeground": "#FFFFFF"
+                    },
+                    "navigation": {
+                        "foreground": "#1B4332",
+                        "disabledForeground": "#1B433266"
+                    },
+                    "modeHint": {"background": "#2D6A4F", "foreground": "#FFFFFF"}
+                },
+                "mobile": {
+                    "keyboard": {
+                        "background": "#FAF3E0",
+                        "bubble": {"background": "#2D6A4F", "foreground": "#FFFFFF"},
+                        "toolbar": {
+                            "background": "#F2EAD4",
+                            "foreground": "#1B4332",
+                            "buttonBackground": "#FFFFFFB0",
+                            "selectedBackground": "#2D6A4F",
+                            "selectedForeground": "#FFFFFF"
+                        },
+                        "key": {
+                            "background": "#FFFFFFB0",
+                            "foreground": "#1B4332",
+                            "hintForeground": "#2D6A4F",
+                            "swipeHintForeground": "#2D6A4F",
+                            "pressedBackground": "#D8E2DC",
+                            "pressedForeground": "#1B4332"
+                        },
+                        "keyRows": {
+                            "0": {
+                                "background": "#DCE8E0B0",
+                                "foreground": "#1B4332",
+                                "hintForeground": "#2D6A4F",
+                                "pressedBackground": "#B7D0C0",
+                                "pressedForeground": "#10281E"
+                            }
+                        },
+                        "keyIds": {
+                            "a": {
+                                "background": "#E6DFC8B0",
+                                "foreground": "#1B4332",
+                                "hintForeground": "#2D6A4F",
+                                "pressedBackground": "#C9BE9C",
+                                "pressedForeground": "#10281E"
+                            }
+                        }
+                    },
+                    "candidateBar": {
+                        "background": "#FAF3E0",
+                        "itemBackground": "#FFFFFF99",
+                        "foreground": "#1B4332",
+                        "labelColor": "#2D6A4F",
+                        "commentColor": "#3B5B4A",
+                        "preeditBackground": "#222222",
+                        "preeditForeground": "#FFFFFF",
+                        "selectedBackground": "#2D6A4F",
+                        "selectedForeground": "#FFFFFF",
+                        "selectedLabelColor": "#FFFFFF",
+                        "selectedCommentColor": "#EAF4EE",
+                        "expandedBackground": "#FAF3E0"
+                    }
+                }
+            },
+            "dark": {
+                "pc": {
+                    "panel": {"background": "#1A1D24"},
+                    "candidate": {
+                        "background": "#252934",
+                        "foreground": "#E9ECEF",
+                        "labelColor": "#95D5B2",
+                        "commentColor": "#B7C4CE",
+                        "selectedBackground": "#95D5B2",
+                        "selectedForeground": "#101815",
+                        "selectedLabelColor": "#101815",
+                        "selectedCommentColor": "#101815",
+                        "pressedBackground": "#52B788",
+                        "pressedForeground": "#0A1410"
+                    },
+                    "navigation": {
+                        "foreground": "#E9ECEF",
+                        "disabledForeground": "#E9ECEF66"
+                    },
+                    "modeHint": {"background": "#95D5B2", "foreground": "#101815"}
+                },
+                "mobile": {
+                    "keyboard": {
+                        "background": "#1A1D24",
+                        "bubble": {"background": "#95D5B2", "foreground": "#101815"},
+                        "toolbar": {
+                            "background": "#14171D",
+                            "foreground": "#E9ECEF",
+                            "buttonBackground": "#2A2E38B0",
+                            "selectedBackground": "#95D5B2",
+                            "selectedForeground": "#101815"
+                        },
+                        "key": {
+                            "background": "#2A2E38B0",
+                            "foreground": "#E9ECEF",
+                            "hintForeground": "#B7C4CE",
+                            "swipeHintForeground": "#B7C4CE",
+                            "pressedBackground": "#3A404E",
+                            "pressedForeground": "#FFFFFF"
+                        },
+                        "keyRows": {
+                            "0": {
+                                "background": "#232A36B0",
+                                "foreground": "#E9ECEF",
+                                "hintForeground": "#B7C4CE",
+                                "pressedBackground": "#354052",
+                                "pressedForeground": "#FFFFFF"
+                            }
+                        },
+                        "keyIds": {
+                            "a": {
+                                "background": "#2B2638B0",
+                                "foreground": "#E9ECEF",
+                                "hintForeground": "#B7C4CE",
+                                "pressedBackground": "#423959",
+                                "pressedForeground": "#FFFFFF"
+                            }
+                        }
+                    },
+                    "candidateBar": {
+                        "background": "#1A1D24",
+                        "itemBackground": "#2A2E3899",
+                        "foreground": "#E9ECEF",
+                        "labelColor": "#95D5B2",
+                        "commentColor": "#B7C4CE",
+                        "preeditBackground": "#F0F0F0",
+                        "preeditForeground": "#14161A",
+                        "selectedBackground": "#95D5B2",
+                        "selectedForeground": "#101815",
+                        "selectedLabelColor": "#101815",
+                        "selectedCommentColor": "#101815",
+                        "expandedBackground": "#1A1D24"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        // Test accent-only (reproduces preeditBackground contrast collapse) and bg flips (reproduces swipeHintForeground drop).
+        for rec in [
+            ThemeAdjustments { accent_color: Some("#D87A32".into()), ..Default::default() },
+            ThemeAdjustments { background_color: Some("#FFFFFF".into()), ..Default::default() },
+            ThemeAdjustments { background_color: Some("#10141C".into()), ..Default::default() },
+            ThemeAdjustments {
+                accent_color: Some("#FFD400".into()),
+                background_color: Some("#EAF0F6".into()),
+                ..Default::default()
+            },
+        ] {
+            let adj = adjusted(&rich, &rec).unwrap();
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let r = resolve_theme_source(&adj, scheme);
+                assert_all_resolved_text_roles(&format!("rich {rec:?}"), scheme, &r);
+            }
+        }
+
+        // Also walk all 15 standard themes with extreme light & dark backgrounds.
+        let dir = TempDir::new();
+        for (id, raw) in all_15_theme_sources(&dir) {
+            for bg in ["#EAF0F6", "#1E2433"] {
+                let adj = adjusted(
+                    &raw,
+                    &ThemeAdjustments { background_color: Some(bg.into()), ..Default::default() },
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let r = resolve_theme_source(&adj, scheme);
+                    assert_all_resolved_text_roles(&format!("{id} {bg}"), scheme, &r);
+                }
+            }
+        }
     }
 }
