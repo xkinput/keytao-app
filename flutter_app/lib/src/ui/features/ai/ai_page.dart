@@ -397,7 +397,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
               AppButton(
                 '前往下载新版',
                 icon: AppIcons.externalLink,
-                onPress: () => c.open('$repositoryUrl/releases'),
+                onPress: () => c.open(installPageUrl),
               ),
             ],
           ),

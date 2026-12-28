@@ -118,11 +118,8 @@ class AppUpdateView {
   /// The client the update belongs to.
   String get runtime => update.runtime == 'exact' ? 'Exact' : 'Flutter';
 
-  bool get _blocked =>
-      controller.appUpdateAction == AppUpdateAction.uninstallRequired;
-
-  /// Progress, the last error, or why the update cannot be installed.
-  Widget? details({double gap = 0}) {
+  /// Progress or the last error.
+  Widget? details() {
     final progress = controller.appUpdateProgress;
     if (controller.appUpdateBusy) {
       return AppProgress(
@@ -141,47 +138,21 @@ class AppUpdateView {
       );
     }
     final error = controller.appUpdateActionError;
-    if (!_blocked && error == null) return null;
+    if (error == null) return null;
     return Builder(
-      builder: (context) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: gap,
-        children: [
-          if (_blocked) ...[
-            Text(
-              AppStrings.appUpdateUninstallRequiredTitle(_locale),
-              style: AppType.strong.copyWith(
+      builder: (context) => ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 160),
+        child: SingleChildScrollView(
+          primary: false,
+          child: SelectionArea(
+            child: Text(
+              error,
+              style: AppType.body.copyWith(
                 color: AppPalette.of(context).error,
               ),
             ),
-            Text(
-              AppStrings.appUpdateUninstallRequiredBody(
-                _locale,
-                currentRuntime: update.currentRuntime,
-                targetRuntime: update.runtime,
-                currentVersion: update.currentVersion,
-                latestVersion: update.latestVersion,
-              ),
-              style: AppType.body,
-            ),
-          ],
-          if (error != null)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 160),
-              child: SingleChildScrollView(
-                primary: false,
-                child: SelectionArea(
-                  child: Text(
-                    error,
-                    style: AppType.body.copyWith(
-                      color: AppPalette.of(context).error,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
+          ),
+        ),
       ),
     );
   }
@@ -212,19 +183,13 @@ class AppUpdateView {
         AppStrings.downloadAppUpdate(_locale),
         AppIcons.externalLink,
       ),
-      AppUpdateAction.uninstallRequired => (
-        AppStrings.openReleaseForManualInstall(_locale),
-        null,
-      ),
     };
     final error = controller.appUpdateActionError;
     return [
       AppButton(
         label,
         icon: dialog ? null : icon,
-        rank: dialog || restart || _blocked
-            ? ButtonRank.primary
-            : ButtonRank.secondary,
+        rank: dialog || restart ? ButtonRank.primary : ButtonRank.secondary,
         onPress: (action == AppUpdateAction.download ? download : run)
             ? controller.openAppUpdate
             : null,

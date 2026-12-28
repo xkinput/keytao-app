@@ -336,6 +336,12 @@ class _Hero extends StatelessWidget {
               : () => checkForUpdates(context, controller),
         ),
         AppIconButton(
+          AppIcons.world,
+          label: '打开 KeyTao 输入法网页',
+          rank: ButtonRank.secondary,
+          onPress: () => controller.open(installPageUrl),
+        ),
+        AppIconButton(
           AppIcons.brandGithub,
           label: '打开 KeyTao App 的 GitHub 首页',
           rank: ButtonRank.secondary,

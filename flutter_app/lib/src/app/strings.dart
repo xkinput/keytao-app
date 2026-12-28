@@ -313,27 +313,6 @@ abstract final class AppStrings {
       locale.languageCode.startsWith('zh') ? '打开升级包' : 'Open installer';
   static String restartForAppUpdate(Locale locale) =>
       locale.languageCode.startsWith('zh') ? '安装并重启' : 'Install and restart';
-  static String appUpdateUninstallRequiredTitle(Locale locale) =>
-      locale.languageCode.startsWith('zh')
-      ? '请先卸载当前版本后再安装'
-      : 'Uninstall current version first';
-  static String appUpdateUninstallRequiredBody(
-    Locale locale, {
-    required String currentRuntime,
-    required String targetRuntime,
-    required String currentVersion,
-    required String latestVersion,
-  }) {
-    final curTrack = currentRuntime == 'exact' ? 'Exact' : 'Flutter';
-    final tgtTrack = targetRuntime == 'exact' ? 'Exact' : 'Flutter';
-    return locale.languageCode.startsWith('zh')
-        ? '当前运行 $curTrack v$currentVersion，目标为 $tgtTrack v$latestVersion。跨版本或跨客户端架构切换不支持一键安装，请先卸载当前已安装版本后再手动下载安装新版本（本机方案与词库数据不会丢失）。'
-        : 'Current: $curTrack v$currentVersion → Target: $tgtTrack v$latestVersion. Cross-version or cross-edition switches cannot use one-click install. Please uninstall the existing version first, then install the new release manually (local schemes and dictionaries are preserved).';
-  }
-  static String openReleaseForManualInstall(Locale locale) =>
-      locale.languageCode.startsWith('zh')
-      ? '前往发布页手动下载'
-      : 'Open release page';
   static String appUpdateDownloading(Locale locale) =>
       locale.languageCode.startsWith('zh') ? '正在下载升级包…' : 'Downloading update…';
   static String appUpdateInstalling(Locale locale) =>

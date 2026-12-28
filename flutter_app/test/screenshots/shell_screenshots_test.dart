@@ -191,16 +191,12 @@ class _Controller extends ShotController {
 
   /// One of the update states that the prototype can show.
   void update(String state) {
-    final blocked = state == 'uninstall' || state == 'blocked';
-    appUpdate = AppUpdateDto(
+    appUpdate = const AppUpdateDto(
       hasUpdate: true,
       latestVersion: '3.1.0',
       currentVersion: '3.0.4',
       releaseUrl: 'https://example.invalid/release',
-      installMode: blocked ? 'uninstall_required' : 'restart',
-      requiresUninstall: blocked,
-      currentRuntime: state == 'uninstall' ? 'exact' : 'flutter',
-      runtime: state == 'blocked' ? 'exact' : 'flutter',
+      installMode: 'restart',
     );
     schemeUpdates = const [
       SchemeUpdateDto(
@@ -214,7 +210,6 @@ class _Controller extends ShotController {
       'opening' || 'openPackage' => AppUpdateAction.openPackage,
       'openLink' => AppUpdateAction.openLink,
       'restart' || 'installing' || 'installError' => AppUpdateAction.restart,
-      _ when blocked => AppUpdateAction.uninstallRequired,
       _ => AppUpdateAction.download,
     };
     appUpdateBusy = const {'busy', 'opening', 'installing'}.contains(state);
@@ -306,8 +301,6 @@ Future<void> _about(Shots s) async {
     'restart',
     'installing',
     'installError',
-    'uninstall',
-    'blocked',
   ]) {
     final c = await open();
     c.update(state);
@@ -319,11 +312,7 @@ Future<void> _about(Shots s) async {
     c
       ..appUpdateBusy = busy
       ..dismissSchemeUpdate(c.schemeUpdates.single);
-    await s.shoot(switch (state) {
-      'download' => 'about-update',
-      'blocked' => 'about-blocked',
-      _ => 'about-update-$state',
-    });
+    await s.shoot(state == 'download' ? 'about-update' : 'about-update-$state');
   }
 
   await open();
@@ -467,7 +456,6 @@ Future<void> _frame(Shots s) async {
     'restart',
     'installing',
     'installError',
-    'uninstall',
   ]) {
     await open(change: (c) => c.update(state));
     await s.shoot('shell-update-$state');

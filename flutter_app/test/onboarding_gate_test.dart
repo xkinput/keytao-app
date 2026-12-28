@@ -26,6 +26,13 @@ class _SetupController extends ViewController {
   int stateRefreshes = 0;
   int openSettingsCalls = 0;
   bool nativeFullAccess = false;
+  final openedUrls = <String>[];
+
+  @override
+  Future<bool> open(String value) async {
+    openedUrls.add(value);
+    return true;
+  }
 
   void detectedAndroid({
     required bool enabled,
@@ -531,4 +538,27 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+
+  testWidgets('missing macOS component download button opens the install page', (
+    tester,
+  ) async {
+    final c = _SetupController(BridgePlatform.macOs)
+      ..macosIme = const MacosImeStatusDto(
+        installed: false,
+        appPath: '',
+        message: '未检测到系统输入法组件',
+      );
+    addTearDown(c.dispose);
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.macOs,
+        home: OnboardingPage(controller: c, onFinished: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(AppButton, '下载安装包'));
+    await tester.pumpAndSettle();
+    expect(c.openedUrls, [installPageUrl]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 }
