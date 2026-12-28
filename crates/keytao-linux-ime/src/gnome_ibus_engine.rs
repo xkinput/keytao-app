@@ -347,7 +347,11 @@ impl IBusEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            handle.abort();
+            // Never abort the currently running task; returning `None` ends it
+            // cleanly after UI teardown finishes.
+            if tokio::task::try_id() != Some(handle.id()) {
+                handle.abort();
+            }
         }
     }
 
@@ -359,10 +363,10 @@ impl IBusEngine {
     /// Single "this field has ended" entry point for GNOME IBus engine.
     async fn end_voice_field(&self) {
         let field = self.current_field_id();
-        self.stop_voice_task();
         if voice::global().end_field(field) {
             self.hide_voice_ui().await;
         }
+        self.stop_voice_task();
     }
 
     fn has_open_composition(&self) -> bool {
@@ -395,8 +399,8 @@ impl IBusEngine {
             }
             IbusCommitStep::CancelDisabled => {
                 voice::global().on_daemon_disabled();
-                self.stop_voice_task();
                 self.hide_voice_ui().await;
+                self.stop_voice_task();
                 return None;
             }
             IbusCommitStep::CommitComposition => {
@@ -477,6 +481,7 @@ impl IBusEngine {
                 if !crate::reload_bus::engine_enabled() {
                     voice::global().on_daemon_disabled();
                     guard.hide_voice_ui().await;
+                    guard.stop_voice_task();
                     break;
                 }
                 let comp_open = guard.has_open_composition();
@@ -807,8 +812,8 @@ impl IBusEngine {
             &self.theme_resolver,
         );
         if voice_wiring::should_hide_voice_on_key(dispatch.dismissed_voice_error) {
-            self.stop_voice_task();
             self.hide_voice_ui().await;
+            self.stop_voice_task();
         }
         let outcome = dispatch.outcome;
         let accepted = outcome.accepted();
@@ -1066,14 +1071,6 @@ impl IBusEngineService {
         let _activity = crate::hot_update::activity();
         tracing::info!("IBus Engine: Destroy {}", ctxt.path());
         runtime_log::drain_key_stats();
-        if let Some(handle) = self
-            .voice_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            handle.abort();
-        }
         let _ = voice::global().end_field(FieldId::GnomeEngine(
             self.field_id.load(Ordering::Acquire),
         ));
@@ -1082,6 +1079,16 @@ impl IBusEngineService {
         if let Some(tx) = &self.x11_panel_tx {
             let _ = tx.send(OverlayPanelMessage::Hide);
             let _ = tx.send(OverlayPanelMessage::VoiceHide);
+        }
+        if let Some(handle) = self
+            .voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if tokio::task::try_id() != Some(handle.id()) {
+                handle.abort();
+            }
         }
         // Both interfaces have to go before the object server drops the node.
         let path = ctxt.path().to_owned();
@@ -1235,6 +1242,74 @@ async fn sleep_or_stop(duration: Duration) -> bool {
     }
 }
 
+async fn wait_for_ibus_disconnect_and_cleanup(
+    conn: &zbus::Connection,
+    mut owner_changes: zbus::proxy::OwnerChangedStream<'_>,
+    mut panel_owner_changes: Option<zbus::fdo::NameOwnerChangedStream<'_>>,
+    panel_available: &AtomicBool,
+    force_overlay: bool,
+    x11_panel_tx: Option<&crate::panel::OverlaySender>,
+) {
+    use zbus::export::futures_util::StreamExt;
+    let mut messages = zbus::MessageStream::from(conn);
+    loop {
+        tokio::select! {
+            _ = owner_changes.next() => {
+                tracing::warn!("IBus daemon owner changed; engine connection dropped");
+                break;
+            }
+            signal = async {
+                match panel_owner_changes.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match signal {
+                    Some(signal) => {
+                        if let Ok(args) = signal.args() {
+                            let now_available = args.new_owner().is_some();
+                            let previously = panel_available.swap(now_available, Ordering::Relaxed);
+                            if previously != now_available {
+                                tracing::info!(
+                                    "IBus desktop panel availability changed: available={now_available}"
+                                );
+                                if now_available && !force_overlay {
+                                    if let Some(tx) = x11_panel_tx {
+                                        let _ = tx.send(OverlayPanelMessage::Hide);
+                                        let _ = tx.send(OverlayPanelMessage::VoiceHide);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        panel_owner_changes = None;
+                    }
+                }
+            }
+            message = messages.next() => match message {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    tracing::error!("IBus engine connection lost: {error}");
+                    break;
+                }
+                None => {
+                    tracing::warn!("IBus engine connection closed");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Finding 6: ibus-daemon restarted or connection dropped — cancel any
+    // active GNOME voice dictation immediately so the mic never stays open.
+    voice::global().end_backend(BackendKind::GnomeIbus);
+    if let Some(tx) = x11_panel_tx {
+        let _ = tx.send(OverlayPanelMessage::Hide);
+        let _ = tx.send(OverlayPanelMessage::VoiceHide);
+    }
+}
+
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Connect to the running IBus daemon (GNOME's ibus-daemon) and register as an
@@ -1286,7 +1361,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
             }
         };
 
-        let mut owner_changes = match daemon.inner().receive_owner_changed().await {
+        let owner_changes = match daemon.inner().receive_owner_changed().await {
             Ok(changes) => changes,
             Err(error) => {
                 tracing::error!("IBus daemon owner watch failed: {error}");
@@ -1301,7 +1376,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
         // gnome-shell acquiring `org.freedesktop.IBus.Panel` during cold login
         // is never missed.
         let dbus_proxy = zbus::fdo::DBusProxy::new(&conn).await.ok();
-        let mut panel_owner_changes = match &dbus_proxy {
+        let panel_owner_changes = match &dbus_proxy {
             Some(dbus) => dbus
                 .receive_name_owner_changed_with_args(&[(0, IBUS_PANEL_BUS_NAME)])
                 .await
@@ -1396,64 +1471,15 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
         );
 
         frontend.connected();
-        use zbus::export::futures_util::StreamExt;
-        let mut messages = zbus::MessageStream::from(&conn);
-        loop {
-            tokio::select! {
-                _ = owner_changes.next() => {
-                    tracing::warn!("IBus daemon owner changed; engine connection dropped");
-                    break;
-                }
-                signal = async {
-                    match panel_owner_changes.as_mut() {
-                        Some(stream) => stream.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match signal {
-                        Some(signal) => {
-                            if let Ok(args) = signal.args() {
-                                let now_available = args.new_owner().is_some();
-                                let previously = panel_available.swap(now_available, Ordering::Relaxed);
-                                if previously != now_available {
-                                    tracing::info!(
-                                        "IBus desktop panel availability changed: available={now_available}"
-                                    );
-                                    if now_available && !force_overlay {
-                                        if let Some(tx) = &x11_panel_tx {
-                                            let _ = tx.send(OverlayPanelMessage::Hide);
-                                            let _ = tx.send(OverlayPanelMessage::VoiceHide);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            panel_owner_changes = None;
-                        }
-                    }
-                }
-                message = messages.next() => match message {
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        tracing::error!("IBus engine connection lost: {error}");
-                        break;
-                    }
-                    None => {
-                        tracing::warn!("IBus engine connection closed");
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Finding 6: ibus-daemon restarted or connection dropped — cancel any
-        // active GNOME voice dictation immediately so the mic never stays open.
-        voice::global().end_backend(BackendKind::GnomeIbus);
-        if let Some(tx) = &x11_panel_tx {
-            let _ = tx.send(OverlayPanelMessage::Hide);
-            let _ = tx.send(OverlayPanelMessage::VoiceHide);
-        }
+        wait_for_ibus_disconnect_and_cleanup(
+            &conn,
+            owner_changes,
+            panel_owner_changes,
+            &panel_available,
+            force_overlay,
+            x11_panel_tx.as_ref(),
+        )
+        .await;
         if !reconnect || crate::stop_requested() {
             return;
         }
@@ -1571,5 +1597,137 @@ mod tests {
             false
         ));
         assert!(!should_retry_ibus_connect(false, Duration::ZERO, true));
+    }
+
+    #[tokio::test]
+    async fn gnome_ibus_disconnect_cancels_active_voice_and_hides_overlay() {
+        use super::{wait_for_ibus_disconnect_and_cleanup, IBusBusDaemonProxy};
+        use crate::{
+            panel::OverlayPanelMessage,
+            voice::{self, FieldId, ToggleOutcome},
+        };
+        use std::{
+            process::Stdio,
+            sync::{atomic::AtomicBool, Arc},
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-gnome-b3-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper_script = dir.join("fake-helper.py");
+        std::fs::write(
+            &helper_script,
+            "import json, struct, sys\n\
+             while True:\n\
+                 hdr = sys.stdin.buffer.read(5)\n\
+                 if len(hdr) < 5: break\n\
+                 kind, n = struct.unpack('<BI', hdr)\n\
+                 msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
+                 if kind == 1:\n\
+                     out = json.dumps({'id': msg['id']}).encode()\n\
+                     sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
+                     sys.stdout.buffer.flush()\n",
+        )
+        .unwrap();
+        let _voice_guard = voice::install_test_global_voice(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/env"),
+                args: vec![
+                    "python3".into(),
+                    "-u".into(),
+                    helper_script.display().to_string(),
+                ],
+                mic: true,
+            }),
+            Some(std::path::PathBuf::from("/fake/model.gguf")),
+        );
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated dbus-daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("dbus-daemon start timeout")
+        .unwrap();
+        let addr = address.trim().to_owned();
+
+        // Simulate ibus-daemon owning `org.freedesktop.IBus`.
+        let owner_conn = zbus::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        owner_conn
+            .request_name("org.freedesktop.IBus")
+            .await
+            .unwrap();
+
+        let engine_conn = zbus::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let field = FieldId::GnomeEngine(77);
+        assert!(matches!(
+            voice::global().on_voice_toggle(field, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(voice::global().is_active_for(field));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(tx);
+        let panel_available = AtomicBool::new(false);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                let bus_proxy = IBusBusDaemonProxy::new(&engine_conn).await.unwrap();
+                let owner_changes = bus_proxy.inner().receive_owner_changed().await.unwrap();
+                let _ = ready_tx.send(());
+                wait_for_ibus_disconnect_and_cleanup(
+                    &engine_conn,
+                    owner_changes,
+                    None,
+                    &panel_available,
+                    false,
+                    Some(&tx),
+                )
+                .await;
+            }
+        });
+
+        // Wait until owner_changes subscription is armed, then drop the
+        // simulated ibus-daemon owner (mirrors `ibus-daemon -rd`).
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .expect("owner_changes subscription ready")
+            .unwrap();
+        drop(owner_conn);
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("GNOME disconnect cleanup must finish promptly")
+            .unwrap();
+
+        // B3: voice dictation owned by GnomeIbus MUST be cancelled and overlay hidden!
+        assert!(
+            !voice::global().is_active_for(field),
+            "ibus-daemon disconnect must cancel active GNOME voice dictation"
+        );
+        let msgs: Vec<_> = rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| matches!(m, OverlayPanelMessage::VoiceHide)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

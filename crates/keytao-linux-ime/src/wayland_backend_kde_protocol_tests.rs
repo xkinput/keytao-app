@@ -667,3 +667,76 @@ fn kde_forwarded_key_and_arrival_orders_and_click() {
 
     compositor.engine.set_prediction_provider(None);
 }
+
+#[test]
+fn kde_context_reset_event_cancels_active_voice_dictation() {
+    let dir = smoke_fixture::scratch_dir("kde-voice-b2");
+    let helper_script = dir.join("fake-helper.py");
+    std::fs::write(
+        &helper_script,
+        "import json, struct, sys\n\
+         while True:\n\
+             hdr = sys.stdin.buffer.read(5)\n\
+             if len(hdr) < 5: break\n\
+             kind, n = struct.unpack('<BI', hdr)\n\
+             msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
+             if kind == 1:\n\
+                 out = json.dumps({'id': msg['id']}).encode()\n\
+                 sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
+                 sys.stdout.buffer.flush()\n",
+    )
+    .unwrap();
+    let _voice_guard = crate::voice::install_test_global_voice(
+        Some(keytao_voice::HelperSpec {
+            program: std::path::PathBuf::from("/usr/bin/env"),
+            args: vec![
+                "python3".into(),
+                "-u".into(),
+                helper_script.display().to_string(),
+            ],
+            mic: true,
+        }),
+        Some(std::path::PathBuf::from("/fake/model.gguf")),
+    );
+
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0055;
+    compositor.activate(context_id);
+    compositor.requests();
+
+    let field_before = compositor.app.field_id();
+    assert!(matches!(
+        crate::voice::global().on_voice_toggle(field_before, true, true),
+        crate::voice::ToggleOutcome::Handled(_)
+    ));
+    assert!(crate::voice::global().is_active_for(field_before));
+    compositor.app.voice.voice_bar = Some(crate::voice::VoiceBarFrame {
+        dictation: 1,
+        phase: keytao_theme::voice_bar::VoiceBarPhase::Listening,
+        text: "测试".into(),
+        level: 0.4,
+        anim_time: Duration::from_millis(16),
+        opacity: 1.0,
+        offset_y: 0.0,
+        reduce_motion: true,
+    });
+
+    // B2: Dispatch the real Wayland `zwp_input_method_context_v1::Event::Reset`
+    // (opcode 1) over the socket. It must cancel voice, rotate field_epoch, and
+    // clear voice UI immediately.
+    compositor.event(context_id, 1, &[]);
+    compositor.dispatch();
+
+    assert!(
+        !crate::voice::global().is_active_for(field_before),
+        "KDE Event::Reset must cancel active voice dictation"
+    );
+    assert_ne!(
+        compositor.app.field_id(),
+        field_before,
+        "KDE Event::Reset must rotate field_epoch"
+    );
+    assert!(compositor.app.voice.voice_bar.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

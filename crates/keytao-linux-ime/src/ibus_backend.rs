@@ -79,7 +79,11 @@ impl InputContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            handle.abort();
+            // Never abort the currently running task; returning `None` ends it
+            // cleanly after UI teardown finishes.
+            if tokio::task::try_id() != Some(handle.id()) {
+                handle.abort();
+            }
         }
     }
 
@@ -91,10 +95,10 @@ impl InputContext {
     /// Single "this field has ended" entry point for IBus shim contexts.
     async fn end_voice_field(&self) {
         let field = self.field_id();
-        self.stop_voice_task();
         if voice::global().end_field(field) {
             self.hide_voice_ui().await;
         }
+        self.stop_voice_task();
     }
 
     async fn is_active_now(&self) -> bool {
@@ -133,8 +137,8 @@ impl InputContext {
             }
             IbusCommitStep::CancelDisabled => {
                 voice::global().on_daemon_disabled();
-                self.stop_voice_task();
                 self.hide_voice_ui().await;
+                self.stop_voice_task();
                 return None;
             }
             IbusCommitStep::CommitComposition => {
@@ -210,6 +214,7 @@ impl InputContext {
                         voice::global().end_field(guard.field_id());
                     }
                     guard.hide_voice_ui().await;
+                    guard.stop_voice_task();
                     break;
                 }
                 let comp_open = guard.has_open_composition();
@@ -739,8 +744,8 @@ impl InputContext {
             &self.theme_resolver,
         );
         if voice_wiring::should_hide_voice_on_key(dispatch.dismissed_voice_error) {
-            self.stop_voice_task();
             self.hide_voice_ui().await;
+            self.stop_voice_task();
         }
         let outcome = dispatch.outcome;
         let accepted = outcome.accepted();
@@ -2136,7 +2141,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_tick_and_disable_complete_within_timeout_without_active_lock_deadlock() {
+    async fn process_key_event_voice_toggle_disable_and_self_abort_never_deadlock_or_drop_hide() {
+        let dir = smoke_fixture::scratch_dir("ibus-voice-b1");
+        smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let helper_script = dir.join("fake-helper.py");
+        std::fs::write(
+            &helper_script,
+            "import json, struct, sys\n\
+             while True:\n\
+                 hdr = sys.stdin.buffer.read(5)\n\
+                 if len(hdr) < 5: break\n\
+                 kind, n = struct.unpack('<BI', hdr)\n\
+                 msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
+                 if kind == 1:\n\
+                     did = msg['id']\n\
+                     for k, obj in [(0x11, {'id': did}), (0x14, {'id': did, 'text': '语音测试'})]:\n\
+                         out = json.dumps(obj, ensure_ascii=False).encode()\n\
+                         sys.stdout.buffer.write(struct.pack('<BI', k, len(out)) + out)\n\
+                         sys.stdout.buffer.flush()\n",
+        )
+        .unwrap();
+        let _voice_guard = crate::voice::install_test_global_voice(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/env"),
+                args: vec![
+                    "python3".into(),
+                    "-u".into(),
+                    helper_script.display().to_string(),
+                ],
+                mic: true,
+            }),
+            Some(std::path::PathBuf::from("/fake/model.gguf")),
+        );
+        crate::reload_bus::set_engine_enabled(true);
+
         let mut daemon = tokio::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -2156,14 +2194,13 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let dir = smoke_fixture::scratch_dir("ibus-voice-deadlock");
-        keytao_core::engine_choice::set_enabled(&dir, false).unwrap();
         let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
+        engine.init().expect("init isolated Rime fixture");
         let session = crate::engine::create_session(&engine).unwrap();
         let cursor = Arc::new(CursorLocation::default());
         let path = "/org/freedesktop/IBus/InputContext_999";
         let signal_ctxt = SignalContext::new(&conn, path).unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         let tx = Arc::new(tx);
         let deployment = ibus_shared::IbusDeploymentHint::new(
             session.clone(),
@@ -2196,25 +2233,79 @@ mod tests {
             signal_ctxt: Some(signal_ctxt.clone()),
         };
 
-        // Activate, apply a WriteText tick, and call disable() under a strict 2 s limit.
+        // B1: exercise the REAL `InputContext::process_key_event` entry point with an
+        // open composition + waiting finished voice text + Ctrl+Alt+R shortcut, under a
+        // strict 2 s timeout so re-introducing the `self.active` lock deadlock fails here.
+        let ctrl_alt = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
         tokio::time::timeout(Duration::from_secs(2), async {
-            ctx.activate_self().await;
+            // 1. Open a composition via real process_key_event.
+            let _ = ctx
+                .process_key_event(b'a' as u32, 38, 0, signal_ctxt.clone())
+                .await;
             assert!(ctx.is_active_now().await);
-            let tick = voice::VoiceTick {
-                bar: None,
-                auxiliary_text: None,
-                commit: Some(voice::VoiceCommitAction::WriteText {
-                    id: 1,
-                    text: "测试".into(),
-                }),
-                next_poll: None,
-            };
-            let _ = ctx.apply_voice_tick(tick, &signal_ctxt).await;
+
+            // 2. Press Ctrl+Alt+R via real process_key_event -> commits composition & starts voice.
+            let _ = ctx
+                .process_key_event(b'r' as u32, 27, ctrl_alt, signal_ctxt.clone())
+                .await;
+            // Release Ctrl+Alt+R so the shortcut key is not stuck swallowed.
+            let _ = ctx
+                .process_key_event(
+                    b'r' as u32,
+                    27,
+                    ctrl_alt | keytao_core::RIME_RELEASE_MASK,
+                    signal_ctxt.clone(),
+                )
+                .await;
+
+            // 3. Wait briefly for fake helper's Done text to arrive, open a new composition,
+            //    then press Ctrl+Alt+R again through real process_key_event so WriteText
+            //    fires inside process_key_event -> apply_voice_tick -> is_active_now().
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = ctx
+                .process_key_event(b'a' as u32, 38, 0, signal_ctxt.clone())
+                .await;
+            let _ = ctx
+                .process_key_event(b'r' as u32, 27, ctrl_alt, signal_ctxt.clone())
+                .await;
+
+            // 4. Disable must cancel voice and deactivate cleanly without deadlock.
             ctx.disable(signal_ctxt.clone()).await;
             assert!(!ctx.is_active_now().await);
+            assert!(!voice::global().is_active_for(ctx.field_id()));
         })
         .await
-        .expect("IBus voice tick / disable deadlocked on self.active");
+        .expect("IBus process_key_event / disable deadlocked on self.active");
+
+        // Finding 5: verify a voice_task hitting CancelSensitive never aborts itself
+        // before hide_voice_ui() finishes.
+        conn.object_server().at(path, ctx).await.unwrap();
+        let iface = conn
+            .object_server()
+            .interface::<_, InputContext>(path)
+            .await
+            .unwrap();
+        {
+            let guard = iface.get().await;
+            guard.activate_self().await;
+            let _ = voice::global().on_voice_toggle(guard.field_id(), true, true);
+            guard
+                .apply_content_type(7 /* IBUS_INPUT_PURPOSE_PASSWORD */, 0)
+                .await;
+            // Re-arm voice_owner directly to simulate CancelSensitive firing on the ticker task.
+            let _ = voice::global().on_voice_toggle(guard.field_id(), true, true);
+            guard.ensure_voice_ticker(Duration::from_millis(10));
+        }
+        // Wait for the ticker task to fire and complete hide_voice_ui() cleanly.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let saw_hide = rx
+            .try_iter()
+            .any(|msg| matches!(msg, OverlayPanelMessage::VoiceHide));
+        assert!(saw_hide, "voice_task must complete hide_voice_ui without self-aborting");
+        {
+            let guard = iface.get().await;
+            assert!(!voice::global().is_active_for(guard.field_id()));
+        }
 
         let _ = fs::remove_dir_all(dir);
     }
