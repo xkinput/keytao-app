@@ -1,38 +1,65 @@
 //! User-imported font storage, format decoding, validation, and deletion.
 use crate::{
     ime_host::ImeHost,
-    system_fonts::{chinese_family_name, theme_weight, SystemFontFamily, WEIGHTS},
+    system_fonts::{theme_weight, SystemFontFamily, WEIGHTS},
+};
+use keytao_theme::{
+    font_resolution::{
+        equivalent_font_families,
+        metadata::{parse_font_metadata_from_file, MAX_FONT_FILE_BYTES},
+        user_fonts_dir,
+    },
+    resolve_theme_from_paths_with_system_scheme, EffectiveColorScheme,
 };
 #[cfg(feature = "font-import")]
-use crate::scheme_files::write_file_atomic;
-use keytao_theme::{
-    font_resolution::{equivalent_font_families, user_fonts_dir},
-    resolve_theme_from_paths_with_system_scheme, EffectiveColorScheme,
+use keytao_theme::font_resolution::metadata::{
+    parse_font_metadata_from_bytes, FontMetadataError, MAX_FACES_PER_FILE, MAX_TABLES_PER_FACE,
+    MAX_UNITS_PER_EM, MIN_UNITS_PER_EM,
 };
 #[cfg(feature = "font-import")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "font-import")]
-use std::fmt::Write as _;
+use std::{
+    collections::HashSet,
+    fmt::Write as _,
+    io::Write,
+};
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, MutexGuard,
+    },
 };
-use ttf_parser::{name_id, Face, Language, Style};
 #[cfg(feature = "font-import")]
-use ttf_parser::{RawFace, Tag};
+use ttf_parser::{Face, RawFace, Tag};
 
-pub const MAX_FONT_BYTES: usize = 100 * 1024 * 1024;
+pub const MAX_FONT_BYTES: usize = MAX_FONT_FILE_BYTES as usize;
 pub const REASON_NOT_A_FONT: &str = "不是字体文件";
 pub const REASON_UNSUPPORTED_FORMAT: &str = "格式不支持";
 pub const REASON_CORRUPT: &str = "文件已损坏";
 pub const REASON_TOO_LARGE: &str = "文件太大";
 pub const REASON_NO_GLYPHS: &str = "没有可用的字形";
+pub const REASON_NO_FAMILY_NAME: &str = "没有可用的字体名称";
 pub const REASON_READ_FAILED: &str = "读取失败";
 
 const TRASH_PREFIX: &str = ".trash-";
+const MAX_TRASH_FILENAME_BYTES: usize = 255;
+#[cfg(feature = "font-import")]
+const MAX_COMPOSITE_PARTS: u32 = 1_000;
+#[cfg(feature = "font-import")]
+const MAX_COMPOSITE_DEPTH: u16 = 16;
+
+static USER_FONTS_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_user_fonts() -> MutexGuard<'static, ()> {
+    USER_FONTS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[cfg(feature = "font-import")]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -102,6 +129,11 @@ pub fn fonts_dir_for_host(host: &impl ImeHost) -> Result<PathBuf, String> {
 /// Best-effort cleanup of `.trash-*` files left behind when a locked font file
 /// could not be unlinked immediately (e.g. mapped on Windows).
 pub fn cleanup_trashed_fonts(fonts_dir: &Path) {
+    let _lock = lock_user_fonts();
+    cleanup_trashed_fonts_unlocked(fonts_dir);
+}
+
+fn cleanup_trashed_fonts_unlocked(fonts_dir: &Path) {
     let Ok(entries) = fs::read_dir(fonts_dir) else {
         return;
     };
@@ -141,8 +173,9 @@ pub fn import_fonts_at(
     paths: &[PathBuf],
     write_reload_stamp: impl FnOnce() -> Result<(), String>,
 ) -> Result<FontImportResult, String> {
+    let _lock = lock_user_fonts();
     let fonts_dir = user_fonts_dir(theme_path);
-    cleanup_trashed_fonts(&fonts_dir);
+    cleanup_trashed_fonts_unlocked(&fonts_dir);
 
     let mut imported = Vec::<String>::new();
     let mut imported_aliases = Vec::<String>::new();
@@ -210,8 +243,9 @@ fn delete_imported_font_with_remover(
     mut remove_file: impl FnMut(&Path) -> io::Result<()>,
     write_reload_stamp: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    let _lock = lock_user_fonts();
     let fonts_dir = user_fonts_dir(theme_path);
-    cleanup_trashed_fonts(&fonts_dir);
+    cleanup_trashed_fonts_unlocked(&fonts_dir);
 
     let target = family.trim();
     if target.is_empty() {
@@ -233,15 +267,20 @@ fn delete_imported_font_with_remover(
             continue;
         }
         let path = entry.path();
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        let Ok(parsed) = parse_font_metadata_from_file(&path) else {
             continue;
+        };
+        let mut file_aliases = Vec::new();
+        for face in &parsed.faces {
+            for alias in &face.families {
+                if !file_aliases
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(alias))
+                {
+                    file_aliases.push(alias.clone());
+                }
+            }
         }
-        let Ok(bytes) = read_bounded_bytes(&path) else {
-            continue;
-        };
-        let Ok(file_aliases) = extract_file_family_names(&bytes) else {
-            continue;
-        };
         if file_aliases
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(target))
@@ -292,6 +331,17 @@ fn remove_or_trash_file(
     }
 }
 
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn unique_trash_path(path: &Path) -> PathBuf {
     static TRASH_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -299,7 +349,10 @@ fn unique_trash_path(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("font");
-    path.with_file_name(format!("{TRASH_PREFIX}{}-{seq}-{name}", std::process::id()))
+    let prefix = format!("{TRASH_PREFIX}{}-{seq}-", std::process::id());
+    let max_suffix = MAX_TRASH_FILENAME_BYTES.saturating_sub(prefix.len());
+    let suffix = truncate_utf8_bytes(name, max_suffix);
+    path.with_file_name(format!("{prefix}{suffix}"))
 }
 
 pub(crate) fn scan_imported_font_families(
@@ -326,24 +379,14 @@ pub(crate) fn scan_imported_font_families(
     files.sort();
 
     for path in files {
-        let Ok(bytes) = read_bounded_bytes(&path) else {
+        let Ok(parsed) = parse_font_metadata_from_file(&path) else {
             continue;
         };
-        let count = match collection_face_count(&bytes) {
-            Ok(count) => count,
-            Err(_) => continue,
-        };
-        for index in 0..count {
-            let Ok(face) = Face::parse(&bytes, index) else {
-                continue;
-            };
-            let Some((primary_family, all_names)) = extract_face_families(&face) else {
-                continue;
-            };
-            let display_name =
-                chinese_family_name(&face).unwrap_or_else(|| primary_family.clone());
-            let weight = face.weight().to_number();
-            let normal_style = face.style() == Style::Normal;
+        for face in parsed.faces {
+            let primary_family = face.primary_family;
+            let display_name = face.display_name;
+            let weight = face.weight;
+            let normal_style = face.normal_style;
             let mapped_weight = theme_weight(weight);
 
             let key = families
@@ -361,7 +404,7 @@ pub(crate) fn scan_imported_font_families(
                 },
                 all_names: Vec::new(),
                 preview_file: path.clone(),
-                preview_index: index,
+                preview_index: face.index,
                 preview_weight: weight,
                 preview_normal_style: normal_style,
             });
@@ -369,7 +412,7 @@ pub(crate) fn scan_imported_font_families(
             if entry.info.display_name == entry.info.family && display_name != primary_family {
                 entry.info.display_name = display_name;
             }
-            for alias in all_names {
+            for alias in face.families {
                 if !entry
                     .all_names
                     .iter()
@@ -386,7 +429,7 @@ pub(crate) fn scan_imported_font_families(
             {
                 entry.info.weights.push(mapped_weight.to_owned());
             }
-            let candidate_rank = (!normal_style, weight.abs_diff(400), weight, &path, index);
+            let candidate_rank = (!normal_style, weight.abs_diff(400), weight, &path, face.index);
             let current_rank = (
                 !entry.preview_normal_style,
                 entry.preview_weight.abs_diff(400),
@@ -396,7 +439,7 @@ pub(crate) fn scan_imported_font_families(
             );
             if candidate_rank < current_rank {
                 entry.preview_file = path.clone();
-                entry.preview_index = index;
+                entry.preview_index = face.index;
                 entry.preview_weight = weight;
                 entry.preview_normal_style = normal_style;
             }
@@ -427,16 +470,50 @@ fn import_single_font(
     Ok((validated.primary_families, validated.all_family_names))
 }
 
-fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let file = fs::File::open(path).map_err(|_| REASON_READ_FAILED)?;
-    let meta = file.metadata().map_err(|_| REASON_READ_FAILED)?;
-    if !meta.is_file() {
+fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<fs::File, &'static str> {
+    let pre_meta = if follow_symlinks {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .map_err(|_| REASON_READ_FAILED)?;
+    if !pre_meta.is_file() {
         return Err(REASON_READ_FAILED);
     }
-    if meta.len() > MAX_FONT_BYTES as u64 {
+    if pre_meta.len() > MAX_FONT_BYTES as u64 {
         return Err(REASON_TOO_LARGE);
     }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = if follow_symlinks {
+            libc::O_NONBLOCK
+        } else {
+            libc::O_NONBLOCK | libc::O_NOFOLLOW
+        };
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).map_err(|_| REASON_READ_FAILED)?;
+    let handle_meta = file.metadata().map_err(|_| REASON_READ_FAILED)?;
+    if !handle_meta.is_file() {
+        return Err(REASON_READ_FAILED);
+    }
+    if handle_meta.len() > MAX_FONT_BYTES as u64 {
+        return Err(REASON_TOO_LARGE);
+    }
+    Ok(file)
+}
+
+fn read_handle_bounded(file: fs::File) -> Result<Vec<u8>, &'static str> {
+    let hint = file
+        .metadata()
+        .map(|meta| meta.len() as usize)
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(hint);
     file.take(MAX_FONT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| REASON_READ_FAILED)?;
@@ -444,6 +521,17 @@ fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
         return Err(REASON_TOO_LARGE);
     }
     Ok(bytes)
+}
+
+#[cfg(feature = "font-import")]
+fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = open_regular_file_nonblocking(path, true)?;
+    read_handle_bounded(file)
+}
+
+pub(crate) fn read_imported_font_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = open_regular_file_nonblocking(path, false)?;
+    read_handle_bounded(file)
 }
 
 #[cfg(feature = "font-import")]
@@ -497,29 +585,85 @@ fn decode_and_validate_font(raw_bytes: &[u8]) -> Result<ValidatedFont, &'static 
         return Err(REASON_TOO_LARGE);
     }
 
-    let extension = sfnt_extension(&sfnt)?;
-    let count = collection_face_count(&sfnt)?;
+    let parsed = parse_font_metadata_from_bytes(&sfnt).map_err(|err| match err {
+        FontMetadataError::TooLarge => REASON_TOO_LARGE,
+        FontMetadataError::NoUsableFamilyName => REASON_NO_FAMILY_NAME,
+        FontMetadataError::Corrupt | FontMetadataError::ReadFailed => REASON_CORRUPT,
+    })?;
+    let extension = if parsed.is_collection {
+        if parsed.faces.first().is_some_and(|face| face.is_cff) {
+            "otc"
+        } else {
+            "ttc"
+        }
+    } else if &sfnt[..4] == b"OTTO" {
+        "otf"
+    } else {
+        "ttf"
+    };
+
     let mut primary_families = Vec::new();
     let mut all_family_names = Vec::new();
+    let mut checked_glyph_tables: HashSet<GlyphTableKey> = HashSet::new();
+    let mut checked_composite_tables: HashSet<CompositeTableKey> = HashSet::new();
 
-    for index in 0..count {
-        let face = Face::parse(&sfnt, index).map_err(|_| REASON_CORRUPT)?;
-        let (primary, names) = extract_face_families(&face).ok_or(REASON_CORRUPT)?;
-        if !has_outline_or_bitmap_glyph(&face) {
+    for face_index in 0..parsed.face_count {
+        let raw_face = RawFace::parse(&sfnt, face_index).map_err(|_| REASON_CORRUPT)?;
+        let face = Face::parse(&sfnt, face_index).map_err(|_| REASON_CORRUPT)?;
+        let head = raw_face
+            .table(Tag::from_bytes(b"head"))
+            .filter(|h| h.len() >= 54)
+            .ok_or(REASON_CORRUPT)?;
+        let head_magic = u32::from_be_bytes([head[12], head[13], head[14], head[15]]);
+        let units_per_em = u16::from_be_bytes([head[18], head[19]]);
+        let index_to_loc_format = i16::from_be_bytes([head[50], head[51]]);
+        if head_magic != 0x5F0F_3CF5
+            || !(MIN_UNITS_PER_EM..=MAX_UNITS_PER_EM).contains(&units_per_em)
+            || !matches!(index_to_loc_format, 0 | 1)
+        {
+            return Err(REASON_CORRUPT);
+        }
+
+        if let (Some(glyf), Some(loca)) = (
+            raw_face.table(Tag::from_bytes(b"glyf")),
+            raw_face.table(Tag::from_bytes(b"loca")),
+        ) {
+            let num_glyphs = face.number_of_glyphs();
+            let comp_key = (
+                slice_span(&sfnt, glyf),
+                slice_span(&sfnt, loca),
+                index_to_loc_format,
+                num_glyphs,
+            );
+            if checked_composite_tables.insert(comp_key) {
+                validate_glyf_composites(glyf, loca, index_to_loc_format, num_glyphs)?;
+            }
+        }
+
+        let glyph_key = glyph_table_key(&sfnt, &raw_face, face.number_of_glyphs());
+        if checked_glyph_tables.insert(glyph_key) && !has_outline_or_bitmap_glyph(&face) {
             return Err(REASON_NO_GLYPHS);
+        }
+    }
+
+    for meta in &parsed.faces {
+        if !meta.has_valid_head
+            || !(MIN_UNITS_PER_EM..=MAX_UNITS_PER_EM).contains(&meta.units_per_em)
+        {
+            return Err(REASON_CORRUPT);
         }
         if !primary_families
             .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&primary))
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&meta.primary_family))
         {
-            primary_families.push(primary);
+            primary_families.push(meta.primary_family.clone());
         }
-        for name in names {
+        for name in &meta.families {
             if !all_family_names
                 .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+                .any(|existing: &String| existing.eq_ignore_ascii_case(name))
             {
-                all_family_names.push(name);
+                all_family_names.push(name.clone());
             }
         }
     }
@@ -533,8 +677,229 @@ fn decode_and_validate_font(raw_bytes: &[u8]) -> Result<ValidatedFont, &'static 
 }
 
 #[cfg(feature = "font-import")]
+type TableSliceSpan = (usize, usize);
+
+#[cfg(feature = "font-import")]
+type CompositeTableKey = (TableSliceSpan, TableSliceSpan, i16, u16);
+
+#[cfg(feature = "font-import")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GlyphTableKey {
+    num_glyphs: u16,
+    spans: [Option<TableSliceSpan>; 8],
+}
+
+#[cfg(feature = "font-import")]
+fn slice_span(container: &[u8], sub: &[u8]) -> TableSliceSpan {
+    let base = container.as_ptr() as usize;
+    let ptr = sub.as_ptr() as usize;
+    (ptr.saturating_sub(base), sub.len())
+}
+
+#[cfg(feature = "font-import")]
+fn glyph_table_key(sfnt: &[u8], raw: &RawFace<'_>, num_glyphs: u16) -> GlyphTableKey {
+    const TAGS: [[u8; 4]; 8] = [
+        *b"glyf", *b"loca", *b"CFF ", *b"CFF2", *b"EBDT", *b"CBDT", *b"sbix", *b"bdat",
+    ];
+    let mut spans = [None; 8];
+    for (slot, tag) in spans.iter_mut().zip(TAGS.iter()) {
+        if let Some(table) = raw.table(Tag::from_bytes(tag)) {
+            *slot = Some(slice_span(sfnt, table));
+        }
+    }
+    GlyphTableKey { num_glyphs, spans }
+}
+
+#[cfg(feature = "font-import")]
+#[derive(Clone, Copy)]
+enum CompositeVisit {
+    Unvisited,
+    Visiting,
+    Done { parts: u32, depth: u16 },
+}
+
+#[cfg(feature = "font-import")]
+fn loca_glyph_slice<'a>(
+    glyf: &'a [u8],
+    loca: &[u8],
+    long_loca: bool,
+    gid: u16,
+) -> Result<&'a [u8], &'static str> {
+    let idx = gid as usize;
+    let (start, end) = if long_loca {
+        let base = idx * 4;
+        if base + 8 > loca.len() {
+            return Err(REASON_CORRUPT);
+        }
+        let s = u32::from_be_bytes([loca[base], loca[base + 1], loca[base + 2], loca[base + 3]])
+            as usize;
+        let e = u32::from_be_bytes([
+            loca[base + 4],
+            loca[base + 5],
+            loca[base + 6],
+            loca[base + 7],
+        ]) as usize;
+        (s, e)
+    } else {
+        let base = idx * 2;
+        if base + 4 > loca.len() {
+            return Err(REASON_CORRUPT);
+        }
+        let s = (u16::from_be_bytes([loca[base], loca[base + 1]]) as usize) * 2;
+        let e = (u16::from_be_bytes([loca[base + 2], loca[base + 3]]) as usize) * 2;
+        (s, e)
+    };
+    if start > end || end > glyf.len() {
+        return Err(REASON_CORRUPT);
+    }
+    Ok(&glyf[start..end])
+}
+
+#[cfg(feature = "font-import")]
+fn visit_glyf_composite(
+    gid: u16,
+    glyf: &[u8],
+    loca: &[u8],
+    long_loca: bool,
+    num_glyphs: u16,
+    states: &mut [CompositeVisit],
+    call_depth: u16,
+) -> Result<(u32, u16), &'static str> {
+    if gid >= num_glyphs {
+        return Err(REASON_CORRUPT);
+    }
+    match states[gid as usize] {
+        CompositeVisit::Done { parts, depth } => {
+            if call_depth.saturating_add(depth) > MAX_COMPOSITE_DEPTH {
+                return Err(REASON_CORRUPT);
+            }
+            return Ok((parts, depth));
+        }
+        CompositeVisit::Visiting => return Err(REASON_CORRUPT),
+        CompositeVisit::Unvisited => {}
+    }
+
+    let slice = loca_glyph_slice(glyf, loca, long_loca, gid)?;
+    if slice.is_empty() {
+        states[gid as usize] = CompositeVisit::Done { parts: 0, depth: 0 };
+        return Ok((0, 0));
+    }
+    if slice.len() < 10 {
+        return Err(REASON_CORRUPT);
+    }
+    let contours = i16::from_be_bytes([slice[0], slice[1]]);
+    if contours >= 0 {
+        states[gid as usize] = CompositeVisit::Done { parts: 1, depth: 0 };
+        return Ok((1, 0));
+    }
+
+    if call_depth >= MAX_COMPOSITE_DEPTH {
+        return Err(REASON_CORRUPT);
+    }
+    states[gid as usize] = CompositeVisit::Visiting;
+
+    const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+    const WE_HAVE_A_SCALE: u16 = 0x0008;
+    const MORE_COMPONENTS: u16 = 0x0020;
+    const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+    const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+
+    let mut pos = 10usize;
+    let mut total_parts = 0u32;
+    let mut max_child_depth = 0u16;
+    loop {
+        if pos.checked_add(4).is_none_or(|end| end > slice.len()) {
+            return Err(REASON_CORRUPT);
+        }
+        let flags = u16::from_be_bytes([slice[pos], slice[pos + 1]]);
+        let comp_gid = u16::from_be_bytes([slice[pos + 2], slice[pos + 3]]);
+        pos += 4;
+        let arg_bytes = if (flags & ARG_1_AND_2_ARE_WORDS) != 0 {
+            4
+        } else {
+            2
+        };
+        let transform_bytes = if (flags & WE_HAVE_A_SCALE) != 0 {
+            2
+        } else if (flags & WE_HAVE_AN_X_AND_Y_SCALE) != 0 {
+            4
+        } else if (flags & WE_HAVE_A_TWO_BY_TWO) != 0 {
+            8
+        } else {
+            0
+        };
+        pos = pos
+            .checked_add(arg_bytes + transform_bytes)
+            .filter(|end| *end <= slice.len())
+            .ok_or(REASON_CORRUPT)?;
+
+        let (child_parts, child_depth) = visit_glyf_composite(
+            comp_gid,
+            glyf,
+            loca,
+            long_loca,
+            num_glyphs,
+            states,
+            call_depth + 1,
+        )?;
+        total_parts = total_parts.saturating_add(child_parts.max(1));
+        if total_parts > MAX_COMPOSITE_PARTS {
+            return Err(REASON_CORRUPT);
+        }
+        if child_depth > max_child_depth {
+            max_child_depth = child_depth;
+        }
+        if (flags & MORE_COMPONENTS) == 0 {
+            break;
+        }
+    }
+
+    let depth = max_child_depth.saturating_add(1);
+    if depth > MAX_COMPOSITE_DEPTH {
+        return Err(REASON_CORRUPT);
+    }
+    states[gid as usize] = CompositeVisit::Done {
+        parts: total_parts,
+        depth,
+    };
+    Ok((total_parts, depth))
+}
+
+#[cfg(feature = "font-import")]
+fn validate_glyf_composites(
+    glyf: &[u8],
+    loca: &[u8],
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+) -> Result<(), &'static str> {
+    let long_loca = match index_to_loc_format {
+        0 => false,
+        1 => true,
+        _ => return Err(REASON_CORRUPT),
+    };
+    let entry_size = if long_loca { 4usize } else { 2usize };
+    let needed_loca = (num_glyphs as usize + 1)
+        .checked_mul(entry_size)
+        .ok_or(REASON_CORRUPT)?;
+    if loca.len() < needed_loca {
+        return Err(REASON_CORRUPT);
+    }
+    let mut states = vec![CompositeVisit::Unvisited; num_glyphs as usize];
+    for gid in 0..num_glyphs {
+        if matches!(states[gid as usize], CompositeVisit::Unvisited) {
+            visit_glyf_composite(gid, glyf, loca, long_loca, num_glyphs, &mut states, 0)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "font-import")]
 fn decode_woff1_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     if bytes.len() < 44 {
+        return Err(REASON_CORRUPT);
+    }
+    let flavor = &bytes[4..8];
+    if !matches!(flavor, b"\x00\x01\x00\x00" | b"true" | b"OTTO") {
         return Err(REASON_CORRUPT);
     }
     let header_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
@@ -543,7 +908,7 @@ fn decode_woff1_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     let num_tables = u16::from_be_bytes([bytes[12], bytes[13]]) as usize;
     let reserved = u16::from_be_bytes([bytes[14], bytes[15]]);
-    if num_tables == 0 || reserved != 0 {
+    if num_tables == 0 || num_tables > usize::from(MAX_TABLES_PER_FACE) || reserved != 0 {
         return Err(REASON_CORRUPT);
     }
     let dir_end = 44usize
@@ -553,6 +918,9 @@ fn decode_woff1_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err(REASON_CORRUPT);
     }
     let total_sfnt_size = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if total_sfnt_size == 0 {
+        return Err(REASON_CORRUPT);
+    }
     if total_sfnt_size > MAX_FONT_BYTES {
         return Err(REASON_TOO_LARGE);
     }
@@ -561,9 +929,14 @@ fn decode_woff1_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         .ok_or(REASON_CORRUPT)?;
     for idx in 0..num_tables {
         let entry = &bytes[44 + idx * 20..44 + (idx + 1) * 20];
+        let woff_offset = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
         let comp_len = u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
         let orig_len = u32::from_be_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-        if comp_len > orig_len {
+        if comp_len > orig_len
+            || woff_offset
+                .checked_add(comp_len)
+                .is_none_or(|end| end > bytes.len())
+        {
             return Err(REASON_CORRUPT);
         }
         let padded = orig_len.checked_next_multiple_of(4).ok_or(REASON_TOO_LARGE)?;
@@ -631,24 +1004,210 @@ fn decode_woff1_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(feature = "font-import")]
-fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn read_woff2_u8(input: &mut &[u8]) -> Result<u8, &'static str> {
+    let (&b, rest) = input.split_first().ok_or(REASON_CORRUPT)?;
+    *input = rest;
+    Ok(b)
+}
+
+#[cfg(feature = "font-import")]
+fn read_woff2_u16(input: &mut &[u8]) -> Result<u16, &'static str> {
+    if input.len() < 2 {
+        return Err(REASON_CORRUPT);
+    }
+    let val = u16::from_be_bytes([input[0], input[1]]);
+    *input = &input[2..];
+    Ok(val)
+}
+
+#[cfg(feature = "font-import")]
+fn read_woff2_u32(input: &mut &[u8]) -> Result<u32, &'static str> {
+    if input.len() < 4 {
+        return Err(REASON_CORRUPT);
+    }
+    let val = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+    *input = &input[4..];
+    Ok(val)
+}
+
+#[cfg(feature = "font-import")]
+fn read_woff2_uint_base128(input: &mut &[u8]) -> Result<u32, &'static str> {
+    let mut result = 0u32;
+    for i in 0..5 {
+        let code = read_woff2_u8(input)?;
+        if i == 0 && code == 0x80 {
+            return Err(REASON_CORRUPT);
+        }
+        if (result & 0xfe00_0000) != 0 {
+            return Err(REASON_CORRUPT);
+        }
+        result = (result << 7) | u32::from(code & 0x7f);
+        if (code & 0x80) == 0 {
+            return Ok(result);
+        }
+    }
+    Err(REASON_CORRUPT)
+}
+
+#[cfg(feature = "font-import")]
+fn read_woff2_255_uint16(input: &mut &[u8]) -> Result<u16, &'static str> {
+    let code = read_woff2_u8(input)?;
+    match code {
+        253 => read_woff2_u16(input),
+        255 => Ok(u16::from(read_woff2_u8(input)?) + 253),
+        254 => Ok(u16::from(read_woff2_u8(input)?) + 506),
+        _ => Ok(u16::from(code)),
+    }
+}
+
+/// Validate WOFF2 header, table directory, and collection directory BEFORE
+/// handing untrusted bytes to `wuff`, preventing collection-header memory bombs.
+#[cfg(feature = "font-import")]
+fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
     if bytes.len() < 48 {
         return Err(REASON_CORRUPT);
     }
+    let flavor = &bytes[4..8];
+    let is_collection = match flavor {
+        b"\x00\x01\x00\x00" | b"true" | b"OTTO" => false,
+        b"ttcf" => true,
+        _ => return Err(REASON_CORRUPT),
+    };
     let header_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if header_len != bytes.len() {
         return Err(REASON_CORRUPT);
     }
     let num_tables = u16::from_be_bytes([bytes[12], bytes[13]]) as usize;
     let reserved = u16::from_be_bytes([bytes[14], bytes[15]]);
+    let total_sfnt_size = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
     let total_compressed = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
-    if num_tables == 0 || reserved != 0 || total_compressed > bytes.len() - 48 {
+
+    let max_total_tables = if is_collection {
+        (MAX_FACES_PER_FILE as usize).saturating_mul(usize::from(MAX_TABLES_PER_FACE))
+    } else {
+        usize::from(MAX_TABLES_PER_FACE)
+    };
+    if num_tables == 0
+        || num_tables > max_total_tables
+        || reserved != 0
+        || total_sfnt_size == 0
+        || total_compressed > bytes.len() - 48
+    {
         return Err(REASON_CORRUPT);
     }
-    let total_sfnt_size = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
     if total_sfnt_size > MAX_FONT_BYTES {
         return Err(REASON_TOO_LARGE);
     }
+
+    let mut cursor = &bytes[48..];
+    let mut uncompressed_sum = 0usize;
+    let mut padded_orig_sum = 0usize;
+
+    for _ in 0..num_tables {
+        let flags = read_woff2_u8(&mut cursor)?;
+        let tag_index = flags & 0x3f;
+        let format = flags >> 6;
+        let is_glyf_or_loca = if tag_index == 63 {
+            let custom = read_woff2_u32(&mut cursor)?.to_be_bytes();
+            &custom == b"glyf" || &custom == b"loca"
+        } else {
+            tag_index == 10 || tag_index == 11
+        };
+        let is_loca = if tag_index == 63 {
+            false
+        } else {
+            tag_index == 11
+        };
+        let transformed = if is_glyf_or_loca {
+            format == 0
+        } else {
+            format != 0
+        };
+        let orig_len = read_woff2_uint_base128(&mut cursor)? as usize;
+        if orig_len > MAX_FONT_BYTES {
+            return Err(REASON_TOO_LARGE);
+        }
+        let woff_len = if transformed {
+            let tlen = read_woff2_uint_base128(&mut cursor)? as usize;
+            if is_loca && tlen != 0 {
+                return Err(REASON_CORRUPT);
+            }
+            if tlen > MAX_FONT_BYTES {
+                return Err(REASON_TOO_LARGE);
+            }
+            tlen
+        } else {
+            orig_len
+        };
+        uncompressed_sum = uncompressed_sum
+            .checked_add(woff_len)
+            .ok_or(REASON_TOO_LARGE)?;
+        if uncompressed_sum > MAX_FONT_BYTES {
+            return Err(REASON_TOO_LARGE);
+        }
+        let padded = orig_len.checked_next_multiple_of(4).ok_or(REASON_TOO_LARGE)?;
+        padded_orig_sum = padded_orig_sum
+            .checked_add(padded)
+            .ok_or(REASON_TOO_LARGE)?;
+        if padded_orig_sum > MAX_FONT_BYTES {
+            return Err(REASON_TOO_LARGE);
+        }
+    }
+
+    let mut output_header_size = if is_collection {
+        let version = read_woff2_u32(&mut cursor)?;
+        if version != 0x0001_0000 && version != 0x0002_0000 {
+            return Err(REASON_CORRUPT);
+        }
+        let num_fonts = read_woff2_255_uint16(&mut cursor)? as u32;
+        if num_fonts == 0 || num_fonts > MAX_FACES_PER_FILE {
+            return Err(REASON_CORRUPT);
+        }
+        let mut hdr = 12usize + (num_fonts as usize) * 4 + if version == 0x0002_0000 { 12 } else { 0 };
+        for _ in 0..num_fonts {
+            let font_tables = read_woff2_255_uint16(&mut cursor)?;
+            if font_tables == 0 || font_tables > MAX_TABLES_PER_FACE {
+                return Err(REASON_CORRUPT);
+            }
+            let _font_flavor = read_woff2_u32(&mut cursor)?;
+            for _ in 0..font_tables {
+                let table_idx = read_woff2_255_uint16(&mut cursor)? as usize;
+                if table_idx >= num_tables {
+                    return Err(REASON_CORRUPT);
+                }
+            }
+            hdr = hdr
+                .checked_add(12 + usize::from(font_tables) * 16)
+                .ok_or(REASON_TOO_LARGE)?;
+            if hdr > MAX_FONT_BYTES {
+                return Err(REASON_TOO_LARGE);
+            }
+        }
+        hdr
+    } else {
+        12 + num_tables * 16
+    };
+
+    output_header_size = output_header_size
+        .checked_add(padded_orig_sum)
+        .ok_or(REASON_TOO_LARGE)?;
+    if output_header_size > MAX_FONT_BYTES {
+        return Err(REASON_TOO_LARGE);
+    }
+
+    let compressed_offset = bytes.len() - cursor.len();
+    let compressed_end = compressed_offset
+        .checked_add(total_compressed)
+        .ok_or(REASON_CORRUPT)?;
+    if compressed_end > bytes.len() {
+        return Err(REASON_CORRUPT);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "font-import")]
+fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    prevalidate_woff2_header(bytes)?;
 
     let mut too_large = false;
     let sfnt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -751,135 +1310,74 @@ fn fix_sfnt_head_checksum(sfnt: &mut [u8]) {
 }
 
 #[cfg(feature = "font-import")]
-fn sfnt_extension(sfnt: &[u8]) -> Result<&'static str, &'static str> {
-    if sfnt.len() < 4 {
-        return Err(REASON_CORRUPT);
-    }
-    match &sfnt[..4] {
-        b"\x00\x01\x00\x00" | b"true" => Ok("ttf"),
-        b"OTTO" => Ok("otf"),
-        b"ttcf" => {
-            let raw = RawFace::parse(sfnt, 0).map_err(|_| REASON_CORRUPT)?;
-            let is_cff = raw.table(Tag::from_bytes(b"CFF ")).is_some()
-                || raw.table(Tag::from_bytes(b"CFF2")).is_some();
-            Ok(if is_cff { "otc" } else { "ttc" })
-        }
-        _ => Err(REASON_CORRUPT),
-    }
-}
-
-fn collection_face_count(sfnt: &[u8]) -> Result<u32, &'static str> {
-    if sfnt.starts_with(b"ttcf") {
-        let count = ttf_parser::fonts_in_collection(sfnt).ok_or(REASON_CORRUPT)?;
-        if count == 0 {
-            return Err(REASON_CORRUPT);
-        }
-        let header_bytes = (count as u64)
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(12))
-            .ok_or(REASON_CORRUPT)?;
-        if header_bytes > sfnt.len() as u64 {
-            return Err(REASON_CORRUPT);
-        }
-        Ok(count)
-    } else {
-        Ok(1)
-    }
-}
-
-fn extract_face_families(face: &Face<'_>) -> Option<(String, Vec<String>)> {
-    let collect = |target_id: u16| {
-        let mut names = Vec::<(String, Language)>::new();
-        for name in face.names() {
-            if name.name_id != target_id || !name.is_unicode() {
-                continue;
-            }
-            let Some(value) = name.to_string() else {
-                continue;
-            };
-            let trimmed = value.trim();
-            if trimmed.is_empty() || trimmed.starts_with('.') {
-                continue;
-            }
-            names.push((trimmed.to_owned(), name.language()));
-        }
-        if !names
-            .iter()
-            .any(|(_, lang)| *lang == Language::English_UnitedStates)
-        {
-            for name in face.names() {
-                if name.name_id != target_id || name.platform_id != ttf_parser::PlatformId::Macintosh
-                {
-                    continue;
-                }
-                if let Ok(text) = std::str::from_utf8(name.name) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('.') {
-                        names.push((trimmed.to_owned(), name.language()));
-                        break;
-                    }
-                }
-            }
-        }
-        names
-    };
-
-    let mut families = collect(name_id::TYPOGRAPHIC_FAMILY);
-    if families.is_empty() {
-        families = collect(name_id::FAMILY);
-    }
-    if families.is_empty() {
-        return None;
-    }
-    if let Some(index) = families
-        .iter()
-        .position(|(_, lang)| *lang == Language::English_UnitedStates)
-    {
-        if index != 0 {
-            families.swap(0, index);
-        }
-    }
-    let primary = families[0].0.clone();
-    let mut all = Vec::new();
-    for (name, _) in families {
-        if !all
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
-        {
-            all.push(name);
-        }
-    }
-    Some((primary, all))
-}
-
-fn extract_file_family_names(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
-    let count = collection_face_count(bytes)?;
-    let mut all = Vec::new();
-    for index in 0..count {
-        let Ok(face) = Face::parse(bytes, index) else {
-            continue;
-        };
-        let Some((_, names)) = extract_face_families(&face) else {
-            continue;
-        };
-        for name in names {
-            if !all
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
-            {
-                all.push(name);
-            }
-        }
-    }
-    Ok(all)
-}
-
-#[cfg(feature = "font-import")]
 fn has_outline_or_bitmap_glyph(face: &Face<'_>) -> bool {
     (0..face.number_of_glyphs()).any(|id| {
         let gid = ttf_parser::GlyphId(id);
         face.glyph_bounding_box(gid).is_some()
             || face.glyph_raster_image(gid, u16::MAX).is_some()
+    })
+}
+
+/// Write `content` atomically to `dest`, creating the temporary file with final
+/// `0o600` permissions on Unix instead of changing permissions after rename.
+#[cfg(feature = "font-import")]
+fn write_font_file_atomic(dest: &Path, content: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if !meta.is_file() {
+            return Err(io::Error::other("font destination is not a regular file"));
+        }
+        let mode_ok = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                (meta.permissions().mode() & 0o777) == 0o600
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        if mode_ok
+            && meta.len() == content.len() as u64
+            && read_imported_font_bytes(dest).is_ok_and(|existing| existing == content)
+        {
+            return Ok(());
+        }
+    }
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("font");
+
+    crate::package_fs::retry_windows(|| {
+        #[cfg(target_os = "windows")]
+        crate::package_fs::clear_readonly(dest)?;
+        let tmp = dir.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let outcome = options
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(content)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&tmp, dest));
+        if outcome.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        outcome
     })
 }
 
@@ -911,13 +1409,7 @@ fn write_validated_font(fonts_dir: &Path, font: &ValidatedFont) -> Result<PathBu
         }
     }
 
-    write_file_atomic(&dest, &font.sfnt).map_err(|_| REASON_READ_FAILED)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))
-            .map_err(|_| REASON_READ_FAILED)?;
-    }
+    write_font_file_atomic(&dest, &font.sfnt).map_err(|_| REASON_READ_FAILED)?;
     Ok(dest)
 }
 
@@ -1860,10 +2352,10 @@ mod tests {
         let beta_bytes = load_system_font_bytes_in(Some(&fonts_dir), "BetaOnlyLatin".into()).unwrap();
         assert!(ttf_parser::fonts_in_collection(&alpha_bytes).is_none());
         assert!(ttf_parser::fonts_in_collection(&beta_bytes).is_none());
-        let alpha_face = Face::parse(&alpha_bytes, 0).unwrap();
-        let beta_face = Face::parse(&beta_bytes, 0).unwrap();
-        assert_eq!(extract_face_families(&alpha_face).unwrap().0, "AlphaOnlyLatin");
-        assert_eq!(extract_face_families(&beta_face).unwrap().0, "BetaOnlyLatin");
+        let alpha_meta = parse_font_metadata_from_bytes(&alpha_bytes).unwrap();
+        let beta_meta = parse_font_metadata_from_bytes(&beta_bytes).unwrap();
+        assert_eq!(alpha_meta.faces[0].primary_family, "AlphaOnlyLatin");
+        assert_eq!(beta_meta.faces[0].primary_family, "BetaOnlyLatin");
     }
 
     #[test]
@@ -2069,11 +2561,516 @@ mod tests {
                                 | REASON_CORRUPT
                                 | REASON_TOO_LARGE
                                 | REASON_NO_GLYPHS
+                                | REASON_NO_FAMILY_NAME
                         ),
                         "unexpected error reason for {label} variant {idx}: {reason}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn rejects_overlapping_ttc_faces_aliased_tables_bad_names_and_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+        let fonts_dir = user_fonts_dir(&theme_path);
+
+        // 1) Duplicate/excessive TTC face offsets rejected immediately.
+        let dup_tables = build_minimal_ttf_tables("DupTTC", 400, false, true);
+        let mut dup_ttc = Vec::new();
+        let n_faces: u32 = 200;
+        dup_ttc.extend_from_slice(b"ttcf");
+        dup_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        dup_ttc.extend_from_slice(&n_faces.to_be_bytes());
+        let face_offset = 12 + n_faces * 4;
+        for _ in 0..n_faces {
+            dup_ttc.extend_from_slice(&face_offset.to_be_bytes());
+        }
+        let fcount = dup_tables.len() as u16;
+        let fsel = (u16::BITS - 1 - fcount.leading_zeros()) as u16;
+        let fsr = (1u16 << fsel) * 16;
+        dup_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        dup_ttc.extend_from_slice(&fcount.to_be_bytes());
+        dup_ttc.extend_from_slice(&fsr.to_be_bytes());
+        dup_ttc.extend_from_slice(&fsel.to_be_bytes());
+        dup_ttc.extend_from_slice(&(fcount * 16 - fsr).to_be_bytes());
+        let fstart = dup_ttc.len();
+        dup_ttc.resize(fstart + dup_tables.len() * 16, 0);
+        for (idx, (tag, data)) in dup_tables.iter().enumerate() {
+            let offset = dup_ttc.len();
+            dup_ttc.extend_from_slice(data);
+            while dup_ttc.len() % 4 != 0 {
+                dup_ttc.push(0);
+            }
+            let entry = fstart + idx * 16;
+            dup_ttc[entry..entry + 4].copy_from_slice(tag);
+            dup_ttc[entry + 4..entry + 8].copy_from_slice(&sfnt_checksum(data).to_be_bytes());
+            dup_ttc[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            dup_ttc[entry + 12..entry + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        let dup_path = src.join("dup.ttc");
+        fs::write(&dup_path, &dup_ttc).unwrap();
+
+        // 2) TTC with aliased/overlapping table offsets inside one face must be rejected.
+        let base_tables = build_minimal_ttf_tables("AliasedTTC", 400, false, true);
+        let mut records: Vec<([u8; 4], Option<usize>)> = base_tables
+            .iter()
+            .enumerate()
+            .map(|(i, (tag, _))| (*tag, Some(i)))
+            .collect();
+        for i in 0..8usize {
+            records.push(([b'Z', b'0', b'0', b'0' + i as u8], None));
+        }
+        records.sort_by_key(|(tag, _)| *tag);
+        let mut alias_ttc = Vec::new();
+        alias_ttc.extend_from_slice(b"ttcf");
+        alias_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        alias_ttc.extend_from_slice(&1u32.to_be_bytes());
+        alias_ttc.extend_from_slice(&16u32.to_be_bytes());
+        let acount = records.len() as u16;
+        let asel = (u16::BITS - 1 - acount.leading_zeros()) as u16;
+        let asr = (1u16 << asel) * 16;
+        alias_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        alias_ttc.extend_from_slice(&acount.to_be_bytes());
+        alias_ttc.extend_from_slice(&asr.to_be_bytes());
+        alias_ttc.extend_from_slice(&asel.to_be_bytes());
+        alias_ttc.extend_from_slice(&(acount * 16 - asr).to_be_bytes());
+        let astart = alias_ttc.len();
+        alias_ttc.resize(astart + records.len() * 16, 0);
+        let mut base_offsets = vec![0usize; base_tables.len()];
+        for (i, (_, data)) in base_tables.iter().enumerate() {
+            base_offsets[i] = alias_ttc.len();
+            alias_ttc.extend_from_slice(data);
+            while alias_ttc.len() % 4 != 0 {
+                alias_ttc.push(0);
+            }
+        }
+        let blob_off = alias_ttc.len();
+        alias_ttc.resize(blob_off + 4096, 0x41);
+        for (idx, (tag, bidx)) in records.iter().enumerate() {
+            let (off, len, csum) = match bidx {
+                Some(i) => (
+                    base_offsets[*i] as u32,
+                    base_tables[*i].1.len() as u32,
+                    sfnt_checksum(&base_tables[*i].1),
+                ),
+                None => (blob_off as u32, 4096u32, 0u32),
+            };
+            let entry = astart + idx * 16;
+            alias_ttc[entry..entry + 4].copy_from_slice(tag);
+            alias_ttc[entry + 4..entry + 8].copy_from_slice(&csum.to_be_bytes());
+            alias_ttc[entry + 8..entry + 12].copy_from_slice(&off.to_be_bytes());
+            alias_ttc[entry + 12..entry + 16].copy_from_slice(&len.to_be_bytes());
+        }
+        let alias_path = src.join("alias.ttc");
+        fs::write(&alias_path, &alias_ttc).unwrap();
+
+        // 3) Bad family names (NUL, control char, comma, >100 chars) rejected with 没有可用的字体名称.
+        let bad_names = [
+            ("nul.ttf", "Null\0Name".to_owned()),
+            ("ctrl.ttf", "Ctrl\nName".to_owned()),
+            ("comma.ttf", "Comma, Name".to_owned()),
+            ("long101.ttf", "X".repeat(101)),
+        ];
+        let mut paths = vec![dup_path, alias_path];
+        for (fname, fam) in &bad_names {
+            let p = src.join(fname);
+            fs::write(&p, build_minimal_ttf(fam, 400, false)).unwrap();
+            paths.push(p);
+        }
+
+        let res = import_fonts_at(&theme_path, &paths, || Ok(())).unwrap();
+        assert!(res.imported.is_empty(), "none of these invalid fonts may import: {:?}", res);
+        assert_eq!(res.failed.len(), paths.len());
+        assert_eq!(res.failed[0].reason, REASON_CORRUPT);
+        assert_eq!(res.failed[1].reason, REASON_CORRUPT);
+        for f in &res.failed[2..] {
+            assert_eq!(f.reason, "没有可用的字体名称", "wrong reason for {:?}", f);
+        }
+
+        // 4) Hand-copied aliased TTC in fonts/ must also be rejected by preview loader.
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::write(fonts_dir.join("hand-alias.ttc"), &alias_ttc).unwrap();
+        assert!(
+            load_system_font_bytes_in(Some(&fonts_dir), "AliasedTTC".into()).is_err(),
+            "aliased TTC preview must fail"
+        );
+
+        // 5) FIFO input must fail immediately with REASON_READ_FAILED without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = src.join("pipe.ttf");
+            let cpath = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            let theme_clone = theme_path.clone();
+            let fifo_clone = fifo.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let r = import_fonts_at(&theme_clone, &[fifo_clone], || Ok(()));
+                let _ = tx.send(r);
+            });
+            let r = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("FIFO import must not block")
+                .unwrap();
+            assert!(r.imported.is_empty());
+            assert_eq!(r.failed.len(), 1);
+            assert_eq!(r.failed[0].reason, REASON_READ_FAILED);
+        }
+
+        // 6) Trash name length must never exceed 255 bytes even for a 249-byte manually copied file.
+        let long_name = format!("{}.ttf", "a".repeat(245));
+        let trash = unique_trash_path(&fonts_dir.join(&long_name));
+        let trash_name = trash.file_name().unwrap().to_str().unwrap();
+        assert!(
+            trash_name.len() <= 255,
+            "trash filename exceeded 255 bytes: len={}",
+            trash_name.len()
+        );
+    }
+
+    fn encode_255uint16(value: u16, out: &mut Vec<u8>) {
+        if value < 253 {
+            out.push(value as u8);
+        } else if value < 506 {
+            out.push(255);
+            out.push((value - 253) as u8);
+        } else if value < 762 {
+            out.push(254);
+            out.push((value - 506) as u8);
+        } else {
+            out.push(253);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    fn build_composite_glyph_record(components: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(-1i16).to_be_bytes()); // composite
+        out.extend_from_slice(&0i16.to_be_bytes()); // xMin
+        out.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        out.extend_from_slice(&500i16.to_be_bytes()); // xMax
+        out.extend_from_slice(&700i16.to_be_bytes()); // yMax
+        for (idx, &gid) in components.iter().enumerate() {
+            let flags: u16 = if idx + 1 < components.len() { 0x0020 } else { 0 };
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(&gid.to_be_bytes());
+            out.extend_from_slice(&[0u8, 0u8]); // 2-byte args
+        }
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn build_simple_triangle_glyph() -> Vec<u8> {
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&500i16.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&2u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01]);
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&500i16.to_be_bytes());
+        glyf.extend_from_slice(&(-250i16).to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+        glyf
+    }
+
+    fn build_custom_glyf_ttf(
+        family: &str,
+        glyphs: &[Vec<u8>],
+        units_per_em: u16,
+    ) -> Vec<u8> {
+        let num_glyphs = glyphs.len() as u16;
+        let (os2, cmap, mut head, mut hhea, _hmtx, name, post) =
+            build_common_tables(family, 400, false);
+        head[18..20].copy_from_slice(&units_per_em.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // long loca
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut hmtx = Vec::with_capacity(4 + (num_glyphs as usize).saturating_sub(1) * 2);
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        for _ in 1..num_glyphs {
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        let mut loca = Vec::with_capacity((num_glyphs as usize + 1) * 4);
+        for g in glyphs {
+            loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+            glyf.extend_from_slice(g);
+        }
+        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&3u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", name),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        pack_sfnt(*b"\x00\x01\x00\x00", &tables)
+    }
+
+    #[test]
+    fn rejects_woff2_ttc_header_bomb_composite_explosions_and_invalid_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+
+        // 1) WOFF2 TTC collection declaring 10,000 fonts x 200 tables (lying totalSfntSize=4096)
+        //    must be rejected in prevalidate_woff2_header before wuff allocates anything.
+        let mut table_dir = Vec::new();
+        let mut stream = Vec::new();
+        let tables_per_font: u16 = 200;
+        for i in 0..tables_per_font {
+            table_dir.push(63);
+            table_dir.extend_from_slice(&[
+                b'X',
+                b'0' + ((i / 100) % 10) as u8,
+                b'0' + ((i / 10) % 10) as u8,
+                b'0' + (i % 10) as u8,
+            ]);
+            encode_uint_base128(12, &mut table_dir);
+            stream.extend_from_slice(&[0u8; 12]);
+        }
+        let mut coll_dir = Vec::new();
+        coll_dir.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        encode_255uint16(10_000, &mut coll_dir);
+        for _ in 0..10_000u16 {
+            encode_255uint16(tables_per_font, &mut coll_dir);
+            coll_dir.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            for t in 0..tables_per_font {
+                encode_255uint16(t, &mut coll_dir);
+            }
+        }
+        let compressed = encode_uncompressed_brotli(&stream);
+        let mut woff2_bomb = vec![0u8; 48];
+        woff2_bomb[0..4].copy_from_slice(b"wOF2");
+        woff2_bomb[4..8].copy_from_slice(b"ttcf");
+        woff2_bomb[12..14].copy_from_slice(&tables_per_font.to_be_bytes());
+        woff2_bomb[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        woff2_bomb[20..24].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+        woff2_bomb[24..26].copy_from_slice(&1u16.to_be_bytes());
+        woff2_bomb.extend_from_slice(&table_dir);
+        woff2_bomb.extend_from_slice(&coll_dir);
+        woff2_bomb.extend_from_slice(&compressed);
+        while woff2_bomb.len() % 4 != 0 {
+            woff2_bomb.push(0);
+        }
+        let wlen = woff2_bomb.len() as u32;
+        woff2_bomb[8..12].copy_from_slice(&wlen.to_be_bytes());
+        assert_eq!(prevalidate_woff2_header(&woff2_bomb), Err(REASON_CORRUPT));
+
+        // 2) Composite glyph DAG bomb: 2^10 = 1024 simple parts (> 1000) -> REASON_CORRUPT.
+        let mut dag_glyphs = vec![Vec::new(), build_simple_triangle_glyph()];
+        for level in 2..=12u16 {
+            dag_glyphs.push(build_composite_glyph_record(&[level - 1, level - 1]));
+        }
+        let dag_ttf = build_custom_glyf_ttf("CompDagBomb", &dag_glyphs, 1000);
+
+        // 3) Composite depth > 16 (chain of 17 composites) -> REASON_CORRUPT.
+        let mut deep_glyphs = vec![Vec::new(), build_simple_triangle_glyph()];
+        for level in 2..=18u16 {
+            deep_glyphs.push(build_composite_glyph_record(&[level - 1]));
+        }
+        let deep_ttf = build_custom_glyf_ttf("CompDeepBomb", &deep_glyphs, 1000);
+
+        // 4) Composite cycle (glyph 2 -> glyph 3 -> glyph 2) -> REASON_CORRUPT.
+        let cycle_glyphs = vec![
+            Vec::new(),
+            build_simple_triangle_glyph(),
+            build_composite_glyph_record(&[3]),
+            build_composite_glyph_record(&[2]),
+        ];
+        let cycle_ttf = build_custom_glyf_ttf("CompCycle", &cycle_glyphs, 1000);
+
+        // 5) unitsPerEm outside 16..=16384 -> REASON_CORRUPT.
+        let low_upem = build_custom_glyf_ttf("LowUpem", &[Vec::new(), build_simple_triangle_glyph()], 15);
+        let high_upem = build_custom_glyf_ttf("HighUpem", &[Vec::new(), build_simple_triangle_glyph()], 16385);
+
+        // 6) Valid 60,000-glyph font with valid composites must import cleanly and quickly.
+        let mut big60k = Vec::with_capacity(60_000);
+        big60k.push(Vec::new());
+        big60k.push(build_simple_triangle_glyph());
+        big60k.push(build_composite_glyph_record(&[1, 1]));
+        big60k.resize(60_000, Vec::new());
+        let valid_60k = build_custom_glyf_ttf("Valid60kGlyphs", &big60k, 1000);
+
+        let files = [
+            ("bomb.woff2", woff2_bomb, false),
+            ("dag.ttf", dag_ttf, false),
+            ("deep.ttf", deep_ttf, false),
+            ("cycle.ttf", cycle_ttf, false),
+            ("low_upem.ttf", low_upem, false),
+            ("high_upem.ttf", high_upem, false),
+            ("valid_60k.ttf", valid_60k, true),
+        ];
+        let mut paths = Vec::new();
+        for (name, bytes, _) in &files {
+            let p = src.join(name);
+            fs::write(&p, bytes).unwrap();
+            paths.push(p);
+        }
+        let res = import_fonts_at(&theme_path, &paths, || Ok(())).unwrap();
+        assert_eq!(res.imported, vec!["Valid60kGlyphs"]);
+        assert_eq!(res.failed.len(), 6);
+        for fail in &res.failed {
+            assert_eq!(fail.reason, REASON_CORRUPT, "wrong reason for {:?}", fail);
+        }
+    }
+
+    #[test]
+    fn concurrent_import_and_delete_never_fails_and_ttc_delete_reloads_sibling_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+
+        // 1) Concurrent import during delete of the same family must produce 0 errors.
+        let race_src = src.join("race.ttf");
+        fs::write(&race_src, build_minimal_ttf("ConcurrentFont", 400, false)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut deleters = Vec::new();
+        for _ in 0..3 {
+            let stop = std::sync::Arc::clone(&stop);
+            let theme = theme_path.clone();
+            deleters.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    delete_imported_font_at(&theme, "ConcurrentFont", || Ok(())).unwrap();
+                }
+            }));
+        }
+        let mut importers = Vec::new();
+        for _ in 0..2 {
+            let theme = theme_path.clone();
+            let path = race_src.clone();
+            importers.push(std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let r = import_fonts_at(&theme, &[path.clone()], || Ok(())).unwrap();
+                    assert!(r.failed.is_empty(), "concurrent import failed: {:?}", r.failed);
+                    assert_eq!(r.imported, vec!["ConcurrentFont"]);
+                }
+            }));
+        }
+        for h in importers {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in deleters {
+            h.join().unwrap();
+        }
+
+        // 2) Deleting family A of a 2-family TTC (A, B) removes the TTC and writes the
+        //    reload stamp when the active theme uses sibling family B.
+        let ttc_path = src.join("siblings.ttc");
+        fs::write(
+            &ttc_path,
+            build_collection(&[
+                (*b"\x00\x01\x00\x00", build_minimal_ttf_tables("SiblingAlpha", 400, false, true)),
+                (*b"\x00\x01\x00\x00", build_minimal_ttf_tables("SiblingBeta", 400, false, true)),
+            ]),
+        )
+        .unwrap();
+        fs::write(&theme_path, "font:\n  family: \"SiblingBeta\"\n").unwrap();
+        let mut stamps = 0usize;
+        import_fonts_at(&theme_path, &[ttc_path], || {
+            stamps += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stamps, 1);
+
+        delete_imported_font_at(&theme_path, "SiblingAlpha", || {
+            stamps += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stamps, 2, "deleting SiblingAlpha removes TTC and must reload theme using SiblingBeta");
+
+        // 3) Font without POST_SCRIPT_NAME imports, lists, and resolves identically.
+        let mut no_ps_tables = build_minimal_ttf_tables("NoPsEndToEnd", 400, false, true);
+        let mut str_bytes = Vec::new();
+        for unit in "NoPsEndToEnd".encode_utf16() {
+            str_bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        let mut name_no_ps = Vec::new();
+        name_no_ps.extend_from_slice(&0u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&1u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&(6u16 + 12u16).to_be_bytes());
+        name_no_ps.extend_from_slice(&3u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&1u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&1u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&(str_bytes.len() as u16).to_be_bytes());
+        name_no_ps.extend_from_slice(&0u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&str_bytes);
+        for (tag, data) in &mut no_ps_tables {
+            if tag == b"name" {
+                *data = name_no_ps.clone();
+            }
+        }
+        let no_ps_path = src.join("no_ps.ttf");
+        fs::write(&no_ps_path, pack_sfnt(*b"\x00\x01\x00\x00", &no_ps_tables)).unwrap();
+        let r = import_fonts_at(&theme_path, &[no_ps_path], || Ok(())).unwrap();
+        assert_eq!(r.imported, vec!["NoPsEndToEnd"]);
+        assert!(r.failed.is_empty());
+        fs::write(&theme_path, "font:\n  family: \"NoPsEndToEnd\"\n").unwrap();
+        let resolved = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(resolved.font.effective_family.as_deref(), Some("NoPsEndToEnd"));
+        assert!(resolved.font.effective_file.is_some());
+
+        // 4) TTC containing a visible face alongside a dot-prefixed hidden UI face
+        //    (like macOS Hiragino Sans GB.ttc) imports and resolves the visible face.
+        let mixed_ttc = build_collection(&[
+            (*b"\x00\x01\x00\x00", build_minimal_ttf_tables("VisibleCollectionFam", 400, false, true)),
+            (*b"\x00\x01\x00\x00", build_minimal_ttf_tables(".HiddenSystemUIFace", 400, false, true)),
+        ]);
+        let mixed_path = src.join("mixed_hidden.ttc");
+        fs::write(&mixed_path, &mixed_ttc).unwrap();
+        let r_mixed = import_fonts_at(&theme_path, &[mixed_path], || Ok(())).unwrap();
+        assert_eq!(r_mixed.imported, vec!["VisibleCollectionFam"]);
+        assert!(r_mixed.failed.is_empty());
+        fs::write(&theme_path, "font:\n  family: \"VisibleCollectionFam\"\n").unwrap();
+        let resolved_mixed = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(
+            resolved_mixed.font.effective_family.as_deref(),
+            Some("VisibleCollectionFam")
+        );
+        assert!(resolved_mixed.font.effective_file.is_some());
     }
 }
