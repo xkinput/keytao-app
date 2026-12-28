@@ -133,7 +133,7 @@ fn ime_ui_settings_from_paths(
     reload_stamp_path: Option<PathBuf>,
     message: String,
 ) -> Result<ImeUiSettings, String> {
-    if theme_path.is_file() {
+    if theme_path.is_file() || keytao_theme::theme_store::has_adjustments_file(&theme_path) {
         if let Err(error) = keytao_theme::theme_store::refresh_current_theme(&theme_path) {
             tracing::warn!(%error, "Failed to refresh theme; reading with resolver defaults");
         }
@@ -3339,17 +3339,10 @@ mod tests {
             let written: serde_yaml::Value =
                 serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert!(written["ui"].get("accentColor").is_none());
-            let source = keytao_theme::theme_store::read_current_theme_source(&path)
-                .unwrap()
-                .unwrap();
-            if let Some(picked) = accent.as_ref() {
-                assert_eq!(
-                    source.value()["common"]["accentColor"].as_str(),
-                    Some(format!("{picked}FF")).as_deref()
-                );
-            } else {
-                assert_ne!(source.value()["common"]["accentColor"].as_str(), Some("#123456FF"));
-            }
+            let record = keytao_theme::theme_store::get_theme_adjustments(&path).unwrap();
+            assert_eq!(record.accent_color, accent);
+            assert_eq!(record.corner_radius, Some(24.0));
+            assert_eq!(record.background_color.as_deref(), Some("#654321"));
         }
     }
 
@@ -3398,15 +3391,18 @@ mod tests {
                 assert_eq!(own().as_deref(), Some(accent), "{id}");
             }
         }
-        // The theme editor sets one appearance.
+        // The full theme editor bakes its edit into a copy with no quick adjustment record.
         theme_store::apply_theme(&path, DEFAULT_THEME_ID).unwrap();
-        for accent in ["#D87A32", DEFAULT_ACCENT] {
-            let platform = keytao_theme::editor::EditorPlatform::Macos;
-            let value = Some(accent.into());
-            theme_store::update_theme_editor(&path, platform, "light", "common.accentColor", value)
-                .unwrap();
-            assert_eq!(own().as_deref(), Some(accent));
-        }
+        let platform = keytao_theme::editor::EditorPlatform::Macos;
+        theme_store::update_theme_editor(
+            &path,
+            platform,
+            "light",
+            "common.accentColor",
+            Some(serde_json::json!("#D87A32")),
+        )
+        .unwrap();
+        assert_eq!(own(), None);
     }
 
     #[test]

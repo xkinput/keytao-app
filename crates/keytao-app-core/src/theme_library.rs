@@ -1,7 +1,7 @@
 //! Theme library operations use the same platform paths as appearance settings.
 use crate::ime_host::ImeHost;
 use keytao_theme::theme_store::{
-    self, ThemeExport, ThemeImportPreview, ThemeImportResult, ThemeSummary,
+    self, ThemeAdjustments, ThemeExport, ThemeImportPreview, ThemeImportResult, ThemeSummary,
 };
 use std::path::{Path, PathBuf};
 
@@ -180,6 +180,43 @@ pub fn apply_theme_at(theme_path: &Path, id: &str) -> Result<(), String> {
         tracing::warn!(%error, "Could not install theme backgrounds");
     }
     theme_store::apply_theme(theme_path, id)
+}
+
+pub fn get_theme_adjustments(host: impl ImeHost) -> Result<ThemeAdjustments, String> {
+    theme_store::get_theme_adjustments(&theme_path(&host)?)
+}
+
+pub fn set_theme_adjustment(
+    host: impl ImeHost,
+    key: &str,
+    value_json: Option<&str>,
+) -> Result<ThemeAdjustments, String> {
+    let value = value_json
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("Invalid theme adjustment JSON: {error}"))?;
+    let path = theme_path(&host)?;
+    let record = theme_store::set_theme_adjustment(&path, key, value)?;
+    notify_mobile(&host, &path)?;
+    Ok(record)
+}
+
+pub fn apply_synced_theme(
+    host: impl ImeHost,
+    theme_id: Option<&str>,
+    adjustments_json: Option<&str>,
+) -> Result<bool, String> {
+    let path = theme_path(&host)?;
+    if theme_id.is_some_and(|id| !id.trim().is_empty()) {
+        if let Err(error) = install_theme_backgrounds(&path) {
+            tracing::warn!(%error, "Could not install theme backgrounds");
+        }
+    }
+    let applied = theme_store::apply_synced_theme(&path, theme_id, adjustments_json)?;
+    if applied {
+        notify_mobile(&host, &path)?;
+    }
+    Ok(applied)
 }
 
 pub fn duplicate_theme(host: impl ImeHost, id: &str) -> Result<String, String> {

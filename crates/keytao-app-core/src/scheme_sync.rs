@@ -310,6 +310,12 @@ fn sanitize_settings(input: &Value) -> Value {
                     settings[key] = input[group][key].clone();
                 }
             }
+            if let Some(adjustments) = input[group]
+                .get("theme_adjustments")
+                .and_then(keytao_theme::theme_store::sanitize_theme_adjustments_value)
+            {
+                settings["theme_adjustments"] = adjustments;
+            }
         }
         if group == "android"
             && input[group]["phrases"]
@@ -357,42 +363,37 @@ fn sanitize_profile_settings(input: &Value) -> Value {
     // device would show the old default for it.
     if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut) {
         let own = |key: &str| ui.get(key).is_some_and(|value| !value.is_null() && value != "");
+        let has_adjustments = ui
+            .get("theme_adjustments")
+            .and_then(Value::as_object)
+            .is_some_and(|map| !map.is_empty());
         if ui.get("theme_id").is_some_and(|id| id == keytao_theme::theme_store::CURRENT_THEME_ID)
-            && !["accent_color", "corner_radius", "background_color"].into_iter().any(own)
+            && !has_adjustments
+            && !["accent_color", "corner_radius", "background_color"]
+                .into_iter()
+                .any(own)
         {
             ui.remove("theme_id");
         }
-    }
-    // Retired built-in themes from older App versions must not break or overwrite the
-    // receiving device's theme or style; keep only local UI behavior flags.
-    // Current built-in themes carry only theme_id + color_scheme + local behavior flags,
-    // never theme-owned look fields.
-    if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut)
-        && let Some(id) = ui.get("theme_id").and_then(Value::as_str).map(str::to_owned)
-    {
-        if keytao_theme::theme_store::is_retired_built_in_theme(&id) {
-            for key in [
-                "theme_id",
-                "accent_color",
-                "corner_radius",
-                "background_color",
-                "orientation",
-                "font_size",
-                "style_choices_only",
-            ] {
-                ui.remove(key);
-            }
-        } else if id.starts_with("keytao.") {
-            for key in [
-                "accent_color",
-                "corner_radius",
-                "background_color",
-                "orientation",
-                "font_size",
-                "style_choices_only",
-            ] {
-                ui.remove(key);
-            }
+        // Legacy look fields are neither sent nor applied; quick adjustments travel solely
+        // in `theme_adjustments`.
+        for key in [
+            "accent_color",
+            "corner_radius",
+            "background_color",
+            "orientation",
+            "font_size",
+            "style_choices_only",
+        ] {
+            ui.remove(key);
+        }
+        // Retired built-in themes from older App versions do not exist here; strip both
+        // theme_id and theme_adjustments so they never leak onto the receiver's theme.
+        if let Some(id) = ui.get("theme_id").and_then(Value::as_str).map(str::to_owned)
+            && keytao_theme::theme_store::is_retired_built_in_theme(&id)
+        {
+            ui.remove("theme_id");
+            ui.remove("theme_adjustments");
         }
     }
     settings
