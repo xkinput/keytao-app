@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { promisify } from "node:util"
 import {
   DEFAULT_CDN_BASE_URL,
   IMMUTABLE_CACHE_CONTROL,
@@ -14,7 +16,10 @@ import {
   resolveR2Config,
 } from "./lib/r2-storage.mjs"
 
+const execFileAsync = promisify(execFile)
+
 export const SCHEMES_MANIFEST_KEY = "schemes/manifest.json"
+export const WANXIANG_REPACK_REVISION = "app1"
 
 export const WANXIANG_VARIANTS = [
   "base",
@@ -78,6 +83,83 @@ export function wanxiangAssetName(variant) {
   return `rime-wanxiang-${variant}${pro ? "-fuzhu" : ""}.zip`
 }
 
+export function hasUserdbComponent(entryPath) {
+  return String(entryPath)
+    .split(/[/\\]/)
+    .some(component => component.toLowerCase().includes(".userdb"))
+}
+
+export function listZipEntries(filePath) {
+  const buf = fs.readFileSync(filePath)
+  const minOffset = Math.max(0, buf.length - 65557)
+  let eocd = -1
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(i + 20)
+      if (i + 22 + commentLen === buf.length) {
+        eocd = i
+        break
+      }
+    }
+  }
+  if (eocd < 0) {
+    throw new Error("Invalid ZIP archive: missing end of central directory record")
+  }
+  const totalEntries = buf.readUInt16LE(eocd + 10)
+  const cdSize = buf.readUInt32LE(eocd + 12)
+  const cdOffset = buf.readUInt32LE(eocd + 16)
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error("Unsupported ZIP64 archive")
+  }
+  if (cdOffset + cdSize > buf.length) {
+    throw new Error("Invalid ZIP archive: central directory exceeds file bounds")
+  }
+  const entries = []
+  let pos = cdOffset
+  const end = cdOffset + cdSize
+  while (pos < end) {
+    if (pos + 46 > end || buf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error("Invalid ZIP archive: corrupt central directory header")
+    }
+    const nameLen = buf.readUInt16LE(pos + 28)
+    const extraLen = buf.readUInt16LE(pos + 30)
+    const commentLen = buf.readUInt16LE(pos + 32)
+    const nameStart = pos + 46
+    const nameEnd = nameStart + nameLen
+    if (nameEnd > end) {
+      throw new Error("Invalid ZIP archive: truncated entry name")
+    }
+    entries.push(buf.subarray(nameStart, nameEnd).toString("utf8"))
+    pos = nameEnd + extraLen + commentLen
+  }
+  if (entries.length !== totalEntries) {
+    throw new Error(
+      `Invalid ZIP archive: expected ${totalEntries} entries, read ${entries.length}`
+    )
+  }
+  return entries
+}
+
+export async function sanitizeWanxiangArchive(filePath) {
+  const entries = listZipEntries(filePath)
+  const removedFiles = [...new Set(entries.filter(hasUserdbComponent))].sort()
+  if (removedFiles.length > 0) {
+    await execFileAsync(
+      "zip",
+      ["-q", "-d", "-nw", filePath, "--", ...removedFiles],
+      { maxBuffer: 4 * 1024 * 1024 }
+    )
+    const remaining = listZipEntries(filePath).filter(hasUserdbComponent)
+    if (remaining.length > 0) {
+      throw new Error(
+        `Failed to remove .userdb entries from archive: ${remaining.join(", ")}`
+      )
+    }
+  }
+  await execFileAsync("unzip", ["-tq", filePath], { maxBuffer: 4 * 1024 * 1024 })
+  return removedFiles
+}
+
 export function isValidRimeIceVersion(tag) {
   if (typeof tag !== "string" || !/^\d{4}\.\d{2}\.\d{2}$/.test(tag)) return false
   const month = Number(tag.slice(5, 7))
@@ -122,15 +204,22 @@ async function ensureMirroredBlob({
   expectedSize = null,
   expectedSha256 = null,
   verifyBuffer = null,
+  transformFile = null,
+  canReusePrevious = null,
 }) {
   // Reuse already-mirrored immutable object when the exact key already exists in R2
+  const reuseKey = canReusePrevious
+    ? canReusePrevious(previousEntry)
+    : previousEntry?.key === key
+      ? key
+      : null
   if (
+    reuseKey &&
     previousEntry &&
-    previousEntry.key === key &&
     previousEntry.sha256 &&
     previousEntry.size > 0
   ) {
-    const head = await storage.headObject(key)
+    const head = await storage.headObject(reuseKey)
     if (
       head &&
       head.size === previousEntry.size &&
@@ -138,8 +227,8 @@ async function ensureMirroredBlob({
       (!expectedSha256 || previousEntry.sha256 === expectedSha256)
     ) {
       return {
-        key,
-        url: `${cdnBaseUrl}/${key}`,
+        key: reuseKey,
+        url: `${cdnBaseUrl}/${reuseKey}`,
         fallbackUrl: upstreamUrl,
         size: previousEntry.size,
         sha256: previousEntry.sha256,
@@ -154,6 +243,7 @@ async function ensureMirroredBlob({
     head.size > 0 &&
     head.sha256 &&
     !verifyBuffer &&
+    !transformFile &&
     (!expectedSize || head.size === expectedSize) &&
     (!expectedSha256 || head.sha256 === expectedSha256)
   ) {
@@ -174,7 +264,9 @@ async function ensureMirroredBlob({
   await downloadImpl(upstreamUrl, localFile)
   try {
     let extra = {}
-    if (verifyBuffer) {
+    if (transformFile) {
+      extra = (await transformFile(localFile)) || {}
+    } else if (verifyBuffer) {
       const buf = fs.readFileSync(localFile)
       extra = (await verifyBuffer(buf)) || {}
     }
@@ -193,11 +285,14 @@ async function ensureMirroredBlob({
       )
     }
     const finalKey = extra.overrideKey || key
-    await storage.putFile(finalKey, localFile, {
-      contentType: inferContentType(finalKey),
-      cacheControl: IMMUTABLE_CACHE_CONTROL,
-      sha256,
-    })
+    const existing = await storage.headObject(finalKey)
+    if (!existing || existing.size !== size || existing.sha256 !== sha256) {
+      await storage.putFile(finalKey, localFile, {
+        contentType: inferContentType(finalKey),
+        cacheControl: IMMUTABLE_CACHE_CONTROL,
+        sha256,
+      })
+    }
     return {
       key: finalKey,
       url: `${cdnBaseUrl}/${finalKey}`,
@@ -297,6 +392,7 @@ export async function syncSchemesCdn({
       size: entry.size,
       sha256: entry.sha256,
       ...(entry.version ? { version: entry.version } : {}),
+      ...(entry.removedFiles?.length ? { removedFiles: entry.removedFiles } : {}),
     }
   }
 
@@ -487,32 +583,49 @@ export async function syncSchemesCdn({
         const upstreamUrl =
           ghAsset?.browser_download_url ||
           `https://github.com/amzxyz/rime-wanxiang/releases/download/${tag}/${assetName}`
-        const key = `schemes/packages/addons/wanxiang/${sanitizeSegment(tag)}/${assetName}`
+        const rawKey = `schemes/packages/addons/wanxiang/${sanitizeSegment(tag)}/${assetName}`
+        const repackedKey = `schemes/packages/addons/wanxiang/${sanitizeSegment(tag)}-${WANXIANG_REPACK_REVISION}/${assetName}`
+        const prevVariant = prevVariants[variant]
         const blob = await ensureMirroredBlob({
           storage,
           cdnBaseUrl,
-          key,
+          key: rawKey,
           upstreamUrl,
-          previousEntry: prevVariants[variant],
+          previousEntry: prevVariant,
           tempDir,
           downloadImpl,
+          canReusePrevious: entry => {
+            if (!entry || !Array.isArray(entry.removedFiles)) return null
+            const expectedKey = entry.removedFiles.length > 0 ? repackedKey : rawKey
+            return entry.key === expectedKey ? expectedKey : null
+          },
+          transformFile: async localFile => {
+            const removedFiles = await sanitizeWanxiangArchive(localFile)
+            return {
+              removedFiles,
+              ...(removedFiles.length > 0 ? { overrideKey: repackedKey } : {}),
+            }
+          },
         })
-        const variantEntry = {
+        const removedFiles = blob.reused ? prevVariant.removedFiles : blob.removedFiles
+        variants[variant] = {
           assetName,
           key: blob.key,
           url: blob.url,
           fallbackUrl: upstreamUrl,
           size: blob.size,
           sha256: blob.sha256,
+          removedFiles,
         }
-        variants[variant] = variantEntry
-        registerMirror(upstreamUrl, { ...variantEntry, version: tag })
       }
 
       nextManifest.addons.wanxiang = {
         version: tag,
         source: `https://github.com/amzxyz/rime-wanxiang/releases/tag/${tag}`,
         variants,
+      }
+      for (const variantEntry of Object.values(variants)) {
+        registerMirror(variantEntry.fallbackUrl, { ...variantEntry, version: tag })
       }
     })
 
