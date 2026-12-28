@@ -572,7 +572,7 @@ void keytao_voice_push(void *handle, const int16_t *samples, uintptr_t len);
 void keytao_voice_cancel(void *handle);
 
 /**
- * Snapshot the current voice view as JSON (`{epoch, dictation, phase, text, level}`).
+ * Snapshot the current voice view as JSON (`{epoch, dictation, phase, text, level, active}`).
  * Free the returned string with `keytao_free_string()`. Returns null for invalid handles.
  */
 char *keytao_voice_view_json(void *handle);

@@ -182,7 +182,7 @@ pub extern "C" fn keytao_voice_cancel(handle: *mut c_void) {
     });
 }
 
-/// Snapshot the current voice view as JSON (`{epoch, dictation, phase, text, level}`).
+/// Snapshot the current voice view as JSON (`{epoch, dictation, phase, text, level, active}`).
 /// Free the returned string with `keytao_free_string()`. Returns null for invalid handles.
 #[no_mangle]
 pub extern "C" fn keytao_voice_view_json(handle: *mut c_void) -> *mut c_char {
@@ -190,8 +190,18 @@ pub extern "C" fn keytao_voice_view_json(handle: *mut c_void) -> *mut c_char {
         let Some(entry) = lookup_handle(handle) else {
             return std::ptr::null_mut();
         };
-        let view = entry.lock().view();
-        serde_json::to_string(&view)
+        let mut dictation = entry.lock();
+        let view = dictation.view();
+        let active = dictation.is_active();
+        let payload = serde_json::json!({
+            "epoch": view.epoch,
+            "dictation": view.dictation,
+            "phase": view.phase,
+            "text": view.text,
+            "level": view.level,
+            "active": active,
+        });
+        serde_json::to_string(&payload)
             .ok()
             .as_deref()
             .map_or(std::ptr::null_mut(), to_cstring)
@@ -302,6 +312,12 @@ while True:
             out.write(b'\xff\xff\xff\xff\xffbad')
             out.flush()
             sys.exit(0)
+        if mode == 'slow_ready':
+            import time
+            time.sleep(0.25)
+            write_frame(0x11, {{'id': active_id}})  # ready
+            write_frame(0x12, {{'id': active_id, 'fixed': '慢启动', 'open': '', 'level': 0.5, 'heard': True}})
+            continue
         if mode == 'slow_exit':
             write_frame(0x11, {{'id': active_id}})
             while read_frame() is not None:
@@ -414,11 +430,13 @@ while True:
 
         let view = read_view(handle);
         assert_eq!(view["phase"], "no_model");
+        assert_eq!(view["active"], true);
         assert_eq!(take_text(handle), None);
 
         keytao_voice_cancel(handle);
         let cleared = read_view(handle);
         assert_eq!(cleared["phase"], "hidden");
+        assert_eq!(cleared["active"], false);
 
         keytao_voice_free(handle);
         unsafe { std::env::remove_var("KEYTAO_SPEECH_MODELS_DIR") };
@@ -610,6 +628,47 @@ while True:
 
         // Give detached drop threads a moment to reap children before removing temp dir.
         std::thread::sleep(Duration::from_millis(450));
+        unsafe { std::env::remove_var("KEYTAO_SPEECH_MODELS_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_json_reports_active_during_starting_before_ready() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("starting-active");
+        let models_root = dir.join("models");
+        std::fs::create_dir_all(&models_root).unwrap();
+        let _model_file = write_fake_installed_model(&models_root);
+        let slow_ready = write_fake_helper(&dir, "slow-ready-helper.py", "slow_ready");
+        unsafe { std::env::set_var("KEYTAO_SPEECH_MODELS_DIR", &models_root) };
+
+        let c_helper = CString::new(slow_ready.to_string_lossy().as_ref()).unwrap();
+        let handle = keytao_voice_new(c_helper.as_ptr());
+        assert!(!handle.is_null());
+
+        let idle_view = read_view(handle);
+        assert_eq!(idle_view["phase"], "hidden");
+        assert_eq!(idle_view["active"], false);
+
+        keytao_voice_toggle(handle);
+        let starting_view = read_view(handle);
+        assert_eq!(starting_view["phase"], "hidden");
+        assert_eq!(
+            starting_view["active"], true,
+            "Starting stage must report phase=hidden with active=true"
+        );
+
+        assert!(wait_until(Duration::from_secs(3), || {
+            let v = read_view(handle);
+            v["phase"] == "listening" && v["active"] == true && v["text"] == "慢启动"
+        }));
+
+        keytao_voice_cancel(handle);
+        let cancelled = read_view(handle);
+        assert_eq!(cancelled["phase"], "hidden");
+        assert_eq!(cancelled["active"], false);
+
+        keytao_voice_free(handle);
         unsafe { std::env::remove_var("KEYTAO_SPEECH_MODELS_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
     }
