@@ -1,7 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
@@ -13,10 +17,12 @@ import 'package:keytao/src/rust/api/core.dart'
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'screenshots/shots.dart' show loadShotFonts;
 import 'skin_fixture.dart';
 
 Future<SkinController> _openSkin(
@@ -739,6 +745,200 @@ void main() {
       );
     },
   );
+
+  final shotsOut = Platform.environment['ADJUST_SHOTS_DIR'];
+  setUpAll(() async {
+    if (shotsOut != null && shotsOut.isNotEmpty) {
+      await loadShotFonts();
+      Directory(shotsOut).createSync(recursive: true);
+    }
+  });
+  for (final (tag, platform, size) in const [
+    ('desktop-1280', BridgePlatform.macOs, Size(1280, 1060)),
+    ('phone-390', BridgePlatform.ios, Size(390, 2080)),
+  ]) {
+    for (final brightness in Brightness.values) {
+      testWidgets(
+        'untouched, adjusted, and reset 留白 pixel-match on $tag ${brightness.name}',
+        (tester) async {
+          if (shotsOut != null && shotsOut.isNotEmpty) {
+            debugDisableShadows = false;
+            addTearDown(() => debugDisableShadows = true);
+            debugDefaultTargetPlatformOverride = platform == BridgePlatform.ios
+                ? TargetPlatform.iOS
+                : TargetPlatform.macOS;
+            addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          }
+
+          final tmpRoot = Directory.systemTemp.createTempSync(
+            'keytao-adj-shot-',
+          );
+          addTearDown(() => tmpRoot.deleteSync(recursive: true));
+          final bgLink = Link('${tmpRoot.path}/theme-backgrounds');
+          final bgSource = Directory('../crates/keytao-theme/backgrounds');
+          if (bgSource.existsSync()) {
+            bgLink.createSync(bgSource.absolute.path);
+          }
+
+          tester.view
+            ..devicePixelRatio = 1
+            ..physicalSize = size;
+          addTearDown(tester.view.reset);
+          tester.platformDispatcher.platformBrightnessTestValue = brightness;
+          addTearDown(
+            tester.platformDispatcher.clearPlatformBrightnessTestValue,
+          );
+
+          final core = SkinCore()..current = 'keytao.blank';
+          RustLib.initMock(api: core);
+          addTearDown(RustLib.dispose);
+          final app = SkinController(platform, core, userRoot: tmpRoot.path)
+            ..activePage = AppPage.skin;
+          addTearDown(app.dispose);
+          final scheme = brightness == Brightness.dark
+              ? UiColorSchemeDto.dark
+              : UiColorSchemeDto.light;
+          final baseUi = core.currentUiSettings();
+          app.uiSettings = core.settings = ImeUiSettingsDto(
+            colorScheme: scheme,
+            effectiveColorScheme: brightness == Brightness.dark
+                ? EffectiveColorSchemeDto.dark
+                : EffectiveColorSchemeDto.light,
+            orientation: baseUi.orientation,
+            embeddedComposition: baseUi.embeddedComposition,
+            hideCandidatePanel: baseUi.hideCandidatePanel,
+            showTrayModeIndicator: baseUi.showTrayModeIndicator,
+            effectiveEmbeddedComposition: baseUi.effectiveEmbeddedComposition,
+            accentColor: baseUi.accentColor,
+            accentColorOverride: null,
+            fontSize: baseUi.fontSize,
+            cornerRadius: null,
+            backgroundColor: '',
+            candidatePanelMaxWidth: baseUi.candidatePanelMaxWidth,
+            themeExists: baseUi.themeExists,
+            themePath: baseUi.themePath,
+            message: baseUi.message,
+          );
+          final boundaryKey = GlobalKey();
+          await tester.pumpWidget(
+            KeyTaoTheme(
+              platform: platform,
+              scheme: scheme,
+              home: RepaintBoundary(
+                key: boundaryKey,
+                child: AppShell(controller: app),
+              ),
+            ),
+          );
+          if (shotsOut != null &&
+              shotsOut.isNotEmpty &&
+              bgSource.existsSync()) {
+            await tester.runAsync(() async {
+              final context = tester.element(find.byKey(boundaryKey));
+              for (final id in themeBackgroundPresets.keys) {
+                final image = themeBackgroundImage(tmpRoot.path, id)!;
+                await precacheImage(image, context);
+                if (context.mounted) {
+                  await precacheImage(ResizeImage(image, width: 320), context);
+                }
+              }
+            });
+          }
+          await tester.pumpAndSettle();
+
+          Future<({Uint8List rgba, Uint8List png})> capture(String stage) async {
+            FocusManager.instance.primaryFocus?.unfocus();
+            await tester.pump(const Duration(seconds: 2));
+            await tester.pumpAndSettle();
+            late Uint8List rgba;
+            late Uint8List png;
+            await tester.runAsync(() async {
+              final boundary =
+                  boundaryKey.currentContext!.findRenderObject()!
+                      as RenderRepaintBoundary;
+              final image = await boundary.toImage();
+              rgba = (await image.toByteData(
+                format: ui.ImageByteFormat.rawRgba,
+              ))!.buffer.asUint8List();
+              png = (await image.toByteData(
+                format: ui.ImageByteFormat.png,
+              ))!.buffer.asUint8List();
+              image.dispose();
+              if (shotsOut != null && shotsOut.isNotEmpty) {
+                await File(
+                  '$shotsOut/$tag-${brightness.name}-$stage.png',
+                ).writeAsBytes(png);
+              }
+            });
+            return (rgba: rgba, png: png);
+          }
+
+          int diffPixels(Uint8List a, Uint8List b) {
+            expect(a.length, b.length);
+            var diff = 0;
+            for (var i = 0; i < a.length; i += 4) {
+              if (a[i] != b[i] ||
+                  a[i + 1] != b[i + 1] ||
+                  a[i + 2] != b[i + 2] ||
+                  a[i + 3] != b[i + 3]) {
+                diff++;
+              }
+            }
+            return diff;
+          }
+
+          // 1. Untouched 留白.
+          expect(_resetEnabled(tester, '主题色：恢复默认'), isFalse);
+          expect(_resetEnabled(tester, '背景色：恢复默认'), isFalse);
+          expect(_resetEnabled(tester, '圆角：恢复默认'), isFalse);
+          expect(_resetEnabled(tester, '字重：恢复默认'), isFalse);
+          final untouched = await capture('1-untouched');
+
+          // 2. Adjusted 留白: accent, ground, radius, font, weight changed.
+          final ground = brightness == Brightness.dark ? '#1D2230' : '#EDF1F6';
+          expect(await app.setThemeAdjustment('accentColor', '#D87A32'), isTrue);
+          expect(await app.setThemeAdjustment('backgroundColor', ground), isTrue);
+          expect(await app.setThemeAdjustment('cornerRadius', 24.0), isTrue);
+          expect(await app.setThemeAdjustment('fontFamily', 'Kaiti SC'), isTrue);
+          expect(await app.setThemeAdjustment('fontWeight', 'bold'), isTrue);
+          await tester.pumpAndSettle();
+
+          expect(core.current, 'keytao.blank');
+          expect(find.textContaining('（副本）'), findsNothing);
+          expect(_resetEnabled(tester, '主题色：恢复默认'), isTrue);
+          expect(_resetEnabled(tester, '背景色：恢复默认'), isTrue);
+          expect(_resetEnabled(tester, '圆角：恢复默认'), isTrue);
+          expect(_resetEnabled(tester, '字重：恢复默认'), isTrue);
+          final adjusted = await capture('2-adjusted');
+          expect(
+            diffPixels(untouched.rgba, adjusted.rgba),
+            greaterThan(500),
+            reason: 'adjusted state must visibly change card, arrows, and previews',
+          );
+
+          // 3. Reset all five adjustments -> pixel-identical to untouched.
+          expect(await app.setThemeAdjustment('accentColor', null), isTrue);
+          expect(await app.setThemeAdjustment('backgroundColor', null), isTrue);
+          expect(await app.setThemeAdjustment('cornerRadius', null), isTrue);
+          expect(await app.setThemeAdjustment('fontFamily', null), isTrue);
+          expect(await app.setThemeAdjustment('fontWeight', null), isTrue);
+          await tester.pumpAndSettle();
+
+          expect(core.adjustments['keytao.blank'], isNull);
+          expect(_resetEnabled(tester, '主题色：恢复默认'), isFalse);
+          expect(_resetEnabled(tester, '背景色：恢复默认'), isFalse);
+          expect(_resetEnabled(tester, '圆角：恢复默认'), isFalse);
+          expect(_resetEnabled(tester, '字重：恢复默认'), isFalse);
+          final reset = await capture('3-reset');
+          expect(
+            diffPixels(untouched.rgba, reset.rgba),
+            0,
+            reason: 'after all resets must be pixel-identical to untouched',
+          );
+        },
+      );
+    }
+  }
 }
 
 class _SharedCloud {
