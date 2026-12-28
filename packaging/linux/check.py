@@ -30,6 +30,10 @@ def check_layout(root):
         entry = root / 'usr/bin' / name
         assert entry.is_symlink() and os.readlink(entry) == f'../lib/KeyTao/{name}', entry
         assert os.access(entry, os.X_OK), entry
+    voice = app / 'keytao-voice'
+    assert voice.is_file() and voice.stat().st_mode & 0o777 == 0o755, voice
+    assert os.access(voice, os.X_OK), voice
+    assert not (root / 'usr/bin/keytao-voice').exists(), 'keytao-voice belongs beside daemon only'
     for name in ('lib/libflutter_linux_gtk.so', 'lib/libapp.so',
                  'lib/libkeytao_app_bridge.so', 'data/icudtl.dat',
                  'runtime/default-theme.yaml', 'runtime/rime-data/default.yaml',
@@ -103,6 +107,11 @@ def fixtures():
         )
     )
     assert 'gtk_window_set_icon_name(window, "keytao-app")' in runner
+    spec = (PROJECT / 'packaging/linux/key-tao.spec').read_text()
+    assert 'Recommends: pulseaudio-libs' in spec, 'RPM spec missing recommended pulseaudio-libs'
+    assert not re.search(r'^Requires:.*pulseaudio', spec, re.MULTILINE), 'pulseaudio must not be required'
+    build_script = (PROJECT / 'packaging/linux/build-packages.sh').read_text()
+    assert 'Recommends: libpulse0' in build_script, 'DEB control missing recommended libpulse0'
     with tempfile.TemporaryDirectory(prefix='keytao-linux-check-') as directory:
         temp = Path(directory)
         bundle, runtime = temp / 'flutter', temp / 'runtime'
@@ -115,6 +124,9 @@ def fixtures():
         ime = temp / 'keytao-ime'
         ime.write_text('fixture\n')
         ime.chmod(0o755)
+        voice = temp / 'keytao-voice'
+        voice.write_text('fixture\n')
+        voice.chmod(0o755)
         for name in ('default-theme.yaml', 'rime-data/default.yaml', 'rime-data/key_bindings.yaml',
                      'rime-data/punctuation.yaml', 'rime-data/symbols.yaml', 'rime-data/essay.txt',
                      'rime-data/opencc/test.json',
@@ -125,11 +137,12 @@ def fixtures():
             path.write_text('fixture\n')
         for arch in ('x86_64', 'aarch64'):
             command = ['bash', str(PROJECT / 'packaging/linux/build-packages.sh'), str(bundle),
-                       str(ime), str(runtime), str(temp / arch), '1.2.1-alpha.89', arch, '--stage-only']
+                       str(ime), str(voice), str(runtime), str(temp / arch), '1.2.1-alpha.89', arch, '--stage-only']
             subprocess.run(command, check=True)
             root = temp / arch / 'root'
             check_layout(root)
-            for relative in ('usr/lib/KeyTao/runtime/rime-data/default.yaml',
+            for relative in ('usr/lib/KeyTao/keytao-voice',
+                             'usr/lib/KeyTao/runtime/rime-data/default.yaml',
                              'usr/share/ibus/component/keytao.xml',
                              'etc/xdg/autostart/keytao-ime.desktop'):
                 path = root / relative
@@ -142,7 +155,7 @@ def fixtures():
                 else:
                     raise AssertionError(f'Accepted missing {relative}')
                 path.write_bytes(saved)
-            command[6] = '1.2.1\nDepends: injected'
+            command[7] = '1.2.1\nDepends: injected'
             result = subprocess.run(command, capture_output=True, text=True)
             assert result.returncode == 2 and 'Invalid package version' in result.stderr
         assert inventory(temp / 'x86_64/root') == inventory(temp / 'aarch64/root')
