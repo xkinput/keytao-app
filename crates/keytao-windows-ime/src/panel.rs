@@ -3964,7 +3964,7 @@ mod tests {
             &corr_model,
             2.0,
             &theme,
-            260.0 * 2.0,
+            90.0 * 2.0,
             1080.0 * 2.0,
             None,
             None,

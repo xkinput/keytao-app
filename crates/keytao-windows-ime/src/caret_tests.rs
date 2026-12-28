@@ -3,13 +3,14 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     mem::ManuallyDrop,
     rc::Rc,
 };
 
 use keytao_core::ImeState;
 use windows::{
-    core::{implement, IUnknown, Result, GUID, HRESULT, PCWSTR, PWSTR},
+    core::{implement, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR, PWSTR},
     Win32::{
         Foundation::{BOOL, E_FAIL, E_NOTIMPL, HWND, POINT, RECT},
         System::Com::IDataObject,
@@ -656,6 +657,7 @@ struct DocStore {
     fail_word_extent: bool,
     bogus_fetched: Option<u32>,
     override_word_rect: Option<RECT>,
+    ranges: RefCell<HashMap<usize, (usize, usize)>>,
 }
 
 #[implement(ITfRange)]
@@ -663,6 +665,28 @@ struct DocRange {
     store: Rc<DocStore>,
     start: Cell<usize>,
     end: Cell<usize>,
+    raw_key: Rc<Cell<usize>>,
+}
+
+impl Drop for DocRange {
+    fn drop(&mut self) {
+        self.store.ranges.borrow_mut().remove(&self.raw_key.get());
+    }
+}
+
+fn make_doc_range(store: &Rc<DocStore>, start: usize, end: usize) -> ITfRange {
+    let raw_key = Rc::new(Cell::new(0usize));
+    let range: ITfRange = DocRange {
+        store: Rc::clone(store),
+        start: Cell::new(start),
+        end: Cell::new(end),
+        raw_key: Rc::clone(&raw_key),
+    }
+    .into();
+    let key = range.as_raw() as usize;
+    raw_key.set(key);
+    store.ranges.borrow_mut().insert(key, (start, end));
+    range
 }
 
 impl ITfRange_Impl for DocRange_Impl {
@@ -680,6 +704,10 @@ impl ITfRange_Impl for DocRange_Impl {
         if self.end.get() < next {
             self.end.set(next);
         }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
         unsafe {
             *shifted = actual;
         }
@@ -700,6 +728,10 @@ impl ITfRange_Impl for DocRange_Impl {
         if self.start.get() > next {
             self.start.set(next);
         }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
         unsafe {
             *shifted = actual;
         }
@@ -716,16 +748,15 @@ impl ITfRange_Impl for DocRange_Impl {
         } else {
             self.start.set(self.end.get());
         }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
         Ok(())
     }
 
     fn Clone(&self) -> Result<ITfRange> {
-        Ok(DocRange {
-            store: Rc::clone(&self.store),
-            start: Cell::new(self.start.get()),
-            end: Cell::new(self.end.get()),
-        }
-        .into())
+        Ok(make_doc_range(&self.store, self.start.get(), self.end.get()))
     }
 
     fn GetText(
@@ -780,32 +811,28 @@ impl ITfContextView_Impl for DocView_Impl {
     ) -> Result<()> {
         let range = range.unwrap();
         let is_empty = unsafe { range.IsEmpty(ec)?.as_bool() };
-        if !is_empty {
-            if let Some(custom) = self.store.override_word_rect {
-                unsafe {
-                    *rect = custom;
-                    *clipped = BOOL::from(false);
-                }
-                return Ok(());
-            }
-        }
         let (start, end) = if is_empty {
             (self.store.cursor, self.store.cursor)
         } else {
-            let mut buf = [0u16; 256];
-            let mut fetched = 0u32;
-            unsafe { range.GetText(ec, 0, &mut buf, &mut fetched)? };
-            let needle = &buf[..fetched as usize];
-            if self.store.fail_word_extent && needle.len() > 1 {
-                return Err(E_FAIL.into());
-            }
-            let pos = self
+            let &(start, end) = self
                 .store
-                .utf16
-                .windows(needle.len())
-                .position(|w| w == needle)
+                .ranges
+                .borrow()
+                .get(&(range.as_raw() as usize))
                 .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            (pos, pos + needle.len())
+            if end.saturating_sub(start) > 1 {
+                if let Some(custom) = self.store.override_word_rect {
+                    unsafe {
+                        *rect = custom;
+                        *clipped = BOOL::from(false);
+                    }
+                    return Ok(());
+                }
+                if self.store.fail_word_extent {
+                    return Err(E_FAIL.into());
+                }
+            }
+            (start, end)
         };
         unsafe {
             *rect = RECT {
@@ -833,12 +860,7 @@ impl ITfContextView_Impl for DocView_Impl {
 }
 
 fn doc_context(store: &Rc<DocStore>) -> ITfContext {
-    let range: ITfRange = DocRange {
-        store: Rc::clone(store),
-        start: Cell::new(store.cursor),
-        end: Cell::new(store.cursor),
-    }
-    .into();
+    let range = make_doc_range(store, store.cursor, store.cursor);
     let view: ITfContextView = DocView {
         store: Rc::clone(store),
     }
@@ -869,6 +891,7 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         fail_word_extent: false,
         bogus_fetched: None,
         override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
     });
     let probed = super::probe_caret(0, &doc_context(&store), None, &correction_state, false);
     assert!(!probed.stale_correction);
@@ -887,6 +910,7 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         fail_word_extent: false,
         bogus_fetched: None,
         override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
     });
     let stale = super::probe_caret(0, &doc_context(&stale_store), None, &correction_state, false);
     assert!(stale.stale_correction);
@@ -904,6 +928,7 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         fail_word_extent: true,
         bogus_fetched: None,
         override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
     });
     let fallback =
         super::probe_caret(0, &doc_context(&fallback_store), None, &correction_state, false);
@@ -924,6 +949,7 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         fail_word_extent: false,
         bogus_fetched: None,
         override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
     });
     let short_probe =
         super::probe_caret(0, &doc_context(&short_store), None, &correction_state, false);
@@ -942,10 +968,12 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         fail_word_extent: false,
         bogus_fetched: Some(300),
         override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
     });
     let bogus_probe =
         super::probe_caret(0, &doc_context(&bogus_store), None, &correction_state, false);
     assert!(!bogus_probe.stale_correction);
+    assert_eq!(bogus_probe.position, Some((220, 224)));
     assert_eq!(bogus_probe.correction_anchor, None);
 
     // 6) F5: wrong word on previous wrapped line (rect.left > caret_x, rect.top < caret_top) is accepted.
@@ -960,14 +988,16 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         fail_word_extent: false,
         bogus_fetched: None,
         override_word_rect: Some(RECT {
-            left: 700,
+            left: 400,
             top: 200,
-            right: 740,
+            right: 440,
             bottom: 224,
         }),
+        ranges: RefCell::new(HashMap::new()),
     });
     let wrapped_probe =
         super::probe_caret(0, &doc_context(&wrapped_store), None, &correction_state, false);
     assert!(!wrapped_probe.stale_correction);
-    assert_eq!(wrapped_probe.correction_anchor, Some((700, 200, 224)));
+    assert_eq!(wrapped_probe.position, Some((140, 252)));
+    assert_eq!(wrapped_probe.correction_anchor, Some((400, 200, 224)));
 }

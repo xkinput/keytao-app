@@ -756,8 +756,9 @@ fn finish_pending_composition_end(ec: u32, state: &SharedState, identity: usize)
             let mut text = vec![0u16; last_preedit.encode_utf16().count() + 1];
             let mut fetched = 0;
             range.GetText(ec, 0, &mut text, &mut fetched)?;
-            let text = String::from_utf16(&text[..fetched as usize]);
-            if text.is_ok_and(|text| {
+            let text = clamp_utf16_fetched(fetched, text.len())
+                .and_then(|len| String::from_utf16(&text[..len]).ok());
+            if text.is_some_and(|text| {
                 leftover_to_delete_on_host_termination(&text, last_preedit, false)
             }) {
                 range.SetText(ec, 0, &[])?;
@@ -818,9 +819,11 @@ fn finish_exhausted_composition_end(ec: u32, state: &SharedState, pending: Pendi
                 let mut text = vec![0u16; last_preedit.encode_utf16().count() + 1];
                 let mut fetched = 0;
                 if range.GetText(ec, 0, &mut text, &mut fetched).is_ok()
-                    && String::from_utf16(&text[..fetched as usize]).is_ok_and(|text| {
-                        leftover_to_delete_on_host_termination(&text, last_preedit, false)
-                    })
+                    && clamp_utf16_fetched(fetched, text.len())
+                        .and_then(|len| String::from_utf16(&text[..len]).ok())
+                        .is_some_and(|text| {
+                            leftover_to_delete_on_host_termination(&text, last_preedit, false)
+                        })
                 {
                     let _ = range.SetText(ec, 0, &[]);
                 }
@@ -833,9 +836,11 @@ fn finish_exhausted_composition_end(ec: u32, state: &SharedState, pending: Pendi
                     let mut text = vec![0u16; last_preedit.encode_utf16().count() + 1];
                     let mut fetched = 0;
                     if range.GetText(ec, 0, &mut text, &mut fetched).is_ok()
-                        && String::from_utf16(&text[..fetched as usize]).is_ok_and(|text| {
-                            leftover_to_delete_on_host_termination(&text, last_preedit, false)
-                        })
+                        && clamp_utf16_fetched(fetched, text.len())
+                            .and_then(|len| String::from_utf16(&text[..len]).ok())
+                            .is_some_and(|text| {
+                                leftover_to_delete_on_host_termination(&text, last_preedit, false)
+                            })
                     {
                         clear_composition_display_attribute(ec, &pending.context, &range);
                         let _ = range.SetText(ec, 0, &[]);
@@ -3400,7 +3405,8 @@ fn try_replace_surrounding_tsf(
                             let mut actual_len = 0u32;
                             if range.GetText(ec, 0, &mut actual, &mut actual_len).is_ok()
                                 && actual_len > 0
-                                && actual[..actual_len as usize] != expected_wide[..]
+                                && clamp_utf16_fetched(actual_len, actual.len())
+                                    .is_some_and(|len| actual[..len] != expected_wide[..])
                             {
                                 verified = false;
                             }
