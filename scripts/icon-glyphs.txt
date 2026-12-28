@@ -11,6 +11,7 @@ arrow-big-up
 arrow-big-up-filled
 arrow-big-up-lines
 arrow-big-up-lines-filled
+arrow-forward-up
 arrow-left
 arrow-right
 backspace
@@ -32,6 +33,7 @@ circle-check
 circle-x
 clipboard
 clipboard=U+25A3
+clipboard-text
 clock-hour-4
 cloud
 cloud-off

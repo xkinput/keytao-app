@@ -509,7 +509,7 @@ class _HalfPainter extends CustomPainter {
     canvas.drawRect(top, Paint()..color = _rgba(bar['background']));
     final radius = _number(bar, 'cornerRadius') * .6;
     final chosen = RRect.fromRectAndRadius(
-      const Rect.fromLTWH(5, 4.5, 27, 17),
+      const Rect.fromLTWH(5, 4, 27, 17),
       Radius.circular(math.min(radius, 8.5)),
     );
     canvas.drawRRect(
@@ -571,13 +571,15 @@ class _HalfPainter extends CustomPainter {
       if (id != null && ids is Map && ids[id] is Map)
         ...(ids[id] as Map).cast<String, dynamic>(),
     };
+    const gap = 4.0;
+    final rowHeight = (size.height - 25 - 3 * gap) / 3;
     for (final (row, letters) in const ['qwer', 'asdf'].indexed) {
       for (final (column, letter) in letters.split('').indexed) {
         final rect = Rect.fromLTWH(
           4.5 + column * 18.2,
-          28.5 + row * 24.5,
+          25 + row * (rowHeight + gap),
           16.2,
-          19,
+          rowHeight,
         );
         final key = style('character', row: row, id: letter);
         _key(canvas, rect, key);
@@ -592,18 +594,18 @@ class _HalfPainter extends CustomPainter {
         );
       }
     }
-    const foot = 77.5;
+    final foot = 25 + 2 * (rowHeight + gap);
     _key(
       canvas,
-      const Rect.fromLTWH(4.5, foot, 16.2, 19),
+      Rect.fromLTWH(4.5, foot, 16.2, rowHeight),
       style('function', id: 'numbers'),
     );
     _key(
       canvas,
-      const Rect.fromLTWH(22.7, foot, 34.4, 19),
+      Rect.fromLTWH(22.7, foot, 34.4, rowHeight),
       style('function', action: 'space', id: 'space'),
     );
-    const enter = Rect.fromLTWH(59.1, foot, 16.4, 19);
+    final enter = Rect.fromLTWH(59.1, foot, 16.4, rowHeight);
     final key = style('function', action: 'enter', id: 'enter');
     _key(canvas, enter, key);
     _icon(canvas, AppIcons.cornerDownLeft, enter, _rgba(key['foreground']));
@@ -668,19 +670,27 @@ class _HalfPainter extends CustomPainter {
       RRect.fromRectAndRadius(rect, const Radius.circular(4)),
       Paint()..color = color,
     );
-    box(const Rect.fromLTWH(5, 4.5, 27, 17), _hex(colors.accent));
+    box(const Rect.fromLTWH(5, 4, 27, 17), _hex(colors.accent));
     final key = ink.withValues(alpha: .1);
+    const gap = 4.0;
+    final rowHeight = (size.height - 25 - 3 * gap) / 3;
     for (var row = 0; row < 2; row++) {
       for (var column = 0; column < 4; column++) {
         box(
-          Rect.fromLTWH(4.5 + column * 18.2, 28.5 + row * 24.5, 16.2, 19),
+          Rect.fromLTWH(
+            4.5 + column * 18.2,
+            25 + row * (rowHeight + gap),
+            16.2,
+            rowHeight,
+          ),
           key,
         );
       }
     }
-    box(const Rect.fromLTWH(4.5, 77.5, 16.2, 19), key);
-    box(const Rect.fromLTWH(22.7, 77.5, 34.4, 19), key);
-    box(const Rect.fromLTWH(59.1, 77.5, 16.4, 19), _hex(colors.accent));
+    final foot = 25 + 2 * (rowHeight + gap);
+    box(Rect.fromLTWH(4.5, foot, 16.2, rowHeight), key);
+    box(Rect.fromLTWH(22.7, foot, 34.4, rowHeight), key);
+    box(Rect.fromLTWH(59.1, foot, 16.4, rowHeight), _hex(colors.accent));
   }
 
   static double _number(Map<String, dynamic> style, String name) =>

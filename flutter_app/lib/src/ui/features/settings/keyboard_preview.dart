@@ -187,9 +187,18 @@ String? _splitLayout(AndroidImeInputSettingsDto settings) {
     for (final row in layout['rows'] as List? ?? const [])
       (row as List).cast<Map<String, dynamic>>(),
   ];
+  double keyGap(Map<String, dynamic> key, String field) {
+    final value = (key[field] as num?)?.toDouble();
+    return value != null && value.isFinite ? value.clamp(0.0, 3.0) : 0.0;
+  }
+
   double weight(List<Map<String, dynamic>> row) => row.fold(
     0,
-    (sum, key) => sum + ((key['weight'] as num?)?.toDouble() ?? 1),
+    (sum, key) =>
+        sum +
+        keyGap(key, 'gapLeft') +
+        ((key['weight'] as num?)?.toDouble() ?? 1) +
+        keyGap(key, 'gapRight'),
   );
   final whole = rows.expand((row) => row).every((key) {
     return ((key['rowSpan'] as num?) ?? 1) == 1;
