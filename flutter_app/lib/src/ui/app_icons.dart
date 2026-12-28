@@ -17,6 +17,8 @@ abstract final class AppIcons {
   static const arrowBarToUp = IconData(0xec8b, fontFamily: _family);
   static const arrowBigUp = IconData(0xeddd, fontFamily: _family);
   static const arrowBigUpFilled = IconData(0xf6cf, fontFamily: _family);
+  static const arrowBigUpLines = IconData(0xefef, fontFamily: _family);
+  static const arrowBigUpLinesFilled = IconData(0xf6d1, fontFamily: _family);
   static const arrowForwardUp = IconData(0xeb78, fontFamily: _family);
   static const arrowLeft = IconData(0xea19, fontFamily: _family);
   static const arrowRight = IconData(0xea1f, fontFamily: _family);
@@ -37,6 +39,7 @@ abstract final class AppIcons {
   static const circleCheck = IconData(0xea67, fontFamily: _family);
   static const circleX = IconData(0xea6a, fontFamily: _family);
   static const clipboard = IconData(0xea6f, fontFamily: _family);
+  static const clipboardHint = IconData(0x25a3, fontFamily: _family);
   static const clipboardText = IconData(0xf089, fontFamily: _family);
   static const clockHour4 = IconData(0xf319, fontFamily: _family);
   static const cloud = IconData(0xea76, fontFamily: _family);
@@ -44,6 +47,7 @@ abstract final class AppIcons {
   static const code = IconData(0xea77, fontFamily: _family);
   static const colorPicker = IconData(0xebe6, fontFamily: _family);
   static const copy = IconData(0xea7a, fontFamily: _family);
+  static const editCopy = IconData(0x2750, fontFamily: _family);
   static const cornerDownLeft = IconData(0xea7c, fontFamily: _family);
   static const cpu = IconData(0xef8e, fontFamily: _family);
   static const cursorText = IconData(0xee6d, fontFamily: _family);
@@ -69,6 +73,7 @@ abstract final class AppIcons {
   static const heartFilled = IconData(0xf67c, fontFamily: _family);
   static const infoCircle = IconData(0xeac5, fontFamily: _family);
   static const keyboard = IconData(0xebd6, fontFamily: _family);
+  static const keyboardHide = IconData(0xec7f, fontFamily: _family);
   static const language = IconData(0xebbe, fontFamily: _family);
   static const layoutGrid = IconData(0xedba, fontFamily: _family);
   static const layoutSidebar = IconData(0xeada, fontFamily: _family);
@@ -98,7 +103,9 @@ abstract final class AppIcons {
   static const rowInsertBottom = IconData(0xeed0, fontFamily: _family);
   static const rowInsertTop = IconData(0xeed1, fontFamily: _family);
   static const rowRemove = IconData(0xfafe, fontFamily: _family);
+  static const scissors = IconData(0x2702, fontFamily: _family);
   static const search = IconData(0xeb1c, fontFamily: _family);
+  static const selectAll = IconData(0x2611, fontFamily: _family);
   static const selector = IconData(0xeb1d, fontFamily: _family);
   static const settings = IconData(0xeb20, fontFamily: _family);
   static const share = IconData(0xeb21, fontFamily: _family);

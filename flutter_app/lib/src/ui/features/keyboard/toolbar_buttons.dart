@@ -3,7 +3,12 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart' show IconData;
 
 import '../../app_icons.dart';
-import '../../mobile_keyboard_preview.dart' show toolbarEditIconFor;
+import '../../mobile_keyboard_preview.dart'
+    show
+        isNonTypingKeyAction,
+        keyIconForSign,
+        toolbarActionIconFor,
+        toolbarEditIconFor;
 import 'key_commands.dart';
 
 typedef ToolbarButton = Map<String, dynamic>;
@@ -176,15 +181,22 @@ bool hasEditToolbarIcon(ToolbarButton button) {
 
 /// Null for the AI button, which has a symbol of its own.
 IconData? toolbarIcon(ToolbarButton button) {
-  if (_label(button).isNotEmpty) return AppIcons.typography;
+  final label = _label(button);
+  final action = toolbarCommand(button, 'action');
+  final actionType = action?['type'] as String?;
+  final actionValue = action?['value'] as String?;
+  if (label.isNotEmpty) {
+    final signIcon = keyIconForSign(
+      label,
+      isIconContext: isNonTypingKeyAction(actionType),
+    );
+    return signIcon ?? AppIcons.typography;
+  }
   if (keepsBuiltIn(button)) {
     return button['id'] == 'ai' ? null : _builtIn[button['id']]!.$2;
   }
-  final action = toolbarCommand(button, 'action');
-  if (action?['type'] == 'edit') {
-    final editIcon = toolbarEditIconFor(action?['value'] as String?);
-    if (editIcon != null) return editIcon.icon;
-  }
+  final actionIcon = toolbarActionIconFor(actionType, actionValue);
+  if (actionIcon != null) return actionIcon.icon;
   return AppIcons.typography;
 }
 

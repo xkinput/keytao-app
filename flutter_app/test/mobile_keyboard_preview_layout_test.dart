@@ -947,4 +947,159 @@ void main() {
     },
     variant: platform,
   );
+
+  testWidgets(
+    'keyboard preview draws system icon signs with AppIcons while keeping typed symbols as text',
+    (tester) async {
+      configureScreen(tester);
+
+      // Direct unit checks across all 13 signs in Section H.
+      expect(keyIconForSign('⌫', isIconContext: true), AppIcons.backspace);
+      expect(keyIconForSign('⌫', isIconContext: true, filled: true), AppIcons.backspaceFilled);
+      expect(keyIconForSign('↵', isIconContext: true), AppIcons.cornerDownLeft);
+      expect(keyIconForSign('↩', isIconContext: true), AppIcons.cornerDownLeft);
+      expect(keyIconForSign('⏎', isIconContext: true), AppIcons.cornerDownLeft);
+      expect(keyIconForSign('⇧', isIconContext: true), AppIcons.arrowBigUp);
+      expect(keyIconForSign('⇧', isIconContext: true, filled: true), AppIcons.arrowBigUpFilled);
+      expect(keyIconForSign('⇪', isIconContext: true), AppIcons.arrowBigUpLines);
+      expect(keyIconForSign('⇪', isIconContext: true, filled: true), AppIcons.arrowBigUpLinesFilled);
+      expect(keyIconForSign('🌐', isIconContext: true), AppIcons.world);
+      expect(keyIconForSign('🌐\uFE0F', isIconContext: true), AppIcons.world);
+      expect(keyIconForSign('▾', isIconContext: true), AppIcons.chevronDown);
+      expect(keyIconForSign('⌄', isIconContext: true), AppIcons.chevronDown);
+      expect(keyIconForSign('⌃', isIconContext: true), AppIcons.chevronUp);
+      expect(keyIconForSign('×', isIconContext: true), AppIcons.x);
+      expect(keyIconForSign('↻', isIconContext: true), AppIcons.refresh);
+      expect(keyIconForSign('→', isIconContext: true), AppIcons.arrowRight);
+      expect(keyIconForSign('🌐', isIconContext: false), isNull);
+      expect(keyIconForSign('×', isIconContext: false), isNull);
+      expect(keyIconForSign('→', isIconContext: false), isNull);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 390,
+              child: MobileKeyboardPreview(
+                theme: theme,
+                schemeName: '键道6',
+                showToolbar: true,
+                fullHeight: true,
+                pressedKey: 'globe_btn',
+                toolbarButtonsOverride: const [
+                  {'id': 'close', 'label': '×', 'action': {'type': 'panel', 'value': 'close'}, 'enabled': true},
+                  {'id': 'refresh', 'label': '↻', 'action': {'type': 'reset'}, 'enabled': true},
+                  {'id': 'globe', 'label': '🌐', 'action': {'type': 'nextInputMethod'}, 'enabled': true},
+                  {'id': 'down', 'label': '▾', 'action': {'type': 'dismissKeyboard'}, 'enabled': true},
+                  {'id': 'up', 'label': '⌃', 'action': {'type': 'previousCandidatePage'}, 'enabled': true},
+                  {'id': 'right', 'label': '→', 'action': {'type': 'nextCandidatePage'}, 'enabled': true},
+                ],
+                layoutOverride: const {
+                  'height': 238.0,
+                  'candidateBarHeight': 50.0,
+                  'verticalGap': 6.0,
+                  'horizontalGap': 4.0,
+                  'outerInset': 6.0,
+                  'rows': [
+                    [
+                      {'label': '⇪', 'action': {'type': 'shift'}},
+                      {'label': '⌫', 'action': {'type': 'backspace'}},
+                      {'label': '⏎', 'action': {'type': 'enter'}},
+                      {'label': '🌐', 'value': 'globe_btn', 'action': {'type': 'nextInputMethod'}},
+                      {'label': '⌄', 'action': {'type': 'dismissKeyboard'}},
+                      {'label': '⌃', 'action': {'type': 'previousCandidatePage'}},
+                      {'label': '×', 'action': {'type': 'panel', 'value': 'close'}},
+                      {'label': '↻', 'action': {'type': 'reset'}},
+                      {'label': '→', 'action': {'type': 'edit', 'value': 'cursorRight'}},
+                    ],
+                    [
+                      // Typed symbol characters (no non-typing action) stay literal text.
+                      {'label': '×', 'value': '×'},
+                      {'label': '→', 'value': '→'},
+                      {'label': '🌐', 'value': '🌐'},
+                      // Non-typing gesture hint uses KeyTaoIcons; typed × hint stays text.
+                      {'label': 'a', 'value': 'a', 'hint': '🌐', 'longPress': {'type': 'nextInputMethod'}},
+                      {'label': 'b', 'value': 'b', 'hint': '×', 'swipeUp': {'type': 'input', 'value': '×'}},
+                    ],
+                  ],
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Press bubble on globe action key draws AppIcons.world, not system emoji.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('keyboard-preview-bubble')),
+          matching: find.byIcon(AppIcons.world),
+        ),
+        findsOneWidget,
+      );
+
+      // Action keys + toolbar icons all resolve to AppIcons.
+      expect(find.byIcon(AppIcons.arrowBigUpLines), findsOneWidget);
+      expect(find.byIcon(AppIcons.backspace), findsOneWidget);
+      expect(find.byIcon(AppIcons.cornerDownLeft), findsOneWidget);
+      expect(find.byIcon(AppIcons.world), findsNWidgets(3)); // toolbar + key + bubble
+      expect(find.byIcon(AppIcons.chevronDown), findsNWidgets(2)); // toolbar + key
+      expect(find.byIcon(AppIcons.chevronUp), findsNWidgets(2)); // toolbar + key
+      expect(find.byIcon(AppIcons.x), findsNWidgets(2)); // toolbar + key
+      expect(find.byIcon(AppIcons.refresh), findsNWidgets(2)); // toolbar + key
+      expect(find.byIcon(AppIcons.arrowRight), findsNWidgets(2)); // toolbar + key
+
+      // Hint 🌐 on key 'a' renders through KeyTaoIcons (not system emoji).
+      final aHintTexts = tester
+          .widgetList<Text>(
+            find.descendant(
+              of: find.byKey(const ValueKey('keyboard-preview-key-a')),
+              matching: find.byType(Text),
+            ),
+          )
+          .where((t) => t.data == String.fromCharCode(AppIcons.world.codePoint))
+          .toList();
+      expect(aHintTexts, hasLength(1));
+      expect(aHintTexts.single.style?.fontFamily, 'KeyTaoIcons');
+
+      // Typed × / → / 🌐 keys and typed × hint stay literal text in system font.
+      expect(find.text('×'), findsNWidgets(2));
+      expect(find.text('→'), findsOneWidget);
+      expect(find.text('🌐'), findsOneWidget);
+    },
+    variant: platform,
+  );
+
+  test('flutter UI sources use AppIcons instead of Material/Cupertino icons or raw keyboard icon glyphs', () {
+    final uiDir = Directory('lib/src/ui');
+    final forbiddenIcons = RegExp(
+      r'(?<![A-Za-z0-9_])(Icons|CupertinoIcons|FIcons)\.[A-Za-z0-9_]+|IconData\(',
+    );
+    final forbiddenGlyphs = RegExp(r'[⌫↵↩⏎⇧⇪🌐▾⌄⌃↻]');
+    const allowedGlyphFiles = {
+      'lib/src/ui/mobile_keyboard_preview.dart',
+      'lib/src/ui/features/settings/switch_keys.dart',
+      'lib/src/ui/features/ai/showcase_specs.dart',
+    };
+    final violations = <String>[];
+    for (final entity in uiDir.listSync(recursive: true)) {
+      if (entity is! File || !entity.path.endsWith('.dart')) continue;
+      final rel = entity.path.replaceAll('\\', '/');
+      final lines = entity.readAsLinesSync();
+      for (var i = 0; i < lines.length; i++) {
+        final line = lines[i].trim();
+        if (line.startsWith('//')) continue;
+        if (rel != 'lib/src/ui/app_icons.dart' && forbiddenIcons.hasMatch(line)) {
+          violations.add('$rel:${i + 1}: raw/system icon reference: $line');
+        }
+        if (!allowedGlyphFiles.contains(rel) && forbiddenGlyphs.hasMatch(line)) {
+          violations.add('$rel:${i + 1}: raw keyboard icon character: $line');
+        }
+      }
+    }
+    expect(violations, isEmpty, reason: violations.join('\n'));
+  });
 }
