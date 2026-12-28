@@ -601,6 +601,40 @@ class MarketCore extends SkinCore {
         message: '下载失败',
       );
     }
+    final existing = installed[item.id];
+    if (existing != null &&
+        existing.kind == item.kind &&
+        existing.contentHash == item.contentHash) {
+      if (item.kind == MarketKindDto.theme) {
+        final local = themes.where((t) => t.id == existing.localId).firstOrNull;
+        if (local != null) {
+          return MarketInstallResultDto(
+            itemId: item.id,
+            kind: MarketKindDto.theme,
+            localId: local.id,
+            localName: local.name,
+            disposition: 'alreadyInstalled',
+            contentHash: item.contentHash,
+            warnings: const [],
+          );
+        }
+      } else {
+        final local = localKeyboards
+            .where((k) => k.id == existing.localId)
+            .firstOrNull;
+        if (local != null) {
+          return MarketInstallResultDto(
+            itemId: item.id,
+            kind: MarketKindDto.keyboard,
+            localId: local.id,
+            localName: local.name,
+            disposition: 'alreadyInstalled',
+            contentHash: item.contentHash,
+            warnings: const [],
+          );
+        }
+      }
+    }
     final seed = _findSeed(item.id);
     if (item.kind == MarketKindDto.theme) {
       final base = this.find(seed?.backingThemeId ?? 'keytao.celadon');

@@ -650,16 +650,21 @@ class MarketState extends ChangeNotifier {
       );
       _downloads.remove(item.id);
       _notify();
-      // Let 皮肤与键盘 / 键盘方案 reflect the newly installed local copy.
-      if (item.kind == MarketKindDto.theme) {
-        if (controller.canSaveTheme) {
-          unawaited(
-            controller
-                .themeLibraryAction(() async {}, libraryChanged: true)
-                .catchError((_) {}),
-          );
+      // Let 皮肤与键盘 / 键盘方案 reflect a newly written local copy.
+      if (result.disposition != 'alreadyInstalled') {
+        if (item.kind == MarketKindDto.theme) {
+          if (controller.canSaveTheme) {
+            unawaited(
+              controller
+                  .themeLibraryAction(() async {}, libraryChanged: true)
+                  .catchError((_) {}),
+            );
+          }
+        } else {
+          unawaited(_refreshKeyboardsQuietly());
         }
-      } else {
+      } else if (item.kind == MarketKindDto.keyboard &&
+          !controller.keyboards.any((k) => k.id == result.localId)) {
         unawaited(_refreshKeyboardsQuietly());
       }
       return result;

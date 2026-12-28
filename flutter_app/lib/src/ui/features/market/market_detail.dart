@@ -68,7 +68,7 @@ Future<void> showBlockedAuthorsDialog(
   builder: (_) => _BlockedAuthorsDialog(state: MarketState.of(controller)),
 );
 
-Future<void> _downloadItem(
+Future<void> downloadMarketItem(
   BuildContext context,
   MarketState state,
   MarketItemDto item,
@@ -76,7 +76,13 @@ Future<void> _downloadItem(
   try {
     final result = await state.download(item);
     if (result != null && context.mounted) {
-      showToast(context, '已下载「${item.name}」');
+      final label = result.localName.isNotEmpty ? result.localName : item.name;
+      showToast(
+        context,
+        result.disposition == 'alreadyInstalled'
+            ? '已在本机「$label」'
+            : '已下载「$label」',
+      );
     }
   } catch (_) {
     if (context.mounted) {
@@ -85,7 +91,7 @@ Future<void> _downloadItem(
   }
 }
 
-Future<void> _useItem(
+Future<void> useMarketItem(
   BuildContext context,
   MarketState state,
   MarketItemDto item,
@@ -255,8 +261,9 @@ class _MarketDetailDialogState extends State<_MarketDetailDialog> {
           item: widget.item,
           state: _state,
           inDetail: true,
-          onDownload: () => unawaited(_downloadItem(context, _state, widget.item)),
-          onUse: () => unawaited(_useItem(context, _state, widget.item)),
+          onDownload: () =>
+              unawaited(downloadMarketItem(context, _state, widget.item)),
+          onUse: () => unawaited(useMarketItem(context, _state, widget.item)),
         ),
       ],
       child: _MarketDetailContent(
@@ -397,8 +404,8 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
             inDetail: true,
             block: true,
             onDownload: () =>
-                unawaited(_downloadItem(context, widget.state, item)),
-            onUse: () => unawaited(_useItem(context, widget.state, item)),
+                unawaited(downloadMarketItem(context, widget.state, item)),
+            onUse: () => unawaited(useMarketItem(context, widget.state, item)),
           ),
       ],
     );

@@ -430,7 +430,7 @@ class _MineCard extends StatelessWidget {
     final wide = width >= WidthClass.expanded;
     final thumbWidth = width == WidthClass.compact ? 120.0 : 160.0;
     final hidden = item.status == MarketItemStatusDto.hidden;
-    final note = item.note?.trim();
+    final note = item.note;
 
     final thumbChild = MarketLoadedThumb(
       controller: controller,

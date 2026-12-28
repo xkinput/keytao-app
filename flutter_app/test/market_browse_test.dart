@@ -759,6 +759,41 @@ void main() {
       expect(core.themes.any((t) => t.id == installed2.id), isTrue);
     });
 
+    testWidgets(
+      're-installing an already-present item returns alreadyInstalled without duplicating',
+      (tester) async {
+        final core = MarketCore();
+        await _pumpMarketApp(
+          tester,
+          core: core,
+          openMarketDirectly: true,
+        );
+
+        // Simulate core already having t-01 locally while UI state was stale.
+        final existing = core.seedInstalledTheme('t-01');
+        final countBefore = core.themes.length;
+        final card1 = find.byKey(const ValueKey('market-card-t-01'));
+        expect(
+          find.descendant(of: card1, matching: find.text('下载')),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.descendant(of: card1, matching: find.text('下载')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(core.themes.length, countBefore);
+        expect(
+          find.descendant(of: card1, matching: find.text('使用')),
+          findsOneWidget,
+        );
+        expect(find.text('已在本机「${existing.name}」'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
+
     testWidgets('scrolling through 200 items keeps bounded resolved preview cache', (
       tester,
     ) async {

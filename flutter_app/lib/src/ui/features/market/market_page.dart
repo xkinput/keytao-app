@@ -576,31 +576,10 @@ class _MarketPageState extends State<MarketPage> {
     unawaited(_pushMine());
   }
 
-  Future<void> _download(MarketItemDto item) async {
-    try {
-      final result = await _state.download(item);
-      if (result != null && mounted) {
-        showToast(context, '已下载「${item.name}」');
-      }
-    } catch (_) {
-      if (mounted) {
-        showToast(context, '下载失败：${item.name}');
-      }
-    }
-  }
+  Future<void> _download(MarketItemDto item) =>
+      downloadMarketItem(context, _state, item);
 
-  Future<void> _use(MarketItemDto item) async {
-    try {
-      final ok = await _state.useItem(item);
-      if (ok && mounted) {
-        showToast(context, '已切换为「${item.name}」');
-      }
-    } catch (failure) {
-      if (mounted) {
-        showToast(context, errorText(failure));
-      }
-    }
-  }
+  Future<void> _use(MarketItemDto item) => useMarketItem(context, _state, item);
 
   static int _columnsFor(double windowWidth) => switch (windowWidth) {
     >= 1360 => 5,
