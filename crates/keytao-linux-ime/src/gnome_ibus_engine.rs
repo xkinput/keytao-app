@@ -218,7 +218,7 @@ impl IBusFactory {
             cursor.clone(),
         );
         let engine_field = Arc::new(AtomicU64::new(next_gnome_field_id()));
-        let voice_task = Arc::new(Mutex::new(None));
+        let voice_task = Arc::new(Mutex::new(voice_wiring::VoiceTickerSlot::default()));
         server
             .at(
                 path.clone(),
@@ -322,7 +322,7 @@ pub struct IBusEngine {
     panel_available: Arc<AtomicBool>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
-    voice_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
     /// Signal context for paths that do not get one from the caller, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
@@ -340,7 +340,7 @@ impl IBusEngine {
         FieldId::GnomeEngine(next)
     }
 
-    fn stop_voice_task(&self) {
+    fn stop_voice_task(&self) -> bool {
         if let Some(handle) = self
             .voice_task
             .lock()
@@ -352,7 +352,31 @@ impl IBusEngine {
             if tokio::task::try_id() != Some(handle.id()) {
                 handle.abort();
             }
+            true
+        } else {
+            false
         }
+    }
+
+    fn mark_voice_task_exiting(&self, token: u64) {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_exiting(token);
+    }
+
+    fn is_current_voice_task(&self, token: u64) -> bool {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current(token)
+    }
+
+    fn finish_voice_task(&self, token: u64) {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(token);
     }
 
     async fn hide_voice_ui(&self) {
@@ -363,10 +387,11 @@ impl IBusEngine {
     /// Single "this field has ended" entry point for GNOME IBus engine.
     async fn end_voice_field(&self) {
         let field = self.current_field_id();
-        if voice::global().end_field(field) {
+        let ended = voice::global().end_field(field);
+        let stopped = self.stop_voice_task();
+        if ended || stopped {
             self.hide_voice_ui().await;
         }
-        self.stop_voice_task();
     }
 
     fn has_open_composition(&self) -> bool {
@@ -381,8 +406,14 @@ impl IBusEngine {
         &self,
         tick: voice::VoiceTick,
         ctxt: &SignalContext<'_>,
+        ticker_token: Option<u64>,
     ) -> Option<Duration> {
         let ui = voice_wiring::plan_ibus_ui(&tick, self.draws_candidates());
+        if ui.stop_ticker {
+            if let Some(token) = ticker_token {
+                self.mark_voice_task_exiting(token);
+            }
+        }
         let step = voice_wiring::plan_ibus_commit_step(
             tick.commit,
             true,
@@ -399,8 +430,8 @@ impl IBusEngine {
             }
             IbusCommitStep::CancelDisabled => {
                 voice::global().on_daemon_disabled();
-                self.hide_voice_ui().await;
                 self.stop_voice_task();
+                self.hide_voice_ui().await;
                 return None;
             }
             IbusCommitStep::CommitComposition => {
@@ -440,6 +471,9 @@ impl IBusEngine {
                 voice::global().report_commit_result(self.current_field_id(), id, ok);
             }
         }
+        if ticker_token.is_some_and(|token| !self.is_current_voice_task(token)) {
+            return None;
+        }
         if let Some(frame) = ui.show_overlay {
             self.overlay(OverlayPanelMessage::VoiceShow {
                 owner: self.current_field_id(),
@@ -453,12 +487,16 @@ impl IBusEngine {
             .set_voice_aux(ui.aux_text, ui.force_system_aux)
             .await;
         if ui.stop_ticker {
-            self.stop_voice_task();
+            if let Some(token) = ticker_token {
+                self.finish_voice_task(token);
+            } else {
+                self.stop_voice_task();
+            }
         }
         tick.next_poll
     }
 
-    fn ensure_voice_ticker(&self, initial_delay: Duration) {
+    fn ensure_voice_ticker(&self, dictation: u64, initial_delay: Duration) {
         let Some(ctxt) = self.signal_ctxt.clone() else {
             return;
         };
@@ -466,9 +504,10 @@ impl IBusEngine {
             .voice_task
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+        if !slot.needs_spawn(dictation, tokio::task::AbortHandle::is_finished) {
             return;
         }
+        let token = slot.reserve_token();
         let handle = tokio::spawn(async move {
             let mut delay = initial_delay;
             loop {
@@ -480,20 +519,27 @@ impl IBusEngine {
                 let guard = iface.get().await;
                 if !crate::reload_bus::engine_enabled() {
                     voice::global().on_daemon_disabled();
+                    guard.finish_voice_task(token);
                     guard.hide_voice_ui().await;
-                    guard.stop_voice_task();
                     break;
                 }
                 let comp_open = guard.has_open_composition();
                 let tick = voice::global().tick(guard.current_field_id(), comp_open);
-                match guard.apply_voice_tick(tick, &ctxt).await {
+                match guard.apply_voice_tick(tick, &ctxt, Some(token)).await {
                     Some(next) => delay = next,
-                    None => break,
+                    None => {
+                        guard.finish_voice_task(token);
+                        break;
+                    }
                 }
             }
         })
         .abort_handle();
-        *slot = Some(handle);
+        if let Some(old) = slot.install(token, dictation, handle) {
+            if tokio::task::try_id() != Some(old.id()) {
+                old.abort();
+            }
+        }
     }
 
     fn overlay(&self, message: OverlayPanelMessage) {
@@ -812,8 +858,8 @@ impl IBusEngine {
             &self.theme_resolver,
         );
         if voice_wiring::should_hide_voice_on_key(dispatch.dismissed_voice_error) {
-            self.hide_voice_ui().await;
             self.stop_voice_task();
+            self.hide_voice_ui().await;
         }
         let outcome = dispatch.outcome;
         let accepted = outcome.accepted();
@@ -822,8 +868,9 @@ impl IBusEngine {
             KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::VoiceCancelled => {
                 let tick = voice::global().tick(self.current_field_id(), false);
-                if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
-                    self.ensure_voice_ticker(delay);
+                let dictation = tick.dictation;
+                if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
+                    self.ensure_voice_ticker(dictation, delay);
                 }
             }
             KeyOutcome::VoiceToggle {
@@ -859,8 +906,9 @@ impl IBusEngine {
                     self.deployment
                         .apply_state(&ImeState::empty(), false, false)
                         .await;
-                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
-                        self.ensure_voice_ticker(delay);
+                    let dictation = tick.dictation;
+                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
+                        self.ensure_voice_ticker(dictation, delay);
                     }
                 } else {
                     return crate::hot_update::KeyReply::new(false, activity);
@@ -1056,7 +1104,7 @@ impl IBusEngine {
 /// answering it would leak one object and one librime session per input context.
 pub struct IBusEngineService {
     field_id: Arc<AtomicU64>,
-    voice_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
     session: ImeSession,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     x11_panel_tx: Option<crate::panel::OverlaySender>,
@@ -1076,12 +1124,6 @@ impl IBusEngineService {
         let _ = voice::global().end_field(FieldId::GnomeEngine(
             self.field_id.load(Ordering::Acquire),
         ));
-        self.deployment.reset().await;
-        self.session.clear_composition();
-        if let Some(tx) = &self.x11_panel_tx {
-            let _ = tx.send(OverlayPanelMessage::Hide);
-            let _ = tx.send(OverlayPanelMessage::VoiceHide);
-        }
         if let Some(handle) = self
             .voice_task
             .lock()
@@ -1091,6 +1133,12 @@ impl IBusEngineService {
             if tokio::task::try_id() != Some(handle.id()) {
                 handle.abort();
             }
+        }
+        self.deployment.reset().await;
+        self.session.clear_composition();
+        if let Some(tx) = &self.x11_panel_tx {
+            let _ = tx.send(OverlayPanelMessage::Hide);
+            let _ = tx.send(OverlayPanelMessage::VoiceHide);
         }
         // Both interfaces have to go before the object server drops the node.
         let path = ctxt.path().to_owned();
@@ -1811,7 +1859,7 @@ mod tests {
             panel_available: Arc::new(AtomicBool::new(false)),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            voice_task: Arc::new(Mutex::new(None)),
+            voice_task: Arc::new(Mutex::new(crate::voice_wiring::VoiceTickerSlot::default())),
             signal_ctxt: Some(signal_ctxt.clone()),
         };
 

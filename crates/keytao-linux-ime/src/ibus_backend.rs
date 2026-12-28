@@ -61,7 +61,7 @@ struct InputContext {
     theme_resolver: Arc<ThemeResolver>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
-    voice_task: Mutex<Option<tokio::task::AbortHandle>>,
+    voice_task: Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>,
     /// Signal context for the paths the caller does not give one, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
@@ -72,7 +72,7 @@ impl InputContext {
         FieldId::IbusContext(self.id)
     }
 
-    fn stop_voice_task(&self) {
+    fn stop_voice_task(&self) -> bool {
         if let Some(handle) = self
             .voice_task
             .lock()
@@ -84,7 +84,31 @@ impl InputContext {
             if tokio::task::try_id() != Some(handle.id()) {
                 handle.abort();
             }
+            true
+        } else {
+            false
         }
+    }
+
+    fn mark_voice_task_exiting(&self, token: u64) {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_exiting(token);
+    }
+
+    fn is_current_voice_task(&self, token: u64) -> bool {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current(token)
+    }
+
+    fn finish_voice_task(&self, token: u64) {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(token);
     }
 
     async fn hide_voice_ui(&self) {
@@ -95,10 +119,11 @@ impl InputContext {
     /// Single "this field has ended" entry point for IBus shim contexts.
     async fn end_voice_field(&self) {
         let field = self.field_id();
-        if voice::global().end_field(field) {
+        let ended = voice::global().end_field(field);
+        let stopped = self.stop_voice_task();
+        if ended || stopped {
             self.hide_voice_ui().await;
         }
-        self.stop_voice_task();
     }
 
     async fn is_active_now(&self) -> bool {
@@ -118,8 +143,14 @@ impl InputContext {
         &self,
         tick: voice::VoiceTick,
         ctxt: &SignalContext<'_>,
+        ticker_token: Option<u64>,
     ) -> Option<std::time::Duration> {
         let ui = voice_wiring::plan_ibus_ui(&tick, self.deployment.has_overlay());
+        if ui.stop_ticker {
+            if let Some(token) = ticker_token {
+                self.mark_voice_task_exiting(token);
+            }
+        }
         let is_active = self.is_active_now().await;
         let step = voice_wiring::plan_ibus_commit_step(
             tick.commit,
@@ -137,8 +168,8 @@ impl InputContext {
             }
             IbusCommitStep::CancelDisabled => {
                 voice::global().on_daemon_disabled();
-                self.hide_voice_ui().await;
                 self.stop_voice_task();
+                self.hide_voice_ui().await;
                 return None;
             }
             IbusCommitStep::CommitComposition => {
@@ -169,6 +200,9 @@ impl InputContext {
                 voice::global().report_commit_result(self.field_id(), id, ok);
             }
         }
+        if ticker_token.is_some_and(|token| !self.is_current_voice_task(token)) {
+            return None;
+        }
         if let Some(frame) = ui.show_overlay {
             let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceShow {
                 owner: self.field_id(),
@@ -182,12 +216,16 @@ impl InputContext {
             .set_voice_aux(ui.aux_text, ui.force_system_aux)
             .await;
         if ui.stop_ticker {
-            self.stop_voice_task();
+            if let Some(token) = ticker_token {
+                self.finish_voice_task(token);
+            } else {
+                self.stop_voice_task();
+            }
         }
         tick.next_poll
     }
 
-    fn ensure_voice_ticker(&self, initial_delay: std::time::Duration) {
+    fn ensure_voice_ticker(&self, dictation: u64, initial_delay: std::time::Duration) {
         let Some(ctxt) = self.signal_ctxt.clone() else {
             return;
         };
@@ -195,9 +233,10 @@ impl InputContext {
             .voice_task
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+        if !slot.needs_spawn(dictation, tokio::task::AbortHandle::is_finished) {
             return;
         }
+        let token = slot.reserve_token();
         let handle = tokio::spawn(async move {
             let mut delay = initial_delay;
             loop {
@@ -213,20 +252,27 @@ impl InputContext {
                     } else {
                         voice::global().end_field(guard.field_id());
                     }
+                    guard.finish_voice_task(token);
                     guard.hide_voice_ui().await;
-                    guard.stop_voice_task();
                     break;
                 }
                 let comp_open = guard.has_open_composition();
                 let tick = voice::global().tick(guard.field_id(), comp_open);
-                match guard.apply_voice_tick(tick, &ctxt).await {
+                match guard.apply_voice_tick(tick, &ctxt, Some(token)).await {
                     Some(next) => delay = next,
-                    None => break,
+                    None => {
+                        guard.finish_voice_task(token);
+                        break;
+                    }
                 }
             }
         })
         .abort_handle();
-        *slot = Some(handle);
+        if let Some(old) = slot.install(token, dictation, handle) {
+            if tokio::task::try_id() != Some(old.id()) {
+                old.abort();
+            }
+        }
     }
 
     fn is_active(&self, active: &Option<FocusedContext>) -> bool {
@@ -747,8 +793,8 @@ impl InputContext {
             &self.theme_resolver,
         );
         if voice_wiring::should_hide_voice_on_key(dispatch.dismissed_voice_error) {
-            self.hide_voice_ui().await;
             self.stop_voice_task();
+            self.hide_voice_ui().await;
         }
         let outcome = dispatch.outcome;
         let accepted = outcome.accepted();
@@ -757,8 +803,9 @@ impl InputContext {
             KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::VoiceCancelled => {
                 let tick = voice::global().tick(self.field_id(), false);
-                if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
-                    self.ensure_voice_ticker(delay);
+                let dictation = tick.dictation;
+                if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
+                    self.ensure_voice_ticker(dictation, delay);
                 }
             }
             KeyOutcome::VoiceToggle {
@@ -787,8 +834,9 @@ impl InputContext {
                         let _ = Self::require_surrounding_text(&ctxt).await;
                     }
                     self.clear_ui(&ctxt, is_active).await;
-                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
-                        self.ensure_voice_ticker(delay);
+                    let dictation = tick.dictation;
+                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
+                        self.ensure_voice_ticker(dictation, delay);
                     }
                 } else {
                     return crate::hot_update::KeyReply::new(false, activity);
@@ -1002,7 +1050,7 @@ impl IBusBus {
             theme_resolver: self.theme_resolver.clone(),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            voice_task: Mutex::new(None),
+            voice_task: Mutex::new(voice_wiring::VoiceTickerSlot::default()),
             signal_ctxt,
         };
         server
@@ -2232,15 +2280,15 @@ mod tests {
             )),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            voice_task: Mutex::new(None),
+            voice_task: Mutex::new(voice_wiring::VoiceTickerSlot::default()),
             signal_ctxt: Some(signal_ctxt.clone()),
         };
 
         // B1: exercise the REAL `InputContext::process_key_event` entry point with an
         // open composition + waiting finished voice text + Ctrl+Alt+R shortcut, under a
-        // strict 2 s timeout so re-introducing the `self.active` lock deadlock fails here.
+        // strict 5 s timeout so re-introducing the `self.active` lock deadlock fails here.
         let ctrl_alt = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             // 1. Open a composition via real process_key_event.
             let _ = ctx
                 .process_key_event(b'a' as u32, 38, 0, signal_ctxt.clone())
@@ -2261,10 +2309,17 @@ mod tests {
                 )
                 .await;
 
-            // 3. Wait briefly for fake helper's Done text to arrive, open a new composition,
-            //    then press Ctrl+Alt+R again through real process_key_event so WriteText
-            //    fires inside process_key_event -> apply_voice_tick -> is_active_now().
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            // 3. Wait until fake helper's Done text arrives (bounded condition wait,
+            //    no fixed sleep), open a new composition, then press Ctrl+Alt+R again
+            //    so WriteText fires inside process_key_event -> apply_voice_tick -> is_active_now().
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !voice::global().has_pending_text_for(ctx.field_id()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for fake helper Done text"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let _ = ctx
                 .process_key_event(b'a' as u32, 38, 0, signal_ctxt.clone())
                 .await;
@@ -2280,34 +2335,54 @@ mod tests {
         .await
         .expect("IBus process_key_event / disable deadlocked on self.active");
 
-        // Finding 5: verify a voice_task hitting CancelSensitive never aborts itself
-        // before hide_voice_ui() finishes.
+        // Finding 5 & 7: verify a voice_task hitting CancelSensitive never aborts itself
+        // before hide_voice_ui() finishes. Drain `rx` BEFORE arming the ticker and wait
+        // for the condition with a strict deadline instead of a fixed sleep.
         conn.object_server().at(path, ctx).await.unwrap();
         let iface = conn
             .object_server()
             .interface::<_, InputContext>(path)
             .await
             .unwrap();
-        {
+        let field = {
             let guard = iface.get().await;
             guard.activate_self().await;
-            let _ = voice::global().on_voice_toggle(guard.field_id(), true, true);
             guard
-                .apply_content_type(7 /* IBUS_INPUT_PURPOSE_PASSWORD */, 0)
+                .apply_content_type(crate::engine::IBUS_INPUT_PURPOSE_PASSWORD, 0)
                 .await;
-            // Re-arm voice_owner directly to simulate CancelSensitive firing on the ticker task.
-            let _ = voice::global().on_voice_toggle(guard.field_id(), true, true);
-            guard.ensure_voice_ticker(Duration::from_millis(10));
-        }
-        // Wait for the ticker task to fire and complete hide_voice_ui() cleanly.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let saw_hide = rx
-            .try_iter()
-            .any(|msg| matches!(msg, OverlayPanelMessage::VoiceHide));
-        assert!(saw_hide, "voice_task must complete hide_voice_ui without self-aborting");
-        {
-            let guard = iface.get().await;
-            assert!(!voice::global().is_active_for(guard.field_id()));
+            // Re-arm voice directly to simulate a dictation that was already running
+            // when the field turned sensitive so the ticker hits CancelSensitive.
+            let dictation = match voice::global().on_voice_toggle(guard.field_id(), true, true) {
+                voice::ToggleOutcome::Handled(tick) => tick.dictation,
+                other => panic!("expected Handled, got {other:?}"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !voice::global().has_pending_text_for(guard.field_id()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for fake helper Done text before CancelSensitive"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Drain any earlier VoiceHide emitted by disable / apply_content_type so the
+            // assertion below only observes the hide sent by the voice_task itself.
+            while rx.try_recv().is_ok() {}
+            guard.ensure_voice_ticker(dictation, Duration::from_millis(10));
+            guard.field_id()
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_hide = false;
+        while !(saw_hide && !voice::global().is_active_for(field)) {
+            assert!(
+                Instant::now() < deadline,
+                "voice_task must complete hide_voice_ui and end dictation without self-aborting (saw_hide={saw_hide})"
+            );
+            while let Ok(msg) = rx.try_recv() {
+                if matches!(msg, OverlayPanelMessage::VoiceHide) {
+                    saw_hide = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         let _ = fs::remove_dir_all(dir);
@@ -2375,7 +2450,7 @@ mod tests {
             )),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            voice_task: Mutex::new(None),
+            voice_task: Mutex::new(voice_wiring::VoiceTickerSlot::default()),
             signal_ctxt: Some(signal_ctxt.clone()),
         };
 

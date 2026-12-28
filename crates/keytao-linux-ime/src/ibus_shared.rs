@@ -1390,7 +1390,7 @@ mod tests {
         session.select_schema(super::smoke_fixture::SCHEMA_ID).unwrap();
         session.set_ascii_mode(false);
 
-        let tap = ControlAltTap::default();
+        let tap = crate::engine::ControlAltTap::default();
         let swallowed = crate::ai_actions::SwallowedAiKeys::default();
         let theme_resolver = ThemeResolver::new(None, None);
         let field = crate::voice::FieldId::IbusContext(701);

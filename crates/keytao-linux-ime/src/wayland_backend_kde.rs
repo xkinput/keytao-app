@@ -2066,7 +2066,7 @@ fn run_event_loop(
             } else if let Some((state, theme)) = app.pending_kimpanel_state.take() {
                 kimpanel_runtime.block_on(kimpanel.update_state(
                     &state,
-                    app.panel_visible && app.panel_surface.is_some(),
+                    (app.panel_visible || app.panel_redraw_pending) && app.panel_surface.is_some(),
                     &theme,
                 ));
             }

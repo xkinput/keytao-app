@@ -125,12 +125,12 @@ mod linux {
     /// Starting and stopping are non-blocking and never hold locks across I/O.
     pub struct DbusSessionMonitor {
         generation: Arc<AtomicU64>,
-        stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-        on_cancel: Arc<dyn Fn(&'static str) + Send + Sync>,
+        stop_tx: Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
+        on_cancel: Arc<dyn Fn(u64, &'static str) + Send + Sync>,
     }
 
     impl DbusSessionMonitor {
-        pub fn new(on_cancel: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
+        pub fn new(on_cancel: impl Fn(u64, &'static str) + Send + Sync + 'static) -> Self {
             Self {
                 generation: Arc::new(AtomicU64::new(0)),
                 stop_tx: Mutex::new(None),
@@ -138,15 +138,24 @@ mod linux {
             }
         }
 
-        pub fn start(&self) {
+        pub fn start(&self, gen_id: u64) {
+            if gen_id == 0 {
+                return;
+            }
             let mut slot = self
                 .stop_tx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.is_some() {
+            if slot
+                .as_ref()
+                .is_some_and(|(active_gen, _)| *active_gen == gen_id)
+            {
                 return;
             }
-            let gen_id = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some((_, old_tx)) = slot.take() {
+                let _ = old_tx.send(());
+            }
+            self.generation.store(gen_id, Ordering::Release);
             let generation = Arc::clone(&self.generation);
             let on_cancel = Arc::clone(&self.on_cancel);
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -164,14 +173,14 @@ mod linux {
                         let cancelled = run_watchers(None, None, stop_rx).await;
                         if let Some(reason) = cancelled {
                             if generation.load(Ordering::Acquire) == gen_id {
-                                on_cancel(reason);
+                                on_cancel(gen_id, reason);
                             }
                         }
                     });
                 });
             match spawned {
                 Ok(_) => {
-                    *slot = Some(stop_tx);
+                    *slot = Some((gen_id, stop_tx));
                 }
                 Err(error) => {
                     tracing::debug!("voice session watch: failed to spawn thread ({error})");
@@ -180,13 +189,13 @@ mod linux {
         }
 
         pub fn stop(&self) {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.generation.store(0, Ordering::Release);
             let tx = self
                 .stop_tx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if let Some(tx) = tx {
+            if let Some((_, tx)) = tx {
                 let _ = tx.send(());
             }
         }

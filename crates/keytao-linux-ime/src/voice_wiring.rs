@@ -986,6 +986,92 @@ pub fn plan_ibus_ui(tick: &VoiceTick, uses_overlay: bool) -> IbusUiPlan {
     }
 }
 
+/// Tracks the single active background voice ticker task for an IBus/GNOME
+/// context, keyed by dictation number so a new dictation or a re-armed ticker
+/// while the old one is on its way out always starts a fresh ticker and an
+/// exiting ticker can never overwrite or clear a newer one (Finding 5).
+#[derive(Debug)]
+pub struct VoiceTickerSlot<H> {
+    next_token: u64,
+    active: Option<VoiceTickerEntry<H>>,
+}
+
+#[derive(Debug)]
+struct VoiceTickerEntry<H> {
+    token: u64,
+    dictation: u64,
+    exiting: bool,
+    handle: H,
+}
+
+impl<H> Default for VoiceTickerSlot<H> {
+    fn default() -> Self {
+        Self {
+            next_token: 1,
+            active: None,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<H> VoiceTickerSlot<H> {
+    pub fn needs_spawn(&self, dictation: u64, is_finished: impl FnOnce(&H) -> bool) -> bool {
+        match &self.active {
+            None => true,
+            Some(entry) => {
+                entry.exiting
+                    || (dictation != 0 && entry.dictation != dictation)
+                    || is_finished(&entry.handle)
+            }
+        }
+    }
+
+    pub fn reserve_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
+    }
+
+    /// Install a newly spawned ticker handle for `dictation` under `token`.
+    /// Returns any replaced non-exiting handle that should be aborted.
+    pub fn install(&mut self, token: u64, dictation: u64, handle: H) -> Option<H> {
+        let prev = self.active.replace(VoiceTickerEntry {
+            token,
+            dictation,
+            exiting: false,
+            handle,
+        });
+        prev.filter(|entry| !entry.exiting).map(|entry| entry.handle)
+    }
+
+    /// Mark the active ticker as on its way out (before awaiting final I/O).
+    pub fn mark_exiting(&mut self, token: u64) {
+        if let Some(entry) = &mut self.active {
+            if entry.token == token {
+                entry.exiting = true;
+            }
+        }
+    }
+
+    /// True if `token` still owns the slot.
+    pub fn is_current(&self, token: u64) -> bool {
+        self.active.as_ref().is_some_and(|e| e.token == token)
+    }
+
+    /// Clear the slot when ticker `token` finishes cleanly without disturbing
+    /// a newer replacement ticker.
+    pub fn finish(&mut self, token: u64) {
+        if self.active.as_ref().is_some_and(|e| e.token == token) {
+            self.active = None;
+        }
+    }
+
+    /// Remove any active ticker handle for explicit stop / abort.
+    pub fn take(&mut self) -> Option<H> {
+        self.active.take().map(|e| e.handle)
+    }
+}
+
 /// Toggle voice for IBus shim / GNOME IBus, recording the swallowed key ONLY
 /// when voice accepted the press (Finding 9).
 pub fn handle_ibus_voice_toggle(
@@ -1134,6 +1220,7 @@ mod tests {
             let key = LinuxPhysicalKey::new(27, b'r' as u32);
             let field = FieldId::IbusContext(42);
             voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+                dictation: 1,
                 bar: Some(sample_listening_frame()),
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
@@ -1345,6 +1432,7 @@ mod tests {
         wl.on_done(t0 + Duration::from_millis(10), &voice);
         wl.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
@@ -1375,6 +1463,7 @@ mod tests {
         host.commits.push(("TYPED".into(), s_stable));
         wl.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
@@ -1401,6 +1490,7 @@ mod tests {
         host.composition_open = true;
         wl.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::CommitComposition { id: 3 }),
@@ -1414,6 +1504,7 @@ mod tests {
 
         wl.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
@@ -1440,6 +1531,7 @@ mod tests {
         host.composition_open = true;
         let key = LinuxPhysicalKey::new(27, b'r' as u32);
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 2,
             bar: Some(sample_listening_frame()),
             auxiliary_text: None,
             commit: Some(VoiceCommitAction::WriteText {
@@ -1557,6 +1649,7 @@ mod tests {
         let f2 = kde.field_id();
         kde.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
@@ -1598,6 +1691,7 @@ mod tests {
 
         // When toggle is Handled, key IS swallowed and owner IS set.
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 1,
             bar: Some(sample_listening_frame()),
             auxiliary_text: None,
             commit: None,
@@ -1686,6 +1780,7 @@ mod tests {
 
         let gnome_plan = plan_ibus_ui(
             &VoiceTick {
+                dictation: 1,
                 bar: Some(sample_listening_frame()),
                 auxiliary_text: Some("🎤 测试".into()),
                 commit: None,
@@ -1766,6 +1861,7 @@ mod tests {
         host.composition_open = true;
         let s_before = wl.serial;
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 1,
             bar: Some(sample_listening_frame()),
             auxiliary_text: None,
             commit: Some(VoiceCommitAction::WriteText {
@@ -1801,6 +1897,7 @@ mod tests {
         kde_host.policy_composing = true;
         kde_host.composition_open = true;
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 1,
             bar: Some(sample_listening_frame()),
             auxiliary_text: Some("🎤 测试".into()),
             commit: None,
@@ -1870,6 +1967,7 @@ mod tests {
         // Step 1a: CommitComposition alone.
         x11.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::CommitComposition { id: 1 }),
@@ -1884,6 +1982,7 @@ mod tests {
         // Step 1b: WriteText writes voice text and reports accepted.
         x11.apply_tick(
             VoiceTick {
+                dictation: 1,
                 bar: Some(sample_listening_frame()),
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
@@ -1968,5 +2067,45 @@ mod tests {
         assert!(!eff_expired.continued_field);
         assert!(eff_expired.voice_ended);
         assert_ne!(wl.field_epoch, epoch_c);
+    }
+
+    #[test]
+    fn finding5_voice_ticker_slot_restarts_when_old_ticker_is_exiting_or_older_dictation() {
+        let mut slot: VoiceTickerSlot<&'static str> = VoiceTickerSlot::default();
+
+        // Dictation 1 starts ticker T1.
+        assert!(slot.needs_spawn(1, |_| false));
+        let t1 = slot.reserve_token();
+        assert_eq!(slot.install(t1, 1, "T1"), None);
+        assert!(!slot.needs_spawn(1, |_| false));
+        assert!(slot.is_current(t1));
+
+        // T1 observes next_poll == None and marks itself exiting BEFORE awaiting commit_text().
+        slot.mark_exiting(t1);
+        // Same dictation (e.g. Esc fade-out) or new dictation 2 MUST spawn a fresh ticker!
+        assert!(slot.needs_spawn(1, |_| false));
+        assert!(slot.needs_spawn(2, |_| false));
+
+        // Dictation 2 installs T2 while T1 is still on its way out; T1 is NOT aborted mid-commit.
+        let t2 = slot.reserve_token();
+        assert_eq!(slot.install(t2, 2, "T2"), None);
+        assert!(!slot.is_current(t1));
+        assert!(slot.is_current(t2));
+
+        // When T1 finally exits and calls finish(t1), T2 stays installed untouched!
+        slot.finish(t1);
+        assert!(slot.is_current(t2));
+        assert!(!slot.needs_spawn(2, |_| false));
+
+        // Dictation 3 arrives while T2 is still sleeping (non-exiting): spawns T3 and returns T2 to abort.
+        assert!(slot.needs_spawn(3, |_| false));
+        let t3 = slot.reserve_token();
+        assert_eq!(slot.install(t3, 3, "T3"), Some("T2"));
+        assert!(slot.is_current(t3));
+
+        // Explicit stop via take() removes T3 and makes slot empty again.
+        assert_eq!(slot.take(), Some("T3"));
+        assert!(!slot.is_current(t3));
+        assert!(slot.needs_spawn(3, |_| false));
     }
 }
