@@ -1,6 +1,6 @@
 //! Host-runnable (macOS/Linux) fake-seam tests exercising the real Windows voice
-//! worker inbox, detached-window epoch guard, and commit-decision code that ships
-//! in `voice_runtime.rs` and `voice_state.rs`.
+//! worker inbox, pipe-opening stop seam, state-driven window sync loop, and
+//! commit-decision code that ships in `voice_runtime.rs` and `voice_state.rs`.
 
 #[allow(dead_code)]
 #[path = "../src/voice_state.rs"]
@@ -13,6 +13,7 @@ mod voice_runtime;
 use std::{
     cell::RefCell,
     collections::VecDeque,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
@@ -22,21 +23,24 @@ use std::{
 
 use keytao_ime_ipc::{Request, VoicePhase, VoiceView};
 use voice_runtime::{
-    execute_voice_commit_request, finish_voice_commit_session, DetachedWindowSlot, PreWriteCheck,
-    ReattachOutcome, SessionWriteOutcome, VoiceCommitHost, VoiceTransport, VoiceWorker,
+    execute_voice_commit_request, finish_voice_commit_session, sync_voice_window_with,
+    DetachedWindowSlot, ManagedVoiceTransport, PipeRequestError, PreWriteCheck, ReattachOutcome,
+    SessionWriteOutcome, VoiceCommitHost, VoicePipeBackend, VoiceSyncHost, VoiceTransport,
+    VoiceWindowDesired, VoiceWorker, MAX_VOICE_WINDOW_SYNC_PASSES,
 };
 use voice_state::{
     FieldMatch, FieldSnapshot, VoiceClientAction, VoiceController, VoiceRpcResult,
     VOICE_COMMIT_TIMEOUT,
 };
 
-fn finished_view(id: u64, text: &str) -> VoiceView {
+fn finished_view(finished_id: u64, text: &str) -> VoiceView {
     VoiceView {
-        epoch: id + 1,
-        dictation: id,
+        epoch: finished_id + 1,
+        dictation: 0,
         phase: VoicePhase::Hidden,
         text: String::new(),
         level: 0.0,
+        finished_id: Some(finished_id),
         finished: Some(text.to_owned()),
     }
 }
@@ -52,63 +56,949 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
-// ── 1. Reentrant Deactivate while detached & result arrival while detached ───
+// ── 1. State-driven window sync + reentrancy during EACH window call ─────────
 
-#[test]
-fn reentrant_deactivate_while_detached_destroys_window_instead_of_orphaning() {
-    struct FakeWindow {
-        id: usize,
-        destroyed: Arc<AtomicUsize>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowCall {
+    EnsureWindow,
+    SetPollTimer,
+    KillPollTimer,
+    UploadAndShow,
+    Hide,
+    ClearBackdrop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReentrantEvent {
+    FocusChange,
+    Cancel,
+    DpiChange,
+    RpcResult,
+}
+
+#[derive(Default)]
+struct FakeVoiceWindow {
+    created: bool,
+    visible: bool,
+    poll_timer_active: bool,
+    anim_timer_active: bool,
+    displayed_view: Option<VoiceView>,
+    displayed_dpi_gen: usize,
+    render_count: usize,
+    backdrop_clears: usize,
+    destroyed: bool,
+}
+
+type OneShotSyncHook = Box<dyn FnOnce(&Rc<RefCell<FakeSyncState>>)>;
+type RepeatingSyncHook = Box<dyn FnMut(&Rc<RefCell<FakeSyncState>>)>;
+
+struct FakeSyncState {
+    ctrl: VoiceController,
+    slot: DetachedWindowSlot<FakeVoiceWindow>,
+    composing: bool,
+    dpi_gen: usize,
+    in_edit_session: bool,
+    post_sync_count: usize,
+    destroyed_windows: usize,
+    mailbox: VecDeque<(u64, VoiceRpcResult)>,
+    worker_cancels: usize,
+    worker_toggles: usize,
+    window_calls: Vec<WindowCall>,
+    hook: Option<(WindowCall, OneShotSyncHook)>,
+    repeating_hook: Option<(WindowCall, RepeatingSyncHook)>,
+}
+
+impl Default for FakeSyncState {
+    fn default() -> Self {
+        Self {
+            ctrl: VoiceController::default(),
+            slot: DetachedWindowSlot::default(),
+            composing: false,
+            dpi_gen: 1,
+            in_edit_session: false,
+            post_sync_count: 0,
+            destroyed_windows: 0,
+            mailbox: VecDeque::new(),
+            worker_cancels: 0,
+            worker_toggles: 0,
+            window_calls: Vec::new(),
+            hook: None,
+            repeating_hook: None,
+        }
     }
-    impl FakeWindow {
-        fn destroy(&mut self) {
-            self.destroyed.fetch_add(1, Ordering::SeqCst);
+}
+
+struct FakeSyncHost {
+    state: Rc<RefCell<FakeSyncState>>,
+}
+
+impl FakeSyncHost {
+    fn new() -> Self {
+        Self {
+            state: Rc::new(RefCell::new(FakeSyncState::default())),
         }
     }
 
-    let destroyed = Arc::new(AtomicUsize::new(0));
-    let slot = RefCell::new(DetachedWindowSlot::<FakeWindow>::default());
-
-    let (epoch, win) = slot
-        .borrow_mut()
-        .detach(true, || FakeWindow {
-            id: 1,
-            destroyed: Arc::clone(&destroyed),
-        })
-        .expect("window created and detached");
-    assert_eq!(win.id, 1);
-
-    // Simulate a Win32 call synchronously re-entering Deactivate while detached!
-    assert!(slot.borrow_mut().deactivate().is_none());
-
-    // When the outer Win32 call finishes and tries to put `win` back, the
-    // changed epoch forces immediate destruction instead of reattaching.
-    match slot.borrow_mut().reattach(epoch, win) {
-        ReattachOutcome::Destroy(mut w) => w.destroy(),
-        ReattachOutcome::Restored { .. } => panic!("must not put window back after Deactivate"),
+    fn fire_hook(&self, call: WindowCall) {
+        self.state.borrow_mut().window_calls.push(call);
+        let one_shot = {
+            let mut st = self.state.borrow_mut();
+            if st.hook.as_ref().is_some_and(|(target, _)| *target == call) {
+                st.hook.take().map(|(_, cb)| cb)
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = one_shot {
+            cb(&self.state);
+        }
+        let repeating = {
+            let mut st = self.state.borrow_mut();
+            if st
+                .repeating_hook
+                .as_ref()
+                .is_some_and(|(target, _)| *target == call)
+            {
+                st.repeating_hook.take()
+            } else {
+                None
+            }
+        };
+        if let Some((target, mut cb)) = repeating {
+            cb(&self.state);
+            let mut st = self.state.borrow_mut();
+            if st.repeating_hook.is_none() {
+                st.repeating_hook = Some((target, cb));
+            }
+        }
     }
-    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
-    assert!(slot.borrow().as_ref().is_none());
+
+    fn run_actions(&self, actions: Vec<VoiceClientAction>, sync_now: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            for action in actions {
+                match action {
+                    VoiceClientAction::SendToggle => st.worker_toggles += 1,
+                    VoiceClientAction::SendCancel => st.worker_cancels += 1,
+                    _ => {}
+                }
+            }
+            st.slot.mark_dirty();
+        }
+        if sync_now {
+            sync_voice_window_with(self);
+        }
+    }
+
+    fn cancel_voice(&self) {
+        let actions = self.state.borrow_mut().ctrl.on_cancel();
+        if !actions.is_empty() {
+            self.run_actions(actions, true);
+        }
+    }
+
+    fn drain_mailbox(&self, sync_now: bool) {
+        let items: Vec<(u64, VoiceRpcResult)> = {
+            let mut st = self.state.borrow_mut();
+            if !st.slot.begin_result_drain() {
+                return;
+            }
+            st.mailbox.drain(..).collect()
+        };
+        for (conn_id, result) in items {
+            let actions = {
+                let mut st = self.state.borrow_mut();
+                let composing = st.composing;
+                st.ctrl.on_rpc_result(
+                    conn_id,
+                    result,
+                    FieldSnapshot::same(1),
+                    composing,
+                    Instant::now(),
+                )
+            };
+            self.run_actions(actions, sync_now);
+        }
+    }
+}
+
+impl VoiceSyncHost for FakeSyncHost {
+    type Window = FakeVoiceWindow;
+    type Caret = (i32, i32);
+
+    fn in_edit_session(&self) -> bool {
+        self.state.borrow().in_edit_session
+    }
+
+    fn begin_sync_pass(&self) -> Option<(u64, FakeVoiceWindow, VoiceWindowDesired<(i32, i32)>)> {
+        let mut st = self.state.borrow_mut();
+        if st.slot.is_detached() {
+            st.slot.mark_dirty();
+            return None;
+        }
+        let (display_or_dpi_changed, anim_tick) = st.slot.take_sync_flags();
+        let composing = st.composing;
+        let desired = VoiceWindowDesired {
+            view: st.ctrl.visible_view(composing).cloned(),
+            caret: None,
+            poll_timer_wanted: st.ctrl.wants_poll_timer(),
+            hide_immediately: st.ctrl.should_hide_immediately(composing),
+            display_or_dpi_changed,
+            anim_tick,
+        };
+        let create = desired.needs_window();
+        let (epoch, win) = st.slot.detach(create, FakeVoiceWindow::default)?;
+        Some((epoch, win, desired))
+    }
+
+    fn sync_window(&self, win: &mut FakeVoiceWindow, desired: VoiceWindowDesired<(i32, i32)>) {
+        if desired.poll_timer_wanted {
+            if !win.created {
+                self.fire_hook(WindowCall::EnsureWindow);
+                win.created = true;
+            }
+            if !win.poll_timer_active {
+                self.fire_hook(WindowCall::SetPollTimer);
+                win.poll_timer_active = true;
+            }
+        } else if win.poll_timer_active {
+            self.fire_hook(WindowCall::KillPollTimer);
+            win.poll_timer_active = false;
+        }
+
+        if desired.display_or_dpi_changed && win.created {
+            self.fire_hook(WindowCall::ClearBackdrop);
+            win.backdrop_clears += 1;
+        }
+
+        match desired.view {
+            Some(view) => {
+                if !win.created {
+                    self.fire_hook(WindowCall::EnsureWindow);
+                    win.created = true;
+                }
+                let need_redraw = !win.visible
+                    || win.displayed_view.as_ref() != Some(&view)
+                    || desired.display_or_dpi_changed
+                    || desired.anim_tick;
+                if need_redraw {
+                    self.fire_hook(WindowCall::UploadAndShow);
+                    win.visible = true;
+                    win.render_count += 1;
+                    win.displayed_dpi_gen = self.state.borrow().dpi_gen;
+                    let animated = matches!(
+                        view.phase,
+                        VoicePhase::Listening | VoicePhase::Converting
+                    );
+                    win.displayed_view = Some(view);
+                    win.anim_timer_active = animated;
+                }
+            }
+            None => {
+                win.displayed_view = None;
+                if win.visible {
+                    self.fire_hook(WindowCall::Hide);
+                    win.visible = false;
+                }
+                win.anim_timer_active = false;
+            }
+        }
+    }
+
+    fn finish_sync_pass(&self, epoch: u64, win: FakeVoiceWindow) -> ReattachOutcome<FakeVoiceWindow> {
+        self.state.borrow_mut().slot.reattach(epoch, win)
+    }
+
+    fn destroy_window(&self, mut win: FakeVoiceWindow) {
+        win.destroyed = true;
+        self.state.borrow_mut().destroyed_windows += 1;
+    }
+
+    fn drain_results(&self) {
+        self.drain_mailbox(false);
+    }
+
+    fn needs_another_pass(&self) -> bool {
+        self.state.borrow().slot.is_dirty()
+    }
+
+    fn defer_sync_via_message(&self) {
+        let mut st = self.state.borrow_mut();
+        st.slot.mark_dirty();
+        st.post_sync_count += 1;
+    }
 }
 
 #[test]
-fn rpc_result_arriving_while_window_detached_is_drained_immediately_on_reattach() {
-    let slot = RefCell::new(DetachedWindowSlot::<usize>::default());
-    let (epoch, win) = slot.borrow_mut().detach(true, || 42).unwrap();
+fn reentrant_deactivate_while_detached_destroys_window_instead_of_orphaning() {
+    let host = FakeSyncHost::new();
+    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+    host.state.borrow_mut().hook = Some((
+        WindowCall::EnsureWindow,
+        Box::new(|state| {
+            let mut st = state.borrow_mut();
+            let _ = st.ctrl.on_cancel();
+            assert!(st.slot.deactivate().is_none());
+        }),
+    ));
+    host.run_actions(actions, true);
 
-    // VOICE_RPC_RESULT_MESSAGE arrives during CreateWindowExW/UpdateLayeredWindow.
-    assert!(!slot.borrow_mut().begin_result_drain());
-
-    // As soon as the window is put back, `drain_pending` is true so mailbox items
-    // are never stranded.
-    match slot.borrow_mut().reattach(epoch, win) {
-        ReattachOutcome::Restored { drain_pending } => assert!(drain_pending),
-        ReattachOutcome::Destroy(_) => panic!("epoch did not change"),
-    }
-    assert!(slot.borrow_mut().begin_result_drain());
+    let st = host.state.borrow();
+    assert_eq!(st.destroyed_windows, 1);
+    assert!(st.slot.as_ref().is_none());
 }
 
-// ── 2. Slow server at Deactivate: returns in < 20 ms without join ────────────
+#[test]
+fn reentrant_focus_cancel_dpi_and_result_are_reconciled_during_each_window_call() {
+    let all_calls = [
+        WindowCall::EnsureWindow,
+        WindowCall::SetPollTimer,
+        WindowCall::UploadAndShow,
+        WindowCall::KillPollTimer,
+        WindowCall::Hide,
+        WindowCall::ClearBackdrop,
+    ];
+    let all_events = [
+        ReentrantEvent::FocusChange,
+        ReentrantEvent::Cancel,
+        ReentrantEvent::DpiChange,
+        ReentrantEvent::RpcResult,
+    ];
+
+    for call in all_calls {
+        for event in all_events {
+            let host = FakeSyncHost::new();
+            let t0 = Instant::now();
+
+            // Drive into the exact state right before `call` will execute.
+            match call {
+                WindowCall::EnsureWindow | WindowCall::SetPollTimer => {
+                    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    // Put Converting view in state so UploadAndShow also runs after EnsureWindow/SetPollTimer.
+                    let _ = host.state.borrow_mut().ctrl.on_rpc_result(
+                        1,
+                        VoiceRpcResult::View(VoiceView {
+                            epoch: 2,
+                            dictation: 1,
+                            phase: VoicePhase::Converting,
+                            text: "转换中".into(),
+                            level: 0.0,
+                            finished_id: None,
+                            finished: None,
+                        }),
+                        FieldSnapshot::same(1),
+                        false,
+                        t0,
+                    );
+                    // Attach the reentrant hook BEFORE syncing.
+                    attach_reentrant_hook(&host, call, event, t0);
+                    host.run_actions(actions, true);
+                }
+                WindowCall::UploadAndShow => {
+                    // Window & poll timer already exist; now show a static error view (NoModel)
+                    // so DPI change during UploadAndShow must re-render even a static bar!
+                    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    host.run_actions(actions, true);
+                    let view = if event == ReentrantEvent::DpiChange {
+                        VoiceView {
+                            epoch: 2,
+                            dictation: 1,
+                            phase: VoicePhase::NoModel,
+                            text: String::new(),
+                            level: 0.0,
+                            finished_id: None,
+                            finished: None,
+                        }
+                    } else {
+                        VoiceView {
+                            epoch: 2,
+                            dictation: 1,
+                            phase: VoicePhase::Converting,
+                            text: "转换中".into(),
+                            level: 0.0,
+                            finished_id: None,
+                            finished: None,
+                        }
+                    };
+                    let actions = host.state.borrow_mut().ctrl.on_rpc_result(
+                        1,
+                        VoiceRpcResult::View(view),
+                        FieldSnapshot::same(1),
+                        false,
+                        t0,
+                    );
+                    attach_reentrant_hook(&host, call, event, t0);
+                    host.run_actions(actions, true);
+                }
+                WindowCall::KillPollTimer | WindowCall::Hide => {
+                    // Start active & visible in Converting first.
+                    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    host.run_actions(a1, true);
+                    let a2 = host.state.borrow_mut().ctrl.on_rpc_result(
+                        1,
+                        VoiceRpcResult::View(VoiceView {
+                            epoch: 2,
+                            dictation: 1,
+                            phase: VoicePhase::Converting,
+                            text: "转换中".into(),
+                            level: 0.0,
+                            finished_id: None,
+                            finished: None,
+                        }),
+                        FieldSnapshot::same(1),
+                        false,
+                        t0,
+                    );
+                    host.run_actions(a2, true);
+                    // Now transition to idle (triggers KillPollTimer + Hide).
+                    let a3 = host.state.borrow_mut().ctrl.on_rpc_result(
+                        1,
+                        VoiceRpcResult::View(VoiceView::default()),
+                        FieldSnapshot::same(1),
+                        false,
+                        t0 + Duration::from_millis(80),
+                    );
+                    attach_reentrant_hook(&host, call, event, t0);
+                    host.run_actions(a3, true);
+                }
+                WindowCall::ClearBackdrop => {
+                    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    host.run_actions(a1, true);
+                    let a2 = host.state.borrow_mut().ctrl.on_rpc_result(
+                        1,
+                        VoiceRpcResult::View(VoiceView {
+                            epoch: 2,
+                            dictation: 1,
+                            phase: VoicePhase::Converting,
+                            text: "转换中".into(),
+                            level: 0.0,
+                            finished_id: None,
+                            finished: None,
+                        }),
+                        FieldSnapshot::same(1),
+                        false,
+                        t0,
+                    );
+                    host.run_actions(a2, true);
+                    host.state.borrow_mut().slot.mark_display_dirty();
+                    attach_reentrant_hook(&host, call, event, t0);
+                    sync_voice_window_with(&host);
+                }
+            }
+
+            let st = host.state.borrow();
+            assert!(
+                st.window_calls.contains(&call),
+                "test setup failed to exercise {call:?} for {event:?}"
+            );
+            let win = st.slot.as_ref().expect("window should be reattached");
+            match event {
+                ReentrantEvent::FocusChange | ReentrantEvent::Cancel => {
+                    assert!(
+                        !win.visible,
+                        "window stayed visible after {event:?} during {call:?}"
+                    );
+                    assert!(
+                        !win.poll_timer_active,
+                        "poll timer stayed active after {event:?} during {call:?}"
+                    );
+                    assert!(
+                        !win.anim_timer_active,
+                        "anim timer stayed active after {event:?} during {call:?}"
+                    );
+                    if matches!(
+                        call,
+                        WindowCall::EnsureWindow
+                            | WindowCall::SetPollTimer
+                            | WindowCall::UploadAndShow
+                            | WindowCall::ClearBackdrop
+                    ) {
+                        assert!(
+                            st.worker_cancels >= 1,
+                            "SendCancel must reach worker even while detached during {call:?}"
+                        );
+                    }
+                }
+                ReentrantEvent::DpiChange => {
+                    assert!(
+                        win.backdrop_clears >= 1,
+                        "DPI change during {call:?} must clear backdrop on next pass"
+                    );
+                    if win.visible {
+                        assert_eq!(
+                            win.displayed_dpi_gen, 2,
+                            "DPI change during {call:?} must re-render at the new DPI"
+                        );
+                    }
+                }
+                ReentrantEvent::RpcResult => {
+                    assert!(
+                        st.mailbox.is_empty(),
+                        "mailbox item arriving during {call:?} must be drained on reattach"
+                    );
+                    if matches!(
+                        call,
+                        WindowCall::EnsureWindow
+                            | WindowCall::SetPollTimer
+                            | WindowCall::UploadAndShow
+                            | WindowCall::ClearBackdrop
+                    ) {
+                        assert_eq!(
+                            win.displayed_view.as_ref().map(|v| v.text.as_str()),
+                            Some("重入结果"),
+                            "reentrant RPC result during {call:?} must be shown after reattach"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn attach_reentrant_hook(
+    host: &FakeSyncHost,
+    call: WindowCall,
+    event: ReentrantEvent,
+    _t0: Instant,
+) {
+    host.state.borrow_mut().hook = Some((
+        call,
+        Box::new(move |state| {
+            let reentrant_host = FakeSyncHost {
+                state: Rc::clone(state),
+            };
+            match event {
+                ReentrantEvent::FocusChange => {
+                    // Simulate OnSetFocus -> cancel_voice while window is detached!
+                    reentrant_host.cancel_voice();
+                }
+                ReentrantEvent::Cancel => {
+                    reentrant_host.cancel_voice();
+                }
+                ReentrantEvent::DpiChange => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.dpi_gen = 2;
+                        st.slot.mark_display_dirty();
+                    }
+                    sync_voice_window_with(&reentrant_host);
+                }
+                ReentrantEvent::RpcResult => {
+                    state.borrow_mut().mailbox.push_back((
+                        1,
+                        VoiceRpcResult::View(VoiceView {
+                            epoch: 9,
+                            dictation: 1,
+                            phase: VoicePhase::Listening,
+                            text: "重入结果".into(),
+                            level: 0.4,
+                            finished_id: None,
+                            finished: None,
+                        }),
+                    ));
+                    // Simulate VOICE_RPC_RESULT_MESSAGE arriving while detached.
+                    reentrant_host.drain_mailbox(true);
+                }
+            }
+        }),
+    ));
+}
+
+#[test]
+fn sync_loop_hits_pass_limit_and_continues_via_posted_message() {
+    let host = FakeSyncHost::new();
+    let t0 = Instant::now();
+    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+    let _ = host.state.borrow_mut().ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 1,
+            phase: VoicePhase::Listening,
+            text: "循环保护".into(),
+            level: 0.2,
+            finished_id: None,
+            finished: None,
+        }),
+        FieldSnapshot::same(1),
+        false,
+        t0,
+    );
+    // Every UploadAndShow marks display dirty again -> must stop at MAX_VOICE_WINDOW_SYNC_PASSES
+    // and post a continuation message instead of looping forever.
+    host.state.borrow_mut().repeating_hook = Some((
+        WindowCall::UploadAndShow,
+        Box::new(|state| {
+            state.borrow_mut().slot.mark_display_dirty();
+        }),
+    ));
+    host.run_actions(actions, true);
+
+    let st = host.state.borrow();
+    let win = st.slot.as_ref().unwrap();
+    assert_eq!(win.render_count, MAX_VOICE_WINDOW_SYNC_PASSES);
+    assert_eq!(st.post_sync_count, 1);
+    assert!(st.slot.is_dirty());
+}
+
+#[test]
+fn anim_tick_reads_state_and_stops_when_nothing_is_to_be_shown() {
+    let host = FakeSyncHost::new();
+    let t0 = Instant::now();
+    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false);
+    host.run_actions(a1, true);
+    let a2 = host.state.borrow_mut().ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 1,
+            phase: VoicePhase::Converting,
+            text: "动画中".into(),
+            level: 0.0,
+            finished_id: None,
+            finished: None,
+        }),
+        FieldSnapshot::same(1),
+        false,
+        t0,
+    );
+    host.run_actions(a2, true);
+    assert!(host.state.borrow().slot.as_ref().unwrap().anim_timer_active);
+
+    // State transitions to Hidden without syncing yet; anim timer fires ->
+    // must draw from state (Hidden), hide window, and stop itself!
+    {
+        let mut st = host.state.borrow_mut();
+        let _ = st.ctrl.on_cancel();
+        st.slot.mark_anim_tick();
+    }
+    sync_voice_window_with(&host);
+    let st = host.state.borrow();
+    let win = st.slot.as_ref().unwrap();
+    assert!(!win.visible);
+    assert!(!win.anim_timer_active);
+    assert!(!win.poll_timer_active);
+}
+
+#[test]
+fn edit_session_defers_all_window_calls_to_posted_message() {
+    let host = FakeSyncHost::new();
+    let t0 = Instant::now();
+    {
+        let mut st = host.state.borrow_mut();
+        st.in_edit_session = true;
+        let _ = st.ctrl.on_toggle(1, false);
+        let _ = st.ctrl.on_rpc_result(
+            1,
+            VoiceRpcResult::View(VoiceView {
+                epoch: 2,
+                dictation: 1,
+                phase: VoicePhase::Listening,
+                text: "锁内不碰窗口".into(),
+                level: 0.5,
+                finished_id: None,
+                finished: None,
+            }),
+            FieldSnapshot::same(1),
+            false,
+            t0,
+        );
+    }
+    sync_voice_window_with(&host);
+    {
+        let st = host.state.borrow();
+        assert!(
+            st.window_calls.is_empty(),
+            "must perform ZERO window calls while inside DoEditSession: {:?}",
+            st.window_calls
+        );
+        assert_eq!(st.post_sync_count, 1);
+        assert!(st.slot.is_dirty());
+    }
+
+    // Document lock is gone -> posted VOICE_SYNC_WINDOW_MESSAGE runs sync_voice_window.
+    host.state.borrow_mut().in_edit_session = false;
+    sync_voice_window_with(&host);
+    let st = host.state.borrow();
+    let win = st.slot.as_ref().unwrap();
+    assert!(win.visible);
+    assert!(win.poll_timer_active);
+    assert_eq!(
+        win.displayed_view.as_ref().map(|v| v.text.as_str()),
+        Some("锁内不碰窗口")
+    );
+}
+
+// ── 2. Stop at EACH step of opening + connection_id increment on reconnect ───
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenStep {
+    OpenPipe,
+    VerifyServer,
+    SendHello,
+    BeforeRequest,
+}
+
+#[test]
+fn stop_at_each_step_of_opening_aborts_cleanly_and_cancels_hello_io() {
+    for step in [
+        OpenStep::OpenPipe,
+        OpenStep::VerifyServer,
+        OpenStep::SendHello,
+        OpenStep::BeforeRequest,
+    ] {
+        #[derive(Clone)]
+        struct FakePipe {
+            id: usize,
+            cancelled: Arc<(Mutex<bool>, Condvar)>,
+            cancel_calls: Arc<AtomicUsize>,
+        }
+
+        struct StepBackend {
+            pause_at: OpenStep,
+            entered: Arc<AtomicBool>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            saw_verify: Arc<AtomicBool>,
+            saw_hello: Arc<AtomicBool>,
+            saw_request: Arc<AtomicBool>,
+            closed_pipes: Arc<AtomicUsize>,
+            cancel_calls: Arc<AtomicUsize>,
+            next_id: usize,
+        }
+
+        impl StepBackend {
+            fn pause_here(&self) {
+                self.entered.store(true, Ordering::Release);
+                let (lock, cv) = &*self.release;
+                let mut g = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !*g {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                    g = ng;
+                }
+            }
+        }
+
+        impl VoicePipeBackend for StepBackend {
+            type Pipe = FakePipe;
+
+            fn open_pipe(&mut self) -> Result<Self::Pipe, VoiceRpcResult> {
+                self.next_id += 1;
+                if self.pause_at == OpenStep::OpenPipe {
+                    self.pause_here();
+                }
+                Ok(FakePipe {
+                    id: self.next_id,
+                    cancelled: Arc::new((Mutex::new(false), Condvar::new())),
+                    cancel_calls: Arc::clone(&self.cancel_calls),
+                })
+            }
+
+            fn verify_server(&mut self, _pipe: &Self::Pipe) -> Result<(), VoiceRpcResult> {
+                self.saw_verify.store(true, Ordering::Release);
+                if self.pause_at == OpenStep::VerifyServer {
+                    self.pause_here();
+                }
+                Ok(())
+            }
+
+            fn send_hello(
+                &mut self,
+                pipe: &Self::Pipe,
+                stop: &AtomicBool,
+            ) -> Result<(), VoiceRpcResult> {
+                self.saw_hello.store(true, Ordering::Release);
+                if self.pause_at == OpenStep::SendHello {
+                    // Block on the PIPE'S OWN cancel_io handle (not an external gate)
+                    // to prove `active_pipe` was registered BEFORE Hello!
+                    self.entered.store(true, Ordering::Release);
+                    let (lock, cv) = &*pipe.cancelled;
+                    let mut g = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !*g && !stop.load(Ordering::Acquire) {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                        g = ng;
+                    }
+                    return Err(VoiceRpcResult::TransientError);
+                }
+                if self.pause_at == OpenStep::BeforeRequest {
+                    self.pause_here();
+                }
+                Ok(())
+            }
+
+            fn send_request(
+                &mut self,
+                _pipe: &Self::Pipe,
+                _request: Request,
+                _stop: &AtomicBool,
+            ) -> Result<VoiceRpcResult, PipeRequestError> {
+                self.saw_request.store(true, Ordering::Release);
+                Ok(VoiceRpcResult::View(VoiceView::default()))
+            }
+
+            fn send_cancel_best_effort(&mut self, _pipe: &Self::Pipe, _stop: &AtomicBool) {}
+
+            fn cancel_io(pipe: &Self::Pipe) {
+                let _ = pipe.id;
+                pipe.cancel_calls.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*pipe.cancelled;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            fn close_pipe(&mut self, _pipe: Self::Pipe) {
+                self.closed_pipes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let saw_verify = Arc::new(AtomicBool::new(false));
+        let saw_hello = Arc::new(AtomicBool::new(false));
+        let saw_request = Arc::new(AtomicBool::new(false));
+        let closed_pipes = Arc::new(AtomicUsize::new(0));
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+
+        let transport = ManagedVoiceTransport::new(StepBackend {
+            pause_at: step,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            saw_verify: Arc::clone(&saw_verify),
+            saw_hello: Arc::clone(&saw_hello),
+            saw_request: Arc::clone(&saw_request),
+            closed_pipes: Arc::clone(&closed_pipes),
+            cancel_calls: Arc::clone(&cancel_calls),
+            next_id: 0,
+        });
+        let cancel_io = transport.cancel_handle();
+        let mailbox = Arc::new(Mutex::new(VecDeque::new()));
+        let worker = VoiceWorker::spawn(
+            Arc::new(AtomicIsize::new(0x4001)),
+            Arc::clone(&mailbox),
+            transport,
+            cancel_io,
+            |_| {},
+            (),
+        )
+        .unwrap();
+
+        worker.send_toggle();
+        assert!(
+            wait_until(Duration::from_secs(1), || entered.load(Ordering::Acquire)),
+            "worker did not reach {step:?}"
+        );
+
+        let t0 = Instant::now();
+        worker.stop();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "stop() during {step:?} blocked for {elapsed:?}"
+        );
+
+        // Release non-Hello pause gate after stop() has already been signaled.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                closed_pipes.load(Ordering::SeqCst) >= 1
+            }),
+            "pipe was not closed after stop during {step:?}"
+        );
+        assert!(
+            !saw_request.load(Ordering::Acquire),
+            "send_request must NEVER run after stop during {step:?}"
+        );
+        match step {
+            OpenStep::OpenPipe => {
+                assert!(!saw_verify.load(Ordering::Acquire));
+                assert!(!saw_hello.load(Ordering::Acquire));
+            }
+            OpenStep::VerifyServer => {
+                assert!(saw_verify.load(Ordering::Acquire));
+                assert!(!saw_hello.load(Ordering::Acquire));
+                assert!(
+                    cancel_calls.load(Ordering::SeqCst) >= 1,
+                    "active_pipe must be registered for CancelIoEx before verify/Hello"
+                );
+            }
+            OpenStep::SendHello => {
+                assert!(saw_hello.load(Ordering::Acquire));
+                assert!(
+                    cancel_calls.load(Ordering::SeqCst) >= 1,
+                    "CancelIoEx must interrupt Hello via registered active_pipe"
+                );
+            }
+            OpenStep::BeforeRequest => {
+                assert!(saw_hello.load(Ordering::Acquire));
+            }
+        }
+        assert!(mailbox.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn managed_transport_increments_connection_id_on_reconnect() {
+    struct ReconnectBackend {
+        fail_next_request: bool,
+    }
+    impl VoicePipeBackend for ReconnectBackend {
+        type Pipe = usize;
+        fn open_pipe(&mut self) -> Result<usize, VoiceRpcResult> {
+            Ok(1)
+        }
+        fn verify_server(&mut self, _pipe: &usize) -> Result<(), VoiceRpcResult> {
+            Ok(())
+        }
+        fn send_hello(&mut self, _pipe: &usize, _stop: &AtomicBool) -> Result<(), VoiceRpcResult> {
+            Ok(())
+        }
+        fn send_request(
+            &mut self,
+            _pipe: &usize,
+            _request: Request,
+            _stop: &AtomicBool,
+        ) -> Result<VoiceRpcResult, PipeRequestError> {
+            if self.fail_next_request {
+                self.fail_next_request = false;
+                Err(PipeRequestError::ClosePipe)
+            } else {
+                Ok(VoiceRpcResult::View(VoiceView::default()))
+            }
+        }
+        fn send_cancel_best_effort(&mut self, _pipe: &usize, _stop: &AtomicBool) {}
+        fn cancel_io(_pipe: &usize) {}
+        fn close_pipe(&mut self, _pipe: usize) {}
+    }
+
+    let stop = AtomicBool::new(false);
+    let mut transport = ManagedVoiceTransport::new(ReconnectBackend {
+        fail_next_request: false,
+    });
+    let (conn1, _) = transport.send(Request::VoiceToggle, &stop);
+    assert_eq!(conn1, 1);
+    let (conn1_again, _) = transport.send(Request::VoicePoll { ack: 0 }, &stop);
+    assert_eq!(conn1_again, 1);
+
+    transport.close();
+    let (conn2, _) = transport.send(Request::VoiceToggle, &stop);
+    assert_eq!(conn2, 2);
+}
+
+// ── 3. Slow server at Deactivate + cancel clears toggle + slow poll ──────────
 
 #[test]
 fn slow_server_at_deactivate_returns_under_20ms_and_interrupts_io() {
@@ -119,12 +1009,12 @@ fn slow_server_at_deactivate_returns_under_20ms_and_interrupts_io() {
     }
 
     impl VoiceTransport for BlockingTransport {
-        fn send(&mut self, _request: Request) -> (u64, VoiceRpcResult) {
+        fn send(&mut self, _request: Request, stop: &AtomicBool) -> (u64, VoiceRpcResult) {
             self.entered_send.store(true, Ordering::Release);
             let (lock, cv) = &*self.cancelled;
             let mut guard = lock.lock().unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !*guard {
+            while !*guard && !stop.load(Ordering::Acquire) {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
@@ -134,7 +1024,7 @@ fn slow_server_at_deactivate_returns_under_20ms_and_interrupts_io() {
             }
             (1, VoiceRpcResult::TransientError)
         }
-        fn cancel_if_connected(&mut self) {}
+        fn cancel_if_connected(&mut self, _stop: &AtomicBool) {}
         fn close(&mut self) {
             self.closed.store(true, Ordering::Release);
         }
@@ -189,11 +1079,8 @@ fn slow_server_at_deactivate_returns_under_20ms_and_interrupts_io() {
     assert!(wait_until(Duration::from_secs(1), || {
         closed.load(Ordering::Acquire)
     }));
-    // Stopped worker does not post a spurious TransientError into the mailbox.
     assert!(mailbox.lock().unwrap().is_empty());
 }
-
-// ── 2b. Cancel clears waiting toggle & never opens a pipe + atomic HWND ──────
 
 #[test]
 fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_results() {
@@ -204,7 +1091,7 @@ fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_res
         conn_id: u64,
     }
     impl VoiceTransport for InspectTransport {
-        fn send(&mut self, request: Request) -> (u64, VoiceRpcResult) {
+        fn send(&mut self, request: Request, _stop: &AtomicBool) -> (u64, VoiceRpcResult) {
             if !self.connected.swap(true, Ordering::AcqRel) {
                 self.opened_count.fetch_add(1, Ordering::SeqCst);
                 self.conn_id += 1;
@@ -218,11 +1105,12 @@ fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_res
                     phase: VoicePhase::Listening,
                     text: "ok".into(),
                     level: 0.2,
+                    finished_id: None,
                     finished: None,
                 }),
             )
         }
-        fn cancel_if_connected(&mut self) {
+        fn cancel_if_connected(&mut self, _stop: &AtomicBool) {
             if self.connected.swap(false, Ordering::AcqRel) {
                 self.sent.lock().unwrap().push(Request::VoiceCancel);
             }
@@ -257,22 +1145,17 @@ fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_res
     )
     .unwrap();
 
-    // Cancel while disconnected NEVER opens a connection.
     worker.send_cancel();
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(opened_count.load(Ordering::SeqCst), 0);
     assert!(sent.lock().unwrap().is_empty());
 
-    // Recreate HWND (Finding 10): worker reads the atomic HWND on every post.
     result_hwnd.store(0x2222, Ordering::Release);
     worker.send_toggle();
     assert!(wait_until(Duration::from_secs(1), || {
         !notified_hwnds.lock().unwrap().is_empty()
     }));
     assert_eq!(*notified_hwnds.lock().unwrap(), vec![0x2222]);
-
-    // While worker is blocked on a poll, a pending toggle followed by cancel must
-    // clear the waiting toggle so only cancel runs.
     worker.stop();
 
     struct GateTransport {
@@ -282,7 +1165,7 @@ fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_res
         saw_cancel: Arc<AtomicBool>,
     }
     impl VoiceTransport for GateTransport {
-        fn send(&mut self, request: Request) -> (u64, VoiceRpcResult) {
+        fn send(&mut self, request: Request, _stop: &AtomicBool) -> (u64, VoiceRpcResult) {
             match request {
                 Request::VoicePoll { .. } => {
                     self.entered_poll.store(true, Ordering::Release);
@@ -300,7 +1183,7 @@ fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_res
                 _ => (1, VoiceRpcResult::View(VoiceView::default())),
             }
         }
-        fn cancel_if_connected(&mut self) {
+        fn cancel_if_connected(&mut self, _stop: &AtomicBool) {
             self.saw_cancel.store(true, Ordering::Release);
         }
         fn close(&mut self) {}
@@ -339,11 +1222,12 @@ fn cancel_clears_waiting_toggle_never_opens_pipe_and_recreated_hwnd_receives_res
         saw_cancel.load(Ordering::Acquire)
     }));
     std::thread::sleep(Duration::from_millis(20));
-    assert!(!saw_toggle.load(Ordering::Acquire), "cancel must clear waiting toggle");
+    assert!(
+        !saw_toggle.load(Ordering::Acquire),
+        "cancel must clear waiting toggle"
+    );
     w2.stop();
 }
-
-// ── 3. Slow poll keeps the pipe open and keeps the text ──────────────────────
 
 #[test]
 fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
@@ -353,7 +1237,7 @@ fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
         closes: Arc<AtomicUsize>,
     }
     impl VoiceTransport for SlowPollTransport {
-        fn send(&mut self, request: Request) -> (u64, VoiceRpcResult) {
+        fn send(&mut self, request: Request, _stop: &AtomicBool) -> (u64, VoiceRpcResult) {
             if !self.connected {
                 self.connected = true;
                 self.conn_id += 1;
@@ -367,18 +1251,21 @@ fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
                         phase: VoicePhase::Listening,
                         text: "说".into(),
                         level: 0.3,
+                        finished_id: None,
                         finished: None,
                     }),
                 ),
                 Request::VoicePoll { ack: 0 } => {
-                    // Exceeds the old 80 ms timeout, well within the 2 s worker limit.
                     let delay = Duration::from_millis(140);
                     std::thread::sleep(delay);
                     if delay > voice_state::VOICE_REQUEST_TIMEOUT {
                         self.close();
                         return (self.conn_id, VoiceRpcResult::TransientError);
                     }
-                    (self.conn_id, VoiceRpcResult::View(finished_view(1, "慢速回答保留文本")))
+                    (
+                        self.conn_id,
+                        VoiceRpcResult::View(finished_view(1, "慢速回答保留文本")),
+                    )
                 }
                 Request::VoicePoll { ack: 1 } => {
                     (self.conn_id, VoiceRpcResult::View(VoiceView::default()))
@@ -386,7 +1273,7 @@ fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
                 _ => (self.conn_id, VoiceRpcResult::View(VoiceView::default())),
             }
         }
-        fn cancel_if_connected(&mut self) {
+        fn cancel_if_connected(&mut self, _stop: &AtomicBool) {
             self.close();
         }
         fn close(&mut self) {
@@ -425,13 +1312,12 @@ fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
     let (conn1, res1) = mailbox.lock().unwrap().pop_front().unwrap();
     let _ = ctrl.on_rpc_result(conn1, res1, field, false, t0);
 
-    // Trigger slow poll (140 ms): pipe must NOT close and finished text must arrive!
     worker.send_poll(0);
     assert!(wait_until(Duration::from_secs(1), || {
         !mailbox.lock().unwrap().is_empty()
     }));
     let (conn2, res2) = mailbox.lock().unwrap().pop_front().unwrap();
-    assert_eq!(conn2, conn1, "slow poll must stay on the same pipe connection");
+    assert_eq!(conn2, conn1);
     assert_eq!(closes.load(Ordering::SeqCst), 0);
     let actions = ctrl.on_rpc_result(conn2, res2, field, false, t0 + Duration::from_millis(150));
     assert!(actions.contains(&VoiceClientAction::CommitText {
@@ -439,11 +1325,10 @@ fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
         dictation_id: 1,
         text: "慢速回答保留文本".into(),
     }));
-
     worker.stop();
 }
 
-// ── 4 & 5. Focus moves between answer & write; password appears later ────────
+// ── 4. Commit seam: focus, password, 10 s rule, server restart, 2-text queue ─
 
 struct FakeCommitHost {
     ctrl: VoiceController,
@@ -458,6 +1343,7 @@ struct FakeCommitHost {
     queued_write: Option<(u64, u64, String)>,
     written_texts: Vec<String>,
     cancelled: usize,
+    sent_acks: Vec<u64>,
     now: Instant,
 }
 
@@ -476,6 +1362,7 @@ impl FakeCommitHost {
             queued_write: None,
             written_texts: Vec::new(),
             cancelled: 0,
+            sent_acks: Vec::new(),
             now,
         }
     }
@@ -493,6 +1380,9 @@ impl FakeCommitHost {
                     text,
                 } => {
                     execute_voice_commit_request(self, connection_id, dictation_id, text);
+                }
+                VoiceClientAction::SendPoll { ack } if ack != 0 => {
+                    self.sent_acks.push(ack);
                 }
                 _ => {}
             }
@@ -572,8 +1462,137 @@ impl VoiceCommitHost for FakeCommitHost {
     }
 
     fn on_commit_refused(&mut self, connection_id: u64, dictation_id: u64) {
-        let _ = self.ctrl.on_commit_refused(connection_id, dictation_id, self.now);
+        let actions = self.ctrl.on_commit_refused(connection_id, dictation_id, self.now);
+        self.run_actions(actions);
     }
+}
+
+#[test]
+fn two_queued_texts_first_refused_then_acked_late_delivers_both_once_in_order() {
+    let t0 = Instant::now();
+    let mut host = FakeCommitHost::new(t0);
+    let mut server_queue: VecDeque<(u64, String)> =
+        VecDeque::from([(1, "第一句".into()), (2, "第二句".into())]);
+    let poll_server = |queue: &mut VecDeque<(u64, String)>, ack: u64| -> VoiceView {
+        if ack != 0 && queue.front().is_some_and(|(id, _)| *id == ack) {
+            queue.pop_front();
+        }
+        match queue.front() {
+            Some((id, text)) => finished_view(*id, text),
+            None => VoiceView::default(),
+        }
+    };
+
+    let _ = host.ctrl.on_toggle(1, false);
+    // 1. Host initially refuses text 1 while text 2 is already waiting in server queue.
+    host.refuse_async_request = true;
+    let v1 = poll_server(&mut server_queue, 0);
+    let actions = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v1.clone()), host.field, false, t0);
+    host.run_actions(actions);
+    assert!(host.written_texts.is_empty());
+    assert!(host.ctrl.has_pending_commit());
+    assert_eq!(host.ctrl.pending_ack(), 0);
+
+    // 2. Host stops refusing -> text 1 writes and queues ack=1.
+    host.refuse_async_request = false;
+    host.now = t0 + Duration::from_secs(2);
+    let actions = host.ctrl.on_poll_tick(host.field, false, host.now);
+    host.run_actions(actions);
+    host.run_queued_edit_session();
+    assert_eq!(host.written_texts, vec!["第一句"]);
+    assert_eq!(host.ctrl.pending_ack(), 1);
+
+    // 3. Late ack: an older in-flight poll response still carries text 1!
+    // Client MUST NOT write text 1 again; it re-acks 1.
+    host.now = t0 + Duration::from_secs(2) + Duration::from_millis(80);
+    let actions = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v1), host.field, false, host.now);
+    host.run_actions(actions);
+    host.run_queued_edit_session();
+    assert_eq!(host.written_texts, vec!["第一句"]);
+    assert_eq!(host.ctrl.pending_ack(), 1);
+
+    // 4. Ack=1 reaches server -> server pops 1 and delivers oldest remaining (2).
+    let v2 = poll_server(&mut server_queue, 1);
+    assert_eq!(v2.finished_id, Some(2));
+    host.now = t0 + Duration::from_secs(2) + Duration::from_millis(160);
+    let actions = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v2), host.field, false, host.now);
+    host.run_actions(actions);
+    host.run_queued_edit_session();
+    assert_eq!(host.written_texts, vec!["第一句", "第二句"]);
+    assert_eq!(host.ctrl.pending_ack(), 2);
+
+    // 5. Ack=2 reaches server -> idle.
+    let v_done = poll_server(&mut server_queue, 2);
+    assert_eq!(v_done, VoiceView::default());
+    let _ = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v_done), host.field, false, host.now);
+    assert!(!host.ctrl.is_active());
+}
+
+#[test]
+fn two_queued_texts_first_dropped_after_10s_then_second_writes_with_fresh_window() {
+    let t0 = Instant::now();
+    let mut host = FakeCommitHost::new(t0);
+    let mut server_queue: VecDeque<(u64, String)> =
+        VecDeque::from([(1, "超时丢弃的第一句".into()), (2, "随后写入的第二句".into())]);
+    let poll_server = |queue: &mut VecDeque<(u64, String)>, ack: u64| -> VoiceView {
+        if ack != 0 && queue.front().is_some_and(|(id, _)| *id == ack) {
+            queue.pop_front();
+        }
+        match queue.front() {
+            Some((id, text)) => finished_view(*id, text),
+            None => VoiceView::default(),
+        }
+    };
+
+    let _ = host.ctrl.on_toggle(1, false);
+    host.refuse_async_request = true;
+
+    let v1 = poll_server(&mut server_queue, 0);
+    let actions = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v1.clone()), host.field, false, t0);
+    host.run_actions(actions);
+    assert!(host.ctrl.has_pending_commit());
+
+    // Keep refusing until 10 s elapses -> text 1 is dropped and ack=1 is emitted.
+    host.now = t0 + VOICE_COMMIT_TIMEOUT;
+    let actions = host.ctrl.on_poll_tick(host.field, false, host.now);
+    host.run_actions(actions);
+    assert!(host.written_texts.is_empty());
+    assert!(!host.ctrl.is_written(1, 1));
+    assert_eq!(host.ctrl.pending_ack(), 1);
+    assert!(host.sent_acks.contains(&1));
+
+    // Stale replay of text 1 must NOT re-queue it even if host stops refusing now!
+    host.refuse_async_request = false;
+    host.now += Duration::from_millis(50);
+    let actions = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v1), host.field, false, host.now);
+    host.run_actions(actions);
+    host.run_queued_edit_session();
+    assert!(host.written_texts.is_empty());
+
+    // Ack=1 reaches server -> server returns text 2 -> text 2 gets its own fresh
+    // window and writes cleanly!
+    let v2 = poll_server(&mut server_queue, 1);
+    assert_eq!(v2.finished_id, Some(2));
+    host.now += Duration::from_millis(50);
+    let actions = host
+        .ctrl
+        .on_rpc_result(1, VoiceRpcResult::View(v2), host.field, false, host.now);
+    host.run_actions(actions);
+    host.run_queued_edit_session();
+    assert_eq!(host.written_texts, vec!["随后写入的第二句"]);
+    assert_eq!(host.ctrl.pending_ack(), 2);
 }
 
 #[test]
@@ -582,7 +1601,6 @@ fn focus_moves_between_answer_and_write_drops_text_without_writing() {
     let mut host = FakeCommitHost::new(t0);
     let _ = host.ctrl.on_toggle(1, false);
 
-    // Case A: focus moves BEFORE the RPC answer is processed.
     host.field.context = FieldMatch::Different;
     let actions = host.ctrl.on_rpc_result(
         1,
@@ -596,8 +1614,6 @@ fn focus_moves_between_answer_and_write_drops_text_without_writing() {
     assert!(host.queued_write.is_none());
     assert!(!host.ctrl.is_active());
 
-    // Case B: focus is valid when answer arrives & edit session is queued,
-    // then focus moves BEFORE DoEditSession executes.
     host.field = FieldSnapshot::same(2);
     let _ = host.ctrl.on_toggle(2, false);
     let actions = host.ctrl.on_rpc_result(
@@ -622,14 +1638,12 @@ fn password_appearing_later_cancels_before_write_and_inside_edit_session() {
     let t0 = Instant::now();
     let mut host = FakeCommitHost::new(t0);
 
-    // Case A: password appears dynamically at poll time (native ES_PASSWORD / EM_GETPASSWORDCHAR).
     let _ = host.ctrl.on_toggle(1, false);
     host.field.blocked_or_password = true;
     let actions = host.ctrl.on_poll_tick(host.field, false, t0);
     assert!(actions.contains(&VoiceClientAction::SendCancel));
     assert!(!host.ctrl.is_active());
 
-    // Case B: password scope appears on the SAME context right before DoEditSession runs.
     host.field = FieldSnapshot::same(2);
     let _ = host.ctrl.on_toggle(2, false);
     let actions = host.ctrl.on_rpc_result(
@@ -649,8 +1663,6 @@ fn password_appearing_later_cancels_before_write_and_inside_edit_session() {
     assert!(!host.ctrl.is_active());
 }
 
-// ── 6. Refusal at the 10 s open-composition rule (Amendment 1 rule 1) ────────
-
 #[test]
 fn refusal_at_10s_open_composition_rule_preserves_composition_and_retries_voice_10s() {
     let t0 = Instant::now();
@@ -658,7 +1670,6 @@ fn refusal_at_10s_open_composition_rule_preserves_composition_and_retries_voice_
     host.composing = true;
     let _ = host.ctrl.on_toggle(1, false);
 
-    // Finished text arrives while composition is open.
     let actions = host.ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(finished_view(5, "等待的语音")),
@@ -670,7 +1681,6 @@ fn refusal_at_10s_open_composition_rule_preserves_composition_and_retries_voice_
     assert_eq!(host.composition_committed, 0);
     assert!(host.written_texts.is_empty());
 
-    // At +10 s, Step 1a commits the COMPOSITION alone without touching voice text.
     host.now = t0 + VOICE_COMMIT_TIMEOUT;
     let actions = host.ctrl.on_poll_tick(host.field, true, host.now);
     assert!(actions.contains(&VoiceClientAction::CommitOpenComposition));
@@ -681,17 +1691,14 @@ fn refusal_at_10s_open_composition_rule_preserves_composition_and_retries_voice_
     assert_eq!(host.composition_committed, 1);
     assert!(!host.composing);
 
-    // Step 1b: composition has ended, FIRST try to write voice text is REFUSED by host!
     host.refuse_async_request = true;
     let t_first_write = host.now + Duration::from_millis(100);
     host.now = t_first_write;
     let actions = host.ctrl.on_composition_ended(host.field, host.now);
     host.run_actions(actions);
-    // Voice text must NOT be dropped on first refusal (fresh 10 s window started at t_first_write).
     assert!(host.ctrl.has_pending_commit());
     assert_eq!(host.ctrl.pending_ack(), 0);
 
-    // 5 seconds into Step 1b, host stops refusing -> voice text writes cleanly!
     host.refuse_async_request = false;
     host.now = t_first_write + Duration::from_secs(5);
     let actions = host.ctrl.on_poll_tick(host.field, false, host.now);
@@ -702,14 +1709,11 @@ fn refusal_at_10s_open_composition_rule_preserves_composition_and_retries_voice_
     assert!(host.ctrl.is_written(1, 5));
 }
 
-// ── 7. Server restart with dictation ids restarting from 1 ───────────────────
-
 #[test]
 fn server_restart_with_ids_from_1_writes_new_dictation_while_same_conn_dedups() {
     let t0 = Instant::now();
     let mut host = FakeCommitHost::new(t0);
 
-    // Connection 1 delivers dictation id = 1 and writes it.
     let _ = host.ctrl.on_toggle(1, false);
     let actions = host.ctrl.on_rpc_result(
         1,
@@ -723,7 +1727,6 @@ fn server_restart_with_ids_from_1_writes_new_dictation_while_same_conn_dedups() 
     assert_eq!(host.written_texts, vec!["第一次听写"]);
     assert!(host.ctrl.is_written(1, 1));
 
-    // Duplicate delivery on the SAME connection 1 is NOT written again.
     let dup_actions = host.ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(finished_view(1, "第一次听写")),
@@ -736,7 +1739,6 @@ fn server_restart_with_ids_from_1_writes_new_dictation_while_same_conn_dedups() 
     host.run_queued_edit_session();
     assert_eq!(host.written_texts, vec!["第一次听写"]);
 
-    // Idle completes connection 1.
     let _ = host.ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(VoiceView::default()),
@@ -745,8 +1747,6 @@ fn server_restart_with_ids_from_1_writes_new_dictation_while_same_conn_dedups() 
         t0 + Duration::from_millis(160),
     );
 
-    // Server restarts (even with the same or unknown PID!) -> worker opens
-    // connection 2 and server starts dictation ids from 1 again.
     let _ = host.ctrl.on_toggle(1, false);
     let actions = host.ctrl.on_rpc_result(
         2,

@@ -22,8 +22,98 @@ fn view(
         phase,
         text: text.to_owned(),
         level: 0.4,
+        finished_id: finished.map(|_| dictation),
         finished: finished.map(str::to_owned),
     }
+}
+
+#[test]
+fn esc_is_swallowed_during_slow_helper_startup_while_phase_is_still_hidden() {
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
+
+    let _ = ctrl.on_toggle(1, false);
+    assert!(ctrl.should_swallow_esc(false));
+
+    // Slow helper: VoiceToggle returns Hidden with nonzero present dictation.
+    let _ = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 1,
+            dictation: 1,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: None,
+            finished: None,
+        }),
+        field,
+        false,
+        t0,
+    );
+    assert!(
+        ctrl.should_swallow_esc(false),
+        "Esc must still be swallowed between shortcut and first Listening"
+    );
+    assert!(!ctrl.should_swallow_esc(true));
+}
+
+#[test]
+fn queued_finished_text_is_never_replaced_while_first_waits_or_is_dropped() {
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
+    let _ = ctrl.on_toggle(1, false);
+
+    // First finished text arrives and is dispatched (in_flight = true).
+    let actions = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 2,
+            phase: VoicePhase::Listening,
+            text: "第二句".into(),
+            level: 0.2,
+            finished_id: Some(1),
+            finished: Some("第一句".into()),
+        }),
+        field,
+        false,
+        t0,
+    );
+    assert!(actions.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
+        dictation_id: 1,
+        text: "第一句".into(),
+    }));
+
+    // Even if a view carries finished_id = 2 while 1 is still waiting/refused,
+    // client must NEVER replace 1 before 1 is written or given up!
+    let _ = ctrl.on_commit_refused(1, 1, t0 + Duration::from_millis(100));
+    let next = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 3,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(2),
+            finished: Some("第二句".into()),
+        }),
+        field,
+        false,
+        t0 + Duration::from_millis(200),
+    );
+    assert!(
+        next.contains(&VoiceClientAction::CommitText {
+            connection_id: 1,
+            dictation_id: 1,
+            text: "第一句".into(),
+        }),
+        "pending commit 1 must not be replaced by 2: {next:?}"
+    );
 }
 
 #[test]
@@ -36,20 +126,17 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
     assert!(!ctrl.should_swallow_esc(false));
 
     let actions = ctrl.on_toggle(1, false);
-    assert_eq!(
-        actions,
-        vec![VoiceClientAction::SendToggle, VoiceClientAction::StartPollTimer]
-    );
+    assert_eq!(actions, vec![VoiceClientAction::SendToggle]);
+    assert!(ctrl.wants_poll_timer());
     assert!(ctrl.should_swallow_esc(false));
 
-    let actions = ctrl.on_rpc_result(
+    let _actions = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "你好", None)),
         field,
         false,
         t0,
     );
-    assert!(actions.contains(&VoiceClientAction::UpdateBar));
     assert_eq!(ctrl.visible_view(false).unwrap().text, "你好");
     assert_eq!(ctrl.pending_ack(), 0);
 
@@ -101,7 +188,7 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
         .any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
     assert!(replay.contains(&VoiceClientAction::SendPoll { ack: 1 }));
 
-    // Server confirms ack (idle view) -> timer stops cleanly.
+    // Server confirms ack (idle view) -> controller becomes idle and no longer wants poll timer.
     let done = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(VoiceView::default()),
@@ -109,7 +196,8 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
         false,
         t0 + Duration::from_millis(440),
     );
-    assert!(done.contains(&VoiceClientAction::StopPollTimer));
+    assert!(done.contains(&VoiceClientAction::CloseIdle));
+    assert!(!ctrl.wants_poll_timer());
     assert!(!ctrl.is_active());
 }
 
@@ -223,7 +311,7 @@ fn focus_or_window_change_cancels_on_poll_and_on_rpc_result_and_unknown_waits_30
         t0 + Duration::from_millis(100) + VOICE_FIELD_UNKNOWN_TIMEOUT,
     );
     assert!(actions.contains(&VoiceClientAction::SendCancel));
-    assert!(actions.contains(&VoiceClientAction::StopPollTimer));
+    assert!(!ctrl.wants_poll_timer());
     assert!(!ctrl.is_active());
 
     // Focus moving BEFORE an RPC result arrives cancels immediately without committing.
@@ -320,9 +408,122 @@ fn old_server_unsupported_disables_voice_silently_without_bar_or_error() {
     let t0 = Instant::now();
     let _ = ctrl.on_toggle(1, false);
     let actions = ctrl.on_rpc_result(1, VoiceRpcResult::Unsupported, FieldSnapshot::same(1), false, t0);
-    assert!(actions.contains(&VoiceClientAction::StopPollTimer));
+    assert!(actions.contains(&VoiceClientAction::CloseIdle));
     assert!(actions.contains(&VoiceClientAction::DisableVoiceForSession));
+    assert!(!ctrl.wants_poll_timer());
     assert!(ctrl.is_unsupported());
     assert!(ctrl.visible_view(false).is_none());
     assert!(ctrl.on_toggle(1, false).is_empty());
+}
+
+#[test]
+fn dropped_first_text_is_not_requeued_on_late_replay_and_second_text_proceeds() {
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
+    let _ = ctrl.on_toggle(1, false);
+
+    // Text 1 arrives and is refused for 10 s -> dropped and acked.
+    let actions = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(1),
+            finished: Some("第一句".into()),
+        }),
+        field,
+        false,
+        t0,
+    );
+    assert!(actions.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
+        dictation_id: 1,
+        text: "第一句".into(),
+    }));
+    let dropped = ctrl.on_commit_refused(1, 1, t0 + VOICE_COMMIT_TIMEOUT);
+    assert_eq!(dropped, vec![VoiceClientAction::SendPoll { ack: 1 }]);
+    assert!(!ctrl.is_written(1, 1));
+    assert!(!ctrl.has_pending_commit());
+
+    // A stale in-flight poll response still carrying text 1 MUST NOT re-queue it;
+    // it only re-sends ack=1.
+    let replay = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(1),
+            finished: Some("第一句".into()),
+        }),
+        field,
+        false,
+        t0 + VOICE_COMMIT_TIMEOUT + Duration::from_millis(50),
+    );
+    assert!(!replay
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
+    assert!(replay.contains(&VoiceClientAction::SendPoll { ack: 1 }));
+
+    // Server processes ack=1 and returns text 2 -> client takes text 2 and commits it!
+    let next = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 3,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(2),
+            finished: Some("第二句".into()),
+        }),
+        field,
+        false,
+        t0 + VOICE_COMMIT_TIMEOUT + Duration::from_millis(100),
+    );
+    assert!(next.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
+        dictation_id: 2,
+        text: "第二句".into(),
+    }));
+}
+
+#[test]
+fn toggle_in_different_field_cancels_previous_waiting_text_before_starting_new() {
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+    let field1 = FieldSnapshot::same(1);
+    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(1),
+            finished: Some("字段一文本".into()),
+        }),
+        field1,
+        false,
+        t0,
+    );
+    assert!(ctrl.has_pending_commit());
+
+    // User toggles in field 2 (generation 2): field 1's waiting text must be
+    // canceled first, then a fresh dictation starts for field 2.
+    let actions = ctrl.on_toggle(2, false);
+    assert_eq!(
+        actions,
+        vec![VoiceClientAction::SendCancel, VoiceClientAction::SendToggle]
+    );
+    assert!(!ctrl.has_pending_commit());
+    assert!(ctrl.should_swallow_esc(false));
 }

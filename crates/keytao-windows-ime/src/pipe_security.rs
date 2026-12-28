@@ -258,3 +258,27 @@ fn token_identity(token: HANDLE, pid: u32) -> Result<Identity, String> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_integrity_level_reads_own_process_token_and_fails_closed_on_invalid_handle() {
+        // Invalid handle must return None (catches hard-coded Medium fallbacks).
+        assert_eq!(unsafe { token_integrity_level(HANDLE::default()) }, None);
+
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .expect("open current process token");
+        let token = OwnedHandle(token);
+        let level = unsafe { token_integrity_level(token.0) }
+            .expect("current process token must report a mandatory integrity RID");
+        assert!(
+            level >= 0x2000 && (level & 0x0FFF) == 0,
+            "unexpected current process integrity RID: {level:#x}"
+        );
+        let ident = current_identity().expect("current_identity");
+        assert_eq!(ident.integrity_level, Some(level));
+    }
+}
