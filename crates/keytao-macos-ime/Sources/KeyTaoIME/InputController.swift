@@ -1899,9 +1899,10 @@ final class KeyTaoInputController: IMKInputController {
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "KeyTao")
         menu.autoenablesItems = false
+        let aiShortcuts = KeyTaoAiShortcutsStore.shared.current
 
         let assistant = NSMenuItem(
-            title: "AI 润色与翻译 (⌃⌥A)",
+            title: aiShortcuts.menuTitle(base: "AI 润色与翻译", binding: aiShortcuts.assistant),
             action: #selector(openAiAssistant(_:)),
             keyEquivalent: ""
         )
@@ -1910,7 +1911,7 @@ final class KeyTaoInputController: IMKInputController {
         menu.addItem(assistant)
 
         let liveTranslate = NSMenuItem(
-            title: "边输边译 (⌃⌥T)",
+            title: aiShortcuts.menuTitle(base: "边输边译", binding: aiShortcuts.liveTranslate),
             action: #selector(toggleLiveTranslate(_:)),
             keyEquivalent: ""
         )
@@ -1920,7 +1921,7 @@ final class KeyTaoInputController: IMKInputController {
         menu.addItem(liveTranslate)
 
         let livePolish = NSMenuItem(
-            title: "边输边润色 (⌃⌥P)",
+            title: aiShortcuts.menuTitle(base: "边输边润色", binding: aiShortcuts.livePolish),
             action: #selector(toggleLivePolish(_:)),
             keyEquivalent: ""
         )
