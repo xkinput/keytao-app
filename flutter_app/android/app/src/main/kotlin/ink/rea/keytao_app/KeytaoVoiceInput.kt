@@ -173,8 +173,9 @@ internal class KeytaoVoiceInput {
             hasComposition: Boolean,
             hasConfiguredAction: Boolean,
             permanentlyDenied: Boolean,
+            searchActive: Boolean = false,
         ): Boolean {
-            return recognitionAvailable && privacyAllowed && !hasComposition &&
+            return !searchActive && recognitionAvailable && privacyAllowed && !hasComposition &&
                 !hasConfiguredAction && !permanentlyDenied
         }
     }
