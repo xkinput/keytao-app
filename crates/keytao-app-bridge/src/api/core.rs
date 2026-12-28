@@ -3091,14 +3091,34 @@ pub async fn windows_prepare_search_schemas() -> Result<(), String> {
     Err("Windows IME is only available on Windows".into())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_unrecognized_keytao_uri(arg: &str) -> bool {
+    let trimmed = arg.trim_start();
+    if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("keytao://") {
+        return false;
+    }
+    !matches!(arg, "keytao://ime/open" | "keytao://ime/redeploy")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn filter_windows_app_args(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|arg| !is_unrecognized_keytao_uri(arg))
+        .collect()
+}
+
 /// Forward initial and single-instance arguments after init_core. Core retains
 /// redeploy requests until acknowledged; the event wakes the Dart UI for open
 /// and redeploy URLs. The native shell remains responsible for window focus.
 pub fn handle_app_args(args: Vec<String>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        let filtered = filter_windows_app_args(args);
+        if filtered.is_empty() {
+            return Ok(());
+        }
         let state = runtime::state()?;
-        state.host.actions.receive_args(args);
+        state.host.actions.receive_args(filtered);
         state.core.emit(CoreEvent::WindowsImeAction(()));
         Ok(())
     }
@@ -3376,6 +3396,38 @@ mod tests {
                 "changing {field} must require a process restart"
             );
         }
+    }
+
+    #[test]
+    fn filter_windows_app_args_drops_empty_and_unknown_keytao_uris_only() {
+        assert!(filter_windows_app_args(vec![]).is_empty());
+        assert!(filter_windows_app_args(vec![
+            "keytao://ime/voice/../x".into(),
+            "keytao://ime/voice/".into(),
+            "KEYTAO://ime/unknown".into(),
+            "keytao://other/open".into(),
+            " keytao://ime/open".into(),
+            "keytao://ime/redeploy?x=1".into(),
+        ])
+        .is_empty());
+        assert_eq!(
+            filter_windows_app_args(vec![
+                "keytao://ime/voice/../x".into(),
+                "keytao://ime/open".into(),
+            ]),
+            vec!["keytao://ime/open".to_string()]
+        );
+        assert_eq!(
+            filter_windows_app_args(vec![
+                "keytao-app.exe".into(),
+                "keytao://ime/bad".into(),
+                "keytao://ime/redeploy".into(),
+            ]),
+            vec![
+                "keytao-app.exe".to_string(),
+                "keytao://ime/redeploy".to_string(),
+            ]
+        );
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
