@@ -17,12 +17,13 @@ import 'package:keytao/src/rust/api/core.dart'
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'screenshots/shots.dart' show loadShotFonts;
+import 'screenshots/shots.dart' show ShotController, loadShotFonts;
 import 'skin_fixture.dart';
 
 Future<SkinController> _openSkin(
@@ -1241,10 +1242,26 @@ void main() {
   );
 
   final shotsOut = Platform.environment['ADJUST_SHOTS_DIR'];
+  Map<String, Map<String, dynamic>>? realCoreShots;
   setUpAll(() async {
     if (shotsOut != null && shotsOut.isNotEmpty) {
       await loadShotFonts();
       Directory(shotsOut).createSync(recursive: true);
+      final jsonPath =
+          Platform.environment['REAL_CORE_ADJUST_JSON'] ??
+          '$shotsOut/adjust-shots.json';
+      final file = File(jsonPath);
+      if (!file.existsSync()) {
+        throw StateError(
+          'Missing real-core fixture JSON at $jsonPath. Run: '
+          'REAL_CORE_ADJUST_OUT=$shotsOut cargo test -p keytao-theme -- --ignored export_real_core_adjustment_fixtures',
+        );
+      }
+      final raw = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      realCoreShots = {
+        for (final entry in raw.entries)
+          entry.key: Map<String, dynamic>.from(entry.value as Map),
+      };
     }
   });
   for (final (tag, platform, size) in const [
@@ -1283,7 +1300,9 @@ void main() {
             tester.platformDispatcher.clearPlatformBrightnessTestValue,
           );
 
-          final core = SkinCore()..current = 'keytao.blank';
+          final core = SkinCore()
+            ..current = 'keytao.blank'
+            ..realCoreFixtures = realCoreShots;
           RustLib.initMock(api: core);
           addTearDown(RustLib.dispose);
           final app = SkinController(platform, core, userRoot: tmpRoot.path)
@@ -1432,6 +1451,263 @@ void main() {
         },
       );
     }
+  }
+
+  if (shotsOut != null && shotsOut.isNotEmpty) {
+    testWidgets(
+      'render real-core-sheet.png across all 13 built-in themes with Chinese fonts',
+      (tester) async {
+        final sheetPath =
+            Platform.environment['REAL_CORE_SHEET_JSON'] ??
+            '$shotsOut/real-core-sheet.json';
+        final sheetFile = File(sheetPath);
+        expect(
+          sheetFile.existsSync(),
+          isTrue,
+          reason: 'Missing $sheetPath from export_real_core_adjustment_fixtures',
+        );
+        final rows = (jsonDecode(sheetFile.readAsStringSync()) as List)
+            .cast<Map<String, dynamic>>();
+        expect(rows.length, 13);
+
+        final tmpRoot = Directory.systemTemp.createTempSync('keytao-sheet-');
+        addTearDown(() => tmpRoot.deleteSync(recursive: true));
+        final bgSource = Directory('../crates/keytao-theme/backgrounds');
+        if (bgSource.existsSync()) {
+          Link('${tmpRoot.path}/theme-backgrounds')
+              .createSync(bgSource.absolute.path);
+        }
+
+        debugDisableShadows = false;
+        addTearDown(() => debugDisableShadows = true);
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(1800, 3840);
+        addTearDown(tester.view.reset);
+
+        const sampleCandidates = [
+          (text: '之', comment: 'zh'),
+          (text: '只', comment: 'zhi'),
+          (text: '知', comment: 'zhi'),
+          (text: '直', comment: 'zhi'),
+        ];
+        final shotSettings = ShotController(BridgePlatform.ios);
+        addTearDown(shotSettings.dispose);
+        const columns = [
+          ('Light + bg #EAF0F6', '#EAF0F6', 'light'),
+          ('Dark + bg #EAF0F6', '#EAF0F6', 'dark'),
+          ('Light + bg #1E2433', '#1E2433', 'light'),
+          ('Dark + bg #1E2433', '#1E2433', 'dark'),
+        ];
+
+        final boundaryKey = GlobalKey();
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: DefaultTextStyle(
+              style: const TextStyle(
+                fontFamily: 'PingFang SC',
+                fontSize: 13,
+                color: Color(0xFF14161A),
+              ),
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: ColoredBox(
+                  color: const Color(0xFFF6F7F9),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          height: 36,
+                          child: Row(
+                            children: [
+                              const SizedBox(
+                                width: 156,
+                                child: Text(
+                                  'Real Rust Core (13 themes)',
+                                  style: TextStyle(
+                                    fontFamily: 'PingFang SC',
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              for (final (title, _, _) in columns)
+                                Expanded(
+                                  child: Center(
+                                    child: Text(
+                                      title,
+                                      style: const TextStyle(
+                                        fontFamily: 'PingFang SC',
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        for (final row in rows)
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                children: [
+                                  SizedBox(
+                                    width: 156,
+                                    child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          row['name'] as String,
+                                          style: const TextStyle(
+                                            fontFamily: 'PingFang SC',
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          row['id'] as String,
+                                          style: const TextStyle(
+                                            fontFamily: 'PingFang SC',
+                                            fontSize: 11,
+                                            color: Color(0xFF606875),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  for (final (_, bgHex, scheme) in columns)
+                                    Expanded(
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                        ),
+                                        child: Builder(
+                                          builder: (_) {
+                                            final theme =
+                                                Map<String, dynamic>.from(
+                                              ((row['cells'] as Map)[bgHex]
+                                                  as Map)[scheme] as Map,
+                                            );
+                                            final dark = scheme == 'dark';
+                                            return DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                color: dark
+                                                    ? const Color(0xFF14161A)
+                                                    : const Color(0xFFE7EBF0),
+                                                borderRadius:
+                                                    BorderRadius.circular(10),
+                                              ),
+                                              child: ClipRRect(
+                                                borderRadius:
+                                                    BorderRadius.circular(10),
+                                                child: Padding(
+                                                  padding:
+                                                      const EdgeInsets.all(6),
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .stretch,
+                                                    children: [
+                                                      SizedBox(
+                                                        height: 54,
+                                                        child: FittedBox(
+                                                          fit: BoxFit.scaleDown,
+                                                          alignment: Alignment
+                                                              .centerLeft,
+                                                          child:
+                                                              CandidatePanelPreview(
+                                                            theme: theme,
+                                                            userRoot:
+                                                                tmpRoot.path,
+                                                            orientation:
+                                                                PanelOrientationDto
+                                                                    .horizontal,
+                                                            showPreedit: true,
+                                                            preedit: 'zhe',
+                                                            candidateCount: 4,
+                                                            candidates:
+                                                                sampleCandidates,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      const SizedBox(height: 4),
+                                                      Expanded(
+                                                        child:
+                                                            CandidatePanelPreview(
+                                                          theme: theme,
+                                                          userRoot:
+                                                              tmpRoot.path,
+                                                          showPreedit: false,
+                                                          keyboard: true,
+                                                          showKeyboardCandidates:
+                                                              true,
+                                                          keyboardSchemeName:
+                                                              '键道6',
+                                                          keyboardLayoutJsonOverride:
+                                                              shotSettings
+                                                                  .androidSettings
+                                                                  ?.keyboardLayoutJson,
+                                                          keyboardSettings:
+                                                              shotSettings
+                                                                  .androidSettings,
+                                                          candidateCount: 4,
+                                                          candidates:
+                                                              sampleCandidates,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        if (bgSource.existsSync()) {
+          await tester.runAsync(() async {
+            final context = tester.element(find.byKey(boundaryKey));
+            for (final id in themeBackgroundPresets.keys) {
+              final image = themeBackgroundImage(tmpRoot.path, id)!;
+              await precacheImage(image, context);
+            }
+          });
+        }
+        await tester.pumpAndSettle();
+        await tester.runAsync(() async {
+          final boundary =
+              boundaryKey.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary;
+          final image = await boundary.toImage();
+          final png = (await image.toByteData(
+            format: ui.ImageByteFormat.png,
+          ))!.buffer.asUint8List();
+          image.dispose();
+          await File('$shotsOut/real-core-sheet.png').writeAsBytes(png);
+        });
+      },
+    );
   }
 }
 

@@ -68,6 +68,29 @@ class SkinCore extends ShotCore {
   /// Per-theme quick adjustment records (`default` when unchosen).
   final adjustments = <String, ThemeAdjustmentsDto>{};
 
+  /// Optional map of real Rust-core `adjusted()` + `resolve_theme_source()`
+  /// fixtures keyed by [adjustmentFixtureKey]. When set (required for
+  /// `ADJUST_SHOTS_DIR` screenshots), the Dart imitation in [adjustedSource]
+  /// is bypassed and missing entries throw instead of falling back.
+  Map<String, Map<String, dynamic>>? realCoreFixtures;
+
+  static String adjustmentFixtureKey(String id, ThemeAdjustmentsDto record) {
+    final map = <String, Object?>{
+      if (record.accentColor != null) 'accentColor': record.accentColor,
+      if (record.backgroundColor != null)
+        'backgroundColor': record.backgroundColor,
+      if (record.cornerRadius != null)
+        'cornerRadius': record.cornerRadius!.toDouble(),
+      if (record.fontFamily != null) 'fontFamily': record.fontFamily,
+      if (record.fontSize != null) 'fontSize': record.fontSize!.toDouble(),
+      if (record.fontWeight != null) 'fontWeight': record.fontWeight,
+      'id': id,
+      if (record.orientation != null) 'orientation': record.orientation,
+    };
+    final keys = map.keys.toList()..sort();
+    return jsonEncode({for (final k in keys) k: map[k]});
+  }
+
   String get activeAdjustmentKey => unchosen ? 'default' : current;
 
   ThemeAdjustmentsDto adjustmentFor(String key) =>
@@ -82,6 +105,17 @@ class SkinCore extends ShotCore {
     SkinTheme base,
     ThemeAdjustmentsDto record,
   ) {
+    if (_isEmptyAdjustment(record)) return _copy(base.source);
+    if (realCoreFixtures case final fixtures?) {
+      final key = adjustmentFixtureKey(base.id, record);
+      final entry = fixtures[key];
+      if (entry == null) {
+        throw StateError(
+          'Missing real-core adjusted fixture for $key (imitation disabled)',
+        );
+      }
+      return _copy(entry['source'] as Map<String, dynamic>);
+    }
     final source = _copy(base.source);
     if (record.accentColor case final String accent) {
       for (final look in const ['base', 'light', 'dark']) {
@@ -120,6 +154,26 @@ class SkinCore extends ShotCore {
       }
     }
     return source;
+  }
+
+  Map<String, dynamic> resolveFor(
+    SkinTheme base,
+    ThemeAdjustmentsDto record,
+    bool dark,
+  ) {
+    if (realCoreFixtures case final fixtures?) {
+      final key = adjustmentFixtureKey(base.id, record);
+      final entry = fixtures[key];
+      if (entry != null) {
+        return _copy(entry[dark ? 'dark' : 'light'] as Map<String, dynamic>);
+      }
+      if (!_isEmptyAdjustment(record)) {
+        throw StateError(
+          'Missing real-core resolved fixture for $key (imitation disabled)',
+        );
+      }
+    }
+    return resolve(adjustedSource(base, record), dark);
   }
 
   Map<String, dynamic> drawnSourceFor(SkinTheme base) =>
@@ -348,8 +402,20 @@ class SkinCore extends ShotCore {
               builtIn: theme.builtIn,
               category: _category(theme),
               current: theme.id == current,
-              light: _colors(resolve(drawnSourceFor(theme), false)),
-              dark: _colors(resolve(drawnSourceFor(theme), true)),
+              light: _colors(
+                resolveFor(
+                  theme,
+                  adjustmentFor(_adjustmentKeyForId(theme.id)),
+                  false,
+                ),
+              ),
+              dark: _colors(
+                resolveFor(
+                  theme,
+                  adjustmentFor(_adjustmentKeyForId(theme.id)),
+                  true,
+                ),
+              ),
             ),
         ]);
       case #crateApiCoreExportTheme:
@@ -565,8 +631,7 @@ class SkinCore extends ShotCore {
   ImeUiSettingsDto currentUiSettings() {
     final now = settings!;
     final rec = activeAdjustment;
-    final drawn = drawnSourceFor(theme);
-    final resolved = resolve(drawn, false);
+    final resolved = resolveFor(theme, rec, false);
     final accent = switch (resolved['ui']['accentColor']) {
       null => now.accentColor,
       final value => _hex(value).substring(0, 7).toUpperCase(),
@@ -609,8 +674,12 @@ class SkinCore extends ShotCore {
     return {
       // A copy, as from the core.
       'source': source,
-      'resolvedLight': resolve(source, false),
-      'resolvedDark': resolve(source, true),
+      'resolvedLight': _handEdited != null
+          ? resolve(source, false)
+          : resolveFor(theme, rec, false),
+      'resolvedDark': _handEdited != null
+          ? resolve(source, true)
+          : resolveFor(theme, rec, true),
       'colorScheme': 'auto',
       'changedControls': {
         'accent': rec.accentColor != null,
@@ -1123,14 +1192,19 @@ class SkinController extends ShotController {
         colorScheme == UiColorSchemeDto.dark ||
         colorScheme == UiColorSchemeDto.auto && systemDark;
     final rec = core.activeAdjustment;
-    final savedLook = core.resolve(core.drawnSourceFor(core.theme), dark);
+    final savedLook = core.resolveFor(core.theme, rec, dark);
     final savedAccent = switch (savedLook['ui']['accentColor']) {
       final Map value when value['red'] is int =>
         SkinCore._hex(value).substring(0, 7).toUpperCase(),
       _ => uiSettings?.accentColor ?? '',
     };
+    final savedFontSize = (savedLook['font']['size'] as num?)?.toDouble();
+    final uiAccent = (uiSettings?.accentColor ?? '').toUpperCase();
+    final uiFontSize = uiSettings?.fontSize;
     final previewRecord = ThemeAdjustmentsDto(
-      accentColor: accentColor.toUpperCase() != savedAccent
+      accentColor:
+          accentColor.toUpperCase() != savedAccent &&
+              accentColor.toUpperCase() != uiAccent
           ? accentColor.toUpperCase()
           : rec.accentColor,
       backgroundColor: backgroundColor.isEmpty
@@ -1139,9 +1213,19 @@ class SkinController extends ShotController {
       cornerRadius: cornerRadius,
       fontFamily: rec.fontFamily,
       fontWeight: rec.fontWeight,
-      fontSize: fontSize,
+      fontSize:
+          (savedFontSize != null &&
+              (fontSize - savedFontSize).abs() > 1e-6 &&
+              (uiFontSize == null || (fontSize - uiFontSize).abs() > 1e-6))
+          ? fontSize
+          : rec.fontSize,
       orientation: rec.orientation,
     );
+    if (core.realCoreFixtures != null) {
+      final look = core.resolveFor(core.theme, previewRecord, dark);
+      if (!isMobile) look['font']['effectiveFamily'] ??= 'packages/forui/Inter';
+      return look;
+    }
     final look = core.resolve(
       core.adjustedSource(core.theme, previewRecord),
       dark,

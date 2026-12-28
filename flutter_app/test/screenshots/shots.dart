@@ -768,6 +768,8 @@ Future<void> loadShotFonts() async {
     'Yuanti SC',
     'Hiragino Sans GB',
     'LXGW WenKai',
+    'Noto Sans SC',
+    'Noto Serif SC',
     'Noto Sans CJK SC',
     'Noto Serif CJK SC',
     'Microsoft YaHei',

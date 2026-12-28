@@ -7956,4 +7956,132 @@ pub(crate) mod tests {
             "lock timeout returned too early: {elapsed:?}"
         );
     }
+
+    #[test]
+    #[ignore = "exports real-core adjusted JSON fixtures for Flutter ADJUST_SHOTS_DIR screenshots"]
+    fn export_real_core_adjustment_fixtures() {
+        let out_dir = PathBuf::from(
+            std::env::var("REAL_CORE_ADJUST_OUT")
+                .expect("set REAL_CORE_ADJUST_OUT to target directory"),
+        );
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let dir = TempDir::new();
+        let path = dir.theme();
+        set_system_palette(&path, Some(SDK_PALETTE)).unwrap();
+
+        fn canonical_key(id: &str, rec: &ThemeAdjustments) -> String {
+            let mut obj = Map::new();
+            obj.insert("id".into(), json!(id));
+            if let Some(v) = &rec.accent_color {
+                obj.insert("accentColor".into(), json!(v));
+            }
+            if let Some(v) = &rec.background_color {
+                obj.insert("backgroundColor".into(), json!(v));
+            }
+            if let Some(v) = rec.corner_radius {
+                obj.insert("cornerRadius".into(), json!(f64::from(v)));
+            }
+            if let Some(v) = &rec.font_family {
+                obj.insert("fontFamily".into(), json!(v));
+            }
+            if let Some(v) = rec.font_weight {
+                obj.insert("fontWeight".into(), serde_json::to_value(v).unwrap());
+            }
+            if let Some(v) = rec.font_size {
+                obj.insert("fontSize".into(), json!(f64::from(v)));
+            }
+            if let Some(v) = rec.orientation {
+                obj.insert("orientation".into(), serde_json::to_value(v).unwrap());
+            }
+            // BTreeMap via serde_json::Map (keys sorted by insertion in default feature? Use BTreeMap!)
+            let sorted: BTreeMap<String, Value> = obj.into_iter().collect();
+            serde_json::to_string(&sorted).unwrap()
+        }
+
+        // 1. adjust-shots.json: keytao.blank untouched + all prefix/suffix records for both
+        //    dark (#1D2230) and light (#EDF1F6) screenshot runs.
+        let blank = read_source(&path, BLANK_THEME_ID).unwrap();
+        let mut shot_entries = BTreeMap::new();
+        let mut push_entry = |source: &ThemeSource, rec: &ThemeAdjustments| {
+            let key = canonical_key(source.id(), rec);
+            if shot_entries.contains_key(&key) {
+                return;
+            }
+            let drawn = adjusted(source, rec).unwrap();
+            let light = resolve_theme_source(&drawn, EffectiveColorScheme::Light);
+            let dark = resolve_theme_source(&drawn, EffectiveColorScheme::Dark);
+            let src_val: Value =
+                serde_json::from_str(&canonical_source_json(&drawn).unwrap()).unwrap();
+            shot_entries.insert(
+                key,
+                json!({
+                    "source": src_val,
+                    "light": light,
+                    "dark": dark,
+                }),
+            );
+        };
+
+        push_entry(&blank, &ThemeAdjustments::default());
+        for ground in ["#1D2230", "#EDF1F6"] {
+            let steps: [(&str, Value); 5] = [
+                ("accentColor", json!("#D87A32")),
+                ("backgroundColor", json!(ground)),
+                ("cornerRadius", json!(24.0)),
+                ("fontFamily", json!("Kaiti SC")),
+                ("fontWeight", json!("bold")),
+            ];
+            // Prefixes (applying one by one)
+            let mut rec = ThemeAdjustments::default();
+            for (k, v) in &steps {
+                apply_single_adjustment(&mut rec, k, Some(v.clone())).unwrap();
+                push_entry(&blank, &rec);
+            }
+            // Suffixes (resetting one by one)
+            for (k, _) in &steps {
+                apply_single_adjustment(&mut rec, k, None).unwrap();
+                push_entry(&blank, &rec);
+            }
+        }
+        fs::write(
+            out_dir.join("adjust-shots.json"),
+            serde_json::to_string(&shot_entries).unwrap(),
+        )
+        .unwrap();
+
+        // 2. real-core-sheet.json: all 13 built-in themes x {#EAF0F6, #1E2433} x {light, dark}.
+        let mut sheet_rows = Vec::new();
+        for &(id, _) in BUILT_IN_THEMES {
+            let raw = read_source(&path, id).unwrap();
+            let mut cells = Map::new();
+            for bg in ["#EAF0F6", "#1E2433"] {
+                let adj = adjusted(
+                    &raw,
+                    &ThemeAdjustments {
+                        background_color: Some(bg.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                cells.insert(
+                    bg.into(),
+                    json!({
+                        "light": resolve_theme_source(&adj, EffectiveColorScheme::Light),
+                        "dark": resolve_theme_source(&adj, EffectiveColorScheme::Dark),
+                    }),
+                );
+            }
+            sheet_rows.push(json!({
+                "id": raw.id(),
+                "name": raw.name(),
+                "cells": cells,
+            }));
+        }
+        fs::write(
+            out_dir.join("real-core-sheet.json"),
+            serde_json::to_string(&sheet_rows).unwrap(),
+        )
+        .unwrap();
+    }
 }
