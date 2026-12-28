@@ -29,6 +29,7 @@ use keytao_ime_ipc::engine_config;
 mod engine_host;
 mod engine_pipe;
 pub mod engine_status;
+mod fp_env;
 mod globals;
 mod input_context;
 mod key_event_sink;
@@ -67,8 +68,10 @@ use globals::{can_unload, DLL_INSTANCE};
 use text_service::ClassFactory;
 
 pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
+    fp_env::with_masked_fp_exceptions(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
+    })
 }
 
 // ── Well-known GUIDs ──────────────────────────────────────────────────────────
