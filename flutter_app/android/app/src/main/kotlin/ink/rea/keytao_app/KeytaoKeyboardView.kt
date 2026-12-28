@@ -2689,14 +2689,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (emojiSearchQuery != null && !searchStripViewport.isEmpty &&
                     event.y >= keyboardTop() && event.y < searchStripViewport.bottom
                 ) {
-                    searchStripTouchActive = true
-                    searchStripDragging = false
-                    searchStripDownX = event.x
-                    searchStripDownScrollX = searchStripScrollX
-                    pressedSearchStripItem = findSearchStripItem(event.x, event.y)
-                    panelGesturePointerId = pointerId
-                    invalidate()
-                    return true
+                    val item = findSearchStripItem(event.x, event.y)
+                    val stripLayout = keyboardLayoutCache?.searchStripLayout
+                    val fallsThroughToLetter = item == null && stripLayout != null &&
+                        KeytaoPageLayout.isInEmptySearchStripLetterReach(
+                            y = event.y,
+                            letterStartY = stripLayout.letterStartY,
+                            letterRowGap = stripLayout.letterRowGap,
+                        )
+                    if (!fallsThroughToLetter) {
+                        searchStripTouchActive = true
+                        searchStripDragging = false
+                        searchStripDownX = event.x
+                        searchStripDownScrollX = searchStripScrollX
+                        pressedSearchStripItem = item
+                        panelGesturePointerId = pointerId
+                        invalidate()
+                        return true
+                    }
                 }
 
                 val hasRimeCandidates = state.candidatePanel.candidates.isNotEmpty()
@@ -2817,6 +2827,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (isInCandidateBar(y) || isInExpandedCandidatePanel(y)) {
                     return true
                 }
+                if (emojiSearchQuery != null && !searchStripViewport.isEmpty && y < searchStripViewport.bottom) {
+                    val item = findSearchStripItem(x, y)
+                    val stripLayout = keyboardLayoutCache?.searchStripLayout
+                    if (item != null || stripLayout == null ||
+                        !KeytaoPageLayout.isInEmptySearchStripLetterReach(y, stripLayout.letterStartY, stripLayout.letterRowGap)
+                    ) {
+                        return true
+                    }
+                }
                 findKey(x, y)?.let { key ->
                     beginKeyTouch(
                         pointerId,
@@ -2899,6 +2918,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 resetExpandedCandidateTouch()
                 keyboardScrollTouchActive = false
                 keyboardDragging = false
+                searchStripTouchActive = false
+                searchStripDragging = false
+                pressedSearchStripItem = null
                 panelGesturePointerId = null
                 pressedToolbar = null
                 toolbarTouchActive = false
@@ -9379,7 +9401,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     searchStripScrollX = (searchStripDownScrollX - deltaX).coerceIn(0f, maxScroll)
                     rebuildSearchStripItems()
                     invalidate()
-                } else if (pressedSearchStripItem != null && pressedSearchStripItem?.rect?.contains(x, y) != true) {
+                } else if (pressedSearchStripItem != null && findSearchStripItem(x, y) !== pressedSearchStripItem) {
                     pressedSearchStripItem = null
                     invalidate()
                 }
@@ -9561,13 +9583,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             searchStripTouchActive = false
             searchStripDragging = false
             pressedSearchStripItem = null
-            if (!wasDragging) {
-                val target = pressed?.takeIf { it.rect.contains(x, y) } ?: findSearchStripItem(x, y)
-                if (target != null) {
-                    activateSearchStripItem(target)
-                } else {
-                    invalidate()
-                }
+            if (!wasDragging && pressed != null && findSearchStripItem(x, y) === pressed) {
+                activateSearchStripItem(pressed)
             } else {
                 invalidate()
             }
@@ -10299,7 +10316,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun keySurfaceTop(): Float {
         return if (emojiSearchQuery != null && !searchStripViewport.isEmpty) {
-            searchStripViewport.bottom
+            val stripLayout = keyboardLayoutCache?.searchStripLayout
+            if (stripLayout != null) {
+                min(searchStripViewport.bottom, stripLayout.letterStartY - stripLayout.letterRowGap * 0.5f)
+            } else {
+                searchStripViewport.bottom
+            }
         } else {
             keyboardTop()
         }
@@ -10307,17 +10329,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun findSearchStripItem(x: Float, y: Float): SearchStripItem? {
         if (searchStripItems.isEmpty() || searchStripViewport.isEmpty ||
-            y < keyboardTop() || y >= searchStripViewport.bottom
+            y < searchStripViewport.top || y >= searchStripViewport.bottom
         ) return null
-        searchStripItems.firstOrNull { it.rect.contains(x, y) }?.let { return it }
-        return searchStripItems.minByOrNull { item ->
-            val dx = when {
-                x < item.rect.left -> item.rect.left - x
-                x > item.rect.right -> x - item.rect.right
-                else -> 0f
-            }
-            dx * dx
+        val boxes = searchStripItems.map { item ->
+            KeyHitBox(item.rect.left, item.rect.top, item.rect.right, item.rect.bottom)
         }
+        val index = KeytaoPageLayout.findBoundedCellIndex(
+            x = x,
+            y = y,
+            boxes = boxes,
+            contentLeft = searchStripViewport.left,
+            contentRight = searchStripViewport.right,
+            outerLeft = 0f,
+            outerRight = width.toFloat(),
+        ) ?: return null
+        return searchStripItems[index]
     }
 
     private fun findKeyIndex(x: Float, y: Float): Int? {
@@ -10338,6 +10364,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val tabsViewport = keyboardLayoutCache?.pageTabsViewport
         val zoneIndices = ArrayList<Int>()
         val zoneBoxes = ArrayList<KeyHitBox>()
+        val inPageBody = y >= keyboardScrollViewportTop && y < keyboardScrollViewportBottom
         for (index in items.indices) {
             val key = items[index]
             val rect = key.rect
@@ -10358,7 +10385,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     }
                     else -> null
                 }
-                y < keyboardScrollViewportBottom -> {
+                inPageBody -> {
                     if (key.role == KeyVisualRole.PAGE_CELL &&
                         rect.bottom > keyboardScrollViewportTop &&
                         rect.top < keyboardScrollViewportBottom
@@ -10386,7 +10413,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 zoneBoxes.add(box)
             }
         }
-        val localIndex = KeytaoRowLayout.findNearestKeyIndex(x, y, zoneBoxes) ?: return null
+        val localIndex = if (inPageBody) {
+            val outer = keyboardOuterInset()
+            KeytaoPageLayout.findBoundedCellIndex(
+                x = x,
+                y = y,
+                boxes = zoneBoxes,
+                contentLeft = outer,
+                contentRight = (width - outer).coerceAtLeast(outer),
+                outerLeft = 0f,
+                outerRight = width.toFloat(),
+            )
+        } else {
+            KeytaoRowLayout.findNearestKeyIndex(x, y, zoneBoxes)
+        } ?: return null
         return zoneIndices[localIndex]
     }
 

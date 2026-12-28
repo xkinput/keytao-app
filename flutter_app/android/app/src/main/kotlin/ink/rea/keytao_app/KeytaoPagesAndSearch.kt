@@ -4,6 +4,7 @@ import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import java.text.BreakIterator
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -70,6 +71,13 @@ internal data class KeytaoSearchStripAndRowsLayout(
     val letterStartY: Float,
     val letterRowHeight: Float,
     val letterRowGap: Float,
+)
+
+internal enum class KeytaoSearchStripHitKind { CELL, LETTER, EMPTY }
+
+internal data class KeytaoSearchStripHit(
+    val kind: KeytaoSearchStripHitKind,
+    val index: Int? = null,
 )
 
 internal data class KeytaoSearchIndexEntry(
@@ -680,6 +688,124 @@ internal object KeytaoPageLayout {
         return next.coerceIn(0f, maxScroll)
     }
 
+    private const val CELL_EDGE_EPS = 0.5f
+    private const val CELL_BOUND_EPS = 1e-3f
+
+    /**
+     * Bounded hit-test for cells in the search result row or the emoji/symbol page body.
+     *
+     * A point (x, y) belongs to a cell only when it lies inside the cell or within half of
+     * [cellGap] on every side, or inside the outer keyboard margin adjacent to a cell that sits
+     * on [contentLeft] or [contentRight] (keeping the cell's vertical bounds). Among matching
+     * cells, the nearest by Euclidean distance wins so neighbouring cells leave no dead point.
+     */
+    fun findBoundedCellIndex(
+        x: Float,
+        y: Float,
+        boxes: List<KeyHitBox>,
+        contentLeft: Float,
+        contentRight: Float,
+        outerLeft: Float = 0f,
+        outerRight: Float = contentRight,
+        cellGap: Float = 0f,
+    ): Int? {
+        if (boxes.isEmpty() || x < outerLeft || x > outerRight) return null
+        val halfGap = (cellGap * 0.5f).coerceAtLeast(0f)
+        val limit = halfGap + CELL_BOUND_EPS
+        for (index in boxes.indices) {
+            if (boxes[index].contains(x, y)) return index
+        }
+        var bestIndex = -1
+        var bestDistSq = Float.POSITIVE_INFINITY
+        var bestCenterDistSq = Float.POSITIVE_INFINITY
+        for (index in boxes.indices) {
+            val box = boxes[index]
+            val atOuterLeft = box.left <= contentLeft + CELL_EDGE_EPS
+            val atOuterRight = box.right >= contentRight - CELL_EDGE_EPS
+            val minX = if (atOuterLeft) outerLeft else box.left - limit
+            val maxX = if (atOuterRight) outerRight else box.right + limit
+            val minY = box.top - limit
+            val maxY = box.bottom + limit
+            if (x < minX || x > maxX || y < minY || y > maxY) continue
+            val dx = when {
+                x < box.left -> box.left - x
+                x > box.right -> x - box.right
+                else -> 0f
+            }
+            val dy = when {
+                y < box.top -> box.top - y
+                y > box.bottom -> y - box.bottom
+                else -> 0f
+            }
+            val distSq = dx * dx + dy * dy
+            val cx = (box.left + box.right) * 0.5f
+            val cy = (box.top + box.bottom) * 0.5f
+            val centerDistSq = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+            if (
+                distSq < bestDistSq - 0.001f ||
+                (abs(distSq - bestDistSq) <= 0.001f && centerDistSq < bestCenterDistSq)
+            ) {
+                bestDistSq = distSq
+                bestCenterDistSq = centerDistSq
+                bestIndex = index
+            }
+        }
+        return bestIndex.takeIf { it >= 0 }
+    }
+
+    fun isInEmptySearchStripLetterReach(
+        y: Float,
+        letterStartY: Float,
+        letterRowGap: Float,
+    ): Boolean {
+        val halfRowGap = (letterRowGap * 0.5f).coerceAtLeast(0f)
+        return y >= letterStartY - halfRowGap
+    }
+
+    fun resolveSearchStripTouch(
+        x: Float,
+        y: Float,
+        stripBoxes: List<KeyHitBox>,
+        stripViewportLeft: Float,
+        stripViewportTop: Float,
+        stripViewportRight: Float,
+        stripViewportBottom: Float,
+        outerLeft: Float,
+        outerRight: Float,
+        letterStartY: Float,
+        letterRowGap: Float,
+        keyBoxes: List<KeyHitBox>,
+        cellGap: Float = 0f,
+    ): KeytaoSearchStripHit {
+        val halfCellGap = (cellGap * 0.5f).coerceAtLeast(0f)
+        if (stripViewportRight > stripViewportLeft &&
+            stripViewportBottom > stripViewportTop &&
+            y >= stripViewportTop - halfCellGap &&
+            y < stripViewportBottom + halfCellGap
+        ) {
+            val cellIndex = findBoundedCellIndex(
+                x = x,
+                y = y,
+                boxes = stripBoxes,
+                contentLeft = stripViewportLeft,
+                contentRight = stripViewportRight,
+                outerLeft = outerLeft,
+                outerRight = outerRight,
+                cellGap = cellGap,
+            )
+            if (cellIndex != null) {
+                return KeytaoSearchStripHit(KeytaoSearchStripHitKind.CELL, cellIndex)
+            }
+        }
+        if (y >= stripViewportBottom || isInEmptySearchStripLetterReach(y, letterStartY, letterRowGap)) {
+            val keyIndex = KeytaoRowLayout.findNearestKeyIndex(x, y, keyBoxes)
+            if (keyIndex != null) {
+                return KeytaoSearchStripHit(KeytaoSearchStripHitKind.LETTER, keyIndex)
+            }
+        }
+        return KeytaoSearchStripHit(KeytaoSearchStripHitKind.EMPTY, null)
+    }
+
     fun findNearestCellIndex(
         x: Float,
         y: Float,
@@ -687,34 +813,41 @@ internal object KeytaoPageLayout {
         scrollY: Float,
         viewportTop: Float,
         viewportBottom: Float,
+        contentLeft: Float = cells.minOfOrNull { it.left } ?: 0f,
+        contentRight: Float = cells.maxOfOrNull { it.right } ?: 0f,
+        outerLeft: Float = 0f,
+        outerRight: Float = contentRight,
+        cellGap: Float = 0f,
     ): Int? {
         if (cells.isEmpty() || y < viewportTop || y >= viewportBottom) return null
-        val contentY = y - viewportTop + scrollY
-        var bestIndex = -1
-        var bestDistSq = Float.POSITIVE_INFINITY
+        val visibleIndices = ArrayList<Int>(cells.size)
+        val visibleBoxes = ArrayList<KeyHitBox>(cells.size)
         for (index in cells.indices) {
             val cell = cells[index]
             val screenTop = viewportTop + cell.top - scrollY
             val screenBottom = viewportTop + cell.bottom - scrollY
             if (screenBottom <= viewportTop || screenTop >= viewportBottom) continue
-            val dx = when {
-                x < cell.left -> cell.left - x
-                x > cell.right -> x - cell.right
-                else -> 0f
-            }
-            val dy = when {
-                contentY < cell.top -> cell.top - contentY
-                contentY > cell.bottom -> contentY - cell.bottom
-                else -> 0f
-            }
-            val distSq = dx * dx + dy * dy
-            if (distSq == 0f) return index
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq
-                bestIndex = index
-            }
+            visibleIndices.add(index)
+            visibleBoxes.add(
+                KeyHitBox(
+                    left = cell.left,
+                    top = max(screenTop, viewportTop),
+                    right = cell.right,
+                    bottom = min(screenBottom, viewportBottom),
+                ),
+            )
         }
-        return bestIndex.takeIf { it >= 0 }
+        val local = findBoundedCellIndex(
+            x = x,
+            y = y,
+            boxes = visibleBoxes,
+            contentLeft = contentLeft,
+            contentRight = contentRight,
+            outerLeft = outerLeft,
+            outerRight = outerRight,
+            cellGap = cellGap,
+        ) ?: return null
+        return visibleIndices[local]
     }
 
     fun computeSearchStripAndRows(

@@ -625,4 +625,459 @@ class KeytaoPagesAndSearchTest {
             restoreBody.contains("emojiHistoryLearningAllowed = previous.emojiHistoryLearningAllowed"),
         )
     }
+
+    @Test
+    fun `search strip one result and two results leave empty space empty while honoring outer edge`() {
+        val viewWidth = 400f
+        val outer = 6f
+        val stripTop = 50f
+        val stripBottom = 94f
+        val viewportWidth = viewWidth - outer * 2f
+        val cellWidth = viewportWidth / KeytaoPageLayout.gridColumns(viewportWidth, wide = false, density = 1f)
+
+        // One result (☕ for 咖啡): only the first cell and its left outer keyboard margin belong to ☕.
+        val oneBox = listOf(KeyHitBox(outer, stripTop, outer + cellWidth, stripBottom))
+        assertEquals(
+            0,
+            KeytaoPageLayout.findBoundedCellIndex(outer + cellWidth * 0.5f, 72f, oneBox, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertEquals(
+            0,
+            KeytaoPageLayout.findBoundedCellIndex(1f, 72f, oneBox, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertNull(
+            KeytaoPageLayout.findBoundedCellIndex(outer + cellWidth + 1f, 72f, oneBox, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertNull(
+            KeytaoPageLayout.findBoundedCellIndex(viewWidth - 20f, 72f, oneBox, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertNull(
+            KeytaoPageLayout.findBoundedCellIndex(viewWidth - 1f, 72f, oneBox, outer, viewWidth - outer, 0f, viewWidth),
+        )
+
+        // Two results (☕, 🧋): both cells hit, boundary between them has no dead point, beyond cell 1 is empty.
+        val twoBoxes = listOf(
+            KeyHitBox(outer, stripTop, outer + cellWidth, stripBottom),
+            KeyHitBox(outer + cellWidth, stripTop, outer + cellWidth * 2f, stripBottom),
+        )
+        assertEquals(
+            0,
+            KeytaoPageLayout.findBoundedCellIndex(2f, 72f, twoBoxes, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertEquals(
+            0,
+            KeytaoPageLayout.findBoundedCellIndex(outer + cellWidth * 0.5f, 72f, twoBoxes, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertNotNull(
+            KeytaoPageLayout.findBoundedCellIndex(outer + cellWidth, 72f, twoBoxes, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertEquals(
+            1,
+            KeytaoPageLayout.findBoundedCellIndex(outer + cellWidth * 1.5f, 72f, twoBoxes, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertNull(
+            KeytaoPageLayout.findBoundedCellIndex(outer + cellWidth * 2f + 1f, 72f, twoBoxes, outer, viewWidth - outer, 0f, viewWidth),
+        )
+        assertNull(
+            KeytaoPageLayout.findBoundedCellIndex(viewWidth - 1f, 72f, twoBoxes, outer, viewWidth - outer, 0f, viewWidth),
+        )
+
+        // Full row reaching right outer edge: right outer keyboard margin belongs to the rightmost cell.
+        val fullRow = (0 until 8).map { col ->
+            KeyHitBox(outer + col * cellWidth, stripTop, outer + (col + 1) * cellWidth, stripBottom)
+        }
+        assertEquals(
+            7,
+            KeytaoPageLayout.findBoundedCellIndex(viewWidth - 1f, 72f, fullRow, outer, viewWidth - outer, 0f, viewWidth),
+        )
+    }
+
+    @Test
+    fun `page body last incomplete row, recents blanks, and landscape leave empty places empty`() {
+        // Portrait (400dp wide -> 8 columns): 2 recents + 10 main items (row 0 full, row 1 has cols 0..1).
+        val viewWidth = 400f
+        val outer = 6f
+        val bodyWidth = viewWidth - outer * 2f
+        val recents = listOf("😀", "😎").map { KeySpec(label = it, value = it) }
+        val tenItems = (1..10).map { KeySpec(label = "S$it", value = "S$it") }
+        val portraitBody = KeytaoPageLayout.layoutBody(
+            bodyLeft = outer,
+            bodyWidth = bodyWidth,
+            isEmojiPage = false,
+            isKaomojiLayer = false,
+            recents = recents,
+            entries = tenItems,
+            density = 1f,
+        )
+        val viewportTop = 50f
+        val viewportBottom = 300f
+        val colWidth = bodyWidth / 8f
+        val recentRowY = viewportTop + portraitBody.recentCells.first().top + 21f
+        val mainRow0Y = viewportTop + portraitBody.mainCells.first().top + 21f
+        val mainRow1Y = viewportTop + portraitBody.mainCells.last().top + 21f
+
+        // "最近" label header and divider slot are empty.
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + 10f, y = viewportTop + 10f, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + 10f, y = viewportTop + portraitBody.dividerY!!, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        // Incomplete recent row (only cols 0..1): col 4 is empty.
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + colWidth * 4.5f, y = recentRowY, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        // Full main row 0: left and right outer keyboard edges hit col 0 and col 7.
+        assertEquals(
+            recents.size + 0,
+            KeytaoPageLayout.findNearestCellIndex(
+                x = 1f, y = mainRow0Y, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        assertEquals(
+            recents.size + 7,
+            KeytaoPageLayout.findNearestCellIndex(
+                x = viewWidth - 1f, y = mainRow0Y, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        // Incomplete last row (main row 1, cols 0..1): left edge hits S9, empty right and right outer edge are empty.
+        assertEquals(
+            recents.size + 8,
+            KeytaoPageLayout.findNearestCellIndex(
+                x = 1f, y = mainRow1Y, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + colWidth * 5.5f, y = mainRow1Y, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = viewWidth - 1f, y = mainRow1Y, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+        // Space below last row (even at left keyboard edge) is empty.
+        val belowLastRowY = viewportTop + portraitBody.mainCells.last().bottom + 20f
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = 1f, y = belowLastRowY, cells = portraitBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + bodyWidth, outerLeft = 0f, outerRight = viewWidth,
+            ),
+        )
+
+        // Landscape (800dp wide -> 14 standard columns): 5 entries occupy only cols 0..4 of row 0.
+        val landWidth = 800f
+        val landBodyWidth = landWidth - outer * 2f
+        val fiveItems = (1..5).map { KeySpec(label = "L$it", value = "L$it") }
+        val landscapeBody = KeytaoPageLayout.layoutBody(
+            bodyLeft = outer,
+            bodyWidth = landBodyWidth,
+            isEmojiPage = false,
+            isKaomojiLayer = false,
+            recents = emptyList(),
+            entries = fiveItems,
+            density = 1f,
+        )
+        assertEquals(14, landscapeBody.mainColumns)
+        val landColWidth = landBodyWidth / 14f
+        assertEquals(
+            4,
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + landColWidth * 4.5f, y = viewportTop + 21f, cells = landscapeBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + landBodyWidth, outerLeft = 0f, outerRight = landWidth,
+            ),
+        )
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + landColWidth * 10.5f, y = viewportTop + 21f, cells = landscapeBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + landBodyWidth, outerLeft = 0f, outerRight = landWidth,
+            ),
+        )
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = landWidth - 1f, y = viewportTop + 21f, cells = landscapeBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + landBodyWidth, outerLeft = 0f, outerRight = landWidth,
+            ),
+        )
+        assertNull(
+            KeytaoPageLayout.findNearestCellIndex(
+                x = outer + landColWidth * 2f, y = viewportTop + 60f, cells = landscapeBody.allCells, scrollY = 0f,
+                viewportTop = viewportTop, viewportBottom = viewportBottom,
+                contentLeft = outer, contentRight = outer + landBodyWidth, outerLeft = 0f, outerRight = landWidth,
+            ),
+        )
+    }
+
+    @Test
+    fun `tap just above p routes to p within half row gap and stays empty higher up`() {
+        val viewWidth = 400f
+        val outer = 6f
+        val stripLayout = KeytaoPageLayout.computeSearchStripAndRows(
+            barHeight = 50f,
+            keyboardBottom = 338f,
+            rowCount = 4,
+            verticalGap = 6f,
+            density = 1f,
+        )
+        val viewportWidth = viewWidth - outer * 2f
+        val cellWidth = viewportWidth / KeytaoPageLayout.gridColumns(viewportWidth, wide = false, density = 1f)
+        val coffeeBox = listOf(KeyHitBox(outer, stripLayout.stripTop, outer + cellWidth, stripLayout.stripBottom))
+
+        // Row 0 letters q..p at y = letterStartY .. letterStartY + letterRowHeight.
+        val keyWidth = (viewportWidth - 9f * 4f) / 10f
+        val row0Boxes = (0 until 10).map { col ->
+            val left = outer + col * (keyWidth + 4f)
+            KeyHitBox(left, stripLayout.letterStartY, left + keyWidth, stripLayout.letterStartY + stripLayout.letterRowHeight)
+        }
+        val pCenterX = (row0Boxes[9].left + row0Boxes[9].right) * 0.5f
+        val qCenterX = (row0Boxes[0].left + row0Boxes[0].right) * 0.5f
+
+        // Tap inside the empty part of the result row above p (outside half row gap of p) -> EMPTY, never ☕.
+        val abovePInStrip = KeytaoPageLayout.resolveSearchStripTouch(
+            x = pCenterX,
+            y = stripLayout.stripBottom - 1f,
+            stripBoxes = coffeeBox,
+            stripViewportLeft = outer,
+            stripViewportTop = stripLayout.stripTop,
+            stripViewportRight = viewWidth - outer,
+            stripViewportBottom = stripLayout.stripBottom,
+            outerLeft = 0f,
+            outerRight = viewWidth,
+            letterStartY = stripLayout.letterStartY,
+            letterRowGap = stripLayout.letterRowGap,
+            keyBoxes = row0Boxes,
+        )
+        assertEquals(KeytaoSearchStripHitKind.EMPTY, abovePInStrip.kind)
+        assertNull(abovePInStrip.index)
+
+        // Tap within half the row gap directly above p -> belongs to p (index 9).
+        val withinHalfGapAboveP = KeytaoPageLayout.resolveSearchStripTouch(
+            x = pCenterX,
+            y = stripLayout.letterStartY - stripLayout.letterRowGap * 0.5f + 0.5f,
+            stripBoxes = coffeeBox,
+            stripViewportLeft = outer,
+            stripViewportTop = stripLayout.stripTop,
+            stripViewportRight = viewWidth - outer,
+            stripViewportBottom = stripLayout.stripBottom,
+            outerLeft = 0f,
+            outerRight = viewWidth,
+            letterStartY = stripLayout.letterStartY,
+            letterRowGap = stripLayout.letterRowGap,
+            keyBoxes = row0Boxes,
+        )
+        assertEquals(KeytaoSearchStripHitKind.LETTER, withinHalfGapAboveP.kind)
+        assertEquals(9, withinHalfGapAboveP.index)
+
+        // Even if the result row extends all the way down to letterStartY, an empty point within
+        // half the row gap of p belongs to p, while a point inside ☕ still belongs to ☕.
+        val flushEmptyAboveP = KeytaoPageLayout.resolveSearchStripTouch(
+            x = pCenterX,
+            y = stripLayout.letterStartY - stripLayout.letterRowGap * 0.5f + 0.5f,
+            stripBoxes = coffeeBox,
+            stripViewportLeft = outer,
+            stripViewportTop = stripLayout.stripTop,
+            stripViewportRight = viewWidth - outer,
+            stripViewportBottom = stripLayout.letterStartY,
+            outerLeft = 0f,
+            outerRight = viewWidth,
+            letterStartY = stripLayout.letterStartY,
+            letterRowGap = stripLayout.letterRowGap,
+            keyBoxes = row0Boxes,
+        )
+        assertEquals(KeytaoSearchStripHitKind.LETTER, flushEmptyAboveP.kind)
+        assertEquals(9, flushEmptyAboveP.index)
+
+        val aboveQInCoffee = KeytaoPageLayout.resolveSearchStripTouch(
+            x = qCenterX,
+            y = stripLayout.stripBottom - 1f,
+            stripBoxes = coffeeBox,
+            stripViewportLeft = outer,
+            stripViewportTop = stripLayout.stripTop,
+            stripViewportRight = viewWidth - outer,
+            stripViewportBottom = stripLayout.stripBottom,
+            outerLeft = 0f,
+            outerRight = viewWidth,
+            letterStartY = stripLayout.letterStartY,
+            letterRowGap = stripLayout.letterRowGap,
+            keyBoxes = row0Boxes,
+        )
+        assertEquals(KeytaoSearchStripHitKind.CELL, aboveQInCoffee.kind)
+        assertEquals(0, aboveQInCoffee.index)
+
+        // Tight landscape (shrunk letterRowGap = 2dp): empty strip above p is EMPTY, within 1dp of p hits p.
+        val tightLandscape = KeytaoPageLayout.computeSearchStripAndRows(
+            barHeight = 38f,
+            keyboardBottom = 210f,
+            rowCount = 5,
+            verticalGap = 6f,
+            density = 1f,
+        )
+        val landWidth = 800f
+        val landCellW = (landWidth - outer * 2f) / KeytaoPageLayout.gridColumns(landWidth - outer * 2f, wide = false, density = 1f)
+        val landCoffee = listOf(KeyHitBox(outer, tightLandscape.stripTop, outer + landCellW, tightLandscape.stripBottom))
+        val landKeyW = (landWidth - outer * 2f - 9f * 4f) / 10f
+        val landRow0 = (0 until 10).map { col ->
+            val left = outer + col * (landKeyW + 4f)
+            KeyHitBox(left, tightLandscape.letterStartY, left + landKeyW, tightLandscape.letterStartY + tightLandscape.letterRowHeight)
+        }
+        val landPCenterX = (landRow0[9].left + landRow0[9].right) * 0.5f
+        assertEquals(
+            KeytaoSearchStripHitKind.EMPTY,
+            KeytaoPageLayout.resolveSearchStripTouch(
+                x = landPCenterX, y = tightLandscape.stripBottom - 1f, stripBoxes = landCoffee,
+                stripViewportLeft = outer, stripViewportTop = tightLandscape.stripTop,
+                stripViewportRight = landWidth - outer, stripViewportBottom = tightLandscape.stripBottom,
+                outerLeft = 0f, outerRight = landWidth,
+                letterStartY = tightLandscape.letterStartY, letterRowGap = tightLandscape.letterRowGap,
+                keyBoxes = landRow0,
+            ).kind,
+        )
+        val landNearP = KeytaoPageLayout.resolveSearchStripTouch(
+            x = landPCenterX, y = tightLandscape.letterStartY - tightLandscape.letterRowGap * 0.5f + 0.25f,
+            stripBoxes = landCoffee,
+            stripViewportLeft = outer, stripViewportTop = tightLandscape.stripTop,
+            stripViewportRight = landWidth - outer, stripViewportBottom = tightLandscape.stripBottom,
+            outerLeft = 0f, outerRight = landWidth,
+            letterStartY = tightLandscape.letterStartY, letterRowGap = tightLandscape.letterRowGap,
+            keyBoxes = landRow0,
+        )
+        assertEquals(KeytaoSearchStripHitKind.LETTER, landNearP.kind)
+        assertEquals(9, landNearP.index)
+    }
+
+    @Test
+    fun `between two neighbouring cells leaves no dead point for contiguous and gapped grids`() {
+        // Contiguous cells including float-rounding ULP gap between adjacent edges.
+        val contiguous = listOf(
+            KeyHitBox(6f, 50f, 152.99998f, 92f),
+            KeyHitBox(153f, 50f, 300f, 92f),
+            KeyHitBox(6f, 92f, 153f, 134f),
+            KeyHitBox(153f, 92f, 300f, 134f),
+        )
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(152.99999f, 70f, contiguous, 6f, 394f, 0f, 400f, cellGap = 0f))
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(153f, 70f, contiguous, 6f, 394f, 0f, 400f, cellGap = 0f))
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(70f, 92f, contiguous, 6f, 394f, 0f, 400f, cellGap = 0f))
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(153f, 92f, contiguous, 6f, 394f, 0f, 400f, cellGap = 0f))
+
+        // Explicit cellGap = 4f (halfGap = 2f): midpoints and 4-way corner hit a cell, beyond halfGap is empty.
+        val gapped = listOf(
+            KeyHitBox(6f, 50f, 46f, 90f),
+            KeyHitBox(50f, 50f, 90f, 90f),
+            KeyHitBox(6f, 94f, 46f, 134f),
+            KeyHitBox(50f, 94f, 90f, 134f),
+        )
+        assertEquals(0, KeytaoPageLayout.findBoundedCellIndex(47f, 70f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(48f, 70f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertEquals(1, KeytaoPageLayout.findBoundedCellIndex(49f, 70f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(26f, 92f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertNotNull(KeytaoPageLayout.findBoundedCellIndex(48f, 92f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        // Same halfGap distance (2f) applies on open sides; 2.5f outside is empty.
+        assertEquals(1, KeytaoPageLayout.findBoundedCellIndex(92f, 70f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertNull(KeytaoPageLayout.findBoundedCellIndex(92.5f, 70f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertEquals(2, KeytaoPageLayout.findBoundedCellIndex(26f, 136f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+        assertNull(KeytaoPageLayout.findBoundedCellIndex(26f, 136.5f, gapped, 6f, 394f, 0f, 400f, cellGap = 4f))
+    }
+
+    @Test
+    fun `keyboard view keeps empty places silent while preserving drag scroll, tabs, and footer hit rules`() {
+        val viewSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+
+        // Search strip hit-test uses bounded cell lookup, never unbounded minByOrNull.
+        val findStripBody = viewSource.substringAfter("private fun findSearchStripItem(")
+            .substringBefore("private fun findKeyIndex(")
+        assertFalse(
+            "findSearchStripItem must not assign far-away empty strip points via minByOrNull",
+            findStripBody.contains("minByOrNull"),
+        )
+        assertTrue(
+            "findSearchStripItem must delegate to KeytaoPageLayout.findBoundedCellIndex",
+            findStripBody.contains("KeytaoPageLayout.findBoundedCellIndex("),
+        )
+
+        // Page body uses bounded cell lookup while tabs, bottom row, and letters keep nearest-key lookup.
+        val findKeyBody = viewSource.substringAfter("private fun findKeyIndex(")
+            .substringBefore("private fun isInKeyTouchArea(")
+        assertTrue(
+            "findKeyIndex PAGE_CELL branch must delegate to KeytaoPageLayout.findBoundedCellIndex",
+            findKeyBody.contains("KeytaoPageLayout.findBoundedCellIndex("),
+        )
+        assertTrue(
+            "findKeyIndex must keep KeytaoRowLayout.findNearestKeyIndex for letters, tabs, and footer",
+            findKeyBody.contains("KeytaoRowLayout.findNearestKeyIndex("),
+        )
+
+        // ACTION_DOWN in search strip routes empty letter-reach points to letter keys and keeps
+        // empty strip touches armed for horizontal drag scrolling with pressedSearchStripItem == null.
+        val downStripBranch = viewSource.substringAfter("if (emojiSearchQuery != null && !searchStripViewport.isEmpty &&")
+            .substringBefore("val hasRimeCandidates")
+        assertTrue(
+            "ACTION_DOWN in search strip must check isInEmptySearchStripLetterReach",
+            downStripBranch.contains("isInEmptySearchStripLetterReach("),
+        )
+        assertTrue(
+            "ACTION_DOWN in empty search strip must arm searchStripTouchActive for scrolling",
+            downStripBranch.contains("searchStripTouchActive = true"),
+        )
+
+        // Dragging from an empty search strip scrolls without pressing/activating any item;
+        // lifting without dragging on an empty place never activates an item.
+        val moveStripBranch = viewSource.substringAfter("searchStripTouchActive -> {")
+            .substringBefore("pageTabTouchActive -> {")
+        assertTrue(
+            "MOVE in search strip must track pressed state via findSearchStripItem so outer-edge presses hold",
+            moveStripBranch.contains("findSearchStripItem(x, y) !== pressedSearchStripItem"),
+        )
+        val finishStripBranch = viewSource.substringAfter("if (searchStripTouchActive) {")
+            .substringBefore("if (pageTabTouchActive) {")
+        assertFalse(
+            "finishPanelGesture must not activate a search strip item when DOWN landed on an empty place",
+            finishStripBranch.contains("?: findSearchStripItem("),
+        )
+        assertTrue(
+            "finishPanelGesture must require pressed != null and matching hit on UP",
+            finishStripBranch.contains("pressed != null && findSearchStripItem(x, y) === pressed"),
+        )
+
+        // Dragging from an empty page body place still scrolls (keyboardScrollTouchActive is true when
+        // findKey returns null) while beginKeyTouch is skipped (no press look, sound, vibration, or text).
+        val scrollDownSection = viewSource.substringAfter("keyboardScrollTouchActive = !candidateTouchActive &&")
+            .substringBefore("stopLongPressAndRepeat()")
+        assertTrue(
+            "keyboardScrollTouchActive must stay enabled when findKey returns null on an empty page body place",
+            scrollDownSection.contains("findKey(event.x, event.y)?.spec?.stack.isNullOrEmpty()"),
+        )
+        val beginKeySection = viewSource.substringAfter("beginSettingControl(event.x, event.y)")
+            .substringBefore("if (candidateTouchActive || toolbarTouchActive")
+        assertTrue(
+            "ACTION_DOWN must only call beginKeyTouch when findKey returns non-null",
+            beginKeySection.contains("findKey(event.x, event.y)?.let { key ->"),
+        )
+    }
 }
