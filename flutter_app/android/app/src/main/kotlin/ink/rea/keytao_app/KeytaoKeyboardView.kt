@@ -196,10 +196,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val label: String,
         val command: KeyCommand,
         val selected: Boolean = false,
-        val secondaryLabel: String? = null,
         val icon: ToolbarIcon? = null,
         val longPressCommand: KeyCommand? = null,
         val id: String? = null,
+        val accessibilityLabel: String? = null,
+        val accessibilityHint: String? = null,
+        val iconStyleGlyph: Boolean = false,
     )
     private data class ToolbarRect(
         val label: String,
@@ -210,6 +212,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val icon: ToolbarIcon? = null,
         val longPressCommand: KeyCommand? = null,
         val drawingRect: RectF = rect,
+        val accessibilityLabel: String? = null,
+        val accessibilityHint: String? = null,
+        val iconStyleGlyph: Boolean = false,
     ) {
         val isPageButton: Boolean
             get() = command.type == KeyCommandTypes.PREVIOUS_PAGE || command.type == KeyCommandTypes.NEXT_PAGE
@@ -1728,6 +1733,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val rect: RectF,
         val selected: Boolean = false,
         val checked: Boolean? = null,
+        val hint: String? = null,
         val scroll: ((Boolean) -> Boolean)? = null,
         val activate: () -> Unit,
     )
@@ -1835,9 +1841,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             targets.add(
                 AccessibilityTarget(
                     nodeId,
-                    toolbar.label.ifBlank { toolbar.secondaryLabel.orEmpty() }.ifBlank { "工具栏按钮" },
+                    toolbar.accessibilityLabel?.takeIf(String::isNotBlank)
+                        ?: toolbar.label.ifBlank { toolbar.secondaryLabel.orEmpty() }.ifBlank { "工具栏按钮" },
                     toolbar.rect,
                     selected = toolbar.selected,
+                    hint = toolbar.accessibilityHint,
                 ) { handleToolbarCommand(toolbar.command) }
             )
         }
@@ -1977,7 +1985,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 node.isCheckable = true
                 node.isChecked = it
             }
-            node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+            if (!target.hint.isNullOrBlank()) {
+                node.hintText = target.hint
+                node.addAction(
+                    AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                        AccessibilityNodeInfoCompat.ACTION_CLICK,
+                        target.hint,
+                    )
+                )
+            } else {
+                node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+            }
             if (target.scroll != null) {
                 node.isScrollable = true
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
@@ -4788,10 +4806,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 command = action.command,
                 rect = rect,
                 selected = action.selected,
-                secondaryLabel = action.secondaryLabel,
                 icon = action.icon,
                 longPressCommand = action.longPressCommand,
                 drawingRect = rect,
+                accessibilityLabel = action.accessibilityLabel,
+                accessibilityHint = action.accessibilityHint,
+                iconStyleGlyph = action.iconStyleGlyph,
             )
             val hitRect = RectF(rect)
             if (hitRect.intersect(viewport) && hitRect.width() > 0f) {
@@ -4861,22 +4881,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun toolbarChipWidth(action: ToolbarAction): Float {
-        if (action.icon != null && action.secondaryLabel.isNullOrBlank()) {
+        if (action.icon != null || action.iconStyleGlyph) {
             return dp(46f)
         }
         textPaint.textSize = sp(labelSizeSp)
         val labelWidth = textPaint.measureText(action.label)
-        val secondaryWidth = action.secondaryLabel
-            ?.takeIf { it.isNotBlank() }
-            ?.let {
-                textPaint.textSize = sp(commentSizeSp)
-                textPaint.measureText(it)
-            }
-            ?: 0f
-        val inlineGap = if (secondaryWidth > 0f) dp(5f) else 0f
-        return (labelWidth + inlineGap + secondaryWidth + dp(22f)).coerceAtLeast(
-            if (secondaryWidth > 0f) dp(58f) else dp(48f)
-        )
+        return (labelWidth + dp(22f)).coerceAtLeast(dp(48f))
     }
 
     private fun drawFunctionPanelBar(canvas: Canvas, barHeight: Float, leftPadding: Float) {
@@ -4978,40 +4988,35 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         drawToolbarSurface(canvas, item.rect, pressed, isSoftAccentToolbar(item) || aiActive, item.selected)
 
         textPaint.textAlign = Paint.Align.CENTER
-        val secondary = item.secondaryLabel?.takeIf { it.isNotBlank() }
-        if (secondary == null) {
-            val color = theme.toolbar.themeColor(if (pressed || item.selected) "selectedForeground" else "foreground").toArgb()
-            if (item.icon != null) {
-                drawToolbarIcon(canvas, item.icon, item.rect, color)
+        val color = theme.toolbar.themeColor(if (pressed || item.selected) "selectedForeground" else "foreground").toArgb()
+        if (item.icon != null) {
+            drawToolbarIcon(canvas, item.icon, item.rect, color)
+        } else if (item.iconStyleGlyph) {
+            val scale = minOf(
+                1f,
+                (item.rect.width() - dp(16f)) / dp(21f),
+                (item.rect.height() - dp(11f)) / dp(21f),
+            ).coerceAtLeast(14f / 21f)
+            val previousTypeface = textPaint.typeface
+            textPaint.typeface = if (Build.VERSION.SDK_INT >= 28) {
+                Typeface.create(theme.typeface, 600, false)
             } else {
-                textPaint.textSize = sp(labelSizeSp)
-                textPaint.color = color
-                val label = if (item.command == emojiSearchFieldCommand) {
-                    val textWidth = (item.rect.width() - dp(16f)).coerceAtLeast(0f)
-                    TextUtils.ellipsize(item.label, textPaint, textWidth, TextUtils.TruncateAt.END).toString()
-                } else {
-                    item.label
-                }
-                canvas.drawText(label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+                Typeface.create(theme.typeface, Typeface.BOLD)
             }
+            textPaint.textSize = sp(18f * scale)
+            textPaint.color = color
+            canvas.drawText(item.label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+            textPaint.typeface = previousTypeface
         } else {
             textPaint.textSize = sp(labelSizeSp)
-            val primaryWidth = textPaint.measureText(item.label)
-            textPaint.textSize = sp(commentSizeSp)
-            val secondaryWidth = textPaint.measureText(secondary)
-            val groupWidth = primaryWidth + dp(5f) + secondaryWidth
-            val primaryX = item.rect.centerX() - groupWidth / 2f + primaryWidth / 2f
-            val secondaryX = primaryX + primaryWidth / 2f + dp(5f) + secondaryWidth / 2f
-
-            textPaint.textSize = sp(labelSizeSp)
-            val primaryColor = theme.toolbar.themeColor(if (pressed || item.selected) "selectedForeground" else "foreground").toArgb()
-            textPaint.color = primaryColor
-            canvas.drawText(item.label, primaryX, item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
-
-            textPaint.textSize = sp(commentSizeSp)
-            val secondaryAlpha = ((Color.alpha(primaryColor) * (if (pressed || item.selected) 0.85f else 0.68f)).roundToInt()).coerceIn(0, 255)
-            textPaint.color = (primaryColor and 0x00FFFFFF) or (secondaryAlpha shl 24)
-            canvas.drawText(secondary, secondaryX, item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+            textPaint.color = color
+            val label = if (item.command == emojiSearchFieldCommand) {
+                val textWidth = (item.rect.width() - dp(16f)).coerceAtLeast(0f)
+                TextUtils.ellipsize(item.label, textPaint, textWidth, TextUtils.TruncateAt.END).toString()
+            } else {
+                item.label
+            }
+            canvas.drawText(label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
         }
     }
 
@@ -6517,7 +6522,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return state.schemaName.ifBlank { key.label }
         }
         if (key.action.type == KeyCommandTypes.MODE) {
-            return if (isEnglishMode) theme.modeHintEnglishText else theme.modeHintChineseText
+            val modeText = if (isEnglishMode) theme.modeHintEnglishText else theme.modeHintChineseText
+            return modeText.ifBlank { languageModeLabel(isEnglishMode) }
         }
         val label = labelForMode(key)
         if (key.action.type == KeyCommandTypes.KEYBOARD_MODE &&
@@ -7075,7 +7081,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 "letters" -> "ABC"
                 else -> command.value ?: "键盘"
             }
-            KeyCommandTypes.MODE -> if (isEnglishMode) "En" else "中"
+            KeyCommandTypes.MODE -> languageModeLabel(isEnglishMode)
             KeyCommandTypes.ONE_HANDED -> "单手"
             KeyCommandTypes.FLOATING -> "悬浮"
             KeyCommandTypes.DISMISS_KEYBOARD -> "收起"
@@ -7114,7 +7120,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 addAll(listOf(
                 function,
                 ToolbarAction("中", KeyCommand(KeyCommandTypes.MODE, "chinese"), selected = !isEnglishMode, id = "chinese"),
-                ToolbarAction("En", KeyCommand(KeyCommandTypes.MODE, "ascii"), selected = isEnglishMode, id = "english"),
+                ToolbarAction("英", KeyCommand(KeyCommandTypes.MODE, "ascii"), selected = isEnglishMode, id = "english"),
                 ToolbarAction("123", KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers"), id = "numbers"),
                 ToolbarAction("ABC", KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "letters"), id = "letters"),
                 ))
@@ -7172,23 +7178,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun languageToggleAction(): ToolbarAction {
-        return if (isEnglishMode) {
-            ToolbarAction(
-                "En",
-                KeyCommand(KeyCommandTypes.MODE),
-                secondaryLabel = "中",
-                longPressCommand = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last"),
-                id = "language",
-            )
-        } else {
-            ToolbarAction(
-                "中",
-                KeyCommand(KeyCommandTypes.MODE),
-                secondaryLabel = "En",
-                longPressCommand = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last"),
-                id = "language",
-            )
-        }
+        return ToolbarAction(
+            label = languageModeLabel(isEnglishMode),
+            command = KeyCommand(KeyCommandTypes.MODE),
+            longPressCommand = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last"),
+            id = "language",
+            accessibilityLabel = languageModeAccessibilityLabel(isEnglishMode),
+            accessibilityHint = languageModeAccessibilityHint(isEnglishMode),
+            iconStyleGlyph = true,
+        )
     }
 
     private fun functionPanelTitle(): String {
@@ -9438,6 +9436,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     companion object {
         private val editHintGlyphs = setOf("☑", "✂", "❐", "▣")
         internal fun usesIconFontForKeyHint(hint: String?): Boolean = hint != null && hint in editHintGlyphs
+        internal fun languageModeLabel(english: Boolean): String = if (english) "英" else "中"
+        internal fun languageModeAccessibilityLabel(english: Boolean): String = if (english) "英文" else "中文"
+        internal fun languageModeAccessibilityHint(english: Boolean): String =
+            if (english) "点按切换到中文" else "点按切换到英文"
         private val backgroundImageExecutor = Executors.newSingleThreadExecutor()
         private const val FEEDBACK_SYSTEM_CACHE_TTL_MS = 3_000L
         @Volatile private var cachedEmojiKeywordIndex: Map<String, List<String>>? = null

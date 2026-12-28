@@ -127,4 +127,14 @@ class KeytaoRowLayoutTest {
         assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(55f, 20f, boxes))
         assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(85f, 20f, boxes))
     }
+
+    @Test
+    fun `language toggle shows only current Chinese or English glyph and screen reader hint`() {
+        assertEquals("中", KeytaoKeyboardView.languageModeLabel(english = false))
+        assertEquals("英", KeytaoKeyboardView.languageModeLabel(english = true))
+        assertEquals("中文", KeytaoKeyboardView.languageModeAccessibilityLabel(english = false))
+        assertEquals("英文", KeytaoKeyboardView.languageModeAccessibilityLabel(english = true))
+        assertEquals("点按切换到英文", KeytaoKeyboardView.languageModeAccessibilityHint(english = false))
+        assertEquals("点按切换到中文", KeytaoKeyboardView.languageModeAccessibilityHint(english = true))
+    }
 }
