@@ -395,7 +395,7 @@ impl VoiceSyncHost for FakeSyncHost {
 #[test]
 fn reentrant_deactivate_while_detached_destroys_window_instead_of_orphaning() {
     let host = FakeSyncHost::new();
-    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
     host.state.borrow_mut().hook = Some((
         WindowCall::EnsureWindow,
         Box::new(|state| {
@@ -436,7 +436,7 @@ fn reentrant_focus_cancel_dpi_and_result_are_reconciled_during_each_window_call(
             // Drive into the exact state right before `call` will execute.
             match call {
                 WindowCall::EnsureWindow | WindowCall::SetPollTimer => {
-                    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
                     // Put Converting view in state so UploadAndShow also runs after EnsureWindow/SetPollTimer.
                     let _ = host.state.borrow_mut().ctrl.on_rpc_result(
                         1,
@@ -460,7 +460,7 @@ fn reentrant_focus_cancel_dpi_and_result_are_reconciled_during_each_window_call(
                 WindowCall::UploadAndShow => {
                     // Window & poll timer already exist; now show a static error view (NoModel)
                     // so DPI change during UploadAndShow must re-render even a static bar!
-                    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
                     host.run_actions(actions, true);
                     let view = if event == ReentrantEvent::DpiChange {
                         VoiceView {
@@ -495,7 +495,7 @@ fn reentrant_focus_cancel_dpi_and_result_are_reconciled_during_each_window_call(
                 }
                 WindowCall::KillPollTimer | WindowCall::Hide => {
                     // Start active & visible in Converting first.
-                    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
                     host.run_actions(a1, true);
                     let a2 = host.state.borrow_mut().ctrl.on_rpc_result(
                         1,
@@ -525,7 +525,7 @@ fn reentrant_focus_cancel_dpi_and_result_are_reconciled_during_each_window_call(
                     host.run_actions(a3, true);
                 }
                 WindowCall::ClearBackdrop => {
-                    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false);
+                    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
                     host.run_actions(a1, true);
                     let a2 = host.state.borrow_mut().ctrl.on_rpc_result(
                         1,
@@ -671,7 +671,7 @@ fn attach_reentrant_hook(
 fn sync_loop_hits_pass_limit_and_continues_via_posted_message() {
     let host = FakeSyncHost::new();
     let t0 = Instant::now();
-    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false);
+    let actions = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
     let _ = host.state.borrow_mut().ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(VoiceView {
@@ -708,7 +708,7 @@ fn sync_loop_hits_pass_limit_and_continues_via_posted_message() {
 fn anim_tick_reads_state_and_stops_when_nothing_is_to_be_shown() {
     let host = FakeSyncHost::new();
     let t0 = Instant::now();
-    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false);
+    let a1 = host.state.borrow_mut().ctrl.on_toggle(1, false, Instant::now());
     host.run_actions(a1, true);
     let a2 = host.state.borrow_mut().ctrl.on_rpc_result(
         1,
@@ -750,7 +750,7 @@ fn edit_session_defers_all_window_calls_to_posted_message() {
     host.enter_edit_session();
     {
         let mut st = host.state.borrow_mut();
-        let _ = st.ctrl.on_toggle(1, false);
+        let _ = st.ctrl.on_toggle(1, false, Instant::now());
         let _ = st.ctrl.on_rpc_result(
             1,
             VoiceRpcResult::View(VoiceView {
@@ -814,7 +814,7 @@ fn voice_sync_never_posts_in_edit_session_and_caps_continuations_at_4() {
     host.enter_edit_session();
     {
         let mut st = host.state.borrow_mut();
-        let _ = st.ctrl.on_toggle(1, false);
+        let _ = st.ctrl.on_toggle(1, false, Instant::now());
         let _ = st.ctrl.on_rpc_result(
             1,
             VoiceRpcResult::View(VoiceView {
@@ -1469,7 +1469,7 @@ fn slow_poll_keeps_pipe_open_and_delivers_finished_text() {
     let mut ctrl = VoiceController::default();
     let field = FieldSnapshot::same(1);
     let t0 = Instant::now();
-    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_toggle(1, false, Instant::now());
     worker.send_toggle();
     assert!(wait_until(Duration::from_secs(1), || {
         !mailbox.lock().unwrap().is_empty()
@@ -1648,7 +1648,7 @@ fn two_queued_texts_first_refused_then_acked_late_delivers_both_once_in_order() 
         }
     };
 
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
     // 1. Host initially refuses text 1 while text 2 is already waiting in server queue.
     host.refuse_async_request = true;
     let v1 = poll_server(&mut server_queue, 0);
@@ -1717,7 +1717,7 @@ fn two_queued_texts_first_dropped_after_10s_then_second_writes_with_fresh_window
         }
     };
 
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
     host.refuse_async_request = true;
 
     let v1 = poll_server(&mut server_queue, 0);
@@ -1764,7 +1764,7 @@ fn two_queued_texts_first_dropped_after_10s_then_second_writes_with_fresh_window
 fn focus_moves_between_answer_and_write_drops_text_without_writing() {
     let t0 = Instant::now();
     let mut host = FakeCommitHost::new(t0);
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
 
     host.field.context = FieldMatch::Different;
     let actions = host.ctrl.on_rpc_result(
@@ -1780,7 +1780,7 @@ fn focus_moves_between_answer_and_write_drops_text_without_writing() {
     assert!(!host.ctrl.is_active());
 
     host.field = FieldSnapshot::same(2);
-    let _ = host.ctrl.on_toggle(2, false);
+    let _ = host.ctrl.on_toggle(2, false, Instant::now());
     let actions = host.ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(finished_view(2, "会话前切走")),
@@ -1803,14 +1803,14 @@ fn password_appearing_later_cancels_before_write_and_inside_edit_session() {
     let t0 = Instant::now();
     let mut host = FakeCommitHost::new(t0);
 
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
     host.field.blocked_or_password = true;
     let actions = host.ctrl.on_poll_tick(host.field, false, t0);
     assert!(actions.contains(&VoiceClientAction::SendCancel));
     assert!(!host.ctrl.is_active());
 
     host.field = FieldSnapshot::same(2);
-    let _ = host.ctrl.on_toggle(2, false);
+    let _ = host.ctrl.on_toggle(2, false, Instant::now());
     let actions = host.ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(finished_view(3, "绝密口令")),
@@ -1833,7 +1833,7 @@ fn refusal_at_10s_open_composition_rule_preserves_composition_and_retries_voice_
     let t0 = Instant::now();
     let mut host = FakeCommitHost::new(t0);
     host.composing = true;
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
 
     let actions = host.ctrl.on_rpc_result(
         1,
@@ -1879,7 +1879,7 @@ fn server_restart_with_ids_from_1_writes_new_dictation_while_same_conn_dedups() 
     let t0 = Instant::now();
     let mut host = FakeCommitHost::new(t0);
 
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
     let actions = host.ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(finished_view(1, "第一次听写")),
@@ -1912,7 +1912,7 @@ fn server_restart_with_ids_from_1_writes_new_dictation_while_same_conn_dedups() 
         t0 + Duration::from_millis(160),
     );
 
-    let _ = host.ctrl.on_toggle(1, false);
+    let _ = host.ctrl.on_toggle(1, false, Instant::now());
     let actions = host.ctrl.on_rpc_result(
         2,
         VoiceRpcResult::View(finished_view(1, "重启后第一次")),

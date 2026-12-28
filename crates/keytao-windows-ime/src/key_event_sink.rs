@@ -4841,7 +4841,7 @@ impl KeyEventSink_Impl {
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 voice_shortcut,
-                plain_esc && st.voice.should_swallow_esc(composing),
+                plain_esc && st.voice.should_swallow_esc(composing, Instant::now()),
                 st.voice.is_showing_error(),
             )
         };
@@ -5042,7 +5042,7 @@ impl KeyEventSink_Impl {
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 voice_shortcut,
-                plain_esc && st.voice.should_swallow_esc(composing),
+                plain_esc && st.voice.should_swallow_esc(composing, Instant::now()),
                 st.voice.is_showing_error(),
             )
         };

@@ -1187,7 +1187,7 @@ pub(crate) fn toggle_voice(shared_state: &SharedState, context: &ITfContext) {
             old_context = st.voice_context.take();
         }
         let generation = st.input_generation;
-        actions.extend(st.voice.on_toggle(generation, false));
+        actions.extend(st.voice.on_toggle(generation, false, Instant::now()));
         let started_new = (!was_active || field_changed) && st.voice.is_active();
         if started_new {
             st.voice_hwnd = hwnd;

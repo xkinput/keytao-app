@@ -8,6 +8,7 @@ use keytao_ime_ipc::{VoicePhase, VoiceView};
 use voice_state::{
     is_plain_esc, voice_shortcut_enabled, FieldMatch, FieldSnapshot, VoiceClientAction,
     VoiceController, VoiceRpcResult, VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT,
+    VOICE_START_ESC_TIMEOUT,
 };
 
 fn view(
@@ -33,8 +34,8 @@ fn esc_is_swallowed_during_slow_helper_startup_while_phase_is_still_hidden() {
     let t0 = Instant::now();
     let field = FieldSnapshot::same(1);
 
-    let _ = ctrl.on_toggle(1, false);
-    assert!(ctrl.should_swallow_esc(false));
+    let _ = ctrl.on_toggle(1, false, t0);
+    assert!(ctrl.should_swallow_esc(false, t0));
 
     // Slow helper: VoiceToggle returns Hidden with nonzero present dictation.
     let _ = ctrl.on_rpc_result(
@@ -53,10 +54,10 @@ fn esc_is_swallowed_during_slow_helper_startup_while_phase_is_still_hidden() {
         t0,
     );
     assert!(
-        ctrl.should_swallow_esc(false),
-        "Esc must still be swallowed between shortcut and first Listening"
+        ctrl.should_swallow_esc(false, t0 + Duration::from_secs(5)),
+        "Esc must still be swallowed once a dictation is known to run"
     );
-    assert!(!ctrl.should_swallow_esc(true));
+    assert!(!ctrl.should_swallow_esc(true, t0));
 }
 
 #[test]
@@ -64,7 +65,7 @@ fn queued_finished_text_is_never_replaced_while_first_waits_or_is_dropped() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
     let field = FieldSnapshot::same(1);
-    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_toggle(1, false, t0);
 
     // First finished text arrives and is dispatched (in_flight = true).
     let actions = ctrl.on_rpc_result(
@@ -123,12 +124,12 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
     let field = FieldSnapshot::same(1);
 
     assert!(!ctrl.is_active());
-    assert!(!ctrl.should_swallow_esc(false));
+    assert!(!ctrl.should_swallow_esc(false, t0));
 
-    let actions = ctrl.on_toggle(1, false);
+    let actions = ctrl.on_toggle(1, false, t0);
     assert_eq!(actions, vec![VoiceClientAction::SendToggle]);
     assert!(ctrl.wants_poll_timer());
-    assert!(ctrl.should_swallow_esc(false));
+    assert!(ctrl.should_swallow_esc(false, t0));
 
     let _actions = ctrl.on_rpc_result(
         1,
@@ -204,7 +205,7 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
 #[test]
 fn password_field_blocks_toggle() {
     let mut ctrl = VoiceController::default();
-    let actions = ctrl.on_toggle(1, true);
+    let actions = ctrl.on_toggle(1, true, Instant::now());
     assert!(actions.is_empty());
     assert!(!ctrl.is_active());
 }
@@ -214,7 +215,7 @@ fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
     let field = FieldSnapshot::same(1);
-    assert!(!ctrl.should_swallow_esc(false));
+    assert!(!ctrl.should_swallow_esc(false, t0));
 
     // Plain Esc only; Shift+Esc / Ctrl+Esc / Alt+Esc / Win+Esc are never plain Esc.
     const VK_ESC: u16 = 0x1B;
@@ -235,9 +236,9 @@ fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
     assert!(!voice_shortcut_enabled(true, true));
     assert!(voice_shortcut_enabled(true, false));
 
-    let _ = ctrl.on_toggle(1, false);
-    assert!(ctrl.should_swallow_esc(false));
-    assert!(!ctrl.should_swallow_esc(true));
+    let _ = ctrl.on_toggle(1, false, t0);
+    assert!(ctrl.should_swallow_esc(false, t0));
+    assert!(!ctrl.should_swallow_esc(true, t0));
 
     let _ = ctrl.on_rpc_result(
         1,
@@ -246,8 +247,8 @@ fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
         false,
         t0,
     );
-    assert!(ctrl.should_swallow_esc(false));
-    assert!(!ctrl.should_swallow_esc(true));
+    assert!(ctrl.should_swallow_esc(false, t0));
+    assert!(!ctrl.should_swallow_esc(true, t0));
 
     let _ = ctrl.on_rpc_result(
         1,
@@ -256,7 +257,7 @@ fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
         false,
         t0,
     );
-    assert!(ctrl.should_swallow_esc(false));
+    assert!(ctrl.should_swallow_esc(false, t0));
 
     let _ = ctrl.on_rpc_result(
         1,
@@ -265,18 +266,18 @@ fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
         false,
         t0,
     );
-    assert!(!ctrl.should_swallow_esc(false));
+    assert!(!ctrl.should_swallow_esc(false, t0));
     assert!(ctrl.is_showing_error());
 
     let _ = ctrl.on_cancel();
-    assert!(!ctrl.should_swallow_esc(false));
+    assert!(!ctrl.should_swallow_esc(false, t0));
 }
 
 #[test]
 fn focus_or_window_change_cancels_on_poll_and_on_rpc_result_and_unknown_waits_300ms() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
-    let _ = ctrl.on_toggle(10, false);
+    let _ = ctrl.on_toggle(10, false, t0);
     let _ = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "旧窗口", None)),
@@ -315,7 +316,7 @@ fn focus_or_window_change_cancels_on_poll_and_on_rpc_result_and_unknown_waits_30
     assert!(!ctrl.is_active());
 
     // Focus moving BEFORE an RPC result arrives cancels immediately without committing.
-    let _ = ctrl.on_toggle(11, false);
+    let _ = ctrl.on_toggle(11, false, t0);
     let moved = FieldSnapshot {
         generation: 11,
         context: FieldMatch::Different,
@@ -340,7 +341,7 @@ fn open_composition_uses_two_separate_steps_and_fresh_10s_write_refusal_window()
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
     let field = FieldSnapshot::same(1);
-    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_toggle(1, false, t0);
     let _ = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "说话中", None)),
@@ -406,14 +407,14 @@ fn open_composition_uses_two_separate_steps_and_fresh_10s_write_refusal_window()
 fn old_server_unsupported_disables_voice_silently_without_bar_or_error() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
-    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_toggle(1, false, t0);
     let actions = ctrl.on_rpc_result(1, VoiceRpcResult::Unsupported, FieldSnapshot::same(1), false, t0);
     assert!(actions.contains(&VoiceClientAction::CloseIdle));
     assert!(actions.contains(&VoiceClientAction::DisableVoiceForSession));
     assert!(!ctrl.wants_poll_timer());
     assert!(ctrl.is_unsupported());
     assert!(ctrl.visible_view(false).is_none());
-    assert!(ctrl.on_toggle(1, false).is_empty());
+    assert!(ctrl.on_toggle(1, false, t0).is_empty());
 }
 
 #[test]
@@ -421,7 +422,7 @@ fn dropped_first_text_is_not_requeued_on_late_replay_and_second_text_proceeds() 
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
     let field = FieldSnapshot::same(1);
-    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_toggle(1, false, t0);
 
     // Text 1 arrives and is refused for 10 s -> dropped and acked.
     let actions = ctrl.on_rpc_result(
@@ -499,7 +500,7 @@ fn toggle_in_different_field_cancels_previous_waiting_text_before_starting_new()
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
     let field1 = FieldSnapshot::same(1);
-    let _ = ctrl.on_toggle(1, false);
+    let _ = ctrl.on_toggle(1, false, t0);
     let _ = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(VoiceView {
@@ -519,11 +520,99 @@ fn toggle_in_different_field_cancels_previous_waiting_text_before_starting_new()
 
     // User toggles in field 2 (generation 2): field 1's waiting text must be
     // canceled first, then a fresh dictation starts for field 2.
-    let actions = ctrl.on_toggle(2, false);
+    let actions = ctrl.on_toggle(2, false, t0);
     assert_eq!(
         actions,
         vec![VoiceClientAction::SendCancel, VoiceClientAction::SendToggle]
     );
     assert!(!ctrl.has_pending_commit());
-    assert!(ctrl.should_swallow_esc(false));
+    assert!(ctrl.should_swallow_esc(false, t0));
+}
+
+#[test]
+fn failed_voice_toggle_ends_start_immediately_without_poll_loop_and_keeps_waiting_texts() {
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
+
+    // 1. Hung server without any answer yet: Esc is swallowed for at most 1 s,
+    // and no redundant SendPoll { ack: 0 } is queued while VoiceToggle is in flight.
+    let actions = ctrl.on_toggle(1, false, t0);
+    assert_eq!(actions, vec![VoiceClientAction::SendToggle]);
+    assert!(ctrl.should_swallow_esc(false, t0));
+    assert!(ctrl.should_swallow_esc(
+        false,
+        t0 + VOICE_START_ESC_TIMEOUT - Duration::from_millis(1)
+    ));
+    assert!(
+        !ctrl.should_swallow_esc(false, t0 + VOICE_START_ESC_TIMEOUT),
+        "Esc must not be swallowed after 1 s without any answer"
+    );
+    assert!(
+        !ctrl
+            .on_poll_tick(field, false, t0 + Duration::from_millis(80))
+            .iter()
+            .any(|a| matches!(a, VoiceClientAction::SendPoll { .. })),
+        "must not queue a poll loop while initial VoiceToggle has not answered"
+    );
+
+    // 2. First failed VoiceToggle ends the start at once: awaiting_start false,
+    // no poll loop, CloseIdle emitted.
+    let fail_actions = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::TransientError,
+        field,
+        false,
+        t0 + Duration::from_millis(100),
+    );
+    assert!(
+        !ctrl.should_swallow_esc(false, t0 + Duration::from_millis(100)),
+        "first failed VoiceToggle must immediately stop swallowing Esc"
+    );
+    assert!(
+        !ctrl.wants_poll_timer(),
+        "first failed VoiceToggle must not keep a poll loop running"
+    );
+    assert!(!ctrl.is_active());
+    assert!(fail_actions.contains(&VoiceClientAction::CloseIdle));
+
+    // 3. When a finished text is already waiting, a failed subsequent VoiceToggle
+    // ends the new start immediately while keeping the waiting text intact!
+    let t1 = t0 + Duration::from_secs(5);
+    let _ = ctrl.on_toggle(1, false, t1);
+    let _ = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(1),
+            finished: Some("等待的文本".into()),
+        }),
+        field,
+        true,
+        t1,
+    );
+    assert!(ctrl.has_pending_commit());
+    assert!(!ctrl.should_swallow_esc(false, t1));
+
+    // User presses Ctrl+Alt+R while that text waits, and VoiceToggle fails.
+    let t2 = t1 + Duration::from_millis(200);
+    let _ = ctrl.on_toggle(1, false, t2);
+    assert!(ctrl.should_swallow_esc(false, t2));
+    let _ = ctrl.on_rpc_result(1, VoiceRpcResult::TransientError, field, true, t2);
+    assert!(!ctrl.should_swallow_esc(false, t2));
+    assert!(
+        ctrl.has_pending_commit(),
+        "waiting text must stay intact when a new VoiceToggle fails"
+    );
+    // Composition closes -> waiting text still commits normally!
+    let commit_actions = ctrl.on_composition_ended(field, t2 + Duration::from_millis(50));
+    assert!(commit_actions.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
+        dictation_id: 1,
+        text: "等待的文本".into(),
+    }));
 }

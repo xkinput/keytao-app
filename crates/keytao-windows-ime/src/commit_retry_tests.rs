@@ -1094,7 +1094,7 @@ fn voice_commit_uses_async_session_and_acks_only_after_write() {
         st.voice_context = Some(context.clone());
         st.input_context = crate::input_context::ContextInputState::unrestricted();
         st.keyboard_open = true;
-        let _ = st.voice.on_toggle(0, false);
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
         let _ = st.voice.on_rpc_result(
             1,
             crate::voice_state::VoiceRpcResult::View(keytao_ime_ipc::VoiceView {
@@ -1144,7 +1144,7 @@ fn voice_commit_drops_when_focus_changes_before_async_session_runs() {
         st.voice_context = Some(context.clone());
         st.input_context = crate::input_context::ContextInputState::unrestricted();
         st.keyboard_open = true;
-        let _ = st.voice.on_toggle(0, false);
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
     }
 
     super::commit_voice_text(&state, 1, 9, "旧焦点文本".into());
@@ -1166,7 +1166,7 @@ fn voice_commit_drops_when_context_becomes_restricted_before_async_session_runs(
         st.voice_context = Some(context.clone());
         st.input_context = crate::input_context::ContextInputState::unrestricted();
         st.keyboard_open = true;
-        let _ = st.voice.on_toggle(0, false);
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
     }
 
     super::commit_voice_text(&state, 1, 11, "密码框文本".into());
@@ -1190,7 +1190,7 @@ fn voice_commit_drops_when_input_scope_becomes_password_before_async_session_run
         st.voice_context = Some(context.clone());
         st.input_context = crate::input_context::ContextInputState::unrestricted();
         st.keyboard_open = true;
-        let _ = st.voice.on_toggle(0, false);
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
     }
 
     super::commit_voice_text(&state, 1, 12, "输入作用域密码".into());

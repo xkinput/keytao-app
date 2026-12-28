@@ -18,6 +18,7 @@ pub(crate) const VOICE_POLL_INTERVAL_MS: u32 = 80;
 pub(crate) const VOICE_ANIM_INTERVAL_MS: u32 = 16;
 pub(crate) const VOICE_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const VOICE_FIELD_UNKNOWN_TIMEOUT: Duration = Duration::from_millis(300);
+pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_WRITTEN_IDS: usize = 64;
 const MAX_CONSECUTIVE_ERRORS: u8 = 25;
@@ -116,7 +117,7 @@ pub(crate) struct VoiceController {
     current_connection_id: u64,
     unsupported: bool,
     active: bool,
-    awaiting_start: bool,
+    awaiting_start: Option<Instant>,
     hide_immediately: bool,
     last_view: VoiceView,
     pending_commit: Option<PendingVoiceCommit>,
@@ -154,13 +155,22 @@ impl VoiceController {
         self.pending_commit.is_some()
     }
 
-    pub(crate) fn should_swallow_esc(&self, composing: bool) -> bool {
-        !composing
-            && (self.awaiting_start
-                || matches!(
-                    self.last_view.phase,
-                    VoicePhase::Listening | VoicePhase::Converting
-                ))
+    pub(crate) fn should_swallow_esc(&self, composing: bool, now: Instant) -> bool {
+        if composing {
+            return false;
+        }
+        let dictation_running = matches!(
+            self.last_view.phase,
+            VoicePhase::Listening | VoicePhase::Converting
+        ) || (self.last_view.dictation != 0
+            && self.last_view.phase == VoicePhase::Hidden
+            && self.last_view.finished.is_none());
+        if dictation_running {
+            return true;
+        }
+        self.awaiting_start.is_some_and(|pressed_at| {
+            now.saturating_duration_since(pressed_at) < VOICE_START_ESC_TIMEOUT
+        })
     }
 
     pub(crate) fn is_showing_error(&self) -> bool {
@@ -233,7 +243,7 @@ impl VoiceController {
 
     fn reset_active_state(&mut self) {
         self.active = false;
-        self.awaiting_start = false;
+        self.awaiting_start = None;
         self.last_view = VoiceView::default();
         self.pending_commit = None;
         self.pending_ack = 0;
@@ -271,6 +281,7 @@ impl VoiceController {
         &mut self,
         generation: u64,
         blocked_or_password: bool,
+        now: Instant,
     ) -> Vec<VoiceClientAction> {
         if blocked_or_password || self.unsupported {
             return Vec::new();
@@ -285,11 +296,11 @@ impl VoiceController {
             self.started_generation = Some(generation);
             self.field_unknown_since = None;
             self.active = true;
-            self.awaiting_start = true;
+            self.awaiting_start = Some(now);
             self.hide_immediately = false;
             self.consecutive_errors = 0;
         } else if self.last_view.dictation == 0 && self.last_view.phase == VoicePhase::Hidden {
-            self.awaiting_start = true;
+            self.awaiting_start = Some(now);
             self.hide_immediately = false;
         }
         actions.push(VoiceClientAction::SendToggle);
@@ -342,24 +353,38 @@ impl VoiceController {
         match result {
             VoiceRpcResult::Unsupported => unreachable!(),
             VoiceRpcResult::TransientError => {
-                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                if field_decision == FieldDecision::OkToWrite {
-                    self.try_dispatch_pending_commit(composing, now, &mut actions);
-                }
-                if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS
-                    && self.pending_commit.is_none()
-                {
-                    self.reset_active_state();
-                    self.hide_immediately = true;
-                    actions.push(VoiceClientAction::CloseIdle);
+                if self.awaiting_start.take().is_some() {
+                    // First failed VoiceToggle ends the start at once:
+                    // awaiting_start is cleared, no poll loop, waiting texts stay.
+                    self.active = false;
+                    self.consecutive_errors = 0;
+                    if field_decision == FieldDecision::OkToWrite {
+                        self.try_dispatch_pending_commit(composing, now, &mut actions);
+                    }
+                    if !self.is_active() {
+                        self.started_generation = None;
+                        self.field_unknown_since = None;
+                        self.hide_immediately = true;
+                        actions.push(VoiceClientAction::CloseIdle);
+                    }
+                } else {
+                    self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                    if field_decision == FieldDecision::OkToWrite {
+                        self.try_dispatch_pending_commit(composing, now, &mut actions);
+                    }
+                    if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS
+                        && self.pending_commit.is_none()
+                    {
+                        self.reset_active_state();
+                        self.hide_immediately = true;
+                        actions.push(VoiceClientAction::CloseIdle);
+                    }
                 }
             }
             VoiceRpcResult::View(view) => {
                 self.consecutive_errors = 0;
                 self.current_connection_id = connection_id;
-                // Keep Esc active between shortcut and the first Listening frame
-                // while the server reports the present dictation as Hidden/Starting.
-                self.awaiting_start = view.dictation != 0 && view.phase == VoicePhase::Hidden;
+                self.awaiting_start = None;
                 if view.phase != VoicePhase::Hidden {
                     self.hide_immediately = false;
                 }
@@ -403,7 +428,7 @@ impl VoiceController {
                     && self.last_view.finished.is_none();
                 if server_idle && self.pending_commit.is_none() && self.pending_ack == 0 {
                     self.active = false;
-                    self.awaiting_start = false;
+                    self.awaiting_start = None;
                     self.started_generation = None;
                     self.field_unknown_since = None;
                     actions.push(VoiceClientAction::CloseIdle);
@@ -430,9 +455,11 @@ impl VoiceController {
         if field_decision == FieldDecision::OkToWrite {
             self.try_dispatch_pending_commit(composing, now, &mut actions);
         }
-        actions.push(VoiceClientAction::SendPoll {
-            ack: self.pending_ack,
-        });
+        if (self.active && self.awaiting_start.is_none()) || self.pending_ack != 0 {
+            actions.push(VoiceClientAction::SendPoll {
+                ack: self.pending_ack,
+            });
+        }
         actions
     }
 
