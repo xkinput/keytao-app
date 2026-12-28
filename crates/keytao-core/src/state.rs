@@ -456,17 +456,27 @@ pub(crate) fn normalize_panel_switch_updates(
     allowed.insert("ascii_mode");
     allowed.insert("ascii_punct");
 
+    let plain_switches: std::collections::HashSet<&str> = raw_switches
+        .iter()
+        .filter(|switch| switch.options.is_empty())
+        .filter_map(|switch| switch.name.as_deref().filter(|name| !name.is_empty()))
+        .chain(["ascii_mode", "ascii_punct"])
+        .collect();
+
     let mut normalized = Vec::new();
     for (name, enabled) in options {
         if !allowed.contains(name.as_str()) {
             continue;
         }
-        if *enabled {
-            if let Some(raw_group) = raw_switches
-                .iter()
-                .find(|switch| !switch.options.is_empty() && switch.options.iter().any(|opt| opt == name))
-            {
+        if let Some(raw_group) = raw_switches
+            .iter()
+            .find(|switch| !switch.options.is_empty() && switch.options.iter().any(|opt| opt == name))
+        {
+            if *enabled {
                 normalized.extend(radio_option_updates(raw_group, name));
+                continue;
+            }
+            if !plain_switches.contains(name.as_str()) {
                 continue;
             }
         }
@@ -757,5 +767,20 @@ mod tests {
             vec![("single".into(), true)]
         );
         assert!(switch_option_updates(&one_state, &visible[0].1, 2).is_err());
+
+        // Direct enabled:false on a radio-only option is ignored so the group is
+        // never left with zero options enabled; plain switches still accept false.
+        assert!(normalize_panel_switch_updates(
+            std::slice::from_ref(&radio),
+            &[("s2t".into(), false)],
+        )
+        .is_empty());
+        assert_eq!(
+            normalize_panel_switch_updates(
+                std::slice::from_ref(&one_state),
+                &[("single".into(), false)],
+            ),
+            vec![("single".into(), false)]
+        );
     }
 }

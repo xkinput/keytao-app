@@ -169,7 +169,9 @@ impl ProcessRimeState {
                     let before = global_input::InputState::read(engine);
                     engine.apply_switch_request(request, false)?;
                     global.publish(&before, &global_input::InputState::read(engine));
-                    global.live_publishable = true;
+                    global.english_mode.update_chinese_snapshot_options(
+                        request.options.iter().map(|(k, &v)| (k.as_str(), v)),
+                    );
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 engine.apply_switch_request(request, false)?;
@@ -183,9 +185,10 @@ impl ProcessRimeState {
             if !inner.ime_host || inner.user_data_dir != root {
                 continue;
             }
-            ImeRuntimeSession::rebuild_engine(&mut inner, root, &session.pending, false)?;
+            ImeRuntimeSession::rebuild_engine(&mut inner, root, &session.pending)?;
             let ImeRuntimeSessionInner {
                 engine,
+                english_mode,
                 applied_input_version,
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 pending_schema_id,
@@ -193,6 +196,11 @@ impl ProcessRimeState {
             } = &mut *inner;
             if let Some(engine) = engine.as_deref() {
                 apply(engine)?;
+                if let Some(request) = request {
+                    english_mode.update_chinese_snapshot_options(
+                        request.options.iter().map(|(k, &v)| (k.as_str(), v)),
+                    );
+                }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if let Some(id) = request.and_then(|request| request.schema_id.as_deref()) {
                     if engine.is_composing() {

@@ -689,6 +689,20 @@ impl EnglishModeController {
         std::mem::take(&mut self.last_switch_restored_snapshot)
     }
 
+    pub(crate) fn update_chinese_snapshot_options<'a>(
+        &mut self,
+        options: impl IntoIterator<Item = (&'a str, bool)>,
+    ) {
+        if self.chinese_options.is_empty() {
+            return;
+        }
+        for (name, enabled) in options {
+            if let Some(slot) = self.chinese_options.get_mut(name) {
+                *slot = enabled;
+            }
+        }
+    }
+
     pub fn switch(
         &mut self,
         engine: &dyn EnglishBackend,

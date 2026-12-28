@@ -222,8 +222,7 @@ impl ImeRuntimeSession {
     fn apply_switch_updates_locked(
         &self,
         engine: &dyn ImeBackend,
-        policy: InputContextPolicy,
-        mode: &english_mode::EnglishModeController,
+        mode: &mut english_mode::EnglishModeController,
         ime_host: bool,
         raw_switches: &[SchemaSwitch],
         applied: &[(String, bool)],
@@ -236,21 +235,24 @@ impl ImeRuntimeSession {
                 engine.set_option(name, *enabled)
             });
         }
+        mode.update_chinese_snapshot_options(applied.iter().map(|(k, v)| (k.as_str(), *v)));
         if ime_host && !PROCESS_RIME.using_libjd() {
             engine.persist_switch_options(applied);
-            if policy.learning {
-                let active_names: std::collections::HashSet<&str> = raw_switches
-                    .iter()
-                    .flat_map(|switch| switch.name.iter().chain(switch.options.iter()))
-                    .filter(|name| !name.is_empty())
-                    .map(String::as_str)
-                    .collect();
-                let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
-                let _ = schema_switch_request::record_panel_options(
-                    &schema_root,
-                    applied,
-                    |name| active_names.contains(name).then(|| engine.get_option(name)),
-                );
+            let active_names: std::collections::HashSet<&str> = raw_switches
+                .iter()
+                .flat_map(|switch| switch.name.iter().chain(switch.options.iter()))
+                .filter(|name| !name.is_empty())
+                .map(String::as_str)
+                .collect();
+            let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
+            if matches!(
+                schema_switch_request::record_panel_options(&schema_root, applied, |name| {
+                    active_names.contains(name).then(|| engine.get_option(name))
+                }),
+                Ok(true)
+            ) {
+                let live = global_input::InputState::read(engine);
+                PROCESS_RIME.publish_live_switches(&self.dirs.user, &schema_root, &live);
             }
         }
         let mut state = state.unwrap_or_else(|| engine.state());
@@ -267,7 +269,7 @@ impl ImeRuntimeSession {
             |_| {
                 self.dismiss_prediction();
                 self.context_ascii_mode.store(0, Ordering::Release);
-                self.with_engine_and_mode(|engine, policy, mode, ime_host, _| {
+                self.with_engine_and_mode(|engine, _, mode, ime_host, _| {
                     let schema_id = engine
                         .current_schema()
                         .map(|schema| schema.id)
@@ -284,7 +286,6 @@ impl ImeRuntimeSession {
                             .ok()?;
                     Some(self.apply_switch_updates_locked(
                         engine,
-                        policy,
                         mode,
                         ime_host,
                         &raw_switches,
@@ -310,7 +311,7 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction();
                 self.context_ascii_mode.store(0, Ordering::Release);
                 self.close_package_menu();
-                self.with_engine_and_mode(|engine, policy, mode, ime_host, _| {
+                self.with_engine_and_mode(|engine, _, mode, ime_host, _| {
                     let raw_switches = engine.schema_switches();
                     let applied = normalize_panel_switch_updates(&raw_switches, options);
                     if applied.is_empty() {
@@ -318,7 +319,6 @@ impl ImeRuntimeSession {
                     }
                     Some(self.apply_switch_updates_locked(
                         engine,
-                        policy,
                         mode,
                         ime_host,
                         &raw_switches,

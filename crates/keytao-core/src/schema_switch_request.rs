@@ -288,14 +288,24 @@ impl ProcessSwitchState {
     }
 
     fn acknowledge(&mut self, root: &Path, generation: u64) -> Result<(), String> {
-        let recorded = schema_switch_applied_generation(root)?.max(generation);
-        write_file_atomic(
-            &root.join(SCHEMA_SWITCH_APPLIED_FILE),
-            recorded.to_string().as_bytes(),
-        )
-        .map_err(|error| format!("save applied schema switch generation: {error}"))?;
         let applied = self.generations.entry(root.to_path_buf()).or_default();
         *applied = (*applied).max(generation);
+        let result = (|| -> Result<(), String> {
+            let recorded = schema_switch_applied_generation(root)?.max(generation);
+            write_file_atomic(
+                &root.join(SCHEMA_SWITCH_APPLIED_FILE),
+                recorded.to_string().as_bytes(),
+            )
+            .map_err(|error| format!("save applied schema switch generation: {error}"))
+        })();
+        if let Err(error) = result {
+            crate::rt_log!(
+                crate::Level::Info,
+                "error",
+                "acknowledge_schema_switches",
+                msg = error
+            );
+        }
         Ok(())
     }
 

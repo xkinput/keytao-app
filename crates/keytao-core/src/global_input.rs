@@ -52,7 +52,6 @@ pub(crate) struct GlobalInput {
     root: PathBuf,
     state: InputState,
     pub english_mode: EnglishModeController,
-    pub live_publishable: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -88,7 +87,6 @@ impl GlobalInput {
             root: schema_root.to_path_buf(),
             state,
             english_mode,
-            live_publishable: true,
         }
     }
 
@@ -224,7 +222,6 @@ mod tests {
             root: root.clone(),
             state: first.clone(),
             english_mode: EnglishModeController::default(),
-            live_publishable: true,
         };
         global.publish(&first, &first);
         assert_eq!(global.version, 1);

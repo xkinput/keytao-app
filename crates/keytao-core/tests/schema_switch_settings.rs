@@ -228,20 +228,17 @@ fn applied_request_does_not_override_later_session_choices_on_rebuild() {
         .unwrap();
     session.select_candidate_on_page(index).unwrap();
     assert!(session.get_option("mars"));
-    // Recording the F4 choice advances and acknowledges generation 2 so later
-    // reloads keep the newer F4 choice instead of replaying generation 1.
-    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
     let fresh = runtime.create_session().unwrap();
     assert!(fresh.get_option("mars"));
     runtime.reload_without_deploy().unwrap();
     assert!(session.get_option("mars"));
     assert!(fresh.get_option("mars"));
-    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
+    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 1);
     set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "mars", 0).unwrap();
     runtime.reload().unwrap();
     assert!(!session.get_option("mars"));
     assert!(!fresh.get_option("mars"));
-    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 3);
+    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
     drop(session);
     drop(fresh);
     std::fs::remove_dir_all(dir).unwrap();
@@ -618,6 +615,10 @@ fn panel_switch_options_persist_across_restart_and_align_with_app() {
         assert!(!reopened.get_option("full_pinyin"));
         // Non-saved, non-reset switch reverts to off after restart, matching librime.
         assert!(!reopened.get_option("char_priority"));
+        // First key in the restarted session (last_input_state == None) publishes
+        // the restarted live state so the App agrees on non-saved switches too.
+        assert!(reopened.process_key_result(b'a'.into(), 0).is_some());
+        reopened.reset();
         // App agrees with reopened session on every switch.
         let switches = list_schema_switches(&dir).unwrap();
         assert_eq!(switch(&switches, "s2s").value, 1);
@@ -629,6 +630,17 @@ fn panel_switch_options_persist_across_restart_and_align_with_app() {
         assert!(!reopened.get_option("s2t"));
         assert!(reopened.get_option("s2hk"));
         assert!(!reopened.get_option("s2tw"));
+        // After a rebuild (last_input_state == None), the first key publishes live switches.
+        runtime.reload_without_deploy().unwrap();
+        runtime.prewarm(Some(&reopened)).unwrap();
+        let live_path = dir.join(".keytao-live-switches.json");
+        let _ = std::fs::remove_file(&live_path);
+        assert!(!live_path.exists());
+        assert!(reopened.process_key_result(b'a'.into(), 0).is_some());
+        assert!(
+            live_path.exists(),
+            "first key after rebuild must publish .keytao-live-switches.json"
+        );
         drop(reopened);
         return;
     }
@@ -1044,7 +1056,7 @@ fn f4_choice_overrides_older_app_request_and_temp_english_keeps_snapshot() {
     assert!(first.get_option("raw_input"));
     assert!(!first.get_option("tone_display"));
 
-    // User chooses tone_display via native F4 menu in session 1.
+    // User chooses tone_display via native F4 menu in session 1; session 2 picks it up live.
     let menu = first.process_key_result(0xffc1, 0).unwrap();
     let idx = menu
         .state
@@ -1055,16 +1067,9 @@ fn f4_choice_overrides_older_app_request_and_temp_english_keeps_snapshot() {
     first.select_candidate_on_page(idx).unwrap();
     assert!(first.get_option("tone_display"));
     assert!(!first.get_option("raw_input"));
-
-    // Request file now reflects F4's tone_display, and session 2 picks it up with no loop.
-    let req = read_schema_switch_request(&dir).unwrap();
-    assert_eq!(req.options.get("tone_display"), Some(&true));
-    assert_eq!(req.options.get("raw_input"), Some(&false));
-    let gen_after_f4 = req.generation;
     assert!(second.get_option("tone_display"));
-    assert_eq!(read_schema_switch_request(&dir).unwrap().generation, gen_after_f4);
 
-    // Even a non-recorded in-session toggle (e.g. scheme hotkey) survives temporary English!
+    // An in-session toggle (native F4 / scheme hotkey) survives temporary English!
     first.set_option("tone_display", false);
     first.set_option("full_pinyin", true);
     first.set_english_mode(true).unwrap();
@@ -1083,39 +1088,170 @@ fn f4_choice_overrides_older_app_request_and_temp_english_keeps_snapshot() {
 }
 
 #[test]
-fn private_window_toggle_never_leaks_live_switches_on_rebuild_or_new_session() {
+fn private_window_panel_choice_is_visible_to_app_and_survives_restart() {
     let _serialized = serialized();
-    let (runtime, dir) = fixture_with_mars_reset("switch-private-no-leak", false);
+    let (runtime, dir) = fixture_with_mars_reset("switch-private-panel-persists", true);
+    // Start with mars=false (reset: 1 overridden by panel).
     let session = runtime.create_session().unwrap();
-    assert!(!session.get_option("mars"));
+    session
+        .set_schema_switch_options(&[("mars".into(), false)])
+        .unwrap();
     assert_eq!(switch(&list_schema_switches(&dir).unwrap(), "mars").value, 0);
 
-    // Toggle mars=true inside a private window (learning=false).
+    // Choose mars=true from the panel inside a private window (learning=false).
     session
         .set_input_policy(keytao_core::InputContextPolicy::private())
         .unwrap();
-    session.set_option("mars", true).unwrap();
+    session
+        .set_schema_switch_options(&[("mars".into(), true)])
+        .unwrap();
     assert!(session.get_option("mars"));
-    assert_eq!(switch(&list_schema_switches(&dir).unwrap(), "mars").value, 0);
+    // App sees the choice immediately even though the choice happened in a private window.
+    assert_eq!(
+        switch(&list_schema_switches(&dir).unwrap(), "mars").value,
+        1,
+        "App must see private-window panel choice at once"
+    );
+    assert_eq!(
+        read_schema_switch_request(&dir).unwrap().options.get("mars"),
+        Some(&true)
+    );
 
-    // Rebuilding the engine (reload + prewarm) must not publish private-window mars=true.
+    // After a restart (reload + new session), the choice is still there.
+    drop(session);
     runtime.reload_without_deploy().unwrap();
-    runtime.prewarm(Some(&session)).unwrap();
-    assert_eq!(
-        switch(&list_schema_switches(&dir).unwrap(), "mars").value,
-        0,
-        "rebuild_engine leaked private-window toggle to live switches"
+    let reopened = runtime.create_session().unwrap();
+    assert!(reopened.get_option("mars"));
+    assert_eq!(switch(&list_schema_switches(&dir).unwrap(), "mars").value, 1);
+
+    drop(reopened);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn app_and_panel_switches_during_temporary_english_survive_return_to_chinese() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-during-temp-en", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&path).unwrap();
+        let patched = base.replace(
+            "engine:\n",
+            concat!(
+                "  - options: [raw_input, tone_display, full_pinyin]\n",
+                "    reset: 2\n",
+                "    states: [原编码, 有声调, 无声调]\n",
+                "  - name: full_shape\n",
+                "    reset: 0\n",
+                "    states: [半角, 全角]\n",
+                "engine:\n",
+            ),
+        );
+        std::fs::write(&path, &patched).unwrap();
+        std::fs::write(
+            dir.join("easy_en.schema.yaml"),
+            patched
+                .replace(
+                    &format!("schema_id: {}", smoke_fixture::SCHEMA_ID),
+                    "schema_id: easy_en",
+                )
+                .replace("KeyTao Smoke", "Easy English"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: easy_en\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("keytao-ime.json"), br#"{"englishMode":"schema"}"#).unwrap();
+    });
+
+    let session = runtime.create_session().unwrap();
+    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(session.get_option("full_pinyin"));
+    assert!(!session.get_option("raw_input"));
+    assert!(!session.get_option("full_shape"));
+
+    // Enter temporary English (easy_en).
+    session.set_english_mode(true).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, "easy_en");
+
+    // Choose a reset radio option (raw_input) and full_shape in the App during temporary English.
+    set_schema_switch(&dir, "easy_en", "raw_input", 0).unwrap();
+    set_schema_switch(&dir, "easy_en", "full_shape", 1).unwrap();
+    // Apply while still in easy_en.
+    assert!(session.get_option("raw_input"));
+    assert!(session.get_option("full_shape"));
+
+    // Return to Chinese: both App choices made during temporary English must survive!
+    session.set_english_mode(false).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(
+        session.get_option("raw_input"),
+        "radio option with reset chosen in App during temporary English must survive return"
+    );
+    assert!(!session.get_option("full_pinyin"));
+    assert!(
+        session.get_option("full_shape"),
+        "full_shape chosen in App during temporary English must survive return"
     );
 
-    // Creating a new session must also not publish private-window mars=true.
-    let other = runtime.create_session().unwrap();
-    assert_eq!(
-        switch(&list_schema_switches(&dir).unwrap(), "mars").value,
-        0,
-        "create_session leaked private-window toggle to live switches"
+    // Also test a panel choice made during temporary English.
+    session.set_english_mode(true).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, "easy_en");
+    session
+        .set_schema_switch_options(&[
+            ("raw_input".into(), false),
+            ("tone_display".into(), true),
+            ("full_pinyin".into(), false),
+            ("full_shape".into(), false),
+        ])
+        .unwrap();
+    session.set_english_mode(false).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(
+        session.get_option("tone_display"),
+        "panel radio choice made during temporary English must survive return"
     );
+    assert!(!session.get_option("raw_input"));
+    assert!(!session.get_option("full_shape"));
 
-    drop((session, other));
+    drop(session);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unwritable_applied_file_never_bricks_typing_after_switch_request() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_mars_reset("switch-unwritable-applied", false);
+    let session = runtime.create_session().unwrap();
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "mars", 1).unwrap();
+    assert!(session.get_option("mars"));
+    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 1);
+
+    // Queue a new switch request (gen 2), then make .keytao-schema-switches.applied
+    // non-replaceable (a non-empty directory) so persisting .applied fails.
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "mars", 0).unwrap();
+    let applied_path = dir.join(SCHEMA_SWITCH_APPLIED_FILE);
+    std::fs::remove_file(&applied_path).unwrap();
+    std::fs::create_dir(&applied_path).unwrap();
+    std::fs::write(applied_path.join("blocker"), b"locked").unwrap();
+
+    // Typing must still succeed and must not brick on the failed .applied write.
+    let typed = session.process_key_result(b'a'.into(), 0);
+    assert!(
+        typed.is_some(),
+        "typing must never stop when .keytao-schema-switches.applied cannot be written"
+    );
+    assert!(!session.get_option("mars"));
+    let second = session.process_key_result(b'a'.into(), 0);
+    assert!(second.is_some());
+
+    drop(session);
     runtime.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

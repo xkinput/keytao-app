@@ -376,17 +376,15 @@ impl ImeRuntimeSession {
                     global.apply(engine, &schema_root).ok()?;
                     *applied_input_version = global.version;
                 }
-                let live_before = publish.then(|| global_input::InputState::read(engine));
-                let was_switcher = live_before
-                    .as_ref()
-                    .is_some_and(global_input::InputState::is_switcher);
-                let before = live_before.and_then(|state| {
-                    if state.is_switcher() {
-                        last_input_state.clone()
-                    } else {
-                        Some(state)
-                    }
-                });
+                let before = publish
+                    .then(|| global_input::InputState::read(engine))
+                    .and_then(|state| {
+                        if state.is_switcher() {
+                            last_input_state.clone()
+                        } else {
+                            Some(state)
+                        }
+                    });
                 if let Some(before) = &before {
                     *last_input_state = Some(before.clone());
                 }
@@ -399,35 +397,8 @@ impl ImeRuntimeSession {
                 );
                 if let Some(before) = before {
                     let after = global_input::InputState::read(engine);
-                    if was_switcher
-                        && !after.is_switcher()
-                        && before.schema_id == after.schema_id
-                        && policy.learning
-                        && !libjd
-                    {
-                        let changed_options: Vec<(String, bool)> = after
-                            .options
-                            .iter()
-                            .filter(|(name, enabled)| before.options.get(*name) != Some(*enabled))
-                            .map(|(name, enabled)| (name.clone(), *enabled))
-                            .collect();
-                        if !changed_options.is_empty() {
-                            let _ = schema_switch_request::record_panel_options(
-                                &schema_root,
-                                &changed_options,
-                                |name| after.options.get(name).copied(),
-                            );
-                        }
-                    }
                     let changed = global.publish(&before, &after);
-                    if changed {
-                        global.live_publishable = policy == InputContextPolicy::default();
-                    }
-                    if (changed || first_input)
-                        && policy == InputContextPolicy::default()
-                        && global.live_publishable
-                        && !libjd
-                    {
+                    if (changed || first_input) && policy.learning && !libjd {
                         PROCESS_RIME.publish_live_switches(
                             &self.dirs.user,
                             &schema_root,
@@ -487,16 +458,13 @@ impl ImeRuntimeSession {
     }
 
     fn refresh_if_needed(&self, inner: &mut ImeRuntimeSessionInner) -> Result<(), String> {
-        let publish_live = self.policy.current() == InputContextPolicy::default()
-            && self.context_ascii_mode.load(Ordering::Acquire) == 0;
-        Self::rebuild_engine(inner, &self.dirs.user, &self.pending, publish_live)
+        Self::rebuild_engine(inner, &self.dirs.user, &self.pending)
     }
 
     pub(crate) fn rebuild_engine(
         inner: &mut ImeRuntimeSessionInner,
         root: &Path,
         pending: &Mutex<PendingRuntimeInput>,
-        publish_live: bool,
     ) -> Result<(), String> {
         let current = PROCESS_RIME.generation.load(Ordering::SeqCst);
         if inner.generation == current && inner.engine.is_some() {
@@ -539,7 +507,7 @@ impl ImeRuntimeSession {
                 schemas.clone(),
             );
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            let can_publish_live = if inner.ime_host {
+            if inner.ime_host {
                 let mut global = lock_ignore_poison(&PROCESS_RIME.global_input);
                 let global = global_input::GlobalInput::get(
                     &mut global,
@@ -558,12 +526,7 @@ impl ImeRuntimeSession {
                 global.apply(engine.as_ref(), &schema_root)?;
                 inner.carried_ascii_mode = None;
                 inner.carried_english_mode = None;
-                publish_live && global.live_publishable
-            } else {
-                false
-            };
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let can_publish_live = inner.ime_host && publish_live;
+            }
             // Restore live language state before applying any new app request.
             let carried_ascii = inner.carried_ascii_mode.take();
             if let Some(ascii_mode) = carried_ascii {
@@ -585,10 +548,6 @@ impl ImeRuntimeSession {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             if carried_ascii.is_none() {
                 engine.apply_ascii_mode(false);
-            }
-            if can_publish_live && !PROCESS_RIME.using_libjd() {
-                let live = global_input::InputState::read(engine.as_ref());
-                PROCESS_RIME.publish_live_switches(root, &schema_root, &live);
             }
             inner.engine = Some(engine);
             inner.generation = current;

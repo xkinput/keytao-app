@@ -3421,6 +3421,12 @@ light:
         assert!(!s_ref.get_option("s2s"));
         assert!(s_ref.get_option("s2t"));
 
+        // Direct enabled:false on a radio-only option is ignored (returns null)
+        // so the group is never left with zero options enabled.
+        assert!(!call(r#"[{"name":"s2t","enabled":false}]"#));
+        assert!(!s_ref.get_option("s2s"));
+        assert!(s_ref.get_option("s2t"));
+
         keytao_destroy_session(session);
         runtime.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1998,18 +1998,30 @@ fn f4_package_menu_clears_unlabelled_radio_options_and_records_when_learning() {
     assert_eq!(req.options.get("s2t"), Some(&true));
     assert_eq!(req.options.get("s2tw"), Some(&false));
 
-    // Private window F4 choice must NOT write to schema_switch_request.
-    let gen_before_private = req.generation;
+    // Private window F4 choice is also a setting: recorded, visible to the App
+    // at once, and preserved after a restart.
     session
         .set_input_policy(InputContextPolicy::private())
         .unwrap();
     pick_unfolded("港繁");
     assert!(session.get_option("s2hk"));
     let req_after_private = read_schema_switch_request(&root).unwrap();
-    assert_eq!(req_after_private.generation, gen_before_private);
-    assert_eq!(req_after_private.options.get("s2t"), Some(&true));
+    assert_eq!(req_after_private.options.get("s2hk"), Some(&true));
+    assert_eq!(req_after_private.options.get("s2t"), Some(&false));
+    let app_switches = list_schema_switches(&root).unwrap();
+    let radio = app_switches
+        .iter()
+        .find(|s| s.name == "s2s")
+        .expect("radio switch visible to App");
+    assert_eq!(radio.value, 2, "App must see private-window F4 choice at once");
 
     drop(session);
+    runtime.reload_without_deploy().unwrap();
+    let reopened = runtime.create_session().unwrap();
+    assert!(reopened.get_option("s2hk"));
+    assert!(!reopened.get_option("s2t"));
+
+    drop(reopened);
     runtime.shutdown().unwrap();
     runtime_log::flush_blocking(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(root);
