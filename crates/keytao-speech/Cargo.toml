@@ -12,6 +12,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [features]
 default = []
 android-jni = ["dep:jni"]
+test-utils = []
 
 [dependencies]
 memmap2 = "0.9"

@@ -728,34 +728,33 @@ pub(crate) fn parse_model_header_from_file(
     })
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-utils"))]
+mod synthetic {
     use super::*;
     use std::io::Write;
-    use tempfile::NamedTempFile;
 
-    struct SyntheticSpec {
-        architecture: String,
-        input_size: u32,
-        output_size: u32,
-        attention_heads: u32,
-        num_blocks: u32,
-        tp_blocks: u32,
-        kernel_size: u32,
-        vocab_size: u32,
-        blank_id: u32,
-        query_tokens: Vec<i32>,
-        bad_vocab_bytes: Option<(usize, Vec<u8>)>,
-        extra_sv_kv: Option<(String, u32)>,
-        alignment: Option<u32>,
-        embed_rows: u64,
-        type_overrides: Vec<(String, u32)>,
-        rename_tensor: Option<(String, String)>,
-        extra_tensor: Option<(String, Vec<u64>, u32)>,
-        overlap_all_zero: bool,
-        partial_overlap: bool,
-        unaligned_first: bool,
-        truncate_by: u64,
+    pub(super) struct SyntheticSpec {
+        pub(super) architecture: String,
+        pub(super) input_size: u32,
+        pub(super) output_size: u32,
+        pub(super) attention_heads: u32,
+        pub(super) num_blocks: u32,
+        pub(super) tp_blocks: u32,
+        pub(super) kernel_size: u32,
+        pub(super) vocab_size: u32,
+        pub(super) blank_id: u32,
+        pub(super) query_tokens: Vec<i32>,
+        pub(super) bad_vocab_bytes: Option<(usize, Vec<u8>)>,
+        pub(super) extra_sv_kv: Option<(String, u32)>,
+        pub(super) alignment: Option<u32>,
+        pub(super) embed_rows: u64,
+        pub(super) type_overrides: Vec<(String, u32)>,
+        pub(super) rename_tensor: Option<(String, String)>,
+        pub(super) extra_tensor: Option<(String, Vec<u64>, u32)>,
+        pub(super) overlap_all_zero: bool,
+        pub(super) partial_overlap: bool,
+        pub(super) unaligned_first: bool,
+        pub(super) truncate_by: u64,
     }
 
     impl Default for SyntheticSpec {
@@ -791,7 +790,7 @@ mod tests {
         buf.extend_from_slice(bytes);
     }
 
-    fn build_synthetic_gguf(spec: &SyntheticSpec) -> NamedTempFile {
+    pub(super) fn write_synthetic_gguf(spec: &SyntheticSpec, file: &mut File) -> std::io::Result<()> {
         let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
             ("cmvn.shift".into(), vec![1], GGML_TYPE_F32),
             ("cmvn.scale".into(), vec![u64::from(spec.input_size)], GGML_TYPE_F32),
@@ -960,9 +959,30 @@ mod tests {
         };
         let total_size = data_off.saturating_add(max_end).saturating_sub(spec.truncate_by);
 
+        file.write_all(&buf)?;
+        file.set_len(total_size)?;
+        Ok(())
+    }
+}
+
+/// Writes a sparse synthetic GGUF file that passes [`check_model`] without storing real weights.
+/// Exposed only behind `feature = "test-utils"` for cross-crate integration tests.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn write_sparse_valid_model(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    synthetic::write_synthetic_gguf(&synthetic::SyntheticSpec::default(), &mut file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::synthetic::{SyntheticSpec, write_synthetic_gguf};
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    fn build_synthetic_gguf(spec: &SyntheticSpec) -> NamedTempFile {
         let mut file = NamedTempFile::new().unwrap();
-        file.write_all(&buf).unwrap();
-        file.as_file().set_len(total_size).unwrap();
+        write_synthetic_gguf(spec, file.as_file_mut()).unwrap();
         file
     }
 
