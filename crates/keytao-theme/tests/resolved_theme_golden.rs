@@ -77,15 +77,54 @@ fn the_look_without_a_theme_matches_its_contract_in_both_appearances() {
 
 #[test]
 fn emergency_renderer_fallbacks_match_the_look_without_a_theme() {
-    let expected: Value =
-        serde_json::from_str(include_str!("fixtures/standard-light.json")).unwrap();
+    let flow = parse_theme_source_json(include_str!("../presets/flow.json")).unwrap();
+    let android_json =
+        resolved_renderer_theme_json(&resolve_theme_source(&flow, EffectiveColorScheme::Light))
+            .unwrap();
+    let liquid_glass =
+        parse_theme_source_yaml(include_str!("../presets/liquid-glass.yaml")).unwrap();
+    let ios_json = resolved_renderer_theme_json(&resolve_theme_source(
+        &liquid_glass,
+        EffectiveColorScheme::Light,
+    ))
+    .unwrap();
+
+    if std::env::var_os("KEYTAO_UPDATE_PHONE_FALLBACKS").is_some() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(
+            root.join("../../flutter_app/android/app/src/main/assets/keytao-default-theme.json"),
+            format!("{android_json}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("../keytao-ios-ime/Sources/KeyTaoIOSIME/Resources/default-theme-light.json"),
+            format!("{ios_json}\n"),
+        )
+        .unwrap();
+        return;
+    }
+
+    let expected_android: Value = serde_json::from_str(&android_json).unwrap();
     let android =
         include_str!("../../../flutter_app/android/app/src/main/assets/keytao-default-theme.json");
-    assert_eq!(serde_json::from_str::<Value>(android).unwrap(), expected);
+    assert_eq!(
+        serde_json::from_str::<Value>(android).unwrap(),
+        expected_android,
+        "Android bundled fallback must match 流光 (keytao.flow) light"
+    );
+
+    let expected_ios: Value = serde_json::from_str(&ios_json).unwrap();
     let ios = include_str!(
         "../../keytao-ios-ime/Sources/KeyTaoIOSIME/Resources/default-theme-light.json"
     );
-    assert_eq!(serde_json::from_str::<Value>(ios).unwrap(), expected);
+    assert_eq!(
+        serde_json::from_str::<Value>(ios).unwrap(),
+        expected_ios,
+        "iOS bundled fallback must match 液态玻璃 (keytao.liquid-glass) light"
+    );
+
+    let expected_macos: Value =
+        serde_json::from_str(include_str!("fixtures/standard-light.json")).unwrap();
     let swift = include_str!("../../keytao-macos-ime/Sources/KeyTaoIME/ImeTheme.swift");
     let fallback = swift
         .split_once("private static let fallbackJSON = #\"")
@@ -94,7 +133,7 @@ fn emergency_renderer_fallbacks_match_the_look_without_a_theme() {
         .split_once("\"#")
         .unwrap()
         .0;
-    assert_eq!(serde_json::from_str::<Value>(fallback).unwrap(), expected);
+    assert_eq!(serde_json::from_str::<Value>(fallback).unwrap(), expected_macos);
 }
 
 #[test]

@@ -194,12 +194,16 @@ internal class KeytaoPressSlots {
                 KeytaoPressBody.GLOW -> color != null && amount > 0f
                 else -> false
             }
+        val sinkAmount: Float
+            get() = if (body == KeytaoPressBody.SINK) amount else 0f
         val offsetY: Float
-            get() = when (body) {
-                KeytaoPressBody.SINK -> amount
-                KeytaoPressBody.LIFT -> -3f * amount
-                else -> 0f
-            }
+            get() = offsetY(0f, 0f)
+
+        fun offsetY(shadowBlur: Float, shadowOffsetY: Float): Float = when (body) {
+            KeytaoPressBody.SINK -> hardShadowSinkDepth(shadowBlur, shadowOffsetY) * amount
+            KeytaoPressBody.LIFT -> -3f * amount
+            else -> 0f
+        }
 
         fun scale(horizontal: Boolean): Float = when (body) {
             KeytaoPressBody.SCALE -> 1f - .08f * amount
@@ -240,6 +244,27 @@ internal class KeytaoPressSlots {
 
 internal class ShadowLayer(var color: Int, var offsetY: Float, var blur: Float, val filter: BlurMaskFilter? = null) {
     var offsetX = 0f
+}
+
+internal data class HardShadowSinkGeometry(val offsetX: Float, val offsetY: Float, val visible: Boolean)
+
+internal fun hardShadowSinkDepth(shadowBlur: Float, shadowOffsetY: Float): Float =
+    if (shadowBlur == 0f && shadowOffsetY > 0f) maxOf(1f, shadowOffsetY) else 1f
+
+internal fun hardShadowSinkGeometry(
+    offsetX: Float,
+    offsetY: Float,
+    blur: Float,
+    sinkAmount: Float,
+): HardShadowSinkGeometry {
+    if (sinkAmount <= 0f || blur != 0f || offsetY <= 0f) {
+        return HardShadowSinkGeometry(offsetX, offsetY, visible = true)
+    }
+    if (sinkAmount >= 0.999f) {
+        return HardShadowSinkGeometry(0f, 0f, visible = false)
+    }
+    val remaining = 1f - sinkAmount
+    return HardShadowSinkGeometry(offsetX * remaining, offsetY * remaining, visible = true)
 }
 
 internal enum class KeytaoPressOverlay(val primitives: Int, val lifetimeMultiplier: Float, val usesGlyph: Boolean = false) {

@@ -3095,10 +3095,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     val id = theme.optString("id")
                     val name = theme.optString("name")
                     if (id.isBlank() || name.isBlank()) continue
-                    val category = when (val value = theme.optString("category")) {
-                        "solid", "image", "diy" -> value
-                        else -> if (theme.optBoolean("builtIn")) "solid" else "diy"
-                    }
+                    val category = normalizeThemeCategory(theme.optString("category"))
                     add(KeytaoThemeOption(id, name, category, theme.optBoolean("current")))
                 }
             }

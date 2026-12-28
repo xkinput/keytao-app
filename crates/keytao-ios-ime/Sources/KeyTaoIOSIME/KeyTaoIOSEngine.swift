@@ -253,12 +253,7 @@ struct KeyTaoThemeOption: Decodable, Equatable {
         name = try values.decode(String.self, forKey: .name)
         current = try values.decode(Bool.self, forKey: .current)
         let rawCategory = try values.decodeIfPresent(String.self, forKey: .category) ?? ""
-        switch rawCategory {
-        case "solid", "image", "diy":
-            category = rawCategory
-        default:
-            category = try values.decode(Bool.self, forKey: .builtIn) ? "solid" : "diy"
-        }
+        category = rawCategory == "solid" ? "solid" : "custom"
     }
 }
 

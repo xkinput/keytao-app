@@ -6,9 +6,16 @@ import UIKit
 import CKeytaoCore
 
 enum KeyboardBackgroundImage {
+    private static let bundledIDs: Set<String> = [
+        "ridge-day", "ridge-day-panel", "ridge-night", "ridge-night-panel",
+        "sky-day", "sky-day-panel", "sky-night", "sky-night-panel",
+        "leaves-day", "leaves-day-panel", "leaves-night", "leaves-night-panel",
+        "ink-mist", "tidal-blue", "dune-light",
+    ]
+
     static func file(root: URL, id: String?) -> URL? {
         guard let id else { return nil }
-        let bundled = ["ink-mist", "tidal-blue", "dune-light"].contains(id)
+        let bundled = bundledIDs.contains(id)
         let custom = id.hasPrefix("custom-") && id.utf8.count == 71 &&
             id.utf8.dropFirst(7).allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         guard bundled || custom else { return nil }

@@ -1440,6 +1440,79 @@ do {
     expect(afterDismiss.evaluateOffer(text: "关闭建议", changeCount: 11, now: 2120, timeoutSec: 30, enabled: false) == nil, true, "disabled setting never offers")
 }
 
+// Round-corner hint inset (spec 407) and pressed toolbar button foreground readability.
+do {
+    let sharp = keyTaoKeyHintInset(cornerRadius: 6, keyWidth: 34)
+    expect(abs(sharp.x - 5) < 0.001 && abs(sharp.y - 3) < 0.001, true, "sharp corner keeps (5, 3) hint inset")
+
+    let blank = keyTaoKeyHintInset(cornerRadius: 16, keyWidth: 34)
+    expect(abs(blank.x - 8.6) < 0.001 && abs(blank.y - 4.44) < 0.001, true, "blank radius 16 insets hint to (8.6, 4.44)")
+
+    let capsuleNarrow = keyTaoKeyHintInset(cornerRadius: 24, keyWidth: 34)
+    expect(abs(capsuleNarrow.x - 9.05) < 0.001 && abs(capsuleNarrow.y - 4.62) < 0.001, true, "narrow capsule clamps by keyWidth/2")
+
+    let capsuleWide = keyTaoKeyHintInset(cornerRadius: 24, keyWidth: 80)
+    expect(abs(capsuleWide.x - 12.2) < 0.001 && abs(capsuleWide.y - 5.88) < 0.001, true, "wide capsule insets by radius-8")
+
+    let darkInk = KeyTaoRgba(red: 0x2F, green: 0x2A, blue: 0x25, alpha: 255)
+    let paleCream = KeyTaoRgba(red: 0xFB, green: 0xF4, blue: 0xE6, alpha: 255)
+    let ridgeBarBg = KeyTaoRgba(red: 0xEF, green: 0xE9, blue: 0xDB, alpha: 255)
+    let ridgeIdle = KeyTaoRgba(red: 0xFB, green: 0xF7, blue: 0xEC, alpha: 0x59)
+    let ridgeSel = KeyTaoRgba(red: 0xA9, green: 0x2C, blue: 0x1D, alpha: 255)
+    let ridgePrs = KeyTaoRgba(red: 0xFB, green: 0xF7, blue: 0xEC, alpha: 0xCC)
+
+    let ridgePressedFg = KeyTaoColorMath.toolbarButtonForeground(
+        foreground: darkInk,
+        selectedForeground: paleCream,
+        buttonBackground: ridgeIdle,
+        activeBackground: ridgeIdle,
+        selectedBackground: ridgeSel,
+        pressedBackground: ridgePrs,
+        barBackground: ridgeBarBg,
+        pressed: true
+    )
+    expect(ridgePressedFg, darkInk, "ridge light pressed toolbar keeps dark foreground over pale pressedBackground")
+
+    let unchangedFg = KeyTaoColorMath.toolbarButtonForeground(
+        foreground: KeyTaoRgba(red: 0x50, green: 0x50, blue: 0x50, alpha: 255),
+        selectedForeground: KeyTaoRgba(red: 0xFF, green: 0xFF, blue: 0xFF, alpha: 255),
+        buttonBackground: ridgeIdle,
+        activeBackground: ridgeIdle,
+        selectedBackground: ridgeSel,
+        pressedBackground: ridgeIdle,
+        barBackground: ridgeBarBg,
+        pressed: true
+    )
+    expect(unchangedFg, KeyTaoRgba(red: 0x50, green: 0x50, blue: 0x50, alpha: 255), "unchanged pressedBackground keeps toolbar.foreground")
+
+    let macBlue = KeyTaoRgba(red: 0x1E, green: 0x6B, blue: 0xFC, alpha: 255)
+    let macFg = KeyTaoColorMath.toolbarButtonForeground(
+        foreground: KeyTaoRgba(red: 0x1D, green: 0x1D, blue: 0x1F, alpha: 255),
+        selectedForeground: KeyTaoRgba(red: 0xFF, green: 0xFF, blue: 0xFF, alpha: 255),
+        buttonBackground: KeyTaoRgba(red: 0, green: 0, blue: 0, alpha: 0),
+        activeBackground: KeyTaoRgba(red: 0, green: 0, blue: 0, alpha: 0),
+        selectedBackground: macBlue,
+        pressedBackground: macBlue,
+        barBackground: KeyTaoRgba(red: 0xEC, green: 0xEC, blue: 0xEE, alpha: 255),
+        pressed: true
+    )
+    expect(macFg, KeyTaoRgba(red: 0xFF, green: 0xFF, blue: 0xFF, alpha: 255), "pressed == selected uses selectedForeground when readable")
+
+    let darkPrs = KeyTaoRgba(red: 0x14, green: 0x14, blue: 0x18, alpha: 255)
+    let rescued = KeyTaoColorMath.toolbarButtonForeground(
+        foreground: KeyTaoRgba(red: 0x20, green: 0x20, blue: 0x24, alpha: 255),
+        selectedForeground: KeyTaoRgba(red: 0x22, green: 0x22, blue: 0x26, alpha: 255),
+        buttonBackground: ridgeIdle,
+        activeBackground: ridgeIdle,
+        selectedBackground: ridgeSel,
+        pressedBackground: darkPrs,
+        barBackground: ridgeBarBg,
+        pressed: true
+    )
+    let surface = KeyTaoColorMath.compositeOver(KeyTaoColorMath.deepened(darkPrs, factor: 0.14), background: ridgeBarBg)
+    expect(KeyTaoColorMath.contrastRatio(rescued, surface) >= 4.5, true, "unreadable pair falls back to >= 4.5:1")
+}
+
 if failures.isEmpty {
     print("interaction policy tests passed (\(checks) checks)")
 } else {

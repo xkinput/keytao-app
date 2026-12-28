@@ -53,6 +53,26 @@ struct KeyTaoIOSPressFx {
         let u = t - 1
         return 1 + (2.70158 * u + 1.70158) * u * u
     }
+
+    static func sinkDepth(shadowBlur: CGFloat?, shadowOffsetY: CGFloat) -> CGFloat {
+        let blur = shadowBlur ?? 0
+        let offset = max(0, shadowOffsetY)
+        return blur == 0 && offset > 0 ? max(1, offset) : 1
+    }
+
+    static func hardShadowSink(
+        offsetX: CGFloat, offsetY: CGFloat, blur: CGFloat, sinkAmount: CGFloat
+    ) -> (offsetX: CGFloat, offsetY: CGFloat, visible: Bool) {
+        let clampedY = max(0, offsetY)
+        guard sinkAmount > 0, blur == 0, clampedY > 0 else {
+            return (offsetX, offsetY, true)
+        }
+        if sinkAmount >= 0.999 {
+            return (0, 0, false)
+        }
+        let remaining = 1 - sinkAmount
+        return (offsetX * remaining, clampedY * remaining, true)
+    }
 }
 
 struct KeyTaoIOSOverlayBursts {
@@ -372,9 +392,13 @@ struct KeyPressAnimationState {
         }
     }
 
-    var offsetY: CGFloat {
+    var sinkAmount: CGFloat { fx.body == .sink ? progress : 0 }
+
+    var offsetY: CGFloat { offsetY(shadowBlur: nil, shadowOffsetY: 0) }
+
+    func offsetY(shadowBlur: CGFloat?, shadowOffsetY: CGFloat) -> CGFloat {
         switch fx.body {
-        case .sink: return progress
+        case .sink: return KeyTaoIOSPressFx.sinkDepth(shadowBlur: shadowBlur, shadowOffsetY: shadowOffsetY) * progress
         case .lift: return -3 * progress
         default: return 0
         }
@@ -671,9 +695,16 @@ func keyShadowPadding(styles: [KeyShadowGeometry]) -> CGSize {
     var layers: [(dx: CGFloat, dy: CGFloat, blur: CGFloat)] = []
     var growth: CGFloat = 0
     for style in styles {
-        layers.append((dx: clamp(style.shadowOffsetX, -4...4), dy: style.shadowOffsetY ?? 0, blur: style.shadowBlur ?? 0))
-        layers.append((dx: clamp(style.highlightOffsetX, -4...4), dy: clamp(style.highlightOffsetY, -4...4),
+        let shadowY = style.shadowOffsetY ?? 0
+        let shadowBlur = style.shadowBlur ?? 0
+        let highlightY = clamp(style.highlightOffsetY, -4...4)
+        layers.append((dx: clamp(style.shadowOffsetX, -4...4), dy: shadowY, blur: shadowBlur))
+        layers.append((dx: clamp(style.highlightOffsetX, -4...4), dy: highlightY,
                        blur: clamp(style.highlightBlur, 0...8)))
+        if (style.body == nil || style.body == .sink) && shadowBlur == 0 && shadowY > 0 {
+            let sink = KeyTaoIOSPressFx.sinkDepth(shadowBlur: shadowBlur, shadowOffsetY: shadowY)
+            layers.append((dx: 0, dy: sink + max(0, highlightY), blur: 0))
+        }
         guard let body = style.body, body != .sink else { continue }
         growth = 6
         if body == .lift { layers.append((dx: 0, dy: 3, blur: 6)) }

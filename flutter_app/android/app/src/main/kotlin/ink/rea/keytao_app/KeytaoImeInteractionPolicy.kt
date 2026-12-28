@@ -694,6 +694,61 @@ internal object KeytaoColorMath {
 
 internal data class KeytaoRgba(val red: Int, val green: Int, val blue: Int, val alpha: Int = 255)
 
+internal data class KeyHintInset(val x: Float, val y: Float)
+
+internal fun keyHintInsetDp(cornerRadiusDp: Float, keyWidthDp: Float): KeyHintInset {
+    val extra = maxOf(0f, minOf(cornerRadiusDp, keyWidthDp / 2f) - 8f)
+    return KeyHintInset(x = 5f + extra * 0.45f, y = 3f + extra * 0.18f)
+}
+
+internal fun darkenRgba(color: KeytaoRgba, factor: Float): KeytaoRgba {
+    val scale = (1f - factor).coerceIn(0f, 1f)
+    return KeytaoRgba(
+        red = kotlin.math.round(color.red * scale).toInt().coerceIn(0, 255),
+        green = kotlin.math.round(color.green * scale).toInt().coerceIn(0, 255),
+        blue = kotlin.math.round(color.blue * scale).toInt().coerceIn(0, 255),
+        alpha = color.alpha,
+    )
+}
+
+internal fun toolbarButtonForeground(
+    foreground: KeytaoRgba,
+    selectedForeground: KeytaoRgba,
+    buttonBackground: KeytaoRgba,
+    activeBackground: KeytaoRgba,
+    selectedBackground: KeytaoRgba,
+    pressedBackground: KeytaoRgba,
+    barBackground: KeytaoRgba,
+    pressed: Boolean,
+    active: Boolean = true,
+    selected: Boolean = false,
+): KeytaoRgba {
+    if (selected && !pressed) {
+        val surface = KeytaoColorMath.compositeOver(darkenRgba(selectedBackground, 0.11f), barBackground)
+        return KeytaoColorMath.readableForeground(
+            preferred = selectedForeground,
+            over = surface,
+            fallbacks = listOf(foreground),
+            minRatio = 4.5,
+        )
+    }
+    if (!pressed) return foreground
+    val idleBackground = if (active) activeBackground else buttonBackground
+    if (pressedBackground == idleBackground && !selected) {
+        return foreground
+    }
+    val surface = KeytaoColorMath.compositeOver(darkenRgba(pressedBackground, 0.14f), barBackground)
+    val prefersSelected = selected || pressedBackground == selectedBackground
+    val preferred = if (prefersSelected) selectedForeground else foreground
+    val fallback = if (prefersSelected) foreground else selectedForeground
+    return KeytaoColorMath.readableForeground(
+        preferred = preferred,
+        over = surface,
+        fallbacks = listOf(fallback),
+        minRatio = 4.5,
+    )
+}
+
 /** Unified, bounded typography hierarchy shared by Clipboard, Rime Options, Phrases, and Settings panels. */
 internal object KeytaoPanelTypography {
     fun scale(candidateFontScale: Float, themeFontScale: Float): Float {
