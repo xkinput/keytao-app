@@ -640,6 +640,46 @@ pub fn ai_accent_color(theme: &ResolvedImeTheme) -> RgbaColor {
     }
 }
 
+/// Synthetic thickening factor shared by Windows and Linux renderers when a font
+/// family lacks a real Medium (500) or Bold (>=600) face:
+/// - `1.0`: wanted >= 600 and the closest real face is more than 150 lighter
+/// - `0.45`: wanted in 500..600 (e.g. default theme's Medium 500) and the closest
+///   real face is more than 50 lighter (e.g. Noto Sans CJK / Microsoft YaHei
+///   shipping only Regular 400 and Bold 700)
+/// - `0.0`: real face (or variable font) is close enough; no thickening.
+pub fn synthetic_bold_strength(wanted_weight: u16, face_weight: u16) -> f32 {
+    if wanted_weight >= 600 && face_weight.saturating_add(150) < wanted_weight {
+        1.0
+    } else if (500..600).contains(&wanted_weight)
+        && face_weight.saturating_add(50) < wanted_weight
+    {
+        0.45
+    } else {
+        0.0
+    }
+}
+
+/// Effective synthetic thickening strength for a specific character.
+/// Under gentle synthetic Medium thickening (`0 < base < 0.99`), ASCII digits
+/// (`0..=9`) receive `2.2x` strength (capped at `1.0`) to match macOS SF Pro's
+/// optical-size (`opsz`) digit stem weight at label sizes (10-12 pt).
+pub fn effective_synthetic_strength(ch: char, base_strength: f32) -> f32 {
+    if base_strength <= 0.0 {
+        0.0
+    } else if base_strength < 0.99 && ch.is_ascii_digit() {
+        (base_strength * 2.2).min(1.0)
+    } else {
+        base_strength
+    }
+}
+
+/// Effective alpha for muted inline-correction spans (`context`, `wrong`, `arrow`)
+/// matching macOS CoreGraphics rendered peak alpha: `1 - (1 - a)^2`.
+pub fn muted_span_opacity(base_opacity: f32) -> f32 {
+    let a = base_opacity.clamp(0.0, 1.0);
+    1.0 - (1.0 - a) * (1.0 - a)
+}
+
 /// None when the entrance is over; offset in px (downwards), opacity 0..1.
 pub fn entrance(elapsed: Duration, scale: f32) -> Option<(f32, f32)> {
     let secs = elapsed.as_secs_f32();
@@ -1494,5 +1534,30 @@ mod tests {
         assert!(corr.arrow.size.is_finite() && corr.arrow.size >= 10.0);
 
         assert!(entrance(Duration::from_millis(0), f32::NAN).is_some());
+    }
+
+    #[test]
+    fn synthetic_bold_strength_thickens_only_missing_medium_or_bold() {
+        assert_approx(synthetic_bold_strength(300, 400), 0.0);
+        assert_approx(synthetic_bold_strength(400, 400), 0.0);
+        assert_approx(synthetic_bold_strength(500, 400), 0.45);
+        assert_approx(synthetic_bold_strength(500, 500), 0.0);
+        assert_approx(synthetic_bold_strength(500, 460), 0.0);
+        assert_approx(synthetic_bold_strength(600, 400), 1.0);
+        assert_approx(synthetic_bold_strength(600, 500), 0.0);
+        assert_approx(synthetic_bold_strength(600, 700), 0.0);
+        assert_approx(synthetic_bold_strength(700, 400), 1.0);
+        assert_approx(synthetic_bold_strength(700, 500), 1.0);
+        assert_approx(synthetic_bold_strength(700, 600), 0.0);
+        assert_approx(synthetic_bold_strength(700, 700), 0.0);
+
+        assert_approx(effective_synthetic_strength('5', 0.45), 0.99);
+        assert_approx(effective_synthetic_strength('好', 0.45), 0.45);
+        assert_approx(effective_synthetic_strength('5', 0.0), 0.0);
+        assert_approx(effective_synthetic_strength('5', 1.0), 1.0);
+
+        assert_approx(muted_span_opacity(0.62), 0.8556);
+        assert_approx(muted_span_opacity(0.55), 0.7975);
+        assert_approx(muted_span_opacity(0.48), 0.7296);
     }
 }
