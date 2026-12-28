@@ -291,12 +291,14 @@ Future<String?> showVoiceEngineChooser(
   required String selectedId,
   required List<VoiceEngineOption> systemEngines,
   required SpeechModelView model,
+  bool showSenseVoice = true,
 }) => showAppDialog<String>(
   context,
   builder: (context) => VoiceEngineChooser(
     selectedId: selectedId,
     systemEngines: systemEngines,
     model: model,
+    showSenseVoice: showSenseVoice,
     onSelect: (id) => Navigator.pop(context, id),
     onCancel: () => Navigator.pop(context),
   ),
@@ -309,6 +311,7 @@ class VoiceEngineChooser extends StatelessWidget {
     required this.selectedId,
     required this.systemEngines,
     required this.model,
+    this.showSenseVoice = true,
     required this.onSelect,
     required this.onCancel,
   });
@@ -316,6 +319,7 @@ class VoiceEngineChooser extends StatelessWidget {
   final String selectedId;
   final List<VoiceEngineOption> systemEngines;
   final SpeechModelView model;
+  final bool showSenseVoice;
   final ValueChanged<String> onSelect;
   final VoidCallback onCancel;
 
@@ -355,17 +359,19 @@ class VoiceEngineChooser extends StatelessWidget {
                 onPress: () => onSelect(engine.id),
               ),
             ),
-          Padding(
-            padding: const EdgeInsets.only(top: AppSpace.s4, bottom: AppSpace.s8),
-            child: Text('离线', style: labelStyle),
-          ),
-          _VoiceEngineChoiceCard(
-            key: const ValueKey('voice-engine-option-sensevoice'),
-            label: senseVoiceEngineName,
-            subtitle: offlineSubtitle,
-            selected: selectedId == senseVoiceEngineId,
-            onPress: () => onSelect(senseVoiceEngineId),
-          ),
+          if (showSenseVoice) ...[
+            Padding(
+              padding: const EdgeInsets.only(top: AppSpace.s4, bottom: AppSpace.s8),
+              child: Text('离线', style: labelStyle),
+            ),
+            _VoiceEngineChoiceCard(
+              key: const ValueKey('voice-engine-option-sensevoice'),
+              label: senseVoiceEngineName,
+              subtitle: offlineSubtitle,
+              selected: selectedId == senseVoiceEngineId,
+              onPress: () => onSelect(senseVoiceEngineId),
+            ),
+          ],
         ],
       ),
     );

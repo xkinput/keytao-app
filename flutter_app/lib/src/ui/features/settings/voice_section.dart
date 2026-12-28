@@ -50,25 +50,31 @@ class VoiceSection extends StatelessWidget {
         )
       : _android(context);
 
-  SpeechModelView _modelView(Map<String, dynamic>? status) {
+  SpeechModelView _modelView(
+    Map<String, dynamic>? status, {
+    required bool senseVoiceSupported,
+  }) {
     final c = controller;
     final dto = c.speechModel;
     final installedFallback = status?['senseVoiceInstalled'] == true;
-    final SpeechModelPhase phase;
+    final SpeechModelPhase rawPhase;
     if (c.isDownloadingSpeechModel) {
-      phase = SpeechModelPhase.downloading;
+      rawPhase = SpeechModelPhase.downloading;
     } else if (dto != null) {
-      phase = switch (dto.kind) {
+      rawPhase = switch (dto.kind) {
         'downloading' => SpeechModelPhase.downloading,
         'update' => SpeechModelPhase.update,
         'ready' => SpeechModelPhase.ready,
         _ => installedFallback ? SpeechModelPhase.ready : SpeechModelPhase.none,
       };
     } else if (installedFallback) {
-      phase = SpeechModelPhase.ready;
+      rawPhase = SpeechModelPhase.ready;
     } else {
-      phase = SpeechModelPhase.none;
+      rawPhase = SpeechModelPhase.none;
     }
+    final phase = !senseVoiceSupported && rawPhase == SpeechModelPhase.update
+        ? SpeechModelPhase.ready
+        : rawPhase;
     return SpeechModelView(
       phase: phase,
       doneBytes: c.speechModelDoneBytes,
@@ -85,7 +91,8 @@ class VoiceSection extends StatelessWidget {
     final busy = c.voiceInputBusy;
     bool flag(String name) => status?[name] == true;
     final enabled = status?['enabled'] != false;
-    final model = _modelView(status);
+    final senseVoiceSupported = status?['senseVoiceSupported'] != false;
+    final model = _modelView(status, senseVoiceSupported: senseVoiceSupported);
     final usesSenseVoice =
         flag('usesSenseVoice') ||
         status?['preferredEngineComponent'] == senseVoiceEngineId;
@@ -94,7 +101,9 @@ class VoiceSection extends StatelessWidget {
     final hasSystemEngine =
         rawEngines.isNotEmpty || (!usesSenseVoice && flag('recognitionAvailable'));
     final selected = flag('engineSelected');
-    final invalid = !usesSenseVoice && flag('selectionInvalid');
+    final invalid =
+        (!usesSenseVoice && flag('selectionInvalid')) ||
+        (usesSenseVoice && !senseVoiceSupported);
     final hasSettings = !usesSenseVoice && flag('hasModelSettings');
     final granted = flag('permissionGranted');
     final denied = flag('permissionPermanentlyDenied');
@@ -102,6 +111,8 @@ class VoiceSection extends StatelessWidget {
 
     final engine = status == null
         ? AppStrings.checking
+        : usesSenseVoice && !senseVoiceSupported
+        ? '已失效'
         : usesSenseVoice
         ? senseVoiceEngineName
         : invalid
@@ -116,11 +127,20 @@ class VoiceSection extends StatelessWidget {
         ? AppStrings.voiceFollowSystem
         : '已选择';
 
-    final pick = busy || status == null || !enabled
+    final canChooseEngine =
+        hasSystemEngine || senseVoiceSupported || usesSenseVoice;
+    final pick = busy || status == null || !enabled || !canChooseEngine
         ? null
-        : () => _chooseEngine(context, status, model);
+        : () => _chooseEngine(
+            context,
+            status,
+            model,
+            senseVoiceSupported: senseVoiceSupported,
+          );
     final (state, tone) = voiceState(status);
     final isDownloading = model.phase == SpeechModelPhase.downloading;
+    final showOfflineModelSection =
+        senseVoiceSupported || model.isInstalled || isDownloading;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -140,7 +160,7 @@ class VoiceSection extends StatelessWidget {
           ],
           children: [
             if (status != null && enabled)
-              if (usesSenseVoice && !senseVoiceInstalled)
+              if (usesSenseVoice && senseVoiceSupported && !senseVoiceInstalled)
                 NoticeBanner(
                   tone: Tone.warning,
                   title: 'SenseVoice 离线模型尚未下载。',
@@ -160,46 +180,52 @@ class VoiceSection extends StatelessWidget {
                   ],
                 )
               else if (!usesSenseVoice && !hasSystemEngine)
-                NoticeBanner(
-                  tone: Tone.warning,
-                  title: senseVoiceInstalled
-                      ? '未检测到系统语音引擎，可切换为离线模型 SenseVoice。'
-                      : '未检测到系统语音引擎，可下载离线模型 SenseVoice 使用。',
-                  actions: [
-                    if (senseVoiceInstalled)
-                      AppButton(
-                        '使用 SenseVoice',
-                        rank: ButtonRank.primary,
-                        onPress: busy
-                            ? null
-                            : () => c.setVoiceEngine(senseVoiceEngineId),
+                senseVoiceSupported
+                    ? NoticeBanner(
+                        tone: Tone.warning,
+                        title: senseVoiceInstalled
+                            ? '未检测到系统语音引擎，可切换为离线模型 SenseVoice。'
+                            : '未检测到系统语音引擎，可下载离线模型 SenseVoice 使用。',
+                        actions: [
+                          if (senseVoiceInstalled)
+                            AppButton(
+                              '使用 SenseVoice',
+                              rank: ButtonRank.primary,
+                              onPress: busy
+                                  ? null
+                                  : () => c.setVoiceEngine(senseVoiceEngineId),
+                            )
+                          else if (!isDownloading)
+                            AppButton(
+                              '下载 SenseVoice',
+                              rank: ButtonRank.primary,
+                              onPress: c.speechModelBusy
+                                  ? null
+                                  : () => _askAndDownload(
+                                      context,
+                                      model,
+                                      selectWhenDone: true,
+                                    ),
+                            ),
+                        ],
                       )
-                    else if (!isDownloading)
-                      AppButton(
-                        '下载 SenseVoice',
-                        rank: ButtonRank.primary,
-                        onPress: c.speechModelBusy
-                            ? null
-                            : () => _askAndDownload(
-                                context,
-                                model,
-                                selectWhenDone: true,
-                              ),
-                      ),
-                  ],
-                )
-              else if (!usesSenseVoice && (invalid || !selected))
+                    : const NoticeBanner(
+                        tone: Tone.warning,
+                        title: AppStrings.voiceEngineNotInstalled,
+                      )
+              else if (invalid || (!usesSenseVoice && !selected))
                 NoticeBanner(
                   tone: Tone.warning,
                   title: invalid
                       ? AppStrings.voiceEngineSelectionInvalid
                       : AppStrings.voiceEngineNotSelected,
                   actions: [
-                    AppButton(
-                      AppStrings.voiceChooseEngine,
-                      rank: ButtonRank.primary,
-                      onPress: pick,
-                    ),
+                    if (pick != null)
+                      AppButton(
+                        AppStrings.voiceChooseEngine,
+                        rank: ButtonRank.primary,
+                        onPress: pick,
+                      ),
                   ],
                 )
               else if (!granted)
@@ -267,29 +293,34 @@ class VoiceSection extends StatelessWidget {
             ),
           ],
         ),
-        PageSection(
-          title: '离线模型',
-          children: [
-            SettingGroup(
-              children: [
-                SpeechModelRow(
-                  model: model,
-                  busy: c.speechModelBusy,
-                  onDownload: () => _askAndDownload(
-                    context,
-                    model,
-                    selectWhenDone: !hasSystemEngine,
+        if (showOfflineModelSection)
+          PageSection(
+            title: '离线模型',
+            children: [
+              SettingGroup(
+                children: [
+                  SpeechModelRow(
+                    model: model,
+                    busy: c.speechModelBusy,
+                    onDownload: senseVoiceSupported
+                        ? () => _askAndDownload(
+                            context,
+                            model,
+                            selectWhenDone: !hasSystemEngine,
+                          )
+                        : null,
+                    onCancel: c.cancelSpeechModelDownload,
+                    onUpdate: senseVoiceSupported
+                        ? () => c.downloadSpeechModel()
+                        : null,
+                    onDelete: c.deleteSpeechModel,
                   ),
-                  onCancel: c.cancelSpeechModelDownload,
-                  onUpdate: () => c.downloadSpeechModel(),
-                  onDelete: c.deleteSpeechModel,
-                ),
-              ],
-            ),
-            if (c.speechModelError case final error?)
-              NoticeBanner(tone: Tone.error, title: error),
-          ],
-        ),
+                ],
+              ),
+              if (c.speechModelError case final error?)
+                NoticeBanner(tone: Tone.error, title: error),
+            ],
+          ),
       ],
     );
   }
@@ -311,8 +342,9 @@ class VoiceSection extends StatelessWidget {
   Future<void> _chooseEngine(
     BuildContext context,
     Map<String, dynamic> status,
-    SpeechModelView model,
-  ) async {
+    SpeechModelView model, {
+    required bool senseVoiceSupported,
+  }) async {
     final current = status['preferredEngineComponent'] as String? ?? '';
     final systemEngines = <VoiceEngineOption>[
       const VoiceEngineOption(id: '', label: AppStrings.voiceFollowSystem),
@@ -328,6 +360,7 @@ class VoiceSection extends StatelessWidget {
       selectedId: current,
       systemEngines: systemEngines,
       model: model,
+      showSenseVoice: senseVoiceSupported,
     );
     if (picked == null || !context.mounted) return;
     if (picked == senseVoiceEngineId) {

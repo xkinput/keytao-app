@@ -18,6 +18,7 @@ import 'package:keytao/src/rust/api/core.dart'
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
+        SpeechModelStatusDto,
         WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -750,6 +751,34 @@ class FakeCore implements RustLibApi {
     return const DebugLogFileDto(lines: ['runtime'], truncated: true);
   }
 
+  Completer<SpeechModelStatusDto>? speechModelDownloadGate;
+
+  @override
+  Future<SpeechModelStatusDto> crateApiCoreDownloadSpeechModel() async {
+    calls.add('downloadSpeechModel');
+    if (speechModelDownloadGate != null) {
+      return speechModelDownloadGate!.future;
+    }
+    return SpeechModelStatusDto(
+      id: 'sensevoice-small',
+      kind: 'ready',
+      installed: true,
+      done: BigInt.zero,
+      total: BigInt.zero,
+    );
+  }
+
+  @override
+  Future<SpeechModelStatusDto> crateApiCoreSpeechModelStatus({
+    required bool checkRemote,
+  }) async => SpeechModelStatusDto(
+    id: 'sensevoice-small',
+    kind: 'none',
+    installed: false,
+    done: BigInt.zero,
+    total: BigInt.zero,
+  );
+
   @override
   Future<DebugLogsDto> crateApiCoreReadDebugLogs() async {
     calls.add('system');
@@ -781,6 +810,19 @@ class FakeAndroid extends AndroidHost {
     'enabled': true,
     'selected': true,
   };
+
+  final selectedVoiceEngines = <String?>[];
+
+  @override
+  Future<Map<String, dynamic>> setVoiceEngine(String? component) async {
+    calls.add('setVoiceEngine:$component');
+    selectedVoiceEngines.add(component);
+    return {
+      ...await voiceInputStatus(),
+      'preferredEngineComponent': component,
+      'usesSenseVoice': component == 'keytao:sensevoice',
+    };
+  }
 
   @override
   Future<Map<String, dynamic>> voiceInputStatus() async => {
@@ -2146,6 +2188,36 @@ void main() {
       expect(controller.desktopAiLivePolishHotkey, 'disabled');
       expect(await controller.selectSchema('clean'), isTrue);
       expect(controller.desktopAiLivePolishHotkey, 'Control+Alt+p');
+    },
+  );
+
+  test(
+    'manually picking another voice engine during SenseVoice download clears selectWhenDone',
+    () async {
+      final gate = Completer<SpeechModelStatusDto>();
+      core.speechModelDownloadGate = gate;
+
+      final downloadFuture = controller.downloadSpeechModel(selectWhenDone: true);
+      await settle();
+      expect(controller.speechModelBusy, isTrue);
+
+      // User manually picks a system engine while the model is downloading.
+      expect(await controller.setVoiceEngine('com.google.android.tts/.Svc'), isTrue);
+      expect(android.selectedVoiceEngines, ['com.google.android.tts/.Svc']);
+
+      // Download finishes -> must NOT override the user's manual engine choice with SenseVoice.
+      gate.complete(
+        SpeechModelStatusDto(
+          id: 'sensevoice-small',
+          kind: 'ready',
+          installed: true,
+          done: BigInt.zero,
+          total: BigInt.zero,
+        ),
+      );
+      expect(await downloadFuture, isTrue);
+      expect(android.selectedVoiceEngines, ['com.google.android.tts/.Svc']);
+      expect(controller.voiceInput?['usesSenseVoice'], isNot(true));
     },
   );
 }

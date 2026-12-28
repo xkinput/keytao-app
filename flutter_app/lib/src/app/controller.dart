@@ -7332,9 +7332,14 @@ class AppController extends ChangeNotifier {
     voiceInput = await android.requestVoicePermission();
   });
 
-  Future<bool> setVoiceEngine(String? component) => _runVoiceInputAction(() async {
-    voiceInput = await android.setVoiceEngine(component);
-  });
+  Future<bool> setVoiceEngine(String? component) {
+    if (component != 'keytao:sensevoice') {
+      _selectSenseVoiceAfterDownload = false;
+    }
+    return _runVoiceInputAction(() async {
+      voiceInput = await android.setVoiceEngine(component);
+    });
+  }
 
   Future<bool> openVoiceModelSettings() =>
       _runVoiceInputAction(android.openVoiceModelSettings);
