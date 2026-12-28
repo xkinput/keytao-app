@@ -40,8 +40,24 @@ data class KeytaoColor(val red: Int, val green: Int, val blue: Int, val alpha: I
 
 internal fun JSONObject.themeColor(field: String): KeytaoColor = getJSONObject(field).toKeytaoColor()
 
+internal fun normalizeThemeCategory(raw: String?): String = if (raw == "solid") "solid" else "custom"
+
+internal val KEYBOARD_THEME_SECTIONS: List<Pair<String, String>> = listOf(
+    "solid" to "纯色",
+    "custom" to "定制",
+)
+
+internal fun groupThemeOptionsBySection(
+    themes: List<KeytaoThemeOption>,
+): List<Pair<String, List<KeytaoThemeOption>>> = KEYBOARD_THEME_SECTIONS.mapNotNull { (category, title) ->
+    val matching = themes.filter { normalizeThemeCategory(it.category) == category }
+    if (matching.isEmpty()) null else title to matching
+}
+
 internal object KeyboardBackgroundImage {
-    private val validId = Regex("ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64}")
+    private val validId = Regex(
+        "(?:ridge|sky|leaves)-(?:day|night)(?:-panel)?|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64}"
+    )
 
     fun file(root: File?, id: String?): File? =
         if (root != null && id != null && validId.matches(id)) File(root, "theme-backgrounds/$id.png") else null

@@ -3246,7 +3246,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawBannerBackButton(canvas: Canvas, rect: RectF, pressed: Boolean) {
         drawToolbarSurface(canvas, rect, pressed)
-        val color = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
+        val color = toolbarForegroundColor(pressed = pressed, active = false)
         drawToolbarIcon(canvas, ToolbarIcon.BACK, rect, color, fallbackLabel = KeytaoTablerIcons.FALLBACK_CHEVRON_LEFT)
     }
 
@@ -3275,7 +3275,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawCandidateExpandButton(canvas: Canvas, rect: RectF) {
         drawToolbarSurface(canvas, rect, candidateExpandPressed)
-        val color = theme.toolbar.themeColor(if (candidateExpandPressed) "selectedForeground" else "foreground").toArgb()
+        val color = toolbarForegroundColor(pressed = candidateExpandPressed, active = false)
         val glyph = if (candidatePanelExpanded) KeytaoTablerIcons.CHEVRON_UP else KeytaoTablerIcons.CHEVRON_DOWN
         val fallback = if (candidatePanelExpanded) KeytaoTablerIcons.FALLBACK_CHEVRON_UP else KeytaoTablerIcons.FALLBACK_CHEVRON_DOWN
         drawIcon(canvas, glyph, rect.centerX(), rect.centerY(), minOf(dp(20f), rect.width(), rect.height()), color, fallback)
@@ -3967,9 +3967,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             val availableThemes = if (schemaReady) rimeOptionsState.themes else emptyList()
             var themeIndex = -5100
-            listOf("solid" to "纯色", "image" to "图片", "diy" to "DIY").forEachIndexed { index, (category, title) ->
-                val themes = availableThemes.filter { it.category == category }
-                if (themes.isEmpty()) return@forEachIndexed
+            groupThemeOptionsBySection(availableThemes).forEachIndexed { index, (title, themes) ->
                 items.add(
                     CandidateDrawItem(
                         index = -5000 - index,
@@ -4807,7 +4805,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         drawToolbarSurface(canvas, rect, pressed = pressed, active = false, selected = accentFilled)
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = sp(panelFooterTextSizeSp())
-        textPaint.color = theme.toolbar.themeColor(if (accentFilled || pressed) "selectedForeground" else "foreground").toArgb()
+        textPaint.color = toolbarForegroundColor(pressed = pressed, active = false, selected = accentFilled)
         canvas.drawText(label, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
     }
 
@@ -4855,7 +4853,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawSettingsFooterChip(canvas: Canvas, item: CandidateDrawItem, rect: RectF, pressed: Boolean) {
         drawToolbarSurface(canvas, rect, pressed = pressed, active = false, selected = false)
-        val fgColor = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
+        val fgColor = toolbarForegroundColor(pressed = pressed, active = false)
         textPaint.textSize = sp(panelFooterTextSizeSp())
         textPaint.color = fgColor
         if (item.command?.type == KeyCommandTypes.OPEN_PAGE && item.command.value == "settings" && iconPaint.typeface != null) {
@@ -5379,7 +5377,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val langPressed = searchBarPressedPart == SearchBarPart.LANG
             drawToolbarSurface(canvas, langRect, pressed = langPressed, active = true, selected = false)
             val icon = if (unifiedSearchEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE
-            val iconColor = theme.toolbar.themeColor(if (langPressed) "selectedForeground" else "foreground").toArgb()
+            val iconColor = toolbarForegroundColor(pressed = langPressed, active = true)
             drawToolbarIcon(canvas, icon, langRect, iconColor, fallbackLabel = languageModeLabel(unifiedSearchEnglishMode))
         }
 
@@ -5755,7 +5753,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
         canvas.save()
         canvas.clipRect(item.rect.left + padding, item.rect.top, item.rect.right - padding, item.rect.bottom)
-        textPaint.color = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
+        textPaint.color = toolbarForegroundColor(pressed = pressed, active = true)
         canvas.drawText(item.label, labelX, textY, textPaint)
 
         textPaint.textSize = sp(commentSizeSp)
@@ -5874,10 +5872,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawToolbarChip(canvas: Canvas, item: ToolbarRect) {
         val pressed = isToolbarPressed(item)
         val aiActive = item.icon == ToolbarIcon.AI && aiWorkingActive
-        drawToolbarSurface(canvas, item.rect, pressed, isSoftAccentToolbar(item) || aiActive, item.selected)
+        val active = isSoftAccentToolbar(item) || aiActive
+        drawToolbarSurface(canvas, item.rect, pressed, active, item.selected)
 
         textPaint.textAlign = Paint.Align.CENTER
-        val color = theme.toolbar.themeColor(if (pressed || item.selected) "selectedForeground" else "foreground").toArgb()
+        val color = toolbarForegroundColor(pressed = pressed, active = active, selected = item.selected)
         val hasIconFont = iconPaint.typeface != null
         if (item.icon == ToolbarIcon.AI) {
             drawToolbarIcon(canvas, item.icon, item.rect, color, fallbackLabel = item.label)
@@ -5896,6 +5895,29 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 canvas.drawText(resolved.text, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
             }
         }
+    }
+
+    private fun toolbarForegroundColor(
+        pressed: Boolean,
+        active: Boolean = true,
+        selected: Boolean = false,
+    ): Int {
+        val barBg = KeytaoColorMath.compositeOver(
+            theme.toolbar.themeColor("background").toRgba(),
+            effectiveKeyboardBackgroundRgba(),
+        )
+        return toolbarButtonForeground(
+            foreground = theme.toolbar.themeColor("foreground").toRgba(),
+            selectedForeground = theme.toolbar.themeColor("selectedForeground").toRgba(),
+            buttonBackground = theme.toolbar.themeColor("buttonBackground").toRgba(),
+            activeBackground = theme.toolbar.themeColor("activeBackground").toRgba(),
+            selectedBackground = theme.toolbar.themeColor("selectedBackground").toRgba(),
+            pressedBackground = theme.toolbar.themeColor("pressedBackground").toRgba(),
+            barBackground = barBg,
+            pressed = pressed,
+            active = active,
+            selected = selected,
+        ).toArgb()
     }
 
     private fun darkenToolbarColor(argb: Int, factor: Float): Int {
@@ -6539,10 +6561,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         keyRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
         val label = displayLabel(key)
         val command = actionForMode(key)
-        if (pressProgress > 0f) {
-            keyRect.offset(0f, dp(pressProgress))
-        }
-        if (slot != null) keyRect.offset(0f, dp(slot.offsetY))
         val mnemonicActive = config.mnemonicHintsEnabled &&
             config.hasMnemonics &&
             keyboardLayer == "letters" &&
@@ -6554,6 +6572,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             resolvedKeyStyle(key, command).withGroupStyle(groupStyle, theme.backgroundOpacity)
         } else {
             resolvedKeyStyle(key, command, groupStyle)
+        }
+        if (slot != null) {
+            keyRect.offset(0f, dp(slot.offsetY(style.shadowBlur, style.shadowOffsetY)))
+        } else if (pressProgress > 0f) {
+            keyRect.offset(0f, dp(hardShadowSinkDepth(style.shadowBlur, style.shadowOffsetY) * pressProgress))
         }
         textPaint.typeface = style.typeface
         drawKeySurface(canvas, keyRect, style, pressProgress, fx, slot)
@@ -6652,10 +6675,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val paint = if (resolved.useIconFont) iconPaint else textPaint
         paint.textSize = sp(keyHintSizeSp(keyRect.height()) * style.hintFontScale)
         paint.color = (if (swipeHint) style.swipeHintForeground else style.hintForeground).toArgb()
+        val inset = keyHintInsetDp(style.cornerRadius, keyRect.width() / resources.displayMetrics.density)
+        val hintX = dp(inset.x)
+        val hintY = dp(inset.y)
         val x = when (align) {
-            HintAlign.LEFT -> keyRect.left + dp(5f)
+            HintAlign.LEFT -> keyRect.left + hintX
             HintAlign.CENTER -> keyRect.centerX()
-            HintAlign.RIGHT -> keyRect.right - dp(5f)
+            HintAlign.RIGHT -> keyRect.right - hintX
         }
         val previousAlign = paint.textAlign
         paint.textAlign = when (align) {
@@ -6663,7 +6689,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             HintAlign.CENTER -> Paint.Align.CENTER
             HintAlign.RIGHT -> Paint.Align.RIGHT
         }
-        val y = if (top) keyRect.top + dp(3f) - paint.ascent() else keyRect.bottom - dp(3f) - paint.descent()
+        val y = if (top) keyRect.top + hintY - paint.ascent() else keyRect.bottom - hintY - paint.descent()
         canvas.drawText(resolved.text, x, y, paint)
         paint.textAlign = previousAlign
     }
@@ -6877,7 +6903,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val keyRect = RectF(rect.left, top, rect.right, top + stack.itemHeight)
             keyRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
             if (itemPressProgress > 0f) {
-                keyRect.offset(0f, dp(1f) * itemPressProgress)
+                keyRect.offset(0f, dp(hardShadowSinkDepth(style.shadowBlur, style.shadowOffsetY) * itemPressProgress))
             }
             drawKeySurface(canvas, keyRect, style, itemPressProgress)
 
@@ -6929,7 +6955,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawShadowLayers(canvas, rect, radius, keyShadowLayers(style, if (swap) 1f else 0f, fx, slot))
             if (slot.body == KeytaoPressBody.GLOW && Build.VERSION.SDK_INT < 28) fx.drawHalo(canvas, rect, radius, slot)
         } else {
-            drawKeyShadow(canvas, rect, style, pressAmount = pressProgress)
+            drawKeyShadow(canvas, rect, style, pressAmount = pressProgress, sinkAmount = pressProgress)
         }
         val tint = if (slot?.body == KeytaoPressBody.COLOR_CYCLE) slot.color else null
         paint.style = Paint.Style.FILL
@@ -10624,10 +10650,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         valueForMode(key),
     )
 
-    private fun keyShadowLayers(style: KeytaoKeyStyle, pressAmount: Float): List<ShadowLayer> {
+    private fun keyShadowLayers(
+        style: KeytaoKeyStyle,
+        pressAmount: Float,
+        sinkAmount: Float = 0f,
+    ): List<ShadowLayer> {
         val blur = if (Build.VERSION.SDK_INT >= 28) dp(style.shadowBlur) else 0f
         val color = if (pressAmount > 0f) style.pressedShadowColor ?: style.shadowColor else style.shadowColor
-        val shadow = (style.shadowOffsetX != 0f || style.shadowOffsetY != 0f || blur != 0f) && color.alpha != 0
+        val hardSink = sinkAmount > 0f && style.shadowBlur == 0f && style.shadowOffsetY > 0f
+        val rawOffsetX = if (hardSink) style.shadowOffsetX * (1f - sinkAmount) else style.shadowOffsetX
+        val rawOffsetY = if (hardSink) style.shadowOffsetY * (1f - sinkAmount) else style.shadowOffsetY
+        val shadow = (!hardSink || sinkAmount < 0.999f) &&
+            (rawOffsetX != 0f || rawOffsetY != 0f || blur != 0f) && color.alpha != 0
         // The highlight sits on a raised key only: pressAmount > 0 means the key swaps to its pressed colours.
         val highlightBlur = if (Build.VERSION.SDK_INT >= 28) dp(style.highlightBlur) else 0f
         val highlight = style.highlightColor?.takeIf {
@@ -10637,8 +10671,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         // The caller consumes the layers immediately in the synchronous draw path.
         if (shadow) {
             keyShadow.color = color.toArgb()
-            keyShadow.offsetX = dp(style.shadowOffsetX)
-            keyShadow.offsetY = dp(style.shadowOffsetY)
+            keyShadow.offsetX = dp(rawOffsetX)
+            keyShadow.offsetY = dp(rawOffsetY)
             keyShadow.blur = blur
         }
         if (highlight == null) return if (shadow) shadowLayers else emptyList()
@@ -10654,7 +10688,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         pressAmount: Float,
         fx: KeytaoPressFx,
         slot: KeytaoPressSlots.Slot,
-    ): List<ShadowLayer> = fx.shadowLayers(keyShadowLayers(style, pressAmount), slot)
+    ): List<ShadowLayer> = fx.shadowLayers(keyShadowLayers(style, pressAmount, slot.sinkAmount), slot)
 
     private fun drawShadowLayers(canvas: Canvas, rect: RectF, radius: Float, layers: List<ShadowLayer>) {
         if (layers.isEmpty()) return
@@ -10684,12 +10718,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun drawKeyShadow(canvas: Canvas, rect: RectF, style: KeytaoKeyStyle, pressAmount: Float) {
-        drawShadowLayers(canvas, rect, dp(style.cornerRadius), keyShadowLayers(style, pressAmount))
+    private fun drawKeyShadow(
+        canvas: Canvas,
+        rect: RectF,
+        style: KeytaoKeyStyle,
+        pressAmount: Float,
+        sinkAmount: Float = 0f,
+    ) {
+        drawShadowLayers(canvas, rect, dp(style.cornerRadius), keyShadowLayers(style, pressAmount, sinkAmount))
     }
 
     private fun drawSurfaceShadow(canvas: Canvas, rect: RectF, pressed: Boolean = false) {
-        drawKeyShadow(canvas, rect, theme.key, pressAmount = if (pressed) 1f else 0f)
+        drawKeyShadow(canvas, rect, theme.key, pressAmount = if (pressed) 1f else 0f, sinkAmount = 0f)
     }
 
     private fun drawKeyOutline(canvas: Canvas, rect: RectF, style: KeytaoKeyStyle, scratch: RectF? = null) {
