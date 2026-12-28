@@ -28,7 +28,8 @@ use tiny_skia::*;
 mod ai_sparkle;
 use crate::panel_background::{
     correction_arrow_slot_width, draw_correction_arrow, draw_finished_rect, draw_nav_chevron,
-    draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+    draw_rounded_rect, mode_hint_background_image, mode_hint_material, shadow_backdrop, Finish,
+    PanelBackground,
 };
 
 use crate::panel_hit::{
@@ -4293,17 +4294,18 @@ impl PanelRenderer {
             let color = theme.mode_hint.background;
             pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
         }
-        self.note_panel_background_use(theme.panel.background_image.as_deref());
+        let bg_image = mode_hint_background_image(theme);
+        self.note_panel_background_use(bg_image);
         self.background.draw(
             &mut pm,
-            theme.panel.background_image.as_deref(),
+            bg_image,
             self.s(theme.mode_hint.corner_radius)
                 .min(hint_height as f32 * 0.5),
             theme.mode_hint.background,
             theme.mode_hint.border_color,
             self.s(theme.mode_hint.border_width),
             Some(self.s(1.0)),
-            theme.panel.material,
+            mode_hint_material(theme),
             Finish::mode_hint(theme, self.s(1.0)),
         );
 
@@ -8829,5 +8831,109 @@ mod tests {
 
         let after_release = renderer.render_voice_bar(&no_model);
         assert!(after_release.width > 0 && after_release.height > 0);
+    }
+
+    #[test]
+    fn first_look_uses_gnome_even_on_kde_and_mode_hint_follows_panel_rule() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-linux-first-look-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("theme.yaml");
+        let unreadable = dir.join("broken.yaml");
+        std::fs::write(&unreadable, ":::not valid yaml[[[").unwrap();
+
+        let prev_desktop = std::env::var_os("XDG_CURRENT_DESKTOP");
+        std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+        assert_eq!(
+            keytao_theme::theme_store::default_theme_id(None),
+            "keytao.gnome"
+        );
+        for scheme in [
+            keytao_theme::EffectiveColorScheme::Light,
+            keytao_theme::EffectiveColorScheme::Dark,
+        ] {
+            let compiled = dir.join(format!("compiled-{scheme:?}.yaml"));
+            keytao_theme::theme_store::apply_theme(&compiled, "keytao.gnome").unwrap();
+            let expected = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&compiled),
+                scheme,
+            );
+            for path in [&missing, &unreadable] {
+                let resolver = ThemeResolver::with_system_scheme(
+                    None,
+                    Some(path.clone()),
+                    Some(scheme),
+                );
+                let actual = resolver.current();
+                assert_eq!(actual.panel.background, expected.panel.background);
+                assert_eq!(
+                    actual.candidate.selected_background,
+                    expected.candidate.selected_background
+                );
+            }
+        }
+        if let Some(value) = prev_desktop {
+            std::env::set_var("XDG_CURRENT_DESKTOP", value);
+        } else {
+            std::env::remove_var("XDG_CURRENT_DESKTOP");
+        }
+
+        let Some(source) = load_font() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let bg_dir = dir.join("theme-backgrounds");
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        let mut green = Pixmap::new(8, 8).unwrap();
+        green.fill(Color::from_rgba8(10, 230, 30, 255));
+        let png = green.encode_png().unwrap();
+        std::fs::write(bg_dir.join("ridge-day-panel.png"), &png).unwrap();
+        std::fs::write(bg_dir.join("sky-day-panel.png"), &png).unwrap();
+
+        let prev_env = std::env::var_os("KEYTAO_IME_THEME_PATH");
+        std::env::set_var("KEYTAO_IME_THEME_PATH", &missing);
+        let mut renderer = PanelRenderer::with_scale(source, 1.0).unwrap();
+
+        keytao_theme::theme_store::apply_theme(&missing, "keytao.ridge").unwrap();
+        let mut ridge = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&missing),
+            keytao_theme::EffectiveColorScheme::Light,
+        );
+        ridge.mode_hint.shadow = false;
+        let (pixels, w, h) = renderer.render_text_hint_with_shadow("", &ridge, false);
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        // BGRA: ridge light modeHint is cinnabar #A92C1D, NOT the bright green PNG.
+        assert!(
+            pixels[center + 2] > 140 && pixels[center + 1] < 80,
+            "ridge mode hint must stay solid cinnabar, got BGRA {:?}",
+            &pixels[center..center + 4]
+        );
+
+        keytao_theme::theme_store::apply_theme(&missing, "keytao.sky").unwrap();
+        let mut sky = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&missing),
+            keytao_theme::EffectiveColorScheme::Light,
+        );
+        sky.mode_hint.shadow = false;
+        let (pixels, w, h) = renderer.render_text_hint_with_shadow("", &sky, false);
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        assert!(
+            pixels[center + 1] > 200 && pixels[center + 2] < 40,
+            "sky mode hint follows panel and must draw sky-day-panel, got BGRA {:?}",
+            &pixels[center..center + 4]
+        );
+
+        if let Some(value) = prev_env {
+            std::env::set_var("KEYTAO_IME_THEME_PATH", value);
+        } else {
+            std::env::remove_var("KEYTAO_IME_THEME_PATH");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

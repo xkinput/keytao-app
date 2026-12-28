@@ -298,7 +298,7 @@ fn windows_voice_bar_renders_all_states_and_optional_contact_sheet() {
         picture.panel.background.alpha = 230;
         picture.panel.corner_radius = 12.0;
 
-        let mut big_corners = resolve_preset("keytao.celadon", scheme);
+        let mut big_corners = resolve_preset("keytao.peach", scheme);
         big_corners.panel.corner_radius = 28.0; // capped at height/2 = 19.0
         big_corners.ui.accent_color = Some(if scheme == EffectiveColorScheme::Dark {
             RgbaColor {

@@ -729,12 +729,12 @@ mod tests {
         );
         std::fs::create_dir_all(&out_dir).unwrap();
 
-        // Prepare a temporary user-theme directory containing a real recipe
-        // background picture (`tidal-blue`) so `PanelBackground::draw` loads it
-        // through the exact production path (`KEYTAO_THEME_PATH`).
-        let bg_id = "tidal-blue";
+        // Prepare a temporary user-theme directory containing a real bundled
+        // background picture (`sky-day-panel`) so `PanelBackground::draw` loads it
+        // through the exact production path (`KEYTAO_IME_THEME_PATH`).
+        let bg_id = "sky-day-panel";
         let picture_png = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../docs/themes/recipes/theme-backgrounds/{bg_id}.png"));
+            .join(format!("../keytao-theme/backgrounds/{bg_id}.png"));
         assert!(picture_png.is_file(), "missing {}", picture_png.display());
         assert!(keytao_theme::is_theme_background_id(bg_id));
         let tmp_theme_dir = std::env::temp_dir().join(format!(
@@ -746,7 +746,7 @@ mod tests {
         std::fs::copy(&picture_png, tmp_bg_dir.join(format!("{bg_id}.png"))).unwrap();
         let fake_theme_yaml = tmp_theme_dir.join("theme.yaml");
         std::fs::write(&fake_theme_yaml, "").unwrap();
-        std::env::set_var("KEYTAO_THEME_PATH", &fake_theme_yaml);
+        std::env::set_var("KEYTAO_IME_THEME_PATH", &fake_theme_yaml);
 
         let make_theme_pair = |kind: &str| -> (String, ResolvedImeTheme, ResolvedImeTheme) {
             match kind {
@@ -756,19 +756,19 @@ mod tests {
                     resolve_built_in("keytao.gnome", EffectiveColorScheme::Dark),
                 ),
                 "picture" => {
-                    let mut light = resolve_built_in("keytao.qinghua", EffectiveColorScheme::Light);
-                    let mut dark = resolve_built_in("keytao.qinghua", EffectiveColorScheme::Dark);
+                    let mut light = resolve_built_in("keytao.sky", EffectiveColorScheme::Light);
+                    let mut dark = resolve_built_in("keytao.sky", EffectiveColorScheme::Dark);
                     light.panel.background_image = Some(bg_id.into());
                     light.panel.background_gradient.clear();
                     light.panel.background.alpha = 115;
                     dark.panel.background_image = Some(bg_id.into());
                     dark.panel.background_gradient.clear();
                     dark.panel.background.alpha = 145;
-                    ("带背景图 (tidal-blue)".into(), light, dark)
+                    ("带背景图 (sky-day-panel)".into(), light, dark)
                 }
                 "big-corners" => {
-                    let mut light = resolve_built_in("keytao.celadon", EffectiveColorScheme::Light);
-                    let mut dark = resolve_built_in("keytao.celadon", EffectiveColorScheme::Dark);
+                    let mut light = resolve_built_in("keytao.peach", EffectiveColorScheme::Light);
+                    let mut dark = resolve_built_in("keytao.peach", EffectiveColorScheme::Dark);
                     light.panel.corner_radius = 28.0; // clamped to half height (19)
                     dark.panel.corner_radius = 28.0;
                     ("大圆角 (r=28→19)".into(), light, dark)
