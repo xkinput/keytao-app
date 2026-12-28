@@ -3,13 +3,14 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     mem::ManuallyDrop,
     rc::Rc,
 };
 
 use keytao_core::ImeState;
 use windows::{
-    core::{implement, IUnknown, Result, GUID, HRESULT, PCWSTR, PWSTR},
+    core::{implement, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR, PWSTR},
     Win32::{
         Foundation::{BOOL, E_FAIL, E_NOTIMPL, HWND, POINT, RECT},
         System::Com::IDataObject,
@@ -600,12 +601,7 @@ fn returning_to_the_same_context_after_focus_reset_does_not_revive_old_ui() {
         context: context.clone(),
         input_generation: state.borrow().input_generation,
         ime_state: ImeState::empty(),
-        caret: super::CaretProbe {
-            owner_hwnd: HWND::default(),
-            position: None,
-            clipped_position: None,
-            viewport: None,
-        },
+        caret: super::CaretProbe::empty(HWND::default(), None),
         document_mgr: None,
         show_mode_hint: false,
         embedded: false,
@@ -649,4 +645,359 @@ fn clipped_extent_is_preserved_only_as_secondary_fallback() {
     let probed = super::probe_caret(0, &store.context(), None, &ImeState::empty(), false);
     assert_eq!(probed.position, None);
     assert_eq!(probed.clipped_position, Some((120, 220)));
+}
+
+struct DocStore {
+    utf16: Vec<u16>,
+    cursor: usize,
+    char_width: i32,
+    origin_x: i32,
+    line_top: i32,
+    line_bottom: i32,
+    fail_word_extent: bool,
+    bogus_fetched: Option<u32>,
+    override_word_rect: Option<RECT>,
+    ranges: RefCell<HashMap<usize, (usize, usize)>>,
+}
+
+#[implement(ITfRange)]
+struct DocRange {
+    store: Rc<DocStore>,
+    start: Cell<usize>,
+    end: Cell<usize>,
+    raw_key: Rc<Cell<usize>>,
+}
+
+impl Drop for DocRange {
+    fn drop(&mut self) {
+        self.store.ranges.borrow_mut().remove(&self.raw_key.get());
+    }
+}
+
+fn make_doc_range(store: &Rc<DocStore>, start: usize, end: usize) -> ITfRange {
+    let raw_key = Rc::new(Cell::new(0usize));
+    let range: ITfRange = DocRange {
+        store: Rc::clone(store),
+        start: Cell::new(start),
+        end: Cell::new(end),
+        raw_key: Rc::clone(&raw_key),
+    }
+    .into();
+    let key = range.as_raw() as usize;
+    raw_key.set(key);
+    store.ranges.borrow_mut().insert(key, (start, end));
+    range
+}
+
+impl ITfRange_Impl for DocRange_Impl {
+    fn ShiftStart(
+        &self,
+        _ec: u32,
+        requested: i32,
+        shifted: *mut i32,
+        _halt: *const TF_HALTCOND,
+    ) -> Result<()> {
+        let cur = self.start.get() as isize;
+        let next = (cur + requested as isize).clamp(0, self.store.utf16.len() as isize) as usize;
+        let actual = next as i32 - self.start.get() as i32;
+        self.start.set(next);
+        if self.end.get() < next {
+            self.end.set(next);
+        }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
+        unsafe {
+            *shifted = actual;
+        }
+        Ok(())
+    }
+
+    fn ShiftEnd(
+        &self,
+        _ec: u32,
+        requested: i32,
+        shifted: *mut i32,
+        _halt: *const TF_HALTCOND,
+    ) -> Result<()> {
+        let cur = self.end.get() as isize;
+        let next = (cur + requested as isize).clamp(0, self.store.utf16.len() as isize) as usize;
+        let actual = next as i32 - self.end.get() as i32;
+        self.end.set(next);
+        if self.start.get() > next {
+            self.start.set(next);
+        }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
+        unsafe {
+            *shifted = actual;
+        }
+        Ok(())
+    }
+
+    fn IsEmpty(&self, _ec: u32) -> Result<BOOL> {
+        Ok(BOOL::from(self.start.get() == self.end.get()))
+    }
+
+    fn Collapse(&self, _ec: u32, anchor: TfAnchor) -> Result<()> {
+        if anchor == TF_ANCHOR_START {
+            self.end.set(self.start.get());
+        } else {
+            self.start.set(self.end.get());
+        }
+        self.store
+            .ranges
+            .borrow_mut()
+            .insert(self.raw_key.get(), (self.start.get(), self.end.get()));
+        Ok(())
+    }
+
+    fn Clone(&self) -> Result<ITfRange> {
+        Ok(make_doc_range(&self.store, self.start.get(), self.end.get()))
+    }
+
+    fn GetText(
+        &self,
+        _ec: u32,
+        _flags: u32,
+        text: PWSTR,
+        max: u32,
+        count: *mut u32,
+    ) -> Result<()> {
+        let slice = &self.store.utf16[self.start.get()..self.end.get()];
+        let n = slice.len().min(max as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), text.0, n);
+            *count = self.store.bogus_fetched.unwrap_or(n as u32);
+        }
+        Ok(())
+    }
+
+    unimplemented_methods! {
+        fn SetText(&self, ec: u32, flags: u32, text: &PCWSTR, count: i32) -> ();
+        fn GetFormattedText(&self, ec: u32) -> IDataObject;
+        fn GetEmbedded(&self, ec: u32, service: *const GUID, iid: *const GUID) -> IUnknown;
+        fn InsertEmbedded(&self, ec: u32, flags: u32, data: Option<&IDataObject>) -> ();
+        fn ShiftStartToRange(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> ();
+        fn ShiftEndToRange(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> ();
+        fn ShiftStartRegion(&self, ec: u32, direction: TfShiftDir) -> BOOL;
+        fn ShiftEndRegion(&self, ec: u32, direction: TfShiftDir) -> BOOL;
+        fn IsEqualStart(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> BOOL;
+        fn IsEqualEnd(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> BOOL;
+        fn CompareStart(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> i32;
+        fn CompareEnd(&self, ec: u32, range: Option<&ITfRange>, anchor: TfAnchor) -> i32;
+        fn AdjustForInsert(&self, ec: u32, count: u32) -> BOOL;
+        fn GetGravity(&self, start: *mut TfGravity, end: *mut TfGravity) -> ();
+        fn SetGravity(&self, ec: u32, start: TfGravity, end: TfGravity) -> ();
+        fn GetContext(&self) -> ITfContext;
+    }
+}
+
+#[implement(ITfContextView)]
+struct DocView {
+    store: Rc<DocStore>,
+}
+
+impl ITfContextView_Impl for DocView_Impl {
+    fn GetTextExt(
+        &self,
+        ec: u32,
+        range: Option<&ITfRange>,
+        rect: *mut RECT,
+        clipped: *mut BOOL,
+    ) -> Result<()> {
+        let range = range.unwrap();
+        let is_empty = unsafe { range.IsEmpty(ec)?.as_bool() };
+        let (start, end) = if is_empty {
+            (self.store.cursor, self.store.cursor)
+        } else {
+            let &(start, end) = self
+                .store
+                .ranges
+                .borrow()
+                .get(&(range.as_raw() as usize))
+                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            if end.saturating_sub(start) > 1 {
+                if let Some(custom) = self.store.override_word_rect {
+                    unsafe {
+                        *rect = custom;
+                        *clipped = BOOL::from(false);
+                    }
+                    return Ok(());
+                }
+                if self.store.fail_word_extent {
+                    return Err(E_FAIL.into());
+                }
+            }
+            (start, end)
+        };
+        unsafe {
+            *rect = RECT {
+                left: self.store.origin_x + start as i32 * self.store.char_width,
+                top: self.store.line_top,
+                right: self.store.origin_x + end as i32 * self.store.char_width,
+                bottom: self.store.line_bottom,
+            };
+            *clipped = BOOL::from(false);
+        }
+        Ok(())
+    }
+
+    fn GetWnd(&self) -> Result<HWND> {
+        Ok(HWND(1usize as *mut _))
+    }
+
+    fn GetScreenExt(&self) -> Result<RECT> {
+        Err(E_NOTIMPL.into())
+    }
+
+    unimplemented_methods! {
+        fn GetRangeFromPoint(&self, ec: u32, point: *const POINT, flags: u32) -> ITfRange;
+    }
+}
+
+fn doc_context(store: &Rc<DocStore>) -> ITfContext {
+    let range = make_doc_range(store, store.cursor, store.cursor);
+    let view: ITfContextView = DocView {
+        store: Rc::clone(store),
+    }
+    .into();
+    MockContext { range, view }.into()
+}
+
+#[test]
+fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
+    let mut correction_state = ImeState::empty();
+    correction_state.prediction = true;
+    correction_state.candidates = vec![keytao_core::Candidate {
+        text: "格式".into(),
+        replace: Some("格试".into()),
+        replace_tail: Some("格试文本".into()),
+        ..Default::default()
+    }];
+
+    // 1) Live text matches `replace_tail`: returns exact GetTextExt rect of "格试".
+    let matching_text: Vec<u16> = "前缀格试文本".encode_utf16().collect();
+    let store = Rc::new(DocStore {
+        cursor: matching_text.len(),
+        utf16: matching_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
+    });
+    let probed = super::probe_caret(0, &doc_context(&store), None, &correction_state, false);
+    assert!(!probed.stale_correction);
+    // "格试" starts at UTF-16 index 2 -> left = 100 + 2 * 20 = 140.
+    assert_eq!(probed.correction_anchor, Some((140, 200, 224)));
+
+    // 2) Live text changed before caret: marks stale_correction so panel stays hidden.
+    let changed_text: Vec<u16> = "前缀格式文本".encode_utf16().collect();
+    let stale_store = Rc::new(DocStore {
+        cursor: changed_text.len(),
+        utf16: changed_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
+    });
+    let stale = super::probe_caret(0, &doc_context(&stale_store), None, &correction_state, false);
+    assert!(stale.stale_correction);
+    assert_eq!(stale.correction_anchor, None);
+
+    // 3) Host fails GetTextExt for multi-char word range: falls back to estimated left shift.
+    let fallback_text: Vec<u16> = "前缀格试文本".encode_utf16().collect();
+    let fallback_store = Rc::new(DocStore {
+        cursor: fallback_text.len(),
+        utf16: fallback_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: true,
+        bogus_fetched: None,
+        override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
+    });
+    let fallback =
+        super::probe_caret(0, &doc_context(&fallback_store), None, &correction_state, false);
+    assert!(!fallback.stale_correction);
+    let (fx, ftop, fbot) = fallback.correction_anchor.expect("estimated fallback anchor");
+    assert_eq!((ftop, fbot), (200, 224));
+    assert!(fx < fallback.position.unwrap().0);
+
+    // 4) F4: fewer chars before caret than `replace_tail` marks stale_correction.
+    let short_text: Vec<u16> = "格式".encode_utf16().collect();
+    let short_store = Rc::new(DocStore {
+        cursor: short_text.len(),
+        utf16: short_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
+    });
+    let short_probe =
+        super::probe_caret(0, &doc_context(&short_store), None, &correction_state, false);
+    assert!(short_probe.stale_correction);
+    assert_eq!(short_probe.correction_anchor, None);
+
+    // 5) F2: buggy host reporting fetched > 256 does not panic and leaves plain caret.
+    let bogus_text: Vec<u16> = "前缀格试文本".encode_utf16().collect();
+    let bogus_store = Rc::new(DocStore {
+        cursor: bogus_text.len(),
+        utf16: bogus_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: false,
+        bogus_fetched: Some(300),
+        override_word_rect: None,
+        ranges: RefCell::new(HashMap::new()),
+    });
+    let bogus_probe =
+        super::probe_caret(0, &doc_context(&bogus_store), None, &correction_state, false);
+    assert!(!bogus_probe.stale_correction);
+    assert_eq!(bogus_probe.position, Some((220, 224)));
+    assert_eq!(bogus_probe.correction_anchor, None);
+
+    // 6) F5: wrong word on previous wrapped line (rect.left > caret_x, rect.top < caret_top) is accepted.
+    let wrapped_text: Vec<u16> = "前缀格试文本".encode_utf16().collect();
+    let wrapped_store = Rc::new(DocStore {
+        cursor: wrapped_text.len(),
+        utf16: wrapped_text,
+        char_width: 10,
+        origin_x: 80,
+        line_top: 228,
+        line_bottom: 252,
+        fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: Some(RECT {
+            left: 400,
+            top: 200,
+            right: 440,
+            bottom: 224,
+        }),
+        ranges: RefCell::new(HashMap::new()),
+    });
+    let wrapped_probe =
+        super::probe_caret(0, &doc_context(&wrapped_store), None, &correction_state, false);
+    assert!(!wrapped_probe.stale_correction);
+    assert_eq!(wrapped_probe.position, Some((140, 252)));
+    assert_eq!(wrapped_probe.correction_anchor, Some((400, 200, 224)));
 }

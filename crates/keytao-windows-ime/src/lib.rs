@@ -38,6 +38,7 @@ mod language_bar;
 mod outline_font;
 mod panel;
 mod panel_anchor;
+mod panel_placement;
 pub mod pipe_security;
 mod registration;
 mod solo_shift;

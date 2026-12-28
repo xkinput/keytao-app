@@ -26,7 +26,7 @@ use windows::{
             BOOL, E_FAIL, E_INVALIDARG, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, S_FALSE, WPARAM,
         },
         Graphics::Gdi::{
-            ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+            ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
             MONITOR_DEFAULTTONEAREST,
         },
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
@@ -64,7 +64,13 @@ use crate::{
         modifier_tap_keysym, rime_mod_mask_for_vk, schema_shortcut_key,
         should_bypass_empty_composition, should_eat_key, vk_to_keysym, RIME_RELEASE_MASK,
     },
+    candidate_win::client_area_animations_enabled,
     panel_anchor::{start_panel_anchor, PanelAnchor},
+    panel_placement::{
+        clamp_utf16_fetched, clamped_estimated_anchor_x, classify_tail_shift,
+        correction_tail_matches, estimated_text_advance, word_rect_precedes_caret,
+        TailShiftStatus,
+    },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
         append_diagnostic, apply_pending_session_reset, clear_host_ascii_override,
@@ -353,12 +359,33 @@ fn clear_composition_display_attribute(ec: u32, context: &ITfContext, range: &IT
 struct CaretProbe {
     owner_hwnd: HWND,
     position: Option<(i32, i32)>,
+    line_top: Option<i32>,
+    /// Verified `(left, top, bottom)` anchor for an inline correction card
+    /// placed directly above the wrong word.
+    correction_anchor: Option<(i32, i32, i32)>,
+    /// True when the live text before the caret no longer matches `replace_tail`
+    /// so the stale correction must not be shown.
+    stale_correction: bool,
     /// Clipped extent inside the owner monitor; used only if unclipped,
     /// system, cached, and accessibility carets all fail, before falling back
     /// to the top-left viewport corner.
     clipped_position: Option<(i32, i32)>,
     // An editing viewport is a last-resort panel anchor, never a caret.
     viewport: Option<RECT>,
+}
+
+impl CaretProbe {
+    fn empty(owner_hwnd: HWND, viewport: Option<RECT>) -> Self {
+        Self {
+            owner_hwnd,
+            position: None,
+            line_top: None,
+            correction_anchor: None,
+            stale_correction: false,
+            clipped_position: None,
+            viewport,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -729,8 +756,9 @@ fn finish_pending_composition_end(ec: u32, state: &SharedState, identity: usize)
             let mut text = vec![0u16; last_preedit.encode_utf16().count() + 1];
             let mut fetched = 0;
             range.GetText(ec, 0, &mut text, &mut fetched)?;
-            let text = String::from_utf16(&text[..fetched as usize]);
-            if text.is_ok_and(|text| {
+            let text = clamp_utf16_fetched(fetched, text.len())
+                .and_then(|len| String::from_utf16(&text[..len]).ok());
+            if text.is_some_and(|text| {
                 leftover_to_delete_on_host_termination(&text, last_preedit, false)
             }) {
                 range.SetText(ec, 0, &[])?;
@@ -791,9 +819,11 @@ fn finish_exhausted_composition_end(ec: u32, state: &SharedState, pending: Pendi
                 let mut text = vec![0u16; last_preedit.encode_utf16().count() + 1];
                 let mut fetched = 0;
                 if range.GetText(ec, 0, &mut text, &mut fetched).is_ok()
-                    && String::from_utf16(&text[..fetched as usize]).is_ok_and(|text| {
-                        leftover_to_delete_on_host_termination(&text, last_preedit, false)
-                    })
+                    && clamp_utf16_fetched(fetched, text.len())
+                        .and_then(|len| String::from_utf16(&text[..len]).ok())
+                        .is_some_and(|text| {
+                            leftover_to_delete_on_host_termination(&text, last_preedit, false)
+                        })
                 {
                     let _ = range.SetText(ec, 0, &[]);
                 }
@@ -806,9 +836,11 @@ fn finish_exhausted_composition_end(ec: u32, state: &SharedState, pending: Pendi
                     let mut text = vec![0u16; last_preedit.encode_utf16().count() + 1];
                     let mut fetched = 0;
                     if range.GetText(ec, 0, &mut text, &mut fetched).is_ok()
-                        && String::from_utf16(&text[..fetched as usize]).is_ok_and(|text| {
-                            leftover_to_delete_on_host_termination(&text, last_preedit, false)
-                        })
+                        && clamp_utf16_fetched(fetched, text.len())
+                            .and_then(|len| String::from_utf16(&text[..len]).ok())
+                            .is_some_and(|text| {
+                                leftover_to_delete_on_host_termination(&text, last_preedit, false)
+                            })
                     {
                         clear_composition_display_attribute(ec, &pending.context, &range);
                         let _ = range.SetText(ec, 0, &[]);
@@ -1186,6 +1218,164 @@ impl AdjacentChar {
     }
 }
 
+fn active_correction(ime_state: &ImeState) -> Option<(&str, Option<&str>)> {
+    if !ime_state.prediction {
+        return None;
+    }
+    let selected = ime_state
+        .candidates
+        .get(ime_state.highlighted_candidate_index)
+        .filter(|c| c.replace.as_deref().is_some_and(|r| !r.is_empty()));
+    let candidate = selected.or_else(|| ime_state.candidates.first())?;
+    let wrong = candidate.replace.as_deref().filter(|r| !r.is_empty())?;
+    Some((wrong, candidate.replace_tail.as_deref()))
+}
+
+enum CorrectionRangeProbe {
+    WordRect(i32, i32, i32),
+    Stale,
+    Unavailable,
+}
+
+fn caret_monitor_rect(owner_hwnd: HWND, x: i32, y: i32) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let monitor = if monitor.0.is_null() && !owner_hwnd.0.is_null() {
+            MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            monitor
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        (!monitor.0.is_null() && GetMonitorInfoW(monitor, &mut info).as_bool())
+            .then_some(info.rcMonitor)
+    }
+}
+
+/// Verify that the text immediately before `caret` still matches `replace_tail`
+/// and ask `ITfContextView::GetTextExt` for the screen rectangle of `wrong`.
+unsafe fn probe_correction_word_rect(
+    ec: u32,
+    view: &ITfContextView,
+    caret: &ITfRange,
+    owner_hwnd: HWND,
+    wrong: &str,
+    replace_tail: Option<&str>,
+    caret_pos: Option<(i32, i32, i32)>,
+) -> CorrectionRangeProbe {
+    const MAX_TAIL_UTF16: usize = 256;
+    if let Some(tail) = replace_tail.filter(|s| !s.is_empty()) {
+        let tail_utf16 = tail.encode_utf16().count();
+        let wrong_utf16 = wrong.encode_utf16().count();
+        if tail_utf16 > 0 && tail_utf16 <= MAX_TAIL_UTF16 {
+            if let Ok(tail_range) = caret.Clone() {
+                let mut shifted = 0i32;
+                if tail_range
+                    .ShiftStart(ec, -(tail_utf16 as i32), &mut shifted, std::ptr::null())
+                    .is_ok()
+                {
+                    let has_following = if shifted == 0 {
+                        tail_range.Clone().ok().is_some_and(|fwd_range| {
+                            let mut fwd = 0i32;
+                            fwd_range
+                                .ShiftEnd(ec, 1, &mut fwd, std::ptr::null())
+                                .is_ok()
+                                && fwd > 0
+                        })
+                    } else {
+                        false
+                    };
+                    match classify_tail_shift(tail_utf16, shifted, has_following) {
+                        TailShiftStatus::Shorter => return CorrectionRangeProbe::Stale,
+                        TailShiftStatus::Empty => {}
+                        TailShiftStatus::Full => {
+                            let mut buf = [0u16; MAX_TAIL_UTF16];
+                            let mut fetched = 0u32;
+                            if tail_range.GetText(ec, 0, &mut buf, &mut fetched).is_ok()
+                                && fetched > 0
+                            {
+                                let Some(len) = clamp_utf16_fetched(fetched, buf.len()) else {
+                                    // Corrupt host count (> buffer length): ignore and leave
+                                    // the plain caret position instead of panicking.
+                                    return CorrectionRangeProbe::Unavailable;
+                                };
+                                let live_tail = String::from_utf16_lossy(&buf[..len]);
+                                if !correction_tail_matches(Some(&live_tail), tail) {
+                                    return CorrectionRangeProbe::Stale;
+                                }
+                                if wrong_utf16 > 0 && wrong_utf16 <= tail_utf16 {
+                                    if let Ok(word_range) = tail_range.Clone() {
+                                        if word_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                                            let mut word_shifted = 0i32;
+                                            if word_range
+                                                .ShiftEnd(
+                                                    ec,
+                                                    wrong_utf16 as i32,
+                                                    &mut word_shifted,
+                                                    std::ptr::null(),
+                                                )
+                                                .is_ok()
+                                                && word_shifted == wrong_utf16 as i32
+                                            {
+                                                let mut rect = RECT::default();
+                                                let mut clipped = BOOL::default();
+                                                if view
+                                                    .GetTextExt(
+                                                        ec,
+                                                        &word_range,
+                                                        &mut rect,
+                                                        &mut clipped,
+                                                    )
+                                                    .is_ok()
+                                                    && caret_probe_extent_is_usable(
+                                                        &rect,
+                                                        clipped.as_bool(),
+                                                    )
+                                                    && caret_is_inside_owner_monitor(
+                                                        owner_hwnd,
+                                                        rect.left,
+                                                        rect.bottom,
+                                                    )
+                                                    && caret_pos.map_or(true, |(cx, ctop, _)| {
+                                                        word_rect_precedes_caret(
+                                                            rect.left, rect.top, cx, ctop,
+                                                        )
+                                                    })
+                                                {
+                                                    return CorrectionRangeProbe::WordRect(
+                                                        rect.left,
+                                                        rect.top,
+                                                        rect.bottom,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback when the host cannot report character geometry for earlier
+        // ranges (e.g. Chromium/Electron): estimate horizontal shift from the caret,
+        // clamped to the caret's monitor so it never crosses onto another display.
+        if let Some((cx, ctop, cbot)) = caret_pos {
+            let line_height = (cbot - ctop).max(16) as f32;
+            let shift = estimated_text_advance(tail, line_height).round() as i32;
+            let anchor_x = match caret_monitor_rect(owner_hwnd, cx, cbot) {
+                Some(mon) => clamped_estimated_anchor_x(cx, shift, mon.left, mon.right),
+                None => cx - shift,
+            };
+            return CorrectionRangeProbe::WordRect(anchor_x, ctop, cbot);
+        }
+    }
+    CorrectionRangeProbe::Unavailable
+}
+
 /// Get caret screen position and the owner HWND from the current context view.
 fn probe_caret(
     ec: u32,
@@ -1196,12 +1386,7 @@ fn probe_caret(
 ) -> CaretProbe {
     unsafe {
         let Ok(view) = context.GetActiveView() else {
-            return CaretProbe {
-                owner_hwnd: fallback_focus_window(),
-                position: None,
-                clipped_position: None,
-                viewport: None,
-            };
+            return CaretProbe::empty(fallback_focus_window(), None);
         };
         let owner_hwnd = view
             .GetWnd()
@@ -1244,38 +1429,41 @@ fn probe_caret(
             }
         };
 
-        let try_range =
-            |kind: &str, range: &ITfRange, adjacent: AdjacentChar, shift: Option<(u32, i32)>| {
-                let mut rect = RECT::default();
-                let mut clipped = BOOL::default();
-                let result = view.GetTextExt(ec, range, &mut rect, &mut clipped);
-                let hr = result
-                    .as_ref()
-                    .err()
-                    .map_or(0, |error| error.code().0 as u32);
-                let (x, y) = adjacent.caret_position(&rect);
-                let extent_usable = result.is_ok()
-                    && keytao_core::caret_extent_is_usable(
-                        rect.left,
-                        rect.top,
-                        rect.right,
-                        rect.bottom,
-                    );
-                let in_monitor = extent_usable && caret_is_inside_owner_monitor(owner_hwnd, x, y);
-                let usable = in_monitor && caret_probe_extent_is_usable(&rect, clipped.as_bool());
-                if !usable && clipped_position.get().is_none() {
-                    if (in_monitor && clipped.as_bool())
-                        || (extent_usable && caret_probe_extent_is_usable(&rect, false))
-                    {
-                        clipped_position.set(Some((x, y)));
-                    }
+        let try_range = |kind: &str,
+                         range: &ITfRange,
+                         adjacent: AdjacentChar,
+                         shift: Option<(u32, i32)>|
+         -> Option<(i32, i32, i32)> {
+            let mut rect = RECT::default();
+            let mut clipped = BOOL::default();
+            let result = view.GetTextExt(ec, range, &mut rect, &mut clipped);
+            let hr = result
+                .as_ref()
+                .err()
+                .map_or(0, |error| error.code().0 as u32);
+            let (x, y) = adjacent.caret_position(&rect);
+            let extent_usable = result.is_ok()
+                && keytao_core::caret_extent_is_usable(
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                );
+            let in_monitor = extent_usable && caret_is_inside_owner_monitor(owner_hwnd, x, y);
+            let usable = in_monitor && caret_probe_extent_is_usable(&rect, clipped.as_bool());
+            if !usable && clipped_position.get().is_none() {
+                if (in_monitor && clipped.as_bool())
+                    || (extent_usable && caret_probe_extent_is_usable(&rect, false))
+                {
+                    clipped_position.set(Some((x, y)));
                 }
-                log_probe(kind, hr, &rect, clipped.0, usable, shift);
-                usable.then_some((x, y))
-            };
+            }
+            log_probe(kind, hr, &rect, clipped.0, usable, shift);
+            usable.then_some((x, rect.top, y))
+        };
 
         let try_adjacent =
-            |kind: &str, caret: &ITfRange, adjacent: AdjacentChar| -> Option<(i32, i32)> {
+            |kind: &str, caret: &ITfRange, adjacent: AdjacentChar| -> Option<(i32, i32, i32)> {
                 let range = match caret.Clone() {
                     Ok(range) => range,
                     Err(error) => {
@@ -1327,6 +1515,38 @@ fn probe_caret(
                 try_range(kind, &range, adjacent, Some((shift_hr, shifted)))
             };
 
+        let correction = active_correction(ime_state);
+        let finish_probe = |caret_range: Option<&ITfRange>,
+                            caret_pos: Option<(i32, i32, i32)>|
+         -> Option<CaretProbe> {
+            let (correction_anchor, stale_correction) =
+                match (correction, caret_range) {
+                    (Some((wrong, tail)), Some(range)) => {
+                        match probe_correction_word_rect(
+                            ec, &view, range, owner_hwnd, wrong, tail, caret_pos,
+                        ) {
+                            CorrectionRangeProbe::WordRect(l, t, b) => (Some((l, t, b)), false),
+                            CorrectionRangeProbe::Stale => (None, true),
+                            CorrectionRangeProbe::Unavailable => (None, false),
+                        }
+                    }
+                    _ => (None, false),
+                };
+            if stale_correction || caret_pos.is_some() || correction_anchor.is_some() {
+                Some(CaretProbe {
+                    owner_hwnd,
+                    position: caret_pos.map(|(x, _, y)| (x, y)),
+                    line_top: caret_pos.map(|(_, top, _)| top),
+                    correction_anchor,
+                    stale_correction,
+                    clipped_position: None,
+                    viewport: None,
+                })
+            } else {
+                None
+            }
+        };
+
         let mut selections = [TF_SELECTION::default()];
         let mut count: u32 = 0;
         let selection_result =
@@ -1345,30 +1565,24 @@ fn probe_caret(
                     Ok(caret)
                 });
                 if let Ok(caret) = caret {
+                    let mut caret_pos = None;
                     for (kind, adjacent) in [
                         ("selection-after", AdjacentChar::After),
                         ("selection-before", AdjacentChar::Before),
                     ] {
-                        if let Some(position) = try_adjacent(kind, &caret, adjacent) {
-                            return CaretProbe {
-                                owner_hwnd,
-                                position: Some(position),
-                                clipped_position: None,
-                                viewport: None,
-                            };
+                        if let Some(pos) = try_adjacent(kind, &caret, adjacent) {
+                            caret_pos = Some(pos);
+                            break;
                         }
                     }
-                    // Empty editors have no adjacent character to expand into.
-                    // They can still report a valid, zero-width caret extent.
-                    if let Some(position) =
-                        try_range("selection-caret", &caret, AdjacentChar::After, None)
-                    {
-                        return CaretProbe {
-                            owner_hwnd,
-                            position: Some(position),
-                            clipped_position: None,
-                            viewport: None,
-                        };
+                    if caret_pos.is_none() {
+                        // Empty editors have no adjacent character to expand into.
+                        // They can still report a valid, zero-width caret extent.
+                        caret_pos =
+                            try_range("selection-caret", &caret, AdjacentChar::After, None);
+                    }
+                    if let Some(probe) = finish_probe(Some(&caret), caret_pos) {
+                        return probe;
                     }
                 }
             }
@@ -1408,25 +1622,19 @@ fn probe_caret(
                             ("composition-after", AdjacentChar::After),
                         ]
                     };
+                    let mut caret_pos = None;
                     for (kind, adjacent) in attempts {
-                        if let Some(position) = try_adjacent(kind, &caret, adjacent) {
-                            return CaretProbe {
-                                owner_hwnd,
-                                position: Some(position),
-                                clipped_position: None,
-                                viewport: None,
-                            };
+                        if let Some(pos) = try_adjacent(kind, &caret, adjacent) {
+                            caret_pos = Some(pos);
+                            break;
                         }
                     }
-                    if let Some(position) =
-                        try_range("composition-caret", &caret, AdjacentChar::After, None)
-                    {
-                        return CaretProbe {
-                            owner_hwnd,
-                            position: Some(position),
-                            clipped_position: None,
-                            viewport: None,
-                        };
+                    if caret_pos.is_none() {
+                        caret_pos =
+                            try_range("composition-caret", &caret, AdjacentChar::After, None);
+                    }
+                    if let Some(probe) = finish_probe(Some(&caret), caret_pos) {
+                        return probe;
                     }
                 }
                 Err(error) => log_probe(
@@ -1443,6 +1651,9 @@ fn probe_caret(
         CaretProbe {
             owner_hwnd,
             position: None,
+            line_top: None,
+            correction_anchor: None,
+            stale_correction: false,
             clipped_position: clipped_position.get(),
             viewport: view.GetScreenExt().ok().filter(valid_panel_area),
         }
@@ -1457,10 +1668,33 @@ fn resolve_caret(
     allow_panel_fallback: bool,
     skip_accessibility: bool,
 ) -> Option<(CaretPosition, CaretSource)> {
+    if let Some((x, top, bottom)) = probe.correction_anchor {
+        if let Some((cx, cy)) = probe.position {
+            shared_state.borrow_mut().last_caret = Some(CaretPosition {
+                x: cx,
+                y: cy,
+                top: probe.line_top.unwrap_or(cy),
+                owner_hwnd: probe.owner_hwnd,
+            });
+        }
+        let anchor = CaretPosition {
+            x,
+            y: bottom,
+            top,
+            owner_hwnd: probe.owner_hwnd,
+        };
+        if diagnostics_enabled() {
+            append_diagnostic(format!(
+                "caret resolved via=correction-probe x={x} top={top} y={bottom}"
+            ));
+        }
+        return Some((anchor, CaretSource::Probe));
+    }
     if let Some((x, y)) = probe.position {
         let caret = CaretPosition {
             x,
             y,
+            top: probe.line_top.unwrap_or(y),
             owner_hwnd: probe.owner_hwnd,
         };
         shared_state.borrow_mut().last_caret = Some(caret);
@@ -1515,6 +1749,7 @@ fn resolve_caret(
                     CaretPosition {
                         x: rect.left,
                         y: rect.bottom,
+                        top: rect.top.min(rect.bottom),
                         owner_hwnd: probe.owner_hwnd,
                     },
                     CaretSource::Accessibility,
@@ -1532,6 +1767,7 @@ fn resolve_caret(
                 CaretPosition {
                     x,
                     y,
+                    top: y,
                     owner_hwnd: probe.owner_hwnd,
                 },
                 CaretSource::View,
@@ -1559,6 +1795,7 @@ fn resolve_caret(
                 CaretPosition {
                     x,
                     y,
+                    top: y,
                     owner_hwnd: probe.owner_hwnd,
                 },
                 source,
@@ -1591,6 +1828,7 @@ fn resolve_caret(
                 CaretPosition {
                     x,
                     y,
+                    top: y,
                     owner_hwnd: probe.owner_hwnd,
                 },
                 CaretSource::Window,
@@ -1776,13 +2014,23 @@ fn system_caret(owner_hwnd: HWND) -> Option<CaretPosition> {
                 x: info.rcCaret.left,
                 y: info.rcCaret.bottom,
             };
+            let mut top_point = POINT {
+                x: info.rcCaret.left,
+                y: info.rcCaret.top,
+            };
             if ClientToScreen(info.hwndCaret, &mut point).as_bool() {
                 if !caret_is_inside_owner_monitor(owner_hwnd, point.x, point.y) {
                     return None;
                 }
+                let top = if ClientToScreen(info.hwndCaret, &mut top_point).as_bool() {
+                    top_point.y.min(point.y)
+                } else {
+                    point.y
+                };
                 return Some(CaretPosition {
                     x: point.x,
                     y: point.y,
+                    top,
                     owner_hwnd,
                 });
             }
@@ -2000,6 +2248,15 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     };
     let generation = next_window_update_generation();
     if !window_update_is_current(shared_state, &update, generation) {
+        return;
+    }
+    if update.caret.stale_correction {
+        if let Ok(mut st) = shared_state.try_borrow_mut() {
+            if st.ime_state.as_ref().is_some_and(|s| s.prediction) {
+                st.ime_state = None;
+            }
+        }
+        crate::state::hide_candidate_window(shared_state);
         return;
     }
 
@@ -2791,9 +3048,11 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
                 st.prediction_poll_ticks =
                     st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
             }
-            let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
-                win.refresh_pointer();
-            });
+            if client_area_animations_enabled() {
+                let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+                    win.refresh_pointer();
+                });
+            }
         }
     }
     let keep_alive = shared_state
@@ -2906,17 +3165,17 @@ pub(crate) fn reposition_ime_windows(
     });
     let session_probe = probe.borrow_mut().take();
     let probe = match session_result {
-        Ok(()) => session_probe.unwrap_or_else(|| CaretProbe {
-            owner_hwnd,
-            position: None,
-            clipped_position: None,
-            viewport: unsafe {
-                context
-                    .GetActiveView()
-                    .and_then(|view| view.GetScreenExt())
-                    .ok()
-            }
-            .filter(valid_panel_area),
+        Ok(()) => session_probe.unwrap_or_else(|| {
+            CaretProbe::empty(
+                owner_hwnd,
+                unsafe {
+                    context
+                        .GetActiveView()
+                        .and_then(|view| view.GetScreenExt())
+                        .ok()
+                }
+                .filter(valid_panel_area),
+            )
         }),
         Err(error) => {
             if diagnostics_enabled() {
@@ -2925,18 +3184,16 @@ pub(crate) fn reposition_ime_windows(
                     error.code().0 as u32
                 ));
             }
-            CaretProbe {
+            CaretProbe::empty(
                 owner_hwnd,
-                position: None,
-                clipped_position: None,
-                viewport: unsafe {
+                unsafe {
                     context
                         .GetActiveView()
                         .and_then(|view| view.GetScreenExt())
                         .ok()
                 }
                 .filter(valid_panel_area),
-            }
+            )
         }
     };
 
@@ -3148,7 +3405,8 @@ fn try_replace_surrounding_tsf(
                             let mut actual_len = 0u32;
                             if range.GetText(ec, 0, &mut actual, &mut actual_len).is_ok()
                                 && actual_len > 0
-                                && actual[..actual_len as usize] != expected_wide[..]
+                                && clamp_utf16_fetched(actual_len, actual.len())
+                                    .is_some_and(|len| actual[..len] != expected_wide[..])
                             {
                                 verified = false;
                             }

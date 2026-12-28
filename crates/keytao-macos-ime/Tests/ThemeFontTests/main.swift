@@ -599,4 +599,65 @@ expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0, d
 let recovered = NSFont.keytaoThemeFont(family: "KeyTaoTestA", file: fontAURL.path, index: 0, size: 18, weight: .regular)
 expect(fontURL(recovered) == fontAURL, "Recovered font should draw from fontAURL")
 
+// 9. ThemeColor and ThemeGradient render exact sRGB values into an sRGB bitmap without Generic RGB shift.
+do {
+    let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    func renderBitmap(_ width: Int, _ height: Int, draw: (CGContext) -> Void) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { buf in
+            let ctx = CGContext(
+                data: buf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            draw(ctx)
+        }
+        return bytes
+    }
+    func pixel(_ bytes: [UInt8], width: Int, x: Int, y: Int) -> (Int, Int, Int, Int) {
+        let off = (y * width + x) * 4
+        return (Int(bytes[off]), Int(bytes[off + 1]), Int(bytes[off + 2]), Int(bytes[off + 3]))
+    }
+    func expectRgb(_ actual: (Int, Int, Int, Int), _ expected: ThemeColor, _ label: String) {
+        let dr = abs(actual.0 - expected.red)
+        let dg = abs(actual.1 - expected.green)
+        let db = abs(actual.2 - expected.blue)
+        expect(
+            dr <= 2 && dg <= 2 && db <= 2,
+            "\(label): expected sRGB (\(expected.red),\(expected.green),\(expected.blue)) within 2, got (\(actual.0),\(actual.1),\(actual.2))"
+        )
+    }
+
+    let darkTop = ThemeColor(red: 32, green: 41, blue: 65, alpha: 255)
+    let darkBottom = ThemeColor(red: 27, green: 33, blue: 54, alpha: 255)
+
+    // Solid panel fill via both cgColor and nsColor.
+    let solidCg = renderBitmap(8, 8) { ctx in
+        ctx.setFillColor(darkTop.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+    }
+    expectRgb(pixel(solidCg, width: 8, x: 4, y: 4), darkTop, "solid cgColor")
+
+    let solidNs = renderBitmap(8, 8) { ctx in
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        darkTop.nsColor.setFill()
+        NSRect(x: 0, y: 0, width: 8, height: 8).fill()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+    expectRgb(pixel(solidNs, width: 8, x: 4, y: 4), darkTop, "solid nsColor")
+
+    // Vertical gradient (CSS 180deg: top -> bottom; CGContext y points up, bitmap row 0 is top).
+    let gradient = ThemeGradient([darkTop, darkBottom], 180)!
+    let gradBytes = renderBitmap(8, 64) { ctx in
+        gradient.fill(CGRect(x: 0, y: 0, width: 8, height: 64), radius: 0, in: ctx)
+    }
+    expectRgb(pixel(gradBytes, width: 8, x: 4, y: 0), darkTop, "gradient top stop")
+    expectRgb(pixel(gradBytes, width: 8, x: 4, y: 63), darkBottom, "gradient bottom stop")
+}
+
 print("ThemeFontTests passed")
