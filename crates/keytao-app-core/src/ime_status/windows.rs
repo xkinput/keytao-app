@@ -1117,24 +1117,25 @@ fn windows_repair_ime_data_blocking(core: &Core) -> Result<WindowsImeStatus, Str
         ));
     }
 
-    let _operation = keytao_core::runtime_log::AppOperation::start("repair_windows_ime_data");
-    let shared = crate::deploy::deploy_shared_data_dir(core, &user_dir);
-    crate::package_migration::migrate_if_needed(core, &user_dir, &shared)
-        .map_err(|error| error.to_string())?;
-    let _plan = crate::deploy::isolated_plan_lock(&user_dir)?;
-    let key = keytao_core::RuntimeDirs::active_package_key(&user_dir)
-        .ok_or("没有使用中的方案包")?;
-    let (targets, _staged) = crate::runtime_materialize::prepare_deploy_targets(
-        core, &user_dir, &shared, Some(&key),
-    ).map_err(|error| error.to_string())?;
-    let plan = serde_json::to_string(&targets).map_err(|error| error.to_string())?;
-    let warning = windows_deploy_packages_blocking(&user_dir, &plan, true, |_| {})?;
+    keytao_core::runtime_log::AppOperation::run("repair_windows_ime_data", || {
+        let shared = crate::deploy::deploy_shared_data_dir(core, &user_dir);
+        crate::package_migration::migrate_if_needed(core, &user_dir, &shared)
+            .map_err(|error| error.to_string())?;
+        let _plan = crate::deploy::isolated_plan_lock(&user_dir)?;
+        let key = keytao_core::RuntimeDirs::active_package_key(&user_dir)
+            .ok_or("没有使用中的方案包")?;
+        let (targets, _staged) = crate::runtime_materialize::prepare_deploy_targets(
+            core, &user_dir, &shared, Some(&key),
+        ).map_err(|error| error.to_string())?;
+        let plan = serde_json::to_string(&targets).map_err(|error| error.to_string())?;
+        let warning = windows_deploy_packages_blocking(&user_dir, &plan, true, |_| {})?;
 
-    let mut message = "Windows 输入法词典修复完成，已重建旧构建产物".to_owned();
-    if let Some(warning) = warning {
-        message.push_str(&format!("\n系统搜索框方案未更新：{warning}"));
-    }
-    Ok(windows_ime_status_with_message(core, message))
+        let mut message = "Windows 输入法词典修复完成，已重建旧构建产物".to_owned();
+        if let Some(warning) = warning {
+            message.push_str(&format!("\n系统搜索框方案未更新：{warning}"));
+        }
+        Ok(windows_ime_status_with_message(core, message))
+    })
 }
 
 #[cfg(target_os = "windows")]

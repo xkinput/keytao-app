@@ -409,8 +409,11 @@ fn update_installation(
 }
 
 pub async fn sync_user_data(host: impl ImeHost) -> Result<(), String> {
-    let _operation = AppOperation::start("sync_rime_user_data");
-    sync_user_data_with_timeout(host, Duration::from_secs(120)).await
+    AppOperation::run_async(
+        "sync_rime_user_data",
+        sync_user_data_with_timeout(host, Duration::from_secs(120)),
+    )
+    .await
 }
 
 async fn sync_user_data_with_timeout(

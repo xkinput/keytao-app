@@ -136,25 +136,27 @@ pub async fn install_live_scheme(
     scheme_key: &str,
     version: Option<&str>,
 ) -> Result<InstallResult, CoreError> {
-    let _operation = AppOperation::start("install_scheme_package");
-    crate::deploy::ensure_not_using_libjd(core, root)?;
-    crate::package_migration::ensure_before_write(core, root).await?;
-    crate::packages::store_cloud_archive_reader(
-        core,
-        scheme_key,
-        version,
-        "official",
-        None,
-        BufReader::new(File::open(&zip_path)?),
-        root,
-        None,
-    )?;
-    emit_progress(core, "done", 100, "安装完成！".into());
-    Ok(InstallResult {
-        merged_schemas: Vec::new(),
-        logs: Vec::new(),
-        verify: Vec::new(),
+    AppOperation::run_async("install_scheme_package", async {
+        crate::deploy::ensure_not_using_libjd(core, root)?;
+        crate::package_migration::ensure_before_write(core, root).await?;
+        crate::packages::store_cloud_archive_reader(
+            core,
+            scheme_key,
+            version,
+            "official",
+            None,
+            BufReader::new(File::open(&zip_path)?),
+            root,
+            None,
+        )?;
+        emit_progress(core, "done", 100, "安装完成！".into());
+        Ok(InstallResult {
+            merged_schemas: Vec::new(),
+            logs: Vec::new(),
+            verify: Vec::new(),
+        })
     })
+    .await
 }
 
 fn emit_progress(core: &Core, stage: &str, percent: u32, message: String) {

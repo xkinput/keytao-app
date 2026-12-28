@@ -101,6 +101,27 @@ pub struct AppOperation {
     calls: u64,
     started: Instant,
     before: Option<memory::Snapshot>,
+    failed: bool,
+}
+
+pub struct AppOperationScope {
+    op: &'static str,
+    started: Instant,
+    operation: Option<AppOperation>,
+}
+
+impl AppOperationScope {
+    pub fn finish<T, E: std::fmt::Display>(mut self, result: Result<T, E>) -> Result<T, E> {
+        if let Err(error) = &result {
+            AppOperation::record_failure(
+                self.operation.as_mut(),
+                self.op,
+                self.started.elapsed(),
+                error,
+            );
+        }
+        result
+    }
 }
 
 impl AppOperation {
@@ -110,7 +131,56 @@ impl AppOperation {
             calls,
             before: memory::snapshot(),
             started: Instant::now(),
+            failed: false,
         })
+    }
+
+    pub fn scope(op: &'static str) -> AppOperationScope {
+        AppOperationScope {
+            op,
+            started: Instant::now(),
+            operation: Self::start(op),
+        }
+    }
+
+    pub fn run<T, E: std::fmt::Display>(
+        op: &'static str,
+        body: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let scope = Self::scope(op);
+        scope.finish(body())
+    }
+
+    pub async fn run_async<T, E: std::fmt::Display>(
+        op: &'static str,
+        body: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let scope = Self::scope(op);
+        scope.finish(body.await)
+    }
+
+    pub fn record_failure(
+        operation: Option<&mut Self>,
+        op: &'static str,
+        duration: Duration,
+        error: &dyn std::fmt::Display,
+    ) {
+        if let Some(operation) = operation {
+            operation.failed = true;
+        }
+        if !enabled(Level::Info) {
+            return;
+        }
+        let home = LOGGER.get().and_then(|logger| logger.home.as_deref());
+        let reason = sanitize_error_reason(&error.to_string(), home);
+        crate::rt_log!(
+            Level::Info,
+            "error",
+            "app_operation_failed",
+            dur_ms = duration.as_secs_f64() * 1000.0,
+            op = op,
+            reason = reason,
+        );
     }
 
     pub fn record_timing(op: &'static str, duration: Duration) {
@@ -153,6 +223,7 @@ impl Drop for AppOperation {
             "mem",
             dur_ms = duration,
             op = self.op,
+            ok = !self.failed,
             n = 1,
             calls = self.calls,
             memory_metric = memory::METRIC,
@@ -861,6 +932,222 @@ fn sanitize_map(map: &mut Map<String, Value>, home: Option<&str>) -> bool {
         true
     });
     truncated
+}
+
+fn sanitize_error_reason(raw: &str, home: Option<&str>) -> String {
+    let mut text = raw.replace(['\r', '\n'], " ");
+    if let Some(home) = home.filter(|home| !home.is_empty()) {
+        if text.contains(home) {
+            text = text.replace(home, "<user>");
+        }
+        let swapped = home.replace('\\', "/");
+        if swapped != home && text.contains(&swapped) {
+            text = text.replace(&swapped, "<user>");
+        }
+    }
+    text = redact_urls(&text);
+    text = redact_tokens(&text);
+    text = redact_absolute_paths(&text);
+    text.trim().to_owned()
+}
+
+fn is_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ',' | ';' | '&' | ')' | ']' | '}' | '>' | '，' | '；' | '）' | '。'
+        )
+}
+
+fn is_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '：' | '，' | '；' | '）' | '。'
+        )
+}
+
+fn redact_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let scheme_start = rest[..pos]
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+            .map_or(0, |idx| idx + 1);
+        let scheme = &rest[scheme_start..pos];
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp"
+        ) {
+            out.push_str(&rest[..pos + 3]);
+            rest = &rest[pos + 3..];
+            continue;
+        }
+        out.push_str(&rest[..scheme_start]);
+        let url_tail = &rest[scheme_start..];
+        let url_end = url_tail
+            .find(is_path_delimiter)
+            .unwrap_or(url_tail.len());
+        let url = &url_tail[..url_end];
+        let after_scheme = &url[scheme.len() + 3..];
+        let path_start = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..path_start];
+        let clean_authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let path_and_query = &after_scheme[path_start..];
+        out.push_str(scheme);
+        out.push_str("://");
+        out.push_str(clean_authority);
+        if let Some((path, _)) = path_and_query.split_once('?') {
+            out.push_str(path);
+            out.push_str("?<redacted>");
+        } else if let Some((path, _)) = path_and_query.split_once('#') {
+            out.push_str(path);
+        } else {
+            out.push_str(path_and_query);
+        }
+        rest = &url_tail[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    let bytes = input.as_bytes();
+    const AUTH_SCHEMES: [&str; 2] = ["bearer ", "basic "];
+    const SECRET_KEYS: [&str; 12] = [
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "api_key",
+        "apikey",
+        "x-api-key",
+        "password",
+        "passwd",
+        "secret",
+        "cookie",
+    ];
+    while index < input.len() {
+        let slice = &input[index..];
+        let lower = slice.to_ascii_lowercase();
+        if let Some(scheme) = AUTH_SCHEMES.iter().find(|s| lower.starts_with(*s)) {
+            let prefix_len = scheme.len();
+            out.push_str(&slice[..prefix_len]);
+            let after = &slice[prefix_len..];
+            let val_end = after.find(is_token_delimiter).unwrap_or(after.len());
+            out.push_str("<redacted>");
+            index += prefix_len + val_end;
+            continue;
+        }
+        if slice.starts_with("eyJ") {
+            let end = slice.find(is_token_delimiter).unwrap_or(slice.len());
+            let candidate = &slice[..end];
+            if candidate.split('.').count() == 3
+                && candidate.len() >= 20
+                && candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                out.push_str("<redacted>");
+                index += end;
+                continue;
+            }
+        }
+        let boundary = index == 0
+            || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_';
+        if boundary {
+            let matched_key = SECRET_KEYS
+                .iter()
+                .copied()
+                .chain(std::iter::once("token"))
+                .find(|key| lower.starts_with(*key));
+            if let Some(key) = matched_key {
+                let after_key = &slice[key.len()..];
+                let trimmed = after_key.trim_start_matches(['"', '\'', ' ']);
+                if let Some(sep) = trimmed.chars().next().filter(|c| matches!(c, '=' | ':')) {
+                    let sep_offset = after_key.len() - trimmed.len() + sep.len_utf8();
+                    let val_slice = &after_key[sep_offset..];
+                    let leading_ws = val_slice.len() - val_slice.trim_start_matches([' ', '"', '\'']).len();
+                    let val_body = &val_slice[leading_ws..];
+                    let val_end = val_body.find(is_token_delimiter).unwrap_or(val_body.len());
+                    if val_end > 0 {
+                        out.push_str(&slice[..key.len() + sep_offset + leading_ws]);
+                        out.push_str("<redacted>");
+                        index += key.len() + sep_offset + leading_ws + val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = slice.chars().next().unwrap();
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_absolute_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    const UNIX_PREFIXES: [&str; 12] = [
+        "/Users/",
+        "/home/",
+        "/Volumes/",
+        "/private/",
+        "/var/",
+        "/tmp/",
+        "/mnt/",
+        "/media/",
+        "/opt/",
+        "/etc/",
+        "/root/",
+        "~/",
+    ];
+    while index < input.len() {
+        let slice = &input[index..];
+        let prev_is_path = index > 0 && {
+            let prev = input[..index].chars().next_back().unwrap();
+            prev.is_ascii_alphanumeric() || matches!(prev, '/' | '\\' | '_' | '-' | '.')
+        };
+        let bytes = slice.as_bytes();
+        let prefix_len = if !prev_is_path {
+            if let Some(prefix) = UNIX_PREFIXES.iter().find(|prefix| slice.starts_with(*prefix)) {
+                Some(prefix.len())
+            } else if slice.starts_with("<user>/") || slice.starts_with("<user>\\") {
+                Some("<user>/".len())
+            } else if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+            {
+                Some(3)
+            } else if slice.starts_with("\\\\") && bytes.len() >= 3 {
+                Some(2)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(prefix_len) = prefix_len {
+            let tail = &slice[prefix_len..];
+            let end = prefix_len + tail.find(is_path_delimiter).unwrap_or(tail.len());
+            out.push_str("<path>");
+            index += end;
+            continue;
+        }
+        let ch = slice.chars().next().unwrap();
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 fn sanitize_value(value: &mut Value, home: Option<&str>) -> bool {
@@ -1787,6 +2074,103 @@ mod tests {
             fs::metadata(writer.path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn sanitize_error_reason_redacts_personal_paths_and_tokens_while_keeping_package_paths() {
+        let home = Some("/Users/alice");
+        assert_eq!(
+            sanitize_error_reason("万象发布包缺少必要文件：wanxiang_algebra.yaml", home),
+            "万象发布包缺少必要文件：wanxiang_algebra.yaml"
+        );
+        assert_eq!(
+            sanitize_error_reason("skipped lua/data/predict.userdb.txt", home),
+            "skipped lua/data/predict.userdb.txt"
+        );
+        let mac = sanitize_error_reason(
+            "读取 /Users/alice/Documents/Secret/scheme.zip 失败：permission denied",
+            home,
+        );
+        assert!(!mac.contains("alice") && !mac.contains("Secret"));
+        assert!(mac.contains("<path>") && mac.contains("permission denied"));
+
+        let win = sanitize_error_reason(
+            r"读取 C:\Users\Bob\AppData\Local\keytao\foo.json 失败",
+            home,
+        );
+        assert!(!win.contains("Bob") && !win.contains("AppData"));
+        assert!(win.contains("<path>"));
+
+        let linux = sanitize_error_reason("open /home/charlie/.local/share/keytao failed", home);
+        assert!(!linux.contains("charlie"));
+        assert!(linux.contains("<path>"));
+
+        let tok = sanitize_error_reason(
+            "HTTP 401: Bearer secret-abc-123 token=xyz987 https://user:pass@dl.example.com/a.zip?sig=topsecret",
+            home,
+        );
+        assert!(!tok.contains("secret-abc-123"));
+        assert!(!tok.contains("xyz987"));
+        assert!(!tok.contains("pass"));
+        assert!(!tok.contains("topsecret"));
+        assert!(tok.contains("https://dl.example.com/a.zip?<redacted>"));
+
+        let jwt = sanitize_error_reason(
+            "invalid eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345",
+            home,
+        );
+        assert!(!jwt.contains("eyJhbGci"));
+        assert!(jwt.contains("<redacted>"));
+    }
+
+    #[test]
+    fn app_operation_failure_writes_sanitized_reason_to_log() {
+        let dir = TempDir::new();
+        let logger = Arc::new(local_logger());
+        let handle = logger
+            .start(dir.0.clone(), "desktop-app".into(), None, |root| {
+                Some(root.join("log"))
+            })
+            .unwrap();
+        let path = dir.0.join("log/keytao-desktop-app.log");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let reason = sanitize_error_reason(
+            "读取 /Users/alice/private.zip 失败 Bearer my-secret-token",
+            Some("/Users/alice"),
+        );
+        let mut kv = Map::new();
+        kv.insert("op".into(), "install_wanxiang_package".into());
+        kv.insert("reason".into(), reason.into());
+        logger.event(
+            Level::Info,
+            "error",
+            "app_operation_failed",
+            Some(12.3),
+            kv,
+        );
+        logger.flush(Duration::from_secs(2));
+        logger.disable();
+        handle.join().unwrap();
+
+        let content = fs::read_to_string(path).unwrap();
+        let lines: Vec<Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let failed = lines
+            .iter()
+            .find(|line| line["ev"] == "app_operation_failed")
+            .expect("app_operation_failed event written");
+        assert_eq!(failed["cat"], "error");
+        assert_eq!(failed["op"], "install_wanxiang_package");
+        let logged_reason = failed["reason"].as_str().unwrap();
+        assert!(!logged_reason.contains("alice"));
+        assert!(!logged_reason.contains("my-secret-token"));
+        assert!(logged_reason.contains("<path>"));
+        assert!(logged_reason.contains("<redacted>"));
     }
 }
 #[test]

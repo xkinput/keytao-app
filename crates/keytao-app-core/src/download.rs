@@ -34,10 +34,9 @@ pub(crate) fn emit_progress(core: &Core, stage: &str, percent: u32, message: &st
 /// Downloads the archive of a built-in scheme. `url` is the address that the CDN manifest
 /// publishes for it; every other address is refused.
 pub async fn download_to_temp(core: &Core, url: String) -> Result<String, CoreError> {
-    let _operation = AppOperation::start("download_scheme_archive");
     let mut cancel = core.download_cancel.subscribe();
     cancel.borrow_and_update();
-    let result: Result<_, String> = async {
+    let result: Result<_, String> = AppOperation::run_async("download_scheme_archive", async {
         emit_progress(core, "downloading", 0, "正在下载...");
         if !crate::cdn::is_cdn_url(&url)? {
             crate::cdn::forget_manifests().await;
@@ -72,7 +71,7 @@ pub async fn download_to_temp(core: &Core, url: String) -> Result<String, CoreEr
 
         emit_progress(core, "extracting", 60, "下载完成，准备解压...");
         Ok(temp_path.to_string_lossy().into_owned())
-    }
+    })
     .await;
     result.map_err(CoreError::Other)
 }

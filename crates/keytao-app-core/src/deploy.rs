@@ -153,9 +153,19 @@ async fn deploy_isolated_android<F: std::future::Future<Output = String>>(
     core: &Core,
     root: &Path,
     mode: IsolatedDeploy<'_>,
+    deploy: impl FnMut() -> F,
+) -> Result<(), String> {
+    let scope = AppOperation::scope("deploy");
+    scope.finish(deploy_isolated_android_inner(core, root, mode, deploy).await)
+}
+
+#[cfg(target_os = "android")]
+async fn deploy_isolated_android_inner<F: std::future::Future<Output = String>>(
+    core: &Core,
+    root: &Path,
+    mode: IsolatedDeploy<'_>,
     mut deploy: impl FnMut() -> F,
 ) -> Result<(), String> {
-    let _operation = AppOperation::start("deploy");
     let active_before = RuntimeDirs::active_package_key(root);
     match deploy_isolated_android_once(core, root, mode, &mut deploy).await {
         Ok(()) => Ok(()),
@@ -727,7 +737,21 @@ async fn switch_prepared_package(
     key: &str,
     schema_id: Option<&str>,
 ) -> Result<(), String> {
-    let _operation = AppOperation::start("activate_scheme_package");
+    AppOperation::run_async(
+        "activate_scheme_package",
+        switch_prepared_package_inner(core, root, shared, data_root, key, schema_id),
+    )
+    .await
+}
+
+async fn switch_prepared_package_inner(
+    core: &Core,
+    root: &Path,
+    shared: &Path,
+    data_root: Option<&Path>,
+    key: &str,
+    schema_id: Option<&str>,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let public = if crate::windows_public_schemas::is_default_user_root(root) {
         // Prepare the snapshot before the private reload needs the Windows engine lock.
@@ -1021,7 +1045,25 @@ pub async fn preview_candidates(
     size: Option<u8>,
     #[cfg(target_os = "macos")] install_lock: &'static tokio::sync::Mutex<()>,
 ) -> Result<keytao_core::CandidatePreview, String> {
-    let _operation = AppOperation::start("preview_candidates_native");
+    AppOperation::run_async(
+        "preview_candidates_native",
+        preview_candidates_inner(
+            core,
+            host,
+            size,
+            #[cfg(target_os = "macos")]
+            install_lock,
+        ),
+    )
+    .await
+}
+
+async fn preview_candidates_inner(
+    core: &Core,
+    host: impl ImeHost,
+    size: Option<u8>,
+    #[cfg(target_os = "macos")] install_lock: &'static tokio::sync::Mutex<()>,
+) -> Result<keytao_core::CandidatePreview, String> {
     if size.is_some_and(|size| !(1..=10).contains(&size)) {
         return Err("Candidate page size must be between 1 and 10".into());
     }
@@ -1129,7 +1171,16 @@ async fn deploy_isolated_desktop(
     root: &Path,
     mode: IsolatedDeploy<'_>,
 ) -> Result<DeployResult, String> {
-    let _operation = AppOperation::start("deploy");
+    let scope = AppOperation::scope("deploy");
+    scope.finish(deploy_isolated_desktop_inner(core, root, mode).await)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+async fn deploy_isolated_desktop_inner(
+    core: &Core,
+    root: &Path,
+    mode: IsolatedDeploy<'_>,
+) -> Result<DeployResult, String> {
     let active_before = RuntimeDirs::active_package_key(root);
     match deploy_isolated_desktop_once(core, root, mode).await {
         Ok(result) => Ok(result),
@@ -1304,11 +1355,13 @@ async fn deploy_isolated_in_process_target(
     shared: std::path::PathBuf,
     mode: IsolatedDeploy<'_>,
 ) -> Result<DeployResult, String> {
-    let _operation = AppOperation::start("deploy");
-    deploy_isolated_in_process_with_repair(core, root, shared, mode, |failed| async move {
-        repair_failed_packages(core, root, &failed).await
-    })
-    .await
+    let scope = AppOperation::scope("deploy");
+    scope.finish(
+        deploy_isolated_in_process_with_repair(core, root, shared, mode, |failed| async move {
+            repair_failed_packages(core, root, &failed).await
+        })
+        .await,
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]

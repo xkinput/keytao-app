@@ -45,7 +45,12 @@ pub fn migrate_if_needed(core: &Core, root: &Path, _bundled: &Path) -> Result<bo
     if RuntimeDirs::migration_complete(root) {
         return Ok(false);
     }
-    let _operation = AppOperation::start("migrate_scheme_packages");
+    AppOperation::run("migrate_scheme_packages", || {
+        migrate_if_needed_inner(core, root)
+    })
+}
+
+fn migrate_if_needed_inner(core: &Core, root: &Path) -> Result<bool, CoreError> {
     if !RuntimeDirs::needs_migration(root) {
         if fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
             if let Ok(root) = checked_root(root) {
