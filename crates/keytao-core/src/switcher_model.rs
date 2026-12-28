@@ -198,6 +198,38 @@ pub fn write_switcher_hotkey(root: &Path, key: &SwitcherHotkey) -> Result<String
     Ok(setting)
 }
 
+/// Check for conflicts against active AI / voice shortcuts and write
+/// `switcherHotkey` under the same `keytao-ime.json` lock.
+pub fn write_switcher_hotkey_checked(
+    root: &Path,
+    key: &SwitcherHotkey,
+    platform: crate::ai_shortcuts::AiShortcutPlatform,
+    voice_supported: bool,
+) -> Result<String, String> {
+    let setting = key.as_setting().into_owned();
+    crate::english_mode::try_update_ime_settings_json(
+        root,
+        "switcher hotkey settings",
+        |object| {
+            if let SwitcherHotkey::Shortcut { shortcut, .. } = key {
+                crate::ai_shortcuts::check_shortcut_conflict_in_object(
+                    root,
+                    object,
+                    platform,
+                    *shortcut,
+                    voice_supported,
+                )?;
+            }
+            if key.is_schema() {
+                object.remove(SWITCHER_HOTKEY_SETTING);
+            } else {
+                object.insert(SWITCHER_HOTKEY_SETTING.into(), serde_json::json!(setting));
+            }
+            Ok(setting.clone())
+        },
+    )
+}
+
 fn yaml_switcher_hotkeys(doc: &serde_yaml::Value) -> Option<Vec<String>> {
     let seq = doc
         .get("switcher")

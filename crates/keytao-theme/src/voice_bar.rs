@@ -5,6 +5,7 @@
 //! layout; macOS mirrors the same rules.
 
 use std::{
+    borrow::Cow,
     f32::consts::{FRAC_PI_2, TAU},
     time::Duration,
 };
@@ -304,6 +305,26 @@ fn sanitize_non_negative(value: f32) -> f32 {
     }
 }
 
+fn flatten_single_line(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\n', '\r']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_break = false;
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r') {
+            if !in_break {
+                out.push(' ');
+                in_break = true;
+            }
+        } else {
+            in_break = false;
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn effective_background(theme: &ResolvedImeTheme) -> RgbaColor {
     let backdrop = match theme.ui.effective_color_scheme {
         EffectiveColorScheme::Light => RgbaColor {
@@ -491,7 +512,8 @@ where
     let item_gap = BAR_ITEM_GAP * s;
     let icon_size = ICON_SIZE * s;
     let icon_level_gap = ICON_LEVEL_GAP * s;
-    let corner_radius = input.theme.panel.corner_radius.min(BAR_HEIGHT * 0.5) * s;
+    let corner_radius =
+        sanitize_non_negative(input.theme.panel.corner_radius).min(BAR_HEIGHT * 0.5) * s;
 
     let effective_bg = effective_background(input.theme);
     let foreground = readable_ink(input.theme.candidate.foreground, effective_bg);
@@ -563,9 +585,10 @@ where
         (false, false) => 0.0,
     };
 
+    let text_str = flatten_single_line(text_str);
     let has_text = !text_str.is_empty();
     let text_metrics = has_text.then(|| {
-        let raw = measure_text(text_str, font_size, font_weight);
+        let raw = measure_text(&text_str, font_size, font_weight);
         Size {
             width: sanitize_non_negative(raw.width),
             height: sanitize_non_negative(raw.height).max(font_size),
@@ -657,7 +680,7 @@ where
         };
         let text_y = (bar_h - metrics.height) * 0.5;
         items.push(VoiceBarItem::Text {
-            text: text_str.to_owned(),
+            text: text_str.into_owned(),
             x: text_x,
             y: text_y,
             width: metrics.width,
@@ -727,26 +750,83 @@ pub fn place_voice_bar(caret: Rect, bar_size: Size, work_area: Rect, scale: f32)
     let bar_w = sanitize_non_negative(bar_size.width);
     let bar_h = sanitize_non_negative(bar_size.height);
 
-    let max_x = (work_area.right() - bar_w).max(work_area.x);
-    let x = caret.x.clamp(work_area.x, max_x);
+    let work_right = work_area.right();
+    let work_bottom = work_area.bottom();
+    if !work_area.x.is_finite()
+        || !work_area.y.is_finite()
+        || !work_area.width.is_finite()
+        || !work_area.height.is_finite()
+        || !work_right.is_finite()
+        || !work_bottom.is_finite()
+    {
+        return Point { x: 0.0, y: 0.0 };
+    }
 
-    let below_y = caret.bottom() + gap;
-    let above_y = caret.y - gap - bar_h;
-    let max_y = (work_area.bottom() - bar_h).max(work_area.y);
+    let clamp_finite = |value: f32, lo: f32, hi: f32| {
+        if value.is_nan() {
+            lo
+        } else if value.is_infinite() {
+            if value.is_sign_positive() { hi } else { lo }
+        } else {
+            value.clamp(lo, hi)
+        }
+    };
 
-    let y = if below_y + bar_h <= work_area.bottom() {
-        below_y.max(work_area.y)
-    } else if above_y >= work_area.y {
-        above_y.min(max_y)
+    let max_x = {
+        let diff = work_right - bar_w;
+        if diff.is_finite() {
+            diff.max(work_area.x)
+        } else {
+            work_area.x
+        }
+    };
+    let caret_x = if caret.x.is_finite() {
+        caret.x
     } else {
-        let space_below = work_area.bottom() - caret.bottom();
-        let space_above = caret.y - work_area.y;
-        let preferred = if space_above > space_below {
+        work_area.x
+    };
+    let x = clamp_finite(caret_x, work_area.x, max_x);
+
+    let max_y = {
+        let diff = work_bottom - bar_h;
+        if diff.is_finite() {
+            diff.max(work_area.y)
+        } else {
+            work_area.y
+        }
+    };
+    let (caret_y, caret_bottom) = if caret.y.is_finite() {
+        let height = sanitize_non_negative(caret.height);
+        let bottom = caret.y + height;
+        if bottom.is_finite() {
+            (caret.y, bottom)
+        } else {
+            (work_area.y, work_area.y)
+        }
+    } else {
+        (work_area.y, work_area.y)
+    };
+
+    let below_y = caret_bottom + gap;
+    let above_y = caret_y - gap - bar_h;
+
+    let y = if below_y.is_finite() && (below_y + bar_h).is_finite() && below_y + bar_h <= work_bottom
+    {
+        below_y.clamp(work_area.y, max_y)
+    } else if above_y.is_finite() && above_y >= work_area.y {
+        above_y.clamp(work_area.y, max_y)
+    } else {
+        let space_below = work_bottom - caret_bottom;
+        let space_above = caret_y - work_area.y;
+        let preferred = if space_above.is_finite()
+            && space_below.is_finite()
+            && space_above > space_below
+        {
             above_y
         } else {
             below_y
         };
-        preferred.clamp(work_area.y, max_y)
+        clamp_finite(preferred, work_area.y, max_y)
     };
 
     Point { x, y }
@@ -1244,6 +1324,75 @@ mod tests {
             .unwrap();
         for rect in rects {
             assert!((rect.height - LEVEL_BAR_REDUCED_HEIGHT).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn sanitizes_corner_radius_line_breaks_and_non_finite_geometry() {
+        for bad_radius in [-10.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let mut theme = sample_theme(EffectiveColorScheme::Light);
+            theme.panel.corner_radius = bad_radius;
+            let layout = layout_voice_bar(
+                &VoiceBarInput {
+                    theme: &theme,
+                    scale: 1.5,
+                    phase: VoiceBarPhase::Listening,
+                    text: "第一行\n第二行\r\n第三行\r\r第四行",
+                    level: 0.4,
+                    time: Duration::ZERO,
+                    reduce_motion: true,
+                },
+                fake_measure,
+            )
+            .unwrap();
+            assert_eq!(layout.corner_radius, 0.0, "radius={bad_radius:?}");
+            let rendered = layout
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    VoiceBarItem::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(rendered, "第一行 第二行 第三行 第四行");
+            assert!(!rendered.contains('\n') && !rendered.contains('\r'));
+        }
+
+        let bar = Size {
+            width: 200.0,
+            height: BAR_HEIGHT,
+        };
+        let valid_work = Rect::new(10.0, 20.0, 1280.0, 720.0);
+        let valid_caret = Rect::new(100.0, 200.0, 2.0, 18.0);
+
+        for bad_work in [
+            Rect::new(f32::NAN, 0.0, 1000.0, 800.0),
+            Rect::new(0.0, f32::INFINITY, 1000.0, 800.0),
+            Rect::new(0.0, 0.0, f32::NAN, 800.0),
+            Rect::new(0.0, 0.0, 1000.0, f32::NEG_INFINITY),
+            Rect::new(f32::MAX, 0.0, f32::MAX, 800.0),
+        ] {
+            let p = place_voice_bar(valid_caret, bar, bad_work, 1.0);
+            assert_eq!(p, Point { x: 0.0, y: 0.0 }, "work={bad_work:?}");
+        }
+
+        for bad_caret in [
+            Rect::new(f32::NAN, 200.0, 2.0, 18.0),
+            Rect::new(100.0, f32::NAN, 2.0, 18.0),
+            Rect::new(f32::INFINITY, f32::NEG_INFINITY, 2.0, 18.0),
+            Rect::new(100.0, 200.0, 2.0, f32::NAN),
+            Rect::new(100.0, f32::MAX, 2.0, 18.0),
+        ] {
+            let p = place_voice_bar(bad_caret, bar, valid_work, 1.0);
+            assert!(p.x.is_finite() && p.y.is_finite(), "caret={bad_caret:?} -> {p:?}");
+            assert!(
+                p.x >= valid_work.x && p.x <= valid_work.right() - bar.width,
+                "x out of work_area for caret={bad_caret:?}: {p:?}"
+            );
+            assert!(
+                p.y >= valid_work.y && p.y <= valid_work.bottom() - bar.height,
+                "y out of work_area for caret={bad_caret:?}: {p:?}"
+            );
         }
     }
 

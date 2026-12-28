@@ -90,7 +90,7 @@ impl ImeRuntimeSession {
             mode.set_schema_english_shortcuts(
                 ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root),
             );
-            mode.apply_to_state(&mut state);
+            self.apply_mode_to_state(mode, &mut state);
             Ok(state)
         })
         .ok_or_else(|| "Rime session is unavailable".to_string())?
@@ -176,7 +176,7 @@ impl ImeRuntimeSession {
                     if !mode.take_restored_snapshot() {
                         self.apply_reset_switch_request(engine, ime_host, before, &mut state)?;
                     }
-                    mode.apply_to_state(&mut state);
+                    self.apply_mode_to_state(mode, &mut state);
                     Ok(state)
                 })
                 .ok_or_else(|| "Rime session is unavailable".to_string())?
@@ -249,7 +249,7 @@ impl ImeRuntimeSession {
             }
         }
         let mut state = state.unwrap_or_else(|| engine.state());
-        mode.apply_to_state(&mut state);
+        self.apply_mode_to_state(mode, &mut state);
         state
     }
 
