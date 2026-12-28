@@ -46,6 +46,74 @@ pub enum SwitcherHotkey {
     },
 }
 
+pub(crate) fn parse_desktop_shortcut_chord(
+    value: &str,
+    invalid_prefix: &str,
+    requirement_message: &str,
+) -> Result<(String, SchemaShortcut), String> {
+    let parts: Vec<&str> = value.trim().split('+').map(str::trim).collect();
+    if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+        return Err(format!("{invalid_prefix}：{value}"));
+    }
+    let key_token = *parts.last().unwrap();
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    for &modifier in &parts[..parts.len() - 1] {
+        match modifier.to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => ctrl = true,
+            "alt" | "mod1" | "option" => alt = true,
+            "shift" => shift = true,
+            _ => return Err(format!("不支持的修饰键：{modifier}")),
+        }
+    }
+    let mut canonical = String::new();
+    if ctrl {
+        canonical.push_str("Control+");
+    }
+    if alt {
+        canonical.push_str("Alt+");
+    }
+    if shift {
+        canonical.push_str("Shift+");
+    }
+    if let Some(num) = key_token
+        .strip_prefix(['f', 'F'])
+        .and_then(|rest| rest.parse::<u8>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
+        canonical.push('F');
+        canonical.push_str(&num.to_string());
+    } else if key_token.len() == 1 && key_token.as_bytes()[0].is_ascii_alphabetic() {
+        canonical.push(key_token.as_bytes()[0].to_ascii_lowercase() as char);
+    } else {
+        canonical.push_str(key_token);
+    }
+    let shortcut = SchemaShortcut::parse_switcher(&canonical)
+        .ok_or_else(|| format!("{invalid_prefix}：{value}"))?;
+    let is_function_key = (0xffbe..=0xffd5).contains(&shortcut.key);
+    let has_ctrl_or_alt = shortcut.modifiers & (RIME_MOD_CONTROL | RIME_MOD_ALT) != 0;
+    let is_shift_safe =
+        shortcut.modifiers == RIME_MOD_SHIFT && (shortcut.key == 0x20 || is_function_key);
+    if !has_ctrl_or_alt && !is_shift_safe && !is_function_key {
+        return Err(requirement_message.into());
+    }
+    if (shortcut.modifiers == RIME_MOD_CONTROL && shortcut.key == 0x20)
+        || (shortcut.modifiers == (RIME_MOD_CONTROL | RIME_MOD_SHIFT)
+            && shortcut.key == key_policy::XK_ESCAPE)
+        || (shortcut.modifiers == (RIME_MOD_CONTROL | RIME_MOD_ALT)
+            && shortcut.key == key_policy::XK_DELETE)
+        || (shortcut.modifiers & RIME_MOD_ALT != 0
+            && matches!(
+                shortcut.key,
+                XK_F4 | key_policy::XK_TAB | key_policy::XK_ESCAPE | 0x20
+            ))
+    {
+        return Err("不支持系统保留快捷键".into());
+    }
+    Ok((canonical, shortcut))
+}
+
 impl SwitcherHotkey {
     pub fn parse(value: &str) -> Result<Self, String> {
         let trimmed = value.trim();
@@ -58,66 +126,12 @@ impl SwitcherHotkey {
         ) {
             return Ok(Self::Disabled);
         }
-        let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
-        if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
-            return Err(format!("无效的方案选单快捷键设置：{value}"));
-        }
-        let key_token = *parts.last().unwrap();
-        let mut ctrl = false;
-        let mut alt = false;
-        let mut shift = false;
-        for &modifier in &parts[..parts.len() - 1] {
-            match modifier.to_ascii_lowercase().as_str() {
-                "control" | "ctrl" => ctrl = true,
-                "alt" | "mod1" | "option" => alt = true,
-                "shift" => shift = true,
-                _ => return Err(format!("不支持的修饰键：{modifier}")),
-            }
-        }
-        let mut canonical = String::new();
-        if ctrl {
-            canonical.push_str("Control+");
-        }
-        if alt {
-            canonical.push_str("Alt+");
-        }
-        if shift {
-            canonical.push_str("Shift+");
-        }
-        if let Some(num) = key_token
-            .strip_prefix(['f', 'F'])
-            .and_then(|rest| rest.parse::<u8>().ok())
-            .filter(|n| (1..=24).contains(n))
-        {
-            canonical.push('F');
-            canonical.push_str(&num.to_string());
-        } else {
-            canonical.push_str(key_token);
-        }
-        let shortcut = SchemaShortcut::parse_switcher(&canonical)
-            .ok_or_else(|| format!("无效的方案选单快捷键设置：{value}"))?;
-        let is_function_key = (0xffbe..=0xffd5).contains(&shortcut.key);
-        let has_ctrl_or_alt = shortcut.modifiers & (RIME_MOD_CONTROL | RIME_MOD_ALT) != 0;
-        let is_shift_safe =
-            shortcut.modifiers == RIME_MOD_SHIFT && (shortcut.key == 0x20 || is_function_key);
-        if !has_ctrl_or_alt && !is_shift_safe && !is_function_key {
-            return Err("方案选单快捷键需包含 Ctrl / Alt、Shift+空格 或功能键 F1-F24".into());
-        }
-        if (shortcut.modifiers == RIME_MOD_CONTROL && shortcut.key == 0x20)
-            || (shortcut.modifiers == (RIME_MOD_CONTROL | RIME_MOD_SHIFT)
-                && shortcut.key == key_policy::XK_ESCAPE)
-            || (shortcut.modifiers & RIME_MOD_ALT != 0
-                && matches!(
-                    shortcut.key,
-                    XK_F4 | key_policy::XK_TAB | key_policy::XK_ESCAPE | 0x20
-                ))
-        {
-            return Err("不支持系统保留快捷键".into());
-        }
-        Ok(Self::Shortcut {
-            spec: canonical,
-            shortcut,
-        })
+        let (spec, shortcut) = parse_desktop_shortcut_chord(
+            trimmed,
+            "无效的方案选单快捷键设置",
+            "方案选单快捷键需包含 Ctrl / Alt、Shift+空格 或功能键 F1-F24",
+        )?;
+        Ok(Self::Shortcut { spec, shortcut })
     }
 
     pub fn from_setting(value: &str) -> Self {
@@ -520,6 +534,7 @@ pub(crate) struct Menu {
     ascii_mode: bool,
     schema_name: String,
     hotkeys: Vec<SchemaShortcut>,
+    ai_shortcuts: Vec<SchemaShortcut>,
 }
 
 impl Menu {
@@ -737,6 +752,7 @@ impl Menu {
                 .into_iter()
                 .filter(|key| key.is_switcher())
                 .collect(),
+            ai_shortcuts: state.ai_shortcuts,
         })
     }
 
@@ -758,6 +774,7 @@ impl Menu {
             schema_name: self.schema_name.clone(),
             ascii_mode: self.ascii_mode,
             schema_shortcuts: self.hotkeys.clone(),
+            ai_shortcuts: self.ai_shortcuts.clone(),
             ..ImeState::empty()
         }
     }

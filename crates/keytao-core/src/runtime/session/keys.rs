@@ -159,18 +159,106 @@ impl ImeRuntimeSession {
         self.process_keys_result(&[(keycode, mask)])
     }
 
+    pub fn take_swallowed_ai_key_release(&self, keycode: u32) -> bool {
+        let normalized = SchemaShortcut::normalize_ai_key(keycode);
+        let mut pending = lock_ignore_poison(&self.pending);
+        if let Some(index) = pending
+            .swallowed_ai_keys
+            .iter()
+            .position(|&key| key == normalized)
+        {
+            pending.swallowed_ai_keys.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn process_ai_shortcut_key(&self, key: u32, mask: u32) -> Option<KeyProcessResult> {
+        if mask & RIME_RELEASE_MASK != 0 {
+            return self.take_swallowed_ai_key_release(key).then(|| {
+                KeyProcessResult {
+                    state: self.peek_state(),
+                    accepted: true,
+                }
+            });
+        }
+        if !engine_choice::is_enabled(&self.dirs.user) {
+            return None;
+        }
+        let stale = try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
+            inner.ime_host
+                && (inner.engine.is_none()
+                    || inner.generation != PROCESS_RIME.generation.load(Ordering::SeqCst))
+        });
+        if stale {
+            let _ = self.with_engine(|_| ());
+        }
+        let action = try_lock_ignore_poison(&self.inner).and_then(|inner| {
+            if !inner.ime_host {
+                return None;
+            }
+            let schema_switchers = inner
+                .engine
+                .as_ref()
+                .map(|engine| engine.switcher_hotkeys())
+                .unwrap_or_default();
+            inner
+                .english_mode
+                .match_ai_shortcut(key, mask, schema_switchers)
+        });
+        let Some(action) = action else {
+            if !matches!(key, 0xffe1..=0xffe4 | 0xffe9..=0xffec) {
+                lock_ignore_poison(&self.pending).swallowed_ai_keys.clear();
+            }
+            return None;
+        };
+        let normalized = SchemaShortcut::normalize_ai_key(key);
+        let is_repeat = {
+            let mut pending = lock_ignore_poison(&self.pending);
+            pending.armed_modifier_tap = None;
+            if pending.swallowed_ai_keys.contains(&normalized) {
+                true
+            } else {
+                pending.swallowed_ai_keys.push(normalized);
+                false
+            }
+        };
+        let mut state = self.peek_state();
+        if !is_repeat {
+            state.ai_action = Some(action);
+        }
+        Some(KeyProcessResult {
+            state,
+            accepted: true,
+        })
+    }
+
     /// Process one client batch under a single runtime/session access.
     pub fn process_keys_result(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
+        if keys.is_empty() {
+            return None;
+        }
+        if !self.input_policy().composing {
+            lock_ignore_poison(&self.pending).swallowed_ai_keys.clear();
+            return Some(KeyProcessResult {
+                state: ImeState::empty(),
+                accepted: false,
+            });
+        }
+        if keys.len() == 1 {
+            if let Some(result) = self.process_ai_shortcut_key(keys[0].0, keys[0].1) {
+                return Some(result);
+            }
+        }
         let key_presses = keys
             .iter()
             .filter(|(_, mask)| mask & RIME_RELEASE_MASK == 0)
             .count();
         self.observe_input(
-            (!keys.is_empty()).then_some(key_presses),
+            Some(key_presses),
             |commits| {
-                if keys.is_empty() {
-                    None
-                } else if !self.input_policy().composing {
+                if !self.input_policy().composing {
                     Some(KeyProcessResult {
                         state: ImeState::empty(),
                         accepted: false,
@@ -868,6 +956,9 @@ impl ImeRuntimeSession {
             if self.input_policy() != policy {
                 self.prediction.cancel_queued(&self.pending);
                 pending.prediction.clear();
+            }
+            if !policy.composing {
+                pending.swallowed_ai_keys.clear();
             }
             self.policy.set(policy);
         }

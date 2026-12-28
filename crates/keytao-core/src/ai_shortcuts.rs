@@ -1,0 +1,510 @@
+//! Configurable desktop AI action shortcuts (Windows and Linux).
+//!
+//! Storage lives in `keytao-ime.json` beside `switcherHotkey` and reuses the
+//! desktop shortcut chord parser in `switcher_model`.
+
+use crate::{
+    ImeState, SchemaShortcut,
+    english_mode::{
+        EnglishSwitchKey, SETTINGS_FILE, read_english_switch_key,
+        read_schema_english_switch_keys_with_caps,
+    },
+    runtime_dirs::read_regular_file,
+    switcher_model::{
+        SwitcherHotkey, parse_desktop_shortcut_chord, read_schema_switcher_hotkeys,
+        read_switcher_hotkey,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiShortcutAction {
+    Assistant,
+    LiveTranslate,
+    LivePolish,
+}
+
+impl AiShortcutAction {
+    pub const ALL: [Self; 3] = [Self::Assistant, Self::LiveTranslate, Self::LivePolish];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Assistant => "assistant",
+            Self::LiveTranslate => "live_translate",
+            Self::LivePolish => "live_polish",
+        }
+    }
+
+    pub fn from_id(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "assistant" => Ok(Self::Assistant),
+            "live_translate" => Ok(Self::LiveTranslate),
+            "live_polish" => Ok(Self::LivePolish),
+            other => Err(format!("未知的 AI 功能：{other}")),
+        }
+    }
+
+    pub const fn setting_key(self) -> &'static str {
+        match self {
+            Self::Assistant => "aiAssistantHotkey",
+            Self::LiveTranslate => "aiLiveTranslateHotkey",
+            Self::LivePolish => "aiLivePolishHotkey",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Assistant => "AI 润色与翻译",
+            Self::LiveTranslate => "边输边译",
+            Self::LivePolish => "边输边润色",
+        }
+    }
+
+    pub const fn uri(self) -> &'static str {
+        match self {
+            Self::Assistant => "keytao://ime/ai-assistant",
+            Self::LiveTranslate => "keytao://ime/ai-assistant?mode=translate&live=1",
+            Self::LivePolish => "keytao://ime/ai-assistant?mode=polish&live=1",
+        }
+    }
+
+    pub const fn default_spec(self, platform: AiShortcutPlatform) -> Option<&'static str> {
+        match (self, platform) {
+            (Self::Assistant, AiShortcutPlatform::Windows | AiShortcutPlatform::Linux) => {
+                Some("Control+Alt+a")
+            }
+            (Self::LiveTranslate, AiShortcutPlatform::Windows) => Some("Control+Alt+t"),
+            (Self::LiveTranslate, AiShortcutPlatform::Linux) => Some("Control+Alt+y"),
+            (Self::LivePolish, AiShortcutPlatform::Windows | AiShortcutPlatform::Linux) => {
+                Some("Control+Alt+p")
+            }
+            (_, AiShortcutPlatform::Unsupported) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiShortcutPlatform {
+    Windows,
+    Linux,
+    Unsupported,
+}
+
+impl AiShortcutPlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Self::Unsupported
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AiShortcut {
+    #[default]
+    Default,
+    Disabled,
+    Shortcut {
+        spec: String,
+        shortcut: SchemaShortcut,
+    },
+}
+
+impl AiShortcut {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return Ok(Self::Default);
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "disabled" | "off" | "none"
+        ) {
+            return Ok(Self::Disabled);
+        }
+        let (spec, shortcut) = parse_desktop_shortcut_chord(
+            trimmed,
+            "无效的 AI 快捷键设置",
+            "AI 快捷键需包含 Ctrl / Alt、Shift+空格 或功能键 F1-F24",
+        )?;
+        Ok(Self::Shortcut { spec, shortcut })
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        Self::parse(value).unwrap_or_default()
+    }
+
+    pub fn resolve(
+        &self,
+        action: AiShortcutAction,
+        platform: AiShortcutPlatform,
+    ) -> Option<(String, SchemaShortcut)> {
+        if platform == AiShortcutPlatform::Unsupported {
+            return None;
+        }
+        match self {
+            Self::Disabled => None,
+            Self::Default => action.default_spec(platform).and_then(|spec| {
+                Some((spec.to_owned(), SchemaShortcut::parse(spec, "always")?))
+            }),
+            Self::Shortcut { spec, shortcut } => Some((spec.clone(), *shortcut)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiShortcuts {
+    pub platform: AiShortcutPlatform,
+    pub assistant: AiShortcut,
+    pub live_translate: AiShortcut,
+    pub live_polish: AiShortcut,
+}
+
+impl Default for AiShortcuts {
+    fn default() -> Self {
+        Self::for_platform(AiShortcutPlatform::current())
+    }
+}
+
+impl AiShortcuts {
+    pub const fn for_platform(platform: AiShortcutPlatform) -> Self {
+        Self {
+            platform,
+            assistant: AiShortcut::Default,
+            live_translate: AiShortcut::Default,
+            live_polish: AiShortcut::Default,
+        }
+    }
+
+    pub fn get(&self, action: AiShortcutAction) -> &AiShortcut {
+        match action {
+            AiShortcutAction::Assistant => &self.assistant,
+            AiShortcutAction::LiveTranslate => &self.live_translate,
+            AiShortcutAction::LivePolish => &self.live_polish,
+        }
+    }
+
+    pub fn set(&mut self, action: AiShortcutAction, shortcut: AiShortcut) {
+        match action {
+            AiShortcutAction::Assistant => self.assistant = shortcut,
+            AiShortcutAction::LiveTranslate => self.live_translate = shortcut,
+            AiShortcutAction::LivePolish => self.live_polish = shortcut,
+        }
+    }
+
+    pub fn setting_value(&self, action: AiShortcutAction) -> String {
+        match self.get(action).resolve(action, self.platform) {
+            Some((spec, _)) => spec,
+            None => "disabled".into(),
+        }
+    }
+
+    pub fn menu_label(&self, action: AiShortcutAction) -> String {
+        match self.get(action).resolve(action, self.platform) {
+            Some((spec, _)) => format!("{} ({})", action.label(), format_menu_shortcut(&spec)),
+            None => action.label().to_owned(),
+        }
+    }
+
+    /// Resolve active bindings while honoring conflict precedence:
+    /// `blocked` IME hotkeys (switcher / English switch key) always win;
+    /// explicit AI overrides beat another action's default; ties keep the
+    /// earlier action in [`AiShortcutAction::ALL`].
+    pub fn effective_bindings(
+        &self,
+        blocked: &[SchemaShortcut],
+    ) -> Vec<(AiShortcutAction, String, SchemaShortcut)> {
+        if self.platform == AiShortcutPlatform::Unsupported {
+            return Vec::new();
+        }
+        let mut taken: Vec<SchemaShortcut> = blocked.to_vec();
+        let mut resolved: [Option<(String, SchemaShortcut)>; 3] = [None, None, None];
+
+        // Pass 1: explicit custom bindings first.
+        for (index, &action) in AiShortcutAction::ALL.iter().enumerate() {
+            if matches!(self.get(action), AiShortcut::Shortcut { .. }) {
+                if let Some((spec, shortcut)) = self.get(action).resolve(action, self.platform) {
+                    if !taken.iter().any(|existing| existing.same_chord(shortcut)) {
+                        taken.push(shortcut);
+                        resolved[index] = Some((spec, shortcut));
+                    }
+                }
+            }
+        }
+        // Pass 2: defaults that do not collide with blocked or custom bindings.
+        for (index, &action) in AiShortcutAction::ALL.iter().enumerate() {
+            if matches!(self.get(action), AiShortcut::Default) {
+                if let Some((spec, shortcut)) = self.get(action).resolve(action, self.platform) {
+                    if !taken.iter().any(|existing| existing.same_chord(shortcut)) {
+                        taken.push(shortcut);
+                        resolved[index] = Some((spec, shortcut));
+                    }
+                }
+            }
+        }
+
+        AiShortcutAction::ALL
+            .into_iter()
+            .zip(resolved)
+            .filter_map(|(action, item)| item.map(|(spec, shortcut)| (action, spec, shortcut)))
+            .collect()
+    }
+
+    pub fn match_key(
+        &self,
+        key: u32,
+        mask: u32,
+        blocked: &[SchemaShortcut],
+    ) -> Option<AiShortcutAction> {
+        self.effective_bindings(blocked)
+            .into_iter()
+            .find_map(|(action, _, shortcut)| shortcut.matches_ai_key(key, mask).then_some(action))
+    }
+
+    pub fn apply_to_state(&self, state: &mut ImeState, blocked: &[SchemaShortcut]) {
+        state.ai_shortcuts = self
+            .effective_bindings(blocked)
+            .into_iter()
+            .map(|(_, _, shortcut)| shortcut)
+            .collect();
+    }
+}
+
+pub fn format_menu_shortcut(spec: &str) -> String {
+    spec.split('+')
+        .map(|part| match part {
+            "Control" => "Ctrl",
+            "Alt" => "Alt",
+            "Shift" => "Shift",
+            "space" => "Space",
+            "grave" => "`",
+            "minus" => "-",
+            "equal" => "=",
+            "bracketleft" => "[",
+            "bracketright" => "]",
+            "backslash" => "\\",
+            "semicolon" => ";",
+            "apostrophe" => "'",
+            "comma" => ",",
+            "period" => ".",
+            "slash" => "/",
+            "BackSpace" => "Backspace",
+            "Return" => "Enter",
+            "Escape" => "Esc",
+            "Tab" => "Tab",
+            "Page_Up" => "PageUp",
+            "Page_Down" => "PageDown",
+            other if other.len() == 1 && other.as_bytes()[0].is_ascii_alphabetic() => {
+                // Handled below so we can allocate uppercase cleanly.
+                other
+            }
+            other => other,
+        })
+        .map(|part| {
+            if part.len() == 1 && part.as_bytes()[0].is_ascii_alphabetic() {
+                part.to_ascii_uppercase()
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+pub fn read_ai_shortcuts(root: &Path) -> AiShortcuts {
+    read_ai_shortcuts_for_platform(root, AiShortcutPlatform::current())
+}
+
+pub fn read_ai_shortcuts_for_platform(root: &Path, platform: AiShortcutPlatform) -> AiShortcuts {
+    let mut shortcuts = AiShortcuts::for_platform(platform);
+    let Some(bytes) = read_regular_file(&root.join(SETTINGS_FILE)) else {
+        return shortcuts;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return shortcuts;
+    };
+    let Some(object) = value.as_object() else {
+        return shortcuts;
+    };
+    for action in AiShortcutAction::ALL {
+        if let Some(raw) = object.get(action.setting_key()).and_then(|v| v.as_str()) {
+            shortcuts.set(action, AiShortcut::from_setting(raw));
+        }
+    }
+    shortcuts
+}
+
+fn active_switcher_shortcuts(root: &Path) -> Vec<SchemaShortcut> {
+    match read_switcher_hotkey(root) {
+        SwitcherHotkey::Disabled => Vec::new(),
+        SwitcherHotkey::Shortcut { shortcut, .. } => vec![shortcut],
+        SwitcherHotkey::Schema => read_schema_switcher_hotkeys(root)
+            .into_iter()
+            .filter_map(|spec| SchemaShortcut::parse_switcher(&spec))
+            .collect(),
+    }
+}
+
+fn active_english_switch_shortcuts(root: &Path) -> Vec<SchemaShortcut> {
+    match read_english_switch_key(root) {
+        EnglishSwitchKey::Shortcut { shortcut, .. } => vec![shortcut],
+        EnglishSwitchKey::Schema => read_schema_english_switch_keys_with_caps(root, true)
+            .into_iter()
+            .filter_map(|spec| match EnglishSwitchKey::parse(&spec) {
+                Ok(EnglishSwitchKey::Shortcut { shortcut, .. }) => Some(shortcut),
+                _ => None,
+            })
+            .collect(),
+        EnglishSwitchKey::ModifierTap(_) | EnglishSwitchKey::CapsLock => Vec::new(),
+    }
+}
+
+/// Check whether assigning `candidate` to `target_action` collides with another
+/// AI action, the switcher hotkey, or the English switch key.
+pub fn check_conflict_for_root(
+    root: &Path,
+    platform: AiShortcutPlatform,
+    target_action: AiShortcutAction,
+    candidate: &AiShortcut,
+) -> Result<(), String> {
+    let Some((_, candidate_shortcut)) = candidate.resolve(target_action, platform) else {
+        return Ok(());
+    };
+    let current = read_ai_shortcuts_for_platform(root, platform);
+    for other in AiShortcutAction::ALL {
+        if other == target_action {
+            continue;
+        }
+        if let Some((_, other_shortcut)) = current.get(other).resolve(other, platform) {
+            if candidate_shortcut.same_chord(other_shortcut) {
+                return Err(format!("已用于「{}」", other.label()));
+            }
+        }
+    }
+    if active_switcher_shortcuts(root)
+        .into_iter()
+        .any(|shortcut| candidate_shortcut.same_chord(shortcut))
+    {
+        return Err("已用于「方案选单快捷键」".into());
+    }
+    if active_english_switch_shortcuts(root)
+        .into_iter()
+        .any(|shortcut| candidate_shortcut.same_chord(shortcut))
+    {
+        return Err("已用于「切换中英键」".into());
+    }
+    Ok(())
+}
+
+/// Preserve unrelated settings in `keytao-ime.json` and remove the key when set
+/// back to the platform default.
+pub fn write_ai_shortcut(
+    root: &Path,
+    platform: AiShortcutPlatform,
+    action: AiShortcutAction,
+    key: &AiShortcut,
+) -> Result<AiShortcuts, String> {
+    check_conflict_for_root(root, platform, action, key)?;
+    let path = root.join(SETTINGS_FILE);
+    let mut config = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| format!("read AI shortcut settings: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(format!("read AI shortcut settings: {e}")),
+    };
+    let object = config
+        .as_object_mut()
+        .ok_or("AI shortcut settings must be an object")?;
+    let default_shortcut = action
+        .default_spec(platform)
+        .and_then(|spec| SchemaShortcut::parse(spec, "always"));
+    let is_default = match key {
+        AiShortcut::Default => true,
+        AiShortcut::Disabled => false,
+        AiShortcut::Shortcut { shortcut, .. } => {
+            default_shortcut.is_some_and(|def| def.same_chord(*shortcut))
+        }
+    };
+    if is_default {
+        object.remove(action.setting_key());
+    } else {
+        let value = match key {
+            AiShortcut::Disabled => "disabled",
+            AiShortcut::Shortcut { spec, .. } => spec.as_str(),
+            AiShortcut::Default => unreachable!(),
+        };
+        object.insert(action.setting_key().into(), serde_json::json!(value));
+    }
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("save AI shortcut settings: {e}"))?;
+    Ok(read_ai_shortcuts_for_platform(root, platform))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_labels_match_defaults_custom_and_disabled() {
+        let win = AiShortcuts::for_platform(AiShortcutPlatform::Windows);
+        assert_eq!(
+            win.menu_label(AiShortcutAction::Assistant),
+            "AI 润色与翻译 (Ctrl+Alt+A)"
+        );
+        assert_eq!(
+            win.menu_label(AiShortcutAction::LiveTranslate),
+            "边输边译 (Ctrl+Alt+T)"
+        );
+        assert_eq!(
+            win.menu_label(AiShortcutAction::LivePolish),
+            "边输边润色 (Ctrl+Alt+P)"
+        );
+
+        let mut linux = AiShortcuts::for_platform(AiShortcutPlatform::Linux);
+        assert_eq!(
+            linux.menu_label(AiShortcutAction::LiveTranslate),
+            "边输边译 (Ctrl+Alt+Y)"
+        );
+        linux.set(
+            AiShortcutAction::Assistant,
+            AiShortcut::parse("ctrl+shift+k").unwrap(),
+        );
+        linux.set(AiShortcutAction::LivePolish, AiShortcut::Disabled);
+        assert_eq!(
+            linux.menu_label(AiShortcutAction::Assistant),
+            "AI 润色与翻译 (Ctrl+Shift+K)"
+        );
+        assert_eq!(linux.menu_label(AiShortcutAction::LivePolish), "边输边润色");
+    }
+
+    #[test]
+    fn parser_reuses_desktop_chord_rules_and_normalizes_letters() {
+        assert_eq!(
+            AiShortcut::parse("ctrl+alt+A").unwrap().resolve(
+                AiShortcutAction::Assistant,
+                AiShortcutPlatform::Windows
+            ).unwrap().0,
+            "Control+Alt+a"
+        );
+        assert_eq!(AiShortcut::parse("off").unwrap(), AiShortcut::Disabled);
+        assert_eq!(AiShortcut::parse("default").unwrap(), AiShortcut::Default);
+        assert!(AiShortcut::parse("a").is_err());
+        assert!(AiShortcut::parse("Alt+F4").is_err());
+        assert!(AiShortcut::parse("Control+space").is_err());
+        assert!(AiShortcut::parse("Control+Alt+Delete").is_err());
+    }
+}

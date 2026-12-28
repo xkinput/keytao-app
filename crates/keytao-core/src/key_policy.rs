@@ -174,6 +174,7 @@ pub fn should_bypass_empty_composition(sym: u32, mods: u32, state: &ImeState) ->
             && !is_system_reserved_modifier(mods)
             && should_forward_chord_release(sym, mods, state))
         && !is_configured_schema_shortcut(sym, mods, state)
+        && !is_configured_ai_shortcut(sym, mods, state)
 }
 
 pub fn is_configured_schema_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
@@ -182,6 +183,14 @@ pub fn is_configured_schema_shortcut(sym: u32, mods: u32, state: &ImeState) -> b
             .schema_shortcuts
             .iter()
             .any(|shortcut| shortcut.applies(state) && shortcut.matches_key(sym, mods))
+}
+
+pub fn is_configured_ai_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
+    !is_system_reserved_modifier(mods)
+        && state
+            .ai_shortcuts
+            .iter()
+            .any(|shortcut| shortcut.matches_ai_key(sym, mods))
 }
 
 pub fn is_configured_modifier_tap(sym: u32, state: &ImeState) -> bool {

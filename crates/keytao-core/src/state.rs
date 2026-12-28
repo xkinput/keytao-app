@@ -51,6 +51,12 @@ pub struct ImeState {
     /// Active Rime option/schema switch bindings and switcher hotkeys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_shortcuts: Vec<SchemaShortcut>,
+    /// Active desktop AI action shortcuts (Windows and Linux).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_shortcuts: Vec<SchemaShortcut>,
+    /// AI action triggered by this key press, absent in ordinary snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_action: Option<ai_shortcuts::AiShortcutAction>,
     /// Configured Control and Alt keysyms that may switch mode on a solo tap.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifier_taps: Vec<u32>,
@@ -343,6 +349,8 @@ impl ImeState {
             switch_hint: None,
             chord_composer: false,
             schema_shortcuts: Vec::new(),
+            ai_shortcuts: Vec::new(),
+            ai_action: None,
             modifier_taps: Vec::new(),
             schema_id: String::new(),
             schema_name: String::new(),

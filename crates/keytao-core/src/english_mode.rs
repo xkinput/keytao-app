@@ -535,6 +535,7 @@ pub(crate) struct EnglishModeController {
     pub mode: EnglishMode,
     pub switch_key: EnglishSwitchKey,
     pub switcher_hotkey: crate::switcher_model::SwitcherHotkey,
+    pub ai_shortcuts: crate::ai_shortcuts::AiShortcuts,
     schemas: Vec<SchemaInfo>,
     chinese_schema: Option<String>,
     chinese_options: BTreeMap<String, bool>,
@@ -547,6 +548,9 @@ impl EnglishModeController {
             mode,
             EnglishSwitchKey::Schema,
             crate::switcher_model::SwitcherHotkey::Schema,
+            crate::ai_shortcuts::AiShortcuts::for_platform(
+                crate::ai_shortcuts::AiShortcutPlatform::Unsupported,
+            ),
             schemas,
         );
     }
@@ -556,6 +560,7 @@ impl EnglishModeController {
         mode: EnglishMode,
         switch_key: EnglishSwitchKey,
         switcher_hotkey: crate::switcher_model::SwitcherHotkey,
+        ai_shortcuts: crate::ai_shortcuts::AiShortcuts,
         schemas: Vec<SchemaInfo>,
     ) {
         self.mode = if english_schema_id(&schemas).is_some() {
@@ -565,12 +570,39 @@ impl EnglishModeController {
         };
         self.switch_key = switch_key;
         self.switcher_hotkey = switcher_hotkey;
+        self.ai_shortcuts = ai_shortcuts;
         self.schemas = schemas;
+    }
+
+    pub fn blocked_ai_shortcuts(&self, schema_switcher_hotkeys: &[SchemaShortcut]) -> Vec<SchemaShortcut> {
+        let mut blocked = self.switcher_hotkey.effective_hotkeys(schema_switcher_hotkeys);
+        if let Some(shortcut) = self.switch_key.shortcut() {
+            blocked.push(shortcut);
+        }
+        blocked
+    }
+
+    pub fn match_ai_shortcut(
+        &self,
+        key: u32,
+        mask: u32,
+        schema_switcher_hotkeys: &[SchemaShortcut],
+    ) -> Option<crate::ai_shortcuts::AiShortcutAction> {
+        let blocked = self.blocked_ai_shortcuts(schema_switcher_hotkeys);
+        self.ai_shortcuts.match_key(key, mask, &blocked)
     }
 
     pub fn apply_to_state(&self, state: &mut ImeState) {
         self.switch_key.apply_to_state(state);
         self.switcher_hotkey.apply_to_state(state);
+        let schema_switchers: Vec<SchemaShortcut> = state
+            .schema_shortcuts
+            .iter()
+            .copied()
+            .filter(|shortcut| shortcut.is_switcher())
+            .collect();
+        let blocked = self.blocked_ai_shortcuts(&schema_switchers);
+        self.ai_shortcuts.apply_to_state(state, &blocked);
     }
 
     pub fn is_english(&self, engine: &dyn EnglishBackend) -> bool {

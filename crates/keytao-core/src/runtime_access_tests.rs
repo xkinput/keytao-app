@@ -1455,6 +1455,7 @@ fn empty_runtime_session() -> (ImeRuntime, ImeRuntimeSession) {
         inner: Arc::new(Mutex::new(ImeRuntimeSessionInner {
             user_data_dir: runtime.data_dirs().unwrap().user,
             ime_host: false,
+            ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform::current(),
             #[cfg(windows)]
             libjd_server: false,
             engine: None,

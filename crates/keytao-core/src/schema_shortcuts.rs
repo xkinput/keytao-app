@@ -1,6 +1,6 @@
 use crate::{
-    ImeState, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_LOCK, RIME_MOD_SHIFT, key_policy,
-    rime_modifier_mask,
+    ImeState, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_LOCK, RIME_MOD_SHIFT, RIME_RELEASE_MASK,
+    key_policy, rime_modifier_mask,
 };
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,39 @@ impl SchemaShortcut {
                 || key_policy::normalize_key_for_modifiers(self.key, self.modifiers).0 == key
                 // Shift+grave can arrive as either the physical key or its shifted symbol.
                 || (self.key == 0x60 && key == 0x7e && self.modifiers & RIME_MOD_SHIFT != 0))
+    }
+
+    pub fn normalize_ai_key(key: u32) -> u32 {
+        if key <= 0x7f && (key as u8).is_ascii_alphabetic() {
+            (key as u8).to_ascii_lowercase() as u32
+        } else {
+            key
+        }
+    }
+
+    fn keys_match_ai(expected: u32, actual: u32, modifiers: u32) -> bool {
+        if expected <= 0x7f && (expected as u8).is_ascii_alphabetic() {
+            actual <= 0x7f && (actual as u8).eq_ignore_ascii_case(&(expected as u8))
+        } else {
+            expected == actual
+                || (expected == 0x60 && actual == 0x7e && modifiers & RIME_MOD_SHIFT != 0)
+        }
+    }
+
+    /// Match a desktop AI shortcut: exact modifiers (ignoring Lock/NumLock,
+    /// rejecting Release and X11 Mod5/AltGr), and ASCII letters regardless of
+    /// CapsLock or layout case.
+    pub fn matches_ai_key(self, key: u32, mask: u32) -> bool {
+        if mask & RIME_RELEASE_MASK != 0 || mask & (1 << 7) != 0 {
+            return false;
+        }
+        self.modifiers == rime_modifier_mask(mask)
+            && Self::keys_match_ai(self.key, key, self.modifiers)
+    }
+
+    pub(crate) fn same_chord(self, other: Self) -> bool {
+        self.modifiers == other.modifiers
+            && Self::keys_match_ai(self.key, other.key, self.modifiers)
     }
 }
 
