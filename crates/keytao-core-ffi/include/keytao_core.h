@@ -539,7 +539,8 @@ void keytao_free_string(char *ptr);
  * Create a desktop voice dictation client for `helper_path`.
  *
  * No process, thread, or timer is started until the first `keytao_voice_toggle`.
- * Free with `keytao_voice_free()`. Returns null if `helper_path` is null or empty.
+ * Free with `keytao_voice_free()`. Returns null unless `helper_path` is an
+ * absolute path to an existing file.
  */
 void *keytao_voice_new(const char *helper_path);
 
@@ -551,7 +552,7 @@ void keytao_voice_free(void *handle);
 
 /**
  * Toggle dictation on `handle`: start, finish, or restart after an error.
- * Resolves the installed SenseVoice model path in Rust.
+ * Resolves the installed SenseVoice model path in Rust before acquiring the dictation lock.
  */
 void keytao_voice_toggle(void *handle);
 

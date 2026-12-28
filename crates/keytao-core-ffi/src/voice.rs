@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use keytao_core::speech_models::{
-    SENSEVOICE_SMALL_ID, read_default_installed, read_installed,
-};
+#[cfg(any(debug_assertions, test))]
+use keytao_core::speech_models::read_installed;
+use keytao_core::speech_models::{SENSEVOICE_SMALL_ID, read_default_installed};
 use keytao_voice::{Dictation, HelperSpec};
 
 use crate::{c_string_arg, guard, lock_ignore_poison, to_cstring};
