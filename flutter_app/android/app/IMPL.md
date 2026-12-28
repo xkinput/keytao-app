@@ -105,9 +105,13 @@ Insets 规则：输入法窗口固定为全透明满屏高度（`applyFullHeight
 
 ## 空格长按语音输入
 
-空格无自定义长按或候选动作、无组字、编辑器隐私策略允许且系统提供默认识别服务时，显示麦克风键角提示及「空格，长按语音输入」无障碍标签。长按调用系统 `SpeechRecognizer`，ASCII 模式使用 `en-US`，其余使用 `zh-CN`；识别器自行结束，仅最终结果首项走 `commitDirect()`，不保存音频、不增加网络请求。识别期间空格显示「正在听…」，任何按键或候选操作先取消识别，空格拖动仍优先取消长按。
+空格无自定义长按或候选动作、无组字、未打开表情/符号搜索、编辑器隐私策略允许且当前所选语音引擎可用时，显示麦克风键角提示及「空格，长按语音输入」无障碍标签。引擎在每次开始听写时从 `no_backup/voice-recognition-engine` 读取（`keytao:sensevoice` 或系统识别服务组件，空值为跟随系统），App 内切换立即生效；已选 SenseVoice 但模型缺失或当前 ABI 缺少 `libkeytao_speech.so` 时，行为与已选系统引擎失效一致（不提供语音入口，且绝不静默回退到系统识别器）。
 
-缺少录音权限时，仅启动同 IME 进程的非导出透明 `KeytaoVoicePermissionActivity` 请求权限并结束，用户需再次长按。永久拒绝标记保存在私有偏好中，权限授予后清除。取消、输入切换/结束、视图隐藏、隐私变化及销毁均递增 generation，并在主线程取消和销毁识别器；所有识别回调先检查 generation，迟到结果不会提交。纯逻辑测试覆盖提供条件与迟到回调守卫。
+键盘通过小接口 `KeytaoVoiceRecognizer` 统一系统 `SpeechRecognizer` 与离线 `SenseVoiceRecognizerClient`，两者回调同一套 `RecognitionListener`（`onReadyForSpeech`、`onRmsChanged`、`onBeginningOfSpeech`、`onPartialResults`、`onEndOfSpeech`、`onResults`、`onError`），共享 `KeytaoVoiceInput`、取消规则、权限页与语音栏。实时识别文本以 `fixed + open` 作为 composing text 上屏，最终文本一次性替换提交；再次轻按空格或语音栏波形区会调用 `stopListening()` 结束录音并转写，点击关闭按钮或其他键取消并丢弃。
+
+离线 SenseVoice 运行在独立进程 `android:process=":speech"`（`KeytaoSpeechService`，`exported="false"`）：`libkeytao_speech.so` 仅在该进程加载，键盘 `:ime` 与 App 进程仅通过 `BaseDexClassLoader.findLibrary("keytao_speech")` 探测 ABI 支持，绝不加载该库。音频在 `:speech` 进程内以 `AudioRecord`（`VOICE_RECOGNITION`，16 kHz 单声道 16 bit，独立音频优先级线程）采集并先于模型加载启动（最多缓冲 30 s 避免丢开头），仅文本、电平与状态经 `Messenger` 跨进程传递，每条消息携带听写序号，过期消息一律丢弃。`bindService` 使用 `BIND_AUTO_CREATE`（API 29+ 附加 `BIND_INCLUDE_CAPABILITIES`），首次听写按需绑定，结束后保活 60 s 自动解绑并在 `onDestroy` 立即退出进程释放约 295 MB 内存；进程意外死亡时有已识别文本则提交已识别内容，否则按无结果结束，下次听写重新绑定。结束条件按采样计数：说话后停顿 2 s 自动提交、无语音 6 s 超时结束（不触发系统路径的二次重试）、再次按键或总时长满 5 分钟，读错、1 s 无数据或被通话/其他应用静音（`AudioRecordingCallback`）时释放麦克风并交付已识别文本。模型路径与版本随每次启动传入，听写中替换/删除模型不影响当前会话，下次听写重新打开新文件。
+
+缺少录音权限时，仅启动同 IME 进程的非导出透明 `KeytaoVoicePermissionActivity` 请求权限并结束，用户需再次长按。永久拒绝标记保存在私有偏好中，权限授予后清除。取消、输入切换/结束、视图隐藏、隐私变化、打开搜索及销毁均递增 generation，并在主线程取消和销毁识别器；所有识别回调先检查 generation 与当前编辑器/隐私状态，迟到结果不会提交。单元测试覆盖回调顺序、取消后迟到更新、进程死亡（有/无文本）、字段切换、再次按键、无语音结束、60 s 解绑、解绑期间启动、引擎切换与模型缺失；`KeytaoSenseVoiceInstrumentedTest` 在 `:speech` 进程使用真实模型与 debug 专属 `zh.wav` 音源验证端到端识别、部分结果、进程隔离与 60 s 退出。
 
 ## 用户目录和 shared data
 
@@ -587,7 +591,7 @@ Android 特有部分是软键盘布局、hint、上下滑手势和打开 App 页
 
 ## 仪器化测试
 
-`src/androidTest` 下的 `KeytaoImeEngineInstrumentedTest` 是唯一需要真机/模拟器的一组测试，跑法：
+`src/androidTest` 下包含 `KeytaoImeEngineInstrumentedTest` 与 `KeytaoSenseVoiceInstrumentedTest`（需真机或模拟器），Rime 跑法：
 
 ```bash
 cd flutter_app/android
