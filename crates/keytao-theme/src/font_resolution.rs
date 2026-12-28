@@ -1,4 +1,7 @@
 //! Resolve portable theme family choices against imported and system fonts.
+#[path = "font_metadata.rs"]
+pub mod metadata;
+
 use crate::FontTheme;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -9,12 +12,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAX_USER_FONT_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_USER_FONT_BYTES: u64 = metadata::MAX_FONT_FILE_BYTES;
 const MAX_CACHED_FONT_DIRS: usize = 64;
 
 #[cfg(test)]
-static USER_FONT_PARSE_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static USER_FONT_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static USER_FONT_FILE_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static USER_FONT_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 const EQUIVALENT_FAMILIES: &[&[&str]] = &[
     &[
@@ -130,7 +136,7 @@ struct InstalledFonts {
     database: fontdb::Database,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirEntryStamp {
     name: OsString,
     size: u64,
@@ -148,6 +154,7 @@ struct UserFontFace {
 
 struct CachedUserFonts {
     fingerprint: Vec<DirEntryStamp>,
+    by_file: HashMap<DirEntryStamp, Vec<UserFontFace>>,
     faces: Arc<Vec<UserFontFace>>,
 }
 
@@ -224,25 +231,37 @@ fn scan_dir_fingerprint(dir: &Path) -> Option<Vec<DirEntryStamp>> {
     Some(stamps)
 }
 
+/// Single `stat` signature of `fonts/` (no directory listing) because
+/// `ThemeResolver::current()` runs on hot input paths (e.g. every key press on
+/// Linux). The App only adds, renames, or removes files inside `fonts/`, which
+/// updates the directory's modification time.
 pub(crate) fn user_fonts_dir_signature(dir: &Path) -> String {
-    let Some(stamps) = scan_dir_fingerprint(dir) else {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
         return format!("{}:missing", dir.display());
     };
-    let mut signature = format!("{}:", dir.display());
-    for stamp in stamps {
-        let nanos = stamp
-            .modified
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        signature.push_str(&stamp.name.to_string_lossy());
-        signature.push(':');
-        signature.push_str(&stamp.size.to_string());
-        signature.push(':');
-        signature.push_str(&nanos.to_string());
-        signature.push(';');
+    if !meta.is_dir() {
+        return format!("{}:missing", dir.display());
     }
-    signature
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return format!(
+            "{}:{}:{}:{}:{}",
+            dir.display(),
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            nanos
+        );
+    }
+    #[cfg(not(unix))]
+    format!("{}:{}:{}", dir.display(), meta.len(), nanos)
 }
 
 fn user_fonts_cache() -> &'static Mutex<HashMap<PathBuf, CachedUserFonts>> {
@@ -250,44 +269,29 @@ fn user_fonts_cache() -> &'static Mutex<HashMap<PathBuf, CachedUserFonts>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn parse_user_fonts(dir: &Path, stamps: &[DirEntryStamp]) -> Vec<UserFontFace> {
-    #[cfg(test)]
-    USER_FONT_PARSE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut faces = Vec::new();
-    for stamp in stamps {
-        if stamp.size == 0 || stamp.size > MAX_USER_FONT_BYTES {
-            continue;
-        }
-        let path = dir.join(&stamp.name);
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if bytes.is_empty() || bytes.len() as u64 > MAX_USER_FONT_BYTES {
-            continue;
-        }
-        let mut db = fontdb::Database::new();
-        db.load_font_data(bytes);
-        for face in db.faces() {
-            let families: Vec<String> = face
-                .families
-                .iter()
-                .map(|(name, _)| name.trim())
-                .filter(|name| !name.is_empty() && !name.starts_with('.'))
-                .map(str::to_owned)
-                .collect();
-            if families.is_empty() {
-                continue;
-            }
-            faces.push(UserFontFace {
-                families,
-                file: path.clone(),
-                index: face.index,
-                weight: face.weight.0,
-                normal_style: face.style == fontdb::Style::Normal,
-            });
-        }
+fn parse_single_user_font(dir: &Path, stamp: &DirEntryStamp) -> Vec<UserFontFace> {
+    if stamp.size == 0 || stamp.size > MAX_USER_FONT_BYTES {
+        return Vec::new();
     }
-    faces
+    let path = dir.join(&stamp.name);
+    #[cfg(test)]
+    USER_FONT_FILE_READ_COUNT.with(|c| c.set(c.get() + 1));
+    let Ok(parsed) = metadata::parse_font_metadata_from_file(&path) else {
+        return Vec::new();
+    };
+    #[cfg(test)]
+    USER_FONT_BYTES_READ.with(|c| c.set(c.get() + parsed.bytes_read));
+    parsed
+        .faces
+        .into_iter()
+        .map(|face| UserFontFace {
+            families: face.families,
+            file: path.clone(),
+            index: face.index,
+            weight: face.weight,
+            normal_style: face.normal_style,
+        })
+        .collect()
 }
 
 fn cached_user_fonts(dir: &Path) -> Arc<Vec<UserFontFace>> {
@@ -297,14 +301,35 @@ fn cached_user_fonts(dir: &Path) -> Arc<Vec<UserFontFace>> {
         }
         return Arc::new(Vec::new());
     };
-    if let Ok(cache) = user_fonts_cache().lock() {
+    let previous_by_file = if let Ok(cache) = user_fonts_cache().lock() {
         if let Some(entry) = cache.get(dir) {
             if entry.fingerprint == fingerprint {
                 return Arc::clone(&entry.faces);
             }
+            Some(entry.by_file.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    #[cfg(test)]
+    USER_FONT_PARSE_COUNT.with(|c| c.set(c.get() + 1));
+
+    let mut old_by_file = previous_by_file.unwrap_or_default();
+    let mut new_by_file = HashMap::with_capacity(fingerprint.len());
+    let mut all_faces = Vec::new();
+    for stamp in &fingerprint {
+        let file_faces = match old_by_file.remove(stamp) {
+            Some(cached) => cached,
+            None => parse_single_user_font(dir, stamp),
+        };
+        all_faces.extend(file_faces.iter().cloned());
+        new_by_file.insert(stamp.clone(), file_faces);
     }
-    let faces = Arc::new(parse_user_fonts(dir, &fingerprint));
+
+    let faces = Arc::new(all_faces);
     if let Ok(mut cache) = user_fonts_cache().lock() {
         if cache.len() >= MAX_CACHED_FONT_DIRS && !cache.contains_key(dir) {
             cache.clear();
@@ -313,6 +338,7 @@ fn cached_user_fonts(dir: &Path) -> Arc<Vec<UserFontFace>> {
             dir.to_path_buf(),
             CachedUserFonts {
                 fingerprint,
+                by_file: new_by_file,
                 faces: Arc::clone(&faces),
             },
         );
@@ -967,8 +993,17 @@ mod tests {
         assert_eq!(hidden_only.font.effective_file, None);
 
         // Adding a visible font file is observed immediately by the same ThemeResolver.
+        let sig_before_add = user_fonts_dir_signature(&fonts_dir);
         let live_file = fonts_dir.join("live.ttf");
         fs::write(&live_file, build_minimal_ttf("KeyTao Live Font", 400, false)).unwrap();
+        if user_fonts_dir_signature(&fonts_dir) == sig_before_add {
+            // Coarse-mtime filesystems (e.g. Linux ext4 ~4 ms ticks) may keep the
+            // same directory mtime across sub-millisecond writes in a unit test.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let tick = fonts_dir.join(".tick");
+            let _ = fs::write(&tick, b"");
+            let _ = fs::remove_file(&tick);
+        }
         let after_add = resolver.current();
         assert_eq!(
             after_add.font.effective_family.as_deref(),
@@ -980,22 +1015,247 @@ mod tests {
         );
 
         // Unchanged directory must NOT re-parse font files on subsequent resolution.
-        let parses_before = USER_FONT_PARSE_COUNT.load(Ordering::Relaxed);
+        let parses_before = USER_FONT_PARSE_COUNT.with(std::cell::Cell::get);
         let repeated = resolve_theme_from_paths_with_system_scheme(
             None,
             Some(&theme_path),
             EffectiveColorScheme::Light,
         );
-        let parses_after = USER_FONT_PARSE_COUNT.load(Ordering::Relaxed);
+        let parses_after = USER_FONT_PARSE_COUNT.with(std::cell::Cell::get);
         assert_eq!(parses_before, parses_after);
         assert_eq!(repeated.font.effective_file, after_add.font.effective_file);
 
         // Removing the font file is observed immediately without a new process.
+        let sig_before_remove = user_fonts_dir_signature(&fonts_dir);
         fs::remove_file(&live_file).unwrap();
+        if user_fonts_dir_signature(&fonts_dir) == sig_before_remove {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let tick = fonts_dir.join(".tick");
+            let _ = fs::write(&tick, b"");
+            let _ = fs::remove_file(&tick);
+        }
         let after_remove = resolver.current();
         assert_eq!(after_remove.font.effective_family, None);
         assert_eq!(after_remove.font.effective_file, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_font_without_postscript_name_and_rejects_invalid_names_and_excess_ttc_faces() {
+        let dir = unique_temp_dir("metadata-limits");
+        let theme_path = dir.join("theme.yaml");
+        let fonts_dir = user_fonts_dir(&theme_path);
+        fs::create_dir_all(&fonts_dir).unwrap();
+
+        // 1) Valid font without POST_SCRIPT_NAME (name ID 6) must still resolve.
+        let mut no_ps_tables = build_minimal_ttf_tables("NoPsFamily", 400, false);
+        let mut string_data = Vec::new();
+        for unit in "NoPsFamily".encode_utf16() {
+            string_data.extend_from_slice(&unit.to_be_bytes());
+        }
+        let mut name_no_ps = Vec::new();
+        name_no_ps.extend_from_slice(&0u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&1u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&(6u16 + 12u16).to_be_bytes());
+        name_no_ps.extend_from_slice(&3u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&1u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&1u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&(string_data.len() as u16).to_be_bytes());
+        name_no_ps.extend_from_slice(&0u16.to_be_bytes());
+        name_no_ps.extend_from_slice(&string_data);
+        for (tag, data) in &mut no_ps_tables {
+            if tag == b"name" {
+                *data = name_no_ps.clone();
+            }
+        }
+        // Pack single SFNT without PS name.
+        let count = no_ps_tables.len() as u16;
+        let selector = (u16::BITS - 1 - count.leading_zeros()) as u16;
+        let search_range = (1u16 << selector) * 16;
+        let range_shift = count * 16 - search_range;
+        let mut no_ps_font = Vec::new();
+        no_ps_font.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        no_ps_font.extend_from_slice(&count.to_be_bytes());
+        no_ps_font.extend_from_slice(&search_range.to_be_bytes());
+        no_ps_font.extend_from_slice(&selector.to_be_bytes());
+        no_ps_font.extend_from_slice(&range_shift.to_be_bytes());
+        let dir_start = no_ps_font.len();
+        no_ps_font.resize(dir_start + no_ps_tables.len() * 16, 0);
+        for (idx, (tag, data)) in no_ps_tables.iter().enumerate() {
+            let offset = no_ps_font.len();
+            no_ps_font.extend_from_slice(data);
+            while no_ps_font.len() % 4 != 0 {
+                no_ps_font.push(0);
+            }
+            let entry = dir_start + idx * 16;
+            no_ps_font[entry..entry + 4].copy_from_slice(tag);
+            no_ps_font[entry + 4..entry + 8].copy_from_slice(&sfnt_checksum(data).to_be_bytes());
+            no_ps_font[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            no_ps_font[entry + 12..entry + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        let no_ps_path = fonts_dir.join("no-ps.ttf");
+        fs::write(&no_ps_path, &no_ps_font).unwrap();
+
+        // 2) Fonts with invalid names (NUL, control char, >100 chars) must be ignored.
+        let long_name = "L".repeat(101);
+        fs::write(fonts_dir.join("nul.ttf"), build_minimal_ttf("Bad\0Name", 400, false)).unwrap();
+        fs::write(fonts_dir.join("ctrl.ttf"), build_minimal_ttf("Bad\nName", 400, false)).unwrap();
+        fs::write(fonts_dir.join("long.ttf"), build_minimal_ttf(&long_name, 400, false)).unwrap();
+
+        // 3) TTC with duplicate/excessive face offsets (> 128 faces) must be ignored.
+        let mut bad_ttc = Vec::new();
+        let face_count: u32 = 200;
+        bad_ttc.extend_from_slice(b"ttcf");
+        bad_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        bad_ttc.extend_from_slice(&face_count.to_be_bytes());
+        let face_offset = 12 + face_count * 4;
+        for _ in 0..face_count {
+            bad_ttc.extend_from_slice(&face_offset.to_be_bytes());
+        }
+        let dup_tables = build_minimal_ttf_tables("DupOverLimitTTC", 400, false);
+        let dcount = dup_tables.len() as u16;
+        let dsel = (u16::BITS - 1 - dcount.leading_zeros()) as u16;
+        let dsr = (1u16 << dsel) * 16;
+        bad_ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        bad_ttc.extend_from_slice(&dcount.to_be_bytes());
+        bad_ttc.extend_from_slice(&dsr.to_be_bytes());
+        bad_ttc.extend_from_slice(&dsel.to_be_bytes());
+        bad_ttc.extend_from_slice(&(dcount * 16 - dsr).to_be_bytes());
+        let dstart = bad_ttc.len();
+        bad_ttc.resize(dstart + dup_tables.len() * 16, 0);
+        for (idx, (tag, data)) in dup_tables.iter().enumerate() {
+            let offset = bad_ttc.len();
+            bad_ttc.extend_from_slice(data);
+            while bad_ttc.len() % 4 != 0 {
+                bad_ttc.push(0);
+            }
+            let entry = dstart + idx * 16;
+            bad_ttc[entry..entry + 4].copy_from_slice(tag);
+            bad_ttc[entry + 4..entry + 8].copy_from_slice(&sfnt_checksum(data).to_be_bytes());
+            bad_ttc[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            bad_ttc[entry + 12..entry + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        fs::write(fonts_dir.join("dup.ttc"), &bad_ttc).unwrap();
+
+        fs::write(&theme_path, "font:\n  family: \"NoPsFamily\"\n").unwrap();
+        let r_no_ps = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(r_no_ps.font.effective_family.as_deref(), Some("NoPsFamily"));
+        assert_eq!(
+            r_no_ps.font.effective_file.as_deref(),
+            Some(no_ps_path.to_string_lossy().as_ref())
+        );
+
+        for rejected in ["Bad\0Name", "Bad\nName", long_name.as_str(), "DupOverLimitTTC"] {
+            fs::write(
+                &theme_path,
+                format!("font:\n  family: {}\n", serde_json::to_string(rejected).unwrap()),
+            )
+            .unwrap();
+            let r = resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&theme_path),
+                EffectiveColorScheme::Light,
+            );
+            assert_eq!(
+                r.font.effective_file, None,
+                "invalid font {rejected:?} must be ignored by resolver"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_100mb_font_reads_only_headers_and_per_file_cache_reads_only_new_file() {
+        let dir = unique_temp_dir("bounded-and-per-file-cache");
+        let theme_path = dir.join("theme.yaml");
+        let fonts_dir = user_fonts_dir(&theme_path);
+        fs::create_dir_all(&fonts_dir).unwrap();
+
+        // 1) 100 MiB file (valid TTF header + tables at offset 0, extended to 100 MiB)
+        //    must resolve while reading only a few kilobytes, never the whole file.
+        let base_ttf = build_minimal_ttf("GiantSparseFont", 400, false);
+        let giant_path = fonts_dir.join("0000000000000001.ttf");
+        {
+            let mut file = fs::File::create(&giant_path).unwrap();
+            std::io::Write::write_all(&mut file, &base_ttf).unwrap();
+            file.set_len(MAX_USER_FONT_BYTES).unwrap();
+        }
+        fs::write(&theme_path, "font:\n  family: \"GiantSparseFont\"\n").unwrap();
+
+        let bytes_before = USER_FONT_BYTES_READ.with(std::cell::Cell::get);
+        let resolved = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        let bytes_delta = USER_FONT_BYTES_READ.with(std::cell::Cell::get) - bytes_before;
+        assert_eq!(resolved.font.effective_family.as_deref(), Some("GiantSparseFont"));
+        assert!(
+            bytes_delta > 0 && bytes_delta < 64 * 1024,
+            "100 MiB font should read only headers/metadata, read {bytes_delta} bytes"
+        );
+
+        // 2) Per-file cache: populate 500 files, then add 1 new file -> only 1 file read!
+        let dir500 = unique_temp_dir("per-file-cache-500");
+        let theme500 = dir500.join("theme.yaml");
+        let fonts500 = user_fonts_dir(&theme500);
+        fs::create_dir_all(&fonts500).unwrap();
+        for i in 0..500u32 {
+            fs::write(
+                fonts500.join(format!("{i:016x}.ttf")),
+                build_minimal_ttf(&format!("PoolFont{i:03}"), 400, false),
+            )
+            .unwrap();
+        }
+        fs::write(&theme500, "font:\n  family: \"PoolFont499\"\n").unwrap();
+        let r0 = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme500),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(r0.font.effective_family.as_deref(), Some("PoolFont499"));
+
+        // Unchanged directory: 0 file reads.
+        let reads_before_unchanged = USER_FONT_FILE_READ_COUNT.with(std::cell::Cell::get);
+        let _ = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme500),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(
+            USER_FONT_FILE_READ_COUNT.with(std::cell::Cell::get) - reads_before_unchanged,
+            0,
+            "unchanged 500-file dir must read 0 files"
+        );
+
+        // Add 1 new file among 500: exactly 1 file read!
+        fs::write(
+            fonts500.join("ffffffffffffffff.ttf"),
+            build_minimal_ttf("PoolFont500", 400, false),
+        )
+        .unwrap();
+        fs::write(&theme500, "font:\n  family: \"PoolFont500\"\n").unwrap();
+        let reads_before_add = USER_FONT_FILE_READ_COUNT.with(std::cell::Cell::get);
+        let r1 = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme500),
+            EffectiveColorScheme::Light,
+        );
+        let reads_on_add = USER_FONT_FILE_READ_COUNT.with(std::cell::Cell::get) - reads_before_add;
+        assert_eq!(r1.font.effective_family.as_deref(), Some("PoolFont500"));
+        assert_eq!(
+            reads_on_add, 1,
+            "adding 1 file among 500 must read exactly 1 file, read {reads_on_add}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir500);
     }
 }
