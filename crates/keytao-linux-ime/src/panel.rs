@@ -6754,6 +6754,93 @@ mod tests {
     }
 
     #[test]
+    fn regular_and_bold_produce_different_ink_for_default_and_imported_fonts() {
+        let glyph_ink = |renderer: &PanelRenderer, ch: char, weight: FontWeight| -> u64 {
+            renderer
+                .rasterize_glyph(ch, 28.0, weight)
+                .expect("rasterize glyph")
+                .bitmap
+                .iter()
+                .map(|&a| u64::from(a))
+                .sum()
+        };
+
+        // 1. Default font: regular vs bold produce different panel pixels and more glyph ink.
+        if let Some(source) = load_font() {
+            let mut renderer = PanelRenderer::with_scale(source, 1.0).expect("build renderer");
+            let mut theme = keytao_theme::ResolvedImeTheme::default();
+            theme.panel.shadow = false;
+            let mut state = ImeState::empty();
+            state.candidates = vec![Candidate {
+                text: "你好".into(),
+                ..Candidate::default()
+            }];
+
+            theme.font.weight = FontWeight::Regular;
+            let (reg_pixels, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+            let reg_ink = glyph_ink(&renderer, '好', FontWeight::Regular);
+
+            theme.font.weight = FontWeight::Bold;
+            let (bold_pixels, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+            let bold_ink = glyph_ink(&renderer, '好', FontWeight::Bold);
+
+            assert_ne!(reg_pixels, bold_pixels, "default font bold panel must differ from regular");
+            assert!(
+                bold_ink > reg_ink,
+                "default font bold ink {bold_ink} <= regular ink {reg_ink}"
+            );
+        }
+
+        // 2. Imported font: regular vs bold produce different panel pixels and more glyph ink.
+        let dir = test_temp_dir("weight-ink");
+        let ttc_path = dir.join("imported-ink.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("KeyTaoInkFamily", 360, 40, 220, 400),
+                ("KeyTaoInkFamily", 920, 20, 880, 700),
+            ]),
+        )
+        .expect("write weight ink ttc");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: ttc_path.to_string_lossy().into_owned(),
+                index: 0,
+                allow_weight_lookup: false,
+            },
+            1.0,
+        )
+        .expect("build imported renderer");
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.font.effective_family = Some("KeyTaoInkFamily".into());
+        theme.font.effective_file = Some(ttc_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let mut state = ImeState::empty();
+        state.candidates = vec![Candidate {
+            text: "A".into(),
+            ..Candidate::default()
+        }];
+
+        theme.font.weight = FontWeight::Regular;
+        let (reg_pixels, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        let reg_ink = glyph_ink(&renderer, 'A', FontWeight::Regular);
+
+        theme.font.weight = FontWeight::Bold;
+        let (bold_pixels, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        let bold_ink = glyph_ink(&renderer, 'A', FontWeight::Bold);
+
+        assert_ne!(reg_pixels, bold_pixels, "imported font bold panel must differ from regular");
+        assert!(
+            bold_ink > reg_ink,
+            "imported font bold ink {bold_ink} <= regular ink {reg_ink}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn page_arrows_scale_by_1_3_in_regular_weight_and_expand_button() {
         let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
         else {
