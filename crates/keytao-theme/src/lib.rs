@@ -11,6 +11,8 @@
 pub mod ai_card;
 mod default_look;
 pub mod editor;
+#[path = "../../keytao-core/src/file_lock.rs"]
+mod file_lock;
 pub mod font_resolution;
 pub mod keyboard_store;
 pub mod material_you;

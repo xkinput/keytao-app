@@ -83,6 +83,20 @@ fn store_lock_path(theme_path: &Path) -> PathBuf {
     theme_path.with_file_name(STORE_LOCK_FILE)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static INJECTED_LOCK_ERROR: std::cell::Cell<Option<io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn try_lock_store_file(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = INJECTED_LOCK_ERROR.with(std::cell::Cell::get) {
+        return Err(io::Error::new(kind, "injected store lock error"));
+    }
+    crate::file_lock::lock_file(file, false)
+}
+
 fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, String> {
     let in_process = STORE_LOCK
         .lock()
@@ -111,19 +125,17 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
             });
         }
     };
-    if !dir_exists {
-        if !create_dir || fs::create_dir_all(dir).is_err() {
-            return Ok(StoreLock {
-                _file: None,
-                _in_process: in_process,
-            });
-        }
+    if !dir_exists && (!create_dir || fs::create_dir_all(dir).is_err()) {
+        return Ok(StoreLock {
+            _file: None,
+            _in_process: in_process,
+        });
     }
     if fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
-        return Err(format!(
-            "Invalid theme store lock path: {}",
-            lock_path.display()
-        ));
+        return Ok(StoreLock {
+            _file: None,
+            _in_process: in_process,
+        });
     }
     let file = match fs::OpenOptions::new()
         .write(true)
@@ -132,29 +144,23 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
         .open(&lock_path)
     {
         Ok(file) => file,
-        Err(_) if !create_dir => {
+        Err(_) => {
             return Ok(StoreLock {
                 _file: None,
                 _in_process: in_process,
             });
         }
-        Err(error) => {
-            return Err(format!(
-                "Open theme store lock {}: {error}",
-                lock_path.display()
-            ));
-        }
     };
     let deadline = std::time::Instant::now() + STORE_LOCK_TIMEOUT;
     loop {
-        match file.try_lock() {
+        match try_lock_store_file(&file) {
             Ok(()) => {
                 return Ok(StoreLock {
                     _file: Some(file),
                     _in_process: in_process,
                 });
             }
-            Err(fs::TryLockError::WouldBlock) => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "Theme store lock timed out: {}",
@@ -163,8 +169,11 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
                 }
                 std::thread::sleep(STORE_LOCK_POLL);
             }
-            Err(fs::TryLockError::Error(error)) => {
-                return Err(format!("Lock theme store {}: {error}", lock_path.display()));
+            Err(_) => {
+                return Ok(StoreLock {
+                    _file: None,
+                    _in_process: in_process,
+                });
             }
         }
     }
@@ -7959,6 +7968,101 @@ pub(crate) mod tests {
             elapsed >= std::time::Duration::from_millis(1800),
             "lock timeout returned too early: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn store_lock_errors_fall_back_to_in_process_mutex_and_read_only_refresh_succeeds() {
+        struct ClearLockInjection;
+        impl Drop for ClearLockInjection {
+            fn drop(&mut self) {
+                INJECTED_LOCK_ERROR.with(|slot| slot.set(None));
+            }
+        }
+
+        // 1. Every non-WouldBlock lock error falls back to the in-process mutex so saving succeeds.
+        for (kind, color) in [
+            (io::ErrorKind::Unsupported, "#D87A32"),
+            (io::ErrorKind::InvalidInput, "#16A34A"),
+            (io::ErrorKind::PermissionDenied, "#2563EB"),
+            (io::ErrorKind::Other, "#7C3AED"),
+        ] {
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let _guard = ClearLockInjection;
+            INJECTED_LOCK_ERROR.with(|slot| slot.set(Some(kind)));
+            set_theme_adjustment(&path, "accentColor", Some(json!(color)))
+                .unwrap_or_else(|e| panic!("lock error {kind:?} must not fail saving: {e}"));
+            drop(_guard);
+            assert_eq!(
+                get_theme_adjustments(&path).unwrap().accent_color.as_deref(),
+                Some(color),
+                "lock error {kind:?} did not persist adjustment"
+            );
+        }
+
+        // 2. A genuinely held OS lock still waits until released and then succeeds.
+        {
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let lock_path = store_lock_path(&path);
+            let holder = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            crate::file_lock::lock_file(&holder, false).unwrap();
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                drop(holder);
+            });
+            let start = std::time::Instant::now();
+            set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32"))).unwrap();
+            let elapsed = start.elapsed();
+            releaser.join().unwrap();
+            assert!(
+                elapsed >= std::time::Duration::from_millis(120),
+                "held lock did not wait: {elapsed:?}"
+            );
+            assert_eq!(
+                get_theme_adjustments(&path).unwrap().accent_color.as_deref(),
+                Some("#D87A32")
+            );
+        }
+
+        // 3. Read-only (0555) folder with up-to-date theme.yaml: refresh_current_theme is Ok(false),
+        //    no lock file is created, and an actual write still reports its own error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let lock_path = store_lock_path(&path);
+            let _ = fs::remove_file(&lock_path);
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555)).unwrap();
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _restore = RestorePerms(dir.0.clone());
+
+            assert_eq!(
+                refresh_current_theme(&path).expect("up-to-date refresh in 0555 dir must succeed"),
+                false
+            );
+            assert!(!lock_path.exists());
+            let write_err = set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32")))
+                .expect_err("real write in 0555 dir must report its own write error");
+            assert!(
+                !write_err.contains("theme store lock"),
+                "error should come from the real write, not the lock: {write_err}"
+            );
+        }
     }
 
     #[test]
