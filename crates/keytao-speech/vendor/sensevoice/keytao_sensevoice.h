@@ -71,6 +71,12 @@ typedef struct KeytaoSvDecodeStats {
     float speech_event_prob;
 } KeytaoSvDecodeStats;
 
+typedef struct KeytaoSvFrameToken {
+    int32_t frame;
+    int32_t token_id;
+    float prob;
+} KeytaoSvFrameToken;
+
 int32_t keytao_sv_transcribe_ids(
     KeytaoSvHandle * handle,
     const int16_t * pcm,
@@ -91,6 +97,21 @@ int32_t keytao_sv_transcribe_ids_ex(
     size_t out_ids_cap,
     size_t * out_len,
     KeytaoSvDecodeStats * out_stats,
+    char * err_buf,
+    size_t err_cap);
+
+int32_t keytao_sv_transcribe_ids_frames(
+    KeytaoSvHandle * handle,
+    const int16_t * pcm,
+    size_t n_samples,
+    const uint8_t * cancel_flag,
+    int32_t * out_ids,
+    size_t out_ids_cap,
+    size_t * out_len,
+    KeytaoSvDecodeStats * out_stats,
+    KeytaoSvFrameToken * out_frames,
+    size_t out_frames_cap,
+    size_t * out_frames_len,
     char * err_buf,
     size_t err_cap);
 

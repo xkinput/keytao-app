@@ -679,7 +679,7 @@ extern "C" int32_t keytao_sv_open(
     }
 }
 
-extern "C" int32_t keytao_sv_transcribe_ids_ex(
+extern "C" int32_t keytao_sv_transcribe_ids_frames(
     KeytaoSvHandle * handle,
     const int16_t * pcm,
     size_t n_samples,
@@ -688,6 +688,9 @@ extern "C" int32_t keytao_sv_transcribe_ids_ex(
     size_t out_ids_cap,
     size_t * out_len,
     KeytaoSvDecodeStats * out_stats,
+    KeytaoSvFrameToken * out_frames,
+    size_t out_frames_cap,
+    size_t * out_frames_len,
     char * err_buf,
     size_t err_cap) {
     try {
@@ -696,6 +699,9 @@ extern "C" int32_t keytao_sv_transcribe_ids_ex(
             out_stats->lang_id = -1;
             out_stats->emo_id = -1;
             out_stats->event_id = -1;
+        }
+        if (out_frames_len) {
+            *out_frames_len = 0;
         }
         if (!handle || !out_len) {
             set_err(err_buf, err_cap, "invalid arguments to keytao_sv_transcribe_ids");
@@ -822,6 +828,7 @@ extern "C" int32_t keytao_sv_transcribe_ids_ex(
 
         const float * lg = static_cast<const float *>(logits->data);
         size_t count = 0;
+        size_t frame_tok_count = 0;
         int prev = -1;
         int blank_frames = 0;
         int written_tokens = 0;
@@ -852,15 +859,28 @@ extern "C" int32_t keytao_sv_transcribe_ids_ex(
                     }
                 }
             }
-            if (am != prev && am != handle->cfg.blank_id) {
+            const bool is_new = (am != prev && am != handle->cfg.blank_id);
+            float tok_prob = -1.0f;
+            if (is_new) {
                 if (out_ids && count < out_ids_cap) {
                     out_ids[count] = am;
                 }
                 ++count;
-                if (out_stats && n >= nq && am < TOKEN_SPECIAL_START && am > 2) {
-                    prob_sum += static_cast<double>(softmax_prob(col, best, am));
-                    ++written_tokens;
+                if (n >= nq && am < TOKEN_SPECIAL_START && am > 2) {
+                    tok_prob = softmax_prob(col, best, am);
+                    if (out_stats) {
+                        prob_sum += static_cast<double>(tok_prob);
+                        ++written_tokens;
+                    }
                 }
+            }
+            if (out_frames && n >= nq && am != handle->cfg.blank_id) {
+                if (frame_tok_count < out_frames_cap) {
+                    out_frames[frame_tok_count].frame = n - nq;
+                    out_frames[frame_tok_count].token_id = am;
+                    out_frames[frame_tok_count].prob = tok_prob;
+                }
+                ++frame_tok_count;
             }
             prev = am;
         }
@@ -872,6 +892,9 @@ extern "C" int32_t keytao_sv_transcribe_ids_ex(
             out_stats->mean_token_prob = written_tokens > 0
                 ? static_cast<float>(prob_sum / static_cast<double>(written_tokens))
                 : 0.0f;
+        }
+        if (out_frames_len) {
+            *out_frames_len = frame_tok_count < out_frames_cap ? frame_tok_count : out_frames_cap;
         }
 
         *out_len = count;
@@ -890,6 +913,22 @@ extern "C" int32_t keytao_sv_transcribe_ids_ex(
         set_err(err_buf, err_cap, "unknown C++ exception in keytao_sv_transcribe_ids");
         return KEYTAO_SV_ERR_COMPUTE;
     }
+}
+
+extern "C" int32_t keytao_sv_transcribe_ids_ex(
+    KeytaoSvHandle * handle,
+    const int16_t * pcm,
+    size_t n_samples,
+    const uint8_t * cancel_flag,
+    int32_t * out_ids,
+    size_t out_ids_cap,
+    size_t * out_len,
+    KeytaoSvDecodeStats * out_stats,
+    char * err_buf,
+    size_t err_cap) {
+    return keytao_sv_transcribe_ids_frames(
+        handle, pcm, n_samples, cancel_flag, out_ids, out_ids_cap, out_len, out_stats,
+        nullptr, 0, nullptr, err_buf, err_cap);
 }
 
 extern "C" int32_t keytao_sv_transcribe_ids(
