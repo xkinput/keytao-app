@@ -134,11 +134,21 @@ void main() {
   testWidgets('vertical theme stays horizontal in desktop thumbnail', (
     tester,
   ) async {
-    await _openSkin(tester, platform: BridgePlatform.macOs);
-    await tester.tap(
-      find.textContaining(RegExp(r'^内置 \d+$')).hitTestable().last,
+    late String verticalId;
+    await _openSkin(
+      tester,
+      platform: BridgePlatform.macOs,
+      setUp: (app) {
+        final copy = app.core.fork(app.core.find('keytao.blank'), name: '竖排主题');
+        verticalId = copy.id;
+        ((copy.source['pc'] as Map)['panel'] as Map)['orientation'] =
+            'vertical';
+        for (final look in const ['light', 'dark']) {
+          ((copy.looks[look] as Map)['panel'] as Map)['orientation'] =
+              'vertical';
+        }
+      },
     );
-    await tester.pumpAndSettle();
     final showAll = find.textContaining(RegExp(r'^显示全部 \d+ 套$'));
     if (showAll.evaluate().isNotEmpty) {
       await tester.ensureVisible(showAll);
@@ -147,12 +157,12 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    final letterpress = find.byKey(const ValueKey('theme-keytao.letterpress'));
-    expect(letterpress, findsOneWidget);
+    final verticalCard = find.byKey(ValueKey('theme-$verticalId'));
+    expect(verticalCard, findsOneWidget);
     final previews = tester
         .widgetList<CandidatePanelPreview>(
           find.descendant(
-            of: letterpress,
+            of: verticalCard,
             matching: find.byType(CandidatePanelPreview),
           ),
         )
