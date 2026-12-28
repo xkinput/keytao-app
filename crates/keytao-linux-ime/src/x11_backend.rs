@@ -1613,6 +1613,10 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         user_ic.user_data.control_alt_tap.clear();
         user_ic.user_data.swallowed_ai_keys.clear();
         user_ic.user_data.session.clear_inline_corrections();
+        crate::engine::sync_voice_available(
+            &user_ic.user_data.session,
+            voice::global().is_available(),
+        );
         self.deployment.reset();
         self.deployment_text = None;
         self.deployment_input_state = None;
@@ -1839,9 +1843,6 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                 self.voice.voice_poll_ms = -1;
             }
             KeyIntercept::PassThrough => {}
-        }
-        if is_voice_shortcut && !voice::global().is_available() {
-            return Ok(false);
         }
         self.refresh_deployment_hint();
         if key_policy::should_bypass_empty_composition(keysym, effective_mods, &before_state) {

@@ -705,53 +705,43 @@ pub fn process_key_event(
                     }
                     crate::voice::KeyIntercept::PassThrough => {}
                 }
-                if is_voice_shortcut && !crate::voice::global().is_available() {
-                    KeyOutcome::Forward
-                } else {
-                    match press_route(keyval, state, &before) {
-                        PressRoute::SystemShortcut => KeyOutcome::Forward,
-                        PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
-                        PressRoute::Enter => KeyOutcome::from_result(session.process_enter()),
-                        PressRoute::Rime => {
-                            let mods = if is_shift_key(keyval) {
-                                shift_key_modifiers(state)
-                            } else {
-                                state
-                            };
-                            let keysym = key_policy::candidate_arrow_key(
-                                keyval,
-                                mods,
-                                &before,
-                                candidate_panel_layout(&theme_resolver.current()),
-                            );
-                            let result = session.process_key_result(keysym, mods);
-                            if let Some(result) = &result {
-                                if let Some(action) = result.state.ai_action {
-                                    swallowed_ai_keys.record_swallowed(physical_key);
-                                    crate::ai_actions::launch_ai_action(action);
-                                    return KeyDispatch {
-                                        outcome: KeyOutcome::Consumed,
-                                        dismissed_voice_error,
-                                    };
-                                }
-                                if result.state.voice_toggle {
-                                    if !crate::voice::global().is_available() {
-                                        return KeyDispatch {
-                                            outcome: KeyOutcome::Forward,
-                                            dismissed_voice_error,
-                                        };
-                                    }
-                                    return KeyDispatch {
-                                        outcome: KeyOutcome::VoiceToggle {
-                                            state: Box::new(result.state.clone()),
-                                            physical_key,
-                                        },
-                                        dismissed_voice_error,
-                                    };
-                                }
+                match press_route(keyval, state, &before) {
+                    PressRoute::SystemShortcut => KeyOutcome::Forward,
+                    PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
+                    PressRoute::Enter => KeyOutcome::from_result(session.process_enter()),
+                    PressRoute::Rime => {
+                        let mods = if is_shift_key(keyval) {
+                            shift_key_modifiers(state)
+                        } else {
+                            state
+                        };
+                        let keysym = key_policy::candidate_arrow_key(
+                            keyval,
+                            mods,
+                            &before,
+                            candidate_panel_layout(&theme_resolver.current()),
+                        );
+                        let result = session.process_key_result(keysym, mods);
+                        if let Some(result) = &result {
+                            if let Some(action) = result.state.ai_action {
+                                swallowed_ai_keys.record_swallowed(physical_key);
+                                crate::ai_actions::launch_ai_action(action);
+                                return KeyDispatch {
+                                    outcome: KeyOutcome::Consumed,
+                                    dismissed_voice_error,
+                                };
                             }
-                            KeyOutcome::from_result(result)
+                            if result.state.voice_toggle {
+                                return KeyDispatch {
+                                    outcome: KeyOutcome::VoiceToggle {
+                                        state: Box::new(result.state.clone()),
+                                        physical_key,
+                                    },
+                                    dismissed_voice_error,
+                                };
+                            }
                         }
+                        KeyOutcome::from_result(result)
                     }
                 }
             }
@@ -1070,6 +1060,10 @@ pub fn ibus_lookup_table_value(model: &CandidatePanelModel) -> zvariant::Value<'
 }
 
 #[cfg(test)]
+#[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
+mod smoke_fixture;
+
+#[cfg(test)]
 mod tests {
     // Guard the pinned zbus macro's inverted flag. A dependency upgrade must
     // not silently restore concurrent dispatch to the IME interfaces.
@@ -1380,5 +1374,103 @@ mod tests {
         assert!(surrounding.allows_inline_replacement(Some("格试😀")));
         surrounding.set_ibus(&zbus::zvariant::Value::from("bad"), 3, 3);
         assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+    }
+
+    #[test]
+    fn process_key_event_respects_session_voice_gate_including_open_composition() {
+        let dir = super::smoke_fixture::scratch_dir("ibus-shared-voice-gate");
+        super::smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let engine =
+            crate::engine::CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        engine.init().expect("init isolated Rime fixture");
+
+        let guard = crate::voice::install_test_global_voice(None, None);
+        let session = crate::engine::create_session(&engine).expect("create session");
+        assert!(!session.voice_available());
+        session.select_schema(super::smoke_fixture::SCHEMA_ID).unwrap();
+        session.set_ascii_mode(false);
+
+        let tap = ControlAltTap::default();
+        let swallowed = crate::ai_actions::SwallowedAiKeys::default();
+        let theme_resolver = ThemeResolver::new(None, None);
+        let field = crate::voice::FieldId::IbusContext(701);
+        let ctrl_alt = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
+
+        // Helper missing, empty composition: Ctrl+Alt+R follows main's BypassEmptyComposition path.
+        let empty = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'r' as u32,
+            27,
+            ctrl_alt,
+            &theme_resolver,
+        );
+        assert!(
+            matches!(empty.outcome, KeyOutcome::ClearUi),
+            "helper-missing Ctrl+Alt+R with empty composition must match main, got {:?}",
+            empty.outcome
+        );
+
+        // Helper missing, open composition: Ctrl+Alt+R is NOT swallowed by voice and leaves composition intact.
+        let _ = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'a' as u32,
+            38,
+            0,
+            &theme_resolver,
+        );
+        assert!(!session.peek_state().preedit.is_empty());
+        let open = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'r' as u32,
+            27,
+            ctrl_alt,
+            &theme_resolver,
+        );
+        assert!(
+            !matches!(open.outcome, KeyOutcome::VoiceToggle { .. }),
+            "helper-missing Ctrl+Alt+R must never produce VoiceToggle"
+        );
+        assert!(!open.outcome.accepted());
+        assert!(!session.peek_state().preedit.is_empty());
+
+        // Helper present + synced on session: Ctrl+Alt+R produces VoiceToggle.
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        crate::engine::sync_voice_available(&session, crate::voice::global().is_available());
+        assert!(session.voice_available());
+        let enabled = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'r' as u32,
+            27,
+            ctrl_alt,
+            &theme_resolver,
+        );
+        assert!(
+            matches!(enabled.outcome, KeyOutcome::VoiceToggle { .. }),
+            "helper-present Ctrl+Alt+R must produce VoiceToggle, got {:?}",
+            enabled.outcome
+        );
+
+        drop(session);
+        let _ = engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

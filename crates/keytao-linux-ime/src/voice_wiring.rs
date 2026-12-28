@@ -37,7 +37,6 @@ pub const fn wlroots_content_type_composing(hint: u32, purpose: u32) -> bool {
 /// Abstract voice controller implemented by [`DaemonVoice`] in production and
 /// by fakes in unit tests.
 pub trait VoiceController {
-    fn is_available(&self) -> bool;
     fn on_voice_toggle(
         &self,
         field: FieldId,
@@ -51,10 +50,6 @@ pub trait VoiceController {
 }
 
 impl VoiceController for DaemonVoice {
-    fn is_available(&self) -> bool {
-        DaemonVoice::is_available(self)
-    }
-
     fn on_voice_toggle(
         &self,
         field: FieldId,
@@ -490,9 +485,6 @@ impl WlrootsVoiceState {
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        if !voice.is_available() {
-            return false;
-        }
         let outcome = voice.on_voice_toggle(
             self.field_id(),
             host.policy_composing(),
@@ -648,9 +640,6 @@ impl KdeVoiceState {
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        if !voice.is_available() {
-            return false;
-        }
         match voice.on_voice_toggle(
             self.field_id(),
             host.policy_composing(),
@@ -899,9 +888,6 @@ impl X11VoiceState {
         engine_enabled: bool,
         voice: &dyn VoiceController,
     ) -> Option<VoiceTick> {
-        if !voice.is_available() {
-            return None;
-        }
         match voice.on_voice_toggle(field, true, engine_enabled) {
             ToggleOutcome::Handled(tick) => {
                 swallowed_ai_keys.record_swallowed(physical_key);
@@ -1001,9 +987,6 @@ pub fn handle_ibus_voice_toggle(
     engine_enabled: bool,
     voice: &dyn VoiceController,
 ) -> Option<VoiceTick> {
-    if !voice.is_available() {
-        return None;
-    }
     match voice.on_voice_toggle(field, policy_composing, engine_enabled) {
         ToggleOutcome::Handled(tick) => {
             swallowed_ai_keys.record_swallowed(physical_key);
@@ -1073,10 +1056,6 @@ mod tests {
     }
 
     impl VoiceController for FakeVoice {
-        fn is_available(&self) -> bool {
-            self.0.lock().unwrap().available
-        }
-
         fn on_voice_toggle(&self, _: FieldId, policy: bool, enabled: bool) -> ToggleOutcome {
             if !policy || !enabled {
                 return ToggleOutcome::Ignored;

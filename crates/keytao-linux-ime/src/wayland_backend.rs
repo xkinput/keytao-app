@@ -1106,10 +1106,6 @@ impl App {
             }
             KeyIntercept::PassThrough => {}
         }
-        if is_voice_shortcut && !voice::global().is_available() {
-            self.forward_unhandled_key(evdev_keycode, sym_raw);
-            return;
-        }
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
         if self.control_alt_tap.press(sym_raw, tap_mods) {
@@ -1634,6 +1630,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 }
                 match effect.next_active {
                     Some(true) => {
+                        crate::engine::sync_voice_available(
+                            &state.session,
+                            voice::global().is_available(),
+                        );
                         let had_deployment_hint = state.deployment_text.is_some();
                         state.deployment.reset();
                         state.deployment_text = None;
@@ -2432,7 +2432,7 @@ mod tests {
 xkb_keymap {
   xkb_keycodes {
     minimum = 8; maximum = 255;
-    <AE01> = 10; <BKSP> = 22; <TAB> = 23; <RTRN> = 36;
+    <AE01> = 10; <BKSP> = 22; <TAB> = 23; <AD04> = 27; <RTRN> = 36;
     <AC01> = 38; <AB01> = 52; <AB04> = 55; <LEFT> = 113;
   };
   xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };
@@ -2441,6 +2441,7 @@ xkb_keymap {
     key <AE01> { [ 1 ] };
     key <BKSP> { [ BackSpace ] };
     key <TAB>  { [ Tab ] };
+    key <AD04> { [ r ] };
     key <RTRN> { [ Return ] };
     key <AC01> { [ a ] };
     key <AB01> { [ z ] };
@@ -3005,5 +3006,61 @@ xkb_keymap {
             reqs.iter().any(|&(id, op)| id == surface_id && op == 6),
             "TextInputRectangle must re-commit the popup surface when voice bar is shown, got {reqs:?}"
         );
+    }
+
+    #[test]
+    fn voice_shortcut_gate_follows_helper_on_activation_and_preserves_open_composition() {
+        use wayland_client::Proxy;
+        crate::reload_bus::set_engine_enabled(true);
+        let guard = crate::voice::install_test_global_voice(None, None);
+        let mut comp = V2Compositor::new(Vec::new());
+
+        comp.send_activate_done();
+        assert!(!comp.app.session.voice_available());
+        assert!(comp.app.session.state().voice_shortcut.is_none());
+
+        // Open a composition with 'a' (evdev 30), then press Ctrl+Alt+R (evdev 19).
+        let qh = comp.queue.handle();
+        comp.app
+            .handle_key_event(30, super::wl_keyboard::KeyState::Pressed, &qh);
+        assert!(!comp.app.session.peek_state().preedit.is_empty());
+
+        comp.app.mods = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
+        comp.app
+            .handle_key_event(19, super::wl_keyboard::KeyState::Pressed, &qh);
+        comp.app.mods = 0;
+
+        assert!(!crate::voice::global().is_active_for(comp.app.field_id()));
+        assert!(comp.app.voice.voice_bar.is_none());
+        assert!(
+            !comp.app.session.peek_state().preedit.is_empty(),
+            "helper-missing Ctrl+Alt+R must not commit open composition for voice"
+        );
+
+        // Helper installed -> next activation turns voice gate on.
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        let im_id = comp.im.id().protocol_id();
+        comp.event(im_id, 1, &[]); // deactivate
+        comp.event(im_id, 5, &[]); // done
+        comp.dispatch();
+        comp.send_activate_done();
+        assert!(comp.app.session.voice_available());
+        assert!(comp.app.session.state().voice_shortcut.is_some());
+
+        // Helper removed -> next activation turns voice gate off again.
+        guard.set_resolvers(None, None);
+        comp.event(im_id, 1, &[]);
+        comp.event(im_id, 5, &[]);
+        comp.dispatch();
+        comp.send_activate_done();
+        assert!(!comp.app.session.voice_available());
+        assert!(comp.app.session.state().voice_shortcut.is_none());
     }
 }

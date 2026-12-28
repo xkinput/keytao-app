@@ -1142,10 +1142,6 @@ impl App {
             }
             KeyIntercept::PassThrough => {}
         }
-        if is_voice_shortcut && !voice::global().is_available() {
-            self.forward_key_press(evdev_keycode, sym_raw);
-            return;
-        }
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
         if self.control_alt_tap.press(sym_raw, tap_mods) {
@@ -1498,6 +1494,10 @@ impl Dispatch<ZwpInputMethodV1, ()> for App {
                 state
                     .session
                     .set_input_policy(InputContextPolicy::default());
+                crate::engine::sync_voice_available(
+                    &state.session,
+                    voice::global().is_available(),
+                );
                 let keyboard = id.grab_keyboard(qh, ());
                 if keyboard.version() < WL_KEYBOARD_REPEAT_INFO_SINCE {
                     state

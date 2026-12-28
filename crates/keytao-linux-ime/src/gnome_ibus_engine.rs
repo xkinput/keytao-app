@@ -895,6 +895,7 @@ impl IBusEngine {
     async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.stop_voice_task();
         let new_field = self.rotate_field_id();
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let _ = voice::global().on_focus_in(new_field);
         self.hide_voice_ui().await;
         self.control_alt_tap.clear();
@@ -933,6 +934,7 @@ impl IBusEngine {
     async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.stop_voice_task();
         let new_field = self.rotate_field_id();
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let _ = voice::global().on_focus_in(new_field);
         self.hide_voice_ui().await;
         self.control_alt_tap.clear();
@@ -1491,6 +1493,10 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
 }
 
 #[cfg(test)]
+#[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
+mod smoke_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::{
         ibus_connect_retry_delay, ibus_mode_property_variant, ibus_prop_list_variant,
@@ -1727,6 +1733,102 @@ mod tests {
         );
         let msgs: Vec<_> = rx.try_iter().collect();
         assert!(msgs.iter().any(|m| matches!(m, OverlayPanelMessage::VoiceHide)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gnome_focus_in_and_enable_sync_voice_shortcut_gate() {
+        use super::{next_gnome_field_id, IBusEngine};
+        use crate::{
+            engine::{ControlAltTap, CoreEngine},
+            ibus_shared::{
+                self, ContentTypeState, CursorLocation, IbusSurroundingText, ModeIndicator,
+            },
+            voice,
+        };
+        use keytao_theme::ThemeResolver;
+        use std::{
+            process::Stdio,
+            sync::{
+                atomic::{AtomicBool, AtomicU64},
+                Arc, Mutex,
+            },
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use zbus::object_server::SignalContext;
+
+        let dir = super::smoke_fixture::scratch_dir("gnome-voice-gate");
+        super::smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let guard = voice::install_test_global_voice(None, None);
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated dbus-daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("dbus-daemon start timeout")
+        .unwrap();
+        let conn = zbus::connection::Builder::address(address.trim())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        engine.init().expect("init isolated Rime fixture");
+        let session = crate::engine::create_session(&engine).unwrap();
+        assert!(!session.voice_available());
+
+        let path = "/org/freedesktop/IBus/engines/keytao_gate";
+        let signal_ctxt = SignalContext::new(&conn, path).unwrap();
+        let cursor = Arc::new(CursorLocation::default());
+        let deployment = ibus_shared::IbusDeploymentHint::new(
+            session.clone(),
+            Some(signal_ctxt.clone()),
+            None,
+            "org.freedesktop.IBus.Engine",
+            None,
+            cursor.clone(),
+        );
+        let ibus_engine = IBusEngine {
+            field_id: Arc::new(AtomicU64::new(next_gnome_field_id())),
+            session: session.clone(),
+            control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
+            theme_resolver: Arc::new(ThemeResolver::new(None, None)),
+            cursor,
+            deployment,
+            mode: ModeIndicator::new(),
+            x11_panel_tx: None,
+            force_overlay: false,
+            panel_available: Arc::new(AtomicBool::new(false)),
+            content_type: ContentTypeState::new(),
+            surrounding_text: IbusSurroundingText::default(),
+            voice_task: Arc::new(Mutex::new(None)),
+            signal_ctxt: Some(signal_ctxt.clone()),
+        };
+
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        ibus_engine.focus_in(signal_ctxt.clone()).await;
+        assert!(ibus_engine.session.voice_available());
+
+        guard.set_resolvers(None, None);
+        ibus_engine.enable(signal_ctxt).await;
+        assert!(!ibus_engine.session.voice_available());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

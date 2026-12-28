@@ -123,10 +123,10 @@ impl Compositor {
     fn install_keymap(&mut self) {
         // A self-contained keymap avoids depending on the host's XKB files.
         let keymap = b"xkb_keymap {\n\
-            xkb_keycodes { minimum = 8; maximum = 255; <AC01> = 38; <SPCE> = 65; };\n\
+            xkb_keycodes { minimum = 8; maximum = 255; <AD04> = 27; <AC01> = 38; <SPCE> = 65; };\n\
             xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };\n\
             xkb_compatibility {};\n\
-            xkb_symbols { key <AC01> { [ a ] }; key <SPCE> { [ space ] }; };\n\
+            xkb_symbols { key <AD04> { [ r ] }; key <AC01> { [ a ] }; key <SPCE> { [ space ] }; };\n\
         };\0";
         let mut fd = tempfile(libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING).unwrap();
         fd.write_all(keymap).unwrap();
@@ -739,4 +739,55 @@ fn kde_context_reset_event_cancels_active_voice_dictation() {
     assert!(compositor.app.voice.voice_bar.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn activate_syncs_voice_gate_and_missing_helper_matches_main_with_open_composition() {
+    crate::reload_bus::set_engine_enabled(true);
+    let guard = crate::voice::install_test_global_voice(None, None);
+    let mut compositor = Compositor::new();
+    compositor.activate(0xff00_0060);
+    compositor.install_keymap();
+    compositor.app.session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    compositor.app.session.set_ascii_mode(false);
+    assert!(!compositor.app.session.voice_available());
+
+    // Open composition with 'a' (evdev 30), then press Ctrl+Alt+R (evdev 19).
+    let qh = compositor.queue.handle();
+    compositor
+        .app
+        .handle_key_event(30, wl_keyboard::KeyState::Pressed, &qh);
+    assert!(!compositor.app.session.peek_state().preedit.is_empty());
+
+    compositor.app.mods = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
+    compositor
+        .app
+        .handle_key_event(19, wl_keyboard::KeyState::Pressed, &qh);
+    compositor.app.mods = 0;
+
+    assert!(!crate::voice::global().is_active_for(compositor.app.field_id()));
+    assert!(compositor.app.forwarded_keys.contains(&19));
+    assert!(
+        !compositor.app.session.peek_state().preedit.is_empty(),
+        "helper-missing Ctrl+Alt+R must leave open composition intact like main"
+    );
+
+    // Helper installed -> next activation enables the core voice gate.
+    guard.set_resolvers(
+        Some(keytao_voice::HelperSpec {
+            program: std::path::PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            mic: true,
+        }),
+        None,
+    );
+    compositor.activate(0xff00_0061);
+    assert!(compositor.app.session.voice_available());
+    assert!(compositor.app.session.state().voice_shortcut.is_some());
+
+    // Helper removed -> next activation disables it again.
+    guard.set_resolvers(None, None);
+    compositor.activate(0xff00_0062);
+    assert!(!compositor.app.session.voice_available());
+    assert!(compositor.app.session.state().voice_shortcut.is_none());
 }

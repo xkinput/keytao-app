@@ -534,6 +534,16 @@ pub(crate) struct GlobalVoiceTestGuard {
 }
 
 #[cfg(all(target_os = "linux", test))]
+impl GlobalVoiceTestGuard {
+    pub(crate) fn set_resolvers(&self, helper: Option<HelperSpec>, model: Option<PathBuf>) {
+        global().shutdown();
+        *TEST_RESOLVERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((helper, model));
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
 impl Drop for GlobalVoiceTestGuard {
     fn drop(&mut self) {
         global().shutdown();
@@ -665,11 +675,16 @@ impl DaemonVoice {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// True if a helper binary is available (or a `Dictation` is already alive).
+    /// True if a helper binary is available (or a `Dictation` is currently active).
     /// Does NOT spawn any process or thread, and never holds the state lock
     /// while invoking `helper_resolver` (amendment rule 8).
     pub fn is_available(&self) -> bool {
-        if self.lock().dictation.is_some() {
+        if self
+            .lock()
+            .dictation
+            .as_ref()
+            .is_some_and(Dictation::is_active)
+        {
             return true;
         }
         (self.helper_resolver)().is_some()

@@ -234,6 +234,7 @@ impl InputContext {
     }
 
     async fn activate_self(&self) {
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let previous = {
             let mut active = self.active.lock().await;
             if self.is_active(&active) {
@@ -537,6 +538,7 @@ impl InputContext {
             return;
         }
         self.activate_self().await;
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         if voice::global().on_focus_in(self.field_id()) {
             self.hide_voice_ui().await;
         }
@@ -628,6 +630,7 @@ impl InputContext {
         if self.closed {
             return;
         }
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -2306,6 +2309,90 @@ mod tests {
             let guard = iface.get().await;
             assert!(!voice::global().is_active_for(guard.field_id()));
         }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn focus_in_and_enable_sync_voice_shortcut_gate() {
+        let dir = smoke_fixture::scratch_dir("ibus-voice-gate");
+        smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let guard = crate::voice::install_test_global_voice(None, None);
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated D-Bus daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("D-Bus daemon start timeout")
+        .unwrap();
+        let conn = connection::Builder::address(address.trim())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
+        engine.init().expect("init isolated Rime fixture");
+        let session = crate::engine::create_session(&engine).unwrap();
+        assert!(!session.voice_available());
+
+        let cursor = Arc::new(CursorLocation::default());
+        let path = "/org/freedesktop/IBus/InputContext_gate";
+        let signal_ctxt = SignalContext::new(&conn, path).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(tx);
+        let deployment = ibus_shared::IbusDeploymentHint::new(
+            session.clone(),
+            Some(signal_ctxt.clone()),
+            None,
+            "org.freedesktop.IBus.InputContext",
+            Some(tx.clone()),
+            cursor.clone(),
+        );
+        let ctx = InputContext {
+            id: 998,
+            active: ActiveContext::default(),
+            closed: false,
+            session,
+            control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
+            deployment,
+            kimpanel_ctxt: None,
+            cursor,
+            mode: ModeIndicator::new(),
+            x11_panel_tx: tx,
+            theme_resolver: Arc::new(ThemeResolver::with_system_scheme(
+                None,
+                None,
+                Some(keytao_theme::EffectiveColorScheme::Light),
+            )),
+            content_type: ContentTypeState::new(),
+            surrounding_text: IbusSurroundingText::default(),
+            voice_task: Mutex::new(None),
+            signal_ctxt: Some(signal_ctxt.clone()),
+        };
+
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        ctx.focus_in(signal_ctxt.clone()).await;
+        assert!(ctx.session.voice_available());
+
+        guard.set_resolvers(None, None);
+        ctx.enable(signal_ctxt).await;
+        assert!(!ctx.session.voice_available());
 
         let _ = fs::remove_dir_all(dir);
     }
