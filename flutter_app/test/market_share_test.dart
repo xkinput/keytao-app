@@ -12,6 +12,8 @@ import 'package:keytao/src/ui/features/market/market_mine_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_support.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/theme_thumbnail.dart'
+    show ThemeThumbnail;
 
 import 'market_fixture.dart';
 import 'skin_fixture.dart' show byLabel;
@@ -732,4 +734,209 @@ void main() {
       },
     );
   });
+
+  group('Final round-1 review regression tests (share & mine)', () {
+    testWidgets(
+      'Finding 1: 503, 404, 429, and unknown errors never show raw object names in share and my shares',
+      (tester) async {
+        final failures = <({String name, Object error, String expectContains})>[
+          (
+            name: '503',
+            error: const MarketErrorDto(
+              code: MarketErrorCodeDto.unavailable,
+              message: '',
+            ),
+            expectContains: '不可用',
+          ),
+          (
+            name: '404',
+            error: const MarketErrorDto(
+              code: MarketErrorCodeDto.notFound,
+              message: '',
+            ),
+            expectContains: '不存在',
+          ),
+          (
+            name: '429',
+            error: const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: '',
+              retryAfterSecs: 60,
+            ),
+            expectContains: '1 分钟',
+          ),
+          (
+            name: 'unknown',
+            error: _OpaqueShareError(),
+            expectContains: '操作失败',
+          ),
+        ];
+
+        for (final f in failures) {
+          // 1) Share submit error
+          final shareCore = MarketShareCore()..shareError = f.error;
+          final shareController = MarketShareController(
+            BridgePlatform.macOs,
+            shareCore,
+          );
+          await pumpMarketWidget(
+            tester,
+            core: shareCore,
+            controller: shareController,
+            child: MarketSharePage(controller: shareController),
+          );
+          await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+          await settleMarket(tester);
+          expect(
+            find.textContaining('Instance of'),
+            findsNothing,
+            reason: 'share ${f.name} must not show raw object name',
+          );
+          expect(
+            find.textContaining(f.expectContains),
+            findsOneWidget,
+            reason: 'share ${f.name} should show Chinese text',
+          );
+
+          // 2) My shares load error
+          final mineCore = MarketShareCore()..mineError = f.error;
+          final mineController = MarketShareController(
+            BridgePlatform.macOs,
+            mineCore,
+          );
+          await pumpMarketWidget(
+            tester,
+            core: mineCore,
+            controller: mineController,
+            child: MarketMinePage(controller: mineController),
+          );
+          expect(
+            find.textContaining('Instance of'),
+            findsNothing,
+            reason: 'mine ${f.name} must not show raw object name',
+          );
+          expect(
+            find.textContaining(f.expectContains),
+            findsOneWidget,
+            reason: 'mine ${f.name} should show Chinese text',
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'Finding 6: editing an own share whose contentHash changes keeps its thumbnail picture and reloads',
+      (tester) async {
+        final core = MarketShareCore()..rotateHashOnUpdate = true;
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+        core.seedPrototypeMine(controller);
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          child: MarketMinePage(controller: controller),
+        );
+
+        final firstCard = find.byKey(const ValueKey('market-mine-card-m-01'));
+        expect(
+          find.descendant(of: firstCard, matching: find.byType(ThemeThumbnail)),
+          findsOneWidget,
+        );
+        final loadsBefore = core.loadRequests.length;
+
+        // Open edit dialog and save a new name (server returns rotated contentHash).
+        await tester.tap(find.byKey(const ValueKey('market-mine-edit-m-01')));
+        await settleMarket(tester);
+        await tester.enterText(
+          find.byKey(const ValueKey('market-edit-name')),
+          '青瓷 · 秋',
+        );
+        await tester.tap(find.byKey(const ValueKey('market-edit-save')));
+        await settleMarket(tester);
+
+        expect(find.text('青瓷 · 秋'), findsOneWidget);
+        expect(
+          find.descendant(of: firstCard, matching: find.byType(ThemeThumbnail)),
+          findsOneWidget,
+          reason: 'thumbnail must stay rendered after edit rotates contentHash',
+        );
+        expect(
+          core.loadRequests.length,
+          greaterThan(loadsBefore),
+          reason: 'edited item with new contentHash should reload its preview',
+        );
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'Finding 4: MarketSharePage and MarketMinePage headers and button rows fit 320 px across textScale 1.0..2.0',
+      (tester) async {
+        for (final scale in [1.0, 1.5, 2.0]) {
+          final shareCore = MarketShareCore();
+          final shareController = MarketShareController(
+            BridgePlatform.ios,
+            shareCore,
+          );
+          shareCore.addOwnKeyboard(shareController);
+          await pumpMarketWidget(
+            tester,
+            core: shareCore,
+            controller: shareController,
+            size: const Size(320, 780),
+            textScale: scale,
+            child: MarketSharePage(controller: shareController),
+          );
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'MarketSharePage theme overflowed at 320px scale=$scale',
+          );
+
+          // Switch to keyboard tab at 320 px
+          await tester.tap(find.byKey(const ValueKey(MarketKindDto.keyboard)));
+          await settleMarket(tester);
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'MarketSharePage keyboard overflowed at 320px scale=$scale',
+          );
+
+          final mineCore = MarketShareCore();
+          final mineController = MarketShareController(
+            BridgePlatform.ios,
+            mineCore,
+          );
+          mineCore.seedPrototypeMine(mineController);
+          await pumpMarketWidget(
+            tester,
+            core: mineCore,
+            controller: mineController,
+            size: const Size(320, 780),
+            textScale: scale,
+            child: MarketMinePage(controller: mineController),
+          );
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'MarketMinePage overflowed at 320px scale=$scale',
+          );
+
+          // Edit dialog at 320 px
+          await tester.tap(find.byKey(const ValueKey('market-mine-edit-m-01')));
+          await settleMarket(tester);
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'EditMineDialog overflowed at 320px scale=$scale',
+          );
+          await tester.tap(find.text('取消'));
+          await settleMarket(tester);
+        }
+      },
+    );
+  });
 }
+
+class _OpaqueShareError {}

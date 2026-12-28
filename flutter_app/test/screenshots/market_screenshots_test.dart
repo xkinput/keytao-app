@@ -36,6 +36,7 @@ void main() {
   group('mine', () => _shots(_mine));
   group('login', () => _shots(_login));
   group('blocked', () => _shots(_blocked));
+  group('narrow-scale', () => _shots(_narrowScale));
 }
 
 void _shots(Future<void> Function(_Market m) body) => shots((s) async {
@@ -309,4 +310,39 @@ Future<void> _blocked(_Market m) async {
   await s.tap(find.byKey(const ValueKey('market-blocked-authors-button')));
   await s.settle();
   await s.shoot('market-blocked-dialog');
+}
+
+/// Captures `MarketDetailPage` keyboard stage at narrow widths and large text
+/// scales (360 px @ 1.5x, 320 px @ 2.0x) when running with `SCREENSHOTS=1`.
+Future<void> _narrowScale(_Market m) async {
+  if (parity != null || !m.s.phone) return;
+  final s = m.s;
+  RustLib.dispose();
+  final core = MarketCore()..current = 'keytao.standard';
+  RustLib.initMock(api: core);
+  final kbItem = core.keyboardSeeds.first.item;
+  for (final (tag, width, scale) in const [
+    ('360-15x', 360.0, 1.5),
+    ('320-20x', 320.0, 2.0),
+  ]) {
+    s.tester.view.physicalSize = Size(width, 780);
+    s.tester.platformDispatcher.textScaleFactorTestValue = scale;
+    try {
+      final app = MarketController(s.platform, core);
+      app.activePage = AppPage.skin;
+      await s.open(
+        app,
+        page: AppPage.skin,
+        home: ShellFrame(
+          controller: app,
+          child: MarketDetailPage(controller: app, item: kbItem),
+        ),
+      );
+      await s.settle();
+      await s.shootFull('market-detail-keyboard-$tag');
+    } finally {
+      s.tester.platformDispatcher.clearTextScaleFactorTestValue();
+      s.tester.view.physicalSize = const Size(390, 844);
+    }
+  }
 }

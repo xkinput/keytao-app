@@ -384,7 +384,11 @@ class MarketCore extends SkinCore {
   bool failNextPage = false;
   bool failInstall = false;
   String? failingInstallId;
-  MarketErrorDto? listError;
+  Object? listError;
+  Object? reportError;
+  Object? installError;
+  Object? blockError;
+  Completer<void>? keyboardLibraryHold;
 
   /// Optional custom hooks for race-condition / concurrency / slow-load tests.
   Future<MarketListPageDto> Function(
@@ -595,6 +599,7 @@ class MarketCore extends SkinCore {
         message: '网络不可用，请检查网络连接',
       );
     }
+    if (installError != null) throw installError!;
     if (failInstall || failingInstallId == item.id) {
       throw const MarketErrorDto(
         code: MarketErrorCodeDto.unavailable,
@@ -727,12 +732,14 @@ class MarketCore extends SkinCore {
       case #crateApiMarketMarketBlockedAuthors:
         return Future.value(blockedAuthors.toList());
       case #crateApiMarketMarketBlockAuthor:
+        if (blockError != null) return Future<void>.error(blockError!);
         blockedAuthors.add(args[#authorId] as String);
         return Future<void>.value();
       case #crateApiMarketMarketUnblockAuthor:
         blockedAuthors.remove(args[#authorId] as String);
         return Future<void>.value();
       case #crateApiMarketMarketReport:
+        if (reportError != null) return Future<void>.error(reportError!);
         reports.add((
           id: args[#id] as String,
           reason: args[#reason] as MarketReportReasonDto,
@@ -740,6 +747,11 @@ class MarketCore extends SkinCore {
         ));
         return Future<void>.value();
       case #crateApiCoreGetKeyboardLibrary:
+        if (keyboardLibraryHold case final hold?) {
+          return hold.future.then(
+            (_) => List<KeyboardSummaryDto>.of(localKeyboards),
+          );
+        }
         return Future.value(List<KeyboardSummaryDto>.of(localKeyboards));
       case #crateApiCoreGetRecommendedKeyboardForSchema:
         return Future<KeyboardSummaryDto?>.value(null);
@@ -851,6 +863,9 @@ class MarketShareCore extends SkinCore {
   final shareRequests = <ShareRequest>[];
   final updateRequests = <UpdateRequest>[];
   final withdrawRequests = <String>[];
+  final loadRequests = <String>[];
+  bool rotateHashOnUpdate = false;
+  int _hashSeq = 1;
   int mineCalls = 0;
 
   Object? previewError;
@@ -1187,7 +1202,9 @@ class MarketShareCore extends SkinCore {
       description: description ?? old.description,
       author: old.author,
       formatVersion: old.formatVersion,
-      contentHash: old.contentHash,
+      contentHash: rotateHashOnUpdate
+          ? 'updated:${old.id}:${_hashSeq++}'.padRight(64, '0').substring(0, 64)
+          : old.contentHash,
       contentBytes: old.contentBytes,
       publishedAt: old.publishedAt,
       status: old.status,
@@ -1217,6 +1234,7 @@ class MarketShareCore extends SkinCore {
   }
 
   Future<MarketLoadedItemDto> _handleLoad(MarketItemDto item) async {
+    loadRequests.add('${item.id}:${item.contentHash}');
     if (loadError case final error?) throw error;
     if (item.kind == MarketKindDto.theme) {
       final themeId = itemThemeIds[item.id] ?? 'keytao.celadon';
@@ -1310,6 +1328,7 @@ Future<void> pumpMarketWidget(
   double textScale = 1.0,
   Brightness brightness = Brightness.light,
 }) async {
+  RustLib.dispose();
   RustLib.initMock(api: core);
   addTearDown(RustLib.dispose);
   addTearDown(controller.dispose);

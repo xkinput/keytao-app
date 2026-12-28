@@ -11,13 +11,17 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
+import 'package:keytao/src/ui/features/market/market_detail.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_support.dart'
     show notifyMarketCatalogChanged;
 import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart'
+    show CandidatePanelPreview;
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/shell.dart';
+import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart' show RefreshIndicator;
 
@@ -883,4 +887,498 @@ void main() {
       }
     });
   });
+
+  group('Final round-1 review regression tests', () {
+    testWidgets(
+      'Finding 1: 503, 404, 429, and unknown errors never show raw object names in list, detail, or report',
+      (tester) async {
+        final failures = <({String name, Object error, String expectContains})>[
+          (
+            name: '503',
+            error: const MarketErrorDto(
+              code: MarketErrorCodeDto.unavailable,
+              message: '市场服务暂时不可用',
+            ),
+            expectContains: '市场服务暂时不可用',
+          ),
+          (
+            name: '404',
+            error: const MarketErrorDto(
+              code: MarketErrorCodeDto.notFound,
+              message: '该内容不存在或已下架',
+            ),
+            expectContains: '该内容不存在或已下架',
+          ),
+          (
+            name: '429',
+            error: const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: '操作过于频繁',
+              retryAfterSecs: 60,
+            ),
+            expectContains: '1 分钟',
+          ),
+          (
+            name: 'unknown',
+            error: _OpaqueFailure(),
+            expectContains: '操作失败',
+          ),
+        ];
+
+        for (final f in failures) {
+          // 1) List browse error
+          final listCore = MarketCore()..listError = f.error;
+          await _pumpMarketApp(
+            tester,
+            core: listCore,
+            openMarketDirectly: true,
+          );
+          expect(
+            find.textContaining('Instance of'),
+            findsNothing,
+            reason: 'list ${f.name} must not show raw object name',
+          );
+          expect(
+            find.textContaining(f.expectContains),
+            findsOneWidget,
+            reason: 'list ${f.name} should show Chinese text',
+          );
+
+          // 2) Detail download error + 3) Report error
+          final detailCore = MarketCore()
+            ..installError = f.error
+            ..reportError = f.error;
+          await _pumpMarketApp(
+            tester,
+            core: detailCore,
+            openMarketDirectly: true,
+          );
+          await tester.tap(find.byKey(const ValueKey('market-card-open-t-01')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          final dialog = find.byType(DialogPane);
+          await tester.tap(
+            find.descendant(of: dialog, matching: find.text('下载')),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(
+            find.textContaining('Instance of'),
+            findsNothing,
+            reason: 'detail download ${f.name} must not show raw object name',
+          );
+          expect(
+            find.textContaining(f.expectContains),
+            findsWidgets,
+            reason: 'detail download ${f.name} should show Chinese text',
+          );
+          await tester.pump(const Duration(seconds: 4));
+
+          // Open report dialog from detail menu and submit.
+          await tester.tap(
+            find.descendant(
+              of: dialog,
+              matching: find.bySemanticsLabel('更多操作'),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          await tester.tap(find.text('举报'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.tap(find.text('提交举报'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(
+            find.textContaining('Instance of'),
+            findsNothing,
+            reason: 'report ${f.name} must not show raw object name',
+          );
+          expect(
+            find.textContaining(f.expectContains),
+            findsOneWidget,
+            reason: 'report ${f.name} should show Chinese text',
+          );
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+      },
+    );
+
+    testWidgets(
+      'Finding 2: 使用 appears only after library refresh finishes and immediate press never throws; busy library disables/waits for themes and keyboards',
+      (tester) async {
+        // Theme: slow themeLibraryAction must finish BEFORE button flips to 使用.
+        final core = MarketCore();
+        final themeSyncGate = Completer<void>();
+        final app = _DelayedThemeMarketController(
+          BridgePlatform.macOs,
+          core,
+          themeLibraryHold: themeSyncGate,
+        );
+        tester.view.physicalSize = const Size(1200, 840);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        RustLib.dispose();
+        RustLib.initMock(api: core);
+        addTearDown(RustLib.dispose);
+        addTearDown(app.dispose);
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            key: UniqueKey(),
+            platform: app.info.platform,
+            glass: false,
+            home: ShellFrame(
+              controller: app,
+              child: MarketPage(controller: app),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final card = find.byKey(const ValueKey('market-card-t-01'));
+        await tester.tap(find.descendant(of: card, matching: find.text('下载')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // While themeLibraryAction is still running, button must NOT be 使用 yet.
+        expect(
+          find.descendant(of: card, matching: find.text('使用')),
+          findsNothing,
+          reason: '使用 must not appear while theme library refresh is running',
+        );
+        expect(
+          find.descendant(of: card, matching: find.text('下载中')),
+          findsOneWidget,
+        );
+
+        // Complete library refresh -> 使用 appears and immediate tap succeeds cleanly!
+        themeSyncGate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.descendant(of: card, matching: find.text('使用')),
+          findsOneWidget,
+        );
+        await tester.tap(find.descendant(of: card, matching: find.text('使用')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(tester.takeException(), isNull);
+        expect(
+          find.descendant(of: card, matching: find.text('使用中')),
+          findsOneWidget,
+        );
+
+        // Theme library busy with something else -> button disabled; direct useItem waits.
+        final item2 = core.themeSeeds[1].item;
+        core.seedInstalledTheme(item2.id);
+        await MarketState.of(app).syncLocalState();
+        await tester.pump();
+        app.setBusyThemeForTest(true);
+        await tester.pump();
+        final card2 = find.byKey(const ValueKey('market-card-t-02'));
+        final useBtn2 = tester.widget<AppButton>(
+          find.descendant(
+            of: card2,
+            matching: find.widgetWithText(AppButton, '使用'),
+          ),
+        );
+        expect(useBtn2.onPress, isNull);
+
+        final pendingUse = MarketState.of(app).useItem(item2);
+        await tester.pump();
+        app.setBusyThemeForTest(false);
+        expect(await pendingUse, isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.descendant(of: card2, matching: find.text('使用中')),
+          findsOneWidget,
+        );
+
+        // Keyboard: slow keyboard library refresh keeps 下载中; busy waits cleanly.
+        final kbGate = Completer<void>();
+        core.keyboardLibraryHold = kbGate;
+        await tester.tap(find.byKey(const ValueKey(MarketKindDto.keyboard)));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final kbCard = find.byKey(const ValueKey('market-card-k-01'));
+        await tester.tap(
+          find.descendant(of: kbCard, matching: find.text('下载')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.descendant(of: kbCard, matching: find.text('使用')),
+          findsNothing,
+          reason: '使用 must not appear while keyboard library refresh is running',
+        );
+        kbGate.complete();
+        core.keyboardLibraryHold = null;
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.descendant(of: kbCard, matching: find.text('使用')),
+          findsOneWidget,
+        );
+
+        // Busy controller while pressing keyboard 使用 waits cleanly.
+        final kbOpGate = Completer<void>();
+        unawaited(app.run(() => kbOpGate.future));
+        await tester.pump();
+        final kbUseBtn = tester.widget<AppButton>(
+          find.descendant(
+            of: kbCard,
+            matching: find.widgetWithText(AppButton, '使用'),
+          ),
+        );
+        expect(kbUseBtn.onPress, isNull);
+        final kbItem = core.keyboardSeeds.first.item;
+        final pendingKbUse = MarketState.of(app).useItem(kbItem);
+        await tester.pump();
+        kbOpGate.complete();
+        expect(await pendingKbUse, isTrue);
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
+
+    testWidgets(
+      'Finding 3: closing detail for offline/uncached card keeps card preview alive after retry',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 840);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        // Simulate offline start so t-01 is mounted while uncached.
+        final offlineCore = MarketCore()..offline = true;
+        RustLib.dispose();
+        RustLib.initMock(api: offlineCore);
+        addTearDown(RustLib.dispose);
+        final offlineApp = MarketController(BridgePlatform.macOs, offlineCore);
+        addTearDown(offlineApp.dispose);
+        final state = MarketState.of(offlineApp);
+        state.debugSetState(
+          items: [offlineCore.themeSeeds.first.item],
+          offline: true,
+        );
+
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            key: UniqueKey(),
+            platform: offlineApp.info.platform,
+            glass: false,
+            home: ShellFrame(
+              controller: offlineApp,
+              child: MarketPage(controller: offlineApp),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Card is mounted and offline (no CandidatePanelPreview yet).
+        final card = find.byKey(const ValueKey('market-card-t-01'));
+        expect(card, findsOneWidget);
+        expect(
+          find.descendant(of: card, matching: find.byType(CandidatePanelPreview)),
+          findsNothing,
+        );
+
+        // Open detail for t-01, then close it.
+        await tester.tap(find.byKey(const ValueKey('market-card-open-t-01')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byType(DialogPane), findsOneWidget);
+        await tester.tap(find.text('关闭'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byType(DialogPane), findsNothing);
+
+        // Network returns and user taps 重试 -> card MUST load its preview!
+        offlineCore.offline = false;
+        await state.retry();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(
+          find.descendant(of: card, matching: find.byType(CandidatePanelPreview)),
+          findsWidgets,
+          reason: 'card preview notifier must stay alive after detail closes',
+        );
+      },
+    );
+
+    testWidgets(
+      'Finding 4: PreviewStage.keyboard header and market headers/buttons have no overflow from 320 px across textScale 1.0..2.0 and light/dark toggle stays tappable',
+      (tester) async {
+        final core = MarketCore();
+        final kbItem = core.keyboardSeeds.first.item;
+        final themeItem = core.themeSeeds.first.item;
+
+        for (final width in [320.0, 360.0]) {
+          for (final scale in [1.0, 1.5, 2.0]) {
+            for (final brightness in [Brightness.light, Brightness.dark]) {
+              tester.view.physicalSize = Size(width, 780);
+              tester.view.devicePixelRatio = 1.0;
+              tester.platformDispatcher.textScaleFactorTestValue = scale;
+              addTearDown(tester.view.reset);
+              addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+              RustLib.dispose();
+              RustLib.initMock(api: core);
+              addTearDown(RustLib.dispose);
+              final app = MarketController(BridgePlatform.ios, core);
+              addTearDown(app.dispose);
+
+              await tester.pumpWidget(
+                KeyTaoTheme(
+                  key: UniqueKey(),
+                  platform: app.info.platform,
+                  scheme: brightness == Brightness.dark
+                      ? UiColorSchemeDto.dark
+                      : UiColorSchemeDto.light,
+                  glass: false,
+                  home: ShellFrame(
+                    controller: app,
+                    child: MarketDetailPage(controller: app, item: kbItem),
+                  ),
+                ),
+              );
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 120));
+
+              expect(
+                tester.takeException(),
+                isNull,
+                reason:
+                    'keyboard detail overflowed at ${width}px scale=$scale $brightness',
+              );
+
+              final toggleLabel =
+                  brightness == Brightness.dark ? '预览浅色' : '预览深色';
+              final toggledLabel =
+                  brightness == Brightness.dark ? '预览深色' : '预览浅色';
+              final toggle = find.bySemanticsLabel(toggleLabel);
+              expect(toggle, findsOneWidget);
+              final rect = tester.getRect(toggle);
+              expect(rect.left, greaterThanOrEqualTo(0));
+              expect(rect.right, lessThanOrEqualTo(width));
+              expect(rect.top, greaterThanOrEqualTo(0));
+              expect(rect.bottom, lessThanOrEqualTo(780));
+
+              await tester.tap(toggle);
+              await tester.pump();
+              expect(
+                find.bySemanticsLabel(toggledLabel),
+                findsOneWidget,
+                reason:
+                    'light/dark toggle must stay tappable at ${width}px scale=$scale',
+              );
+              expect(tester.takeException(), isNull);
+            }
+          }
+        }
+
+        // Check MarketPage, Theme detail, Report dialog, Blocked-authors dialog at 320 px, 1.0..2.0.
+        for (final scale in [1.0, 1.5, 2.0]) {
+          final (:app, core: _) = await _pumpMarketApp(
+            tester,
+            platform: BridgePlatform.ios,
+            size: const Size(320, 780),
+            openMarketDirectly: true,
+            textScale: scale,
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'MarketPage overflowed at 320px scale=$scale',
+          );
+
+          // Theme detail page at 320 px
+          await tester.pumpWidget(
+            KeyTaoTheme(
+              key: UniqueKey(),
+              platform: app.info.platform,
+              glass: false,
+              home: ShellFrame(
+                controller: app,
+                child: MarketDetailPage(controller: app, item: themeItem),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'MarketDetailPage theme overflowed at 320px scale=$scale',
+          );
+
+          // Report dialog & Blocked authors dialog at 320 px
+          final ctx = tester.element(find.byType(MarketDetailPage));
+          unawaited(showMarketReportDialog(ctx, app, themeItem));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'Report dialog overflowed at 320px scale=$scale',
+          );
+          await tester.tap(find.text('取消'));
+          await tester.pump(const Duration(milliseconds: 250));
+
+          await MarketState.of(app).blockAuthor('a-yan', name: '砚台');
+          unawaited(showBlockedAuthorsDialog(ctx, app));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'Blocked authors dialog overflowed at 320px scale=$scale',
+          );
+          await tester.tap(find.text('关闭'));
+          await tester.pump(const Duration(milliseconds: 250));
+        }
+      },
+    );
+  });
+}
+
+class _OpaqueFailure {}
+
+class _DelayedThemeMarketController extends MarketController {
+  _DelayedThemeMarketController(
+    super.platform,
+    super.core, {
+    required this.themeLibraryHold,
+  });
+
+  final Completer<void> themeLibraryHold;
+
+  void setBusyThemeForTest(bool busy) {
+    savingTheme = busy;
+    notifyListeners();
+  }
+
+  @override
+  Future<T> themeLibraryAction<T>(
+    Future<T> Function() action, {
+    bool refresh = false,
+    bool libraryChanged = false,
+    bool syncSchemeSettings = true,
+    String? appliedThemeId,
+  }) => super.themeLibraryAction(
+    () async {
+      if (libraryChanged && !refresh && !themeLibraryHold.isCompleted) {
+        await themeLibraryHold.future;
+      }
+      return action();
+    },
+    refresh: refresh,
+    libraryChanged: libraryChanged,
+    syncSchemeSettings: syncSchemeSettings,
+    appliedThemeId: appliedThemeId,
+  );
 }
