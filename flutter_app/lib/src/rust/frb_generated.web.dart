@@ -7,6 +7,7 @@
 // ignore_for_file: argument_type_not_assignable
 
 import 'api/core.dart';
+import 'api/market.dart';
 import 'api/timing.dart';
 import 'api/types.dart';
 
@@ -75,6 +76,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Map<String, int> dco_decode_Map_String_i_32_None(dynamic raw);
+
+  @protected
+  Map<String, InstalledMarketItemDto>
+  dco_decode_Map_String_installed_market_item_dto_None(dynamic raw);
 
   @protected
   Map<String, List<String>> dco_decode_Map_String_list_String_None(dynamic raw);
@@ -178,10 +183,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   InstallProgressDto dco_decode_box_autoadd_install_progress_dto(dynamic raw);
 
   @protected
+  KeyboardImportPreviewDto dco_decode_box_autoadd_keyboard_import_preview_dto(
+    dynamic raw,
+  );
+
+  @protected
   KeyboardSummaryDto dco_decode_box_autoadd_keyboard_summary_dto(dynamic raw);
 
   @protected
   LuaActionDto dco_decode_box_autoadd_lua_action_dto(dynamic raw);
+
+  @protected
+  MarketItemDto dco_decode_box_autoadd_market_item_dto(dynamic raw);
+
+  @protected
+  MarketItemStatusDto dco_decode_box_autoadd_market_item_status_dto(
+    dynamic raw,
+  );
 
   @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
@@ -310,6 +328,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   InstallResultDto dco_decode_install_result_dto(dynamic raw);
 
   @protected
+  InstalledMarketItemDto dco_decode_installed_market_item_dto(dynamic raw);
+
+  @protected
   InstalledPackageDto dco_decode_installed_package_dto(dynamic raw);
 
   @protected
@@ -382,6 +403,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LocalImportGroupDto> dco_decode_list_local_import_group_dto(dynamic raw);
 
   @protected
+  List<MarketItemDto> dco_decode_list_market_item_dto(dynamic raw);
+
+  @protected
   List<PackageKeptBackupDto> dco_decode_list_package_kept_backup_dto(
     dynamic raw,
   );
@@ -399,6 +423,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<(String, int)> dco_decode_list_record_string_i_32(dynamic raw);
+
+  @protected
+  List<(String, InstalledMarketItemDto)>
+  dco_decode_list_record_string_installed_market_item_dto(dynamic raw);
 
   @protected
   List<(String, List<String>)> dco_decode_list_record_string_list_string(
@@ -483,6 +511,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MacosImeStatusDto dco_decode_macos_ime_status_dto(dynamic raw);
 
   @protected
+  MarketAuthorDto dco_decode_market_author_dto(dynamic raw);
+
+  @protected
+  MarketErrorCodeDto dco_decode_market_error_code_dto(dynamic raw);
+
+  @protected
+  MarketErrorDto dco_decode_market_error_dto(dynamic raw);
+
+  @protected
+  MarketInstallResultDto dco_decode_market_install_result_dto(dynamic raw);
+
+  @protected
+  MarketItemDto dco_decode_market_item_dto(dynamic raw);
+
+  @protected
+  MarketItemStatusDto dco_decode_market_item_status_dto(dynamic raw);
+
+  @protected
+  MarketKindDto dco_decode_market_kind_dto(dynamic raw);
+
+  @protected
+  MarketListPageDto dco_decode_market_list_page_dto(dynamic raw);
+
+  @protected
+  MarketLoadedItemDto dco_decode_market_loaded_item_dto(dynamic raw);
+
+  @protected
+  MarketMineResultDto dco_decode_market_mine_result_dto(dynamic raw);
+
+  @protected
+  MarketReportReasonDto dco_decode_market_report_reason_dto(dynamic raw);
+
+  @protected
+  MarketSharePreviewDto dco_decode_market_share_preview_dto(dynamic raw);
+
+  @protected
   MobileKeySoundSettingsDto dco_decode_mobile_key_sound_settings_dto(
     dynamic raw,
   );
@@ -555,12 +619,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  KeyboardImportPreviewDto?
+  dco_decode_opt_box_autoadd_keyboard_import_preview_dto(dynamic raw);
+
+  @protected
   KeyboardSummaryDto? dco_decode_opt_box_autoadd_keyboard_summary_dto(
     dynamic raw,
   );
 
   @protected
   LuaActionDto? dco_decode_opt_box_autoadd_lua_action_dto(dynamic raw);
+
+  @protected
+  MarketItemStatusDto? dco_decode_opt_box_autoadd_market_item_status_dto(
+    dynamic raw,
+  );
 
   @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
@@ -614,6 +687,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   (String, int) dco_decode_record_string_i_32(dynamic raw);
+
+  @protected
+  (String, InstalledMarketItemDto)
+  dco_decode_record_string_installed_market_item_dto(dynamic raw);
 
   @protected
   (String, List<String>) dco_decode_record_string_list_string(dynamic raw);
@@ -792,6 +869,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  Map<String, InstalledMarketItemDto>
+  sse_decode_Map_String_installed_market_item_dto_None(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Map<String, List<String>> sse_decode_Map_String_list_String_None(
     SseDeserializer deserializer,
   );
@@ -917,12 +1000,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  KeyboardImportPreviewDto sse_decode_box_autoadd_keyboard_import_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   KeyboardSummaryDto sse_decode_box_autoadd_keyboard_summary_dto(
     SseDeserializer deserializer,
   );
 
   @protected
   LuaActionDto sse_decode_box_autoadd_lua_action_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketItemDto sse_decode_box_autoadd_market_item_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketItemStatusDto sse_decode_box_autoadd_market_item_status_dto(
     SseDeserializer deserializer,
   );
 
@@ -1085,6 +1183,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   InstallResultDto sse_decode_install_result_dto(SseDeserializer deserializer);
 
   @protected
+  InstalledMarketItemDto sse_decode_installed_market_item_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   InstalledPackageDto sse_decode_installed_package_dto(
     SseDeserializer deserializer,
   );
@@ -1189,6 +1292,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<MarketItemDto> sse_decode_list_market_item_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PackageKeptBackupDto> sse_decode_list_package_kept_backup_dto(
     SseDeserializer deserializer,
   );
@@ -1208,6 +1316,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<(String, int)> sse_decode_list_record_string_i_32(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<(String, InstalledMarketItemDto)>
+  sse_decode_list_record_string_installed_market_item_dto(
     SseDeserializer deserializer,
   );
 
@@ -1318,6 +1432,58 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketAuthorDto sse_decode_market_author_dto(SseDeserializer deserializer);
+
+  @protected
+  MarketErrorCodeDto sse_decode_market_error_code_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketErrorDto sse_decode_market_error_dto(SseDeserializer deserializer);
+
+  @protected
+  MarketInstallResultDto sse_decode_market_install_result_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketItemDto sse_decode_market_item_dto(SseDeserializer deserializer);
+
+  @protected
+  MarketItemStatusDto sse_decode_market_item_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketKindDto sse_decode_market_kind_dto(SseDeserializer deserializer);
+
+  @protected
+  MarketListPageDto sse_decode_market_list_page_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketLoadedItemDto sse_decode_market_loaded_item_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketMineResultDto sse_decode_market_mine_result_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketReportReasonDto sse_decode_market_report_reason_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSharePreviewDto sse_decode_market_share_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MobileKeySoundSettingsDto sse_decode_mobile_key_sound_settings_dto(
     SseDeserializer deserializer,
   );
@@ -1402,12 +1568,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  KeyboardImportPreviewDto?
+  sse_decode_opt_box_autoadd_keyboard_import_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   KeyboardSummaryDto? sse_decode_opt_box_autoadd_keyboard_summary_dto(
     SseDeserializer deserializer,
   );
 
   @protected
   LuaActionDto? sse_decode_opt_box_autoadd_lua_action_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketItemStatusDto? sse_decode_opt_box_autoadd_market_item_status_dto(
     SseDeserializer deserializer,
   );
 
@@ -1473,6 +1650,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   (String, int) sse_decode_record_string_i_32(SseDeserializer deserializer);
+
+  @protected
+  (String, InstalledMarketItemDto)
+  sse_decode_record_string_installed_market_item_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   (String, List<String>) sse_decode_record_string_list_string(
@@ -1708,6 +1891,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_Map_String_installed_market_item_dto_None(
+    Map<String, InstalledMarketItemDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_Map_String_list_String_None(
     Map<String, List<String>> self,
     SseSerializer serializer,
@@ -1869,6 +2058,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_keyboard_import_preview_dto(
+    KeyboardImportPreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_keyboard_summary_dto(
     KeyboardSummaryDto self,
     SseSerializer serializer,
@@ -1877,6 +2072,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_lua_action_dto(
     LuaActionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_market_item_dto(
+    MarketItemDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_market_item_status_dto(
+    MarketItemStatusDto self,
     SseSerializer serializer,
   );
 
@@ -2082,6 +2289,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_installed_market_item_dto(
+    InstalledMarketItemDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_installed_package_dto(
     InstalledPackageDto self,
     SseSerializer serializer,
@@ -2208,6 +2421,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_market_item_dto(
+    List<MarketItemDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_package_kept_backup_dto(
     List<PackageKeptBackupDto> self,
     SseSerializer serializer,
@@ -2234,6 +2453,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_record_string_i_32(
     List<(String, int)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_record_string_installed_market_item_dto(
+    List<(String, InstalledMarketItemDto)> self,
     SseSerializer serializer,
   );
 
@@ -2368,6 +2593,72 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_market_author_dto(
+    MarketAuthorDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_error_code_dto(
+    MarketErrorCodeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_error_dto(
+    MarketErrorDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_install_result_dto(
+    MarketInstallResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_item_dto(MarketItemDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_market_item_status_dto(
+    MarketItemStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_kind_dto(MarketKindDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_market_list_page_dto(
+    MarketListPageDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_loaded_item_dto(
+    MarketLoadedItemDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_mine_result_dto(
+    MarketMineResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_report_reason_dto(
+    MarketReportReasonDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_share_preview_dto(
+    MarketSharePreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_mobile_key_sound_settings_dto(
     MobileKeySoundSettingsDto self,
     SseSerializer serializer,
@@ -2466,6 +2757,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_keyboard_import_preview_dto(
+    KeyboardImportPreviewDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_keyboard_summary_dto(
     KeyboardSummaryDto? self,
     SseSerializer serializer,
@@ -2474,6 +2771,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_lua_action_dto(
     LuaActionDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_market_item_status_dto(
+    MarketItemStatusDto? self,
     SseSerializer serializer,
   );
 
@@ -2552,6 +2855,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_record_string_i_32(
     (String, int) self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_record_string_installed_market_item_dto(
+    (String, InstalledMarketItemDto) self,
     SseSerializer serializer,
   );
 
