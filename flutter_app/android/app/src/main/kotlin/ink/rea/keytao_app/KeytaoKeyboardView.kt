@@ -1615,6 +1615,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     fun restoreNavigationFrom(previous: KeytaoKeyboardView) {
         val wasShowingCandidateStrip = showCandidateStrip
         navigation.restoreFrom(previous.navigation)
+        emojiHistoryLearningAllowed = previous.emojiHistoryLearningAllowed
+        textRecallAllowed = previous.textRecallAllowed
         visibleRecentEmojis = previous.visibleRecentEmojis
         recentEmojis = previous.recentEmojis
         visibleRecentSymbols = previous.visibleRecentSymbols

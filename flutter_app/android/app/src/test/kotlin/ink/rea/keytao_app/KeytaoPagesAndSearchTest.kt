@@ -586,4 +586,43 @@ class KeytaoPagesAndSearchTest {
             helperBody.contains("KeytaoSymbolOpticalCenter.horizontalOffsetPx"),
         )
     }
+
+    @Test
+    fun `learning-off flag is propagated on view creation and preserved across view recreation`() {
+        val noLearning = KeytaoEditorPolicy.resolvePrivacyMode(
+            inputType = android.text.InputType.TYPE_CLASS_TEXT,
+            imeOptions = 0x1000000, // IME_FLAG_NO_PERSONALIZED_LEARNING
+        )
+        assertFalse(noLearning.allowsLearning)
+        val noSuggestions = KeytaoEditorPolicy.resolvePrivacyMode(
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            imeOptions = 0,
+        )
+        assertFalse(noSuggestions.allowsLearning)
+        val password = KeytaoEditorPolicy.resolvePrivacyMode(
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            imeOptions = 0,
+        )
+        assertFalse(password.allowsLearning)
+        for (mode in listOf(noLearning, noSuggestions, password)) {
+            assertEquals(listOf("😀"), KeytaoRecentEntriesPolicy.record(listOf("😀"), "⭐", allowsLearning = mode.allowsLearning))
+            assertEquals(listOf("，"), KeytaoRecentEntriesPolicy.record(listOf("，"), "→", allowsLearning = mode.allowsLearning))
+            assertEquals(emptyList<String>(), KeytaoRecentEntriesPolicy.visible(listOf("😀"), allowsLearning = mode.allowsLearning))
+        }
+
+        val serviceSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        val createInputViewBody = serviceSource.substringAfter("override fun onCreateInputView(): View {")
+            .substringBefore("override fun setInputView(")
+        assertTrue(
+            "onCreateInputView must propagate privacyMode.allowsLearning to the new KeytaoKeyboardView",
+            createInputViewBody.contains("updateEmojiHistoryLearningAllowed(privacyMode.allowsLearning)"),
+        )
+        val viewSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        val restoreBody = viewSource.substringAfter("fun restoreNavigationFrom(")
+            .substringBefore("fun toggleShift(")
+        assertTrue(
+            "restoreNavigationFrom must preserve emojiHistoryLearningAllowed across configuration changes",
+            restoreBody.contains("emojiHistoryLearningAllowed = previous.emojiHistoryLearningAllowed"),
+        )
+    }
 }

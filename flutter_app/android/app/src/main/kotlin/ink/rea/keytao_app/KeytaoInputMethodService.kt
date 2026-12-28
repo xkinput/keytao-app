@@ -395,6 +395,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         applyNavigationBarAppearance(theme)
         view.updateState(currentState)
         view.updateSelectionMode(selectionModeActive)
+        view.updateEmojiHistoryLearningAllowed(privacyMode.allowsLearning)
+        view.updateTextRecallAllowed(privacyMode.allowsTextRecall)
         keyboardHost = host
         keyboardView = view
         applyFullHeightImeWindow(host)
