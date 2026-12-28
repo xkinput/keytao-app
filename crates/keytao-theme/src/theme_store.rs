@@ -906,7 +906,17 @@ pub fn import_theme(
 /// Local `ui` behavior settings remain in the compilation base, never in source.
 pub fn migrate_v2_theme(yaml: &str, id: &str, name: &str) -> Result<ThemeSource, String> {
     let original = yaml_object(yaml)?;
-    let yaml = value_yaml(&original)?;
+    let mut resolve_doc = original.clone();
+    if !resolve_doc["ui"].is_object() {
+        resolve_doc["ui"] = json!({});
+    }
+    if let Some(ui) = resolve_doc["ui"].as_object_mut() {
+        for alias in ["color_scheme", "nightMode", "night_mode"] {
+            ui.remove(alias);
+        }
+        ui.insert("colorScheme".into(), json!("auto"));
+    }
+    let yaml = value_yaml(&resolve_doc)?;
     let mut value = json!({"version": 3, "meta": {"id": id, "name": name, "appearance": "both"}});
     map_legacy_layer(&original, &mut value);
     let compiled = original.get("themeHash").is_some();
@@ -6619,5 +6629,50 @@ pub(crate) mod tests {
             .unwrap();
             assert_within_table(id, "apply fontSize", ThemeControl::FontSize, &origin.value, &applied.value);
         }
+    }
+
+    #[test]
+    fn migrating_edited_system_theme_with_fixed_color_scheme_preserves_both_appearances() {
+        for fixed_scheme in ["dark", "light"] {
+            let dir = TempDir::new();
+            let path = dir.theme();
+            // Simulate a v4.0.0-alpha.2 compiled keytao.system (macOS look) with a manual edit
+            // (font.size: 22.0) and a fixed ui.colorScheme (dark or light).
+            let mac = parse_built_in_theme(MACOS_THEME_ID, built_in_yaml(MACOS_THEME_ID).unwrap());
+            let mut compiled = yaml_object(&compile_theme(&mac, &format!("ui:\n  colorScheme: {fixed_scheme}\n")).unwrap()).unwrap();
+            compiled["themeId"] = json!(OLD_SYSTEM_DEFAULT_THEME_ID);
+            compiled["font"]["size"] = json!(22.0);
+            compiled["light"]["font"]["size"] = json!(22.0);
+            compiled["dark"]["font"]["size"] = json!(22.0);
+            fs::write(&path, value_yaml(&compiled).unwrap()).unwrap();
+
+            assert!(migrate_current_theme_once_for(&path, "macos").unwrap());
+            let migrated = read_current_theme_source(&path).unwrap().unwrap();
+            assert!(migrated.id().starts_with("my.system"), "got {}", migrated.id());
+
+            // Fixed colorScheme setting stays intact in compiled theme.yaml.
+            let base = read_base(&path).unwrap();
+            assert_eq!(base["ui"]["colorScheme"], json!(fixed_scheme));
+
+            // Both light and dark variants keep their own distinct colors (light #F9F9F9, dark #303030)
+            // and the manual edit (font.size = 22.0).
+            let light = resolve_theme_source(&migrated, EffectiveColorScheme::Light);
+            let dark = resolve_theme_source(&migrated, EffectiveColorScheme::Dark);
+            assert_eq!(light.panel.background, crate::parse_color("#F9F9F9").unwrap(), "fixed={fixed_scheme}");
+            assert_eq!(dark.panel.background, crate::parse_color("#303030").unwrap(), "fixed={fixed_scheme}");
+            assert_eq!(light.font.size, 22.0);
+            assert_eq!(dark.font.size, 22.0);
+        }
+
+        // Also test direct migrate_v2_theme (used by retired fallback) with fixed colorScheme: dark.
+        let mac = parse_built_in_theme(MACOS_THEME_ID, built_in_yaml(MACOS_THEME_ID).unwrap());
+        let mut compiled = yaml_object(&compile_theme(&mac, "ui:\n  colorScheme: dark\n").unwrap()).unwrap();
+        compiled["themeId"] = json!("keytao.calm");
+        compiled["font"]["size"] = json!(21.0);
+        let migrated = migrate_v2_theme(&value_yaml(&compiled).unwrap(), "my.calm-2", "素雅").unwrap();
+        let light = resolve_theme_source(&migrated, EffectiveColorScheme::Light);
+        let dark = resolve_theme_source(&migrated, EffectiveColorScheme::Dark);
+        assert_eq!(light.panel.background, crate::parse_color("#F9F9F9").unwrap());
+        assert_eq!(dark.panel.background, crate::parse_color("#303030").unwrap());
     }
 }
