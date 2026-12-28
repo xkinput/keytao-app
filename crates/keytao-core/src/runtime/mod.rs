@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime_log::Level;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
@@ -35,6 +35,7 @@ pub struct ImeRuntimeSession {
     pub(crate) inner: Arc<Mutex<ImeRuntimeSessionInner>>,
     pub(crate) policy: Arc<SessionInputPolicy>,
     pub(crate) context_ascii_mode: Arc<AtomicU8>,
+    pub(crate) voice_available: Arc<AtomicBool>,
     pub(crate) pending: Arc<Mutex<PendingRuntimeInput>>,
     pub(crate) prediction: Arc<prediction::PredictionRuntime>,
 }
@@ -195,6 +196,7 @@ pub(crate) struct WeakRuntimeSession {
     pub(crate) inner: Weak<Mutex<ImeRuntimeSessionInner>>,
     policy: Weak<SessionInputPolicy>,
     context_ascii_mode: Weak<AtomicU8>,
+    voice_available: Weak<AtomicBool>,
     pending: Weak<Mutex<PendingRuntimeInput>>,
     prediction: Weak<prediction::PredictionRuntime>,
 }
@@ -213,6 +215,7 @@ impl WeakRuntimeSession {
             inner: self.inner.upgrade()?,
             policy: self.policy.upgrade()?,
             context_ascii_mode: self.context_ascii_mode.upgrade()?,
+            voice_available: self.voice_available.upgrade()?,
             pending: self.pending.upgrade()?,
             prediction: self.prediction.upgrade()?,
         })
@@ -1220,6 +1223,7 @@ impl ImeRuntime {
                 inner,
                 policy: Arc::new(SessionInputPolicy::new(InputContextPolicy::default())),
                 context_ascii_mode: Arc::new(AtomicU8::new(0)),
+                voice_available: Arc::new(AtomicBool::new(false)),
                 pending: Arc::new(Mutex::new(pending)),
                 prediction: self.0.prediction.clone(),
             };

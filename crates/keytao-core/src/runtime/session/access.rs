@@ -20,7 +20,7 @@ impl ImeRuntimeSession {
         self.close_package_menu();
         self.with_engine_and_mode(|engine, _, mode, _, _| {
             let mut state = action(engine);
-            mode.apply_to_state(&mut state);
+            self.apply_mode_to_state(mode, &mut state);
             state
         })
     }
