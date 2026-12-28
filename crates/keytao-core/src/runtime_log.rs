@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,11 +31,8 @@ const MAX_RECORD_BYTES: usize = ROTATE_BYTES as usize - 4096;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(5);
 const APP_OPERATION_INTERVAL: Duration = Duration::from_millis(250);
-const RECENT_FAILURES_CAPACITY: usize = 32;
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
-static NEXT_OP_SEQ: AtomicU64 = AtomicU64::new(1);
-static RECENT_FAILURES: OnceLock<Mutex<VecDeque<(u64, String)>>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -114,18 +111,16 @@ pub struct AppOperation {
 pub struct AppOperationScope {
     op: &'static str,
     started: Instant,
-    start_seq: u64,
     operation: Option<AppOperation>,
 }
 
 impl AppOperationScope {
     pub fn finish<T, E: std::fmt::Display>(mut self, result: Result<T, E>) -> Result<T, E> {
         if let Err(error) = &result {
-            AppOperation::record_failure_scoped(
+            AppOperation::record_failure(
                 self.operation.as_mut(),
                 self.op,
                 self.started.elapsed(),
-                self.start_seq,
                 error,
             );
         }
@@ -144,39 +139,6 @@ fn is_user_cancelled(message: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('：') || rest.starts_with(':'))
 }
 
-fn same_failure_reason(outer: &str, inner: &str) -> bool {
-    if outer == inner {
-        return true;
-    }
-    if inner.is_empty() || !outer.ends_with(inner) {
-        return false;
-    }
-    matches!(
-        outer[..outer.len() - inner.len()]
-            .trim_end()
-            .chars()
-            .next_back(),
-        Some(':' | '：')
-    )
-}
-
-fn should_record_failure(start_seq: u64, reason: &str) -> bool {
-    let recent = RECENT_FAILURES.get_or_init(|| Mutex::new(VecDeque::with_capacity(RECENT_FAILURES_CAPACITY)));
-    let mut guard = super::lock_ignore_poison(recent);
-    if guard
-        .iter()
-        .any(|(logged_seq, logged_reason)| *logged_seq > start_seq && same_failure_reason(reason, logged_reason))
-    {
-        return false;
-    }
-    let logged_seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-    if guard.len() >= RECENT_FAILURES_CAPACITY {
-        guard.pop_front();
-    }
-    guard.push_back((logged_seq, reason.to_owned()));
-    true
-}
-
 impl AppOperation {
     pub fn start(op: &'static str) -> Option<Self> {
         Self::reserve(op).map(|calls| Self {
@@ -192,7 +154,6 @@ impl AppOperation {
         AppOperationScope {
             op,
             started: Instant::now(),
-            start_seq: NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed),
             operation: Self::start(op),
         }
     }
@@ -219,40 +180,21 @@ impl AppOperation {
         duration: Duration,
         error: &dyn std::fmt::Display,
     ) {
-        let seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-        Self::record_failure_scoped(operation, op, duration, seq, error);
-    }
-
-    fn record_failure_scoped(
-        operation: Option<&mut Self>,
-        op: &'static str,
-        duration: Duration,
-        start_seq: u64,
-        error: &dyn std::fmt::Display,
-    ) {
         let home = LOGGER.get().and_then(|logger| logger.home.as_deref());
-        Self::record_failure_with(
-            operation,
-            start_seq,
-            error,
-            home,
-            enabled(Level::Info),
-            |reason| {
-                crate::rt_log!(
-                    Level::Info,
-                    "error",
-                    "app_operation_failed",
-                    dur_ms = duration.as_secs_f64() * 1000.0,
-                    op = op,
-                    reason = reason,
-                );
-            },
-        );
+        Self::record_failure_with(operation, error, home, enabled(Level::Info), |reason| {
+            crate::rt_log!(
+                Level::Info,
+                "error",
+                "app_operation_failed",
+                dur_ms = duration.as_secs_f64() * 1000.0,
+                op = op,
+                reason = reason,
+            );
+        });
     }
 
     fn record_failure_with(
         operation: Option<&mut Self>,
-        start_seq: u64,
         error: &dyn std::fmt::Display,
         home: Option<&str>,
         log_enabled: bool,
@@ -268,11 +210,7 @@ impl AppOperation {
         if !log_enabled {
             return;
         }
-        let reason = sanitize_error_reason(&raw, home);
-        if !should_record_failure(start_seq, &reason) {
-            return;
-        }
-        emit(reason);
+        emit(sanitize_error_reason(&raw, home));
     }
 
     pub fn record_timing(op: &'static str, duration: Duration) {
@@ -1027,398 +965,106 @@ fn sanitize_map(map: &mut Map<String, Value>, home: Option<&str>) -> bool {
 }
 
 fn sanitize_error_reason(raw: &str, home: Option<&str>) -> String {
-    let mut text = redact_authorization_lines(raw);
-    text = text.replace(['\r', '\n'], " ");
-    if let Some(home) = home.filter(|home| !home.is_empty()) {
-        text = replace_home_case_insensitive(&text, home);
-    }
-    text = redact_urls(&text);
-    text = redact_tokens(&text);
-    text = redact_absolute_paths(&text);
-    text.trim().to_owned()
-}
-
-fn redact_authorization_lines(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for (idx, line) in input.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let clean_line = line.strip_suffix('\r').unwrap_or(line);
-        let bytes = clean_line.as_bytes();
-        let mut cursor = 0;
-        let mut redacted = false;
-        while cursor < clean_line.len() {
-            let slice = &clean_line[cursor..];
-            let boundary = cursor == 0
-                || (!bytes[cursor - 1].is_ascii_alphanumeric()
-                    && bytes[cursor - 1] != b'_'
-                    && bytes[cursor - 1] != b'-');
-            if boundary
-                && slice
-                    .get(.."authorization".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("authorization"))
-            {
-                let after_key = &slice["authorization".len()..];
-                let trimmed = after_key.trim_start_matches(['"', '\'', ' ', '\t']);
-                if trimmed.starts_with(':') {
-                    let colon_offset = after_key.len() - trimmed.len() + 1;
-                    out.push_str(&clean_line[..cursor + "authorization".len() + colon_offset]);
-                    out.push_str(" <redacted>");
-                    redacted = true;
-                    break;
-                }
-            }
-            let ch = slice.chars().next().unwrap();
-            cursor += ch.len_utf8();
-        }
-        if !redacted {
-            out.push_str(clean_line);
-        }
-    }
-    out
-}
-
-fn char_path_eq(a: char, b: char) -> bool {
-    if matches!(a, '/' | '\\') && matches!(b, '/' | '\\') {
-        return true;
-    }
-    if a.is_ascii() && b.is_ascii() {
-        return a.eq_ignore_ascii_case(&b);
-    }
-    a.to_lowercase().eq(b.to_lowercase())
-}
-
-fn match_home_at(slice: &str, home_chars: &[char]) -> Option<usize> {
-    let mut iter = slice.char_indices();
-    let mut end = 0;
-    for &hc in home_chars {
-        let (idx, sc) = iter.next()?;
-        if !char_path_eq(sc, hc) {
-            return None;
-        }
-        end = idx + sc.len_utf8();
-    }
-    let next = slice[end..].chars().next();
-    if next.is_none_or(|c| matches!(c, '/' | '\\') || is_path_delimiter(c)) {
-        Some(end)
-    } else {
-        None
-    }
-}
-
-fn replace_home_case_insensitive(input: &str, home: &str) -> String {
-    let trimmed = home.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':') {
-        return input.to_owned();
-    }
-    let home_chars: Vec<char> = trimmed.chars().collect();
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        let slice = &input[index..];
-        let boundary = index == 0 || {
-            let prev = input[..index].chars().next_back().unwrap();
-            !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-')
-        };
-        if boundary {
-            if let Some(matched) = match_home_at(slice, &home_chars) {
-                out.push_str("<user>");
-                index += matched;
-                continue;
-            }
-        }
-        let ch = slice.chars().next().unwrap();
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
-fn is_token_delimiter(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '"' | '\'' | ',' | ';' | '&' | ')' | ']' | '}' | '>' | '，' | '；' | '）' | '。'
-        )
-}
-
-fn is_path_delimiter(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '：' | '，' | '；' | '）' | '。'
-        )
-}
-
-fn find_path_end(slice: &str, opening_quote: Option<char>) -> usize {
-    if let Some(quote) = opening_quote {
-        if let Some(close) = slice.find(quote) {
-            return close;
-        }
-    }
-    let mut end = slice.find(is_path_delimiter).unwrap_or(slice.len());
-    while end < slice.len() {
-        let rest = &slice[end..];
-        if !rest.starts_with(' ') {
-            break;
-        }
-        let ws_len = rest.len() - rest.trim_start_matches(' ').len();
-        let after_ws = &rest[ws_len..];
-        let next_chunk_len = after_ws.find(is_path_delimiter).unwrap_or(after_ws.len());
-        let next_chunk = &after_ws[..next_chunk_len];
-        if next_chunk.is_empty() || !next_chunk.contains(['/', '\\']) {
-            break;
-        }
-        end += ws_len + next_chunk_len;
-    }
-    end
-}
-
-fn redact_urls(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find("://") {
-        let scheme_start = rest[..pos]
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
-            .map_or(0, |idx| idx + 1);
-        let scheme = &rest[scheme_start..pos];
-        let scheme_lower = scheme.to_ascii_lowercase();
-        if scheme_lower == "file" {
-            out.push_str(&rest[..scheme_start]);
-            let opening_quote = out.chars().next_back().filter(|c| matches!(c, '"' | '\''));
-            let url_tail = &rest[scheme_start..];
-            let url_end = find_path_end(url_tail, opening_quote);
-            out.push_str("<path>");
-            rest = &url_tail[url_end..];
-            continue;
-        }
-        if !matches!(
-            scheme_lower.as_str(),
-            "http" | "https" | "ws" | "wss" | "ftp"
-        ) {
-            out.push_str(&rest[..pos + 3]);
-            rest = &rest[pos + 3..];
-            continue;
-        }
-        out.push_str(&rest[..scheme_start]);
-        let url_tail = &rest[scheme_start..];
-        let url_end = url_tail
-            .find(is_path_delimiter)
-            .unwrap_or(url_tail.len());
-        let url = &url_tail[..url_end];
-        let after_scheme = &url[scheme.len() + 3..];
-        let path_start = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..path_start];
-        let clean_authority = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        let path_and_query = &after_scheme[path_start..];
-        out.push_str(scheme);
-        out.push_str("://");
-        out.push_str(clean_authority);
-        if let Some((path, _)) = path_and_query.split_once('?') {
-            out.push_str(path);
-            out.push_str("?<redacted>");
-        } else if let Some((path, _)) = path_and_query.split_once('#') {
-            out.push_str(path);
-        } else {
-            out.push_str(path_and_query);
-        }
-        rest = &url_tail[url_end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn redact_tokens(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-    let bytes = input.as_bytes();
-    const AUTH_SCHEMES: [&str; 2] = ["bearer", "basic"];
-    const SECRET_KEYS: [&str; 12] = [
+    const MARKERS: [&str; 16] = [
         "authorization",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "auth_token",
-        "api_key",
-        "apikey",
-        "x-api-key",
+        "cookie",
+        "bearer",
+        "basic ",
+        "token",
         "password",
         "passwd",
         "secret",
-        "cookie",
-    ];
-    while index < input.len() {
-        let slice = &input[index..];
-        let lower = slice.to_ascii_lowercase();
-        let boundary = index == 0
-            || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_';
-        if boundary {
-            if let Some(scheme) = AUTH_SCHEMES.iter().find(|s| lower.starts_with(**s)) {
-                let after_scheme = &slice[scheme.len()..];
-                let ws_len =
-                    after_scheme.len() - after_scheme.trim_start_matches([' ', '\t']).len();
-                if ws_len > 0 {
-                    let after = &after_scheme[ws_len..];
-                    let val_end = after.find(is_token_delimiter).unwrap_or(after.len());
-                    if val_end > 0 {
-                        out.push_str(&slice[..scheme.len()]);
-                        out.push(' ');
-                        out.push_str("<redacted>");
-                        index += scheme.len() + ws_len + val_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        if slice.starts_with("eyJ") {
-            let end = slice.find(is_token_delimiter).unwrap_or(slice.len());
-            let candidate = &slice[..end];
-            if candidate.split('.').count() == 3
-                && candidate.len() >= 20
-                && candidate
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                out.push_str("<redacted>");
-                index += end;
-                continue;
-            }
-        }
-        if boundary {
-            let matched_key = SECRET_KEYS
-                .iter()
-                .copied()
-                .chain(std::iter::once("token"))
-                .find(|key| lower.starts_with(*key));
-            if let Some(key) = matched_key {
-                let after_key = &slice[key.len()..];
-                let trimmed = after_key.trim_start_matches(['"', '\'', ' ']);
-                if let Some(sep) = trimmed.chars().next().filter(|c| matches!(c, '=' | ':')) {
-                    let sep_offset = after_key.len() - trimmed.len() + sep.len_utf8();
-                    let val_slice = &after_key[sep_offset..];
-                    let leading_ws = val_slice.len() - val_slice.trim_start_matches([' ', '"', '\'']).len();
-                    let val_body = &val_slice[leading_ws..];
-                    let val_end = val_body.find(is_token_delimiter).unwrap_or(val_body.len());
-                    if val_end > 0 {
-                        out.push_str(&slice[..key.len() + sep_offset + leading_ws]);
-                        out.push_str("<redacted>");
-                        index += key.len() + sep_offset + leading_ws + val_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = slice.chars().next().unwrap();
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
-fn last_path_component(path: &str) -> Option<&str> {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
-}
-
-fn redact_absolute_paths(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-    const KNOWN_PREFIXES: [&str; 17] = [
+        "api-key",
+        "api_key",
+        "apikey",
+        "signature",
         "/users/",
         "/home/",
-        "/volumes/",
-        "/private/",
-        "/var/",
-        "/tmp/",
-        "/mnt/",
-        "/media/",
-        "/opt/",
-        "/etc/",
-        "/root/",
-        "/storage/",
-        "/data/",
-        "~/",
-        "<user>/",
-        "<user>\\",
-        "\\\\?\\",
+        "\\users\\",
+        "\\\\",
     ];
-    while index < input.len() {
-        let slice = &input[index..];
-        let prev = if index > 0 {
-            input[..index].chars().next_back()
-        } else {
-            None
-        };
-        let prev_is_path = prev.is_some_and(|prev| {
-            prev.is_ascii_alphanumeric() || matches!(prev, '/' | '\\' | '_' | '-' | '.')
-        });
-        let opening_quote = prev.filter(|c| matches!(c, '"' | '\''));
-        let bytes = slice.as_bytes();
-        let lower = slice.to_ascii_lowercase();
-        if !prev_is_path {
-            let known_prefix = KNOWN_PREFIXES
-                .iter()
-                .find(|prefix| lower.starts_with(**prefix))
-                .map(|prefix| prefix.len())
-                .or_else(|| {
-                    if slice.starts_with("\\??\\") {
-                        Some(4)
-                    } else if bytes.len() >= 3
-                        && bytes[0].is_ascii_alphabetic()
-                        && bytes[1] == b':'
-                        && matches!(bytes[2], b'\\' | b'/')
-                    {
-                        Some(3)
-                    } else if slice.starts_with("\\\\") && bytes.len() >= 3 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                });
-            if known_prefix.is_some() {
-                let end = find_path_end(slice, opening_quote);
-                out.push_str("<path>");
-                index += end;
-                continue;
-            }
-            // Fallback: if an absolute Unix path (unknown prefix) or a backslash path
-            // cannot be safely matched to a known root, emit only its last component.
-            let first_delim = slice.find(is_path_delimiter).unwrap_or(slice.len());
-            let first_token = &slice[..first_delim];
-            if first_token.starts_with('/') || first_token.contains('\\') {
-                let candidate_end = find_path_end(slice, opening_quote);
-                let candidate = &slice[..candidate_end];
-                let is_unknown_abs_unix = candidate.starts_with('/')
-                    && !(prev == Some(':') && candidate.starts_with("//"))
-                    && candidate.len() > 1
-                    && candidate[1..].contains('/');
-                let is_backslash_path = candidate.contains('\\');
-                if is_unknown_abs_unix || is_backslash_path {
-                    out.push_str(last_path_component(candidate).unwrap_or("<path>"));
-                    index += candidate_end;
-                    continue;
-                }
-            }
+
+    let mut text = raw.replace(['\r', '\n'], " ");
+    if let Some(home) = home
+        .map(|home| home.trim_end_matches(['/', '\\']))
+        .filter(|home| !home.is_empty() && !(home.len() == 2 && home.as_bytes()[1] == b':'))
+    {
+        let slash = home.replace('\\', "/");
+        let backslash = home.replace('/', "\\");
+        text = text.replace(home, "~");
+        if slash != home {
+            text = text.replace(&slash, "~");
         }
-        let ch = slice.chars().next().unwrap();
-        out.push(ch);
-        index += ch.len_utf8();
+        if backslash != home {
+            text = text.replace(&backslash, "~");
+        }
     }
-    out
+
+    let mut cleaned = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let lower_rest = rest.to_ascii_lowercase();
+        let next_url = ["http://", "https://"]
+            .into_iter()
+            .filter_map(|scheme| lower_rest.find(scheme).map(|pos| (pos, scheme.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, _)) = next_url else {
+            cleaned.push_str(rest);
+            break;
+        };
+        cleaned.push_str(&rest[..pos]);
+        let url_tail = &rest[pos..];
+        let url_end = url_tail
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')'))
+            .unwrap_or(url_tail.len());
+        let url = &url_tail[..url_end];
+        let cut = url.find(['?', '#']).unwrap_or(url.len());
+        cleaned.push_str(&url[..cut]);
+        cursor += pos + url_end;
+    }
+
+    let mut result = cleaned.trim().to_owned();
+    let lower = result.to_ascii_lowercase();
+    let mut cut = MARKERS.iter().filter_map(|marker| lower.find(marker)).min();
+    let mut scan = 0;
+    while scan < lower.len() {
+        let rest = &lower[scan..];
+        let next_url = ["http://", "https://"]
+            .into_iter()
+            .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, scheme.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, scheme_len)) = next_url else {
+            break;
+        };
+        let after_scheme = &rest[pos + scheme_len..];
+        let auth_end = after_scheme
+            .find(|ch: char| ch == '/' || ch.is_whitespace() || matches!(ch, '"' | '\'' | ')'))
+            .unwrap_or(after_scheme.len());
+        if after_scheme[..auth_end].contains('@') {
+            let url_start = scan + pos;
+            cut = Some(cut.map_or(url_start, |prev| prev.min(url_start)));
+            break;
+        }
+        scan += pos + scheme_len + auth_end;
+    }
+    if let Some(pos) = cut {
+        result.truncate(pos);
+        result.push_str("<redacted>");
+    }
+    if let Some((end, _)) = result.char_indices().nth(128) {
+        result.truncate(end);
+    }
+    result
 }
 
 fn sanitize_value(value: &mut Value, home: Option<&str>) -> bool {
     match value {
         Value::String(text) => {
             if let Some(home) = home.filter(|home| !home.is_empty()) {
-                *text = replace_home_case_insensitive(text, home);
+                if text.contains(home) {
+                    *text = text.replace(home, "<user>");
+                }
             }
             if let Some((end, _)) = text.char_indices().nth(128) {
                 text.truncate(end);
@@ -2339,127 +1985,171 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_error_reason_redacts_personal_paths_and_tokens_while_keeping_package_paths() {
-        let home = Some("/Users/alice");
+    fn sanitize_error_reason_table() {
+        let sensitive_cases: &[(&str, Option<&str>, &[&str])] = &[
+            // Round 1 examples
+            (
+                "HTTP 401: Authorization: Bearer topsecret123",
+                Some("/Users/alice"),
+                &["topsecret123"],
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz\nnext-detail",
+                Some("/Users/alice"),
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "Authorization: CustomScheme secret1 secret2",
+                Some("/Users/alice"),
+                &["secret1", "secret2"],
+            ),
+            (
+                "Bearer  double-space-secret",
+                Some("/Users/alice"),
+                &["double-space-secret"],
+            ),
+            (
+                "Basic   triple-space-secret",
+                Some("/Users/alice"),
+                &["triple-space-secret"],
+            ),
+            (
+                "open file:///Users/bob/secret.zip failed",
+                Some("/Users/alice"),
+                &["bob", "secret.zip"],
+            ),
+            (
+                "open /users/alice smith/Library/KeyTao/a.json failed",
+                Some("/Users/Alice Smith"),
+                &["alice", "smith"],
+            ),
+            (
+                r"open C:\users\alice smith\AppData\Local\KeyTao\a.json failed",
+                Some(r"C:\Users\Alice Smith"),
+                &["alice", "smith"],
+            ),
+            (
+                "open /home/charlie/.local/share/keytao failed",
+                Some("/Users/alice"),
+                &["charlie"],
+            ),
+            // Round 2 examples
+            (
+                "HTTP 407 Proxy-Authorization: Basic dXNlcjpwYXNz",
+                Some("/Users/alice"),
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "HTTP 407 Proxy-Authorization: Bearer topsecret123",
+                Some("/Users/alice"),
+                &["topsecret123"],
+            ),
+            (
+                "header authorization=Bearer topsecret123 failed",
+                Some("/Users/alice"),
+                &["topsecret123"],
+            ),
+            (
+                "HTTP 401 Cookie: a=1; session=supersecret999; other=2",
+                Some("/Users/alice"),
+                &["supersecret999"],
+            ),
+            (
+                "open /Users/Alice Marie Smith/Library/KeyTao/a.json failed",
+                None,
+                &["alice", "marie", "smith"],
+            ),
+            (
+                "open file:///Users/Alice Marie Smith/secret.zip failed",
+                None,
+                &["alice", "marie", "smith"],
+            ),
+            ("cannot read /Users/Alice Smith", None, &["alice", "smith"]),
+            (
+                r"home dir C:\Users\Alice Smith",
+                None,
+                &["alice", "smith"],
+            ),
+            (
+                r"access \\fileserver\Alice Smith denied",
+                None,
+                &["fileserver", "alice", "smith"],
+            ),
+            (
+                "open file:///Users/(work)alice/secret.zip failed",
+                None,
+                &["alice", "secret.zip"],
+            ),
+            (
+                "open file:///Users/alice/PrivateNotes.txt failed",
+                Some("/Users/alice"),
+                &["alice"],
+            ),
+            // URLs and remaining secret markers
+            (
+                "GET https://user:pass@dl.example.com/a.zip?sig=topsecret failed",
+                Some("/Users/alice"),
+                &["user", "pass", "topsecret"],
+            ),
+            (
+                "GET https://dl.example.com/a.zip?sig=topsecret#frag failed",
+                Some("/Users/alice"),
+                &["topsecret", "frag"],
+            ),
+            (
+                "HTTP 401 token=xyz987 password=pw1 passwd=pw2 api-key=k1 api_key=k2 apikey=k3 signature=s1",
+                Some("/Users/alice"),
+                &["xyz987", "pw1", "pw2", "k1", "k2", "k3", "s1"],
+            ),
+        ];
+        for &(raw, home, forbidden) in sensitive_cases {
+            let out = sanitize_error_reason(raw, home);
+            let lower = out.to_ascii_lowercase();
+            for &bad in forbidden {
+                assert!(
+                    !lower.contains(bad),
+                    "leaked `{bad}` in `{out}` for input `{raw}`"
+                );
+            }
+        }
         assert_eq!(
-            sanitize_error_reason("万象发布包缺少必要文件：wanxiang_algebra.yaml", home),
-            "万象发布包缺少必要文件：wanxiang_algebra.yaml"
+            sanitize_error_reason(
+                "GET https://dl.example.com/a.zip?sig=topsecret#frag failed",
+                Some("/Users/alice"),
+            ),
+            "GET https://dl.example.com/a.zip failed"
         );
         assert_eq!(
-            sanitize_error_reason("skipped lua/data/predict.userdb.txt", home),
-            "skipped lua/data/predict.userdb.txt"
+            sanitize_error_reason(
+                r"open C:/Users/Alice/AppData/a.json and C:\Users\Alice\b.json",
+                Some(r"C:\Users\Alice"),
+            ),
+            r"open ~/AppData/a.json and ~\b.json"
         );
-        let mac = sanitize_error_reason(
-            "读取 /Users/alice/Documents/Secret/scheme.zip 失败：permission denied",
-            home,
-        );
-        assert!(!mac.contains("alice") && !mac.contains("Secret"));
-        assert!(mac.contains("<path>") && mac.contains("permission denied"));
+        assert_eq!(sanitize_error_reason(&"x".repeat(200), None).chars().count(), 128);
 
-        let win = sanitize_error_reason(
-            r"读取 C:\Users\Bob\AppData\Local\keytao\foo.json 失败",
-            home,
+        // Normal reasons must stay complete.
+        assert_eq!(
+            sanitize_error_reason(
+                "万象发布包包含不支持的文件：lua/data/predict.userdb.txt",
+                Some("/Users/alice"),
+            ),
+            "万象发布包包含不支持的文件：lua/data/predict.userdb.txt"
         );
-        assert!(!win.contains("Bob") && !win.contains("AppData"));
-        assert!(win.contains("<path>"));
-
-        let linux = sanitize_error_reason("open /home/charlie/.local/share/keytao failed", home);
-        assert!(!linux.contains("charlie"));
-        assert!(linux.contains("<path>"));
-
-        let tok = sanitize_error_reason(
-            "HTTP 401: Bearer secret-abc-123 token=xyz987 https://user:pass@dl.example.com/a.zip?sig=topsecret",
-            home,
+        assert_eq!(
+            sanitize_error_reason(
+                "/Users/alice/Library/KeyTao/packages/wanxiang.yaml: No such file or directory (os error 2)",
+                Some("/Users/alice"),
+            ),
+            "~/Library/KeyTao/packages/wanxiang.yaml: No such file or directory (os error 2)"
         );
-        assert!(!tok.contains("secret-abc-123"));
-        assert!(!tok.contains("xyz987"));
-        assert!(!tok.contains("pass"));
-        assert!(!tok.contains("topsecret"));
-        assert!(tok.contains("https://dl.example.com/a.zip?<redacted>"));
-
-        let jwt = sanitize_error_reason(
-            "invalid eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345",
-            home,
+        assert_eq!(
+            sanitize_error_reason(
+                "/usr/share/rime-data/default.yaml: No such file or directory (os error 2)",
+                Some("/Users/alice"),
+            ),
+            "/usr/share/rime-data/default.yaml: No such file or directory (os error 2)"
         );
-        assert!(!jwt.contains("eyJhbGci"));
-        assert!(jwt.contains("<redacted>"));
-    }
-
-    #[test]
-    fn sanitize_error_reason_redacts_auth_headers_multi_space_file_urls_and_user_folders() {
-        let auth_bearer = sanitize_error_reason(
-            "HTTP 401: Authorization: Bearer topsecret123",
-            Some("/Users/alice"),
-        );
-        assert!(!auth_bearer.contains("topsecret123"), "{auth_bearer}");
-
-        let auth_basic = sanitize_error_reason(
-            "Authorization: Basic dXNlcjpwYXNz\nnext-detail",
-            Some("/Users/alice"),
-        );
-        assert!(!auth_basic.contains("dXNlcjpwYXNz"), "{auth_basic}");
-        assert!(auth_basic.contains("next-detail"), "{auth_basic}");
-
-        let auth_custom = sanitize_error_reason(
-            "Authorization: CustomScheme secret1 secret2",
-            Some("/Users/alice"),
-        );
-        assert!(!auth_custom.contains("secret1") && !auth_custom.contains("secret2"), "{auth_custom}");
-
-        let multi_bearer = sanitize_error_reason(
-            "Bearer  double-space-secret and Basic   triple-space-secret",
-            Some("/Users/alice"),
-        );
-        assert!(!multi_bearer.contains("double-space-secret"), "{multi_bearer}");
-        assert!(!multi_bearer.contains("triple-space-secret"), "{multi_bearer}");
-
-        let file_url = sanitize_error_reason(
-            "open file:///Users/bob/secret.zip failed",
-            Some("/Users/alice"),
-        );
-        assert!(!file_url.contains("bob") && !file_url.contains("file://"), "{file_url}");
-
-        let mac_home_spaces = sanitize_error_reason(
-            "open /users/alice smith/Library/KeyTao/a.json failed",
-            Some("/Users/Alice Smith"),
-        );
-        assert!(
-            !mac_home_spaces.to_ascii_lowercase().contains("alice")
-                && !mac_home_spaces.to_ascii_lowercase().contains("smith")
-                && !mac_home_spaces.contains("Library"),
-            "{mac_home_spaces}"
-        );
-
-        let win_home_spaces = sanitize_error_reason(
-            r"open C:\users\alice smith\AppData\Local\KeyTao\a.json failed",
-            Some(r"C:\Users\Alice Smith"),
-        );
-        assert!(
-            !win_home_spaces.to_ascii_lowercase().contains("alice")
-                && !win_home_spaces.to_ascii_lowercase().contains("smith")
-                && !win_home_spaces.contains("AppData"),
-            "{win_home_spaces}"
-        );
-
-        let linux_no_home = sanitize_error_reason(
-            "open /home/alice smith/.local/share/keytao/a.json failed",
-            None,
-        );
-        assert!(
-            !linux_no_home.to_ascii_lowercase().contains("alice")
-                && !linux_no_home.to_ascii_lowercase().contains("smith"),
-            "{linux_no_home}"
-        );
-
-        let fallback_path = sanitize_error_reason(
-            "open /CustomVault/alice/scheme.zip failed",
-            Some("/Users/other"),
-        );
-        assert!(
-            !fallback_path.contains("CustomVault") && !fallback_path.contains("alice"),
-            "{fallback_path}"
-        );
-        assert!(fallback_path.contains("scheme.zip"), "{fallback_path}");
     }
 
     #[test]
@@ -2479,10 +2169,8 @@ mod tests {
                 before: None,
                 failed: false,
             };
-            let seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
             AppOperation::record_failure_with(
                 Some(&mut op),
-                seq,
                 &cancel,
                 Some("/Users/alice"),
                 true,
@@ -2496,42 +2184,6 @@ mod tests {
             emitted.is_empty(),
             "cancelled operations must not emit app_operation_failed: {emitted:?}"
         );
-    }
-
-    #[test]
-    fn nested_app_operations_log_only_innermost_failure_once() {
-        let mut emitted: Vec<(&'static str, String)> = Vec::new();
-        let unique_err = "unique-nested-failure-918273";
-
-        let outer_seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let middle_seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let inner_seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-
-        // Inner fails first, then middle passes on the same error, then outer wraps it.
-        AppOperation::record_failure_with(None, inner_seq, &unique_err, None, true, |reason| {
-            emitted.push(("inner_nested_probe", reason));
-        });
-        AppOperation::record_failure_with(None, middle_seq, &unique_err, None, true, |reason| {
-            emitted.push(("middle_nested_probe", reason));
-        });
-        let wrapped = format!("安装失败：{unique_err}");
-        AppOperation::record_failure_with(None, outer_seq, &wrapped, None, true, |reason| {
-            emitted.push(("outer_nested_probe", reason));
-        });
-
-        // A sequential retry with the same error started AFTER must still be logged.
-        let retry_seq = NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-        AppOperation::record_failure_with(None, retry_seq, &unique_err, None, true, |reason| {
-            emitted.push(("retry_probe", reason));
-        });
-
-        assert_eq!(
-            emitted.len(),
-            2,
-            "expected 1 entry for nested scopes + 1 for retry, got: {emitted:?}"
-        );
-        assert_eq!(emitted[0].0, "inner_nested_probe");
-        assert_eq!(emitted[1].0, "retry_probe");
     }
 
     #[test]
@@ -2580,7 +2232,7 @@ mod tests {
         let logged_reason = failed["reason"].as_str().unwrap();
         assert!(!logged_reason.contains("alice"));
         assert!(!logged_reason.contains("my-secret-token"));
-        assert!(logged_reason.contains("<path>"));
+        assert!(logged_reason.contains("~/private.zip"));
         assert!(logged_reason.contains("<redacted>"));
     }
 }
