@@ -42,6 +42,21 @@ impl SurroundingText {
         self.done();
     }
 
+    /// Apply a surrounding-text snapshot whose offsets count Unicode scalar
+    /// values rather than UTF-8 bytes (used by IBus `SetSurroundingText`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_char_offsets(&mut self, text: String, cursor_chars: u32, anchor_chars: u32) {
+        self.current = None;
+        self.pending = None;
+        self.has_selection = cursor_chars != anchor_chars;
+        self.pending_selection = false;
+        if cursor_chars != anchor_chars {
+            return;
+        }
+        self.current = char_offset_to_byte(&text, cursor_chars as usize)
+            .map(|cursor| Snapshot { text, cursor });
+    }
+
     /// Focus changes and our own edits invalidate both buffers. Never guess
     /// the cursor after an edit, or replay a late snapshot optimistically.
     pub fn invalidate(&mut self) {
@@ -54,7 +69,7 @@ impl SurroundingText {
     /// Verify that the authoritative surrounding text immediately before the
     /// cursor ends with `expected`. Returns `Some(false)` when there is an
     /// active non-empty selection or the text differs, and `None` when the
-    /// host has not provided a snapshot.
+    /// host has not provided a valid collapsed snapshot.
     pub fn matches_before_cursor(&self, expected: &str) -> Option<bool> {
         if self.has_selection {
             return Some(false);
@@ -63,8 +78,9 @@ impl SurroundingText {
         Some(snapshot.text[..snapshot.cursor].ends_with(expected))
     }
 
-    /// True when the host's surrounding text proves this correction's target is
-    /// no longer immediately before a collapsed caret.
+    /// True when this candidate is an inline replacement whose target text is
+    /// not affirmatively proven (`Some(true)`) to sit immediately before a
+    /// collapsed caret. Unknown (`None`) counts as stale/disallowed.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn is_stale_replacement(
         &self,
@@ -77,18 +93,20 @@ impl SurroundingText {
         else {
             return false;
         };
-        self.matches_before_cursor(expected) == Some(false)
+        self.matches_before_cursor(expected) != Some(true)
     }
 
     /// Re-check right before deleting surrounding text to accept a correction.
-    /// Returns false when `replace_original` is missing or the surrounding text
-    /// before the caret differs (or has an active selection).
+    /// Returns true ONLY when `replace_original` is non-empty and the host's
+    /// surrounding text immediately before a collapsed caret affirmatively ends
+    /// with it (`Some(true)`). Missing, invalid, selected, or dropped snapshots
+    /// return false.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn allows_inline_replacement(&self, replace_original: Option<&str>) -> bool {
         let Some(orig) = replace_original.filter(|s| !s.is_empty()) else {
             return false;
         };
-        self.matches_before_cursor(orig) != Some(false)
+        self.matches_before_cursor(orig) == Some(true)
     }
 
     /// Consume one authoritative snapshot. Repeats must wait for a new one;
@@ -103,6 +121,82 @@ impl SurroundingText {
             Some((0, ch.len_utf8() as u32))
         }
     }
+}
+
+/// Convert a Unicode scalar index into a UTF-8 byte offset within `text`.
+/// Returns `None` when `char_offset` exceeds `text.chars().count()`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn char_offset_to_byte(text: &str, char_offset: usize) -> Option<usize> {
+    let mut iter = text.char_indices();
+    for _ in 0..char_offset {
+        iter.next()?;
+    }
+    Some(iter.next().map_or(text.len(), |(idx, _)| idx))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_inline_replacement_candidate(candidate: &keytao_core::Candidate) -> bool {
+    candidate.delete_chars.is_some_and(|n| n > 0)
+        || candidate.replace.as_deref().is_some_and(|s| !s.is_empty())
+        || candidate
+            .replace_tail
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+}
+
+/// Strip post-commit inline-correction candidates unless `surrounding`
+/// affirmatively proves (`Some(true)`) that the target text sits immediately
+/// before a collapsed caret. Pure suggestions that only add text are preserved.
+/// Returns `true` if any candidate was removed.
+#[cfg(target_os = "linux")]
+pub fn strip_unverified_corrections(
+    state: &mut keytao_core::ImeState,
+    surrounding: &SurroundingText,
+) -> bool {
+    if !state.prediction {
+        return false;
+    }
+    let before = state.candidates.len();
+    state.candidates.retain(|candidate| {
+        if !is_inline_replacement_candidate(candidate) {
+            return true;
+        }
+        let has_target = candidate
+            .replace_tail
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || candidate.replace.as_deref().is_some_and(|s| !s.is_empty());
+        has_target
+            && !surrounding.is_stale_replacement(
+                candidate.replace.as_deref(),
+                candidate.replace_tail.as_deref(),
+            )
+    });
+    if state.candidates.len() == before {
+        return false;
+    }
+    if state.candidates.is_empty() {
+        state.prediction = false;
+        state.highlighted_candidate_index = 0;
+    } else if state.highlighted_candidate_index >= state.candidates.len() {
+        state.highlighted_candidate_index = 0;
+    }
+    true
+}
+
+/// Prune unverified post-commit inline corrections from `session` so no later
+/// Tab, digit, Enter, or click can accept a correction that is not verified.
+/// Pure suggestions are preserved. Returns `true` if the session overlay changed.
+#[cfg(target_os = "linux")]
+pub fn retain_verified_corrections(
+    session: &crate::engine::ImeSession,
+    surrounding: &SurroundingText,
+) -> bool {
+    session.retain_inline_corrections(|replace, replace_tail| {
+        let has_target = replace_tail.is_some_and(|s| !s.is_empty())
+            || replace.is_some_and(|s| !s.is_empty());
+        has_target && !surrounding.is_stale_replacement(replace, replace_tail)
+    })
 }
 
 /// Trim the longest shared Unicode-scalar prefix between `original` and
@@ -230,5 +324,58 @@ mod tests {
         state.stage("格试".into(), 6, 3);
         state.done();
         assert_eq!(state.matches_before_cursor("格试"), Some(false));
+    }
+
+    #[test]
+    fn unknown_invalid_selection_or_dropped_surrounding_forbids_inline_replacement() {
+        // Missing snapshot: unknown is never allowed.
+        let empty = SurroundingText::default();
+        assert!(!empty.allows_inline_replacement(Some("格试文本")));
+        assert!(empty.is_stale_replacement(Some("格试"), Some("格试文本")));
+        // Pure suggestions without replace are unaffected.
+        assert!(!empty.is_stale_replacement(None, None));
+
+        // Mid-character UTF-8 offset.
+        let mut mid = SurroundingText::default();
+        mid.stage("格试文本".into(), 2, 2);
+        mid.done();
+        assert!(!mid.allows_inline_replacement(Some("格试文本")));
+        assert!(mid.is_stale_replacement(Some("格试"), Some("格试文本")));
+
+        // Out-of-range offset.
+        let mut oob = SurroundingText::default();
+        oob.stage("格试文本".into(), 99, 99);
+        oob.done();
+        assert!(!oob.allows_inline_replacement(Some("格试文本")));
+        assert!(oob.is_stale_replacement(Some("格试"), Some("格试文本")));
+
+        // Non-collapsed selection.
+        let mut sel = SurroundingText::default();
+        sel.stage("格试文本".into(), 12, 6);
+        sel.done();
+        assert!(!sel.allows_inline_replacement(Some("格试文本")));
+        assert!(sel.is_stale_replacement(Some("格试"), Some("格试文本")));
+
+        // Late / staged snapshot before done.
+        let mut staged = SurroundingText::default();
+        staged.stage("格试文本".into(), 12, 12);
+        assert!(!staged.allows_inline_replacement(Some("格试文本")));
+        assert!(staged.is_stale_replacement(Some("格试"), Some("格试文本")));
+
+        // Valid snapshot becomes allowed after done, then forbidden after a
+        // subsequent done without SurroundingText or after invalidate.
+        staged.done();
+        assert!(staged.allows_inline_replacement(Some("格试文本")));
+        assert!(!staged.is_stale_replacement(Some("格试"), Some("格试文本")));
+
+        let mut dropped = snapshot("格试文本", 12);
+        dropped.done();
+        assert!(!dropped.allows_inline_replacement(Some("格试文本")));
+        assert!(dropped.is_stale_replacement(Some("格试"), Some("格试文本")));
+
+        let mut edited = snapshot("格试文本", 12);
+        edited.invalidate();
+        assert!(!edited.allows_inline_replacement(Some("格试文本")));
+        assert!(edited.is_stale_replacement(Some("格试"), Some("格试文本")));
     }
 }

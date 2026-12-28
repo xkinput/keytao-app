@@ -33,6 +33,84 @@ pub struct CursorLocation {
     anchor: Mutex<crate::panel::CursorAnchor>,
 }
 
+/// Extract the UTF-8 string from an IBus `IBusText` D-Bus variant:
+/// `("IBusText", a{sv}, s, v)`.
+pub fn extract_ibus_text<'a>(mut value: &'a zvariant::Value<'a>) -> Option<&'a str> {
+    while let zvariant::Value::Value(inner) = value {
+        value = inner;
+    }
+    let zvariant::Value::Structure(structure) = value else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() < 3 {
+        return None;
+    }
+    match (&fields[0], &fields[2]) {
+        (zvariant::Value::Str(kind), zvariant::Value::Str(text))
+            if kind.as_str() == "IBusText" =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Thread-safe surrounding text tracker shared by `ibus_backend` and
+/// `gnome_ibus_engine`. Enforces the binding rule: inline corrections are only
+/// shown and accepted when the current focus has a verified collapsed
+/// surrounding-text snapshot ending with the target text (`Some(true)`).
+#[derive(Default)]
+pub struct IbusSurroundingText {
+    state: Mutex<crate::surrounding::SurroundingText>,
+}
+
+impl IbusSurroundingText {
+    pub fn set_ibus(&self, text: &zvariant::Value<'_>, cursor: u32, anchor: u32) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(text) = extract_ibus_text(text) {
+            guard.set_char_offsets(text.to_owned(), cursor, anchor);
+        } else {
+            guard.invalidate();
+        }
+    }
+
+    pub fn invalidate(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+
+    pub fn allows_inline_replacement(&self, replace_original: Option<&str>) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allows_inline_replacement(replace_original)
+    }
+
+    pub fn prune_session(&self, session: &ImeSession) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::surrounding::retain_verified_corrections(session, &guard)
+    }
+
+    pub fn strip_and_prune(&self, session: &ImeSession, ime_state: &mut ImeState) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stripped = crate::surrounding::strip_unverified_corrections(ime_state, &guard);
+        let pruned = crate::surrounding::retain_verified_corrections(session, &guard);
+        stripped || pruned
+    }
+}
+
 impl CursorLocation {
     pub fn set(&self, x: i32, y: i32, height: i32) -> crate::panel::CursorAnchor {
         let anchor = crate::panel::CursorAnchor {
@@ -876,9 +954,9 @@ mod tests {
     }
 
     use super::{
-        ibus_lookup_table_value, ibus_text_variant, is_shift_key, key_phase, press_route,
-        state_to_panel_model, ContentTypeState, KeyOutcome, KeyPhase, ModeChange, ModeIndicator,
-        PressRoute,
+        extract_ibus_text, ibus_lookup_table_value, ibus_text_as_variant, ibus_text_variant,
+        is_shift_key, key_phase, press_route, state_to_panel_model, ContentTypeState,
+        IbusSurroundingText, KeyOutcome, KeyPhase, ModeChange, ModeIndicator, PressRoute,
     };
     use crate::engine::{IBUS_INPUT_HINT_PRIVATE, IBUS_INPUT_PURPOSE_PASSWORD};
     use keytao_core::{
@@ -1136,5 +1214,37 @@ mod tests {
         let negative = cursor.set(100, 200, -10);
         assert_eq!(negative.height, 0);
         assert_eq!(cursor.kimpanel_spot(), (100, 200));
+    }
+
+    #[test]
+    fn ibus_surrounding_text_parses_ibus_text_and_unicode_char_offsets() {
+        let wrapped = ibus_text_as_variant("格试😀尾部");
+        assert_eq!(extract_ibus_text(&wrapped), Some("格试😀尾部"));
+        assert_eq!(
+            extract_ibus_text(&zbus::zvariant::Value::from("not-an-ibus-text")),
+            None
+        );
+
+        let surrounding = IbusSurroundingText::default();
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+
+        // Char offset 3 = after "格试😀" (3 Unicode scalars, 10 UTF-8 bytes).
+        surrounding.set_ibus(&wrapped, 3, 3);
+        assert!(surrounding.allows_inline_replacement(Some("格试😀")));
+        assert!(!surrounding.allows_inline_replacement(Some("格式😀")));
+
+        // Out-of-range char offset invalidates surrounding text (unknown -> false).
+        surrounding.set_ibus(&wrapped, 99, 99);
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+
+        // Selection forbids inline replacement.
+        surrounding.set_ibus(&wrapped, 3, 1);
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+
+        // Malformed variant invalidates surrounding text.
+        surrounding.set_ibus(&wrapped, 3, 3);
+        assert!(surrounding.allows_inline_replacement(Some("格试😀")));
+        surrounding.set_ibus(&zbus::zvariant::Value::from("bad"), 3, 3);
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
     }
 }

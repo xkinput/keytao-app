@@ -183,10 +183,15 @@ enum PredictionUpdateAction {
 }
 
 fn prediction_update_action(state: &ImeState, panel_visible: bool) -> PredictionUpdateAction {
-    if state.prediction || state.cloud_start.is_some() || state.prediction_loading {
+    let mut sanitized = state.clone();
+    crate::surrounding::strip_unverified_corrections(
+        &mut sanitized,
+        &crate::surrounding::SurroundingText::default(),
+    );
+    if sanitized.prediction || sanitized.cloud_start.is_some() || sanitized.prediction_loading {
         PredictionUpdateAction::Redraw
     } else if panel_visible {
-        if state.preedit.is_empty() && state.candidates.is_empty() {
+        if sanitized.preedit.is_empty() && sanitized.candidates.is_empty() {
             PredictionUpdateAction::Hide
         } else {
             PredictionUpdateAction::Redraw
@@ -378,7 +383,15 @@ impl KeyTaoHandler {
         let Some(owner) = &self.panel_owner else {
             return;
         };
-        let state = owner.session.peek_state();
+        // XIM has no surrounding text and cannot delete committed text;
+        // clear any inline corrections from the session while preserving
+        // pure additive suggestions.
+        owner.session.clear_inline_corrections();
+        let mut state = owner.session.peek_state();
+        crate::surrounding::strip_unverified_corrections(
+            &mut state,
+            &crate::surrounding::SurroundingText::default(),
+        );
         match prediction_update_action(&state, self.panel_visible) {
             PredictionUpdateAction::Redraw => self.draw_composition(&state),
             PredictionUpdateAction::Hide => self.hide_panel(),
@@ -600,6 +613,12 @@ impl KeyTaoHandler {
 
     /// Draw a composition at the last anchor.
     fn draw_composition(&mut self, state: &ImeState) {
+        let mut sanitized = state.clone();
+        crate::surrounding::strip_unverified_corrections(
+            &mut sanitized,
+            &crate::surrounding::SurroundingText::default(),
+        );
+        let state = &sanitized;
         self.word_menu = None;
         self.pointer.clear();
         self.panel_words = state
@@ -655,6 +674,7 @@ impl KeyTaoHandler {
             monitor,
             PANEL_CARET_GAP,
             renderer.panel_shadow_inset(),
+            renderer.screen_margin(),
         );
         let now = Instant::now();
         let entrance = if self.supports_alpha {
@@ -736,6 +756,15 @@ impl KeyTaoHandler {
             self.draw_composition(&owner.session.peek_state());
             return;
         }
+        if owner.session.clear_inline_corrections() {
+            let current = owner.session.peek_state();
+            if current.preedit.is_empty() && current.candidates.is_empty() {
+                self.hide_panel();
+            } else {
+                self.draw_composition(&current);
+            }
+            return;
+        }
         let state = match click {
             PanelClick::Candidate(index) => owner.session.select_candidate_on_page(index),
             PanelClick::PreviousPage => owner.session.change_page(true),
@@ -744,7 +773,9 @@ impl KeyTaoHandler {
         let Some(state) = state else { return };
         let ic = owner.input_context();
         self.update_ascii_mode(state.is_english_mode());
-        if let Some(text) = &state.committed {
+        if state.delete_before > 0 {
+            tracing::debug!("XIM inline correction skipped: protocol has no surrounding text");
+        } else if let Some(text) = &state.committed {
             if let Err(e) = commit_text(server, &ic, text) {
                 tracing::warn!("XIM commit after panel click failed: {e}");
             }
@@ -863,7 +894,9 @@ impl KeyTaoHandler {
         ime_state: ImeState,
     ) -> Result<(), ServerError> {
         self.update_ascii_mode(ime_state.is_english_mode());
-        if let Some(text) = ime_state
+        if ime_state.delete_before > 0 {
+            tracing::debug!("XIM inline correction skipped: protocol has no surrounding text");
+        } else if let Some(text) = ime_state
             .committed
             .as_deref()
             .filter(|text| !text.is_empty())
@@ -1074,6 +1107,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         tracing::info!("XIM SetFocus client_win={}", user_ic.ic.client_win());
         user_ic.user_data.control_alt_tap.clear();
         user_ic.user_data.swallowed_ai_keys.clear();
+        user_ic.user_data.session.clear_inline_corrections();
         self.deployment.reset();
         self.deployment_text = None;
         self.deployment_input_state = None;
@@ -1268,6 +1302,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         ) {
             self.show_deployment_hint(text);
         }
+        user_ic.user_data.session.clear_inline_corrections();
         let before_state = user_ic.user_data.session.state();
         self.refresh_deployment_hint();
         if key_policy::should_bypass_empty_composition(keysym, effective_mods, &before_state) {
@@ -1556,5 +1591,37 @@ mod tests {
         );
         let visible_bottom = wy + 108 - 24;
         assert_eq!(visible_bottom, 276 - 4);
+    }
+
+    #[test]
+    fn xim_prediction_never_shows_inline_correction_but_keeps_suggestions() {
+        use super::{prediction_update_action, PredictionUpdateAction};
+        let mut correction = keytao_core::ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            delete_chars: Some(4),
+            replace_tail: Some("格试文本".into()),
+            commit_text: Some("格式文本".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            prediction_update_action(&correction, false),
+            PredictionUpdateAction::None,
+            "XIM has no surrounding text and must not show inline corrections"
+        );
+
+        let mut suggestion = keytao_core::ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![keytao_core::Candidate {
+            text: "继续".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            prediction_update_action(&suggestion, false),
+            PredictionUpdateAction::Redraw,
+            "pure additive suggestions remain shown on XIM"
+        );
     }
 }

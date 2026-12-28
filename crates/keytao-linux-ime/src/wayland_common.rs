@@ -615,32 +615,14 @@ pub fn panel_poll_timeout_ms(
     timeout
 }
 
-/// Strip post-commit inline-correction candidates whose target text is no longer
-/// immediately before the caret. Returns true if any stale candidate was removed.
+/// Strip post-commit inline-correction candidates unless `surrounding`
+/// affirmatively proves (`Some(true)`) that the target text sits immediately
+/// before a collapsed caret. Returns true if any candidate was removed.
 pub fn strip_stale_corrections(
     state: &mut keytao_core::ImeState,
     surrounding: &crate::surrounding::SurroundingText,
 ) -> bool {
-    if !state.prediction {
-        return false;
-    }
-    let before = state.candidates.len();
-    state.candidates.retain(|candidate| {
-        !surrounding.is_stale_replacement(
-            candidate.replace.as_deref(),
-            candidate.replace_tail.as_deref(),
-        )
-    });
-    if state.candidates.len() == before {
-        return false;
-    }
-    if state.candidates.is_empty() {
-        state.prediction = false;
-        state.highlighted_candidate_index = 0;
-    } else if state.highlighted_candidate_index >= state.candidates.len() {
-        state.highlighted_candidate_index = 0;
-    }
-    true
+    crate::surrounding::strip_unverified_corrections(state, surrounding)
 }
 
 pub fn tempfile(flags: libc::c_uint) -> std::io::Result<File> {
@@ -734,5 +716,29 @@ mod tests {
         }];
         assert!(!strip_stale_corrections(&mut fresh, &surrounding));
         assert_eq!(fresh.candidates.len(), 1);
+
+        // Missing surrounding text drops inline corrections but keeps pure suggestions.
+        let mut mixed = keytao_core::ImeState::empty();
+        mixed.prediction = true;
+        mixed.candidates = vec![
+            keytao_core::Candidate {
+                text: "格式".into(),
+                replace: Some("格试".into()),
+                delete_chars: Some(4),
+                replace_tail: Some("格试文本".into()),
+                ..keytao_core::Candidate::default()
+            },
+            keytao_core::Candidate {
+                text: "继续".into(),
+                ..keytao_core::Candidate::default()
+            },
+        ];
+        assert!(strip_stale_corrections(
+            &mut mixed,
+            &crate::surrounding::SurroundingText::default()
+        ));
+        assert!(mixed.prediction);
+        assert_eq!(mixed.candidates.len(), 1);
+        assert_eq!(mixed.candidates[0].text, "继续");
     }
 }

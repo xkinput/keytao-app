@@ -8,7 +8,7 @@ use crate::engine::{client_preedit, panel_has_composition, ControlAltTap, CoreEn
 use crate::ibus_shared::{
     self, candidate_display_text, ibus_engine_desc, ibus_lookup_table_value,
     ibus_preedit_text_variant, ibus_text_variant, state_to_panel_model, ContentTypeState,
-    CursorLocation, KeyOutcome, ModeIndicator,
+    CursorLocation, IbusSurroundingText, KeyOutcome, ModeIndicator,
 };
 use crate::kimpanel::{mode_property as kimpanel_mode_property, Kimpanel};
 use crate::panel::{spawn_x11_overlay_panel, OverlayPanelMessage};
@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -58,6 +58,8 @@ struct InputContext {
     x11_panel_tx: crate::panel::OverlaySender,
     theme_resolver: Arc<ThemeResolver>,
     content_type: ContentTypeState,
+    surrounding_text: IbusSurroundingText,
+    last_preedit_non_empty: AtomicBool,
     /// Signal context for the paths the caller does not give one, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
@@ -163,9 +165,15 @@ impl InputContext {
         let change = self.content_type.set(purpose, hints);
         if change.turned_sensitive {
             self.control_alt_tap.clear();
-        self.swallowed_ai_keys.clear();
+            self.swallowed_ai_keys.clear();
+            self.surrounding_text.invalidate();
+            self.session.clear_inline_corrections();
         }
         self.session.set_input_policy(change.policy);
+        if !change.policy.composing {
+            self.surrounding_text.invalidate();
+            self.session.clear_inline_corrections();
+        }
         if change.turned_sensitive {
             tracing::debug!("IBus InputContext: sensitive content type, passing keys through");
             self.reset_ui(self.signal_ctxt.as_ref(), false).await;
@@ -174,7 +182,7 @@ impl InputContext {
 
     async fn apply_ime_state(
         &self,
-        ime_state: ImeState,
+        mut ime_state: ImeState,
         ctxt: &SignalContext<'_>,
         active: &Option<FocusedContext>,
     ) {
@@ -187,37 +195,61 @@ impl InputContext {
         let theme = self.theme_resolver.current();
         let hide_candidate_panel =
             theme.ui.hide_candidate_panel && !ime_state.is_package_switcher();
-        let has_content = panel_has_composition(&ime_state, &theme.ui);
+        let allow_inline_replacement = ime_state.delete_before > 0
+            && self
+                .surrounding_text
+                .allows_inline_replacement(ime_state.replace_original.as_deref());
+        let had_preedit = self
+            .last_preedit_non_empty
+            .swap(!ime_state.preedit.is_empty(), Ordering::Relaxed);
+        if ime_state
+            .committed
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || !ime_state.preedit.is_empty()
+            || had_preedit
+        {
+            self.surrounding_text.invalidate();
+        }
         if let Some(ref text) = ime_state.committed {
             if !text.is_empty() {
                 tracing::debug!("IBus CommitText: {} chars", text.chars().count());
                 tracing::trace!("IBus CommitText: {text:?}");
                 clear_preedit(ctxt, kimpanel_ctxt).await;
                 if ime_state.delete_before > 0 {
-                    let (delete_chars, commit_slice) = match ime_state.replace_original.as_deref() {
-                        Some(original) if !original.is_empty() => {
-                            let (del_suffix, ins_suffix) =
-                                crate::surrounding::minimal_inline_replacement(original, text);
-                            (del_suffix.chars().count(), ins_suffix)
+                    if !allow_inline_replacement {
+                        tracing::debug!(
+                            "IBus inline correction skipped: surrounding text unverified"
+                        );
+                    } else if let Some(original) = ime_state
+                        .replace_original
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (del_suffix, ins_suffix) =
+                            crate::surrounding::minimal_inline_replacement(original, text);
+                        let delete_chars = del_suffix.chars().count();
+                        if delete_chars > 0 {
+                            let _ = Self::delete_surrounding_text(
+                                ctxt,
+                                -(delete_chars as i32),
+                                delete_chars as u32,
+                            )
+                            .await;
                         }
-                        _ => (ime_state.delete_before, text.as_str()),
-                    };
-                    if delete_chars > 0 {
-                        let _ = Self::delete_surrounding_text(
-                            ctxt,
-                            -(delete_chars as i32),
-                            delete_chars as u32,
-                        )
-                        .await;
-                    }
-                    if !commit_slice.is_empty() {
-                        let _ = Self::commit_text(ctxt, ibus_text_variant(commit_slice)).await;
+                        if !ins_suffix.is_empty() {
+                            let _ =
+                                Self::commit_text(ctxt, ibus_text_variant(ins_suffix)).await;
+                        }
                     }
                 } else {
                     let _ = Self::commit_text(ctxt, ibus_text_variant(text)).await;
                 }
             }
         }
+        self.surrounding_text
+            .strip_and_prune(&self.session, &mut ime_state);
+        let has_content = panel_has_composition(&ime_state, &theme.ui);
 
         let (preedit, cursor) =
             client_preedit(&ime_state, &theme.ui, self.deployment.has_overlay());
@@ -295,6 +327,12 @@ impl InputContext {
 
     async fn select_candidate_at(&self, index: usize, ctxt: &SignalContext<'_>) {
         let _activity = crate::hot_update::activity();
+        if self.surrounding_text.prune_session(&self.session) {
+            let active = self.active.lock().await;
+            self.apply_ime_state(self.session.peek_state(), ctxt, &active)
+                .await;
+            return;
+        }
         if let Some(ime_state) = ibus_shared::select_candidate(&self.session, index) {
             let active = self.active.lock().await;
             self.apply_ime_state(ime_state, ctxt, &active).await;
@@ -323,7 +361,7 @@ impl InputContext {
 // across signal publication. ibus_shared tests guard this dependency behavior.
 #[interface(name = "org.freedesktop.IBus.InputContext", spawn = true)]
 impl InputContext {
-    async fn focus_in(&self) {
+    async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         if self.closed {
             return;
         }
@@ -331,14 +369,19 @@ impl InputContext {
         self.activate(&mut active).await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         tracing::debug!("IBus InputContext: FocusIn");
         self.deployment.reset().await;
+        let _ = Self::require_surrounding_text(&ctxt).await;
         self.publish_current_mode().await;
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
         self.session.clear_composition();
@@ -352,6 +395,8 @@ impl InputContext {
         }
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
         self.session.clear_composition();
@@ -374,7 +419,25 @@ impl InputContext {
     }
     async fn set_cursor_location_relative(&self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     async fn set_capabilities(&self, _caps: u32) {}
-    async fn set_surrounding_text(&self, _text: zvariant::Value<'_>, _cursor: u32, _anchor: u32) {}
+    async fn set_surrounding_text(
+        &self,
+        text: zvariant::Value<'_>,
+        cursor: u32,
+        anchor: u32,
+        #[zbus(signal_context)] ctxt: SignalContext<'_>,
+    ) {
+        if self.closed {
+            return;
+        }
+        self.surrounding_text.set_ibus(&text, cursor, anchor);
+        if self.surrounding_text.prune_session(&self.session) {
+            let active = self.active.lock().await;
+            if self.is_active(&active) {
+                self.apply_ime_state(self.session.peek_state(), &ctxt, &active)
+                    .await;
+            }
+        }
+    }
 
     /// GTK and Chromium set the content type through `Properties.Set`, so this
     /// has to be a property; the method below stays for older callers.
@@ -394,20 +457,25 @@ impl InputContext {
         self.apply_content_type(purpose, hints).await;
     }
 
-    async fn enable(&self) {
+    async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         if self.closed {
             return;
         }
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         tracing::debug!("IBus InputContext: Enable");
         self.deployment.reset().await;
+        let _ = Self::require_surrounding_text(&ctxt).await;
         self.publish_current_mode().await;
     }
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Disable");
         self.session.clear_composition();
@@ -493,6 +561,7 @@ impl InputContext {
             }
             self.deployment.key_pressed().await;
         }
+        self.surrounding_text.prune_session(&self.session);
         // The decision is shared with the GNOME engine backend; this object only
         // publishes the outcome over org.freedesktop.IBus.InputContext.
         let outcome = ibus_shared::process_key_event(
@@ -529,6 +598,9 @@ impl InputContext {
         offset: i32,
         nchars: u32,
     ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn require_surrounding_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn update_preedit_text(
@@ -702,6 +774,8 @@ impl IBusBus {
             x11_panel_tx: self.x11_panel_tx.clone(),
             theme_resolver: self.theme_resolver.clone(),
             content_type: ContentTypeState::new(),
+            surrounding_text: IbusSurroundingText::default(),
+            last_preedit_non_empty: AtomicBool::new(false),
             signal_ctxt,
         };
         server
@@ -741,8 +815,9 @@ impl IBusBus {
                 if !guard.is_active(&active) {
                     return;
                 }
+                let pruned = guard.surrounding_text.prune_session(&guard.session);
                 let state = guard.session.peek_state();
-                if state.prediction || state.cloud_start.is_some() {
+                if state.prediction || state.cloud_start.is_some() || state.prediction_loading || pruned {
                     guard.apply_ime_state(state, &ctxt, &active).await;
                 }
             }
@@ -1280,5 +1355,255 @@ mod tests {
             session_bus_address_from(Some("unix:path=/tmp/bus".to_owned()), None, 501),
             "unix:path=/tmp/bus"
         );
+    }
+
+    #[tokio::test]
+    async fn ibus_correction_requires_matching_surrounding_text_and_clears_when_missing_or_mismatched()
+    {
+        struct StaticProvider(Vec<keytao_core::PredictionItem>);
+        impl keytao_core::PredictionProvider for StaticProvider {
+            fn predict(
+                &self,
+                _request: &keytao_core::PredictionRequest,
+            ) -> Result<Vec<keytao_core::PredictionItem>, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated D-Bus daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("D-Bus daemon start timeout")
+        .unwrap();
+        let connect = || {
+            connection::Builder::address(address.trim())
+                .unwrap()
+                .build()
+        };
+        let server = connect().await.unwrap();
+        let dir = smoke_fixture::scratch_dir("ibus-surrounding");
+        smoke_fixture::write(&dir).unwrap();
+        let dict = dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID));
+        let text = fs::read_to_string(&dict).unwrap();
+        fs::write(&dict, text.replace("甲\taa", "格试文本\taa")).unwrap();
+        fs::write(
+            dir.join(keytao_core::english_mode::SETTINGS_FILE),
+            r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false}}"#,
+        )
+        .unwrap();
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
+        engine.init().unwrap();
+        engine.set_prediction_provider(Some(Arc::new(StaticProvider(vec![
+            keytao_core::PredictionItem {
+                text: "格式".into(),
+                kind: keytao_core::PredictionKind::Correction,
+                replace: Some("格试".into()),
+                delete_chars: Some(4),
+                commit_text: Some("格式文本".into()),
+            },
+            keytao_core::PredictionItem {
+                text: "继续".into(),
+                kind: keytao_core::PredictionKind::Phrase,
+                replace: None,
+                delete_chars: None,
+                commit_text: None,
+            },
+        ]))));
+
+        let contexts = ContextOwners::default();
+        let objects = server.object_server();
+        let (x11_panel_tx, _panel_events) = std::sync::mpsc::channel();
+        objects
+            .at(
+                "/org/freedesktop/IBus",
+                IBusBus {
+                    engine,
+                    ctx_counter: Arc::new(AtomicU64::new(1)),
+                    contexts: contexts.clone(),
+                    active: ActiveContext::default(),
+                    kimpanel_ctxt: None,
+                    x11_panel_tx: Arc::new(x11_panel_tx),
+                    x11_panel_available: false,
+                    theme_resolver: Arc::new(ThemeResolver::with_system_scheme(
+                        None,
+                        None,
+                        Some(keytao_theme::EffectiveColorScheme::Light),
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = connect().await.unwrap();
+        let service = server.unique_name().unwrap().as_str();
+        let path = create_test_context(&client, service).await;
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "FocusIn",
+                &(),
+            )
+            .await
+            .unwrap();
+
+        let ic_proxy = zbus::Proxy::new(
+            &client,
+            service,
+            &path,
+            "org.freedesktop.IBus.InputContext",
+        )
+        .await
+        .unwrap();
+        let mut delete_stream = ic_proxy
+            .receive_signal("DeleteSurroundingText")
+            .await
+            .unwrap();
+        let mut commit_stream = ic_proxy.receive_signal("CommitText").await.unwrap();
+
+        let ctx_iface = objects.interface::<_, InputContext>(&path).await.unwrap();
+        let session = ctx_iface.get().await.session.clone();
+        session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+        session.set_ascii_mode(false);
+
+        // Helper to trigger prediction by committing "格试文本".
+        async fn trigger_prediction(session: &ImeSession) {
+            let _ = session.process_key_result(b'a' as u32, 0);
+            let _ = session.process_key_result(b'a' as u32, 0);
+            let commit = session.select_candidate_on_page(0).unwrap();
+            assert_eq!(commit.committed.as_deref(), Some("格试文本"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.peek_state().prediction {
+                assert!(Instant::now() < deadline, "timed out waiting for prediction");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // 1. Without SetSurroundingText: correction must be stripped, pure suggestion kept, no deletion.
+        trigger_prediction(&session).await;
+        {
+            let input = ctx_iface.get().await;
+            let active = input.active.lock().await;
+            let state = input.session.peek_state();
+            input
+                .apply_ime_state(state, ctx_iface.signal_context(), &active)
+                .await;
+        }
+        let after_missing = session.peek_state();
+        assert_eq!(
+            after_missing.candidates.len(),
+            1,
+            "without surrounding text, correction must be cleared while pure suggestion remains: {:?}",
+            after_missing.candidates
+        );
+        assert_eq!(after_missing.candidates[0].text, "继续");
+
+        // 2. With matching SetSurroundingText (char offset 4, collapsed): correction IS shown and accepted.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("格试文本"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
+        trigger_prediction(&session).await;
+        {
+            let input = ctx_iface.get().await;
+            let active = input.active.lock().await;
+            let state = input.session.peek_state();
+            assert_eq!(state.candidates.len(), 2);
+            input
+                .apply_ime_state(state, ctx_iface.signal_context(), &active)
+                .await;
+        }
+        // Accept candidate 0 ("格式" replacing "格试" -> deletes 3 chars "试文本", commits "式文本").
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "CandidateClicked",
+                &(0u32, 1u32, 0u32),
+            )
+            .await
+            .unwrap();
+        let del = tokio::time::timeout(Duration::from_secs(2), delete_stream.next())
+            .await
+            .expect("expected DeleteSurroundingText for verified correction")
+            .unwrap();
+        assert_eq!(del.body().deserialize::<(i32, u32)>().unwrap(), (-3, 3));
+        let _commit = tokio::time::timeout(Duration::from_secs(2), commit_stream.next())
+            .await
+            .expect("expected CommitText for verified correction")
+            .unwrap();
+
+        // 3. Mismatched SetSurroundingText clears correction and keeps pure suggestion.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("格试文本"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
+        trigger_prediction(&session).await;
+        assert_eq!(session.peek_state().candidates.len(), 2);
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("重要内容"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
+        let after_mismatch = session.peek_state();
+        assert_eq!(after_mismatch.candidates.len(), 1);
+        assert_eq!(after_mismatch.candidates[0].text, "继续");
+
+        // 4. Selection in SetSurroundingText clears correction and keeps pure suggestion.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("格试文本"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
+        trigger_prediction(&session).await;
+        assert_eq!(session.peek_state().candidates.len(), 2);
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("格试文本"), 4u32, 2u32),
+            )
+            .await
+            .unwrap();
+        let after_selection = session.peek_state();
+        assert_eq!(after_selection.candidates.len(), 1);
+        assert_eq!(after_selection.candidates[0].text, "继续");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

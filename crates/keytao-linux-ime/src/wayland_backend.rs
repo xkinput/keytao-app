@@ -442,12 +442,18 @@ impl App {
         self.panel_hit_areas = hit_areas;
     }
 
+    fn prune_session_corrections(&self) -> bool {
+        crate::surrounding::retain_verified_corrections(&self.session, &self.surrounding_text)
+    }
+
     fn show_panel(&mut self, mut state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
         self.word_menu = None;
         // The content changes, so a press or hover on what was drawn before
         // must not carry over to what is drawn now.
         self.panel_pointer.clear();
-        strip_stale_corrections(&mut state, &self.surrounding_text);
+        if strip_stale_corrections(&mut state, &self.surrounding_text) {
+            self.prune_session_corrections();
+        }
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -576,6 +582,7 @@ impl App {
         self.session.set_input_policy(policy);
         if !policy.composing {
             self.surrounding_text.invalidate();
+            self.session.clear_inline_corrections();
         }
         if previous.composing && !policy.composing {
             tracing::debug!("Wayland: sensitive content type, passing keys through");
@@ -645,11 +652,13 @@ impl App {
         if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
             return;
         }
+        let pruned = self.prune_session_corrections();
         let state = self.session.peek_state();
         if state.prediction
             || state.cloud_start.is_some()
             || state.prediction_loading
             || self.panel_visible
+            || pruned
         {
             let theme = self.theme_resolver.current();
             self.show_panel(state, &theme, qh);
@@ -798,6 +807,7 @@ impl App {
                 backend.flush().ok();
             }
         }
+        self.prune_session_corrections();
         let before_state = self.session.state();
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
@@ -987,6 +997,12 @@ impl App {
             self.redraw_panel(qh);
             return;
         }
+        if self.prune_session_corrections() {
+            let current = self.session.peek_state();
+            let theme = self.theme_resolver.current();
+            self.show_panel(current, &theme, qh);
+            return;
+        }
         let state = match click {
             PanelClick::Candidate(index) => self.session.select_candidate_on_page(index),
             PanelClick::PreviousPage => self.session.change_page(true),
@@ -1155,6 +1171,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 state.control_alt_tap.clear();
                 state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
+                state.session.clear_inline_corrections();
                 state.pending_active = Some(true);
                 // activate resets the content type together with everything
                 // else the previous text input had set.
@@ -1170,6 +1187,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 state.control_alt_tap.clear();
                 state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
+                state.session.clear_inline_corrections();
                 state.pending_active = Some(false);
                 tracing::debug!("IME deactivate pending until done");
             }
@@ -1197,9 +1215,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 // current, in the order the protocol lists them.
                 state.serial = state.serial.wrapping_add(1);
                 state.surrounding_text.done();
+                let session_pruned = state.prune_session_corrections();
                 if state.panel_visible {
                     if let Some(mut shown) = state.ime_state.clone() {
-                        if strip_stale_corrections(&mut shown, &state.surrounding_text) {
+                        if strip_stale_corrections(&mut shown, &state.surrounding_text)
+                            || session_pruned
+                        {
                             let theme = state.theme_resolver.current();
                             state.show_panel(shown, &theme, qh);
                         }
@@ -1226,6 +1247,21 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                             state.hide_panel_popup();
                         }
                         state.surrounding_text.invalidate();
+                        let cleared = state.session.clear_inline_corrections();
+                        if cleared
+                            || (state.panel_visible
+                                && state.ime_state.as_ref().is_some_and(|shown| {
+                                    shown.prediction
+                                        && shown
+                                            .candidates
+                                            .iter()
+                                            .any(crate::surrounding::is_inline_replacement_candidate)
+                                }))
+                        {
+                            let current = state.session.peek_state();
+                            let theme = state.theme_resolver.current();
+                            state.show_panel(current, &theme, qh);
+                        }
                         state.deactivate_deadline = Some(Instant::now() + DEACTIVATE_DEBOUNCE);
                         tracing::debug!("IME deactivation deferred for debounce");
                     }
@@ -1240,7 +1276,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     // to be published again or the client and Rime silently
                     // disagree about what is being typed.  A sensitive content
                     // type has already emptied the session by now.
-                    let current = state.session.state();
+                    state.prune_session_corrections();
+                    let mut current = state.session.state();
+                    strip_stale_corrections(&mut current, &state.surrounding_text);
                     if !current.preedit.is_empty() || !current.candidates.is_empty() {
                         let theme = state.theme_resolver.current();
                         state.apply_state_to_input_method(&current, &theme);
@@ -1828,8 +1866,12 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 }
 
 #[cfg(test)]
+#[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
+mod smoke_fixture;
+
+#[cfg(test)]
 mod tests {
-    use super::{content_type_policy, unhandled_keysym_text};
+    use super::{content_type_policy, smoke_fixture, unhandled_keysym_text};
 
     #[test]
     fn number_row_and_keypad_digits_have_text_without_virtual_keyboard() {
@@ -1872,5 +1914,292 @@ mod tests {
         assert!(content_type_policy(0, 13).composing);
         // date is purpose 10 there, i.e. the IBus PIN value must not leak in
         assert!(content_type_policy(0, 10).composing);
+    }
+
+    struct V2RegistryState;
+    wayland_client::delegate_noop!(V2RegistryState: ignore wayland_client::protocol::wl_registry::WlRegistry);
+
+    struct FakeCorrectionProvider {
+        items: std::sync::Mutex<Vec<keytao_core::PredictionItem>>,
+    }
+
+    impl keytao_core::PredictionProvider for FakeCorrectionProvider {
+        fn predict(
+            &self,
+            _request: &keytao_core::PredictionRequest,
+        ) -> Result<Vec<keytao_core::PredictionItem>, String> {
+            Ok(self.items.lock().unwrap().clone())
+        }
+    }
+
+    struct V2Compositor {
+        server: std::os::unix::net::UnixStream,
+        conn: super::Connection,
+        queue: wayland_client::EventQueue<super::App>,
+        app: super::App,
+        im: super::ZwpInputMethodV2,
+        arrivals: std::sync::mpsc::Receiver<()>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for V2Compositor {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl V2Compositor {
+        fn new(items: Vec<keytao_core::PredictionItem>) -> Self {
+            use std::sync::{Arc, Mutex};
+            let dir = smoke_fixture::scratch_dir("wayland-v2-correction");
+            smoke_fixture::write(&dir).expect("write smoke fixture");
+            let dict = dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID));
+            let text = std::fs::read_to_string(&dict).unwrap();
+            std::fs::write(&dict, text.replace("甲\taa", "格试文本\taa")).unwrap();
+            std::fs::write(
+                dir.join(keytao_core::english_mode::SETTINGS_FILE),
+                r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false}}"#,
+            )
+            .unwrap();
+            let engine = super::CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+            engine.init().expect("init engine");
+            engine.set_prediction_provider(Some(Arc::new(FakeCorrectionProvider {
+                items: Mutex::new(items),
+            })));
+            let session = Arc::new(engine.create_session().expect("create session"));
+            session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+            session.set_ascii_mode(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            session.set_state_callback(Some(Arc::new(move || {
+                let _ = tx.send(());
+            })));
+
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = super::Connection::from_socket(client).unwrap();
+            let reg_q = conn.new_event_queue::<V2RegistryState>();
+            let registry = conn.display().get_registry(&reg_q.handle(), ());
+            let queue = conn.new_event_queue::<super::App>();
+            let qh = queue.handle();
+            let im = registry.bind::<super::ZwpInputMethodV2, _, _>(1, 1, &qh, ());
+            let mut app = super::App::new(session);
+            app.renderer = None;
+            app.input_method = Some(im.clone());
+            // Install minimal XKB keymap with Tab (15), 1 (2), Return (28).
+            let keymap = "\
+xkb_keymap {
+  xkb_keycodes { minimum = 8; maximum = 255; <TAB> = 23; <AE01> = 10; <RTRN> = 36; <AC01> = 38; };
+  xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };
+  xkb_compatibility {};
+  xkb_symbols {
+    key <TAB> { [ Tab ] };
+    key <AE01> { [ 1 ] };
+    key <RTRN> { [ Return ] };
+    key <AC01> { [ a ] };
+  };
+};";
+            let km = super::xkb::Keymap::new_from_string(
+                &app.xkb_context,
+                keymap.to_string(),
+                super::xkb::KEYMAP_FORMAT_TEXT_V1,
+                super::xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap();
+            app.xkb_state = Some(super::xkb::State::new(&km));
+            app.xkb_base_state = Some(super::xkb::State::new(&km));
+            app.xkb_keymap = Some(km);
+
+            let mut comp = Self {
+                server,
+                conn,
+                queue,
+                app,
+                im,
+                arrivals: rx,
+                dir,
+            };
+            comp.requests();
+            comp
+        }
+
+        fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
+            use std::io::Write;
+            let size = 8 + 4 * args.len();
+            let mut bytes = Vec::with_capacity(size);
+            bytes.extend_from_slice(&object.to_ne_bytes());
+            bytes.extend_from_slice(&(((size as u32) << 16) | u32::from(opcode)).to_ne_bytes());
+            for arg in args {
+                bytes.extend_from_slice(&arg.to_ne_bytes());
+            }
+            self.server.write_all(&bytes).unwrap();
+        }
+
+        fn dispatch(&mut self) {
+            self.conn
+                .prepare_read()
+                .unwrap()
+                .read()
+                .unwrap();
+            self.queue.dispatch_pending(&mut self.app).unwrap();
+        }
+
+        fn send_activate_done(&mut self) {
+            use wayland_client::Proxy;
+            let id = self.im.id().protocol_id();
+            self.event(id, 0, &[]); // activate
+            self.event(id, 5, &[]); // done
+            self.dispatch();
+        }
+
+        fn send_deactivate_done(&mut self) {
+            use wayland_client::Proxy;
+            let id = self.im.id().protocol_id();
+            self.event(id, 1, &[]); // deactivate
+            self.event(id, 5, &[]); // done
+            self.dispatch();
+        }
+
+        fn send_surrounding_done(&mut self, text: &str, cursor: u32, anchor: u32) {
+            use wayland_client::Proxy;
+            let id = self.im.id().protocol_id();
+            let mut args = vec![(text.len() + 1) as u32];
+            let mut padded = text.as_bytes().to_vec();
+            padded.push(0);
+            while padded.len() % 4 != 0 {
+                padded.push(0);
+            }
+            for chunk in padded.chunks_exact(4) {
+                args.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+            }
+            args.push(cursor);
+            args.push(anchor);
+            self.event(id, 2, &args); // surrounding_text
+            self.event(id, 5, &[]); // done
+            self.dispatch();
+        }
+
+        fn send_done_only(&mut self) {
+            use wayland_client::Proxy;
+            let id = self.im.id().protocol_id();
+            self.event(id, 5, &[]); // done
+            self.dispatch();
+        }
+
+        fn requests(&mut self) -> Vec<(u32, u16)> {
+            use std::io::Read;
+            self.conn.flush().unwrap();
+            self.server.set_nonblocking(true).unwrap();
+            let mut bytes = Vec::new();
+            match self.server.read_to_end(&mut bytes) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                res => {
+                    res.unwrap();
+                }
+            }
+            self.server.set_nonblocking(false).unwrap();
+            let mut out = Vec::new();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let object = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                let header = u32::from_ne_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+                out.push((object, header as u16));
+                offset += (header >> 16) as usize;
+            }
+            out
+        }
+
+        fn commit_and_receive_correction(&mut self) {
+            let _ = self.app.session.process_key_result(b'a' as u32, 0);
+            let _ = self.app.session.process_key_result(b'a' as u32, 0);
+            let commit = self.app.session.select_candidate_on_page(0).unwrap();
+            assert_eq!(commit.committed.as_deref(), Some("格试文本"));
+            // Wait for provider reply (first callback may be loading, second is overlay).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.app.session.peek_state().prediction {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for correction overlay");
+                let _ = self.arrivals.recv_timeout(rem);
+            }
+            let qh = self.queue.handle();
+            self.app.handle_prediction(&qh);
+        }
+    }
+
+    #[test]
+    fn hidden_correction_is_cleared_from_session_so_keys_and_click_cannot_accept_it() {
+        use wayland_client::Proxy;
+        let mut comp = V2Compositor::new(vec![keytao_core::PredictionItem {
+            text: "格式".into(),
+            kind: keytao_core::PredictionKind::Correction,
+            replace: Some("格试".into()),
+            delete_chars: Some(4),
+            commit_text: Some("格式文本".into()),
+        }]);
+        comp.send_activate_done();
+        comp.send_surrounding_done("格试文本", 12, 12);
+        comp.commit_and_receive_correction();
+        assert!(comp.app.session.peek_state().prediction);
+        comp.requests();
+
+        // Client surrounding text changes to unrelated text -> correction must be hidden AND cleared from session.
+        comp.send_surrounding_done("重要内容", 12, 12);
+        assert!(
+            !comp.app.session.peek_state().prediction,
+            "stale correction must be cleared from session immediately when hidden"
+        );
+        // Subsequent done without surrounding_text drops current to None.
+        comp.send_done_only();
+        comp.requests();
+
+        let im_id = comp.im.id().protocol_id();
+        let qh = comp.queue.handle();
+        // Press Tab (evdev 15), 1 (evdev 2), Return (evdev 28), and click candidate 0.
+        for evdev in [15u32, 2u32, 28u32] {
+            comp.app
+                .handle_key_event(evdev, super::wl_keyboard::KeyState::Pressed, &qh);
+        }
+        comp.app
+            .handle_panel_click(super::PanelClick::Candidate(0), &qh);
+        let reqs = comp.requests();
+        // zwp_input_method_v2 opcode 2 is delete_surrounding_text.
+        assert!(
+            !reqs.iter().any(|&(id, op)| id == im_id && op == 2),
+            "hidden correction must never emit delete_surrounding_text, got reqs={reqs:?}"
+        );
+    }
+
+    #[test]
+    fn deactivate_and_focus_switch_inside_debounce_clear_correction_immediately() {
+        use wayland_client::Proxy;
+        let mut comp = V2Compositor::new(vec![keytao_core::PredictionItem {
+            text: "格式".into(),
+            kind: keytao_core::PredictionKind::Correction,
+            replace: Some("格试".into()),
+            delete_chars: Some(4),
+            commit_text: Some("格式文本".into()),
+        }]);
+        comp.send_activate_done();
+        comp.send_surrounding_done("格试文本", 12, 12);
+        comp.commit_and_receive_correction();
+        assert!(comp.app.session.peek_state().prediction);
+
+        // Deactivate starts the 180 ms debounce; correction must be cleared IMMEDIATELY, not after debounce.
+        comp.send_deactivate_done();
+        assert!(
+            !comp.app.session.peek_state().prediction,
+            "deactivate must clear inline correction from session immediately before debounce expires"
+        );
+
+        // Focus switches to Field B inside the debounce window without SurroundingText.
+        comp.send_activate_done();
+        comp.requests();
+        let im_id = comp.im.id().protocol_id();
+        let qh = comp.queue.handle();
+        comp.app
+            .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh); // Tab
+        let reqs = comp.requests();
+        assert!(
+            !reqs.iter().any(|&(id, op)| id == im_id && op == 2),
+            "focus switch inside debounce must not delete text on Field B, got reqs={reqs:?}"
+        );
     }
 }

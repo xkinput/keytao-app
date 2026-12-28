@@ -21,7 +21,7 @@ use crate::{
     ibus_shared::{
         self, ibus_engine_desc, ibus_lookup_table_value, ibus_preedit_text_variant,
         ibus_text_as_variant, ibus_text_variant, state_to_panel_model, ContentTypeState,
-        CursorLocation, KeyOutcome, ModeIndicator,
+        CursorLocation, IbusSurroundingText, KeyOutcome, ModeIndicator,
     },
     panel::{spawn_x11_overlay_panel, OverlayPanelMessage},
 };
@@ -230,6 +230,8 @@ impl IBusFactory {
                     force_overlay: self.force_overlay,
                     panel_available: self.panel_available.clone(),
                     content_type: ContentTypeState::new(),
+                    surrounding_text: IbusSurroundingText::default(),
+                    last_preedit_non_empty: AtomicBool::new(false),
                     signal_ctxt,
                 },
             )
@@ -262,8 +264,9 @@ impl IBusFactory {
                 if !crate::reload_bus::engine_enabled() || !guard.session.input_policy().composing {
                     return;
                 }
+                let pruned = guard.surrounding_text.prune_session(&guard.session);
                 let state = guard.session.peek_state();
-                if state.prediction || state.cloud_start.is_some() {
+                if state.prediction || state.cloud_start.is_some() || state.prediction_loading || pruned {
                     guard.apply_ime_state(state, &ctxt).await;
                 }
             }
@@ -301,6 +304,8 @@ pub struct IBusEngine {
     force_overlay: bool,
     panel_available: Arc<AtomicBool>,
     content_type: ContentTypeState,
+    surrounding_text: IbusSurroundingText,
+    last_preedit_non_empty: AtomicBool,
     /// Signal context for paths that do not get one from the caller, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
@@ -357,15 +362,27 @@ impl IBusEngine {
         }
     }
 
-    async fn apply_ime_state(&self, ime_state: ImeState, ctxt: &SignalContext<'_>) {
+    async fn apply_ime_state(&self, mut ime_state: ImeState, ctxt: &SignalContext<'_>) {
         let ascii_mode = ime_state.is_english_mode();
         let theme = self.theme_resolver.current();
         let hide_candidate_panel =
             theme.ui.hide_candidate_panel && !ime_state.is_package_switcher();
-        let has_content = panel_has_composition(&ime_state, &theme.ui);
-        let auxiliary_preedit = !self.draws_candidates()
-            && !theme.ui.effective_embedded_composition()
-            && !ime_state.preedit.is_empty();
+        let allow_inline_replacement = ime_state.delete_before > 0
+            && self
+                .surrounding_text
+                .allows_inline_replacement(ime_state.replace_original.as_deref());
+        let had_preedit = self
+            .last_preedit_non_empty
+            .swap(!ime_state.preedit.is_empty(), Ordering::Relaxed);
+        if ime_state
+            .committed
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || !ime_state.preedit.is_empty()
+            || had_preedit
+        {
+            self.surrounding_text.invalidate();
+        }
         if let Some(ref text) = ime_state.committed {
             if !text.is_empty() {
                 tracing::debug!("IBus Engine CommitText: {} chars", text.chars().count());
@@ -379,30 +396,42 @@ impl IBusEngine {
                 )
                 .await;
                 if ime_state.delete_before > 0 {
-                    let (delete_chars, commit_slice) = match ime_state.replace_original.as_deref() {
-                        Some(original) if !original.is_empty() => {
-                            let (del_suffix, ins_suffix) =
-                                crate::surrounding::minimal_inline_replacement(original, text);
-                            (del_suffix.chars().count(), ins_suffix)
+                    if !allow_inline_replacement {
+                        tracing::debug!(
+                            "IBus Engine inline correction skipped: surrounding text unverified"
+                        );
+                    } else if let Some(original) = ime_state
+                        .replace_original
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (del_suffix, ins_suffix) =
+                            crate::surrounding::minimal_inline_replacement(original, text);
+                        let delete_chars = del_suffix.chars().count();
+                        if delete_chars > 0 {
+                            let _ = IBusEngine::delete_surrounding_text(
+                                ctxt,
+                                -(delete_chars as i32),
+                                delete_chars as u32,
+                            )
+                            .await;
                         }
-                        _ => (ime_state.delete_before, text.as_str()),
-                    };
-                    if delete_chars > 0 {
-                        let _ = IBusEngine::delete_surrounding_text(
-                            ctxt,
-                            -(delete_chars as i32),
-                            delete_chars as u32,
-                        )
-                        .await;
-                    }
-                    if !commit_slice.is_empty() {
-                        let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(commit_slice)).await;
+                        if !ins_suffix.is_empty() {
+                            let _ =
+                                IBusEngine::commit_text(ctxt, ibus_text_variant(ins_suffix)).await;
+                        }
                     }
                 } else {
                     let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(text)).await;
                 }
             }
         }
+        self.surrounding_text
+            .strip_and_prune(&self.session, &mut ime_state);
+        let has_content = panel_has_composition(&ime_state, &theme.ui);
+        let auxiliary_preedit = !self.draws_candidates()
+            && !theme.ui.effective_embedded_composition()
+            && !ime_state.preedit.is_empty();
 
         let (preedit, cursor) = client_preedit(&ime_state, &theme.ui, true);
         if preedit.is_empty() {
@@ -453,6 +482,10 @@ impl IBusEngine {
 
     async fn select_candidate_at(&self, index: usize, ctxt: &SignalContext<'_>) {
         let _activity = crate::hot_update::activity();
+        if self.surrounding_text.prune_session(&self.session) {
+            self.apply_ime_state(self.session.peek_state(), ctxt).await;
+            return;
+        }
         if let Some(ime_state) = ibus_shared::select_candidate(&self.session, index) {
             self.apply_ime_state(ime_state, ctxt).await;
         }
@@ -479,10 +512,16 @@ impl IBusEngine {
         let change = self.content_type.set(purpose, hints);
         if change.turned_sensitive {
             self.control_alt_tap.clear();
-        self.swallowed_ai_keys.clear();
+            self.swallowed_ai_keys.clear();
+            self.surrounding_text.invalidate();
+            self.session.clear_inline_corrections();
             self.deployment.reset().await;
         }
         self.session.set_input_policy(change.policy);
+        if !change.policy.composing {
+            self.surrounding_text.invalidate();
+            self.session.clear_inline_corrections();
+        }
         if change.turned_sensitive {
             tracing::debug!("IBus Engine: sensitive content type, passing keys through");
             if let Some(ctxt) = &self.signal_ctxt {
@@ -508,6 +547,9 @@ impl IBusEngine {
         offset: i32,
         nchars: u32,
     ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn require_surrounding_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 
     /// `mode` is an `IBusPreeditFocusMode`; ibus-daemon parses this signal as
     /// `(vubu)` and drops it when the fourth argument is missing.
@@ -571,6 +613,7 @@ impl IBusEngine {
             }
             self.deployment.key_pressed().await;
         }
+        self.surrounding_text.prune_session(&self.session);
         // The decision is shared with the standalone IBus shim; this object only
         // publishes the outcome over org.freedesktop.IBus.Engine.
         let outcome = ibus_shared::process_key_event(
@@ -602,14 +645,19 @@ impl IBusEngine {
     async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         tracing::debug!("IBus Engine: FocusIn");
         self.deployment.reset().await;
+        let _ = Self::require_surrounding_text(&ctxt).await;
         self.register_mode_property(&ctxt).await;
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -620,6 +668,8 @@ impl IBusEngine {
     async fn reset(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -629,14 +679,19 @@ impl IBusEngine {
     async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         tracing::debug!("IBus Engine: Enable");
         self.deployment.reset().await;
+        let _ = Self::require_surrounding_text(&ctxt).await;
         self.register_mode_property(&ctxt).await;
     }
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
+        self.surrounding_text.invalidate();
+        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -651,7 +706,18 @@ impl IBusEngine {
         }
     }
     async fn set_capabilities(&self, _caps: u32) {}
-    async fn set_surrounding_text(&self, _text: zvariant::Value<'_>, _cursor: u32, _anchor: u32) {}
+    async fn set_surrounding_text(
+        &self,
+        text: zvariant::Value<'_>,
+        cursor: u32,
+        anchor: u32,
+        #[zbus(signal_context)] ctxt: SignalContext<'_>,
+    ) {
+        self.surrounding_text.set_ibus(&text, cursor, anchor);
+        if self.surrounding_text.prune_session(&self.session) {
+            self.apply_ime_state(self.session.peek_state(), &ctxt).await;
+        }
+    }
 
     /// ibus-daemon writes the content type through `Properties.Set`, so this has
     /// to be a property; the method below stays for older callers.

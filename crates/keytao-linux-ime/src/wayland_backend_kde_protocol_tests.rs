@@ -422,3 +422,57 @@ fn stale_correction_is_neither_shown_nor_deleted_on_kde() {
         "stale correction must not delete or commit on mismatch, got requests={requests:?}"
     );
 }
+
+#[test]
+fn mid_char_and_missing_surrounding_text_never_delete_or_commit_correction_on_kde() {
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0000;
+    compositor.activate(context_id);
+    compositor.requests();
+
+    let mut correction_commit = ImeState::empty();
+    correction_commit.prediction = true;
+    correction_commit.committed = Some("格式文本".into());
+    correction_commit.delete_before = 4;
+    correction_commit.replace_original = Some("格试文本".into());
+    let theme = ResolvedImeTheme::default();
+
+    // Case 1: no SurroundingText received at all.
+    compositor
+        .app
+        .commit_state_to_context(&correction_commit, &theme);
+    let requests = compositor.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+        "missing surrounding text must not delete or commit correction, got requests={requests:?}"
+    );
+
+    // Case 2: mid-character UTF-8 byte offset (cursor=2, anchor=2 inside "格式文本").
+    let text = "格式文本";
+    let mut args = vec![(text.len() + 1) as u32];
+    let mut padded = text.as_bytes().to_vec();
+    padded.push(0);
+    while padded.len() % 4 != 0 {
+        padded.push(0);
+    }
+    for chunk in padded.chunks_exact(4) {
+        args.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+    }
+    args.push(2);
+    args.push(2);
+    compositor.event(context_id, 0, &args);
+    compositor.dispatch();
+
+    compositor
+        .app
+        .commit_state_to_context(&correction_commit, &theme);
+    let requests = compositor.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+        "mid-char surrounding text must not delete or commit correction, got requests={requests:?}"
+    );
+}

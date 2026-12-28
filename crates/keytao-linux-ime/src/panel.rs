@@ -427,6 +427,11 @@ fn load_imported_face_for_weight(
     })
 }
 
+fn is_simplified_chinese_family(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.ends_with(" SC") || trimmed.ends_with("-SC")
+}
+
 fn load_font_source_with_samples(
     path: &str,
     preferred_index: Option<isize>,
@@ -452,7 +457,7 @@ fn load_font_source_with_samples(
             if face
                 .family_name()
                 .as_deref()
-                .is_some_and(|name| name.trim().ends_with("CJK SC"))
+                .is_some_and(is_simplified_chinese_family)
             {
                 push_unique(index);
             }
@@ -570,6 +575,41 @@ fn font_values(value: &str) -> impl Iterator<Item = &str> {
 
 // ── Font loader ───────────────────────────────────────────────────────────────
 
+const DEFAULT_BOLD_PATHS: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Bold.otf",
+];
+
+const DEFAULT_REGULAR_PATHS: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+fn load_bold_fallback_source(base_path: &str) -> Option<FontSource> {
+    if base_path.contains("-Regular.") {
+        let sibling = base_path.replacen("-Regular.", "-Bold.", 1);
+        if sibling != base_path {
+            if let Some(font) = load_font_source(&sibling, None) {
+                return Some(font);
+            }
+        }
+    }
+    if DEFAULT_REGULAR_PATHS.contains(&base_path) {
+        for path in DEFAULT_BOLD_PATHS {
+            if let Some(font) = load_font_source(path, None) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
 fn load_font_with_weight(weight: FontWeight) -> Option<(FontSource, Option<i32>)> {
     if let Ok(value) = std::env::var(TEXT_FONT_ENV) {
         for value in font_values(&value) {
@@ -592,28 +632,14 @@ fn load_font_with_weight(weight: FontWeight) -> Option<(FontSource, Option<i32>)
     }
 
     if font_weight_css(weight) >= 600 {
-        const BOLD_PATHS: &[&str] = &[
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-            "/usr/share/fonts/noto/NotoSansCJK-Bold.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Bold.otf",
-        ];
-        for p in BOLD_PATHS {
+        for p in DEFAULT_BOLD_PATHS {
             if let Some(font) = load_font_source(p, None) {
                 return Some((font, None));
             }
         }
     }
 
-    const PATHS: &[&str] = &[
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
-        "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    ];
-    for p in PATHS {
+    for p in DEFAULT_REGULAR_PATHS {
         if let Some(font) = load_font_source(p, None) {
             return Some((font, None));
         }
@@ -1241,16 +1267,19 @@ pub(crate) fn x11_monitor_rect_for_point<C: x11rb::connection::Connection>(
 }
 
 /// Maximum vertical body height that keeps an X11 panel on the larger side of
-/// the caret line inside `monitor` without clamping back over the caret.
+/// the caret line inside `monitor` (including `screen_margin`) without clamping
+/// back over the caret.
 pub(crate) fn x11_available_panel_body_height(
     caret_top: i32,
     caret_bottom: i32,
     monitor: MonitorRect,
     caret_gap: i32,
     shadow_inset: i32,
+    screen_margin: i32,
 ) -> f32 {
-    let below_body = (monitor.y + monitor.height) - caret_bottom - caret_gap - shadow_inset;
-    let above_body = caret_top - monitor.y - caret_gap - shadow_inset;
+    let below_body =
+        (monitor.y + monitor.height - screen_margin) - caret_bottom - caret_gap - shadow_inset;
+    let above_body = caret_top - (monitor.y + screen_margin) - caret_gap - shadow_inset;
     below_body.max(above_body).max(64) as f32
 }
 
@@ -1521,6 +1550,7 @@ impl X11OverlayPanel {
             monitor,
             self.caret_gap(),
             shadow_inset,
+            self.renderer.screen_margin(),
         );
         let now = Instant::now();
         let entrance = if self.supports_alpha {
@@ -4086,6 +4116,18 @@ impl PanelRenderer {
                     source.index,
                     weight,
                     fc_weight,
+                ) {
+                    return Some(loaded);
+                }
+            }
+        } else if font_weight_css(weight) >= 600 {
+            if let Some(source) = load_bold_fallback_source(&self.base_source.path) {
+                if let Some(loaded) = load_face_for_weight(
+                    &self.library,
+                    &source.path,
+                    source.index,
+                    weight,
+                    None,
                 ) {
                     return Some(loaded);
                 }
@@ -7473,6 +7515,7 @@ mod tests {
             monitor,
             8,
             r2.panel_shadow_inset(),
+            r2.screen_margin(),
         );
         let out = r2.render_panel_in_bounds(
             &tall,
@@ -7735,5 +7778,121 @@ mod tests {
             card_theme.candidate.padding_x,
             card_theme.candidate.inline_gap
         );
+    }
+
+    #[test]
+    fn no_fontconfig_bold_uses_bold_ttc_when_present() {
+        let regular_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        let bold_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc";
+        if !std::path::Path::new(regular_path).exists() || !std::path::Path::new(bold_path).exists()
+        {
+            return;
+        }
+        // Simulate load_font() falling back to PATHS when fontconfig is absent.
+        let source = load_font_source(regular_path, None).expect("load regular Noto CJK");
+        assert!(!source.allow_weight_lookup);
+        let renderer = PanelRenderer::with_scale(source, 2.0).expect("build renderer");
+        let loaded = renderer
+            .load_default_face_for_weight(FontWeight::Bold)
+            .expect("bold face");
+        assert_eq!(
+            loaded.embolden_strength, 0.0,
+            "without fontconfig, Bold should load NotoSansCJK-Bold.ttc instead of synthetically emboldening Regular (style={:?})",
+            loaded.face.style_name()
+        );
+        assert_eq!(loaded.face.style_name().as_deref(), Some("Bold"));
+    }
+
+    #[test]
+    fn direct_path_collection_recognizes_source_han_and_noto_sans_sc() {
+        let noto_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        if !std::path::Path::new(noto_path).exists() {
+            return;
+        }
+        // Build temporary TTC copies where the SC face is named "Noto Sans SC" or
+        // "Source Han Sans SC" (preserving exact byte length inside the OpenType
+        // name table by replacing same-length ASCII/UTF-16BE names).
+        let orig = std::fs::read(noto_path).expect("read NotoSansCJK-Regular.ttc");
+        let patch_name = |data: &[u8], from: &str, to: &str| -> Vec<u8> {
+            assert_eq!(from.len(), to.len(), "in-place patch needs equal ASCII length");
+            let mut out = data.to_vec();
+            let from_b = from.as_bytes();
+            let to_b = to.as_bytes();
+            let mut i = 0;
+            while i + from_b.len() <= out.len() {
+                if &out[i..i + from_b.len()] == from_b {
+                    out[i..i + from_b.len()].copy_from_slice(to_b);
+                    i += from_b.len();
+                } else {
+                    i += 1;
+                }
+            }
+            let from_u16: Vec<u8> = from.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let to_u16: Vec<u8> = to.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let mut j = 0;
+            while j + from_u16.len() <= out.len() {
+                if &out[j..j + from_u16.len()] == from_u16.as_slice() {
+                    out[j..j + from_u16.len()].copy_from_slice(&to_u16);
+                    j += from_u16.len();
+                } else {
+                    j += 1;
+                }
+            }
+            out
+        };
+        let lib = Library::init().expect("freetype");
+        let dir = std::env::temp_dir().join(format!("keytao-sc-name-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Rename "Noto Sans CJK SC" (16) -> "    Noto Sans SC" (16, trimmed = "Noto Sans SC")
+        // and "Noto Sans Mono CJK SC" (21) -> "   Source Han Sans SC" (21, trimmed = "Source Han Sans SC")
+        // while renaming face 2 in the second test so only "Source Han Sans SC" matches SC!
+        let noto_sc_bytes = patch_name(&orig, "Noto Sans CJK SC", "    Noto Sans SC");
+        let noto_sc_bytes = patch_name(&noto_sc_bytes, "Noto Sans Mono CJK SC", "Noto Sans Mono CJK XX");
+        let noto_sc_file = dir.join("NotoSansSC-Test.ttc");
+        std::fs::write(&noto_sc_file, &noto_sc_bytes).unwrap();
+        let src1 = load_font_source(noto_sc_file.to_str().unwrap(), None).expect("load Noto Sans SC");
+        let f1 = lib.new_face(&src1.path, src1.index).unwrap();
+        assert_eq!(
+            f1.family_name().as_deref().map(str::trim),
+            Some("Noto Sans SC"),
+            "direct path must select Noto Sans SC instead of JP face 0 (got index={} family={:?})",
+            src1.index,
+            f1.family_name()
+        );
+
+        let shs_bytes = patch_name(&orig, "Noto Sans CJK SC", "Noto Sans CJK XX");
+        let shs_bytes = patch_name(&shs_bytes, "Noto Sans Mono CJK SC", "   Source Han Sans SC");
+        let shs_file = dir.join("SourceHanSansSC-Test.ttc");
+        std::fs::write(&shs_file, &shs_bytes).unwrap();
+        let src2 = load_font_source(shs_file.to_str().unwrap(), None).expect("load Source Han Sans SC");
+        let f2 = lib.new_face(&src2.path, src2.index).unwrap();
+        assert_eq!(
+            f2.family_name().as_deref().map(str::trim),
+            Some("Source Han Sans SC"),
+            "direct path must select Source Han Sans SC instead of JP face 0 (got index={} family={:?})",
+            src2.index,
+            f2.family_name()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x11_available_panel_body_height_respects_screen_margin() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Caret at [500..540], caret_gap=8, shadow_inset=0, screen_margin=16.
+        // Below room inside margin: (1080 - 16) - 540 - 8 - 0 = 516.
+        // Without subtracting screen_margin it would return 532, touching the bottom edge.
+        let avail = x11_available_panel_body_height(500, 540, monitor, 8, 0, 16);
+        assert_eq!(avail, 516.0);
+        // Symmetric check above caret: caret at [540..580], above = 540 - 16 - 8 - 0 = 516.
+        let avail_above = x11_available_panel_body_height(540, 580, monitor, 8, 0, 16);
+        assert_eq!(avail_above, 516.0);
     }
 }

@@ -231,6 +231,55 @@ impl ImeRuntimeSession {
             .map(Self::without_prediction)
     }
 
+    /// Drop post-commit inline-replacement candidates from the active prediction
+    /// overlay unless `keep_replacement(replace, replace_tail)` returns `true`.
+    /// Pure suggestions that only add text are preserved. Returns `true` if the
+    /// overlay changed.
+    pub fn retain_inline_corrections(
+        &self,
+        mut keep_replacement: impl FnMut(Option<&str>, Option<&str>) -> bool,
+    ) -> bool {
+        let mut pending = lock_ignore_poison(&self.pending);
+        let Some(overlay) = pending.prediction.overlay.as_mut() else {
+            return false;
+        };
+        let before = overlay.candidates.len();
+        overlay.candidates.retain(|candidate| {
+            let is_inline_replacement = candidate.delete_chars.is_some_and(|n| n > 0)
+                || candidate.replace.as_deref().is_some_and(|s| !s.is_empty())
+                || candidate
+                    .replace_tail
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+            if !is_inline_replacement {
+                return true;
+            }
+            keep_replacement(
+                candidate.replace.as_deref(),
+                candidate.replace_tail.as_deref(),
+            )
+        });
+        if overlay.candidates.len() == before {
+            return false;
+        }
+        if overlay.candidates.is_empty() {
+            pending.prediction.overlay = None;
+        } else {
+            overlay.page_size = overlay.candidates.len();
+            overlay.select_keys = Some("123456789"[..overlay.page_size].into());
+            if overlay.highlighted_candidate_index >= overlay.candidates.len() {
+                overlay.highlighted_candidate_index = 0;
+            }
+        }
+        true
+    }
+
+    /// Clear all post-commit inline-replacement candidates from the active
+    /// prediction overlay while preserving pure suggestions.
+    pub fn clear_inline_corrections(&self) -> bool {
+        self.retain_inline_corrections(|_, _| false)
+    }
+
     fn without_prediction(mut state: ImeState) -> ImeState {
         state.prediction = false;
         state.prediction_loading = false;

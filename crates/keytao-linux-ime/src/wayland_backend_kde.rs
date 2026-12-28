@@ -317,16 +317,22 @@ impl App {
         }
     }
 
+    fn prune_session_corrections(&self) -> bool {
+        crate::surrounding::retain_verified_corrections(&self.session, &self.surrounding_text)
+    }
+
     fn handle_prediction(&mut self, qh: &QueueHandle<Self>) {
         if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
             return;
         }
+        let pruned = self.prune_session_corrections();
         let mut state = self.session.peek_state();
         strip_stale_corrections(&mut state, &self.surrounding_text);
         if state.prediction
             || state.cloud_start.is_some()
             || state.prediction_loading
             || self.panel_visible
+            || pruned
         {
             let theme = self.theme_resolver.current();
             self.update_kimpanel(&state, &theme);
@@ -364,6 +370,10 @@ impl App {
         }
         let previous = self.session.input_policy();
         self.session.set_input_policy(policy);
+        if !policy.composing {
+            self.surrounding_text.invalidate();
+            self.session.clear_inline_corrections();
+        }
         if previous.composing && !policy.composing {
             tracing::debug!("KDE: sensitive content type, passing keys through");
             self.key_repeat.cancel();
@@ -540,7 +550,9 @@ impl App {
         // The content changes, so a press or hover on what was drawn before
         // must not carry over to what is drawn now.
         self.panel_pointer.clear();
-        strip_stale_corrections(&mut state, &self.surrounding_text);
+        if strip_stale_corrections(&mut state, &self.surrounding_text) {
+            self.prune_session_corrections();
+        }
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -794,6 +806,7 @@ impl App {
                 backend.flush().ok();
             }
         }
+        self.prune_session_corrections();
         let before_state = self.session.state();
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
@@ -888,6 +901,13 @@ impl App {
                 menu.choose(index);
             }
             self.redraw_panel(qh);
+            return;
+        }
+        if self.prune_session_corrections() {
+            let current = self.session.peek_state();
+            let theme = self.theme_resolver.current();
+            self.update_kimpanel(&current, &theme);
+            self.show_panel(current, &theme, qh);
             return;
         }
         let state = match click {
@@ -1087,8 +1107,11 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
                 anchor,
             } => {
                 state.surrounding_text.set(text, cursor, anchor);
+                let session_pruned = state.prune_session_corrections();
                 if let Some(mut shown) = state.ime_state.clone() {
-                    if strip_stale_corrections(&mut shown, &state.surrounding_text) {
+                    if strip_stale_corrections(&mut shown, &state.surrounding_text)
+                        || session_pruned
+                    {
                         let theme = state.theme_resolver.current();
                         state.update_kimpanel(&shown, &theme);
                         state.show_panel(shown, &theme, qh);
