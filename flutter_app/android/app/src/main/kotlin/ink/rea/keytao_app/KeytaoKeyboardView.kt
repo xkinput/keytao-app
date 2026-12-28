@@ -62,15 +62,6 @@ import kotlin.math.sin
 import android.icu.text.BreakIterator
 import java.util.Locale
 
-internal fun nextRimeSwitchOptionIndex(activeIndex: Int, reset: Int?, optionCount: Int): Int {
-    require(optionCount > 0)
-    return if (activeIndex >= 0) {
-        (activeIndex + 1) % optionCount
-    } else {
-        reset?.coerceIn(0, optionCount - 1) ?: 0
-    }
-}
-
 class KeytaoKeyboardView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -156,6 +147,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val comment: String? = null,
         val clipboardKey: String? = null,
         val drawingRect: RectF = rect,
+        val selected: Boolean = false,
     )
     private data class CandidateMenuState(
         val globalIndex: Int,
@@ -191,6 +183,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val value: Float? = null,
         val step: Float? = null,
         val swatches: List<String> = emptyList(),
+        val radioGroupId: Int = 0,
     )
     private data class ToolbarAction(
         val label: String,
@@ -226,7 +219,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         FORWARD("\uea1f"), EDIT("\ueb04"), SETTINGS("\ueb20"), AI(""),
     }
     private enum class PanelItemStyle {
-        DEFAULT, SECTION, SCHEMA, OPTION, SLIDER, SWATCHES, EMPTY, MEDIA,
+        DEFAULT, SECTION, SCHEMA, OPTION, RADIO_OPTION, SLIDER, SWATCHES, EMPTY, MEDIA,
         COLOR_HUE, COLOR_SQUARE, COLOR_PREVIEW,
     }
     private enum class FunctionPanelMode { RIME, CLIPBOARD, SETTINGS, PHRASES }
@@ -758,7 +751,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         updateLanguageLayout(wasEnglish)
         rimeOptionsLoading = false
         invalidateExpandedCandidateItemsCache()
-        if (navigation.panel != KeyboardPanel.SETTINGS) resetExpandedCandidateScroll()
+        if (navigation.panel != KeyboardPanel.SETTINGS && navigation.panel != KeyboardPanel.RIME) {
+            resetExpandedCandidateScroll()
+        }
         rebuildInteractiveRects()
         invalidate()
     }
@@ -1063,7 +1058,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             expandedCandidates = emptyList()
             invalidateExpandedCandidateItemsCache()
             resetCandidateScroll()
-            if (navigation.panel != KeyboardPanel.SETTINGS) resetExpandedCandidateScroll()
+            if (navigation.panel != KeyboardPanel.SETTINGS && navigation.panel != KeyboardPanel.RIME) {
+                resetExpandedCandidateScroll()
+            }
         }
         val wasExpanded = candidatePanelExpanded
         if (next.candidatePanel.candidates.isEmpty() && !functionPanelActive) {
@@ -1824,6 +1821,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     accessibilityExpandedNodeBase + index,
                     candidate.label.ifBlank { "候选 ${candidate.index + 1}" },
                     candidate.rect,
+                    selected = candidate.selected,
                 ) { activateExpandedCandidate(candidate) }
             )
         }
@@ -2742,7 +2740,64 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val nextRects = mutableListOf<CandidateRect>()
         val nextClipboardDeleteRects = mutableListOf<ClipboardDeleteRect>()
         val drawingRects = mutableMapOf<Int, RectF>()
-        for ((index, item) in items.withIndex()) {
+        var index = 0
+        while (index < items.size) {
+            val item = items[index]
+            if (structuredRime && item.style == PanelItemStyle.RADIO_OPTION) {
+                val groupId = item.radioGroupId
+                val groupStart = index
+                while (index < items.size &&
+                    items[index].style == PanelItemStyle.RADIO_OPTION &&
+                    items[index].radioGroupId == groupId
+                ) {
+                    index++
+                }
+                val groupItems = items.subList(groupStart, index)
+                if (x > left) {
+                    x = left
+                    y += dp(KeytaoRimeSwitchPanel.RADIO_ROW_HEIGHT_DP) + gap
+                }
+                textPaint.textSize = sp(panelPrimaryTextSizeSp())
+                val placements = KeytaoRimeSwitchPanel.layoutRadioGroupCells(
+                    labels = groupItems.map { it.text },
+                    availableWidth = (right - left).coerceAtLeast(0f),
+                    gap = gap,
+                    rowHeight = dp(KeytaoRimeSwitchPanel.RADIO_ROW_HEIGHT_DP),
+                    horizontalChrome = dp(KeytaoRimeSwitchPanel.RADIO_HORIZONTAL_CHROME_DP),
+                    minCellWidth = dp(KeytaoRimeSwitchPanel.RADIO_MIN_CELL_WIDTH_DP),
+                    measureText = { label -> textPaint.measureText(label) },
+                )
+                var groupBottom = y
+                for (placement in placements) {
+                    val groupItem = groupItems[placement.index]
+                    val rect = RectF(
+                        left + placement.left,
+                        y + placement.top,
+                        left + placement.left + placement.width,
+                        y + placement.top + placement.height,
+                    )
+                    groupBottom = max(groupBottom, rect.bottom)
+                    if (rect.bottom >= top && rect.top <= bottom) {
+                        drawingRects[groupItem.index] = rect
+                        if (groupItem.command != null) {
+                            nextRects += CandidateRect(
+                                index = groupItem.index,
+                                rect = rect,
+                                global = false,
+                                command = groupItem.command,
+                                label = groupItem.text,
+                                comment = groupItem.comment,
+                                drawingRect = rect,
+                                selected = groupItem.selected,
+                            )
+                        }
+                    }
+                }
+                contentBottom = max(contentBottom, groupBottom + visualScrollY)
+                x = left
+                y = groupBottom + gap
+                continue
+            }
             val chipWidth: Float
             val itemRowHeight: Float
             if (structuredRime) {
@@ -2818,6 +2873,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         comment = item.comment,
                         clipboardKey = item.clipboardKey,
                         drawingRect = rect,
+                        selected = item.selected,
                     )
                 }
                 item.clipboardKey?.let { clipboardKey ->
@@ -2856,6 +2912,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             } else if (columns == null) {
                 x = rect.right + gap
             }
+            index++
         }
         expandedCandidateContentHeight = (contentBottom - top + gap).coerceAtLeast(panelHeight)
         expandedCandidateRects = nextRects
@@ -3090,11 +3147,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     style = PanelItemStyle.SECTION,
                 )
             )
-            val visibleSwitches = rimeOptionsState.switches.filterNot { schemaSwitch ->
-                config.englishMode == "schema" && rimeOptionsState.englishSchemaId != null &&
-                    schemaSwitch.optionNames.contains("ascii_mode")
-            }
-            if (visibleSwitches.isEmpty()) {
+            val switchEntries = KeytaoRimeSwitchPanel.resolveEntries(
+                switches = rimeOptionsState.switches,
+                options = rimeOptionsState.options,
+                hideAsciiMode = config.englishMode == "schema" && rimeOptionsState.englishSchemaId != null,
+            )
+            if (switchEntries.isEmpty()) {
                 items.add(
                     CandidateDrawItem(
                         index = -3100,
@@ -3104,9 +3162,52 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     )
                 )
             } else {
-                visibleSwitches.forEachIndexed { index, schemaSwitch ->
-                    val itemIndex = if (index < 900) -3100 - index else Int.MIN_VALUE + items.size
-                    items.add(rimeSwitchItem(itemIndex, schemaSwitch))
+                var nextSwitchItemIndex = -3100
+                var nextRadioGroupId = 1
+                fun allocItemIndex(): Int {
+                    val idx = if (nextSwitchItemIndex > -3999) nextSwitchItemIndex-- else Int.MIN_VALUE + items.size
+                    return idx
+                }
+                for (entry in switchEntries) {
+                    when (entry) {
+                        is KeytaoRimeSwitchPanelEntry.Toggle -> {
+                            items.add(
+                                CandidateDrawItem(
+                                    index = allocItemIndex(),
+                                    label = entry.label,
+                                    text = entry.stateLabel,
+                                    selected = entry.enabled,
+                                    command = KeyCommand(
+                                        KeyCommandTypes.RIME_OPTION,
+                                        entry.name,
+                                        (!entry.enabled).toString(),
+                                    ),
+                                    style = PanelItemStyle.OPTION,
+                                )
+                            )
+                        }
+                        is KeytaoRimeSwitchPanelEntry.RadioGroup -> {
+                            val groupId = nextRadioGroupId++
+                            val action = KeytaoRimeSwitchPanel.encodeRadioGroupAction(entry.allRawOptions)
+                            for (option in entry.options) {
+                                items.add(
+                                    CandidateDrawItem(
+                                        index = allocItemIndex(),
+                                        label = "",
+                                        text = option.label,
+                                        selected = option.selected,
+                                        command = KeyCommand(
+                                            KeyCommandTypes.RIME_OPTION,
+                                            option.optionName,
+                                            action,
+                                        ),
+                                        style = PanelItemStyle.RADIO_OPTION,
+                                        radioGroupId = groupId,
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
             if (rimeOptionsState.keyboards.isNotEmpty()) {
@@ -3176,57 +3277,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 global = true,
             )
         }.filterNot { item -> !functionPanelActive && item.index in visibleCandidateGlobalIndexes }
-    }
-
-    private fun rimeSwitchItem(itemIndex: Int, schemaSwitch: KeytaoRimeSchemaSwitch): CandidateDrawItem {
-        if (schemaSwitch.options.isNotEmpty()) {
-            val activeIndex = schemaSwitch.options.indexOfFirst { rimeOptionsState.options[it] == true }
-            val currentOption = schemaSwitch.options.getOrNull(activeIndex)
-            val nextIndex = nextRimeSwitchOptionIndex(
-                activeIndex = activeIndex,
-                reset = schemaSwitch.reset,
-                optionCount = schemaSwitch.options.size,
-            )
-            val labels = schemaSwitch.states.ifEmpty { schemaSwitch.options }
-            return CandidateDrawItem(
-                index = itemIndex,
-                label = labels.joinToString(" / "),
-                text = if (activeIndex >= 0) {
-                    schemaSwitch.states.getOrNull(activeIndex) ?: currentOption.orEmpty()
-                } else {
-                    "未选择"
-                },
-                selected = activeIndex >= 0,
-                command = KeyCommand(
-                    KeyCommandTypes.RIME_OPTION,
-                    schemaSwitch.options[nextIndex],
-                    "choice:${currentOption.orEmpty()}",
-                ),
-                style = PanelItemStyle.OPTION,
-                statusLabel = "切换",
-            )
-        }
-
-        val name = schemaSwitch.name.orEmpty()
-        val enabled = rimeOptionsState.options[name] == true
-        val stateLabel = schemaSwitch.states.getOrNull(if (enabled) 1 else 0)
-            ?: if (enabled) "开" else "关"
-        return CandidateDrawItem(
-            index = itemIndex,
-            label = if (schemaSwitch.states.size >= 2) {
-                schemaSwitch.states.take(2).joinToString(" / ")
-            } else {
-                name
-            },
-            text = stateLabel,
-            selected = enabled,
-            command = KeyCommand(
-                KeyCommandTypes.RIME_OPTION,
-                name,
-                (!enabled).toString(),
-            ),
-            style = PanelItemStyle.OPTION,
-        )
     }
 
     private fun expandedCandidateItemsSignature(): String {
@@ -3686,6 +3736,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         when (item.style) {
             PanelItemStyle.SCHEMA -> drawRimeSchemaRow(canvas, displayItem, rect)
             PanelItemStyle.OPTION -> drawRimeOptionPill(canvas, displayItem, rect)
+            PanelItemStyle.RADIO_OPTION -> drawRimeRadioOptionCell(canvas, displayItem, rect)
             PanelItemStyle.SLIDER -> drawSettingsSlider(canvas, displayItem, rect)
             PanelItemStyle.SWATCHES -> drawSettingsSwatches(canvas, displayItem, rect)
             PanelItemStyle.MEDIA -> drawClipboardMediaRow(canvas, displayItem, rect)
@@ -4191,6 +4242,33 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         textPaint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
         val name = TextUtils.ellipsize(item.label, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
         canvas.drawText(name, textLeft, rect.centerY() + textBaselineOffset(textPaint), textPaint)
+    }
+
+    private fun drawRimeRadioOptionCell(canvas: Canvas, item: CandidateDrawItem, rect: RectF) {
+        val radioCenterX = rect.left + dp(15f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(if (item.selected) 2f else 1.4f)
+        paint.color = if (item.selected) {
+            theme.candidateSelectedForeground.toArgb()
+        } else {
+            theme.commentColor.toArgb()
+        }
+        canvas.drawCircle(radioCenterX, rect.centerY(), dp(5f), paint)
+        if (item.selected) {
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(radioCenterX, rect.centerY(), dp(2.5f), paint)
+        }
+        val textLeft = rect.left + dp(26f)
+        val maxWidth = (rect.right - dp(10f) - textLeft).coerceAtLeast(0f)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = sp(panelPrimaryTextSizeSp())
+        textPaint.color = if (item.selected) {
+            theme.candidateSelectedForeground.toArgb()
+        } else {
+            theme.candidateForeground.toArgb()
+        }
+        val label = TextUtils.ellipsize(item.text, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(label, textLeft, rect.centerY() + textBaselineOffset(textPaint), textPaint)
     }
 
     private fun drawRimeOptionPill(canvas: Canvas, item: CandidateDrawItem, rect: RectF) {
