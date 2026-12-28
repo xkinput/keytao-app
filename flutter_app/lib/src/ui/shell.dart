@@ -1,3 +1,5 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/gestures.dart'
     show
         DragStartBehavior,
@@ -16,7 +18,9 @@ import 'features/about/about_page.dart';
 import 'features/input/input_page.dart';
 import 'features/keyboard/recommended_keyboard_dialog.dart';
 import 'features/library/library_page.dart';
+import 'features/search/search_reveal.dart' show SearchReveal;
 import 'features/settings/settings_page.dart';
+import 'features/settings/tools_page.dart';
 import 'features/skin/skin_page.dart';
 import 'features/account/login.dart';
 import 'shell_cover.dart';
@@ -35,6 +39,7 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _aiDialogScheduled = false;
   bool _loginDialogScheduled = false;
+  bool _voiceRouteScheduled = false;
   bool _cloudDialogOpen = false;
   bool _recommendedKeyboardDialogOpen = false;
   late AppPage _shown = widget.controller.activePage;
@@ -112,6 +117,31 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _shown = c.activePage;
       _collapse[_shown]!.value = 0;
       closeSubPages(c);
+    }
+    if (c.bridgeReady && !_voiceRouteScheduled && c.takeVoiceRouteRequest()) {
+      _voiceRouteScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _voiceRouteScheduled = false;
+        if (!mounted) return;
+        closeSubPages(c).then((left) {
+          if (!left || !mounted) return;
+          c.selectPage(AppPage.settings);
+          if (c.isMobile) {
+            unawaited(
+              openSubPage(context, c, (_) => ToolsPage(controller: c)),
+            );
+            SearchReveal.of(c).request(
+              page: ToolsPage.title,
+              targetId: 'voice-section',
+            );
+          } else if (c.supportsDesktopVoice) {
+            SearchReveal.of(c).request(
+              page: AppPage.settings.heading,
+              targetId: 'voice-card',
+            );
+          }
+        });
+      });
     }
     if (_aiDialogScheduled) return;
     if (c.isMobile &&

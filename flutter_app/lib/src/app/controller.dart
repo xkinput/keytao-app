@@ -521,6 +521,7 @@ class AppController extends ChangeNotifier {
   bool get isAndroid => info.platform == BridgePlatform.android;
   bool get isWindows => info.platform == BridgePlatform.windows;
   bool get isLinux => info.platform == BridgePlatform.linux;
+  bool get supportsDesktopVoice => !isMobile && info.desktopVoiceSupported;
   bool get usesIbusSystemPanel =>
       isLinux && ibusSystemPanelDesktop(xdgCurrentDesktop);
   bool get isIos => info.platform == BridgePlatform.ios;
@@ -567,7 +568,24 @@ class AppController extends ChangeNotifier {
     'insert-code-word': 'insert_code_word',
   };
 
+  bool _pendingVoiceRoute = false;
+  void requestVoiceSettingsRoute() {
+    _pendingVoiceRoute = true;
+    selectPage(AppPage.settings);
+    _changed();
+  }
+
+  bool takeVoiceRouteRequest() {
+    if (!_pendingVoiceRoute) return false;
+    _pendingVoiceRoute = false;
+    return true;
+  }
+
   bool handleLuaActionUrl(String rawUrl) {
+    if (rawUrl == 'keytao://ime/voice') {
+      requestVoiceSettingsRoute();
+      return true;
+    }
     final uri = Uri.tryParse(rawUrl.trim());
     if (uri == null ||
         uri.scheme.toLowerCase() != 'keytao' ||
@@ -1404,6 +1422,20 @@ class AppController extends ChangeNotifier {
     _desktopAiLiveTranslateHotkey = shortcuts.liveTranslate;
     _desktopAiLivePolishHotkey = shortcuts.livePolish;
   }
+
+  String? _desktopVoiceHotkey;
+  String? _desktopVoiceEngine;
+  String get desktopVoiceHotkey => _desktopVoiceHotkey ?? 'Control+Alt+r';
+  set desktopVoiceHotkey(String value) => _desktopVoiceHotkey = value;
+  String get desktopVoiceEngine =>
+      _desktopVoiceEngine ??
+      (info.platform == BridgePlatform.macOs ? 'system' : 'sensevoice');
+  set desktopVoiceEngine(String value) => _desktopVoiceEngine = value;
+
+  void _applyDesktopVoiceSettings(core.DesktopVoiceSettingsDto settings) {
+    _desktopVoiceHotkey = settings.hotkey;
+    _desktopVoiceEngine = settings.engine;
+  }
   ComponentVersionsDto? versions;
   RuntimeLogSettingsDto? logSettings;
   DebugLogFileDto? runtimeLog;
@@ -2085,9 +2117,10 @@ class AppController extends ChangeNotifier {
       (speechModelBusy && !_speechModelDeleting) ||
       speechModel?.kind == 'downloading';
   bool get canCancelSpeechModelDownload => isDownloadingSpeechModel;
-  bool get isSenseVoiceSelected =>
-      voiceInput?['usesSenseVoice'] == true ||
-      voiceInput?['preferredEngineComponent'] == 'keytao:sensevoice';
+  bool get isSenseVoiceSelected => !isMobile
+      ? desktopVoiceEngine == 'sensevoice'
+      : voiceInput?['usesSenseVoice'] == true ||
+            voiceInput?['preferredEngineComponent'] == 'keytao:sensevoice';
   BigInt get speechModelTotalBytes {
     final total = speechModel?.total ?? BigInt.zero;
     if (total > BigInt.zero) return total;
@@ -3284,6 +3317,13 @@ class AppController extends ChangeNotifier {
         read(() async {
           _applyDesktopAiShortcuts(await core.getDesktopAiShortcuts());
         }),
+        read(() async {
+          _applyDesktopVoiceSettings(await core.getDesktopVoiceSettings());
+        }),
+        if (supportsDesktopVoice)
+          read(() async {
+            await _readSpeechModel(checkRemote: true);
+          }),
       ],
     ]);
     if (!isAndroid || storageReady) {
@@ -7373,6 +7413,10 @@ class AppController extends ChangeNotifier {
         voiceInput = _selectSenseVoiceAfterDownload
             ? await android.setVoiceEngine('keytao:sensevoice')
             : await android.voiceInputStatus();
+      } else if (!isMobile && _selectSenseVoiceAfterDownload && !_disposed) {
+        _applyDesktopVoiceSettings(
+          await core.setDesktopVoiceEngine(engine: 'sensevoice'),
+        );
       }
       return true;
     } catch (failure) {
@@ -7411,6 +7455,12 @@ class AppController extends ChangeNotifier {
         voiceInput = wasUsingSenseVoice
             ? await android.setVoiceEngine(null)
             : await android.voiceInputStatus();
+      } else if (info.platform == BridgePlatform.macOs &&
+          !_disposed &&
+          wasUsingSenseVoice) {
+        _applyDesktopVoiceSettings(
+          await core.setDesktopVoiceEngine(engine: 'system'),
+        );
       }
       return true;
     } catch (failure) {
@@ -8274,11 +8324,20 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> _refreshDesktopVoiceSettings() async {
+    if (isMobile || _disposed) return;
+    try {
+      final settings = await core.getDesktopVoiceSettings();
+      if (!_disposed) _applyDesktopVoiceSettings(settings);
+    } catch (_) {}
+  }
+
   Future<bool> saveDesktopEnglishSwitchKey(String value) => run(() async {
     final saved = await core.setDesktopEnglishSwitchKey(key: value);
     desktopEnglishSwitchKey = saved.key;
     desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
     await _refreshDesktopAiShortcuts();
+    await _refreshDesktopVoiceSettings();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopSwitcherHotkey(String value) => run(() async {
@@ -8286,6 +8345,7 @@ class AppController extends ChangeNotifier {
     desktopSwitcherHotkey = saved.key;
     desktopSchemaSwitcherHotkeys = saved.schemaKeys;
     await _refreshDesktopAiShortcuts();
+    await _refreshDesktopVoiceSettings();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopAiShortcut(String action, String value) =>
@@ -8293,7 +8353,17 @@ class AppController extends ChangeNotifier {
         _applyDesktopAiShortcuts(
           await core.setDesktopAiShortcut(action: action, key: value),
         );
+        await _refreshDesktopVoiceSettings();
       }, waitForDeployment: true);
+  Future<bool> saveDesktopVoiceHotkey(String value) => run(() async {
+    _applyDesktopVoiceSettings(await core.setDesktopVoiceHotkey(key: value));
+    await _refreshDesktopAiShortcuts();
+  }, waitForDeployment: true);
+  Future<bool> saveDesktopVoiceEngine(String engine) => run(() async {
+    _applyDesktopVoiceSettings(
+      await core.setDesktopVoiceEngine(engine: engine),
+    );
+  }, waitForDeployment: true);
 
   Future<bool> open(String value) async {
     if (_disposed) return false;

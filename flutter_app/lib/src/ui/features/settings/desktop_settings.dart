@@ -5,9 +5,11 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart';
 import 'key_recorder.dart';
+import 'speech_model_widgets.dart';
 import 'switch_keys.dart';
 
 class DesktopSettings extends StatelessWidget {
@@ -20,7 +22,10 @@ class DesktopSettings extends StatelessWidget {
     PageColumns(
       flex: const [7, 5],
       children: [
-        _keys(context),
+        _groups([
+          _keys(context),
+          if (controller.supportsDesktopVoice) _voice(context),
+        ]),
         _groups([
           _app(),
           if (controller.isWindows &&
@@ -38,6 +43,22 @@ class DesktopSettings extends StatelessWidget {
     children: children,
   );
 
+  Map<String, String> _conflictsFor(String excludeOwner) {
+    final c = controller;
+    return buildShortcutConflicts(
+      englishSwitchKey: c.desktopEnglishSwitchKey,
+      schemaEnglishSwitchKeys: c.desktopSchemaEnglishSwitchKeys,
+      switcherHotkey: c.desktopSwitcherHotkey,
+      schemaSwitcherHotkeys: c.desktopSchemaSwitcherHotkeys,
+      includeAiShortcuts: true,
+      aiAssistantHotkey: c.desktopAiAssistantHotkey,
+      aiLiveTranslateHotkey: c.desktopAiLiveTranslateHotkey,
+      aiLivePolishHotkey: c.desktopAiLivePolishHotkey,
+      voiceHotkey: c.supportsDesktopVoice ? c.desktopVoiceHotkey : null,
+      excludeOwner: excludeOwner,
+    );
+  }
+
   Widget _keys(BuildContext context) {
     final c = controller;
     final isMacOs = c.info.platform == BridgePlatform.macOs;
@@ -45,18 +66,6 @@ class DesktopSettings extends StatelessWidget {
     final editable = !c.busyOutsideDeployment;
     final englishKeys = c.desktopSchemaEnglishSwitchKeys;
     final menuKeys = c.desktopSchemaSwitcherHotkeys;
-    Map<String, String> conflictsFor(String excludeOwner) =>
-        buildShortcutConflicts(
-          englishSwitchKey: c.desktopEnglishSwitchKey,
-          schemaEnglishSwitchKeys: englishKeys,
-          switcherHotkey: c.desktopSwitcherHotkey,
-          schemaSwitcherHotkeys: menuKeys,
-          includeAiShortcuts: true,
-          aiAssistantHotkey: c.desktopAiAssistantHotkey,
-          aiLiveTranslateHotkey: c.desktopAiLiveTranslateHotkey,
-          aiLivePolishHotkey: c.desktopAiLivePolishHotkey,
-          excludeOwner: excludeOwner,
-        );
     return SettingGroup(
       title: '输入与快捷键',
       children: [
@@ -87,7 +96,7 @@ class DesktopSettings extends StatelessWidget {
               currentKey: current,
               isMacOs: isMacOs,
               schemaKeys: englishKeys,
-              takenKeys: conflictsFor(AppStrings.englishSwitchKey),
+              takenKeys: _conflictsFor(AppStrings.englishSwitchKey),
             ),
           ),
           _KeyRow(
@@ -107,7 +116,7 @@ class DesktopSettings extends StatelessWidget {
               currentKey: current,
               isMacOs: isMacOs,
               schemaKeys: menuKeys,
-              takenKeys: conflictsFor(AppStrings.switcherHotkey),
+              takenKeys: _conflictsFor(AppStrings.switcherHotkey),
             ),
           ),
           for (final (action, label, value, recordKey) in [
@@ -150,7 +159,7 @@ class DesktopSettings extends StatelessWidget {
                 currentKey: current,
                 defaultKey: aiShortcutDefault(action, isLinux: isLinux),
                 isMacOs: isMacOs,
-                takenKeys: conflictsFor(label),
+                takenKeys: _conflictsFor(label),
               ),
             ),
         ],
@@ -161,6 +170,124 @@ class DesktopSettings extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  Widget _voice(BuildContext context) {
+    final c = controller;
+    final isMacOs = c.info.platform == BridgePlatform.macOs;
+    final editable = !c.busyOutsideDeployment;
+    final model = speechModelViewFromStatus(
+      isDownloading: c.isDownloadingSpeechModel,
+      doneBytes: c.speechModelDoneBytes,
+      totalBytes: c.speechModelTotalBytes,
+      dto: c.speechModel,
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s12,
+      children: [
+        SearchMark(
+          label: AppStrings.voiceInput,
+          targetId: 'voice-card',
+          radius: AppRadius.lg,
+          child: SettingGroup(
+            title: AppStrings.voiceInput,
+            children: [
+              _KeyRow(
+                label: AppStrings.voiceHotkey,
+                byScheme: null,
+                value: c.desktopVoiceHotkey,
+                presets: voiceHotkeyPresets(isMacOs: isMacOs),
+                nameOf: (key) => aiShortcutLabel(key, isMacOs: isMacOs),
+                recordKey: const ValueKey('voice-hotkey-record-button'),
+                onChanged: editable ? c.saveDesktopVoiceHotkey : null,
+                onRecord: (current) => showAiShortcutDialog(
+                  context,
+                  title: '录制${AppStrings.voiceHotkey}',
+                  currentKey: current,
+                  defaultKey: voiceHotkeyDefault,
+                  isMacOs: isMacOs,
+                  takenKeys: _conflictsFor(AppStrings.voiceInput),
+                ),
+              ),
+              if (isMacOs)
+                SettingTile(
+                  label: AppStrings.voiceEngine,
+                  enabled: editable,
+                  control: SizedBox(
+                    width: 180,
+                    child: AppSelect<String>(
+                      key: const ValueKey('desktop-voice-engine-select'),
+                      label: AppStrings.voiceEngine,
+                      options: const {
+                        'system': AppStrings.macosVoiceRecognition,
+                        'sensevoice': senseVoiceEngineName,
+                      },
+                      value: c.desktopVoiceEngine,
+                      onChanged: editable
+                          ? (next) => _chooseVoiceEngine(context, next, model)
+                          : null,
+                    ),
+                  ),
+                )
+              else
+                const SettingTile(
+                  label: AppStrings.voiceEngine,
+                  value: senseVoiceEngineName,
+                ),
+              SpeechModelRow(
+                model: model,
+                busy: c.speechModelBusy,
+                onDownload: () => _askAndDownloadSpeechModel(
+                  context,
+                  model,
+                  selectWhenDone: !isMacOs,
+                ),
+                onCancel: c.cancelSpeechModelDownload,
+                onUpdate: () => c.downloadSpeechModel(),
+                onDelete: c.deleteSpeechModel,
+              ),
+            ],
+          ),
+        ),
+        if (c.speechModelError case final error?)
+          NoticeBanner(tone: Tone.error, title: error),
+      ],
+    );
+  }
+
+  Future<void> _askAndDownloadSpeechModel(
+    BuildContext context,
+    SpeechModelView model, {
+    bool selectWhenDone = false,
+  }) async {
+    final confirmed = await showSenseVoiceDownloadDialog(
+      context,
+      size: model.displaySize,
+    );
+    if (confirmed && context.mounted) {
+      await controller.downloadSpeechModel(selectWhenDone: selectWhenDone);
+    }
+  }
+
+  Future<void> _chooseVoiceEngine(
+    BuildContext context,
+    String engine,
+    SpeechModelView model,
+  ) async {
+    if (engine == controller.desktopVoiceEngine) return;
+    if (engine == 'sensevoice') {
+      if (model.phase == SpeechModelPhase.none) {
+        await _askAndDownloadSpeechModel(context, model, selectWhenDone: true);
+        return;
+      }
+      if (model.phase == SpeechModelPhase.downloading) {
+        await controller.downloadSpeechModel(selectWhenDone: true);
+        return;
+      }
+    }
+    await controller.saveDesktopVoiceEngine(engine);
   }
 
   Widget _app() {

@@ -131,8 +131,10 @@ abstract final class AppStrings {
   static const candidateFontSize = '候选字号';
   static const candidatePanelMaxWidth = '候选条最大宽度';
   static const voiceInput = '语音输入';
+  static const voiceHotkey = '语音快捷键';
   static const voiceInputEnabled = '启用长按空格语音输入';
   static const voiceEngine = '当前语音引擎';
+  static const macosVoiceRecognition = 'macOS 语音识别';
   static const voicePermission = '录音权限';
   static const voicePermissionGranted = '已开启';
   static const voicePermissionMissing = '未开启';

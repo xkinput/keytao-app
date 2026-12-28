@@ -1015,6 +1015,16 @@ Future<DesktopAiShortcutsDto> setDesktopAiShortcut({
   key: key,
 );
 
+Future<DesktopVoiceSettingsDto> getDesktopVoiceSettings() =>
+    RustLib.instance.api.crateApiCoreGetDesktopVoiceSettings();
+
+Future<DesktopVoiceSettingsDto> setDesktopVoiceHotkey({required String key}) =>
+    RustLib.instance.api.crateApiCoreSetDesktopVoiceHotkey(key: key);
+
+Future<DesktopVoiceSettingsDto> setDesktopVoiceEngine({
+  required String engine,
+}) => RustLib.instance.api.crateApiCoreSetDesktopVoiceEngine(engine: engine);
+
 Future<int?> getCandidatePageSize() =>
     RustLib.instance.api.crateApiCoreGetCandidatePageSize();
 
@@ -1412,6 +1422,24 @@ class DesktopSwitcherHotkeyDto {
           runtimeType == other.runtimeType &&
           key == other.key &&
           schemaKeys == other.schemaKeys;
+}
+
+class DesktopVoiceSettingsDto {
+  final String hotkey;
+  final String engine;
+
+  const DesktopVoiceSettingsDto({required this.hotkey, required this.engine});
+
+  @override
+  int get hashCode => hotkey.hashCode ^ engine.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DesktopVoiceSettingsDto &&
+          runtimeType == other.runtimeType &&
+          hotkey == other.hotkey &&
+          engine == other.engine;
 }
 
 class DictionaryPageDto {
