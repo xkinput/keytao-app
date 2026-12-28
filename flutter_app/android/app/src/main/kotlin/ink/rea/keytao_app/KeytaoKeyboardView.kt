@@ -2052,6 +2052,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             verticalGap = keyboardVerticalGap(),
             minInset = dp(KeytaoRowLayout.MIN_BAR_INSET_DP),
             minControlHeight = dp(KeytaoRowLayout.MIN_BAR_CONTROL_HEIGHT_DP),
+            keyInsetY = dp(theme.keyInsetYDp),
         )
     }
 
@@ -7812,6 +7813,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 minShrunkGap = dp(KeytaoRowLayout.MIN_SHRUNK_GAP_DP),
                 minBarInset = dp(KeytaoRowLayout.MIN_BAR_INSET_DP),
                 minBarControlHeight = dp(KeytaoRowLayout.MIN_BAR_CONTROL_HEIGHT_DP),
+                keyInsetY = dp(theme.keyInsetYDp),
             )
             resolvedBarInset = metrics.barInset
             val startY = top + metrics.startOffset
@@ -8022,7 +8024,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     ?: when {
                         spec.label.isBlank() && customAction.type == KeyCommandTypes.MODE -> when (customAction.value) {
                             "chinese" -> ToolbarIcon.CHINESE
-                            "ascii" -> ToolbarIcon.ENGLISH
+                            "ascii", "english" -> ToolbarIcon.ENGLISH
                             else -> if (isEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE
                         }
                         customAction.type == KeyCommandTypes.EDIT -> toolbarIconFromEdit(
@@ -10647,7 +10649,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             if (raw.isNotEmpty() && raw !in defaultModeLabels) return null
             return when (command.value) {
                 "chinese" -> MODE_ICON_CHINESE
-                "ascii" -> MODE_ICON_ENGLISH
+                "ascii", "english" -> MODE_ICON_ENGLISH
                 else -> if (english) MODE_ICON_ENGLISH else MODE_ICON_CHINESE
             }
         }

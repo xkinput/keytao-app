@@ -132,6 +132,9 @@ class KeytaoRowLayoutTest {
     fun `language toggle uses alphabet icons, respects own custom labels, and keeps screen reader hints`() {
         val defaultModeKey = KeySpec(label = "中", value = "", action = KeyCommand(KeyCommandTypes.MODE))
         val blankModeKey = KeySpec(label = "", value = "", action = KeyCommand(KeyCommandTypes.MODE))
+        val chineseValueModeKey = KeySpec(label = "", value = "", action = KeyCommand(KeyCommandTypes.MODE, "chinese"))
+        val englishValueModeKey = KeySpec(label = "", value = "", action = KeyCommand(KeyCommandTypes.MODE, "english"))
+        val asciiValueModeKey = KeySpec(label = "", value = "", action = KeyCommand(KeyCommandTypes.MODE, "ascii"))
         val customLabelModeKey = KeySpec(label = "切换", value = "", action = KeyCommand(KeyCommandTypes.MODE))
         val forcedLabelModeKey = KeySpec(label = "中", value = "", icon = "label", action = KeyCommand(KeyCommandTypes.MODE))
 
@@ -139,6 +142,10 @@ class KeytaoRowLayoutTest {
         assertEquals("\uf1e1", KeytaoKeyboardView.modeKeyIconGlyph(defaultModeKey, defaultModeKey.action, english = true))
         assertEquals("\uf8c5", KeytaoKeyboardView.modeKeyIconGlyph(blankModeKey, blankModeKey.action, english = false))
         assertEquals("\uf1e1", KeytaoKeyboardView.modeKeyIconGlyph(blankModeKey, blankModeKey.action, english = true))
+        // Fixed chinese/english/ascii mode keys always show their value's icon regardless of current state.
+        assertEquals("\uf8c5", KeytaoKeyboardView.modeKeyIconGlyph(chineseValueModeKey, chineseValueModeKey.action, english = true))
+        assertEquals("\uf1e1", KeytaoKeyboardView.modeKeyIconGlyph(englishValueModeKey, englishValueModeKey.action, english = false))
+        assertEquals("\uf1e1", KeytaoKeyboardView.modeKeyIconGlyph(asciiValueModeKey, asciiValueModeKey.action, english = false))
         assertEquals(null, KeytaoKeyboardView.modeKeyIconGlyph(customLabelModeKey, customLabelModeKey.action, english = false))
         assertEquals(null, KeytaoKeyboardView.modeKeyIconGlyph(forcedLabelModeKey, forcedLabelModeKey.action, english = false))
 
@@ -146,5 +153,55 @@ class KeytaoRowLayoutTest {
         assertEquals("英文", KeytaoKeyboardView.languageModeAccessibilityLabel(english = true))
         assertEquals("点按切换到英文", KeytaoKeyboardView.languageModeAccessibilityHint(english = false))
         assertEquals("点按切换到中文", KeytaoKeyboardView.languageModeAccessibilityHint(english = true))
+    }
+
+    @Test
+    fun `visible gap below bar matches row gap within 1dp with vertical key inset`() {
+        val barHeight = 50f
+        for (iy in listOf(1.5f, 2.5f)) {
+            for (g in listOf(6f, 20f)) {
+                for (rows in listOf(4, 5)) {
+                    for (height in listOf(160f, 238f, 340f)) {
+                        val m = KeytaoRowLayout.computeRowStack(
+                            availableHeight = height,
+                            rowCount = rows,
+                            barHeight = barHeight,
+                            verticalGap = g,
+                            keyInsetY = iy,
+                        )
+                        val visibleBarToRow0 = m.barInset + m.startOffset + iy
+                        val visibleRowToRow = m.rowGap + 2f * iy
+                        val diff = kotlin.math.abs(visibleBarToRow0 - visibleRowToRow)
+                        assertTrue(
+                            "iy=$iy G=$g rows=$rows H=$height: bar->row0=$visibleBarToRow0 vs row->row=$visibleRowToRow (diff=$diff)",
+                            diff <= 1.0f + 0.001f,
+                        )
+                        val total = m.startOffset + rows * m.rowHeight + rows * m.rowGap
+                        assertEquals("sum fits exactly (iy=$iy G=$g rows=$rows H=$height)", height, total, 0.05f)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `text or boolean gapLeft and gapRight drop only the bad field without dropping key or layout`() {
+        val json = """
+            {
+              "rows": [[
+                {"label": "a", "value": "a", "gapLeft": "bad", "gapRight": true},
+                {"label": "b", "value": "b", "gapLeft": false, "gapRight": "1.2"},
+                {"label": "c", "value": "c", "gapLeft": 0.5, "gapRight": 1.2}
+              ]]
+            }
+        """.trimIndent()
+        val parsed = KeytaoAndroidImeConfig.parseKeyboardJsonForTest(json)
+        assertEquals(3, parsed.size)
+        assertEquals(0f, parsed[0].gapLeft, 0.001f)
+        assertEquals(0f, parsed[0].gapRight, 0.001f)
+        assertEquals(0f, parsed[1].gapLeft, 0.001f)
+        assertEquals(0f, parsed[1].gapRight, 0.001f)
+        assertEquals(0.5f, parsed[2].gapLeft, 0.001f)
+        assertEquals(1.2f, parsed[2].gapRight, 0.001f)
     }
 }

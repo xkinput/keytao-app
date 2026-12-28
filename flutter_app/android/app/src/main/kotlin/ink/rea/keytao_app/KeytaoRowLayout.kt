@@ -32,15 +32,17 @@ internal object KeytaoRowLayout {
         verticalGap: Float,
         minInset: Float = MIN_BAR_INSET_DP,
         minControlHeight: Float = MIN_BAR_CONTROL_HEIGHT_DP,
+        keyInsetY: Float = 0f,
     ): Float {
         val maxInset = ((barHeight - minControlHeight) / 2f).coerceAtLeast(0f)
         val floor = min(minInset, maxInset)
-        return verticalGap.coerceIn(floor, maxInset)
+        val target = (verticalGap + keyInsetY.coerceAtLeast(0f))
+        return target.coerceIn(floor, maxInset)
     }
 
     /**
      * Vertical stack for every non-scrolling key layer:
-     * - Normal room: gap = G, inset = clamp(G, 4, (bar - 30) / 2), start = max(0, G - inset),
+     * - Normal room: gap = G, inset = clamp(G + iy, 4, (bar - 30) / 2), start = max(0, G + iy - inset),
      *   rowHeight = (H - start - rows * G) / rows.
      * - Little room (rowHeight < minKeyHeight): shrink gap down to minShrunkGap (never growing
      *   a smaller configured gap), recompute inset and start from G', and share the room exactly
@@ -55,12 +57,14 @@ internal object KeytaoRowLayout {
         minShrunkGap: Float = MIN_SHRUNK_GAP_DP,
         minBarInset: Float = MIN_BAR_INSET_DP,
         minBarControlHeight: Float = MIN_BAR_CONTROL_HEIGHT_DP,
+        keyInsetY: Float = 0f,
     ): KeyRowStackMetrics {
         val rows = rowCount.coerceAtLeast(1)
         val height = availableHeight.coerceAtLeast(0f)
         val configuredGap = verticalGap.coerceAtLeast(0f)
-        val initialInset = barInset(barHeight, configuredGap, minBarInset, minBarControlHeight)
-        val initialStart = (configuredGap - initialInset).coerceAtLeast(0f)
+        val safeKeyInsetY = keyInsetY.coerceAtLeast(0f)
+        val initialInset = barInset(barHeight, configuredGap, minBarInset, minBarControlHeight, safeKeyInsetY)
+        val initialStart = (configuredGap + safeKeyInsetY - initialInset).coerceAtLeast(0f)
         val initialRowHeight = (height - initialStart - rows * configuredGap) / rows
         val effectiveGap = if (initialRowHeight < minKeyHeight && configuredGap > minShrunkGap) {
             val shrunk = (height - rows * minKeyHeight) / rows
@@ -68,8 +72,8 @@ internal object KeytaoRowLayout {
         } else {
             configuredGap
         }
-        val inset = barInset(barHeight, effectiveGap, minBarInset, minBarControlHeight)
-        val start = (effectiveGap - inset).coerceAtLeast(0f)
+        val inset = barInset(barHeight, effectiveGap, minBarInset, minBarControlHeight, safeKeyInsetY)
+        val start = (effectiveGap + safeKeyInsetY - inset).coerceAtLeast(0f)
         val rowHeight = ((height - start - rows * effectiveGap) / rows).coerceAtLeast(0f)
         return KeyRowStackMetrics(
             barInset = inset,

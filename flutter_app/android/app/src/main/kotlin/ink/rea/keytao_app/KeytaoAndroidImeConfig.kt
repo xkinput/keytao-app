@@ -1410,6 +1410,11 @@ data class KeytaoAndroidImeConfig(
             }
         }
 
+        internal fun parseKeyboardJsonForTest(jsonText: String): List<KeySpec> {
+            val rows = parseRows(JSONObject(jsonText).optJSONArray("rows"))
+            return rows.firstOrNull().orEmpty()
+        }
+
         private fun parseKeyGap(json: JSONObject, name: String): Float {
             val number = json.opt(name) as? Number ?: return 0f
             val value = number.toDouble()
