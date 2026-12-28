@@ -51,7 +51,6 @@ pub(crate) struct PendingRuntimeInput {
     pub(crate) state_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     package_menu: Option<switcher_model::Menu>,
     armed_modifier_tap: Option<(u32, Instant)>,
-    pub(crate) swallowed_ai_keys: Vec<u32>,
     pub(crate) prediction: prediction::Context,
 }
 
@@ -1144,6 +1143,8 @@ impl ImeRuntime {
                     &dirs.user,
                     self.0.ai_shortcut_platform,
                 );
+                let schema_english =
+                    ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root);
                 let schemas = engine.list_schemas();
                 if self.0.ime_host {
                     engine.apply_reset_switch_request(&schema_root)?;
@@ -1168,6 +1169,7 @@ impl ImeRuntime {
                         switch_key.clone(),
                         switcher_hotkey.clone(),
                         ai_shortcuts.clone(),
+                        schema_english.clone(),
                         schemas.clone(),
                     );
                     global.apply(engine.as_ref(), &schema_root)?;
@@ -1177,6 +1179,7 @@ impl ImeRuntime {
                     switch_key,
                     switcher_hotkey,
                     ai_shortcuts,
+                    schema_english,
                     schemas,
                 );
                 if request.is_some() {

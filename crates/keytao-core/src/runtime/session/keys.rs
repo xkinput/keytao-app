@@ -159,79 +159,53 @@ impl ImeRuntimeSession {
         self.process_keys_result(&[(keycode, mask)])
     }
 
-    pub fn take_swallowed_ai_key_release(&self, keycode: u32) -> bool {
-        let normalized = SchemaShortcut::normalize_ai_key(keycode);
-        let mut pending = lock_ignore_poison(&self.pending);
-        if let Some(index) = pending
-            .swallowed_ai_keys
-            .iter()
-            .position(|&key| key == normalized)
+    fn could_be_desktop_ai_shortcut(key: u32, mask: u32) -> bool {
+        if mask & (RIME_RELEASE_MASK | (1 << 7)) != 0
+            || key_policy::is_system_reserved_modifier(mask)
         {
-            pending.swallowed_ai_keys.swap_remove(index);
-            true
-        } else {
-            false
+            return false;
         }
+        let mods = rime_modifier_mask(mask);
+        let is_function_key = (0xffbe..=0xffd5).contains(&key);
+        (mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) != 0)
+            || (mods == RIME_MOD_SHIFT && key == key_policy::XK_SPACE)
+            || is_function_key
     }
 
     fn process_ai_shortcut_key(&self, key: u32, mask: u32) -> Option<KeyProcessResult> {
-        if mask & RIME_RELEASE_MASK != 0 {
-            return self.take_swallowed_ai_key_release(key).then(|| {
-                KeyProcessResult {
-                    state: self.peek_state(),
-                    accepted: true,
-                }
-            });
-        }
-        if !engine_choice::is_enabled(&self.dirs.user) {
+        if !Self::could_be_desktop_ai_shortcut(key, mask)
+            || !engine_choice::is_enabled(&self.dirs.user)
+        {
             return None;
         }
-        let stale = try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
-            inner.ime_host
-                && (inner.engine.is_none()
-                    || inner.generation != PROCESS_RIME.generation.load(Ordering::SeqCst))
-        });
-        if stale {
-            let _ = self.with_engine(|_| ());
+        if try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
+            !inner.ime_host
+                || inner.ai_shortcut_platform == ai_shortcuts::AiShortcutPlatform::Unsupported
+        }) {
+            return None;
         }
-        let action = try_lock_ignore_poison(&self.inner).and_then(|inner| {
-            if !inner.ime_host {
+        let is_repeat = mask & RIME_REPEAT_MASK != 0;
+        let disarm_mask = rime_modifier_mask(mask);
+        self.with_engine_access_mode(false, false, true, |engine, policy, mode, ime_host, _| {
+            if !ime_host || !policy.composing {
                 return None;
             }
-            let schema_switchers = inner
-                .engine
-                .as_ref()
-                .map(|engine| engine.switcher_hotkeys())
-                .unwrap_or_default();
-            inner
-                .english_mode
-                .match_ai_shortcut(key, mask, schema_switchers)
-        });
-        let Some(action) = action else {
-            if !matches!(key, 0xffe1..=0xffe4 | 0xffe9..=0xffec) {
-                lock_ignore_poison(&self.pending).swallowed_ai_keys.clear();
+            let action = mode.match_ai_shortcut(key, mask, engine.switcher_hotkeys())?;
+            lock_ignore_poison(&self.pending).armed_modifier_tap = None;
+            // Disarm any armed solo-Shift/modifier tap in librime / libjd /
+            // inline_ascii without mutating composition or committing text.
+            let _ = engine.process_key_result(key_policy::XK_VOID_SYMBOL, disarm_mask);
+            let mut state = engine.state();
+            mode.apply_to_state(&mut state);
+            if !is_repeat {
+                state.ai_action = Some(action);
             }
-            return None;
-        };
-        let normalized = SchemaShortcut::normalize_ai_key(key);
-        let is_repeat = {
-            let mut pending = lock_ignore_poison(&self.pending);
-            pending.armed_modifier_tap = None;
-            if pending.swallowed_ai_keys.contains(&normalized) {
-                true
-            } else {
-                pending.swallowed_ai_keys.push(normalized);
-                false
-            }
-        };
-        let mut state = self.peek_state();
-        if !is_repeat {
-            state.ai_action = Some(action);
-        }
-        Some(KeyProcessResult {
-            state,
-            accepted: true,
+            Some(KeyProcessResult {
+                state,
+                accepted: true,
+            })
         })
+        .flatten()
     }
 
     /// Process one client batch under a single runtime/session access.
@@ -240,7 +214,6 @@ impl ImeRuntimeSession {
             return None;
         }
         if !self.input_policy().composing {
-            lock_ignore_poison(&self.pending).swallowed_ai_keys.clear();
             return Some(KeyProcessResult {
                 state: ImeState::empty(),
                 accepted: false,
@@ -956,9 +929,6 @@ impl ImeRuntimeSession {
             if self.input_policy() != policy {
                 self.prediction.cancel_queued(&self.pending);
                 pending.prediction.clear();
-            }
-            if !policy.composing {
-                pending.swallowed_ai_keys.clear();
             }
             self.policy.set(policy);
         }

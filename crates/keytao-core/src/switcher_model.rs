@@ -187,28 +187,14 @@ pub fn read_switcher_hotkey(root: &Path) -> SwitcherHotkey {
 /// Preserve unrelated settings in `keytao-ime.json` and remove `switcherHotkey`
 /// when set back to `Schema`.
 pub fn write_switcher_hotkey(root: &Path, key: &SwitcherHotkey) -> Result<String, String> {
-    let path = root.join(crate::english_mode::SETTINGS_FILE);
-    let mut config = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| format!("read switcher hotkey settings: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(format!("read switcher hotkey settings: {e}")),
-    };
-    let object = config
-        .as_object_mut()
-        .ok_or("switcher hotkey settings must be an object")?;
     let setting = key.as_setting().into_owned();
-    if key.is_schema() {
-        object.remove(SWITCHER_HOTKEY_SETTING);
-    } else {
-        object.insert(SWITCHER_HOTKEY_SETTING.into(), serde_json::json!(setting));
-    }
-    fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("save switcher hotkey settings: {e}"))?;
+    crate::english_mode::update_ime_settings_json(root, "switcher hotkey settings", |object| {
+        if key.is_schema() {
+            object.remove(SWITCHER_HOTKEY_SETTING);
+        } else {
+            object.insert(SWITCHER_HOTKEY_SETTING.into(), serde_json::json!(setting));
+        }
+    })?;
     Ok(setting)
 }
 
@@ -535,6 +521,7 @@ pub(crate) struct Menu {
     schema_name: String,
     hotkeys: Vec<SchemaShortcut>,
     ai_shortcuts: Vec<SchemaShortcut>,
+    ai_bindings: Vec<crate::ai_shortcuts::ActiveAiBinding>,
 }
 
 impl Menu {
@@ -753,6 +740,7 @@ impl Menu {
                 .filter(|key| key.is_switcher())
                 .collect(),
             ai_shortcuts: state.ai_shortcuts,
+            ai_bindings: state.ai_bindings,
         })
     }
 
@@ -775,6 +763,7 @@ impl Menu {
             ascii_mode: self.ascii_mode,
             schema_shortcuts: self.hotkeys.clone(),
             ai_shortcuts: self.ai_shortcuts.clone(),
+            ai_bindings: self.ai_bindings.clone(),
             ..ImeState::empty()
         }
     }

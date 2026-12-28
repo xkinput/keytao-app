@@ -87,6 +87,9 @@ impl ImeRuntimeSession {
                 engine.apply_ascii_mode(false);
                 state.ascii_mode = false;
             }
+            mode.set_schema_english_shortcuts(
+                ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root),
+            );
             mode.apply_to_state(&mut state);
             Ok(state)
         })
@@ -112,7 +115,6 @@ impl ImeRuntimeSession {
             |_| {
                 let mut pending = lock_ignore_poison(&self.pending);
                 pending.armed_modifier_tap = None;
-                pending.swallowed_ai_keys.clear();
                 drop(pending);
                 let overlay = self.dismiss_prediction();
                 self.with_input_change(|engine| engine.reset()).or(overlay)

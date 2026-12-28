@@ -90,7 +90,6 @@ impl ProcessRimeState {
                 let mut pending = lock_ignore_poison(&pending);
                 pending.package_menu = None;
                 pending.armed_modifier_tap = None;
-                pending.swallowed_ai_keys.clear();
                 pending.prediction.clear();
             }
             let Some(session) = session.inner.upgrade() else {

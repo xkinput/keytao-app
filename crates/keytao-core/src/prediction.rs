@@ -644,6 +644,7 @@ mod runtime {
                     chord_composer: state.chord_composer,
                     schema_shortcuts: state.schema_shortcuts.clone(),
                     ai_shortcuts: state.ai_shortcuts.clone(),
+                    ai_bindings: state.ai_bindings.clone(),
                     modifier_taps: state.modifier_taps.clone(),
                     schema_id: state.schema_id.clone(),
                     schema_name: state.schema_name.clone(),

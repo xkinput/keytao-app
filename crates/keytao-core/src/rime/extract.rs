@@ -104,6 +104,7 @@ fn extract_state(engine: &RimeBackend, committed: Option<String>) -> ImeState {
         chord_composer,
         schema_shortcuts,
         ai_shortcuts: Vec::new(),
+        ai_bindings: Vec::new(),
         ai_action: None,
         modifier_taps,
         schema_id,

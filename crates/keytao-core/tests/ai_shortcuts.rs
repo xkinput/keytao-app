@@ -4,16 +4,25 @@ mod smoke_fixture;
 
 use keytao_core::{
     ImeRuntime, InputContextPolicy, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_LOCK, RIME_MOD_SHIFT,
-    RIME_MOD_SUPER, RIME_RELEASE_MASK,
+    RIME_MOD_SUPER, RIME_RELEASE_MASK, RIME_REPEAT_MASK,
     ai_shortcuts::{
-        AiShortcut, AiShortcutAction, AiShortcutPlatform, AiShortcuts, read_ai_shortcuts_for_platform,
-        write_ai_shortcut,
+        AiShortcut, AiShortcutAction, AiShortcutPlatform, AiShortcuts, read_active_menu_labels,
+        read_ai_shortcuts_for_platform, write_ai_shortcut,
     },
     english_mode::{EnglishMode, EnglishSwitchKey, write_english_mode, write_english_switch_key},
     key_policy,
     switcher_model::{SwitcherHotkey, write_switcher_hotkey},
 };
-use std::path::Path;
+use std::{path::Path, sync::Mutex};
+
+// librime uses process-global state; serialize runtime tests so plain `cargo test` passes in parallel.
+static RIME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_rime() -> std::sync::MutexGuard<'static, ()> {
+    RIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn write_fixture_dir(dir: &Path) {
     std::fs::create_dir_all(dir.join("lua")).unwrap();
@@ -53,6 +62,7 @@ fn write_fixture_dir(dir: &Path) {
 
 #[test]
 fn windows_and_linux_defaults_match_and_only_three_ctrl_alt_letters_are_swallowed() {
+    let _guard = lock_rime();
     let dir = smoke_fixture::scratch_dir("ai-shortcuts-defaults");
     write_fixture_dir(&dir);
 
@@ -98,14 +108,6 @@ fn windows_and_linux_defaults_match_and_only_three_ctrl_alt_letters_are_swallowe
                 "platform={platform:?}, letter={}",
                 letter as char
             );
-            if expected.is_some() {
-                // Release of a swallowed key is consumed and does not reach the host.
-                let release = session
-                    .process_key_result(u32::from(letter), RIME_RELEASE_MASK)
-                    .unwrap();
-                assert!(release.accepted);
-                assert_eq!(release.state.ai_action, None);
-            }
         }
 
         // Extra modifiers or missing modifiers must never be swallowed.
@@ -145,6 +147,7 @@ fn windows_and_linux_defaults_match_and_only_three_ctrl_alt_letters_are_swallowe
 
 #[test]
 fn caps_lock_repeat_release_english_mode_composition_and_password_rules_hold() {
+    let _guard = lock_rime();
     let dir = smoke_fixture::scratch_dir("ai-shortcuts-rules");
     write_fixture_dir(&dir);
     write_english_mode(&dir, EnglishMode::Ascii).unwrap();
@@ -163,22 +166,27 @@ fn caps_lock_repeat_release_english_mode_composition_and_password_rules_hold() {
     assert!(caps_press.accepted);
     assert_eq!(caps_press.state.ai_action, Some(AiShortcutAction::Assistant));
 
-    // 2. Key repeat while held is swallowed but starts nothing more.
+    // 2. Host-marked key repeat is swallowed but starts nothing more.
     let repeat = session
-        .process_key_result(u32::from(b'a'), ctrl_alt)
+        .process_key_result(u32::from(b'a'), ctrl_alt | RIME_REPEAT_MASK)
         .unwrap();
     assert!(repeat.accepted);
     assert_eq!(repeat.state.ai_action, None);
+    assert!(key_policy::is_configured_ai_shortcut(
+        u32::from(b'a'),
+        ctrl_alt | RIME_REPEAT_MASK,
+        &repeat.state
+    ));
 
-    // 3. Release (even after modifiers were released and case changed) is swallowed.
-    let release = session
-        .process_key_result(u32::from(b'a'), RIME_RELEASE_MASK)
+    // 3. A fresh press (even if a previous release was lost) is never ignored.
+    let fresh_after_lost_release = session
+        .process_key_result(u32::from(b'a'), ctrl_alt)
         .unwrap();
-    assert!(release.accepted);
-    assert_eq!(release.state.ai_action, None);
-
-    // Next release for an unswallowed key is not swallowed.
-    assert!(!session.take_swallowed_ai_key_release(u32::from(b'a')));
+    assert!(fresh_after_lost_release.accepted);
+    assert_eq!(
+        fresh_after_lost_release.state.ai_action,
+        Some(AiShortcutAction::Assistant)
+    );
 
     // 4. Works with active composition and preserves composition untouched.
     for ch in b"fjv" {
@@ -195,10 +203,6 @@ fn caps_lock_repeat_release_english_mode_composition_and_password_rules_hold() {
     );
     assert_eq!(during_comp.state.preedit, "fjv");
     assert_eq!(session.state().preedit, "fjv");
-    let release_t = session
-        .process_key_result(u32::from(b't'), ctrl_alt | RIME_RELEASE_MASK)
-        .unwrap();
-    assert!(release_t.accepted);
     session.clear_composition();
 
     // 5. Works in English (ASCII) mode and English dictionary schema mode.
@@ -210,7 +214,6 @@ fn caps_lock_repeat_release_english_mode_composition_and_password_rules_hold() {
     assert!(in_english.accepted);
     assert_eq!(in_english.state.ai_action, Some(AiShortcutAction::LivePolish));
     assert!(in_english.state.ascii_mode);
-    assert!(session.take_swallowed_ai_key_release(u32::from(b'p')));
     session.set_english_mode(false).unwrap();
 
     session.select_schema("easy_en").unwrap();
@@ -223,7 +226,6 @@ fn caps_lock_repeat_release_english_mode_composition_and_password_rules_hold() {
         in_en_schema.state.ai_action,
         Some(AiShortcutAction::Assistant)
     );
-    assert!(session.take_swallowed_ai_key_release(u32::from(b'a')));
     session.select_schema("keytao").unwrap();
 
     // 6. Never triggers or swallows in password / sensitive fields.
@@ -241,6 +243,7 @@ fn caps_lock_repeat_release_english_mode_composition_and_password_rules_hold() {
 
 #[test]
 fn changed_disabled_conflicts_and_broken_settings_file_work() {
+    let _guard = lock_rime();
     let dir = smoke_fixture::scratch_dir("ai-shortcuts-settings");
     write_fixture_dir(&dir);
 
@@ -258,7 +261,6 @@ fn changed_disabled_conflicts_and_broken_settings_file_work() {
         .unwrap();
     assert!(result.accepted);
     assert_eq!(result.state.ai_action, Some(AiShortcutAction::Assistant));
-    assert!(session.take_swallowed_ai_key_release(u32::from(b'a')));
     drop(session);
     runtime.shutdown().unwrap();
 
@@ -338,7 +340,6 @@ fn changed_disabled_conflicts_and_broken_settings_file_work() {
     let new_k = session.process_key_result(u32::from(b'k'), ctrl_alt).unwrap();
     assert!(new_k.accepted);
     assert_eq!(new_k.state.ai_action, Some(AiShortcutAction::Assistant));
-    assert!(session.take_swallowed_ai_key_release(u32::from(b'k')));
 
     // Disabled Ctrl+Alt+P passes through.
     let disabled_p = session.process_key_result(u32::from(b'p'), ctrl_alt).unwrap();
@@ -375,5 +376,258 @@ fn changed_disabled_conflicts_and_broken_settings_file_work() {
     );
     drop(session);
     runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn finding1_menu_labels_drop_blocked_and_hand_edited_duplicate_shortcuts() {
+    let _guard = lock_rime();
+    let dir = smoke_fixture::scratch_dir("ai-shortcuts-finding1");
+    write_fixture_dir(&dir);
+
+    // 1. Hand-edited duplicate: LiveTranslate takes Control+Alt+a, overriding Assistant's default.
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"aiLiveTranslateHotkey": "Control+Alt+a"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_active_menu_labels(&dir, AiShortcutPlatform::Windows),
+        [
+            "AI 润色与翻译",
+            "边输边译 (Ctrl+Alt+A)",
+            "边输边润色 (Ctrl+Alt+P)",
+        ]
+    );
+
+    // 2. Custom switcherHotkey or englishSwitchKey blocks the colliding AI menu label.
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"switcherHotkey": "Control+Alt+a", "englishSwitchKey": "Control+Alt+p"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_active_menu_labels(&dir, AiShortcutPlatform::Windows),
+        [
+            "AI 润色与翻译",
+            "边输边译 (Ctrl+Alt+T)",
+            "边输边润色",
+        ]
+    );
+
+    // 3. Schema switcher/hotkeys and schema key_binder ascii_mode toggle block both menu and runtime.
+    std::fs::remove_file(dir.join("keytao-ime.json")).unwrap();
+    std::fs::write(
+        dir.join("default.yaml"),
+        "config_version: '1'\nschema_list:\n  - schema: keytao\nascii_composer:\n  good_old_caps_lock: false\n  switch_key:\n    Shift_L: commit_code\nswitcher:\n  hotkeys:\n    - Control+Alt+t\nkey_binder:\n  bindings:\n    - { when: always, accept: Control+Alt+a, toggle: ascii_mode }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_active_menu_labels(&dir, AiShortcutPlatform::Windows),
+        [
+            "AI 润色与翻译",
+            "边输边译",
+            "边输边润色 (Ctrl+Alt+P)",
+        ]
+    );
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+        .with_ime_host()
+        .with_ai_shortcut_platform(AiShortcutPlatform::Windows);
+    runtime.init().unwrap();
+    let session = runtime.create_session().unwrap();
+    let state = session.state();
+    assert_eq!(state.ai_bindings.len(), 1);
+    assert_eq!(state.ai_bindings[0].action, AiShortcutAction::LivePolish);
+    let hit_a = session
+        .process_key_result(u32::from(b'a'), RIME_MOD_CONTROL | RIME_MOD_ALT)
+        .unwrap();
+    assert_eq!(
+        hit_a.state.ai_action, None,
+        "schema-defined English toggle chord must block default AI shortcut"
+    );
+    let hit_t = session
+        .process_key_result(u32::from(b't'), RIME_MOD_CONTROL | RIME_MOD_ALT)
+        .unwrap();
+    assert_eq!(hit_t.state.ai_action, None);
+    let hit_p = session
+        .process_key_result(u32::from(b'p'), RIME_MOD_CONTROL | RIME_MOD_ALT)
+        .unwrap();
+    assert_eq!(hit_p.state.ai_action, Some(AiShortcutAction::LivePolish));
+    drop(session);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn finding5_shift_bearing_ai_shortcuts_do_not_trigger_solo_shift_switch() {
+    let _guard = lock_rime();
+    let dir = smoke_fixture::scratch_dir("ai-shortcuts-finding5");
+    write_fixture_dir(&dir);
+    write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::Linux,
+        AiShortcutAction::Assistant,
+        &AiShortcut::parse("Shift+F8").unwrap(),
+    )
+    .unwrap();
+    write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::Linux,
+        AiShortcutAction::LiveTranslate,
+        &AiShortcut::parse("Shift+space").unwrap(),
+    )
+    .unwrap();
+    write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::Linux,
+        AiShortcutAction::LivePolish,
+        &AiShortcut::parse("Control+Shift+k").unwrap(),
+    )
+    .unwrap();
+
+    // Check both normal schema and chord_composer schema.
+    for chord_schema in [false, true] {
+        if chord_schema {
+            let chord_yaml = include_str!("fixtures/caps_lock/keytao.schema.yaml")
+                .replace(
+                    "    - speller\n",
+                    "    - chord_composer\n    - speller\n",
+                )
+                + "\nchord_composer:\n  alphabet: abcdefghijklmnopqrstuvwxyz\n  algebra:\n    - xform/^([a-z]+)$/$1/\n";
+            std::fs::write(dir.join("keytao.schema.yaml"), chord_yaml).unwrap();
+        }
+        let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+            .with_ime_host()
+            .with_ai_shortcut_platform(AiShortcutPlatform::Linux);
+        runtime.init().unwrap();
+        let session = runtime.create_session().unwrap();
+
+        if chord_schema {
+            // Press and release chord keys to produce active preedit.
+            session.process_key_result(u32::from(b'f'), 0).unwrap();
+            session
+                .process_key_result(u32::from(b'f'), RIME_RELEASE_MASK)
+                .unwrap();
+        } else {
+            for ch in b"fjv" {
+                session.process_key_result(u32::from(*ch), 0).unwrap();
+            }
+        }
+        let expected_preedit = session.state().preedit.clone();
+        assert!(!expected_preedit.is_empty(), "chord_schema={chord_schema}");
+        assert!(!session.state().ascii_mode);
+
+        // 1. Shift+F8
+        let _ = session.process_key_result(0xffe1, 0).unwrap();
+        let ai = session.process_key_result(0xffc5, RIME_MOD_SHIFT).unwrap();
+        assert_eq!(ai.state.ai_action, Some(AiShortcutAction::Assistant));
+        assert_eq!(ai.state.preedit, expected_preedit);
+        let shift_up = session
+            .process_key_result(0xffe1, RIME_RELEASE_MASK)
+            .unwrap();
+        assert_eq!(shift_up.state.committed, None, "Shift+F8 chord={chord_schema}");
+        assert_eq!(shift_up.state.preedit, expected_preedit);
+        assert!(!shift_up.state.ascii_mode);
+
+        // 2. Shift+space
+        let _ = session.process_key_result(0xffe1, 0).unwrap();
+        let ai = session
+            .process_key_result(key_policy::XK_SPACE, RIME_MOD_SHIFT)
+            .unwrap();
+        assert_eq!(ai.state.ai_action, Some(AiShortcutAction::LiveTranslate));
+        let shift_up = session
+            .process_key_result(0xffe1, RIME_RELEASE_MASK)
+            .unwrap();
+        assert_eq!(shift_up.state.committed, None, "Shift+space chord={chord_schema}");
+        assert_eq!(shift_up.state.preedit, expected_preedit);
+        assert!(!shift_up.state.ascii_mode);
+
+        // 3. Control+Shift+k with Shift_L first, then Control_L
+        let _ = session.process_key_result(0xffe1, 0).unwrap();
+        let _ = session.process_key_result(0xffe3, RIME_MOD_SHIFT).unwrap();
+        let ai = session
+            .process_key_result(u32::from(b'K'), RIME_MOD_CONTROL | RIME_MOD_SHIFT)
+            .unwrap();
+        assert_eq!(ai.state.ai_action, Some(AiShortcutAction::LivePolish));
+        let shift_up = session
+            .process_key_result(0xffe1, RIME_MOD_CONTROL | RIME_RELEASE_MASK)
+            .unwrap();
+        let ctrl_up = session
+            .process_key_result(0xffe3, RIME_RELEASE_MASK)
+            .unwrap();
+        assert_eq!(shift_up.state.committed, None);
+        assert_eq!(ctrl_up.state.committed, None);
+        assert_eq!(ctrl_up.state.preedit, expected_preedit);
+        assert!(!ctrl_up.state.ascii_mode);
+
+        // 4. Control+Shift+k with Control_L first, then Shift_L
+        let _ = session.process_key_result(0xffe3, 0).unwrap();
+        let _ = session.process_key_result(0xffe1, RIME_MOD_CONTROL).unwrap();
+        let ai = session
+            .process_key_result(u32::from(b'K'), RIME_MOD_CONTROL | RIME_MOD_SHIFT)
+            .unwrap();
+        assert_eq!(ai.state.ai_action, Some(AiShortcutAction::LivePolish));
+        let ctrl_up = session
+            .process_key_result(0xffe3, RIME_MOD_SHIFT | RIME_RELEASE_MASK)
+            .unwrap();
+        let shift_up = session
+            .process_key_result(0xffe1, RIME_RELEASE_MASK)
+            .unwrap();
+        assert_eq!(ctrl_up.state.committed, None);
+        assert_eq!(shift_up.state.committed, None);
+        assert_eq!(shift_up.state.preedit, expected_preedit);
+        assert!(!shift_up.state.ascii_mode);
+
+        drop(session);
+        runtime.shutdown().unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn finding7_keytao_ime_json_writers_replace_file_atomically() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = smoke_fixture::scratch_dir("ai-shortcuts-finding7");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keytao-ime.json");
+    std::fs::write(&path, r#"{"unrelated": 1}"#).unwrap();
+
+    let before_ino = std::fs::metadata(&path).unwrap().ino();
+    write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::Windows,
+        AiShortcutAction::Assistant,
+        &AiShortcut::Disabled,
+    )
+    .unwrap();
+    let after_ai_ino = std::fs::metadata(&path).unwrap().ino();
+    assert_ne!(
+        before_ino, after_ai_ino,
+        "write_ai_shortcut must atomically rename a temp file (new inode)"
+    );
+
+    write_switcher_hotkey(&dir, &SwitcherHotkey::Disabled).unwrap();
+    let after_switcher_ino = std::fs::metadata(&path).unwrap().ino();
+    assert_ne!(
+        after_ai_ino, after_switcher_ino,
+        "write_switcher_hotkey must atomically rename a temp file"
+    );
+
+    write_english_switch_key(&dir, &EnglishSwitchKey::parse("Control+Alt+e").unwrap()).unwrap();
+    let after_switch_ino = std::fs::metadata(&path).unwrap().ino();
+    assert_ne!(
+        after_switcher_ino, after_switch_ino,
+        "write_english_switch_key must atomically rename a temp file"
+    );
+
+    write_english_mode(&dir, EnglishMode::Ascii).unwrap();
+    let after_mode_ino = std::fs::metadata(&path).unwrap().ino();
+    assert_ne!(
+        after_switch_ino, after_mode_ino,
+        "write_english_mode must atomically rename a temp file"
+    );
+
     std::fs::remove_dir_all(dir).unwrap();
 }

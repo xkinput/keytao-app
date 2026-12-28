@@ -704,6 +704,7 @@ mod tests {
                 chord_composer: false,
                 schema_shortcuts: Vec::new(),
                 ai_shortcuts: Vec::new(),
+                ai_bindings: Vec::new(),
                 ai_action: None,
                 modifier_taps: Vec::new(),
                 schema_id: "fake".into(),

@@ -495,12 +495,15 @@ impl ImeRuntimeSession {
                     pending.prediction.settings = settings;
                 }
             }
+            let schema_english =
+                ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root);
             let schemas = engine.list_schemas();
             inner.english_mode.configure_with_keys(
                 mode,
                 switch_key.clone(),
                 switcher_hotkey.clone(),
                 ai_shortcuts.clone(),
+                schema_english.clone(),
                 schemas.clone(),
             );
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -517,6 +520,7 @@ impl ImeRuntimeSession {
                     switch_key,
                     switcher_hotkey,
                     ai_shortcuts,
+                    schema_english,
                     schemas,
                 );
                 global.apply(engine.as_ref(), &schema_root)?;

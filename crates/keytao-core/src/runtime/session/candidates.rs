@@ -140,7 +140,6 @@ impl ImeRuntimeSession {
     pub fn clear_composition(&self) -> Option<ImeState> {
         self.observe(
             |_| {
-                lock_ignore_poison(&self.pending).swallowed_ai_keys.clear();
                 self.dismiss_prediction()
                     .or_else(|| self.with_input_change(|engine| engine.clear_composition()))
             },

@@ -9,6 +9,9 @@ pub const RIME_MOD_ALT: u32 = 1 << 3;
 pub const RIME_MOD_SUPER: u32 = 1 << 26;
 pub const RIME_MOD_HYPER: u32 = 1 << 27;
 pub const RIME_MOD_META: u32 = 1 << 28;
+/// Host-supplied repeat marker: stripped by `rime_modifier_mask`, honored by
+/// core AI shortcut matching so held keys never launch twice.
+pub const RIME_REPEAT_MASK: u32 = 1 << 29;
 pub const RIME_RELEASE_MASK: u32 = 1 << 30;
 
 /// Candidate label fallback when a schema publishes no `menu/select_keys`.
@@ -35,6 +38,9 @@ pub const XK_DELETE: u32 = 0xffff;
 pub const XK_KP_ENTER: u32 = 0xff8d;
 pub const XK_KP_DECIMAL: u32 = 0xffae;
 pub const XK_F4: u32 = 0xffc1;
+/// Neutral keysym sent through the backend to disarm an armed solo-Shift tap
+/// in `ascii_composer` when a Shift-bearing shortcut is swallowed.
+pub const XK_VOID_SYMBOL: u32 = 0x00ff_ffff;
 
 /// X11 encodes a keysym for an arbitrary Unicode scalar as
 /// `0x01000000 | codepoint`.

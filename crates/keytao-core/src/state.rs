@@ -54,6 +54,9 @@ pub struct ImeState {
     /// Active desktop AI action shortcuts (Windows and Linux).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai_shortcuts: Vec<SchemaShortcut>,
+    /// Active desktop AI shortcut action bindings matching `ai_shortcuts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_bindings: Vec<ai_shortcuts::ActiveAiBinding>,
     /// AI action triggered by this key press, absent in ordinary snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_action: Option<ai_shortcuts::AiShortcutAction>,
@@ -350,6 +353,7 @@ impl ImeState {
             chord_composer: false,
             schema_shortcuts: Vec::new(),
             ai_shortcuts: Vec::new(),
+            ai_bindings: Vec::new(),
             ai_action: None,
             modifier_taps: Vec::new(),
             schema_id: String::new(),

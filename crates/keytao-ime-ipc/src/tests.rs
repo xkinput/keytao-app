@@ -48,6 +48,15 @@ fn state() -> ImeState {
             "condition": "Always",
         }]))
         .unwrap(),
+        ai_bindings: vec![keytao_core::ai_shortcuts::ActiveAiBinding {
+            action: keytao_core::ai_shortcuts::AiShortcutAction::Assistant,
+            shortcut: serde_json::from_value(serde_json::json!({
+                "key": b'a' as u32,
+                "modifiers": keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT,
+                "condition": "Always",
+            }))
+            .unwrap(),
+        }],
         ai_action: Some(keytao_core::ai_shortcuts::AiShortcutAction::Assistant),
         modifier_taps: vec![0xffe3],
         schema_id: "xmjd6".into(),

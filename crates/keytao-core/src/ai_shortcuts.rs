@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +83,12 @@ impl AiShortcutAction {
             (_, AiShortcutPlatform::Unsupported) => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveAiBinding {
+    pub action: AiShortcutAction,
+    pub shortcut: SchemaShortcut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,8 +216,20 @@ impl AiShortcuts {
     }
 
     pub fn menu_label(&self, action: AiShortcutAction) -> String {
-        match self.get(action).resolve(action, self.platform) {
-            Some((spec, _)) => format!("{} ({})", action.label(), format_menu_shortcut(&spec)),
+        self.menu_label_with_blocked(action, &[])
+    }
+
+    pub fn menu_label_with_blocked(
+        &self,
+        action: AiShortcutAction,
+        blocked: &[SchemaShortcut],
+    ) -> String {
+        match self
+            .effective_bindings(blocked)
+            .into_iter()
+            .find(|(candidate, _, _)| *candidate == action)
+        {
+            Some((_, spec, _)) => format!("{} ({})", action.label(), format_menu_shortcut(&spec)),
             None => action.label().to_owned(),
         }
     }
@@ -272,10 +290,11 @@ impl AiShortcuts {
     }
 
     pub fn apply_to_state(&self, state: &mut ImeState, blocked: &[SchemaShortcut]) {
-        state.ai_shortcuts = self
-            .effective_bindings(blocked)
+        let bindings = self.effective_bindings(blocked);
+        state.ai_shortcuts = bindings.iter().map(|(_, _, shortcut)| *shortcut).collect();
+        state.ai_bindings = bindings
             .into_iter()
-            .map(|(_, _, shortcut)| shortcut)
+            .map(|(action, _, shortcut)| ActiveAiBinding { action, shortcut })
             .collect();
     }
 }
@@ -344,6 +363,33 @@ pub fn read_ai_shortcuts_for_platform(root: &Path, platform: AiShortcutPlatform)
     shortcuts
 }
 
+/// Collect every IME hotkey that blocks an AI shortcut: active switcher hotkeys
+/// and active Chinese/English switch chords (both custom and schema-defined).
+pub fn collect_blocked_shortcuts(
+    switcher_hotkey: &SwitcherHotkey,
+    switch_key: &EnglishSwitchKey,
+    schema_switcher_hotkeys: &[SchemaShortcut],
+    schema_english_shortcuts: &[SchemaShortcut],
+) -> Vec<SchemaShortcut> {
+    let mut blocked = switcher_hotkey.effective_hotkeys(schema_switcher_hotkeys);
+    match switch_key {
+        EnglishSwitchKey::Shortcut { shortcut, .. } => blocked.push(*shortcut),
+        EnglishSwitchKey::Schema => blocked.extend_from_slice(schema_english_shortcuts),
+        EnglishSwitchKey::ModifierTap(_) | EnglishSwitchKey::CapsLock => {}
+    }
+    blocked
+}
+
+pub fn read_schema_english_switch_shortcuts(root: &Path) -> Vec<SchemaShortcut> {
+    read_schema_english_switch_keys_with_caps(root, true)
+        .into_iter()
+        .filter_map(|spec| match EnglishSwitchKey::parse(&spec) {
+            Ok(EnglishSwitchKey::Shortcut { shortcut, .. }) => Some(shortcut),
+            _ => None,
+        })
+        .collect()
+}
+
 fn active_switcher_shortcuts(root: &Path) -> Vec<SchemaShortcut> {
     match read_switcher_hotkey(root) {
         SwitcherHotkey::Disabled => Vec::new(),
@@ -358,19 +404,47 @@ fn active_switcher_shortcuts(root: &Path) -> Vec<SchemaShortcut> {
 fn active_english_switch_shortcuts(root: &Path) -> Vec<SchemaShortcut> {
     match read_english_switch_key(root) {
         EnglishSwitchKey::Shortcut { shortcut, .. } => vec![shortcut],
-        EnglishSwitchKey::Schema => read_schema_english_switch_keys_with_caps(root, true)
-            .into_iter()
-            .filter_map(|spec| match EnglishSwitchKey::parse(&spec) {
-                Ok(EnglishSwitchKey::Shortcut { shortcut, .. }) => Some(shortcut),
-                _ => None,
-            })
-            .collect(),
+        EnglishSwitchKey::Schema => read_schema_english_switch_shortcuts(root),
         EnglishSwitchKey::ModifierTap(_) | EnglishSwitchKey::CapsLock => Vec::new(),
     }
 }
 
+pub fn blocked_shortcuts_for_root(root: &Path) -> Vec<SchemaShortcut> {
+    let switcher_hotkey = read_switcher_hotkey(root);
+    let switch_key = read_english_switch_key(root);
+    let schema_switchers = if switcher_hotkey.is_schema() {
+        read_schema_switcher_hotkeys(root)
+            .into_iter()
+            .filter_map(|spec| SchemaShortcut::parse_switcher(&spec))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let schema_english = if switch_key.is_schema() {
+        read_schema_english_switch_shortcuts(root)
+    } else {
+        Vec::new()
+    };
+    collect_blocked_shortcuts(
+        &switcher_hotkey,
+        &switch_key,
+        &schema_switchers,
+        &schema_english,
+    )
+}
+
+pub fn read_active_menu_labels(root: &Path, platform: AiShortcutPlatform) -> [String; 3] {
+    let shortcuts = read_ai_shortcuts_for_platform(root, platform);
+    let blocked = blocked_shortcuts_for_root(root);
+    [
+        shortcuts.menu_label_with_blocked(AiShortcutAction::Assistant, &blocked),
+        shortcuts.menu_label_with_blocked(AiShortcutAction::LiveTranslate, &blocked),
+        shortcuts.menu_label_with_blocked(AiShortcutAction::LivePolish, &blocked),
+    ]
+}
+
 /// Check whether assigning `candidate` to `target_action` collides with another
-/// AI action, the switcher hotkey, or the English switch key.
+/// active AI action, the switcher hotkey, or the English switch key.
 pub fn check_conflict_for_root(
     root: &Path,
     platform: AiShortcutPlatform,
@@ -380,28 +454,27 @@ pub fn check_conflict_for_root(
     let Some((_, candidate_shortcut)) = candidate.resolve(target_action, platform) else {
         return Ok(());
     };
-    let current = read_ai_shortcuts_for_platform(root, platform);
-    for other in AiShortcutAction::ALL {
-        if other == target_action {
-            continue;
-        }
-        if let Some((_, other_shortcut)) = current.get(other).resolve(other, platform) {
-            if candidate_shortcut.same_chord(other_shortcut) {
-                return Err(format!("已用于「{}」", other.label()));
-            }
-        }
-    }
-    if active_switcher_shortcuts(root)
-        .into_iter()
-        .any(|shortcut| candidate_shortcut.same_chord(shortcut))
+    let active_switchers = active_switcher_shortcuts(root);
+    if active_switchers
+        .iter()
+        .any(|shortcut| candidate_shortcut.same_chord(*shortcut))
     {
         return Err("已用于「方案选单快捷键」".into());
     }
-    if active_english_switch_shortcuts(root)
-        .into_iter()
-        .any(|shortcut| candidate_shortcut.same_chord(shortcut))
+    let active_english = active_english_switch_shortcuts(root);
+    if active_english
+        .iter()
+        .any(|shortcut| candidate_shortcut.same_chord(*shortcut))
     {
         return Err("已用于「切换中英键」".into());
+    }
+    let mut blocked = active_switchers;
+    blocked.extend(active_english);
+    let current = read_ai_shortcuts_for_platform(root, platform);
+    for (other, _, other_shortcut) in current.effective_bindings(&blocked) {
+        if other != target_action && candidate_shortcut.same_chord(other_shortcut) {
+            return Err(format!("已用于「{}」", other.label()));
+        }
     }
     Ok(())
 }
@@ -415,16 +488,6 @@ pub fn write_ai_shortcut(
     key: &AiShortcut,
 ) -> Result<AiShortcuts, String> {
     check_conflict_for_root(root, platform, action, key)?;
-    let path = root.join(SETTINGS_FILE);
-    let mut config = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| format!("read AI shortcut settings: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(format!("read AI shortcut settings: {e}")),
-    };
-    let object = config
-        .as_object_mut()
-        .ok_or("AI shortcut settings must be an object")?;
     let default_shortcut = action
         .default_spec(platform)
         .and_then(|spec| SchemaShortcut::parse(spec, "always"));
@@ -435,22 +498,18 @@ pub fn write_ai_shortcut(
             default_shortcut.is_some_and(|def| def.same_chord(*shortcut))
         }
     };
-    if is_default {
-        object.remove(action.setting_key());
-    } else {
-        let value = match key {
-            AiShortcut::Disabled => "disabled",
-            AiShortcut::Shortcut { spec, .. } => spec.as_str(),
-            AiShortcut::Default => unreachable!(),
-        };
-        object.insert(action.setting_key().into(), serde_json::json!(value));
-    }
-    fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("save AI shortcut settings: {e}"))?;
+    crate::english_mode::update_ime_settings_json(root, "AI shortcut settings", |object| {
+        if is_default {
+            object.remove(action.setting_key());
+        } else {
+            let value = match key {
+                AiShortcut::Disabled => "disabled",
+                AiShortcut::Shortcut { spec, .. } => spec.as_str(),
+                AiShortcut::Default => unreachable!(),
+            };
+            object.insert(action.setting_key().into(), serde_json::json!(value));
+        }
+    })?;
     Ok(read_ai_shortcuts_for_platform(root, platform))
 }
 

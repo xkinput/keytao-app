@@ -664,6 +664,7 @@ impl Session {
             chord_composer: false,
             schema_shortcuts: jd_default_switcher_hotkeys().to_vec(),
             ai_shortcuts: Vec::new(),
+            ai_bindings: Vec::new(),
             ai_action: None,
             modifier_taps: Vec::new(),
             switch_hint: None,
