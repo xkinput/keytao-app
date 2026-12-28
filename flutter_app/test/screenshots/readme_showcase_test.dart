@@ -74,13 +74,14 @@ const _learningSentence = [
   ('。', ''),
 ];
 
-// Real 键道6 (keytao schema v2.2, page_size 6) candidate states captured from
-// librime 1.18.0 (vendor/librime/macos-universal) against read-only
-// target/keytao-ios-runtime/iphoneos-arm64/rime-data with a fresh empty user
-// directory. Full capture: .agent-runs/readme/keytao6-candidates.json.
+// Real 键道6 (keytao-v1.4.8.zip, schema v2.2, page_size 6, default schema
+// options with topup_hint=true -> ⎵) candidate states captured from librime
+// 1.18.0 (vendor/librime/macos-universal) against .agent-runs/readme/keytao6-cdn/data
+// layered over general Rime files with a fresh empty user directory.
+// Full capture: .agent-runs/readme/keytao6-candidates.json.
 const _keytaoPreviewPreedit = 'f';
 const _keytaoPreviewCandidates = <({String text, String comment})>[
-  (text: '这', comment: '🚫'),
+  (text: '这', comment: '⎵'),
   (text: '之', comment: ''),
   (text: '支', comment: ''),
   (text: '只能', comment: '~a'),
@@ -91,16 +92,16 @@ const _keytaoPreviewCandidates = <({String text, String comment})>[
 const _keytaoHeroPreedit = 'jv';
 const _keytaoHeroCandidates = <({String text, String comment})>[
   (text: '今天', comment: ''),
-  (text: '见到', comment: '~a'),
-  (text: '就要', comment: '~i'),
+  (text: '计划', comment: '~a'),
+  (text: '基本', comment: '~i'),
   (text: '出来', comment: '~o'),
-  (text: '见面', comment: '~u'),
+  (text: '价格', comment: '~u'),
   (text: '出现', comment: '~v'),
 ];
 
 const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
   'y': [
-    {'label': '1', 'text': '一', 'comment': '🚫'},
+    {'label': '1', 'text': '一', 'comment': '⎵'},
     {'label': '2', 'text': '意', 'comment': ''},
     {'label': '3', 'text': '疫', 'comment': ''},
     {'label': '4', 'text': '已经', 'comment': '~a'},
@@ -108,7 +109,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '一个', 'comment': '~i'},
   ],
   'ye': [
-    {'label': '1', 'text': '也', 'comment': '🚫'},
+    {'label': '1', 'text': '也', 'comment': '⎵'},
     {'label': '2', 'text': '耶', 'comment': ''},
     {'label': '3', 'text': '原上草', 'comment': '~c'},
     {'label': '4', 'text': '以上的', 'comment': '~d'},
@@ -127,7 +128,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '1', 'text': '夜色', 'comment': ''},
   ],
   'l': [
-    {'label': '1', 'text': '了', 'comment': '🚫'},
+    {'label': '1', 'text': '了', 'comment': '⎵'},
     {'label': '2', 'text': '啦', 'comment': ''},
     {'label': '3', 'text': '例如', 'comment': '~a'},
     {'label': '4', 'text': '两个', 'comment': '~i'},
@@ -135,7 +136,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '聊', 'comment': '~c'},
   ],
   'lk': [
-    {'label': '1', 'text': '里', 'comment': '🚫'},
+    {'label': '1', 'text': '里', 'comment': '⎵'},
     {'label': '2', 'text': '铝扣板', 'comment': '~b'},
     {'label': '3', 'text': '零库存', 'comment': '~c'},
     {'label': '4', 'text': '里看到', 'comment': '~d'},
@@ -143,15 +144,15 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '李开复', 'comment': '~f'},
   ],
   'll': [
-    {'label': '1', 'text': '落', 'comment': '🚫'},
-    {'label': '2', 'text': '流量包', 'comment': '~b'},
-    {'label': '3', 'text': '拉拉队', 'comment': '~d'},
-    {'label': '4', 'text': '理论上', 'comment': '~e'},
-    {'label': '5', 'text': '理论值', 'comment': '~f'},
-    {'label': '6', 'text': '流浪狗', 'comment': '~g'},
+    {'label': '1', 'text': '落', 'comment': '⎵'},
+    {'label': '2', 'text': '咯', 'comment': ''},
+    {'label': '3', 'text': '流量包', 'comment': '~b'},
+    {'label': '4', 'text': '拉拉队', 'comment': '~d'},
+    {'label': '5', 'text': '理论上', 'comment': '~e'},
+    {'label': '6', 'text': '理论值', 'comment': '~f'},
   ],
   'llx': [
-    {'label': '1', 'text': '伦理学', 'comment': '🚫'},
+    {'label': '1', 'text': '伦理学', 'comment': '⎵'},
     {'label': '2', 'text': '滤芯', 'comment': '~b'},
     {'label': '3', 'text': '落萧', 'comment': '~c'},
     {'label': '4', 'text': '绿鞋', 'comment': '~d'},
@@ -163,7 +164,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '2', 'text': '落霞', 'comment': '~i'},
   ],
   'lh': [
-    {'label': '1', 'text': '来', 'comment': '🚫'},
+    {'label': '1', 'text': '来', 'comment': '⎵'},
     {'label': '2', 'text': '六合彩', 'comment': '~c'},
     {'label': '3', 'text': '绿化带', 'comment': '~d'},
     {'label': '4', 'text': '老和尚', 'comment': '~e'},
@@ -171,7 +172,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '联合国', 'comment': '~g'},
   ],
   'e': [
-    {'label': '1', 'text': '是', 'comment': '🚫'},
+    {'label': '1', 'text': '是', 'comment': '⎵'},
     {'label': '2', 'text': '识', 'comment': ''},
     {'label': '3', 'text': '实', 'comment': ''},
     {'label': '4', 'text': '生活', 'comment': '~a'},
@@ -179,7 +180,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '时候', 'comment': '~i'},
   ],
   'ek': [
-    {'label': '1', 'text': '时', 'comment': '🚫'},
+    {'label': '1', 'text': '时', 'comment': '⎵'},
     {'label': '2', 'text': '氏', 'comment': ''},
     {'label': '3', 'text': '视', 'comment': ''},
     {'label': '4', 'text': '时刻表', 'comment': '~b'},
@@ -187,7 +188,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '事实', 'comment': '~e'},
   ],
   'f': [
-    {'label': '1', 'text': '这', 'comment': '🚫'},
+    {'label': '1', 'text': '这', 'comment': '⎵'},
     {'label': '2', 'text': '之', 'comment': ''},
     {'label': '3', 'text': '支', 'comment': ''},
     {'label': '4', 'text': '只能', 'comment': '~a'},
@@ -195,7 +196,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '中国', 'comment': '~g'},
   ],
   'fl': [
-    {'label': '1', 'text': '桌', 'comment': '🚫'},
+    {'label': '1', 'text': '桌', 'comment': '⎵'},
     {'label': '2', 'text': '菲律宾', 'comment': '~b'},
     {'label': '3', 'text': '这里错', 'comment': '~c'},
     {'label': '4', 'text': '直流电', 'comment': '~d'},
@@ -203,7 +204,7 @@ const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
     {'label': '6', 'text': '分类法', 'comment': '~f'},
   ],
   'flq': [
-    {'label': '1', 'text': '专利权', 'comment': '🚫'},
+    {'label': '1', 'text': '专利权', 'comment': '⎵'},
     {'label': '2', 'text': '酌情', 'comment': '~g'},
     {'label': '3', 'text': '卓宅', 'comment': '~h'},
     {'label': '4', 'text': '佛珠', 'comment': '~j'},
@@ -398,7 +399,7 @@ class _ReadmeController extends SkinController with KeyboardCalls {
     installedPackages = [
       InstalledPackageDto(
         schemeKey: 'keytao',
-        version: '2026.09.26',
+        version: 'v1.4.8',
         active: true,
         hasPackageZip: true,
         supportsUserWords: true,
@@ -406,14 +407,14 @@ class _ReadmeController extends SkinController with KeyboardCalls {
       ),
       const InstalledPackageDto(
         schemeKey: 'xmjd',
-        version: '2026.11.30',
+        version: '20261207',
         active: false,
         hasPackageZip: true,
         supportsUserWords: true,
       ),
       const InstalledPackageDto(
         schemeKey: 'txjx',
-        version: '2026.12.02',
+        version: '20260710',
         active: false,
         hasPackageZip: true,
         supportsUserWords: true,
@@ -467,22 +468,22 @@ class _ReadmeController extends SkinController with KeyboardCalls {
     addon = const AddonStatusDto(
       installed: true,
       deployed: true,
-      version: '2026.09.26',
+      version: '54a4a0728941',
       englishAvailable: true,
     );
     wanxiang = const AddonStatusDto(
       installed: true,
       deployed: true,
-      version: '2026.09.26',
+      version: 'v18.4.2',
       variant: 'base',
       englishAvailable: false,
     );
     rimeAddons['rime_ice']!
-      ..latestVersion = '2026.12.08'
+      ..latestVersion = '2026.06.30'
       ..status = const AddonStatusDto(
         installed: true,
         deployed: true,
-        version: '2026.12.08',
+        version: '2026.06.30',
         englishAvailable: false,
       );
     systemFonts = [
@@ -766,6 +767,17 @@ Future<void> _captureAppStill(
 void main() {
   setUpAll(() async {
     if (!shotsEnabled) return;
+    // macOS draws U+23B5 (⎵, keytao6 v1.4.8 topup_hint) from Apple Symbols as a
+    // system fallback. Register Apple Symbols into the last macOS/iOS fallback
+    // family BEFORE loadShotFonts() so every route (including pushed subpages)
+    // resolves ⎵ cleanly in comment colour; no color emoji appear in this test.
+    final symbolFallback = FontLoader('Apple Color Emoji');
+    symbolFallback.addFont(
+      File(
+        '/System/Library/Fonts/Apple Symbols.ttf',
+      ).readAsBytes().then(ByteData.sublistView),
+    );
+    await symbolFallback.load();
     await loadShotFonts();
     final backgroundsLink = Link('$_userRoot/theme-backgrounds');
     if (backgroundsLink.existsSync()) backgroundsLink.deleteSync();
@@ -1324,23 +1336,24 @@ void main() {
         ];
 
         // Real 键道6 keystroke sequence j-m-d-z-i ("键道") from
-        // .agent-runs/readme/keytao6-candidates.json (librime 1.18.0, keytao v2.2).
+        // .agent-runs/readme/keytao6-candidates.json (librime 1.18.0, keytao
+        // v1.4.8, default schema options with topup_hint=true -> ⎵).
         const strokes = [
           (
             key: (1, 6), // j
             candidates: [
-              (text: '就', comment: '🚫'),
+              (text: '就', comment: '⎵'),
               (text: '及', comment: ''),
               (text: '鸡', comment: ''),
               (text: '继续', comment: '~a'),
-              (text: '几个', comment: '~i'),
+              (text: '结果', comment: '~i'),
               (text: '进', comment: '~b'),
             ],
           ),
           (
             key: (2, 7), // m
             candidates: [
-              (text: '间', comment: '🚫'),
+              (text: '间', comment: '⎵'),
               (text: '出毛病', comment: '~b'),
               (text: '健美操', comment: '~c'),
               (text: '长明灯', comment: '~d'),
@@ -1351,7 +1364,7 @@ void main() {
           (
             key: (1, 2), // d
             candidates: [
-              (text: '长明灯', comment: '🚫'),
+              (text: '长明灯', comment: '⎵'),
               (text: '加盟店', comment: '~a'),
               (text: '舰队', comment: '~b'),
               (text: '剪掉', comment: '~c'),
@@ -1362,7 +1375,7 @@ void main() {
           (
             key: (2, 1), // z
             candidates: [
-              (text: '见到', comment: '〔jva〕'),
+              (text: '见到', comment: ''),
               (text: '鸡毛掸子', comment: '~a'),
               (text: '键道', comment: '~i'),
               (text: '剪刀', comment: '~o'),
@@ -2168,11 +2181,12 @@ class _HeroStage extends StatelessWidget {
             ),
           ),
 
-          // Larger candidate panel hanging cleanly below the desktop window's
-          // bottom edge, leaving the left sidebar account row & first card clear.
+          // Candidate panel hanging below the desktop window's bottom edge:
+          // visible card spans x=155..786 (46 px clear of 日志/键友 and 44 px
+          // clear of the phone's left edge at x=830).
           Positioned(
-            left: 204,
-            bottom: 0,
+            left: 114,
+            bottom: -18,
             height: 158,
             child: Image(
               image: candidate,
