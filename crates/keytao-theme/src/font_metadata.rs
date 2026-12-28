@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-pub const MAX_FONT_FILE_BYTES: u64 = 200 * 1024 * 1024;
+pub const MAX_FONT_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Raised from 32 to 128 so real CJK/UI collections (Sarasa Gothic 48 faces,
 /// Inter 36, Source Han Sans 45, Source Han Serif 35, Source Han Mono 70) work.
 pub const MAX_FACES_PER_FILE: u32 = 128;
@@ -677,6 +677,11 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_font_file_bytes_is_100_mib() {
+        assert_eq!(MAX_FONT_FILE_BYTES, 100 * 1024 * 1024);
+    }
 
     #[test]
     fn sanitize_family_name_enforces_length_control_comma_and_dot_rules() {
