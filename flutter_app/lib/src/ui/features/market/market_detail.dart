@@ -303,27 +303,40 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
   bool? _dark;
   String _layer = 'letters';
   late ValueListenable<MarketPreviewEntry> _preview;
+  MarketPreviewEntry? _lastReady;
 
   @override
   void initState() {
     super.initState();
     _dark = widget.initialDark;
     _preview = widget.state.watchPreview(widget.item);
+    if (_preview.value.status == MarketPreviewStatus.ready) {
+      _lastReady = _preview.value;
+    }
   }
 
   @override
   void didUpdateWidget(_MarketDetailContent oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.item.id != widget.item.id ||
+        oldWidget.item.contentHash != widget.item.contentHash ||
         oldWidget.state != widget.state) {
-      oldWidget.state.releasePreview(oldWidget.item.id);
+      if (oldWidget.item.id != widget.item.id) {
+        _lastReady = null;
+      } else if (_preview.value.status == MarketPreviewStatus.ready) {
+        _lastReady = _preview.value;
+      }
+      oldWidget.state.releasePreview(oldWidget.item);
       _preview = widget.state.watchPreview(widget.item);
+      if (_preview.value.status == MarketPreviewStatus.ready) {
+        _lastReady = _preview.value;
+      }
     }
   }
 
   @override
   void dispose() {
-    widget.state.releasePreview(widget.item.id);
+    widget.state.releasePreview(widget.item);
     super.dispose();
   }
 
@@ -341,9 +354,17 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
       children: [
         ValueListenableBuilder<MarketPreviewEntry>(
           valueListenable: _preview,
-          builder: (context, entry, _) => item.kind == MarketKindDto.theme
-              ? _themeStages(context, entry, dark: dark)
-              : _keyboardStage(context, entry, dark: dark),
+          builder: (context, rawEntry, _) {
+            final entry =
+                (rawEntry.status == MarketPreviewStatus.idle ||
+                        rawEntry.status == MarketPreviewStatus.loading) &&
+                    _lastReady != null
+                ? _lastReady!
+                : rawEntry;
+            return item.kind == MarketKindDto.theme
+                ? _themeStages(context, entry, dark: dark)
+                : _keyboardStage(context, entry, dark: dark);
+          },
         ),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,

@@ -112,19 +112,22 @@ class MarketState extends ChangeNotifier {
   int _lastThemeRevision = -1;
   List<KeyboardSummaryDto> _lastKeyboards = const [];
 
-  // Bounded LRU preview cache (itemId -> ready MarketPreviewEntry).
+  // Bounded LRU preview cache keyed by '$itemId:$contentHash'.
   final LinkedHashMap<String, MarketPreviewEntry> _previewCache =
       LinkedHashMap<String, MarketPreviewEntry>();
   final Set<String> _brokenPreviews = {};
   final Map<String, ValueNotifier<MarketPreviewEntry>> _previewNotifiers = {};
   final Map<String, int> _previewWatchers = {};
-  final Set<String> _priorityIds = {};
+  final Set<String> _priorityKeys = {};
   final List<MarketItemDto> _previewQueue = [];
   final Set<String> _inFlightPreviews = {};
   bool _pumpScheduled = false;
   int _peakConcurrentPreviews = 0;
 
-  bool _hasWatchers(String itemId) => (_previewWatchers[itemId] ?? 0) > 0;
+  static String previewKeyOf(MarketItemDto item) =>
+      '${item.id}:${item.contentHash}';
+
+  bool _hasWatchers(String key) => (_previewWatchers[key] ?? 0) > 0;
 
   MarketKindDto get kind => _kind;
   String get query => _query;
@@ -335,10 +338,10 @@ class MarketState extends ChangeNotifier {
     ]);
     // Re-queue mounted cards whose previews were still idle due to offline state.
     for (final item in visibleItems) {
-      final cached = _previewCache[item.id];
-      if (_hasWatchers(item.id) &&
+      final key = previewKeyOf(item);
+      if (_hasWatchers(key) &&
           !needsAppUpdate(item) &&
-          (cached == null || cached.contentHash != item.contentHash)) {
+          !_previewCache.containsKey(key)) {
         _enqueuePreview(item);
       }
     }
@@ -445,21 +448,22 @@ class MarketState extends ChangeNotifier {
   // ---------- Lazy preview loading (max 4 concurrent, LRU cap 40) ----------
 
   ValueListenable<MarketPreviewEntry> watchPreview(MarketItemDto item) {
-    _previewWatchers[item.id] = (_previewWatchers[item.id] ?? 0) + 1;
+    final key = previewKeyOf(item);
+    _previewWatchers[key] = (_previewWatchers[key] ?? 0) + 1;
     if (needsAppUpdate(item)) {
-      return _notifierFor(item.id, const MarketPreviewEntry.needsUpdate());
+      return _notifierFor(key, const MarketPreviewEntry.needsUpdate());
     }
-    final cached = _previewCache[item.id];
-    if (cached != null && cached.contentHash == item.contentHash) {
+    final cached = _previewCache[key];
+    if (cached != null) {
       // Promote to most-recently-used.
-      _previewCache.remove(item.id);
-      _previewCache[item.id] = cached;
-      return _notifierFor(item.id, cached);
+      _previewCache.remove(key);
+      _previewCache[key] = cached;
+      return _notifierFor(key, cached);
     }
-    if (_brokenPreviews.contains(item.id)) {
-      return _notifierFor(item.id, const MarketPreviewEntry.broken());
+    if (_brokenPreviews.contains(key)) {
+      return _notifierFor(key, const MarketPreviewEntry.broken());
     }
-    final notifier = _notifierFor(item.id, const MarketPreviewEntry.idle());
+    final notifier = _notifierFor(key, const MarketPreviewEntry.idle());
     if (!_offline) {
       _enqueuePreview(item);
     }
@@ -468,36 +472,38 @@ class MarketState extends ChangeNotifier {
 
   void requestDetailPreview(MarketItemDto item) {
     if (needsAppUpdate(item)) return;
-    final cached = _previewCache[item.id];
-    if (cached != null && cached.contentHash == item.contentHash) {
-      _previewCache.remove(item.id);
-      _previewCache[item.id] = cached;
+    final key = previewKeyOf(item);
+    final cached = _previewCache[key];
+    if (cached != null) {
+      _previewCache.remove(key);
+      _previewCache[key] = cached;
       return;
     }
-    _priorityIds.add(item.id);
+    _priorityKeys.add(key);
     _enqueuePreview(item, front: true);
   }
 
-  void releasePreview(String itemId) {
-    final remaining = (_previewWatchers[itemId] ?? 0) - 1;
+  void releasePreview(MarketItemDto item) {
+    final key = previewKeyOf(item);
+    final remaining = (_previewWatchers[key] ?? 0) - 1;
     if (remaining > 0) {
-      _previewWatchers[itemId] = remaining;
+      _previewWatchers[key] = remaining;
       return;
     }
-    _previewWatchers.remove(itemId);
-    _previewQueue.removeWhere((item) => item.id == itemId);
-    if (!_previewCache.containsKey(itemId) &&
-        !_inFlightPreviews.contains(itemId) &&
-        !_priorityIds.contains(itemId)) {
-      _previewNotifiers.remove(itemId)?.dispose();
+    _previewWatchers.remove(key);
+    _previewQueue.removeWhere((queued) => previewKeyOf(queued) == key);
+    if (!_previewCache.containsKey(key) &&
+        !_inFlightPreviews.contains(key) &&
+        !_priorityKeys.contains(key)) {
+      _previewNotifiers.remove(key)?.dispose();
     }
   }
 
   ValueNotifier<MarketPreviewEntry> _notifierFor(
-    String itemId,
+    String key,
     MarketPreviewEntry initial,
   ) {
-    final existing = _previewNotifiers[itemId];
+    final existing = _previewNotifiers[key];
     if (existing != null) {
       if (existing.value.status != initial.status &&
           initial.status != MarketPreviewStatus.idle) {
@@ -505,16 +511,15 @@ class MarketState extends ChangeNotifier {
       }
       return existing;
     }
-    return _previewNotifiers[itemId] = ValueNotifier<MarketPreviewEntry>(
-      initial,
-    );
+    return _previewNotifiers[key] = ValueNotifier<MarketPreviewEntry>(initial);
   }
 
   void _enqueuePreview(MarketItemDto item, {bool front = false}) {
-    if (_inFlightPreviews.contains(item.id)) return;
-    if (_previewQueue.any((queued) => queued.id == item.id)) {
+    final key = previewKeyOf(item);
+    if (_inFlightPreviews.contains(key)) return;
+    if (_previewQueue.any((queued) => previewKeyOf(queued) == key)) {
       if (front) {
-        _previewQueue.removeWhere((queued) => queued.id == item.id);
+        _previewQueue.removeWhere((queued) => previewKeyOf(queued) == key);
         _previewQueue.insert(0, item);
       }
       return;
@@ -536,52 +541,58 @@ class MarketState extends ChangeNotifier {
     while (_inFlightPreviews.length < maxConcurrentPreviews &&
         _previewQueue.isNotEmpty) {
       final item = _previewQueue.removeAt(0);
-      if (!_hasWatchers(item.id) && !_priorityIds.contains(item.id)) {
+      final key = previewKeyOf(item);
+      if (!_hasWatchers(key) && !_priorityKeys.contains(key)) {
         continue;
       }
-      if (needsAppUpdate(item) || _inFlightPreviews.contains(item.id)) {
+      if (needsAppUpdate(item) || _inFlightPreviews.contains(key)) {
         continue;
       }
-      final cached = _previewCache[item.id];
-      if (cached != null && cached.contentHash == item.contentHash) {
-        _setPreview(item.id, cached);
+      final cached = _previewCache[key];
+      if (cached != null) {
+        _setPreview(key, cached);
         continue;
       }
-      _inFlightPreviews.add(item.id);
+      _inFlightPreviews.add(key);
       if (_inFlightPreviews.length > _peakConcurrentPreviews) {
         _peakConcurrentPreviews = _inFlightPreviews.length;
       }
-      _setPreview(item.id, const MarketPreviewEntry.loading());
-      unawaited(_loadOnePreview(item));
+      _setPreview(key, const MarketPreviewEntry.loading());
+      unawaited(_loadOnePreview(item, key));
     }
   }
 
-  Future<void> _loadOnePreview(MarketItemDto item) async {
+  Future<void> _loadOnePreview(MarketItemDto item, String key) async {
     try {
       final loaded = await market.marketLoad(item: item);
       if (_disposed) return;
       final entry = _parseLoadedPreview(item, loaded);
       if (entry == null) {
-        _brokenPreviews.add(item.id);
-        _setPreview(item.id, const MarketPreviewEntry.broken());
+        _brokenPreviews.add(key);
+        _setPreview(key, const MarketPreviewEntry.broken());
       } else {
-        _putPreviewCache(item.id, entry);
-        _setPreview(item.id, entry);
+        _putPreviewCache(key, entry);
+        _setPreview(key, entry);
       }
     } catch (failure) {
       if (_disposed) return;
       if (failure is MarketErrorDto &&
           failure.code == MarketErrorCodeDto.needsAppUpdate) {
-        _setPreview(item.id, const MarketPreviewEntry.needsUpdate());
+        _setPreview(key, const MarketPreviewEntry.needsUpdate());
       } else if (_isOfflineError(failure)) {
-        _setPreview(item.id, const MarketPreviewEntry.idle());
+        _setPreview(key, const MarketPreviewEntry.idle());
       } else {
-        _brokenPreviews.add(item.id);
-        _setPreview(item.id, const MarketPreviewEntry.broken());
+        _brokenPreviews.add(key);
+        _setPreview(key, const MarketPreviewEntry.broken());
       }
     } finally {
-      _inFlightPreviews.remove(item.id);
-      _priorityIds.remove(item.id);
+      _inFlightPreviews.remove(key);
+      _priorityKeys.remove(key);
+      if (!_disposed &&
+          !_hasWatchers(key) &&
+          !_previewCache.containsKey(key)) {
+        _previewNotifiers.remove(key)?.dispose();
+      }
       if (!_disposed && _previewQueue.isNotEmpty) {
         _pumpPreviews();
       }
@@ -623,13 +634,13 @@ class MarketState extends ChangeNotifier {
     }
   }
 
-  void _putPreviewCache(String itemId, MarketPreviewEntry entry) {
-    _previewCache.remove(itemId);
+  void _putPreviewCache(String key, MarketPreviewEntry entry) {
+    _previewCache.remove(key);
     while (_previewCache.length >= maxCachedPreviews) {
       String? victim;
-      for (final key in _previewCache.keys) {
-        if (!_hasWatchers(key)) {
-          victim = key;
+      for (final candidate in _previewCache.keys) {
+        if (!_hasWatchers(candidate)) {
+          victim = candidate;
           break;
         }
       }
@@ -639,47 +650,17 @@ class MarketState extends ChangeNotifier {
         _previewNotifiers.remove(victim)?.dispose();
       }
     }
-    _previewCache[itemId] = entry;
+    _previewCache[key] = entry;
   }
 
-  void _setPreview(String itemId, MarketPreviewEntry entry) {
-    final notifier = _previewNotifiers[itemId];
+  void _setPreview(String key, MarketPreviewEntry entry) {
+    final notifier = _previewNotifiers[key];
     if (notifier != null) {
       notifier.value = entry;
     }
   }
 
   // ---------- Download, Use, Report, Block ----------
-
-  bool _isLibraryReady(MarketKindDto kind) => kind == MarketKindDto.theme
-      ? controller.canSaveTheme
-      : !controller.busy;
-
-  /// Waits for [controller]'s theme/keyboard library to become idle before
-  /// saving or applying, so pressing 「使用」 never throws `StateError('操作中')`.
-  Future<bool> _waitForLibraryReady(MarketKindDto kind) async {
-    if (_disposed) return false;
-    if (_isLibraryReady(kind)) return true;
-    final ready = Completer<bool>();
-    void check() {
-      if (ready.isCompleted) return;
-      if (_disposed) {
-        ready.complete(false);
-      } else if (_isLibraryReady(kind)) {
-        ready.complete(true);
-      }
-    }
-
-    controller.addListener(check);
-    addListener(check);
-    try {
-      check();
-      return await ready.future;
-    } finally {
-      controller.removeListener(check);
-      removeListener(check);
-    }
-  }
 
   Future<MarketInstallResultDto?> download(MarketItemDto item) async {
     if (needsAppUpdate(item) || _downloads.containsKey(item.id) || _offline) {
@@ -691,24 +672,13 @@ class MarketState extends ChangeNotifier {
     try {
       final result = await market.marketInstall(item: item);
       if (_disposed) return result;
-      // Keep the button in the downloading state until the local theme or
-      // keyboard library has finished refreshing and can accept 「使用」.
-      if (result.disposition != 'alreadyInstalled') {
-        if (item.kind == MarketKindDto.theme) {
-          if (await _waitForLibraryReady(MarketKindDto.theme)) {
-            try {
-              await controller.themeLibraryAction(
-                () async {},
-                libraryChanged: true,
-              );
-            } catch (_) {}
-          }
-        } else {
-          await _refreshKeyboardsQuietly();
+      if (item.kind == MarketKindDto.theme) {
+        if (result.disposition != 'alreadyInstalled') {
+          controller.notifyThemeLibraryChanged();
         }
-      } else if (item.kind == MarketKindDto.keyboard &&
+      } else if (result.disposition != 'alreadyInstalled' ||
           !controller.keyboards.any((k) => k.id == result.localId)) {
-        await _refreshKeyboardsQuietly();
+        await controller.reloadKeyboardLibrary();
       }
       if (_disposed) return result;
       _installed[item.id] = InstalledMarketItemDto(
@@ -729,55 +699,32 @@ class MarketState extends ChangeNotifier {
     }
   }
 
-  Future<void> _refreshKeyboardsQuietly() async {
-    try {
-      while (!_disposed) {
-        if (!await _waitForLibraryReady(MarketKindDto.keyboard)) return;
-        final ran = await controller.run(() async {
-          try {
-            controller.keyboards = await core.getKeyboardLibrary();
-          } catch (_) {}
-        });
-        if (ran || !controller.busy) return;
-      }
-    } catch (_) {}
-  }
-
   /// Applies an already-downloaded market item through the exact same path as
   /// 皮肤与键盘 (`controller.themeLibraryAction` + `core.applyTheme`) and
   /// 键盘方案 (`controller.applyKeyboardProfile`).
   Future<bool> useItem(MarketItemDto item) async {
     final rec = _installed[item.id];
-    if (rec == null || _applyingId != null) return false;
+    if (rec == null || !canUseItem(item)) return false;
     _applyingId = item.id;
     _notify();
     try {
       if (item.kind == MarketKindDto.theme) {
-        while (!_disposed) {
-          if (!await _waitForLibraryReady(MarketKindDto.theme)) return false;
-          if (!controller.canSaveTheme) continue;
-          await controller.themeLibraryAction(
-            () => core.applyTheme(id: rec.localId),
-            refresh: true,
-            appliedThemeId: rec.localId,
-          );
-          _cachedActiveThemeId = rec.localId;
-          return true;
-        }
-        return false;
+        await controller.themeLibraryAction(
+          () => core.applyTheme(id: rec.localId),
+          refresh: true,
+          appliedThemeId: rec.localId,
+        );
+        _cachedActiveThemeId = rec.localId;
+        return true;
       } else {
-        while (!_disposed) {
-          if (!await _waitForLibraryReady(MarketKindDto.keyboard)) return false;
-          final ok = await controller.applyKeyboardProfile(rec.localId);
-          if (ok) return true;
-          if (_disposed) return false;
+        final ok = await controller.applyKeyboardProfile(rec.localId);
+        if (!ok) {
           if (controller.error != null) {
             throw StateError(controller.error!);
           }
-          if (controller.busy) continue;
-          throw StateError('切换键盘失败');
+          return false;
         }
-        return false;
+        return true;
       }
     } catch (_) {
       // If the local copy was deleted outside the market, re-sync so the card

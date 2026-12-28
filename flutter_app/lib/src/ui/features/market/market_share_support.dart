@@ -102,24 +102,13 @@ class MarketUiError {
 }
 
 const _genericMarketFailure = '操作失败，请稍后重试';
-
-bool _looksLikeRawObjectText(String text) =>
-    text.startsWith('Instance of ') ||
-    text.startsWith('Exception:') ||
-    text.startsWith('Error:') ||
-    text.startsWith('Bad state:') ||
-    text.startsWith('FormatException') ||
-    text.startsWith('RangeError') ||
-    text.startsWith('StateError') ||
-    text.startsWith('TypeError') ||
-    text.startsWith('ArgumentError');
+final _hasChinese = RegExp(r'[\u4E00-\u9FFF]');
 
 String _safeUserMessage(String? raw, String fallback) {
   final trimmed = raw?.trim() ?? '';
-  if (trimmed.isEmpty || _looksLikeRawObjectText(trimmed)) {
-    return fallback;
-  }
-  return trimmed;
+  return trimmed.isNotEmpty && _hasChinese.hasMatch(trimmed)
+      ? trimmed
+      : fallback;
 }
 
 MarketUiError classifyMarketError(Object failure) {

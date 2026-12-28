@@ -196,12 +196,16 @@ class MarketCard extends StatefulWidget {
 
 class _MarketCardState extends State<MarketCard> {
   late ValueListenable<MarketPreviewEntry> _preview;
+  MarketPreviewEntry? _lastReady;
   bool _hovered = false;
 
   @override
   void initState() {
     super.initState();
     _preview = widget.state.watchPreview(widget.item);
+    if (_preview.value.status == MarketPreviewStatus.ready) {
+      _lastReady = _preview.value;
+    }
   }
 
   @override
@@ -210,14 +214,22 @@ class _MarketCardState extends State<MarketCard> {
     if (oldWidget.item.id != widget.item.id ||
         oldWidget.item.contentHash != widget.item.contentHash ||
         oldWidget.state != widget.state) {
-      oldWidget.state.releasePreview(oldWidget.item.id);
+      if (oldWidget.item.id != widget.item.id) {
+        _lastReady = null;
+      } else if (_preview.value.status == MarketPreviewStatus.ready) {
+        _lastReady = _preview.value;
+      }
+      oldWidget.state.releasePreview(oldWidget.item);
       _preview = widget.state.watchPreview(widget.item);
+      if (_preview.value.status == MarketPreviewStatus.ready) {
+        _lastReady = _preview.value;
+      }
     }
   }
 
   @override
   void dispose() {
-    widget.state.releasePreview(widget.item.id);
+    widget.state.releasePreview(widget.item);
     super.dispose();
   }
 
@@ -260,6 +272,7 @@ class _MarketCardState extends State<MarketCard> {
                       controller: widget.controller,
                       item: widget.item,
                       preview: _preview,
+                      fallbackReady: _lastReady,
                     ),
                   ),
                 ),
@@ -340,18 +353,26 @@ class _MarketThumbnail extends StatelessWidget {
     required this.controller,
     required this.item,
     required this.preview,
+    this.fallbackReady,
   });
 
   final AppController controller;
   final MarketItemDto item;
   final ValueListenable<MarketPreviewEntry> preview;
+  final MarketPreviewEntry? fallbackReady;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return ValueListenableBuilder<MarketPreviewEntry>(
       valueListenable: preview,
-      builder: (context, entry, _) {
+      builder: (context, rawEntry, _) {
+        final entry =
+            (rawEntry.status == MarketPreviewStatus.idle ||
+                    rawEntry.status == MarketPreviewStatus.loading) &&
+                fallbackReady != null
+            ? fallbackReady!
+            : rawEntry;
         if (entry.status == MarketPreviewStatus.loading) {
           return AspectRatio(
             aspectRatio: ThemeThumbnail.ratio,
