@@ -2496,6 +2496,44 @@ pub async fn set_desktop_ai_shortcut(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopVoiceSettingsDto {
+    pub hotkey: String,
+    pub engine: String,
+}
+
+pub fn get_desktop_voice_settings() -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::get_desktop_voice_settings(
+            runtime::state()?.host.clone(),
+        )
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_voice_hotkey(key: String) -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_voice_hotkey(
+            runtime::state()?.host.clone(),
+            key,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_voice_engine(engine: String) -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_voice_engine(
+            runtime::state()?.host.clone(),
+            engine,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
 pub fn get_candidate_page_size() -> Result<Option<u8>, String> {
     Ok(keytao_app_core::ime_settings::read_candidate_page_size(
         &runtime::state()?.host.user_root()?,

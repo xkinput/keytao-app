@@ -550,3 +550,36 @@ async fn fetch_does_not_overwrite_last_sync_at_and_dirty_state_persists_across_r
     assert_eq!(sync_state(&restarted)["last_sync_at"], "2026-12-04T11:30:00Z");
     assert_eq!(sync_state(&restarted)["profile_dirty"], json!(false));
 }
+
+#[test]
+fn desktop_voice_and_ai_shortcuts_are_excluded_from_synced_settings() {
+    let (_dir, core) = fixture();
+    let state = set_preferences(
+        &core,
+        Some(true),
+        None,
+        None,
+        Some(json!({
+            "desktop_english_mode": "schema",
+            "voiceHotkey": "Control+Alt+v",
+            "voiceEngine": "sensevoice",
+            "desktop_voice_hotkey": "Control+Alt+v",
+            "desktop_voice_engine": "sensevoice",
+            "aiAssistantHotkey": "Control+Alt+k",
+        })),
+    )
+    .unwrap();
+    assert_eq!(state["settings"], json!({"desktop_english_mode": "schema"}));
+    let exported = export_profile(&core).unwrap();
+    assert_eq!(exported["settings"], json!({"desktop_english_mode": "schema"}));
+    let text = exported.to_string();
+    for forbidden in [
+        "voiceHotkey",
+        "voiceEngine",
+        "desktop_voice_hotkey",
+        "desktop_voice_engine",
+        "aiAssistantHotkey",
+    ] {
+        assert!(!text.contains(forbidden), "synced profile leaked {forbidden}");
+    }
+}

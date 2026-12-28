@@ -719,6 +719,29 @@ List<SearchEntry> buildSearchIndex(
           'AI 快捷键 润色',
         );
       }
+      if (c.supportsDesktopVoice) {
+        addMainSetting(
+          AppPage.settings,
+          AppStrings.voiceInput,
+          '输入设置 › 语音输入',
+          AppIcons.microphone,
+          '语音 识别 SenseVoice 离线模型',
+        );
+        addMainSetting(
+          AppPage.settings,
+          AppStrings.voiceHotkey,
+          '输入设置 › 语音输入',
+          AppIcons.keyboard,
+          '语音 快捷键',
+        );
+        addMainSetting(
+          AppPage.settings,
+          AppStrings.voiceEngine,
+          '输入设置 › 语音输入',
+          AppIcons.microphone,
+          '语音引擎 语音 识别 SenseVoice',
+        );
+      }
       addMainSetting(
         AppPage.settings,
         '减少动画',

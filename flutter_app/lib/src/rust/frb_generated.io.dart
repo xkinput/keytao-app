@@ -278,6 +278,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DesktopSwitcherHotkeyDto dco_decode_desktop_switcher_hotkey_dto(dynamic raw);
 
   @protected
+  DesktopVoiceSettingsDto dco_decode_desktop_voice_settings_dto(dynamic raw);
+
+  @protected
   DictionaryPageDto dco_decode_dictionary_page_dto(dynamic raw);
 
   @protected
@@ -1114,6 +1117,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DesktopSwitcherHotkeyDto sse_decode_desktop_switcher_hotkey_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DesktopVoiceSettingsDto sse_decode_desktop_voice_settings_dto(
     SseDeserializer deserializer,
   );
 
@@ -2204,6 +2212,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_desktop_switcher_hotkey_dto(
     DesktopSwitcherHotkeyDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_desktop_voice_settings_dto(
+    DesktopVoiceSettingsDto self,
     SseSerializer serializer,
   );
 

@@ -15,6 +15,7 @@ import 'package:keytao/src/rust/api/core.dart'
         DesktopAiShortcutsDto,
         DesktopEnglishSwitchKeyDto,
         DesktopSwitcherHotkeyDto,
+        DesktopVoiceSettingsDto,
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
@@ -440,6 +441,8 @@ class FakeCore implements RustLibApi {
   String desktopAiAssistantHotkey = 'Control+Alt+a';
   String desktopAiLiveTranslateHotkey = 'Control+Alt+t';
   String desktopAiLivePolishHotkey = 'Control+Alt+p';
+  String desktopVoiceHotkey = 'Control+Alt+r';
+  String desktopVoiceEngine = 'system';
 
   @override
   Future<DesktopSwitcherHotkeyDto>
@@ -485,6 +488,35 @@ class FakeCore implements RustLibApi {
       assistant: desktopAiAssistantHotkey,
       liveTranslate: desktopAiLiveTranslateHotkey,
       livePolish: desktopAiLivePolishHotkey,
+    );
+  }
+
+  @override
+  Future<DesktopVoiceSettingsDto> crateApiCoreGetDesktopVoiceSettings() async =>
+      DesktopVoiceSettingsDto(
+        hotkey: desktopVoiceHotkey,
+        engine: desktopVoiceEngine,
+      );
+
+  @override
+  Future<DesktopVoiceSettingsDto> crateApiCoreSetDesktopVoiceHotkey({
+    required String key,
+  }) async {
+    desktopVoiceHotkey = key;
+    return DesktopVoiceSettingsDto(
+      hotkey: desktopVoiceHotkey,
+      engine: desktopVoiceEngine,
+    );
+  }
+
+  @override
+  Future<DesktopVoiceSettingsDto> crateApiCoreSetDesktopVoiceEngine({
+    required String engine,
+  }) async {
+    desktopVoiceEngine = engine;
+    return DesktopVoiceSettingsDto(
+      hotkey: desktopVoiceHotkey,
+      engine: desktopVoiceEngine,
     );
   }
 
