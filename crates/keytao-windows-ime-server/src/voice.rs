@@ -400,6 +400,7 @@ mod tests {
     use keytao_core::ai_shortcuts::{AiShortcutPlatform, AiShortcuts};
     use keytao_core::{ImeState, KeyProcessResult};
     use std::fs;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(unix)]
