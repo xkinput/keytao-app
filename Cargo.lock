@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-app-core"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "brotli-decompressor",
  "crc32fast",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-linux-ime"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "dirs",
  "freetype-rs",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-schema-logo"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "image",
  "resvg",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-setup-helper"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "ab_glyph_rasterizer",
  "embed-resource",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime-server"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "keytao-app-core",
  "keytao-core",
