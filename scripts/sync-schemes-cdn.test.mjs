@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import test from "node:test"
 import { readZipComment } from "./lib/r2-storage.mjs"
 import {
@@ -18,6 +21,38 @@ function makeEmptyZipWithComment(comment) {
   eocd.writeUInt32LE(0x06054b50, 0)
   eocd.writeUInt16LE(commentBuf.length, 20)
   return Buffer.concat([eocd, commentBuf])
+}
+
+function makeZipBuffer(entries) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-test-zip-"))
+  try {
+    const src = path.join(dir, "src")
+    fs.mkdirSync(src, { recursive: true })
+    for (const [relPath, content] of Object.entries(entries)) {
+      const fullPath = path.join(src, relPath)
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true })
+      fs.writeFileSync(fullPath, content)
+    }
+    const zipPath = path.join(dir, "out.zip")
+    execFileSync("zip", ["-rq", zipPath, "."], { cwd: src })
+    return fs.readFileSync(zipPath)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function listZipEntriesWithUnzip(buffer) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-test-unzip-"))
+  try {
+    const zipPath = path.join(dir, "check.zip")
+    fs.writeFileSync(zipPath, buffer)
+    execFileSync("unzip", ["-tq", zipPath])
+    return execFileSync("unzip", ["-Z1", zipPath], { encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
@@ -170,11 +205,17 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     return new Response(JSON.stringify(payload), { status: 200 })
   }
 
+  const cleanWanxiangZip = makeZipBuffer({
+    "wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang\n",
+  })
+
   let downloads = 0
   const mockDownload = async (url, dest) => {
     downloads += 1
     if (url.includes("Mintimate/oh-my-rime")) {
       fs.writeFileSync(dest, makeEmptyZipWithComment(mintSha))
+    } else if (url.includes("amzxyz/rime-wanxiang/releases/download/v18.1.0/")) {
+      fs.writeFileSync(dest, cleanWanxiangZip)
     } else {
       fs.writeFileSync(dest, Buffer.from(`archive:${url}`))
     }
@@ -306,4 +347,191 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     /503/
   )
   assert.equal(storage.objects.get(SCHEMES_MANIFEST_KEY), before)
+})
+
+test("wanxiang sync strips .userdb entries into a new key, leaves clean archives byte-identical, reuses on second run, and keeps old entry on broken zip", async () => {
+  const dirtyZip = makeZipBuffer({
+    "wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang\n",
+    "lua/data/predict.userdb.txt": "sample userdb\n",
+    "lua/data/Predict.USERDB.bak": "upper-case userdb\n",
+    "extra.UserDb/item.txt": "nested userdb dir\n",
+    "lua/data/userdb.txt": "no dot before userdb, must stay\n",
+  })
+  const cleanZip = makeZipBuffer({
+    "wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang_pure\n",
+    "lua/data/ok.txt": "clean\n",
+  })
+  const cleanSha256 = crypto.createHash("sha256").update(cleanZip).digest("hex")
+  const dirtySha256 = crypto.createHash("sha256").update(dirtyZip).digest("hex")
+
+  let wanxiangTag = "v18.4.3"
+  let brokenVariant = null
+
+  const mockFetch = async url => {
+    if (url === "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/latest") {
+      return new Response(JSON.stringify({ tag_name: wanxiangTag, assets: [] }), { status: 200 })
+    }
+    return new Response("not found", { status: 404 })
+  }
+
+  let downloads = 0
+  let wanxiangDownloads = 0
+  const mockDownload = async (url, dest) => {
+    downloads += 1
+    if (!url.includes("/v17.0.0/")) {
+      wanxiangDownloads += 1
+    }
+    if (brokenVariant && url.endsWith(`/${wanxiangAssetName(brokenVariant)}`)) {
+      fs.writeFileSync(dest, Buffer.from("corrupted-not-a-zip"))
+      return
+    }
+    if (url.endsWith("/rime-wanxiang-pure.zip")) {
+      fs.writeFileSync(dest, cleanZip)
+    } else {
+      fs.writeFileSync(dest, dirtyZip)
+    }
+  }
+
+  // Seed a pre-fix manifest where v18.4.3 already existed under the old un-sanitized keys
+  const storage = createMemoryStorage()
+  const preFixVariants = {}
+  const preFixMirrors = {}
+  for (const variant of WANXIANG_VARIANTS) {
+    const assetName = wanxiangAssetName(variant)
+    const oldKey = `schemes/packages/addons/wanxiang/v18.4.3/${assetName}`
+    const upstreamUrl = `https://github.com/amzxyz/rime-wanxiang/releases/download/v18.4.3/${assetName}`
+    const buf = variant === "pure" ? cleanZip : dirtyZip
+    const sha256 = variant === "pure" ? cleanSha256 : dirtySha256
+    storage.objects.set(oldKey, { buffer: buf, sha256 })
+    preFixVariants[variant] = {
+      assetName,
+      key: oldKey,
+      url: `https://dl.keytao.rea.ink/${oldKey}`,
+      fallbackUrl: upstreamUrl,
+      size: buf.length,
+      sha256,
+    }
+    preFixMirrors[upstreamUrl] = {
+      key: oldKey,
+      url: `https://dl.keytao.rea.ink/${oldKey}`,
+      fallbackUrl: upstreamUrl,
+      size: buf.length,
+      sha256,
+      version: "v18.4.3",
+    }
+  }
+  await storage.putJson(SCHEMES_MANIFEST_KEY, {
+    schemaVersion: 1,
+    generatedAt: "2026-12-27T00:00:00Z",
+    cdnBaseUrl: "https://dl.keytao.rea.ink",
+    schemes: {},
+    addons: {
+      wanxiang: {
+        version: "v18.4.3",
+        source: "https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.4.3",
+        variants: preFixVariants,
+      },
+    },
+    models: {},
+    git: {},
+    mirrors: preFixMirrors,
+  })
+
+  // Run 1: must NOT reuse the pre-fix broken v18.4.3 objects; strips .userdb into -app1 keys
+  const first = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-28T01:00:00Z",
+  })
+
+  assert.equal(first.addons.wanxiang.version, "v18.4.3")
+  assert.equal(wanxiangDownloads, WANXIANG_VARIANTS.length)
+
+  // Changed archive (base): new key, removedFiles listed, archive valid and clean, mirror matches
+  const base = first.addons.wanxiang.variants.base
+  assert.equal(base.key, "schemes/packages/addons/wanxiang/v18.4.3-app1/rime-wanxiang-base.zip")
+  assert.equal(
+    base.url,
+    "https://dl.keytao.rea.ink/schemes/packages/addons/wanxiang/v18.4.3-app1/rime-wanxiang-base.zip"
+  )
+  assert.deepEqual(base.removedFiles, [
+    "extra.UserDb/",
+    "extra.UserDb/item.txt",
+    "lua/data/Predict.USERDB.bak",
+    "lua/data/predict.userdb.txt",
+  ])
+  const storedBase = storage.objects.get(base.key)
+  assert.ok(storedBase, "sanitized base object stored under new key")
+  assert.equal(base.size, storedBase.buffer.length)
+  assert.equal(base.sha256, storedBase.sha256)
+  assert.notEqual(base.sha256, dirtySha256)
+  const baseEntries = listZipEntriesWithUnzip(storedBase.buffer)
+  assert.ok(baseEntries.includes("wanxiang.schema.yaml"))
+  assert.ok(baseEntries.includes("lua/data/userdb.txt"))
+  assert.ok(!baseEntries.some(p => p.toLowerCase().includes(".userdb")))
+
+  const baseUpstream =
+    "https://github.com/amzxyz/rime-wanxiang/releases/download/v18.4.3/rime-wanxiang-base.zip"
+  assert.equal(first.mirrors[baseUpstream].key, base.key)
+  assert.equal(first.mirrors[baseUpstream].url, base.url)
+  assert.equal(first.mirrors[baseUpstream].size, base.size)
+  assert.equal(first.mirrors[baseUpstream].sha256, base.sha256)
+  assert.equal(first.mirrors[baseUpstream].version, "v18.4.3")
+  assert.deepEqual(first.mirrors[baseUpstream].removedFiles, base.removedFiles)
+
+  // Untouched archive (pure): stays byte-identical under original key
+  const pure = first.addons.wanxiang.variants.pure
+  assert.equal(pure.key, "schemes/packages/addons/wanxiang/v18.4.3/rime-wanxiang-pure.zip")
+  assert.deepEqual(pure.removedFiles, [])
+  assert.equal(pure.size, cleanZip.length)
+  assert.equal(pure.sha256, cleanSha256)
+  assert.equal(Buffer.compare(storage.objects.get(pure.key).buffer, cleanZip), 0)
+  const pureUpstream =
+    "https://github.com/amzxyz/rime-wanxiang/releases/download/v18.4.3/rime-wanxiang-pure.zip"
+  assert.equal(first.mirrors[pureUpstream].key, pure.key)
+  assert.equal(first.mirrors[pureUpstream].size, cleanZip.length)
+  assert.equal(first.mirrors[pureUpstream].sha256, cleanSha256)
+
+  // Run 2 without upstream changes: ZERO downloads and ZERO uploads
+  const downloadsAfterFirst = downloads
+  const putsAfterFirst = storage.putFileCalls
+  const second = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-28T02:00:00Z",
+  })
+  assert.equal(downloads, downloadsAfterFirst)
+  assert.equal(storage.putFileCalls, putsAfterFirst)
+  assert.deepEqual(second.addons.wanxiang, first.addons.wanxiang)
+  assert.deepEqual(second.mirrors[baseUpstream], first.mirrors[baseUpstream])
+  assert.deepEqual(second.mirrors[pureUpstream], first.mirrors[pureUpstream])
+
+  // Run 3 with a broken archive in a new release: keeps previous v18.4.3 entry and mirrors
+  wanxiangTag = "v18.4.4"
+  brokenVariant = "flypy"
+  const warnings = []
+  const third = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: message => warnings.push(message) },
+    now: () => "2026-12-28T03:00:00Z",
+  })
+  assert.ok(warnings.some(msg => msg.includes("addon:wanxiang")))
+  assert.deepEqual(third.addons.wanxiang, first.addons.wanxiang)
+  assert.deepEqual(third.mirrors[baseUpstream], first.mirrors[baseUpstream])
+  assert.equal(
+    third.mirrors[
+      "https://github.com/amzxyz/rime-wanxiang/releases/download/v18.4.4/rime-wanxiang-base.zip"
+    ],
+    undefined
+  )
+  assert.ok(storage.objects.has(base.key), "preserved entry keeps its object")
 })
