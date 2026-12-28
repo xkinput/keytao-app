@@ -231,6 +231,63 @@ impl ImeRuntimeSession {
             .map(Self::without_prediction)
     }
 
+    /// Drop post-commit inline-replacement candidates from the active prediction
+    /// overlay unless `keep_replacement(replace, replace_tail)` returns `true`.
+    /// Pure suggestions that only add text are preserved. Returns `true` if the
+    /// overlay changed.
+    pub fn retain_inline_corrections(
+        &self,
+        mut keep_replacement: impl FnMut(Option<&str>, Option<&str>) -> bool,
+    ) -> bool {
+        let mut pending = lock_ignore_poison(&self.pending);
+        let Some(overlay) = pending.prediction.overlay.as_mut() else {
+            return false;
+        };
+        let highlighted = overlay.highlighted_candidate_index;
+        let mut new_highlighted = None;
+        let mut kept = Vec::with_capacity(overlay.candidates.len());
+        let mut removed = false;
+        for (idx, candidate) in overlay.candidates.drain(..).enumerate() {
+            let is_inline_replacement = candidate.delete_chars.is_some_and(|n| n > 0)
+                || candidate.replace.as_deref().is_some_and(|s| !s.is_empty())
+                || candidate
+                    .replace_tail
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+            let keep = !is_inline_replacement
+                || keep_replacement(
+                    candidate.replace.as_deref(),
+                    candidate.replace_tail.as_deref(),
+                );
+            if keep {
+                if idx == highlighted {
+                    new_highlighted = Some(kept.len());
+                }
+                kept.push(candidate);
+            } else {
+                removed = true;
+            }
+        }
+        overlay.candidates = kept;
+        if !removed {
+            return false;
+        }
+        if overlay.candidates.is_empty() {
+            pending.prediction.overlay = None;
+        } else {
+            overlay.page_size = overlay.candidates.len();
+            overlay.select_keys = Some("123456789"[..overlay.page_size].into());
+            overlay.highlighted_candidate_index = new_highlighted.unwrap_or(0);
+        }
+        true
+    }
+
+    /// Clear all post-commit inline-replacement candidates from the active
+    /// prediction overlay while preserving pure suggestions.
+    pub fn clear_inline_corrections(&self) -> bool {
+        self.retain_inline_corrections(|_, _| false)
+    }
+
     fn without_prediction(mut state: ImeState) -> ImeState {
         state.prediction = false;
         state.prediction_loading = false;
@@ -622,10 +679,32 @@ impl ImeRuntimeSession {
         true
     }
 
-    #[cfg(target_os = "android")]
     pub fn invalidate_prediction_context(&self) {
         let mut pending = lock_ignore_poison(&self.pending);
         self.prediction.cancel_queued(&self.pending);
         pending.prediction.clear();
+    }
+
+    /// Record that a key press was handed through to the application rather
+    /// than consumed by the IME:
+    /// - A modifier key alone does nothing.
+    /// - Editing/navigation/submit keys and Control/Alt/Super chords
+    ///   invalidate the entire prediction context (including history).
+    /// - Any other key (e.g. a plain character) cancels queued and running
+    ///   requests, advances the generation, and drops any overlay while
+    ///   keeping the committed history.
+    pub fn key_left_to_application(&self, keysym: u32, mask: u32) {
+        if mask & RIME_RELEASE_MASK != 0 || key_policy::is_modifier_keysym(keysym) {
+            return;
+        }
+        if key_policy::clears_prediction_context_on_application_key(keysym, mask) {
+            self.invalidate_prediction_context();
+            return;
+        }
+        let mut pending = lock_ignore_poison(&self.pending);
+        self.prediction.cancel_queued(&self.pending);
+        pending.prediction.advance();
+        pending.prediction.armed = None;
+        pending.prediction.overlay = None;
     }
 }

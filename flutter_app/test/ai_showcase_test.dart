@@ -155,9 +155,23 @@ void main() {
       await tester.tap(step1);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-cloud-divider')), findsNothing);
       expect(find.text('联想中…'), findsNothing);
       expect(_hasActiveTimer(tester), isFalse);
       expect(_hasRunningAnimation(tester), isFalse);
+
+      // Step 2 shows the Tab keycap, a thin divider line, then the suggestions.
+      final step2 = find.byKey(const ValueKey('demo-step-desktop-predict-2'));
+      await tester.tap(step2);
+      await tester.pumpAndSettle();
+      final divider = find.byKey(const ValueKey('ai-cloud-divider'));
+      expect(divider, findsOneWidget);
+      final tabRect = tester.getRect(find.text('Tab'));
+      final divRect = tester.getRect(divider);
+      final firstRect = tester.getRect(find.text('1 真不错'));
+      expect(divRect.left, greaterThan(tabRect.right));
+      expect(divRect.right, lessThan(firstRect.left));
+      expect(divRect.width, closeTo(1.0, 0.1));
 
       // Windows/Linux assistant names shortcuts first and tray menu second.
       final windows = _ShowcaseController(BridgePlatform.windows);

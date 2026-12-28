@@ -783,10 +783,13 @@ fn connect_for_deploy(
 }
 
 fn hello(pipe: &mut DeadlinePipe) -> Result<(), HelloFailure> {
+    // The App uses no protocol-6 messages; speaking PROTOCOL_VERSION - 1
+    // works with both old v5 and current v6 servers across upgrades.
+    let protocol = PROTOCOL_VERSION - 1;
     let hello = RequestEnvelope {
         seq: 1,
         message: Request::Hello {
-            protocol: PROTOCOL_VERSION,
+            protocol,
             client_build: env!("CARGO_PKG_VERSION").into(),
             role: ClientRole::App,
             is_appcontainer: false,
@@ -798,7 +801,10 @@ fn hello(pipe: &mut DeadlinePipe) -> Result<(), HelloFailure> {
     match read_response(pipe, hello.seq)
         .map_err(|error| HelloFailure::read(error, pipe.bytes_read - bytes_read))?
     {
-        Response::HelloOk { protocol, .. } if protocol == PROTOCOL_VERSION => Ok(()),
+        Response::HelloOk {
+            protocol: negotiated,
+            ..
+        } if negotiated == protocol => Ok(()),
         Response::HelloErr(reason) => Err(HelloFailure::other(format!(
             "IME server deployment handshake rejected: {reason}"
         ))),

@@ -236,6 +236,9 @@ pub struct TsfState {
     pub last_caret: Option<CaretPosition>,
     pub last_shown_caret: Option<CaretPosition>,
     pub(crate) last_shown_caret_source: Option<CaretSource>,
+    pub(crate) shown_correction_anchor: Option<crate::panel_placement::ShownCorrectionAnchor>,
+    pub(crate) pending_accessible_correction: Option<crate::key_event_sink::PendingAccessibleCorrection>,
+    pub(crate) prediction_gate: crate::panel_placement::PredictionNotificationGate,
     pub caret_retry_attempts: u8,
     pub caret_retry_armed: bool,
     pub caret_retry_active: bool,
@@ -265,6 +268,7 @@ pub struct TsfState {
 pub struct CaretPosition {
     pub x: i32,
     pub y: i32,
+    pub top: i32,
     pub owner_hwnd: HWND,
 }
 
@@ -401,6 +405,9 @@ impl TsfState {
             last_caret: None,
             last_shown_caret: None,
             last_shown_caret_source: None,
+            shown_correction_anchor: None,
+            pending_accessible_correction: None,
+            prediction_gate: crate::panel_placement::PredictionNotificationGate::default(),
             caret_retry_attempts: 0,
             caret_retry_armed: false,
             caret_retry_active: false,
@@ -526,6 +533,14 @@ impl TsfState {
         }
     }
 
+    /// Marks `context` as the one in use with its policy already applied, so a
+    /// test key is not a focus change and keeps the seeded `ime_state`.
+    #[cfg(test)]
+    pub(crate) fn adopt_input_context(&mut self, context: &ITfContext) {
+        self.input_context_source = Some(context.clone());
+        self.input_policy_applied = Some(self.input_context.input_policy());
+    }
+
     pub(crate) fn engine_ready(&self) -> bool {
         self.session.is_some()
             && self.private_engine == self.input_context.uses_private_runtime()
@@ -587,6 +602,9 @@ impl TsfState {
         }
         self.runtime = None;
         self.ime_state = None;
+        self.shown_correction_anchor = None;
+        self.pending_accessible_correction = None;
+        self.prediction_gate.clear();
         self.reload_clear_pending = true;
         self.reload_retry_after = None;
         true
@@ -821,10 +839,11 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
         .spawn(move || {
             let result = TsfState::build_engine(private);
             with_current_theme(|theme| {
-                let _ = crate::panel::load_font(
+                let _ = crate::panel::load_font_with_weight(
                     theme.font.effective_family.as_deref(),
                     theme.font.effective_file.as_deref(),
                     theme.font.effective_index,
+                    theme.font.weight,
                 );
             });
             match &result {
@@ -903,10 +922,11 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
         .spawn(move || {
             let bundle = TsfState::build_engine(private);
             refresh_current_theme(|theme| {
-                let _ = crate::panel::load_font(
+                let _ = crate::panel::load_font_with_weight(
                     theme.font.effective_family.as_deref(),
                     theme.font.effective_file.as_deref(),
                     theme.font.effective_index,
+                    theme.font.weight,
                 );
             });
             match &bundle {
@@ -2052,6 +2072,7 @@ pub(crate) fn update_ime_windows(
                 if candidate_win.show(
                     ime_state,
                     caret.x,
+                    caret.top,
                     caret.y,
                     caret.owner_hwnd,
                     &weak_state,
@@ -2068,6 +2089,7 @@ pub(crate) fn update_ime_windows(
             let mut st = shared_state.borrow_mut();
             st.last_shown_caret = None;
             st.last_shown_caret_source = None;
+            st.shown_correction_anchor = None;
         }
         let caret_source = caret.map(|(_, source)| source);
         let retry_armed = shared_state.borrow().caret_retry_armed;
@@ -2203,6 +2225,10 @@ pub(crate) fn hide_ime_windows(shared_state: &SharedState) {
         st.pending_window_update = None;
         st.caret_rearm_pending = false;
         st.last_shown_caret = None;
+        st.last_shown_caret_source = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
@@ -2394,6 +2420,9 @@ fn take_active_composition(
     st.prediction_context = None;
     st.last_caret = None;
     st.last_shown_caret = None;
+    st.shown_correction_anchor = None;
+    st.pending_accessible_correction = None;
+    st.prediction_gate.clear();
     st.layout_reposition_pending = false;
     st.caret_retry_attempts = 0;
     st.caret_retry_armed = false;
@@ -2473,6 +2502,10 @@ pub(crate) fn clear_input_after_composition_terminated(
         st.ime_state = None;
         st.last_caret = None;
         st.last_shown_caret = None;
+        st.last_shown_caret_source = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
         st.layout_reposition_pending = false;
         st.caret_retry_attempts = 0;
         st.caret_retry_armed = false;
@@ -2538,6 +2571,9 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
         st.pending_window_update = None;
         st.caret_rearm_pending = false;
         st.last_shown_caret = None;
+        st.last_shown_caret_source = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
@@ -2546,6 +2582,24 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
     let _ = with_detached_windows(shared_state, true, |candidate_win, _mode_hint_win| {
         candidate_win.hide();
     });
+}
+
+/// Dismiss a stale or aborted inline correction: clear cached prediction state,
+/// invalidate any shown correction anchor, mark the engine session for reset,
+/// hide the candidate window, and immediately apply the reset when possible.
+pub(crate) fn clear_stale_correction_session(shared_state: &SharedState) {
+    {
+        let mut st = shared_state.borrow_mut();
+        st.ime_state = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
+        st.prediction_gate.clear();
+        st.prediction_poll_ticks = 0;
+        st.prediction_context = None;
+        st.session_reset_pending = true;
+    }
+    hide_candidate_window(shared_state);
+    let _ = apply_pending_session_reset(shared_state);
 }
 
 pub(crate) fn with_detached_windows<R>(

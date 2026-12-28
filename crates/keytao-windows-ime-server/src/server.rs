@@ -3,8 +3,8 @@ use keytao_core::deploy_child;
 use keytao_core::runtime_log::{self, Level};
 use keytao_core::DeployProgress;
 use keytao_ime_ipc::{
-    read_frame, read_response, write_frame, ClientRole, EngineError, Request, RequestEnvelope,
-    Response, PROTOCOL_VERSION,
+    read_frame, read_request, read_response, write_frame, ClientRole, EngineError, Request,
+    RequestEnvelope, Response, PROTOCOL_VERSION,
 };
 use keytao_windows_ime::{
     engine_backend::{ImeEngineBackend, InProcEngine},
@@ -799,7 +799,7 @@ fn serve(pipe: OwnedHandle, server: &Identity, runtime: &Mutex<Runtime>) -> Resu
     let mut session = ClientSession::default();
     let mut sequence = hello.seq;
     loop {
-        let request: RequestEnvelope = read_frame(&mut file).map_err(|e| e.to_string())?;
+        let request: RequestEnvelope = read_request(&mut file).map_err(|e| e.to_string())?;
         if request.seq <= sequence {
             return Err("non-increasing request sequence".into());
         }
@@ -951,6 +951,7 @@ fn dispatch(request: &Request, session: &mut ClientSession, runtime: &Mutex<Runt
         Request::Shutdown => Response::Err(EngineError::Failed(
             "Shutdown requires caller authorization".into(),
         )),
+        Request::Unknown => Response::Err(EngineError::Unsupported),
         request => {
             let Some(runtime) = lock_for_key(runtime) else {
                 return Response::Err(EngineError::Busy);
@@ -981,6 +982,10 @@ fn dispatch(request: &Request, session: &mut ClientSession, runtime: &Mutex<Runt
                 }
                 Request::SetEnglishMode { enabled } => {
                     Response::English(engine.set_english_mode(*enabled))
+                }
+                Request::KeyLeftToApplication { keysym, mask } => {
+                    engine.key_left_to_application(*keysym, *mask);
+                    Response::Ok
                 }
                 _ => unreachable!(),
             }
@@ -1168,6 +1173,42 @@ mod tests {
         assert!(matches!(
             dispatch(&request, &mut session, &runtime),
             Response::Err(EngineError::NotReady)
+        ));
+    }
+
+    #[test]
+    fn unknown_request_returns_unsupported_without_invalidating_session() {
+        let runtime = Mutex::new(Runtime {
+            engine: Some(Arc::new(InProcEngine::default())),
+            generation: 8,
+            ready: true,
+            deploying: false,
+            refreshing: false,
+        });
+        let mut session = ClientSession {
+            engine: Some(InProcEngine::default()),
+            generation: Some(8),
+            initial_generation: None,
+        };
+        assert!(matches!(
+            dispatch(&Request::Unknown, &mut session, &runtime),
+            Response::Err(EngineError::Unsupported)
+        ));
+        // Session stays live and handles subsequent requests normally.
+        assert!(matches!(
+            dispatch(
+                &Request::KeyLeftToApplication {
+                    keysym: 0xff08,
+                    mask: 0
+                },
+                &mut session,
+                &runtime
+            ),
+            Response::Ok
+        ));
+        assert!(matches!(
+            dispatch(&Request::Generation, &mut session, &runtime),
+            Response::Generation(8)
         ));
     }
 }

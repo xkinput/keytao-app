@@ -16,7 +16,7 @@
 use crate::engine::{
     candidate_panel_layout, ibus_content_type_policy, shift_key_modifiers, ControlAltTap, ImeSession,
 };
-use crate::panel::state_to_panel_input;
+use crate::panel::state_to_desktop_panel_input;
 use keytao_core::{key_policy, ImeState, InputContextPolicy, KeyProcessResult, RIME_RELEASE_MASK};
 use keytao_theme::{
     CandidateOptionModel, CandidatePanelModel, PanelOrientation, ThemeResolver, UiCapabilities,
@@ -31,6 +31,89 @@ use zbus::zvariant;
 #[derive(Default)]
 pub struct CursorLocation {
     anchor: Mutex<crate::panel::CursorAnchor>,
+}
+
+/// Extract the UTF-8 string from an IBus `IBusText` D-Bus variant:
+/// `("IBusText", a{sv}, s, v)`.
+pub fn extract_ibus_text<'a>(mut value: &'a zvariant::Value<'a>) -> Option<&'a str> {
+    while let zvariant::Value::Value(inner) = value {
+        value = inner;
+    }
+    let zvariant::Value::Structure(structure) = value else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() < 3 {
+        return None;
+    }
+    match (&fields[0], &fields[2]) {
+        (zvariant::Value::Str(kind), zvariant::Value::Str(text))
+            if kind.as_str() == "IBusText" =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Thread-safe surrounding text tracker shared by `ibus_backend` and
+/// `gnome_ibus_engine`. Enforces the binding rule: inline corrections are only
+/// shown and accepted when the current focus has a verified collapsed
+/// surrounding-text snapshot ending with the target text (`Some(true)`).
+#[derive(Default)]
+pub struct IbusSurroundingText {
+    state: Mutex<crate::surrounding::SurroundingText>,
+}
+
+impl IbusSurroundingText {
+    pub fn set_ibus(&self, text: &zvariant::Value<'_>, cursor: u32, anchor: u32) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(text) = extract_ibus_text(text) {
+            guard.set_char_offsets(text.to_owned(), cursor, anchor);
+        } else {
+            guard.invalidate();
+        }
+    }
+
+    pub fn apply_commit(&self, deleted_before: &str, inserted: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply_commit(deleted_before, inserted);
+    }
+
+    pub fn invalidate(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+
+    pub fn allows_inline_replacement(&self, replace_original: Option<&str>) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allows_inline_replacement(replace_original)
+    }
+
+    pub fn prune_session(&self, session: &ImeSession) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::surrounding::retain_verified_corrections(session, &guard)
+    }
+
+    pub fn strip_unverified(&self, ime_state: &mut ImeState) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::surrounding::strip_unverified_corrections(ime_state, &guard)
+    }
 }
 
 impl CursorLocation {
@@ -203,6 +286,14 @@ impl IbusDeploymentHint {
 
     pub fn has_overlay(&self) -> bool {
         self.overlay.is_some()
+    }
+
+    pub fn showing_prediction(&self) -> bool {
+        self.normal_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|state| state.visible && state.state.prediction)
     }
 
     pub async fn apply_state(&self, state: &ImeState, visible: bool, auxiliary_preedit: bool) {
@@ -465,6 +556,16 @@ impl KeyOutcome {
     }
 }
 
+/// Normalize IBus key-event modifier flags into Rime's modifier mask.
+pub fn normalize_ibus_mods(state: u32) -> u32 {
+    (state & !keytao_core::RIME_REPEAT_MASK)
+        | if state & (1 << 6) != 0 {
+            keytao_core::RIME_MOD_SUPER
+        } else {
+            0
+        }
+}
+
 /// Run one IBus `ProcessKeyEvent` against `session`.
 pub fn process_key_event(
     session: &ImeSession,
@@ -477,12 +578,7 @@ pub fn process_key_event(
 ) -> KeyOutcome {
     // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
     // Mask off our private repeat bit defensively from untrusted client masks.
-    let state = (state & !keytao_core::RIME_REPEAT_MASK)
-        | if state & (1 << 6) != 0 {
-            keytao_core::RIME_MOD_SUPER
-        } else {
-            0
-        };
+    let state = normalize_ibus_mods(state);
     let physical_key = crate::ai_actions::LinuxPhysicalKey::new(keycode, keyval);
     match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
@@ -802,7 +898,7 @@ pub fn state_to_panel_model(
 ) -> CandidatePanelModel {
     let theme = theme_resolver.current();
     theme.candidate_panel_model(
-        state_to_panel_input(state),
+        state_to_desktop_panel_input(state),
         &UiCapabilities {
             supports_vertical: true,
             ..UiCapabilities::system_lookup_table()
@@ -876,9 +972,9 @@ mod tests {
     }
 
     use super::{
-        ibus_lookup_table_value, ibus_text_variant, is_shift_key, key_phase, press_route,
-        state_to_panel_model, ContentTypeState, KeyOutcome, KeyPhase, ModeChange, ModeIndicator,
-        PressRoute,
+        extract_ibus_text, ibus_lookup_table_value, ibus_text_as_variant, ibus_text_variant,
+        is_shift_key, key_phase, press_route, state_to_panel_model, ContentTypeState,
+        IbusSurroundingText, KeyOutcome, KeyPhase, ModeChange, ModeIndicator, PressRoute,
     };
     use crate::engine::{IBUS_INPUT_HINT_PRIVATE, IBUS_INPUT_PURPOSE_PASSWORD};
     use keytao_core::{
@@ -1082,6 +1178,38 @@ mod tests {
             ibus_text_variant("你").value_signature().as_str(),
             "(sa{sv}sv)"
         );
+
+        // Desktop-drawn lookup tables (GNOME IBus, kimpanel) append "Tab" to the
+        // first AI candidate for suggestions as well as corrections.
+        let mut suggestion = ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![
+            Candidate {
+                text: "真不错".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "挺好的".into(),
+                ..Candidate::default()
+            },
+        ];
+        let sug_model = state_to_panel_model(&suggestion, &ThemeResolver::new(None, None));
+        assert_eq!(super::candidate_display_text(&sug_model.candidates[0]), "真不错 Tab");
+        assert_eq!(super::candidate_display_text(&sug_model.candidates[1]), "挺好的");
+
+        let mut composing = composing_state();
+        composing.cloud_start = Some(composing.candidates.len());
+        composing.candidates.push(Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..Candidate::default()
+        });
+        let comp_model = state_to_panel_model(&composing, &ThemeResolver::new(None, None));
+        let start = composing.cloud_start.unwrap();
+        assert_eq!(
+            super::candidate_display_text(&comp_model.candidates[start]),
+            "格试→格式 Tab"
+        );
     }
 
     #[test]
@@ -1104,5 +1232,37 @@ mod tests {
         let negative = cursor.set(100, 200, -10);
         assert_eq!(negative.height, 0);
         assert_eq!(cursor.kimpanel_spot(), (100, 200));
+    }
+
+    #[test]
+    fn ibus_surrounding_text_parses_ibus_text_and_unicode_char_offsets() {
+        let wrapped = ibus_text_as_variant("格试😀尾部");
+        assert_eq!(extract_ibus_text(&wrapped), Some("格试😀尾部"));
+        assert_eq!(
+            extract_ibus_text(&zbus::zvariant::Value::from("not-an-ibus-text")),
+            None
+        );
+
+        let surrounding = IbusSurroundingText::default();
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+
+        // Char offset 3 = after "格试😀" (3 Unicode scalars, 10 UTF-8 bytes).
+        surrounding.set_ibus(&wrapped, 3, 3);
+        assert!(surrounding.allows_inline_replacement(Some("格试😀")));
+        assert!(!surrounding.allows_inline_replacement(Some("格式😀")));
+
+        // Out-of-range char offset invalidates surrounding text (unknown -> false).
+        surrounding.set_ibus(&wrapped, 99, 99);
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+
+        // Selection forbids inline replacement.
+        surrounding.set_ibus(&wrapped, 3, 1);
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+
+        // Malformed variant invalidates surrounding text.
+        surrounding.set_ibus(&wrapped, 3, 3);
+        assert!(surrounding.allows_inline_replacement(Some("格试😀")));
+        surrounding.set_ibus(&zbus::zvariant::Value::from("bad"), 3, 3);
+        assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
     }
 }

@@ -95,10 +95,10 @@ impl PanelBackground {
         let image = self.image(id, keytao_theme::default_user_theme_path);
         draw_surface(
             pm,
-            0.5,
-            0.5,
-            width - 1.0,
-            height - 1.0,
+            0.0,
+            0.0,
+            width,
+            height,
             radius,
             fill,
             border,
@@ -231,12 +231,11 @@ fn draw_surface(
     } else {
         0.0
     };
-    let stroke_inset = ((stroke_width - 1.0) * 0.5).max(0.0);
-    let path_x = x + stroke_inset;
-    let path_y = y + stroke_inset;
-    let path_width = (width - stroke_inset * 2.0).max(1.0);
-    let path_height = (height - stroke_inset * 2.0).max(1.0);
-    let path_radius = (radius - stroke_inset).max(0.0);
+    let path_x = x;
+    let path_y = y;
+    let path_width = width.max(1.0);
+    let path_height = height.max(1.0);
+    let path_radius = radius.max(0.0);
     let Some(path) = rounded_rect_path(path_x, path_y, path_width, path_height, path_radius) else {
         return;
     };
@@ -293,7 +292,7 @@ fn draw_surface(
     }
     if let Some((color, line)) = finish.highlight {
         // It follows the corners and fades out on them, like an inset shadow of one pixel.
-        let inset = (stroke_width.max(1.0) + line) * 0.5;
+        let inset = stroke_width.max(line) + line * 0.5;
         let (inner, top) = ((path_radius - inset).max(0.0), path_y + inset);
         let width = path_width - inset * 2.0;
         let height = path_height - inset * 2.0;
@@ -316,10 +315,19 @@ fn draw_surface(
         }
     }
     if stroke_width > 0.0 {
-        paint.set_color(tiny_color(border));
-        let mut stroke = Stroke::default();
-        stroke.width = stroke_width;
-        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        let border_inset = stroke_width * 0.5;
+        if let Some(border_path) = rounded_rect_path(
+            path_x + border_inset,
+            path_y + border_inset,
+            (path_width - stroke_width).max(1.0),
+            (path_height - stroke_width).max(1.0),
+            (path_radius - border_inset).max(0.0),
+        ) {
+            paint.set_color(tiny_color(border));
+            let mut stroke = Stroke::default();
+            stroke.width = stroke_width;
+            pm.stroke_path(&border_path, &paint, &stroke, Transform::identity(), None);
+        }
     }
 }
 
@@ -344,10 +352,23 @@ pub(super) fn shadow_backdrop(
     let inner_x = inner(inset_f, body_width as f32);
     let inner_y = inner(inset_f, body_height as f32);
     // (color, offset, standard deviation), the widest first.
-    let far = (shadow.color, shadow.offset_y * scale, shadow.blur_radius * scale * 0.5);
-    let near = shadow
-        .contact
-        .map(|layer| (layer.color, layer.offset_y * scale, layer.blur_radius * scale * 0.5));
+    // Themed shadows match macOS Core Animation (`PanelShadowBackdropView` / `CALayer`):
+    // `offset = offset_y * scale * 0.5`, `sigma = blur_radius * scale * 0.25`, with
+    // Gaussian box-edge falloff `0.5 * erfc(d / (sqrt(2) * sigma))`.
+    let offset_scale = if shadow.themed { 0.5 } else { 1.0 };
+    let sigma_scale = if shadow.themed { 0.25 } else { 0.5 };
+    let far = (
+        shadow.color,
+        shadow.offset_y * scale * offset_scale,
+        shadow.blur_radius * scale * sigma_scale,
+    );
+    let near = shadow.contact.map(|layer| {
+        (
+            layer.color,
+            layer.offset_y * scale * offset_scale,
+            layer.blur_radius * scale * sigma_scale,
+        )
+    });
     let width = result.width() as usize;
     for (index, pixel) in result.data_mut().chunks_exact_mut(4).enumerate() {
         let (px, py) = (index % width, index / width);
@@ -366,8 +387,8 @@ pub(super) fn shadow_backdrop(
         let alpha = |(color, offset, sigma): (RgbaColor, f32, f32)| {
             let distance = distance(offset);
             let coverage = if shadow.themed {
-                // Half at the edge, like a blurred box.
-                1.0 / (1.0 + (1.7 * distance / sigma.max(0.1)).exp())
+                // Gaussian blurred box edge: 0.5 * erfc(d / (sqrt(2) * sigma)).
+                0.5 * erfc_approx(distance / (std::f32::consts::SQRT_2 * sigma.max(0.1)))
             } else if distance <= 0.0 {
                 1.0
             } else {
@@ -389,6 +410,128 @@ pub(super) fn shadow_backdrop(
         ]);
     }
     Some((result, inset))
+}
+
+/// Draw a filled symmetric page-navigation chevron (`‹` or `›`) centered in the
+/// button rect, matching macOS SF Pro's `13 x 19 px` chevron proportions at 34 px.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(super) fn draw_nav_chevron(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    left: bool,
+    color: RgbaColor,
+) {
+    if color.alpha == 0 || width <= 0.0 || height <= 0.0 || font_size <= 0.0 {
+        return;
+    }
+    let w = (font_size * 0.38).min(width * 0.65);
+    let h = (font_size * 0.56).min(height * 0.75);
+    let arm = (font_size * 0.17).min(w * 0.55);
+    if w < 1.0 || h < 1.0 || arm < 0.5 {
+        return;
+    }
+    let cx = x + width * 0.5;
+    let cy = y + height * 0.5;
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let mut pb = PathBuilder::new();
+    if left {
+        pb.move_to(cx - half_w, cy);
+        pb.line_to(cx + half_w - arm, cy - half_h);
+        pb.line_to(cx + half_w, cy - half_h);
+        pb.line_to(cx - half_w + arm, cy);
+        pb.line_to(cx + half_w, cy + half_h);
+        pb.line_to(cx + half_w - arm, cy + half_h);
+    } else {
+        pb.move_to(cx + half_w, cy);
+        pb.line_to(cx - half_w + arm, cy - half_h);
+        pb.line_to(cx - half_w, cy - half_h);
+        pb.line_to(cx + half_w - arm, cy);
+        pb.line_to(cx - half_w, cy + half_h);
+        pb.line_to(cx - half_w + arm, cy + half_h);
+    }
+    pb.close();
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color(tiny_color(color));
+    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+}
+
+/// Total horizontal advance for an inline-correction right arrow slot.
+#[allow(dead_code)]
+pub(super) fn correction_arrow_slot_width(arrow_size: f32, whole_word: bool) -> f32 {
+    let pad = arrow_size * if whole_word { 0.28 } else { 0.14 };
+    pad + arrow_size * 0.75 + pad
+}
+
+/// Draw a crisp vector inline-correction right arrow (`→`) matching macOS SF Pro's
+/// `17 x 14 px` geometry at `arrow_size = 22.56 px`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(super) fn draw_correction_arrow(
+    pm: &mut Pixmap,
+    x: f32,
+    center_y: f32,
+    arrow_size: f32,
+    whole_word: bool,
+    color: RgbaColor,
+) {
+    if color.alpha == 0 || arrow_size <= 0.0 {
+        return;
+    }
+    let pad = arrow_size * if whole_word { 0.28 } else { 0.14 };
+    let arrow_w = arrow_size * 0.75;
+    let arrow_h = arrow_size * 0.62;
+    let stroke_width = (arrow_size * 0.105).max(1.2);
+    let half_sw = stroke_width * 0.5;
+    let x0 = x + pad + half_sw;
+    let x1 = x + pad + arrow_w - half_sw;
+    let head_dx = arrow_h * 0.48;
+    let half_h = (arrow_h * 0.5 - half_sw).max(1.0);
+    if x1 <= x0 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    // Shaft
+    pb.move_to(x0, center_y);
+    pb.line_to(x1, center_y);
+    // Arrowhead
+    pb.move_to((x1 - head_dx).max(x0), center_y - half_h);
+    pb.line_to(x1, center_y);
+    pb.line_to((x1 - head_dx).max(x0), center_y + half_h);
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color(tiny_color(color));
+    let mut stroke = Stroke::default();
+    stroke.width = stroke_width;
+    stroke.line_cap = LineCap::Round;
+    stroke.line_join = LineJoin::Round;
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+fn erfc_approx(x: f32) -> f32 {
+    // Abramowitz & Stegun 7.1.26 (max error <= 1.5e-7).
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let r = poly * (-z * z).exp();
+    if x >= 0.0 {
+        r
+    } else {
+        2.0 - r
+    }
 }
 
 fn tiny_color(color: RgbaColor) -> Color {
@@ -557,6 +700,26 @@ mod tests {
         let below = |pixmap: &Pixmap, y: u32| pixmap.pixel(74, 44 + 40 + y).unwrap().alpha();
         assert!(below(&two, 0) > below(&one, 0) + 20);
         assert_eq!(below(&two, 30), below(&one, 30));
+        assert!(
+            below(&one, 30) <= 5,
+            "shadow should decay tightly like macOS, got {}",
+            below(&one, 30)
+        );
         assert!(below(&one, 43) <= 3);
+
+        // Vector chevron and correction arrow draw centered visible pixels.
+        let mut icon = Pixmap::new(60, 60).unwrap();
+        let fg = RgbaColor {
+            red: 20,
+            green: 30,
+            blue: 40,
+            alpha: 255,
+        };
+        draw_nav_chevron(&mut icon, 2.0, 2.0, 56.0, 56.0, 34.0, false, fg);
+        assert!(icon.pixels().iter().filter(|p| p.alpha() > 0).count() > 60);
+
+        let mut arrow = Pixmap::new(40, 30).unwrap();
+        draw_correction_arrow(&mut arrow, 2.0, 15.0, 22.56, false, fg);
+        assert!(arrow.pixels().iter().filter(|p| p.alpha() > 0).count() > 40);
     }
 }

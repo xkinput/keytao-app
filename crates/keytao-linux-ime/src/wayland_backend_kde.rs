@@ -58,13 +58,14 @@ use crate::{
     },
     ibus_shared::is_shift_key,
     kimpanel::KimpanelHandle,
-    panel::{load_font, PanelRenderer, WaylandPanel},
+    panel::{load_font, CardEntrance, PanelPointerState, PanelRenderer, WaylandPanel},
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
+    surrounding::SurroundingText,
     wayland_common::{
-        deadline_active, key_repeats, key_sym, mode_hint_deadline, poll_timeout_ms,
-        preedit_cursor_bytes, take_expired_deadline, KeyRepeat, WaylandPanelBuffers,
-        WaylandPanelScale,
+        deadline_active, key_repeats, key_sym, mode_hint_deadline, panel_poll_timeout_ms,
+        poll_timeout_ms, preedit_cursor_bytes, strip_stale_corrections, take_expired_deadline,
+        KeyRepeat, WaylandPanelBuffers, WaylandPanelScale,
     },
 };
 
@@ -129,6 +130,7 @@ struct App {
     /// Serial of the last `wl_keyboard::key`; `context.key` has to echo that
     /// one back, not the `commit_state` serial.
     last_key_serial: u32,
+    surrounding_text: SurroundingText,
     /// Keys whose press was handed to the client, so their release can be too.
     forwarded_keys: HashSet<u32>,
     key_repeat: KeyRepeat,
@@ -156,7 +158,8 @@ struct App {
     pointer: Option<WlPointer>,
     /// Pointer position over the panel surface, `None` when it is elsewhere.
     pointer_pos: Option<(f64, f64)>,
-    pressed_click: Option<PanelClick>,
+    panel_pointer: PanelPointerState,
+    card_entrance: CardEntrance,
     word_menu: Option<crate::engine::WordMenu>,
     ime_state: Option<ImeState>,
 }
@@ -184,6 +187,7 @@ impl App {
             mods: 0,
             last_key_time: 0,
             last_key_serial: 0,
+            surrounding_text: SurroundingText::default(),
             forwarded_keys: HashSet::new(),
             key_repeat: KeyRepeat::default(),
             ascii_mode: false,
@@ -206,7 +210,8 @@ impl App {
             panel_hit_areas: PanelHitAreas::default(),
             pointer: None,
             pointer_pos: None,
-            pressed_click: None,
+            panel_pointer: PanelPointerState::default(),
+            card_entrance: CardEntrance::default(),
             word_menu: None,
             ime_state: None,
         }
@@ -234,6 +239,7 @@ impl App {
         self.serial = 0;
         self.last_key_serial = 0;
         self.last_key_time = 0;
+        self.surrounding_text.invalidate();
         self.mods = 0;
         self.xkb_keymap = None;
         self.xkb_state = None;
@@ -264,14 +270,14 @@ impl App {
 
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let mut timeout = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
-        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
-            timeout = 50;
-        }
-        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
-            timeout = 250;
-        }
-        timeout
+        let base = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
+        panel_poll_timeout_ms(
+            base,
+            self.panel_visible && self.card_entrance.is_active(),
+            self.panel_buffers.available_slot().is_some(),
+            self.is_prediction_loading(),
+            self.deployment_text.is_some(),
+        )
     }
 
     fn refresh_deployment_hint(
@@ -311,15 +317,22 @@ impl App {
         }
     }
 
+    fn prune_session_corrections(&self) -> bool {
+        crate::surrounding::retain_verified_corrections(&self.session, &self.surrounding_text)
+    }
+
     fn handle_prediction(&mut self, qh: &QueueHandle<Self>) {
         if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
             return;
         }
-        let state = self.session.peek_state();
+        let pruned = self.prune_session_corrections();
+        let mut state = self.session.peek_state();
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         if state.prediction
             || state.cloud_start.is_some()
             || state.prediction_loading
             || self.panel_visible
+            || pruned
         {
             let theme = self.theme_resolver.current();
             self.update_kimpanel(&state, &theme);
@@ -334,6 +347,7 @@ impl App {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.deployment.reset();
+        self.surrounding_text.invalidate();
         self.session.clear_composition();
         self.clear_context_preedit();
         self.clear_kimpanel();
@@ -357,6 +371,9 @@ impl App {
         }
         let previous = self.session.input_policy();
         self.session.set_input_policy(policy);
+        if !policy.composing {
+            self.surrounding_text.invalidate();
+        }
         if previous.composing && !policy.composing {
             tracing::debug!("KDE: sensitive content type, passing keys through");
             self.key_repeat.cancel();
@@ -405,7 +422,8 @@ impl App {
         self.panel_redraw_pending = false;
         self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
+        self.panel_pointer.clear();
+        self.card_entrance.clear();
         self.ime_state = None;
     }
 
@@ -445,11 +463,26 @@ impl App {
         }
         let Some(slot) = self.panel_buffers.available_slot() else {
             self.panel_redraw_pending = true;
-            self.panel_hit_areas = PanelHitAreas::default();
-            self.pressed_click = None;
+            self.card_entrance.expire_if_finished(Instant::now());
             return;
         };
         self.panel_redraw_pending = false;
+        let scale = self.panel_scale.scale(surface);
+        let now = Instant::now();
+        let include_preedit = !theme.ui.effective_embedded_composition();
+        let entrance = if text_hint.is_none() {
+            if let Some(state) = state {
+                self.card_entrance
+                    .update(state, true, include_preedit, now);
+                self.card_entrance.sample(scale, now)
+            } else {
+                self.card_entrance.clear();
+                None
+            }
+        } else {
+            self.card_entrance.clear();
+            None
+        };
         let WaylandPanel {
             pixels,
             raster_width,
@@ -458,15 +491,19 @@ impl App {
             logical_width,
             logical_height,
             hit_areas,
-        } = renderer.render_wayland(
+            box_rects,
+        } = renderer.render_wayland_with_entrance(
             state,
             self.ascii_mode,
-            self.panel_scale.scale(surface),
+            scale,
             self.panel_scale.screen_width(),
             text_hint,
             theme,
+            self.panel_pointer,
+            entrance,
         );
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || pixels.is_empty() {
+            self.hide_panel_popup();
             return;
         }
         let buffer = match self
@@ -479,15 +516,21 @@ impl App {
                 return;
             }
         };
-        // Candidates take clicks; the transient mode hint lets them through.
+        // Only the drawn boxes take pointer events; the gap, empty space beside
+        // the narrower box, and transient mode hints let clicks through.
         if let Some(compositor) = self.compositor.as_ref() {
-            if hit_areas.candidates.is_empty() {
-                let region = compositor.create_region(qh, ());
-                surface.set_input_region(Some(&region));
-                region.destroy();
-            } else {
-                surface.set_input_region(None);
+            let region = compositor.create_region(qh, ());
+            for rect in &box_rects {
+                let rx = rect.x.floor().max(0.0) as i32;
+                let ry = rect.y.floor().max(0.0) as i32;
+                let rw = rect.width.ceil().max(0.0) as i32;
+                let rh = rect.height.ceil().max(0.0) as i32;
+                if rw > 0 && rh > 0 {
+                    region.add(rx, ry, rw, rh);
+                }
             }
+            surface.set_input_region(Some(&region));
+            region.destroy();
         }
         self.panel_scale
             .configure_surface(surface, logical_width, logical_height);
@@ -502,11 +545,12 @@ impl App {
         self.panel_hit_areas = hit_areas;
     }
 
-    fn show_panel(&mut self, state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
+    fn show_panel(&mut self, mut state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
         self.word_menu = None;
-        // The content changes, so a press on what was drawn before must not
-        // select what is drawn now.
-        self.pressed_click = None;
+        // The content changes, so a press or hover on what was drawn before
+        // must not carry over to what is drawn now.
+        self.panel_pointer.clear();
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -557,34 +601,44 @@ impl App {
         tracing::info!("IME mode changed: {}", if ascii_mode { "EN" } else { "CN" });
     }
 
-    fn commit_state_to_context(&self, state: &ImeState, theme: &ResolvedImeTheme) {
+    fn commit_state_to_context(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
+        let allow_inline_replacement = state.delete_before > 0
+            && self
+                .surrounding_text
+                .allows_inline_replacement(state.replace_original.as_deref());
         let Some(ctx) = &self.context else { return };
         if let Some(committed) = &state.committed {
-            if state.delete_before > 0 {
-                if let Some(original) = state
-                    .replace_original
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    let (del_suffix, ins_suffix) =
-                        crate::surrounding::minimal_inline_replacement(original, committed);
-                    if !del_suffix.is_empty() {
-                        let before_bytes = del_suffix.len();
-                        ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+            if !committed.is_empty() {
+                if state.delete_before > 0 {
+                    if !allow_inline_replacement {
+                        tracing::debug!("KDE inline correction skipped: surrounding text mismatch");
+                    } else if let Some(original) = state
+                        .replace_original
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (del_suffix, ins_suffix) =
+                            crate::surrounding::minimal_inline_replacement(original, committed);
+                        if !del_suffix.is_empty() {
+                            let before_bytes = del_suffix.len();
+                            ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                        }
+                        if !ins_suffix.is_empty() {
+                            tracing::debug!(
+                                "KDE commit_string (correction): del={}B ins={} chars",
+                                del_suffix.len(),
+                                ins_suffix.chars().count()
+                            );
+                            ctx.commit_string(self.serial, ins_suffix.to_owned());
+                        }
+                        self.surrounding_text.apply_commit(del_suffix, ins_suffix);
                     }
-                    if !ins_suffix.is_empty() {
-                        tracing::debug!(
-                            "KDE commit_string (correction): del={}B ins={} chars",
-                            del_suffix.len(),
-                            ins_suffix.chars().count()
-                        );
-                        ctx.commit_string(self.serial, ins_suffix.to_owned());
-                    }
+                } else {
+                    tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
+                    tracing::trace!("KDE commit_string: {committed:?}");
+                    ctx.commit_string(self.serial, committed.clone());
+                    self.surrounding_text.apply_commit("", committed);
                 }
-            } else {
-                tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
-                tracing::trace!("KDE commit_string: {committed:?}");
-                ctx.commit_string(self.serial, committed.clone());
             }
         }
         let has_floating_panel = self.kimpanel.is_some()
@@ -636,9 +690,20 @@ impl App {
         }
     }
 
-    fn forward_key_press(&mut self, evdev_keycode: u32) {
+    fn forward_key_press(&mut self, evdev_keycode: u32, sym: u32) {
         self.forwarded_keys.insert(evdev_keycode);
         self.forward_key(evdev_keycode, wl_keyboard::KeyState::Pressed as u32);
+        if !key_policy::is_modifier_keysym(sym) {
+            self.surrounding_text.invalidate();
+            self.session.key_left_to_application(sym, self.mods);
+            if self.panel_visible
+                && self.ime_state.as_ref().is_some_and(|s| s.prediction)
+                && !self.session.peek_state().prediction
+            {
+                self.clear_kimpanel();
+                self.hide_panel_popup();
+            }
+        }
     }
 
     fn forward_modifiers(
@@ -684,14 +749,16 @@ impl App {
         }
 
         if !self.active || !reload_bus::engine_enabled() {
-            self.forward_key_press(evdev_keycode);
+            let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym);
             return;
         }
 
         // Password and PIN fields: nothing reaches librime and nothing is drawn.
         if !self.session.input_policy().composing {
             self.swallowed_ai_keys.clear();
-            self.forward_key_press(evdev_keycode);
+            let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym);
             return;
         }
 
@@ -699,7 +766,7 @@ impl App {
         if sym_raw == xkb::keysyms::KEY_NoSymbol {
             self.control_alt_tap.clear();
             tracing::warn!("KDE IME unmapped key: forwarding without XKB translation");
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         }
 
@@ -740,15 +807,16 @@ impl App {
                 backend.flush().ok();
             }
         }
+        self.prune_session_corrections();
         let before_state = self.session.state();
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
         if self.control_alt_tap.press(sym_raw, tap_mods) {
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         }
         if key_policy::should_bypass_empty_composition(sym_raw, dispatch_mods, &before_state) {
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         }
 
@@ -761,7 +829,7 @@ impl App {
             && key_policy::enter_action(&before_state) == key_policy::EnterAction::ForwardToRime
         {
             let Some(result) = self.session.process_enter() else {
-                self.forward_key_press(evdev_keycode);
+                self.forward_key_press(evdev_keycode, sym_raw);
                 return;
             };
             self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
@@ -770,7 +838,7 @@ impl App {
             self.show_panel(result.state, &theme, qh);
             runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
             if !result.accepted {
-                self.forward_key_press(evdev_keycode);
+                self.forward_key_press(evdev_keycode, sym_raw);
             }
             return;
         }
@@ -782,7 +850,7 @@ impl App {
             candidate_panel_layout(&theme),
         );
         let Some(result) = self.session.process_key_result(keysym, dispatch_mods) else {
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         };
         if let Some(action) = result.state.ai_action {
@@ -801,7 +869,7 @@ impl App {
                 && self.session.should_forward_consumed_shortcut(sym_raw, effective_mods);
             self.show_panel(ime_state, &theme, qh);
             if forwards_shortcut {
-                self.forward_key_press(evdev_keycode);
+                self.forward_key_press(evdev_keycode, sym_raw);
             } else {
                 // The grab took this key away from KWin, so a held
                 // Backspace/arrow/select key has to repeat from here.
@@ -818,7 +886,7 @@ impl App {
             self.commit_state_to_context(&ime_state, &theme);
             self.update_kimpanel(&ime_state, &theme);
             self.show_panel(ime_state, &theme, qh);
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
         }
         runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
     }
@@ -834,6 +902,13 @@ impl App {
                 menu.choose(index);
             }
             self.redraw_panel(qh);
+            return;
+        }
+        if self.prune_session_corrections() {
+            let current = self.session.peek_state();
+            let theme = self.theme_resolver.current();
+            self.update_kimpanel(&current, &theme);
+            self.show_panel(current, &theme, qh);
             return;
         }
         let state = match click {
@@ -922,7 +997,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
         if let wl_registry::Event::GlobalRemove { name } = &event {
             state.panel_scale.remove_global(*name);
             if state.panel_visible {
-                state.pressed_click = None;
+                state.panel_pointer.clear();
                 state.redraw_panel(qh);
             }
             return;
@@ -938,7 +1013,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                 .bind_global(registry, name, &interface, version, qh)
             {
                 if state.panel_visible {
-                    state.pressed_click = None;
+                    state.panel_pointer.clear();
                     state.redraw_panel(qh);
                 }
                 return;
@@ -1020,13 +1095,30 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
         event: zwp_input_method_context_v1::Event,
         _: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         // Old context events must not reset the replacement's composition.
         if !state.context.as_ref().is_some_and(|live| live == proxy) {
             return;
         }
         match event {
+            zwp_input_method_context_v1::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.surrounding_text.set(text, cursor, anchor);
+                let session_pruned = state.prune_session_corrections();
+                if let Some(mut shown) = state.ime_state.clone() {
+                    if strip_stale_corrections(&mut shown, &state.surrounding_text)
+                        || session_pruned
+                    {
+                        let theme = state.theme_resolver.current();
+                        state.update_kimpanel(&shown, &theme);
+                        state.show_panel(shown, &theme, qh);
+                    }
+                }
+            }
             zwp_input_method_context_v1::Event::CommitState { serial } => {
                 state.serial = serial;
             }
@@ -1037,6 +1129,7 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
             zwp_input_method_context_v1::Event::Reset => {
                 state.deployment.reset();
                 state.deployment_text = None;
+                state.surrounding_text.invalidate();
                 if let Some(kimpanel) = &state.kimpanel {
                     kimpanel.show_deployment_hint(None);
                 }
@@ -1168,7 +1261,7 @@ impl Dispatch<WlSeat, ()> for App {
                     }
                 }
                 state.pointer_pos = None;
-                state.pressed_click = None;
+                state.panel_pointer.clear();
             }
         }
     }
@@ -1193,12 +1286,24 @@ impl Dispatch<WlPointer, ()> for App {
                 surface_y,
                 ..
             } => {
-                state.pointer_pos = (state.panel_surface.as_ref() == Some(&surface))
-                    .then_some((surface_x, surface_y));
+                if state.panel_surface.as_ref() == Some(&surface) {
+                    state.pointer_pos = Some((surface_x, surface_y));
+                    let click = state.panel_hit_areas.click_at(surface_x, surface_y);
+                    if state.panel_pointer.set_hover(click) {
+                        state.redraw_panel(qh);
+                    }
+                } else {
+                    state.pointer_pos = None;
+                    if state.panel_pointer.leave() {
+                        state.redraw_panel(qh);
+                    }
+                }
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_pos = None;
-                state.pressed_click = None;
+                if state.panel_pointer.leave() {
+                    state.redraw_panel(qh);
+                }
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -1207,6 +1312,10 @@ impl Dispatch<WlPointer, ()> for App {
             } => {
                 if state.pointer_pos.is_some() {
                     state.pointer_pos = Some((surface_x, surface_y));
+                    let click = state.panel_hit_areas.click_at(surface_x, surface_y);
+                    if state.panel_pointer.set_hover(click) {
+                        state.redraw_panel(qh);
+                    }
                 }
             }
             wl_pointer::Event::Button {
@@ -1214,7 +1323,7 @@ impl Dispatch<WlPointer, ()> for App {
                 state: WEnum::Value(wl_pointer::ButtonState::Released),
                 ..
             } => {
-                state.pressed_click = None;
+                state.panel_pointer.clear();
                 if state.word_menu.take().is_none() {
                     if let Some(PanelClick::Candidate(index)) = state
                         .pointer_pos
@@ -1241,12 +1350,17 @@ impl Dispatch<WlPointer, ()> for App {
                 };
                 let click = state.panel_hit_areas.click_at(x, y);
                 match button_state {
-                    WEnum::Value(wl_pointer::ButtonState::Pressed) => state.pressed_click = click,
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                        if state.panel_pointer.press(click) {
+                            state.redraw_panel(qh);
+                        }
+                    }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {
-                        if let Some(click) =
-                            state.pressed_click.take().filter(|p| click == Some(*p))
-                        {
+                        let (confirmed, changed) = state.panel_pointer.release(click);
+                        if let Some(click) = confirmed {
                             state.handle_panel_click(click, qh);
+                        } else if changed {
+                            state.redraw_panel(qh);
                         }
                     }
                     _ => {}
@@ -1294,7 +1408,7 @@ impl Dispatch<ZxdgOutputV1, u32> for App {
         if let zxdg_output_v1::Event::LogicalSize { width, .. } = event {
             state.panel_scale.output_logical_width(*name, width);
             if state.panel_visible {
-                state.pressed_click = None;
+                state.panel_pointer.clear();
                 state.redraw_panel(qh);
             }
         }
@@ -1315,7 +1429,7 @@ impl Dispatch<WlSurface, ()> for App {
         }
         state.panel_scale.surface_event(&event);
         if state.panel_visible {
-            state.pressed_click = None;
+            state.panel_pointer.clear();
             state.redraw_panel(qh);
         }
     }
@@ -1337,7 +1451,7 @@ impl Dispatch<WlOutput, u32> for App {
                 wl_output::Event::Scale { .. } | wl_output::Event::Done
             )
         {
-            state.pressed_click = None;
+            state.panel_pointer.clear();
             state.redraw_panel(qh);
         }
     }
@@ -1354,7 +1468,7 @@ impl Dispatch<WpFractionalScaleV1, ()> for App {
     ) {
         state.panel_scale.fractional_event(&event);
         if state.panel_visible {
-            state.pressed_click = None;
+            state.panel_pointer.clear();
             state.redraw_panel(qh);
         }
     }
@@ -1461,7 +1575,9 @@ fn run_event_loop(
             app.fire_key_repeat(&qh);
         }
 
-        if app.is_prediction_loading() {
+        if (app.card_entrance.is_active() || app.is_prediction_loading())
+            && app.panel_buffers.available_slot().is_some()
+        {
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }

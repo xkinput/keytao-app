@@ -345,6 +345,95 @@ fn sequence_mismatch_is_rejected_without_scanning_later_responses() {
 }
 
 #[test]
+fn key_left_to_application_round_trips_and_unknown_messages_preserve_stream_sync() {
+    assert_round_trip(&Request::KeyLeftToApplication {
+        keysym: 0xff08,
+        mask: 0x04,
+    });
+    assert_round_trip(&Response::Err(EngineError::Unsupported));
+
+    // Unknown request variant (both object and unit forms) decodes to Request::Unknown
+    // without breaking the subsequent known request on the same pipe.
+    let mut req_bytes = Vec::new();
+    write_frame(
+        &mut req_bytes,
+        &serde_json::json!({"seq": 10, "message": {"FutureRequest": {"flag": true}}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut req_bytes,
+        &serde_json::json!({"seq": 11, "message": "FutureUnitRequest"}),
+    )
+    .unwrap();
+    write_frame(
+        &mut req_bytes,
+        &RequestEnvelope {
+            seq: 12,
+            message: Request::KeyLeftToApplication {
+                keysym: 0xff51,
+                mask: 0,
+            },
+        },
+    )
+    .unwrap();
+    let mut req_reader = Cursor::new(req_bytes);
+    let r1 = read_request(&mut req_reader).unwrap();
+    assert_eq!(r1.seq, 10);
+    assert!(matches!(r1.message, Request::Unknown));
+    let r2 = read_request(&mut req_reader).unwrap();
+    assert_eq!(r2.seq, 11);
+    assert!(matches!(r2.message, Request::Unknown));
+    let r3 = read_request(&mut req_reader).unwrap();
+    assert_eq!(r3.seq, 12);
+    assert!(matches!(
+        r3.message,
+        Request::KeyLeftToApplication {
+            keysym: 0xff51,
+            mask: 0
+        }
+    ));
+
+    // Unknown response variant decodes to Response::Unknown without breaking the next response.
+    let mut resp_bytes = Vec::new();
+    write_frame(
+        &mut resp_bytes,
+        &serde_json::json!({"seq": 20, "message": {"FutureResponse": {"ok": 1}}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut resp_bytes,
+        &Envelope {
+            seq: 21,
+            message: Response::Ok,
+        },
+    )
+    .unwrap();
+    let mut resp_reader = Cursor::new(resp_bytes);
+    assert!(matches!(
+        read_response(&mut resp_reader, 20).unwrap(),
+        Response::Unknown
+    ));
+    assert!(matches!(
+        read_response(&mut resp_reader, 21).unwrap(),
+        Response::Ok
+    ));
+
+    // Sequence mismatch on an unknown response is still rejected.
+    let mut mismatch = Vec::new();
+    write_frame(
+        &mut mismatch,
+        &serde_json::json!({"seq": 30, "message": "FutureUnitResponse"}),
+    )
+    .unwrap();
+    assert_eq!(
+        read_response(&mut Cursor::new(mismatch), 31)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn reply_echoes_the_request_sequence() {
     for seq in [0, 42, u64::MAX] {
         let request = Envelope {

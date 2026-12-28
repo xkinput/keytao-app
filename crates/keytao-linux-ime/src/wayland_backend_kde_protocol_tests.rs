@@ -23,6 +23,7 @@ struct Compositor {
     queue: EventQueue<App>,
     app: App,
     input_method: ZwpInputMethodV1,
+    engine: &'static CoreEngine,
     _rime: MutexGuard<'static, ()>,
 }
 
@@ -36,6 +37,11 @@ impl Compositor {
         let engine = ENGINE.get_or_init(|| {
             let dir = smoke_fixture::scratch_dir("kde-protocol");
             smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+            std::fs::write(
+                dir.join(keytao_core::english_mode::SETTINGS_FILE),
+                r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false}}"#,
+            )
+            .expect("write prediction settings");
             let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
             engine.init().expect("initialize isolated Rime fixture");
             engine
@@ -58,6 +64,7 @@ impl Compositor {
             queue,
             app,
             input_method,
+            engine,
             _rime: rime,
         };
         compositor.requests();
@@ -381,4 +388,282 @@ fn a_closed_wayland_socket_returns_an_error_instead_of_waiting_or_spinning() {
         .recv_timeout(Duration::from_secs(3))
         .expect("closed socket must wake the backend");
     assert!(result.is_err(), "disconnect must reach the recovery path");
+}
+
+#[test]
+fn stale_correction_is_neither_shown_nor_deleted_on_kde() {
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0000;
+    compositor.activate(context_id);
+    compositor.requests();
+
+    // Send zwp_input_method_context_v1::Event::SurroundingText (opcode 0):
+    // text = "格式文本" (12 UTF-8 bytes + NUL = 13 -> padded to 16), cursor = 12, anchor = 12.
+    let text = "格式文本";
+    let mut args = vec![(text.len() + 1) as u32];
+    let mut padded = text.as_bytes().to_vec();
+    padded.push(0);
+    while padded.len() % 4 != 0 {
+        padded.push(0);
+    }
+    for chunk in padded.chunks_exact(4) {
+        args.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+    }
+    args.push(text.len() as u32);
+    args.push(text.len() as u32);
+    compositor.event(context_id, 0, &args);
+    compositor.dispatch();
+
+    // Stale correction targeting "格试文本" when surrounding text is already "格式文本".
+    let mut stale_commit = ImeState::empty();
+    stale_commit.prediction = true;
+    stale_commit.committed = Some("格式文本".into());
+    stale_commit.delete_before = 4;
+    stale_commit.replace_original = Some("格试文本".into());
+    let theme = ResolvedImeTheme::default();
+    compositor.app.commit_state_to_context(&stale_commit, &theme);
+    let requests = compositor.requests();
+    // Must not send delete_surrounding_text (opcode 5) or commit_string (opcode 1) for stale text.
+    assert!(
+        !requests.iter().any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+        "stale correction must not delete or commit on mismatch, got requests={requests:?}"
+    );
+}
+
+#[test]
+fn mid_char_and_missing_surrounding_text_never_delete_or_commit_correction_on_kde() {
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0000;
+    compositor.activate(context_id);
+    compositor.requests();
+
+    let mut correction_commit = ImeState::empty();
+    correction_commit.prediction = true;
+    correction_commit.committed = Some("格式文本".into());
+    correction_commit.delete_before = 4;
+    correction_commit.replace_original = Some("格试文本".into());
+    let theme = ResolvedImeTheme::default();
+
+    // Case 1: no SurroundingText received at all.
+    compositor
+        .app
+        .commit_state_to_context(&correction_commit, &theme);
+    let requests = compositor.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+        "missing surrounding text must not delete or commit correction, got requests={requests:?}"
+    );
+
+    // Case 2: mid-character UTF-8 byte offset (cursor=2, anchor=2 inside "格式文本").
+    let text = "格式文本";
+    let mut args = vec![(text.len() + 1) as u32];
+    let mut padded = text.as_bytes().to_vec();
+    padded.push(0);
+    while padded.len() % 4 != 0 {
+        padded.push(0);
+    }
+    for chunk in padded.chunks_exact(4) {
+        args.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+    }
+    args.push(2);
+    args.push(2);
+    compositor.event(context_id, 0, &args);
+    compositor.dispatch();
+
+    compositor
+        .app
+        .commit_state_to_context(&correction_commit, &theme);
+    let requests = compositor.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+        "mid-char surrounding text must not delete or commit correction, got requests={requests:?}"
+    );
+}
+
+#[test]
+fn kde_forwarded_key_and_arrival_orders_and_click() {
+    struct StaticCorrectionProvider;
+    impl keytao_core::PredictionProvider for StaticCorrectionProvider {
+        fn predict(
+            &self,
+            _request: &keytao_core::PredictionRequest,
+        ) -> Result<Vec<keytao_core::PredictionItem>, String> {
+            Ok(vec![keytao_core::PredictionItem {
+                text: "乙".into(),
+                kind: keytao_core::PredictionKind::Correction,
+                replace: Some("甲".into()),
+                delete_chars: Some(1),
+                commit_text: Some("乙".into()),
+            }])
+        }
+    }
+
+    let mut compositor = Compositor::new();
+    compositor
+        .engine
+        .set_prediction_provider(Some(std::sync::Arc::new(StaticCorrectionProvider)));
+    let (arr_tx, arr_rx) = std::sync::mpsc::channel();
+    compositor
+        .app
+        .session
+        .set_state_callback(Some(std::sync::Arc::new(move || {
+            let _ = arr_tx.send(());
+        })));
+    compositor
+        .app
+        .session
+        .select_schema(smoke_fixture::SCHEMA_ID)
+        .unwrap();
+    compositor.app.session.set_ascii_mode(false);
+
+    let context_id = 0xff00_0000;
+    compositor.activate(context_id);
+    // Install extended keymap with Tab(15), BackSpace(14), Left(105), a(30), z(44), v(47).
+    let keymap = b"xkb_keymap {\n\
+        xkb_keycodes { minimum = 8; maximum = 255; <BKSP> = 22; <TAB> = 23; <AC01> = 38; <AB01> = 52; <AB04> = 55; <LEFT> = 113; };\n\
+        xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };\n\
+        xkb_compatibility {};\n\
+        xkb_symbols { key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] }; key <AC01> { [ a ] }; key <AB01> { [ z ] }; key <AB04> { [ v ] }; key <LEFT> { [ Left ] }; };\n\
+    };\0";
+    let mut fd = tempfile(libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING).unwrap();
+    fd.write_all(keymap).unwrap();
+    let keyboard = compositor.app.keyboard.clone().unwrap();
+    <App as Dispatch<WlKeyboard, ()>>::event(
+        &mut compositor.app,
+        &keyboard,
+        wl_keyboard::Event::Keymap {
+            format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            fd: fd.into(),
+            size: keymap.len() as u32,
+        },
+        &(),
+        &compositor.conn,
+        &compositor.queue.handle(),
+    );
+    compositor.requests();
+
+    let send_surr = |compositor: &mut Compositor, text: &str| {
+        let mut args = vec![(text.len() + 1) as u32];
+        let mut padded = text.as_bytes().to_vec();
+        padded.push(0);
+        while padded.len() % 4 != 0 {
+            padded.push(0);
+        }
+        for chunk in padded.chunks_exact(4) {
+            args.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        args.push(text.len() as u32);
+        args.push(text.len() as u32);
+        compositor.event(context_id, 0, &args);
+        compositor.dispatch();
+    };
+
+    let theme = ResolvedImeTheme::default();
+    let commit_and_wait = |compositor: &mut Compositor| {
+        let _ = compositor.app.session.process_key_result(b'a' as u32, 0);
+        let _ = compositor.app.session.process_key_result(b'a' as u32, 0);
+        let commit = compositor.app.session.select_candidate_on_page(0).unwrap();
+        assert_eq!(commit.committed.as_deref(), Some("甲"));
+        compositor.app.commit_state_to_context(&commit, &theme);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !compositor.app.session.peek_state().prediction {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for KDE prediction");
+            let _ = arr_rx.recv_timeout(rem);
+        }
+    };
+
+    // 1. PROBE kde_forwarded_key: forwarding BackSpace, Left, Ctrl+A, Ctrl+Z, Ctrl+V
+    // must invalidate surrounding_text and end prediction so nothing is deleted.
+    for (evdev, mods) in [
+        (14u32, 0u32),                    // BackSpace
+        (105u32, 0u32),                   // Left
+        (30u32, RIME_MOD_CONTROL),        // Ctrl+A
+        (44u32, RIME_MOD_CONTROL),        // Ctrl+Z
+        (47u32, RIME_MOD_CONTROL),        // Ctrl+V
+    ] {
+        compositor.app.mods = 0;
+        send_surr(&mut compositor, "甲");
+        compositor.app.mods = mods;
+        let qh = compositor.queue.handle();
+        compositor
+            .app
+            .handle_key_event(evdev, wl_keyboard::KeyState::Pressed, &qh);
+        compositor.app.mods = 0;
+        assert!(
+            !compositor
+                .app
+                .surrounding_text
+                .allows_inline_replacement(Some("甲")),
+            "kde_forwarded_key: forwarding evdev={evdev} mods={mods:#x} must invalidate surrounding_text"
+        );
+        compositor.requests();
+        let mut stale = ImeState::empty();
+        stale.prediction = true;
+        stale.committed = Some("乙".into());
+        stale.delete_before = 1;
+        stale.replace_original = Some("甲".into());
+        compositor.app.commit_state_to_context(&stale, &theme);
+        let reqs = compositor.requests();
+        assert!(
+            !reqs
+                .iter()
+                .any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+            "kde_forwarded_key: must not delete/commit after forwarding evdev={evdev} mods={mods:#x}, got {reqs:?}"
+        );
+    }
+
+    // 2. Order B (prediction before echo) on KDE: expected snapshot shows card,
+    // real echo permits accepting.
+    send_surr(&mut compositor, "");
+    commit_and_wait(&mut compositor);
+    {
+        let qh = compositor.queue.handle();
+        compositor.app.handle_prediction(&qh);
+    }
+    assert!(
+        compositor.app.session.peek_state().prediction,
+        "KDE Order B: expected snapshot must allow showing correction before echo"
+    );
+    send_surr(&mut compositor, "甲");
+    compositor.requests();
+    {
+        let qh = compositor.queue.handle();
+        compositor
+            .app
+            .handle_key_event(15, wl_keyboard::KeyState::Pressed, &qh); // Tab accepts
+    }
+    let reqs = compositor.requests();
+    assert!(
+        reqs.iter().any(|&(id, op)| id == context_id && op == 5),
+        "KDE Order B: Tab must delete surrounding text after matching real echo, got {reqs:?}"
+    );
+
+    // 3. Order A (echo before prediction) + click (new surrounding text) on KDE.
+    send_surr(&mut compositor, "");
+    commit_and_wait(&mut compositor);
+    send_surr(&mut compositor, "甲");
+    {
+        let qh = compositor.queue.handle();
+        compositor.app.handle_prediction(&qh);
+    }
+    assert!(compositor.app.session.peek_state().prediction);
+    // Click moves caret to unrelated text -> clears correction, Tab deletes nothing.
+    send_surr(&mut compositor, "别的内容");
+    assert!(!compositor.app.session.peek_state().prediction);
+    compositor.requests();
+    {
+        let qh = compositor.queue.handle();
+        compositor
+            .app
+            .handle_key_event(15, wl_keyboard::KeyState::Pressed, &qh);
+    }
+    let reqs = compositor.requests();
+    assert!(!reqs.iter().any(|&(id, op)| id == context_id && op == 5));
+
+    compositor.engine.set_prediction_provider(None);
 }

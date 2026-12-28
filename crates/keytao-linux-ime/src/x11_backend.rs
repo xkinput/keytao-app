@@ -29,10 +29,12 @@ use crate::{
     engine::{inline_preedit, shift_key_modifiers, ControlAltTap, CoreEngine, ImeSession},
     ibus_shared::is_shift_key,
     panel::{
-        load_font, x11_monitor_rect_for_point, x11_panel_position_for_caret, x11_panel_visual,
-        PanelRenderer,
+        apply_x11_panel_shape, load_font, query_x11_shape_opcode, state_prefers_above_anchor,
+        x11_available_panel_body_height, x11_monitor_rect_for_point,
+        x11_panel_position_with_options, x11_panel_visual, CardEntrance, PanelPointerState,
+        PanelRenderer, RenderedPanel,
     },
-    panel_hit::{PanelClick, PanelHitAreas},
+    panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
 };
 
@@ -173,6 +175,39 @@ impl PanelOwner {
 
 // ── Main handler type ─────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredictionUpdateAction {
+    Redraw,
+    Hide,
+    None,
+}
+
+fn prediction_update_action(state: &ImeState, panel_visible: bool) -> PredictionUpdateAction {
+    let mut sanitized = state.clone();
+    crate::surrounding::strip_unverified_corrections(
+        &mut sanitized,
+        &crate::surrounding::SurroundingText::default(),
+    );
+    if sanitized.prediction || sanitized.cloud_start.is_some() || sanitized.prediction_loading {
+        PredictionUpdateAction::Redraw
+    } else if panel_visible {
+        if sanitized.preedit.is_empty() && sanitized.candidates.is_empty() {
+            PredictionUpdateAction::Hide
+        } else {
+            PredictionUpdateAction::Redraw
+        }
+    } else {
+        PredictionUpdateAction::None
+    }
+}
+
+/// Convert XIM baseline anchor `(x, y)` into top-left caret origin `(x, y - line_height)`
+/// so placing a panel or correction above clears the entire text line.
+fn xim_caret_rect(anchor: (i32, i32), line_height: i32) -> ((i32, i32), i32) {
+    let h = line_height.max(1);
+    ((anchor.0, anchor.1 - h), h)
+}
+
 type MyServer = X11rbServer<Arc<XCBConnection>>;
 
 struct KeyTaoHandler {
@@ -185,6 +220,8 @@ struct KeyTaoHandler {
     root: Window,
     panel_win: Window,
     panel_depth: u8,
+    supports_alpha: bool,
+    shape_opcode: Option<u8>,
     gc: Gcontext,
     panel_visible: bool,
     // Keycode → keysym table fetched from the X11 server at init time.
@@ -200,6 +237,7 @@ struct KeyTaoHandler {
     /// Root coordinates the panel was last anchored at, used to place the mode
     /// hint when there is no composition to derive a spot from.
     last_anchor: (i32, i32),
+    last_line_height: i32,
     /// Bumped on every librime reload, so per-context state drawn from the
     /// previous dictionaries can be recognised and dropped.
     reload_epoch: u64,
@@ -208,7 +246,9 @@ struct KeyTaoHandler {
     panel_words: Vec<String>,
     word_menu: Option<crate::engine::WordMenu>,
     panel_owner: Option<PanelOwner>,
-    pressed_click: Option<PanelClick>,
+    pointer: PanelPointerState,
+    card_entrance: CardEntrance,
+    last_drawn_state: Option<ImeState>,
     /// State a panel click produced, owed to that IC's `last_state` so a spot
     /// update does not bring back the candidates the click replaced.
     clicked_state: Option<ImeState>,
@@ -221,6 +261,7 @@ impl KeyTaoHandler {
         let root = screen.root;
         let (depth, visual, colormap, supports_alpha) =
             x11_panel_visual(conn.as_ref(), screen, screen_num);
+        let shape_opcode = query_x11_shape_opcode(conn.as_ref());
         let renderer =
             load_font().and_then(|source| PanelRenderer::new_x11(source, supports_alpha));
         let screen_width = screen.width_in_pixels as i32;
@@ -244,7 +285,11 @@ impl KeyTaoHandler {
                 .border_pixel(0)
                 .colormap(colormap)
                 .event_mask(
-                    EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
                 ),
         )
         .expect("create panel window");
@@ -293,6 +338,9 @@ impl KeyTaoHandler {
                 (Vec::new(), 1)
             });
 
+        let last_line_height = renderer
+            .as_ref()
+            .map_or(24, PanelRenderer::fallback_line_height);
         Self {
             engine,
             deployment: crate::engine::DeploymentHint::default(),
@@ -303,6 +351,8 @@ impl KeyTaoHandler {
             root,
             panel_win,
             panel_depth: depth,
+            supports_alpha,
+            shape_opcode,
             gc,
             panel_visible: false,
             keycode_map,
@@ -313,12 +363,15 @@ impl KeyTaoHandler {
             ascii_mode: false,
             mode_hint_until: None,
             last_anchor: (0, 0),
+            last_line_height,
             reload_epoch: 0,
             panel_hit_areas: PanelHitAreas::default(),
             panel_words: Vec::new(),
             word_menu: None,
             panel_owner: None,
-            pressed_click: None,
+            pointer: PanelPointerState::default(),
+            card_entrance: CardEntrance::default(),
+            last_drawn_state: None,
             clicked_state: None,
         }
     }
@@ -330,11 +383,19 @@ impl KeyTaoHandler {
         let Some(owner) = &self.panel_owner else {
             return;
         };
-        let state = owner.session.peek_state();
-        if state.prediction || state.cloud_start.is_some() || state.prediction_loading {
-            self.draw_composition(&state);
-        } else if self.panel_visible && state.preedit.is_empty() && state.candidates.is_empty() {
-            self.hide_panel();
+        // XIM has no surrounding text and cannot delete committed text;
+        // clear any inline corrections from the session while preserving
+        // pure additive suggestions.
+        owner.session.clear_inline_corrections();
+        let mut state = owner.session.peek_state();
+        crate::surrounding::strip_unverified_corrections(
+            &mut state,
+            &crate::surrounding::SurroundingText::default(),
+        );
+        match prediction_update_action(&state, self.panel_visible) {
+            PredictionUpdateAction::Redraw => self.draw_composition(&state),
+            PredictionUpdateAction::Hide => self.hide_panel(),
+            PredictionUpdateAction::None => {}
         }
     }
 
@@ -342,12 +403,19 @@ impl KeyTaoHandler {
         if !self.panel_visible {
             return;
         }
+        if self.card_entrance.is_active() {
+            if let Some(state) = self.last_drawn_state.clone() {
+                self.draw_candidates(&state);
+                return;
+            }
+        }
         let Some(owner) = &self.panel_owner else {
             return;
         };
         let state = owner.session.peek_state();
         if state.prediction_loading {
-            self.draw_composition(&state);
+            // Preserve in-progress pointer hover/press across 50 ms loading ticks.
+            self.draw_candidates(&state);
         }
     }
 
@@ -395,25 +463,50 @@ impl KeyTaoHandler {
             .unwrap_or((spot.x as i32, spot.y as i32))
     }
 
-    fn draw_panel(&mut self, pixels: &[u8], w: u32, h: u32, x: i32, y: i32, inset: i32) {
-        if w == 0 || h == 0 {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_panel(
+        &mut self,
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        anchor: (i32, i32),
+        centered: bool,
+        inset: i32,
+        native_offset_x: i32,
+        prefer_above: bool,
+        box_rects: &[PanelRect],
+    ) {
+        if w == 0 || h == 0 || pixels.is_empty() {
+            self.hide_panel();
             return;
         }
         let margin = self
             .renderer
             .as_ref()
             .map_or(0, PanelRenderer::screen_margin);
+        if let Some(renderer) = self.renderer.as_ref() {
+            self.last_line_height = renderer.fallback_line_height();
+        }
         let monitor = x11_monitor_rect_for_point(
             self.conn.as_ref(),
             self.root,
-            (x, y),
+            anchor,
             (self.screen_width, self.screen_height),
         );
-        let (x, y) = x11_panel_position_for_caret(
-            (x, y),
-            0,
+        let anchor_x = if centered {
+            anchor.0 - (w as i32 - inset * 2) / 2
+        } else {
+            anchor.0
+        };
+        let (caret_origin, caret_height) =
+            xim_caret_rect((anchor_x, anchor.1), self.last_line_height);
+        let (x, y) = x11_panel_position_with_options(
+            caret_origin,
+            caret_height,
             (w, h),
             inset,
+            if centered { 0 } else { native_offset_x },
+            prefer_above,
             monitor,
             margin,
             PANEL_CARET_GAP,
@@ -424,6 +517,14 @@ impl KeyTaoHandler {
                 &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
             )
             .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            box_rects,
+            (w, h),
+        );
 
         if !self.panel_visible {
             self.conn.map_window(self.panel_win).ok();
@@ -512,7 +613,14 @@ impl KeyTaoHandler {
 
     /// Draw a composition at the last anchor.
     fn draw_composition(&mut self, state: &ImeState) {
+        let mut sanitized = state.clone();
+        crate::surrounding::strip_unverified_corrections(
+            &mut sanitized,
+            &crate::surrounding::SurroundingText::default(),
+        );
+        let state = &sanitized;
         self.word_menu = None;
+        self.pointer.clear();
         self.panel_words = state
             .candidates
             .iter()
@@ -521,10 +629,21 @@ impl KeyTaoHandler {
         self.draw_candidates(state);
     }
 
+    fn redraw_for_pointer(&mut self) {
+        if !self.panel_visible {
+            return;
+        }
+        let Some(state) = self.last_drawn_state.clone() else {
+            return;
+        };
+        self.draw_candidates(&state);
+    }
+
     fn draw_candidates(&mut self, state: &ImeState) {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        self.last_drawn_state = Some(state.clone());
         // XIM clients cannot embed preedit, so keep it visible without candidates.
         let mut preedit_only;
         let state = if renderer.hide_candidate_panel() && !state.is_package_switcher() {
@@ -539,15 +658,75 @@ impl KeyTaoHandler {
         } else {
             state
         };
-        let (pixels, w, h, hit_areas) =
-            renderer.render_with_hit_areas(state, self.screen_width as f32);
-        let inset = renderer.candidate_shadow_inset();
+        let anchor = self.last_anchor;
+        let monitor = x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
+            anchor,
+            (self.screen_width, self.screen_height),
+        );
+        let line_height = renderer.fallback_line_height();
+        self.last_line_height = line_height;
+        let (caret_origin, caret_height) = xim_caret_rect(anchor, line_height);
+        let available_body_height = x11_available_panel_body_height(
+            caret_origin.1,
+            caret_origin.1 + caret_height,
+            monitor,
+            PANEL_CARET_GAP,
+            renderer.panel_shadow_inset(),
+            renderer.screen_margin(),
+        );
+        let now = Instant::now();
+        let entrance = if self.supports_alpha {
+            self.card_entrance.update(state, true, true, now);
+            self.card_entrance.sample(renderer.scale(), now)
+        } else {
+            self.card_entrance.clear();
+            None
+        };
+        let RenderedPanel {
+            pixels,
+            width: w,
+            height: h,
+            hit_areas,
+            box_rects,
+            shadow_inset: inset,
+            native_offset_x,
+        } = renderer.render_panel_with_pointer(
+            state,
+            monitor.width as f32,
+            Some(available_body_height),
+            self.pointer,
+            entrance,
+        );
         self.panel_hit_areas = hit_areas;
-        let (root_x, root_y) = self.last_anchor;
         // The panel now holds a composition, so the hint deadline must not be
         // allowed to unmap it later on.
         self.mode_hint_until = None;
-        self.draw_panel(&pixels, w, h, root_x, root_y, inset);
+        self.draw_panel(
+            &pixels,
+            w,
+            h,
+            anchor,
+            false,
+            inset,
+            native_offset_x,
+            state_prefers_above_anchor(state),
+            &box_rects,
+        );
+    }
+
+    fn handle_panel_motion(&mut self, x: i16, y: i16) {
+        let click = self.panel_hit_areas.click_at(x as f64, y as f64);
+        if self.pointer.set_hover(click) {
+            self.redraw_for_pointer();
+        }
+    }
+
+    fn handle_panel_leave(&mut self) {
+        if self.pointer.leave() {
+            self.redraw_for_pointer();
+        }
     }
 
     /// Primary-button press/release on the panel window, in window pixels.
@@ -555,10 +734,16 @@ impl KeyTaoHandler {
     fn handle_panel_button(&mut self, server: &mut MyServer, pressed: bool, x: i16, y: i16) {
         let click = self.panel_hit_areas.click_at(x as f64, y as f64);
         if pressed {
-            self.pressed_click = click;
+            if self.pointer.press(click) {
+                self.redraw_for_pointer();
+            }
             return;
         }
-        let Some(click) = self.pressed_click.take().filter(|p| click == Some(*p)) else {
+        let (confirmed, changed) = self.pointer.release(click);
+        let Some(click) = confirmed else {
+            if changed {
+                self.redraw_for_pointer();
+            }
             return;
         };
         let Some(owner) = &self.panel_owner else {
@@ -571,6 +756,15 @@ impl KeyTaoHandler {
             self.draw_composition(&owner.session.peek_state());
             return;
         }
+        if owner.session.clear_inline_corrections() {
+            let current = owner.session.peek_state();
+            if current.preedit.is_empty() && current.candidates.is_empty() {
+                self.hide_panel();
+            } else {
+                self.draw_composition(&current);
+            }
+            return;
+        }
         let state = match click {
             PanelClick::Candidate(index) => owner.session.select_candidate_on_page(index),
             PanelClick::PreviousPage => owner.session.change_page(true),
@@ -579,7 +773,9 @@ impl KeyTaoHandler {
         let Some(state) = state else { return };
         let ic = owner.input_context();
         self.update_ascii_mode(state.is_english_mode());
-        if let Some(text) = &state.committed {
+        if state.delete_before > 0 {
+            tracing::debug!("XIM inline correction skipped: protocol has no surrounding text");
+        } else if let Some(text) = &state.committed {
             if let Err(e) = commit_text(server, &ic, text) {
                 tracing::warn!("XIM commit after panel click failed: {e}");
             }
@@ -593,7 +789,7 @@ impl KeyTaoHandler {
     }
 
     fn show_word_menu(&mut self, x: i16, y: i16) {
-        self.pressed_click = None;
+        self.pointer.clear();
         let Some(owner) = &self.panel_owner else {
             return;
         };
@@ -628,9 +824,11 @@ impl KeyTaoHandler {
         let inset = renderer.hint_shadow_inset();
         let duration = renderer.mode_hint_duration();
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
-        let (x, y) = self.last_anchor;
-        self.draw_panel(&pixels, w, h, x - (w as i32 - inset * 2) / 2, y, inset);
+        self.pointer.clear();
+        self.card_entrance.clear();
+        self.last_drawn_state = None;
+        let anchor = self.last_anchor;
+        self.draw_panel(&pixels, w, h, anchor, true, inset, 0, false, &[]);
         self.mode_hint_until = Some(Instant::now() + duration);
     }
 
@@ -643,9 +841,11 @@ impl KeyTaoHandler {
         let inset = renderer.hint_shadow_inset();
         self.mode_hint_until = None;
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
-        let (x, y) = self.last_anchor;
-        self.draw_panel(&pixels, w, h, x, y, inset);
+        self.pointer.clear();
+        self.card_entrance.clear();
+        self.last_drawn_state = None;
+        let anchor = self.last_anchor;
+        self.draw_panel(&pixels, w, h, anchor, false, inset, 0, false, &[]);
         self.conn.flush().ok();
     }
 
@@ -694,7 +894,9 @@ impl KeyTaoHandler {
         ime_state: ImeState,
     ) -> Result<(), ServerError> {
         self.update_ascii_mode(ime_state.is_english_mode());
-        if let Some(text) = ime_state
+        if ime_state.delete_before > 0 {
+            tracing::debug!("XIM inline correction skipped: protocol has no surrounding text");
+        } else if let Some(text) = ime_state
             .committed
             .as_deref()
             .filter(|text| !text.is_empty())
@@ -709,7 +911,7 @@ impl KeyTaoHandler {
             .is_some_and(PanelRenderer::hide_candidate_panel);
         let (preedit, _) = inline_preedit(&ime_state, hidden);
         draw_client_preedit(server, &mut user_ic.ic, preedit)?;
-        self.pressed_click = None;
+        self.pointer.clear();
         self.show_panel(user_ic, &ime_state);
         self.clicked_state = None;
         user_ic.user_data.last_state = Some(ime_state);
@@ -730,6 +932,9 @@ impl KeyTaoHandler {
             }
             None => -1,
         };
+        if self.panel_visible && self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
+            timeout = 16;
+        }
         if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
             timeout = 50;
         }
@@ -760,7 +965,9 @@ impl KeyTaoHandler {
         self.word_menu = None;
         self.mode_hint_until = None;
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
+        self.pointer.clear();
+        self.card_entrance.clear();
+        self.last_drawn_state = None;
         // A hidden panel has no composition a spot update may bring back.
         self.clicked_state = None;
         if self.panel_visible {
@@ -900,6 +1107,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         tracing::info!("XIM SetFocus client_win={}", user_ic.ic.client_win());
         user_ic.user_data.control_alt_tap.clear();
         user_ic.user_data.swallowed_ai_keys.clear();
+        user_ic.user_data.session.clear_inline_corrections();
         self.deployment.reset();
         self.deployment_text = None;
         self.deployment_input_state = None;
@@ -1094,6 +1302,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         ) {
             self.show_deployment_hint(text);
         }
+        user_ic.user_data.session.clear_inline_corrections();
         let before_state = user_ic.user_data.session.state();
         self.refresh_deployment_hint();
         if key_policy::should_bypass_empty_composition(keysym, effective_mods, &before_state) {
@@ -1202,6 +1411,12 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                         tracing::error!("XIM error: {e}");
                     }
                     match &event {
+                        Event::MotionNotify(ev) if ev.event == handler.panel_win => {
+                            handler.handle_panel_motion(ev.event_x, ev.event_y);
+                        }
+                        Event::LeaveNotify(ev) if ev.event == handler.panel_win => {
+                            handler.handle_panel_leave();
+                        }
                         Event::ButtonPress(ev)
                             if ev.event == handler.panel_win && ev.detail == X_BUTTON_PRIMARY =>
                         {
@@ -1325,5 +1540,88 @@ mod tests {
         assert_eq!(keysym_at_level_with_numlock(KP_MAP, 91, 2, 91, false, false), 0xff9f);
         assert_eq!(keysym_at_level_with_numlock(KP_MAP, 91, 2, 91, false, true), 0xffae);
         assert_eq!(keysym_at_level_with_numlock(KP_MAP, 91, 2, 91, true, true), 0xff9f);
+    }
+
+    #[test]
+    fn prediction_clear_while_composing_redraws_native_panel() {
+        use super::{prediction_update_action, PredictionUpdateAction};
+        let mut native = keytao_core::ImeState::empty();
+        native.preedit = "nihk".into();
+        native.candidates = vec![keytao_core::Candidate {
+            text: "你好".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            prediction_update_action(&native, true),
+            PredictionUpdateAction::Redraw
+        );
+        assert_eq!(
+            prediction_update_action(&native, false),
+            PredictionUpdateAction::None
+        );
+        assert_eq!(
+            prediction_update_action(&keytao_core::ImeState::empty(), true),
+            PredictionUpdateAction::Hide
+        );
+    }
+
+    #[test]
+    fn xim_baseline_caret_clears_line_height_when_placed_above() {
+        use super::xim_caret_rect;
+        use crate::panel::{x11_panel_position_with_options, MonitorRect};
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Baseline at y = 300 with 24 px line height covers [276..300].
+        let (origin, height) = xim_caret_rect((400, 300), 24);
+        assert_eq!((origin, height), ((400, 276), 24));
+        let (_, wy) = x11_panel_position_with_options(
+            origin,
+            height,
+            (240, 108),
+            24,
+            0,
+            true,
+            monitor,
+            8,
+            4,
+        );
+        let visible_bottom = wy + 108 - 24;
+        assert_eq!(visible_bottom, 276 - 4);
+    }
+
+    #[test]
+    fn xim_prediction_never_shows_inline_correction_but_keeps_suggestions() {
+        use super::{prediction_update_action, PredictionUpdateAction};
+        let mut correction = keytao_core::ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            delete_chars: Some(4),
+            replace_tail: Some("格试文本".into()),
+            commit_text: Some("格式文本".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            prediction_update_action(&correction, false),
+            PredictionUpdateAction::None,
+            "XIM has no surrounding text and must not show inline corrections"
+        );
+
+        let mut suggestion = keytao_core::ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![keytao_core::Candidate {
+            text: "继续".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            prediction_update_action(&suggestion, false),
+            PredictionUpdateAction::Redraw,
+            "pure additive suggestions remain shown on XIM"
+        );
     }
 }

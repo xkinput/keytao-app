@@ -5,13 +5,16 @@ mod framing;
 mod pipe_io;
 
 pub use engine_config::{pipe_name, EngineMode};
-pub use framing::{read_frame, read_response, write_frame, MAX_FRAME_SIZE};
+pub use framing::{read_frame, read_request, read_response, write_frame, MAX_FRAME_SIZE};
 pub use pipe_io::classify_read;
 use keytao_core::{DeployProgress, ImeState, InputContextPolicy, KeyProcessResult};
 use serde::{Deserialize, Serialize};
 
 /// The server accepts this protocol version and its immediate predecessor.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
+
+/// Lowest wire protocol version whose server understands `Request::KeyLeftToApplication`.
+pub const KEY_LEFT_TO_APPLICATION_PROTOCOL: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientRole {
@@ -66,19 +69,27 @@ pub enum Request {
     SetContextAsciiMode {
         enabled: Option<bool>,
     },
+    /// Notify the session that a key press was left to the application.
+    KeyLeftToApplication {
+        keysym: u32,
+        mask: u32,
+    },
+    /// Forward-compatibility placeholder for a request variant not known to this build.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineError {
     Busy,
     NotReady,
+    Unsupported,
     Failed(String),
 }
 
 impl EngineError {
     fn into_optional<T>(self) -> Result<Option<T>, String> {
         match self {
-            Self::Busy | Self::NotReady => Ok(None),
+            Self::Busy | Self::NotReady | Self::Unsupported => Ok(None),
             Self::Failed(message) => Err(message),
         }
     }
@@ -104,6 +115,8 @@ pub enum Response {
     DeployProgress(DeployProgress),
     Deployed(Result<(), String>),
     Err(EngineError),
+    /// Forward-compatibility placeholder for a response variant not known to this build.
+    Unknown,
 }
 
 impl Response {

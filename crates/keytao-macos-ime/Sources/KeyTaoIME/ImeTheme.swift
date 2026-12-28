@@ -29,6 +29,8 @@ enum EffectiveThemeColorScheme: String, Codable {
 }
 
 struct ThemeColor: Codable, Equatable {
+    static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
     var red: Int
     var green: Int
     var blue: Int
@@ -36,7 +38,7 @@ struct ThemeColor: Codable, Equatable {
 
     var nsColor: NSColor {
         NSColor(
-            calibratedRed: CGFloat(red.clampedColor) / 255,
+            srgbRed: CGFloat(red.clampedColor) / 255,
             green: CGFloat(green.clampedColor) / 255,
             blue: CGFloat(blue.clampedColor) / 255,
             alpha: CGFloat(alpha.clampedColor) / 255
@@ -44,7 +46,15 @@ struct ThemeColor: Codable, Equatable {
     }
 
     var cgColor: CGColor {
-        (nsColor.usingColorSpace(.deviceRGB) ?? nsColor).cgColor
+        CGColor(
+            colorSpace: Self.srgbColorSpace,
+            components: [
+                CGFloat(red.clampedColor) / 255,
+                CGFloat(green.clampedColor) / 255,
+                CGFloat(blue.clampedColor) / 255,
+                CGFloat(alpha.clampedColor) / 255,
+            ]
+        ) ?? nsColor.cgColor
     }
 }
 
@@ -62,7 +72,7 @@ struct ThemeGradient: Equatable {
     /// Fills a rounded rectangle. The y axis of `context` points up.
     func fill(_ rect: CGRect, radius: CGFloat, in context: CGContext) {
         guard !rect.isEmpty, let gradient = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: stops.map(\.cgColor) as CFArray, locations: nil
+            colorsSpace: ThemeColor.srgbColorSpace, colors: stops.map(\.cgColor) as CFArray, locations: nil
         ) else { return }
         let turn = angle * .pi / 180
         let reach = (abs(rect.width * sin(turn)) + abs(rect.height * cos(turn))) / 2

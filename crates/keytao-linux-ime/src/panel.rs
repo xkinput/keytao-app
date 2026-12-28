@@ -17,20 +17,25 @@ use std::{
 use freetype::{bitmap::PixelMode, face::LoadFlag, ffi, Face, Library};
 use keytao_core::ImeState;
 use keytao_theme::{
-    resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput, CommentPosition, PanelShadow,
-    PanelOrientation, RgbaColor, ThemeCandidate, ThemeResolver, UiCapabilities,
+    ai_card, resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput, CommentPosition,
+    FontWeight, PanelOrientation, PanelShadow, ResolvedImeTheme, RgbaColor, ThemeCandidate,
+    ThemeResolver, UiCapabilities,
 };
 use tiny_skia::*;
 
+#[allow(dead_code)]
 #[path = "../../keytao-theme/src/ai_sparkle.rs"]
 mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
 use panel_background::{
-    draw_finished_rect, draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+    correction_arrow_slot_width, draw_correction_arrow, draw_finished_rect, draw_nav_chevron,
+    draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
 };
 
-use crate::panel_hit::{fit_candidate_widths, layout, PanelGeometry, PanelHitAreas, PanelRect};
+use crate::panel_hit::{
+    fit_candidate_widths, layout, PanelClick, PanelGeometry, PanelHitAreas, PanelRect,
+};
 use x11rb::{
     connection::Connection as _,
     protocol::{
@@ -113,21 +118,178 @@ fn allocate_panel_pixmap(
 const TEXT_FONT_ENV: &str = "KEYTAO_IME_FONT";
 const SYMBOL_FONT_ENV: &str = "KEYTAO_IME_SYMBOL_FONT";
 const TEXT_FALLBACK_PATTERNS: &[&str] = &[
-    "sans-serif:lang=zh:weight=medium",
-    "system-ui:lang=zh:weight=medium",
-    "ui-sans-serif:lang=zh:weight=medium",
-    "Sarasa Gothic SC:lang=zh:weight=medium",
-    "Source Han Sans SC:lang=zh:weight=medium",
-    "Noto Sans CJK SC:lang=zh:weight=medium",
-    "LXGW WenKai:lang=zh",
+    "sans-serif:lang=zh-cn",
+    "system-ui:lang=zh-cn",
+    "ui-sans-serif:lang=zh-cn",
+    "Sarasa Gothic SC:lang=zh-cn",
+    "Source Han Sans SC:lang=zh-cn",
+    "Noto Sans CJK SC:lang=zh-cn",
+    "LXGW WenKai:lang=zh-cn",
 ];
 const SYMBOL_FALLBACK_PATTERNS: &[&str] =
     &["Noto Color Emoji", "emoji", "Noto Sans Symbols 2", "symbol"];
+const TAG_WGHT: u32 = 0x7767_6874; // 'wght'
+const TAG_WDTH: u32 = 0x7764_7468; // 'wdth'
+const FT_STYLE_FLAG_ITALIC: ffi::FT_Long = 1;
+const FT_STYLE_FLAG_BOLD: ffi::FT_Long = 2;
 
 #[derive(Clone, Debug)]
 pub struct FontSource {
     path: String,
     index: isize,
+    allow_weight_lookup: bool,
+}
+
+fn font_weight_css(weight: FontWeight) -> u16 {
+    match weight {
+        FontWeight::UltraLight => 100,
+        FontWeight::Thin => 200,
+        FontWeight::Light => 300,
+        FontWeight::Regular => 400,
+        FontWeight::Medium => 500,
+        FontWeight::SemiBold => 600,
+        FontWeight::Bold => 700,
+        FontWeight::Heavy => 800,
+        FontWeight::Black => 900,
+    }
+}
+
+fn font_weight_fc_name(weight: FontWeight) -> &'static str {
+    match weight {
+        FontWeight::UltraLight => "thin",
+        FontWeight::Thin => "extralight",
+        FontWeight::Light => "light",
+        FontWeight::Regular => "regular",
+        FontWeight::Medium => "medium",
+        FontWeight::SemiBold => "semibold",
+        FontWeight::Bold => "bold",
+        FontWeight::Heavy => "extrabold",
+        FontWeight::Black => "black",
+    }
+}
+
+fn fc_weight_to_css(fc: i32) -> u16 {
+    const STOPS: &[(i32, i32)] = &[
+        (0, 100),
+        (40, 200),
+        (50, 300),
+        (55, 350),
+        (75, 380),
+        (80, 400),
+        (100, 500),
+        (180, 600),
+        (200, 700),
+        (205, 800),
+        (210, 900),
+        (215, 1000),
+    ];
+    if fc <= STOPS[0].0 {
+        return STOPS[0].1 as u16;
+    }
+    for pair in STOPS.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        if fc <= x1 {
+            let num = (fc - x0) * (y1 - y0);
+            let den = x1 - x0;
+            return (y0 + (num + den / 2) / den) as u16;
+        }
+    }
+    1000
+}
+
+fn embolden_strength_for_weight(wanted: FontWeight, found_css_weight: u16) -> f32 {
+    ai_card::synthetic_bold_strength_with_medium(
+        font_weight_css(wanted),
+        found_css_weight,
+        ai_card::FREETYPE_SYNTHETIC_MEDIUM_STRENGTH,
+    )
+}
+
+fn face_os2_weight(face: &Face) -> Option<u16> {
+    let raw = face.raw() as *const _ as ffi::FT_Face;
+    let os2 = unsafe { ffi::FT_Get_Sfnt_Table(raw, ffi::FT_SFNT_OS2) as *const ffi::TT_OS2 };
+    if os2.is_null() {
+        return None;
+    }
+    let weight = unsafe { (*os2).usWeightClass };
+    (1..=1000).contains(&weight).then_some(weight)
+}
+
+fn face_os2_width(face: &Face) -> u16 {
+    let raw = face.raw() as *const _ as ffi::FT_Face;
+    let os2 = unsafe { ffi::FT_Get_Sfnt_Table(raw, ffi::FT_SFNT_OS2) as *const ffi::TT_OS2 };
+    if os2.is_null() {
+        return 5;
+    }
+    let width = unsafe { (*os2).usWidthClass };
+    if (1..=9).contains(&width) {
+        width
+    } else {
+        5
+    }
+}
+
+fn face_is_italic(face: &Face) -> bool {
+    (face.raw().style_flags & FT_STYLE_FLAG_ITALIC) != 0
+}
+
+fn face_is_bold(face: &Face) -> bool {
+    (face.raw().style_flags & FT_STYLE_FLAG_BOLD) != 0
+}
+
+fn apply_variable_weight(library: &Library, face: &Face, wanted: FontWeight) -> Option<u16> {
+    let raw_face = face.raw() as *const _ as ffi::FT_Face;
+    let mut mm_var: *mut ffi::FT_MM_Var = std::ptr::null_mut();
+    let err = unsafe { ffi::FT_Get_MM_Var(raw_face, &mut mm_var) };
+    if err != 0 || mm_var.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let num_axis = (*mm_var).num_axis as usize;
+        let axes = std::slice::from_raw_parts((*mm_var).axis, num_axis);
+        let mut coords: Vec<ffi::FT_Fixed> = axes.iter().map(|a| a.def).collect();
+        let mut applied_weight = None;
+        let target_fixed = (i64::from(font_weight_css(wanted)) << 16) as ffi::FT_Fixed;
+        for (i, axis) in axes.iter().enumerate() {
+            if axis.tag == TAG_WGHT as ffi::FT_ULong {
+                let clamped = target_fixed.clamp(axis.minimum, axis.maximum);
+                coords[i] = clamped;
+                applied_weight =
+                    Some(((clamped as i64 + (1 << 15)) >> 16).clamp(1, 1000) as u16);
+            } else if axis.tag == TAG_WDTH as ffi::FT_ULong {
+                coords[i] = axis.def;
+            }
+        }
+        if applied_weight.is_some()
+            && ffi::FT_Set_Var_Design_Coordinates(raw_face, num_axis as u32, coords.as_mut_ptr())
+                != 0
+        {
+            applied_weight = None;
+        }
+        ffi::FT_Done_MM_Var(library.raw(), mm_var);
+        applied_weight
+    };
+    result
+}
+
+fn load_face_for_weight(
+    library: &Library,
+    path: &str,
+    index: isize,
+    wanted: FontWeight,
+    fc_weight: Option<i32>,
+) -> Option<LoadedFace> {
+    let face = library.new_face(path, index).ok()?;
+    let var_weight = apply_variable_weight(library, &face, wanted);
+    let found_weight = var_weight
+        .or_else(|| face_os2_weight(&face))
+        .or_else(|| fc_weight.map(fc_weight_to_css))
+        .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
+    Some(LoadedFace {
+        face,
+        embolden_strength: embolden_strength_for_weight(wanted, found_weight),
+    })
 }
 
 fn font_is_usable(face: &Face) -> bool {
@@ -159,20 +321,115 @@ fn font_has_any(face: &Face, samples: &[char]) -> bool {
         .any(|sample| face.get_char_index(*sample as usize).unwrap_or_default() != 0)
 }
 
-fn load_imported_face(library: &Library, path: &str, index: u32) -> Option<Face> {
+fn load_imported_face_for_weight(
+    library: &Library,
+    path: &str,
+    preferred_family: Option<&str>,
+    index: u32,
+    wanted: FontWeight,
+) -> Option<LoadedFace> {
     let face_index = isize::try_from(index).ok()?;
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || !imported_font_size_allowed(meta.len()) {
         tracing::warn!("rejected imported font file: {path}");
         return None;
     }
-    match library.new_face(path, face_index) {
-        Ok(face) => Some(face),
+    let primary = match library.new_face(path, face_index) {
+        Ok(face) => face,
         Err(error) => {
             tracing::warn!("failed to load imported font {path} (index {index}): {error}");
-            None
+            return None;
         }
-    }
+    };
+
+    let num_faces = isize::from(primary.num_faces()).clamp(1, MAX_COLLECTION_FACES);
+    let chosen_index = if num_faces > 1 {
+        let target_family = preferred_family
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| primary.family_name());
+        let primary_family = primary.family_name();
+        let wanted_css = font_weight_css(wanted);
+
+        let mut candidates = Vec::new();
+        for idx in 0..num_faces {
+            let Ok(face) = library.new_face(path, idx) else {
+                continue;
+            };
+            let matches_target = target_family.as_deref().is_some_and(|wanted_name| {
+                face.family_name()
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted_name))
+            });
+            let matches_primary = primary_family.as_deref().is_some_and(|primary_name| {
+                face.family_name()
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(primary_name))
+            });
+            if matches_target || (target_family.is_none() && matches_primary) || idx == face_index {
+                let weight = face_os2_weight(&face)
+                    .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
+                let width = face_os2_width(&face);
+                candidates.push((idx, matches_target, face_is_italic(&face), width, weight));
+            }
+        }
+        let has_target_match = candidates.iter().any(|c| c.1);
+        if has_target_match {
+            candidates.retain(|c| c.1);
+        } else if let Some(primary_name) = primary_family.as_deref() {
+            let same_primary: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|&(idx, ..)| {
+                    library
+                        .new_face(path, idx)
+                        .ok()
+                        .and_then(|f| f.family_name())
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(primary_name))
+                })
+                .collect();
+            if !same_primary.is_empty() {
+                candidates = same_primary;
+            }
+        }
+        let has_upright = candidates.iter().any(|c| !c.2);
+        if has_upright {
+            candidates.retain(|c| !c.2);
+        }
+        candidates
+            .into_iter()
+            .min_by_key(|&(idx, _, _, width, weight)| {
+                (
+                    width.abs_diff(5),
+                    weight.abs_diff(wanted_css),
+                    usize::from(idx != face_index),
+                )
+            })
+            .map_or(face_index, |(idx, ..)| idx)
+    } else {
+        face_index
+    };
+
+    let face = if chosen_index == face_index {
+        primary
+    } else {
+        library.new_face(path, chosen_index).ok().unwrap_or(primary)
+    };
+    let var_weight = apply_variable_weight(library, &face, wanted);
+    let found_weight = var_weight
+        .or_else(|| face_os2_weight(&face))
+        .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
+    Some(LoadedFace {
+        face,
+        embolden_strength: embolden_strength_for_weight(wanted, found_weight),
+    })
+}
+
+fn is_simplified_chinese_family(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.ends_with(" SC") || trimmed.ends_with("-SC")
 }
 
 fn load_font_source_with_samples(
@@ -182,12 +439,33 @@ fn load_font_source_with_samples(
 ) -> Option<FontSource> {
     let library = Library::init().ok()?;
     let mut indices = Vec::new();
+    let mut push_unique = |index: isize| {
+        if index >= 0 && !indices.contains(&index) {
+            indices.push(index);
+        }
+    };
     if let Some(index) = preferred_index {
-        indices.push(index);
+        push_unique(index);
+    } else {
+        // When opening a CJK collection directly by path without fontconfig,
+        // prefer the Simplified Chinese face by family name rather than a fixed
+        // index (index 0 in NotoSansCJK-*.ttc is the Japanese face).
+        for index in 0..MAX_COLLECTION_FACES {
+            let Ok(face) = library.new_face(path, index) else {
+                break;
+            };
+            if face
+                .family_name()
+                .as_deref()
+                .is_some_and(is_simplified_chinese_family)
+            {
+                push_unique(index);
+            }
+        }
     }
-    indices.extend(0..MAX_COLLECTION_FACES);
-    indices.sort_unstable();
-    indices.dedup();
+    for index in 0..MAX_COLLECTION_FACES {
+        push_unique(index);
+    }
 
     for index in indices {
         let Ok(face) = library.new_face(path, index) else {
@@ -198,6 +476,7 @@ fn load_font_source_with_samples(
             return Some(FontSource {
                 path: path.to_string(),
                 index,
+                allow_weight_lookup: false,
             });
         }
     }
@@ -218,9 +497,9 @@ fn load_font_source(path: &str, preferred_index: Option<isize>) -> Option<FontSo
     }
 }
 
-fn fc_match(pattern: &str) -> Option<(String, Option<isize>)> {
+fn fc_match(pattern: &str) -> Option<(String, Option<isize>, Option<i32>)> {
     let out = std::process::Command::new("fc-match")
-        .args(["--format=%{file}\n%{index}", pattern])
+        .args(["--format=%{file}\n%{index}\n%{weight}", pattern])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -235,28 +514,43 @@ fn fc_match(pattern: &str) -> Option<(String, Option<isize>)> {
     let index = lines
         .next()
         .and_then(|line| line.trim().parse::<isize>().ok());
-    Some((path.to_string(), index))
+    let weight = lines
+        .next()
+        .and_then(|line| line.trim().parse::<i32>().ok());
+    Some((path.to_string(), index, weight))
 }
 
-fn fontconfig_pattern(value: &str, lang: Option<&str>) -> String {
-    if value.contains(':') || lang.is_none() {
+fn fontconfig_pattern(value: &str, lang: Option<&str>, weight: Option<FontWeight>) -> String {
+    let mut pattern = if value.contains(':') || lang.is_none() {
         value.to_string()
     } else {
         format!("{value}:lang={}", lang.unwrap())
+    };
+    if let Some(weight) = weight {
+        if !pattern.contains(":weight=") && !pattern.contains("weight=") {
+            pattern.push_str(":weight=");
+            pattern.push_str(font_weight_fc_name(weight));
+        }
     }
+    pattern
 }
 
-fn load_text_font_from_value(value: &str) -> Option<FontSource> {
+fn load_text_font_from_value(
+    value: &str,
+    weight: Option<FontWeight>,
+) -> Option<(FontSource, Option<i32>)> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     if StdPath::new(value).exists() {
-        return load_font_source(value, None);
+        return load_font_source(value, None).map(|source| (source, None));
     }
-    let pattern = fontconfig_pattern(value, Some("zh"));
-    let (path, index) = fc_match(&pattern)?;
-    load_font_source(&path, index)
+    let pattern = fontconfig_pattern(value, Some("zh-cn"), weight);
+    let (path, index, fc_weight) = fc_match(&pattern)?;
+    let mut source = load_font_source(&path, index)?;
+    source.allow_weight_lookup = true;
+    Some((source, fc_weight))
 }
 
 fn load_symbol_font_from_value(value: &str, samples: &[char]) -> Option<FontSource> {
@@ -267,8 +561,8 @@ fn load_symbol_font_from_value(value: &str, samples: &[char]) -> Option<FontSour
     if StdPath::new(value).exists() {
         return load_font_source_with_samples(value, None, samples);
     }
-    let pattern = fontconfig_pattern(value, None);
-    let (path, index) = fc_match(&pattern)?;
+    let pattern = fontconfig_pattern(value, None, None);
+    let (path, index, _) = fc_match(&pattern)?;
     load_font_source_with_samples(&path, index, samples)
 }
 
@@ -281,11 +575,45 @@ fn font_values(value: &str) -> impl Iterator<Item = &str> {
 
 // ── Font loader ───────────────────────────────────────────────────────────────
 
-/// Load the first available CJK-capable font, trying common paths then fc-match.
-pub fn load_font() -> Option<FontSource> {
+const DEFAULT_BOLD_PATHS: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Bold.otf",
+];
+
+const DEFAULT_REGULAR_PATHS: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+fn load_bold_fallback_source(base_path: &str) -> Option<FontSource> {
+    if base_path.contains("-Regular.") {
+        let sibling = base_path.replacen("-Regular.", "-Bold.", 1);
+        if sibling != base_path {
+            if let Some(font) = load_font_source(&sibling, None) {
+                return Some(font);
+            }
+        }
+    }
+    if DEFAULT_REGULAR_PATHS.contains(&base_path) {
+        for path in DEFAULT_BOLD_PATHS {
+            if let Some(font) = load_font_source(path, None) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+fn load_font_with_weight(weight: FontWeight) -> Option<(FontSource, Option<i32>)> {
     if let Ok(value) = std::env::var(TEXT_FONT_ENV) {
         for value in font_values(&value) {
-            if let Some(font) = load_text_font_from_value(value) {
+            if let Some(font) = load_text_font_from_value(value, Some(weight)) {
                 return Some(font);
             }
         }
@@ -293,29 +621,36 @@ pub fn load_font() -> Option<FontSource> {
     }
 
     for pattern in TEXT_FALLBACK_PATTERNS {
-        let Some((path, index)) = fc_match(pattern) else {
+        let weighted = fontconfig_pattern(pattern, None, Some(weight));
+        let Some((path, index, fc_weight)) = fc_match(&weighted) else {
             continue;
         };
-        if let Some(font) = load_font_source(&path, index) {
-            return Some(font);
+        if let Some(mut font) = load_font_source(&path, index) {
+            font.allow_weight_lookup = true;
+            return Some((font, fc_weight));
         }
     }
 
-    const PATHS: &[&str] = &[
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
-        "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    ];
-    for p in PATHS {
+    if font_weight_css(weight) >= 600 {
+        for p in DEFAULT_BOLD_PATHS {
+            if let Some(font) = load_font_source(p, None) {
+                return Some((font, None));
+            }
+        }
+    }
+
+    for p in DEFAULT_REGULAR_PATHS {
         if let Some(font) = load_font_source(p, None) {
-            return Some(font);
+            return Some((font, None));
         }
     }
     tracing::warn!("no CJK font found; candidate text may be incomplete");
     None
+}
+
+/// Load the first available CJK-capable font, trying common paths then fc-match.
+pub fn load_font() -> Option<FontSource> {
+    load_font_with_weight(FontWeight::Regular).map(|(source, _)| source)
 }
 
 fn load_symbol_fonts() -> Vec<FontSource> {
@@ -360,7 +695,7 @@ fn load_symbol_fonts() -> Vec<FontSource> {
     }
 
     for pattern in SYMBOL_FALLBACK_PATTERNS {
-        let Some((path, preferred_index)) = fc_match(pattern) else {
+        let Some((path, preferred_index, _)) = fc_match(pattern) else {
             continue;
         };
         if let Some(source) = load_font_source_with_samples(&path, preferred_index, &samples) {
@@ -375,11 +710,7 @@ fn load_symbol_fonts() -> Vec<FontSource> {
 }
 
 fn clamp_panel_scale(scale: f32) -> f32 {
-    if scale.is_finite() {
-        scale.clamp(0.75, 4.0)
-    } else {
-        1.0
-    }
+    crate::panel_scale::sanitize_scale(scale)
 }
 
 fn parse_scale_value(value: &str) -> Option<f32> {
@@ -434,16 +765,28 @@ fn detect_x11_panel_scale() -> f32 {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
+struct LoadedFace {
+    face: Face,
+    embolden_strength: f32,
+}
+
+struct WeightFaces {
+    theme_face: Option<LoadedFace>,
+    default_face: Option<LoadedFace>,
+}
+
 pub struct PanelRenderer {
-    faces: Vec<Face>,
+    base_source: FontSource,
+    symbol_faces: Vec<Face>,
     background: PanelBackground,
-    theme_face: Option<Face>,
-    glyph_cache: RefCell<HashMap<(char, u32), Option<GlyphLayout>>>,
+    weight_faces: RefCell<HashMap<u16, WeightFaces>>,
+    glyph_cache: RefCell<HashMap<(char, u32, u16), Option<GlyphLayout>>>,
     font_family: String,
     font_file: Option<String>,
     font_index: u32,
+    theme_weight: FontWeight,
     failed_import_stamp: Option<FailedImportStamp>,
-    _library: Library,
+    library: Library,
     scale: f32,
     theme_resolver: ThemeResolver,
     supports_alpha: bool,
@@ -457,6 +800,46 @@ pub struct WaylandPanel {
     pub logical_width: u32,
     pub logical_height: u32,
     pub hit_areas: PanelHitAreas,
+    pub box_rects: Vec<PanelRect>,
+}
+
+pub struct RenderedPanel {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub hit_areas: PanelHitAreas,
+    pub box_rects: Vec<PanelRect>,
+    pub shadow_inset: i32,
+    pub native_offset_x: i32,
+}
+
+impl RenderedPanel {
+    fn empty() -> Self {
+        Self {
+            pixels: Vec::new(),
+            width: 0,
+            height: 0,
+            hit_areas: PanelHitAreas::default(),
+            box_rects: Vec::new(),
+            shadow_inset: 0,
+            native_offset_x: 0,
+        }
+    }
+}
+
+struct CorrectionRun {
+    text: String,
+    style: ai_card::CorrectionStyle,
+    strike: bool,
+    baseline_up: f32,
+    arrow_whole_word: Option<bool>,
+}
+
+struct CardOptionMeasure {
+    natural_width: f32,
+    natural_height: f32,
+    label_width: f32,
+    correction_lines: Option<Vec<Vec<CorrectionRun>>>,
 }
 
 struct GlyphLayout {
@@ -502,6 +885,71 @@ pub(crate) struct MonitorRect {
     pub height: i32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelPointerState {
+    pub hovered: Option<PanelClick>,
+    pub pressed: Option<PanelClick>,
+}
+
+impl PanelPointerState {
+    pub fn active_pressed(self) -> Option<PanelClick> {
+        self.pressed.filter(|pressed| self.hovered == Some(*pressed))
+    }
+
+    pub fn visual_pair(self) -> (Option<PanelClick>, Option<PanelClick>) {
+        (self.hovered, self.active_pressed())
+    }
+
+    pub fn set_hover(&mut self, next: Option<PanelClick>) -> bool {
+        let before = self.visual_pair();
+        self.hovered = next;
+        self.visual_pair() != before
+    }
+
+    /// Re-evaluate hover and pressed after the panel moves beneath a resting
+    /// pointer: any press whose target moved out from under the pointer is
+    /// cleared so it cannot linger or resurrect later.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn reposition(&mut self, next: Option<PanelClick>) -> bool {
+        let before = self.visual_pair();
+        self.hovered = next;
+        if self.pressed.is_some() && self.pressed != next {
+            self.pressed = None;
+        }
+        self.visual_pair() != before
+    }
+
+    pub fn leave(&mut self) -> bool {
+        let before = self.visual_pair();
+        self.hovered = None;
+        self.pressed = None;
+        self.visual_pair() != before
+    }
+
+    pub fn press(&mut self, target: Option<PanelClick>) -> bool {
+        let before = self.visual_pair();
+        self.hovered = target;
+        self.pressed = target;
+        self.visual_pair() != before
+    }
+
+    pub fn release(&mut self, target: Option<PanelClick>) -> (Option<PanelClick>, bool) {
+        let before = self.visual_pair();
+        self.hovered = target;
+        let confirmed = self
+            .pressed
+            .take()
+            .filter(|pressed| target == Some(*pressed));
+        let changed = self.visual_pair() != before;
+        (confirmed, changed)
+    }
+
+    pub fn clear(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+    }
+}
+
 pub enum OverlayPanelMessage {
     Show {
         state: ImeState,
@@ -511,6 +959,16 @@ pub enum OverlayPanelMessage {
     },
     Move {
         anchor: CursorAnchor,
+    },
+    PointerMotion {
+        x: i16,
+        y: i16,
+    },
+    PointerLeave,
+    ButtonPress {
+        button: u8,
+        x: i16,
+        y: i16,
     },
     Button {
         button: u8,
@@ -538,14 +996,202 @@ pub struct X11OverlayPanel {
     panel_win: u32,
     gc: u32,
     depth: u8,
+    supports_alpha: bool,
+    shape_opcode: Option<u8>,
     screen_width: i32,
     screen_height: i32,
     visible: bool,
     last_window_size: (u32, u32),
     last_inset: i32,
+    last_native_offset_x: i32,
+    last_prefer_above: bool,
     last_centered: bool,
     renderer: PanelRenderer,
     hit_areas: PanelHitAreas,
+    pointer: PanelPointerState,
+    card_entrance: CardEntrance,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CardEntrance {
+    was_visible: bool,
+    had_card: bool,
+    started: Option<Instant>,
+}
+
+fn state_shows_card(state: &ImeState) -> bool {
+    state.prediction_loading
+        || (state.prediction && !state.candidates.is_empty())
+        || state
+            .cloud_start
+            .is_some_and(|start| state.candidates.len() > start)
+}
+
+fn state_shows_native(state: &ImeState, include_preedit: bool) -> bool {
+    !state.prediction
+        && ((include_preedit && !state.preedit.is_empty())
+            || state
+                .cloud_start
+                .map_or(!state.candidates.is_empty(), |start| {
+                    !state.candidates.is_empty() && start > 0
+                }))
+}
+
+/// Rule 14: post-commit inline corrections prefer appearing above the caret line
+/// on X11 when there is room.
+pub(crate) fn state_prefers_above_anchor(state: &ImeState) -> bool {
+    if !state.prediction {
+        return false;
+    }
+    let selected = state
+        .candidates
+        .get(state.highlighted_candidate_index)
+        .filter(|candidate| candidate.replace.as_deref().is_some_and(|r| !r.is_empty()));
+    let target = selected.or_else(|| state.candidates.first());
+    target.is_some_and(|candidate| candidate.replace.as_deref().is_some_and(|r| !r.is_empty()))
+}
+
+impl CardEntrance {
+    /// Start the 180 ms slide/fade entrance only when the AI card appears above
+    /// a visible native panel (Rule 11). Linux offers this crate no cross-desktop
+    /// reduced-motion preference.
+    pub(crate) fn update(
+        &mut self,
+        state: &ImeState,
+        visible: bool,
+        include_preedit: bool,
+        now: Instant,
+    ) {
+        let has_card = state_shows_card(state);
+        let has_native = state_shows_native(state, include_preedit);
+        if visible && has_card && has_native {
+            if !self.had_card || !self.was_visible {
+                self.started = Some(now);
+            }
+        } else {
+            self.started = None;
+        }
+        self.was_visible = visible && (has_card || has_native);
+        self.had_card = visible && has_card;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.was_visible = false;
+        self.had_card = false;
+        self.started = None;
+    }
+
+    pub(crate) fn sample(&mut self, scale: f32, now: Instant) -> Option<(f32, f32)> {
+        let started = self.started?;
+        match ai_card::entrance(now.saturating_duration_since(started), scale) {
+            Some(values) => Some(values),
+            None => {
+                self.started = None;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn expire_if_finished(&mut self, now: Instant) {
+        if !self.is_active_at(now) {
+            self.started = None;
+        }
+    }
+
+    pub(crate) fn is_active_at(&self, now: Instant) -> bool {
+        self.started.is_some_and(|started| {
+            ai_card::entrance(now.saturating_duration_since(started), 1.0).is_some()
+        })
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.is_active_at(Instant::now())
+    }
+}
+
+const X11_SHAPE_KIND_BOUNDING: u8 = 0;
+const X11_SHAPE_KIND_INPUT: u8 = 2;
+
+pub(crate) fn query_x11_shape_opcode<C: x11rb::connection::Connection>(conn: &C) -> Option<u8> {
+    conn.query_extension(b"SHAPE")
+        .ok()?
+        .reply()
+        .ok()
+        .filter(|reply| reply.present)
+        .map(|reply| reply.major_opcode)
+}
+
+fn encode_x11_shape_rectangles(
+    opcode: u8,
+    dest_kind: u8,
+    window: u32,
+    rects: &[PanelRect],
+) -> Vec<u8> {
+    // X11 SHAPE extension ShapeRectangles (minor opcode 1):
+    // 16-byte header (4 u32 words) + 8 bytes (2 u32 words) per xproto::Rectangle.
+    let count = rects.len().min((u16::MAX as usize - 4) / 2);
+    let length_words = (4 + count * 2) as u16;
+    let mut buf = Vec::with_capacity(length_words as usize * 4);
+    buf.push(opcode);
+    buf.push(1); // X_ShapeRectangles
+    buf.extend_from_slice(&length_words.to_ne_bytes());
+    buf.push(0); // ShapeSet
+    buf.push(dest_kind);
+    buf.push(0); // Unsorted
+    buf.push(0); // pad
+    buf.extend_from_slice(&window.to_ne_bytes());
+    buf.extend_from_slice(&0_i16.to_ne_bytes()); // x_offset
+    buf.extend_from_slice(&0_i16.to_ne_bytes()); // y_offset
+    for rect in rects.iter().take(count) {
+        let x = rect.x.floor().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let y = rect.y.floor().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let w = rect.width.ceil().clamp(0.0, u16::MAX as f32) as u16;
+        let h = rect.height.ceil().clamp(0.0, u16::MAX as f32) as u16;
+        buf.extend_from_slice(&x.to_ne_bytes());
+        buf.extend_from_slice(&y.to_ne_bytes());
+        buf.extend_from_slice(&w.to_ne_bytes());
+        buf.extend_from_slice(&h.to_ne_bytes());
+    }
+    buf
+}
+
+fn send_x11_shape_rectangles<C: x11rb::connection::RequestConnection>(
+    conn: &C,
+    opcode: u8,
+    dest_kind: u8,
+    window: u32,
+    rects: &[PanelRect],
+) {
+    let buf = encode_x11_shape_rectangles(opcode, dest_kind, window, rects);
+    let slices = [std::io::IoSlice::new(&buf)];
+    let _ = conn.send_request_without_reply(&slices, Vec::new());
+}
+
+pub(crate) fn apply_x11_panel_shape<C: x11rb::connection::RequestConnection>(
+    conn: &C,
+    shape_opcode: Option<u8>,
+    window: u32,
+    supports_alpha: bool,
+    box_rects: &[PanelRect],
+    full_size: (u32, u32),
+) {
+    let Some(opcode) = shape_opcode else {
+        return;
+    };
+    send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_INPUT, window, box_rects);
+    if !supports_alpha {
+        if !box_rects.is_empty() {
+            send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_BOUNDING, window, box_rects);
+        } else if full_size.0 > 0 && full_size.1 > 0 {
+            let full = [PanelRect {
+                x: 0.0,
+                y: 0.0,
+                width: full_size.0 as f32,
+                height: full_size.1 as f32,
+            }];
+            send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_BOUNDING, window, &full);
+        }
+    }
 }
 
 pub(crate) fn x11_shadow_supported(depth: u8, compositor_owner: u32) -> bool {
@@ -620,11 +1266,31 @@ pub(crate) fn x11_monitor_rect_for_point<C: x11rb::connection::Connection>(
     select_monitor_rect(&monitors, point, fallback)
 }
 
-pub(crate) fn x11_panel_position_for_caret(
+/// Maximum vertical body height that keeps an X11 panel on the larger side of
+/// the caret line inside `monitor` (including `screen_margin`) without clamping
+/// back over the caret.
+pub(crate) fn x11_available_panel_body_height(
+    caret_top: i32,
+    caret_bottom: i32,
+    monitor: MonitorRect,
+    caret_gap: i32,
+    shadow_inset: i32,
+    screen_margin: i32,
+) -> f32 {
+    let below_body =
+        (monitor.y + monitor.height - screen_margin) - caret_bottom - caret_gap - shadow_inset;
+    let above_body = caret_top - (monitor.y + screen_margin) - caret_gap - shadow_inset;
+    below_body.max(above_body).max(64) as f32
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn x11_panel_position_with_options(
     caret_origin: (i32, i32),
     caret_height: i32,
     size: (u32, u32),
     inset: i32,
+    native_offset_x: i32,
+    prefer_above: bool,
     monitor: MonitorRect,
     margin: i32,
     caret_gap: i32,
@@ -636,13 +1302,51 @@ pub(crate) fn x11_panel_position_for_caret(
     let max_y = (mon_bottom - size.1 as i32).max(min_y);
     let caret_top = caret_origin.1;
     let caret_bottom = caret_origin.1 + caret_height.max(0);
-    let mut y = caret_bottom + caret_gap - inset;
-    if y + size.1 as i32 > mon_bottom {
-        y = caret_top - caret_gap - size.1 as i32 + inset;
-    }
+    let below_y = caret_bottom + caret_gap - inset;
+    let above_y = caret_top - caret_gap - size.1 as i32 + inset;
+    let fits_below = below_y + size.1 as i32 <= mon_bottom;
+    let fits_above = above_y >= min_y;
+    let y = if prefer_above {
+        if fits_above {
+            above_y
+        } else if fits_below || (mon_bottom - caret_bottom) >= (caret_top - min_y) {
+            below_y
+        } else {
+            above_y
+        }
+    } else if fits_below {
+        below_y
+    } else if fits_above || (caret_top - min_y) > (mon_bottom - caret_bottom) {
+        above_y
+    } else {
+        below_y
+    };
     (
-        (caret_origin.0 - inset).clamp(min_x, max_x),
+        (caret_origin.0 - inset - native_offset_x).clamp(min_x, max_x),
         y.clamp(min_y, max_y),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn x11_panel_position_for_caret(
+    caret_origin: (i32, i32),
+    caret_height: i32,
+    size: (u32, u32),
+    inset: i32,
+    monitor: MonitorRect,
+    margin: i32,
+    caret_gap: i32,
+) -> (i32, i32) {
+    x11_panel_position_with_options(
+        caret_origin,
+        caret_height,
+        size,
+        inset,
+        0,
+        false,
+        monitor,
+        margin,
+        caret_gap,
     )
 }
 
@@ -748,7 +1452,13 @@ impl X11OverlayPanel {
                 .background_pixel(0)
                 .border_pixel(0)
                 .colormap(colormap)
-                .event_mask(EventMask::BUTTON_RELEASE | EventMask::STRUCTURE_NOTIFY),
+                .event_mask(
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW
+                        | EventMask::STRUCTURE_NOTIFY,
+                ),
         )
         .ok()?;
 
@@ -757,6 +1467,7 @@ impl X11OverlayPanel {
 
         let renderer =
             load_font().and_then(|source| PanelRenderer::new_x11(source, supports_alpha))?;
+        let shape_opcode = query_x11_shape_opcode(&conn);
 
         Some(Self {
             conn: std::sync::Arc::new(conn),
@@ -764,13 +1475,19 @@ impl X11OverlayPanel {
             panel_win,
             gc,
             depth,
+            supports_alpha,
+            shape_opcode,
             screen_width,
             screen_height,
             visible: false,
             last_window_size: (0, 0),
             last_inset: 0,
+            last_native_offset_x: 0,
+            last_prefer_above: false,
             last_centered: false,
             hit_areas: PanelHitAreas::default(),
+            pointer: PanelPointerState::default(),
+            card_entrance: CardEntrance::default(),
             renderer,
         })
     }
@@ -788,7 +1505,15 @@ impl X11OverlayPanel {
         )
     }
 
-    fn window_origin(&self, anchor: CursorAnchor, size: (u32, u32), inset: i32, centered: bool) -> (i32, i32) {
+    fn window_origin(
+        &self,
+        anchor: CursorAnchor,
+        size: (u32, u32),
+        inset: i32,
+        native_offset_x: i32,
+        prefer_above: bool,
+        centered: bool,
+    ) -> (i32, i32) {
         let monitor = self.monitor_for_anchor(anchor);
         let anchor_x = if centered {
             anchor.x - (size.0 as i32 - inset * 2) / 2
@@ -796,11 +1521,13 @@ impl X11OverlayPanel {
             anchor.x
         };
         let caret_height = effective_caret_height(anchor.height, self.renderer.scale);
-        x11_panel_position_for_caret(
+        x11_panel_position_with_options(
             (anchor_x, anchor.y),
             caret_height,
             size,
             inset,
+            if centered { 0 } else { native_offset_x },
+            prefer_above,
             monitor,
             self.renderer.screen_margin(),
             self.caret_gap(),
@@ -814,17 +1541,56 @@ impl X11OverlayPanel {
             return;
         }
         let monitor = self.monitor_for_anchor(anchor);
-        let (pixels, w, h, hit_areas) = self.renderer.render_themed(
+        let include_preedit = !theme.ui.effective_embedded_composition();
+        let caret_height = effective_caret_height(anchor.height, self.renderer.scale);
+        let shadow_inset = self.renderer.shadow_inset(&theme, theme.panel.shadow);
+        let available_body_height = x11_available_panel_body_height(
+            anchor.y,
+            anchor.y + caret_height,
+            monitor,
+            self.caret_gap(),
+            shadow_inset,
+            self.renderer.screen_margin(),
+        );
+        let now = Instant::now();
+        let entrance = if self.supports_alpha {
+            self.card_entrance.update(state, true, include_preedit, now);
+            self.card_entrance.sample(self.renderer.scale, now)
+        } else {
+            self.card_entrance.clear();
+            None
+        };
+        let rendered = self.renderer.render_panel_in_bounds(
             state,
             monitor.width as f32,
+            Some(available_body_height),
             &theme,
-            !theme.ui.effective_embedded_composition(),
+            include_preedit,
+            true,
+            false,
+            self.pointer,
+            entrance,
         );
+        let RenderedPanel {
+            pixels,
+            width: w,
+            height: h,
+            hit_areas,
+            box_rects,
+            shadow_inset: inset,
+            native_offset_x,
+        } = rendered;
+        if w == 0 || h == 0 {
+            self.hide();
+            return;
+        }
+        let prefer_above = state_prefers_above_anchor(state);
         self.hit_areas = hit_areas;
-        let inset = self.renderer.candidate_shadow_inset();
-        let (x, y) = self.window_origin(anchor, (w, h), inset, false);
+        let (x, y) = self.window_origin(anchor, (w, h), inset, native_offset_x, prefer_above, false);
         self.last_window_size = (w, h);
         self.last_inset = inset;
+        self.last_native_offset_x = native_offset_x;
+        self.last_prefer_above = prefer_above;
         self.last_centered = false;
         self.conn
             .configure_window(
@@ -832,6 +1598,14 @@ impl X11OverlayPanel {
                 &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
             )
             .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            &box_rects,
+            (w, h),
+        );
 
         if !self.visible {
             self.conn.map_window(self.panel_win).ok();
@@ -866,28 +1640,51 @@ impl X11OverlayPanel {
         self.show_hint_pixels(&pixels, w, h, anchor);
     }
 
-    pub fn reposition(&mut self, anchor: CursorAnchor) {
+    pub fn reposition(&mut self, anchor: CursorAnchor) -> bool {
         if !self.visible || self.last_window_size.0 == 0 || self.last_window_size.1 == 0 {
-            return;
+            return false;
         }
         let (x, y) = self.window_origin(
             anchor,
             self.last_window_size,
             self.last_inset,
+            self.last_native_offset_x,
+            self.last_prefer_above,
             self.last_centered,
         );
         self.conn
             .configure_window(self.panel_win, &ConfigureWindowAux::new().x(x).y(y))
             .ok();
         self.conn.flush().ok();
+        let new_hit = self
+            .conn
+            .query_pointer(self.panel_win)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|reply| {
+                reply.same_screen
+                    && reply.win_x >= 0
+                    && reply.win_y >= 0
+                    && (reply.win_x as u32) < self.last_window_size.0
+                    && (reply.win_y as u32) < self.last_window_size.1
+            })
+            .and_then(|reply| {
+                self.hit_areas
+                    .click_at(reply.win_x.into(), reply.win_y.into())
+            });
+        self.pointer.reposition(new_hit)
     }
 
     fn show_hint_pixels(&mut self, pixels: &[u8], w: u32, h: u32, anchor: CursorAnchor) {
         self.hit_areas = PanelHitAreas::default();
+        self.pointer.clear();
+        self.card_entrance.clear();
         let inset = self.renderer.hint_shadow_inset();
-        let (x, y) = self.window_origin(anchor, (w, h), inset, true);
+        let (x, y) = self.window_origin(anchor, (w, h), inset, 0, false, true);
         self.last_window_size = (w, h);
         self.last_inset = inset;
+        self.last_native_offset_x = 0;
+        self.last_prefer_above = false;
         self.last_centered = true;
         self.conn
             .configure_window(
@@ -895,6 +1692,14 @@ impl X11OverlayPanel {
                 &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
             )
             .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            &[],
+            (w, h),
+        );
 
         if !self.visible {
             self.conn.map_window(self.panel_win).ok();
@@ -920,6 +1725,8 @@ impl X11OverlayPanel {
 
     pub fn hide(&mut self) {
         self.hit_areas = PanelHitAreas::default();
+        self.pointer.clear();
+        self.card_entrance.clear();
         self.last_window_size = (0, 0);
         if self.visible {
             self.conn.unmap_window(self.panel_win).ok();
@@ -952,6 +1759,25 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                 while let Ok(event) = conn.wait_for_event() {
                     match event {
                         x11rb::protocol::Event::DestroyNotify(_) => break,
+                        x11rb::protocol::Event::MotionNotify(event) => {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::PointerMotion {
+                                x: event.event_x,
+                                y: event.event_y,
+                            });
+                        }
+                        x11rb::protocol::Event::LeaveNotify(_) => {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::PointerLeave);
+                        }
+                        x11rb::protocol::Event::ButtonPress(event) => {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::ButtonPress {
+                                button: event.detail,
+                                x: event.event_x,
+                                y: event.event_y,
+                            });
+                        }
                         x11rb::protocol::Event::ButtonRelease(event) => {
                             let Some(tx) = tx.upgrade() else { break };
                             let _ = tx.send(OverlayPanelMessage::Button {
@@ -973,8 +1799,11 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             CursorAnchor,
         )> = None;
         loop {
-            let msg = match mode_hint_until {
-                Some(deadline) => {
+            let animating = panel
+                .as_ref()
+                .is_some_and(|panel| panel.card_entrance.is_active());
+            let timeout = match (mode_hint_until, animating) {
+                (Some(deadline), true) => {
                     let now = Instant::now();
                     if now >= deadline {
                         if let Some(panel) = panel.as_mut() {
@@ -987,21 +1816,63 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         mode_hint_until = None;
                         continue;
                     }
-                    rx.recv_timeout(deadline.saturating_duration_since(now))
-                        .ok()
+                    Some(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(16)),
+                    )
                 }
+                (Some(deadline), false) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        if let Some(panel) = panel.as_mut() {
+                            if let Some((state, _, _, anchor)) = composition.as_ref() {
+                                panel.show(state, *anchor);
+                            } else {
+                                panel.hide();
+                            }
+                        }
+                        mode_hint_until = None;
+                        continue;
+                    }
+                    Some(deadline.saturating_duration_since(now))
+                }
+                (None, true) => Some(Duration::from_millis(16)),
+                (None, false) => None,
+            };
+            let msg = match timeout {
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(msg) => Some(msg),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if animating {
+                            if let (Some(panel), Some((state, _, slot, anchor))) =
+                                (panel.as_mut(), composition.as_ref())
+                            {
+                                let menu_display = slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_ref()
+                                    .map(|active| active.display());
+                                panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                },
                 None => rx.recv().ok(),
             };
             let Some(msg) = msg else {
-                if mode_hint_until.is_some() {
-                    continue;
-                }
                 break;
             };
             if let Some(panel) = panel.as_mut() {
                 if !matches!(
                     msg,
-                    OverlayPanelMessage::Button { .. } | OverlayPanelMessage::Move { .. }
+                    OverlayPanelMessage::Button { .. }
+                        | OverlayPanelMessage::ButtonPress { .. }
+                        | OverlayPanelMessage::PointerMotion { .. }
+                        | OverlayPanelMessage::PointerLeave
+                        | OverlayPanelMessage::Move { .. }
                 ) {
                     if let Some((_, _, slot, _)) = composition.as_ref() {
                         slot.lock()
@@ -1010,6 +1881,50 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                     }
                 }
                 match msg {
+                    OverlayPanelMessage::PointerMotion { x, y } => {
+                        let Some((state, _, slot, anchor)) = composition.as_ref() else {
+                            continue;
+                        };
+                        let hit = panel.hit_areas.click_at(x.into(), y.into());
+                        if panel.pointer.set_hover(hit) {
+                            let menu_display = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .map(|active| active.display());
+                            panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                        }
+                    }
+                    OverlayPanelMessage::PointerLeave => {
+                        let Some((state, _, slot, anchor)) = composition.as_ref() else {
+                            continue;
+                        };
+                        if panel.pointer.leave() {
+                            let menu_display = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .map(|active| active.display());
+                            panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                        }
+                    }
+                    OverlayPanelMessage::ButtonPress { button, x, y } => {
+                        if button != 1 {
+                            continue;
+                        }
+                        let Some((state, _, slot, anchor)) = composition.as_ref() else {
+                            continue;
+                        };
+                        let hit = panel.hit_areas.click_at(x.into(), y.into());
+                        if panel.pointer.press(hit) {
+                            let menu_display = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .map(|active| active.display());
+                            panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                        }
+                    }
                     OverlayPanelMessage::Button { button, x, y } => {
                         let Some((state, session, slot, anchor)) = composition.as_ref() else {
                             continue;
@@ -1019,6 +1934,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let hit = panel.hit_areas.click_at(x.into(), y.into());
                         if let Some(active) = menu.take() {
+                            panel.pointer.clear();
                             if let (1, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                                 (button, hit)
                             {
@@ -1028,11 +1944,17 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         } else if let (3, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                             (button, hit)
                         {
+                            panel.pointer.clear();
                             if let Some(active) = state.candidates.get(index).and_then(|word| {
                                 crate::engine::WordMenu::capture(session, index, &word.text)
                             }) {
                                 panel.show(&active.display(), *anchor);
                                 *menu = Some(active);
+                            }
+                        } else if button == 1 {
+                            let (_, changed) = panel.pointer.release(hit);
+                            if changed {
+                                panel.show(state, *anchor);
                             }
                         }
                     }
@@ -1043,6 +1965,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         anchor,
                     } => {
                         mode_hint_until = None;
+                        panel.pointer.clear();
                         panel.show(&state, anchor);
                         composition = Some((state, session, menu, anchor));
                     }
@@ -1050,7 +1973,16 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         if let Some((_, _, _, stored_anchor)) = composition.as_mut() {
                             *stored_anchor = anchor;
                         }
-                        panel.reposition(anchor);
+                        if panel.reposition(anchor) {
+                            if let Some((state, _, slot, _)) = composition.as_ref() {
+                                let menu_display = slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_ref()
+                                    .map(|active| active.display());
+                                panel.show(menu_display.as_ref().unwrap_or(state), anchor);
+                            }
+                        }
                     }
                     OverlayPanelMessage::ModeHint { ascii_mode, anchor } => {
                         composition = None;
@@ -1090,23 +2022,26 @@ impl PanelRenderer {
 
     fn with_scale(source: FontSource, scale: f32) -> Option<Self> {
         let library = Library::init().ok()?;
-        let face = library.new_face(&source.path, source.index).ok()?;
-        let mut faces = vec![face];
+        // Verify the base font source can be opened before accepting it.
+        library.new_face(&source.path, source.index).ok()?;
+        let mut symbol_faces = Vec::new();
         for fallback in load_symbol_fonts() {
             if let Ok(face) = library.new_face(&fallback.path, fallback.index) {
-                faces.push(face);
+                symbol_faces.push(face);
             }
         }
         Some(Self {
-            faces,
+            base_source: source,
+            symbol_faces,
             background: PanelBackground::default(),
-            theme_face: None,
+            weight_faces: RefCell::default(),
             glyph_cache: RefCell::default(),
             font_family: String::new(),
             font_file: None,
             font_index: 0,
+            theme_weight: FontWeight::Regular,
             failed_import_stamp: None,
-            _library: library,
+            library,
             scale: clamp_panel_scale(scale),
             theme_resolver: ThemeResolver::from_default_locations(),
             supports_alpha: true,
@@ -1126,7 +2061,16 @@ impl PanelRenderer {
             .ceil() as i32
     }
 
-    pub fn candidate_shadow_inset(&self) -> i32 {
+    pub(crate) fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub(crate) fn fallback_line_height(&self) -> i32 {
+        let font_size = self.theme_resolver.current().font.size;
+        ((font_size * 1.4).max(20.0) * self.scale).round().max(1.0) as i32
+    }
+
+    pub(crate) fn panel_shadow_inset(&self) -> i32 {
         let theme = self.theme_resolver.current();
         self.shadow_inset(&theme, theme.panel.shadow)
     }
@@ -1145,6 +2089,8 @@ impl PanelRenderer {
         resolved_panel_shadow(enabled && self.supports_alpha, &theme.panel.shadow_layers)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn render_wayland(
         &mut self,
         state: Option<&ImeState>,
@@ -1153,7 +2099,33 @@ impl PanelRenderer {
         screen_width: f32,
         text_hint: Option<&str>,
         theme: &keytao_theme::ResolvedImeTheme,
+        pointer: PanelPointerState,
     ) -> WaylandPanel {
+        self.render_wayland_with_entrance(
+            state,
+            ascii_mode,
+            scale,
+            screen_width,
+            text_hint,
+            theme,
+            pointer,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_wayland_with_entrance(
+        &mut self,
+        state: Option<&ImeState>,
+        ascii_mode: bool,
+        scale: f32,
+        screen_width: f32,
+        text_hint: Option<&str>,
+        theme: &keytao_theme::ResolvedImeTheme,
+        pointer: PanelPointerState,
+        card_entrance: Option<(f32, f32)>,
+    ) -> WaylandPanel {
+        let scale = crate::panel_scale::sanitize_scale(scale);
         if self.scale != scale {
             self.scale = scale;
             self.glyph_cache.get_mut().clear();
@@ -1162,23 +2134,45 @@ impl PanelRenderer {
         // offset protocol: compositors anchor surface (0, 0) directly to the
         // text-input cursor rectangle. Exterior shadow padding would shift the
         // visible panel 24 logical px away from the caret on every side.
-        let (pixels, width, height, mut hit_areas) = if let Some(text) = text_hint {
+        let (pixels, width, height, mut hit_areas, mut box_rects) = if let Some(text) = text_hint {
             let (pixels, width, height) = self.render_text_hint_with_shadow(text, theme, false);
-            (pixels, width, height, PanelHitAreas::default())
+            (pixels, width, height, PanelHitAreas::default(), Vec::new())
         } else if let Some(state) = state {
-            self.render_themed_with_shadow(
+            let rendered = self.render_panel(
                 state,
                 screen_width * scale,
                 theme,
                 !theme.ui.effective_embedded_composition(),
                 false,
+                true,
+                pointer,
+                card_entrance,
+            );
+            (
+                rendered.pixels,
+                rendered.width,
+                rendered.height,
+                rendered.hit_areas,
+                rendered.box_rects,
             )
         } else {
             let model = theme.mode_hint_model(ascii_mode);
             let (pixels, width, height) =
                 self.render_text_hint_with_shadow(&model.text, theme, false);
-            (pixels, width, height, PanelHitAreas::default())
+            (pixels, width, height, PanelHitAreas::default(), Vec::new())
         };
+        if width == 0 || height == 0 || pixels.is_empty() {
+            return WaylandPanel {
+                pixels: Vec::new(),
+                raster_width: 0,
+                width: 0,
+                height: 0,
+                logical_width: 0,
+                logical_height: 0,
+                hit_areas: PanelHitAreas::default(),
+                box_rects: Vec::new(),
+            };
+        }
         let logical_width = (width as f64 / scale as f64).ceil().max(1.0) as u32;
         let logical_height = (height as f64 / scale as f64).ceil().max(1.0) as u32;
         let buffer_width = crate::panel_scale::logical_to_physical(logical_width, scale);
@@ -1190,6 +2184,7 @@ impl PanelRenderer {
             .iter_mut()
             .chain(hit_areas.previous_page.iter_mut())
             .chain(hit_areas.next_page.iter_mut())
+            .chain(box_rects.iter_mut())
         {
             rect.x *= x_scale;
             rect.y *= y_scale;
@@ -1204,6 +2199,7 @@ impl PanelRenderer {
             logical_width,
             logical_height,
             hit_areas,
+            box_rects,
         }
     }
 
@@ -1215,14 +2211,45 @@ impl PanelRenderer {
     }
 
     /// Like `render`, plus where each candidate and paging button was drawn.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn render_with_hit_areas(
         &mut self,
         state: &ImeState,
         screen_width: f32,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
-        self.render_themed(state, screen_width, &self.theme_resolver.current(), true)
+        let rendered = self.render_panel_with_pointer(
+            state,
+            screen_width,
+            None,
+            PanelPointerState::default(),
+            None,
+        );
+        (rendered.pixels, rendered.width, rendered.height, rendered.hit_areas)
     }
 
+    pub fn render_panel_with_pointer(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        available_body_height: Option<f32>,
+        pointer: PanelPointerState,
+        card_entrance: Option<(f32, f32)>,
+    ) -> RenderedPanel {
+        let theme = self.theme_resolver.current();
+        self.render_panel_in_bounds(
+            state,
+            screen_width,
+            available_body_height,
+            &theme,
+            true,
+            true,
+            false,
+            pointer,
+            card_entrance,
+        )
+    }
+
+    #[cfg(test)]
     fn render_themed(
         &mut self,
         state: &ImeState,
@@ -1233,6 +2260,7 @@ impl PanelRenderer {
         self.render_themed_with_shadow(state, screen_width, theme, include_preedit, true)
     }
 
+    #[cfg(test)]
     fn render_themed_with_shadow(
         &mut self,
         state: &ImeState,
@@ -1241,68 +2269,231 @@ impl PanelRenderer {
         include_preedit: bool,
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
-        let theme = scaled_candidate_panel(theme);
-        self.update_theme_font(
-            theme.font.effective_family.as_deref(),
-            theme.font.effective_file.as_deref(),
-            theme.font.effective_index,
+        self.render_themed_with_pointer(
+            state,
+            screen_width,
+            theme,
+            include_preedit,
+            allow_shadow,
+            PanelPointerState::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn render_themed_with_pointer(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        theme: &keytao_theme::ResolvedImeTheme,
+        include_preedit: bool,
+        allow_shadow: bool,
+        pointer: PanelPointerState,
+    ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
+        let rendered = self.render_panel(
+            state,
+            screen_width,
+            theme,
+            include_preedit,
+            allow_shadow,
+            false,
+            pointer,
+            None,
         );
-        let mut input = state_to_panel_input(state);
-        if !include_preedit {
-            input.preedit.clear();
-        }
-        let model = theme.candidate_panel_model(
-            input,
-            &UiCapabilities {
-                supports_hover: false,
-                ..UiCapabilities::full_custom()
-            },
-        );
-        let font_size = self.s(theme.font.size);
-        let label_size = self.s(theme.font.label_size);
-        let comment_size = self.s(theme.font.comment_size);
-        let preedit_size = self.s(theme.font.preedit_size);
-        let panel_pad_left = self.s(theme.panel.padding_left);
-        let panel_pad_right = self.s(theme.panel.padding_right);
-        let panel_pad_top = self.s(theme.panel.padding_top);
-        let panel_pad_bottom = self.s(theme.panel.padding_bottom);
-        let panel_gap = self.s(theme.panel.gap);
-        let option_pad_x = self.s(theme.candidate.padding_x);
-        let option_pad_y = self.s(theme.candidate.padding_y);
-        let inline_gap = self.s(theme.candidate.inline_gap);
-        let below = theme.candidate.comment_position == CommentPosition::Below;
-        let align_stacked_row = below
-            && model.orientation == PanelOrientation::Horizontal
-            && model
-                .candidates
-                .iter()
-                .any(|candidate| candidate.comment.is_some());
-        let min_option_height = self.s(theme.candidate.min_height);
-        let single_line_height = font_size.max(label_size);
-        let single_line_height = if below {
-            single_line_height
-        } else {
-            single_line_height.max(comment_size)
+        (rendered.pixels, rendered.width, rendered.height, rendered.hit_areas)
+    }
+
+    fn scale_theme_for_ai_card(&self, theme: &ResolvedImeTheme) -> ResolvedImeTheme {
+        let mut scaled = theme.clone();
+        scaled.font.size = self.s(theme.font.size);
+        scaled.font.label_size = self.s(theme.font.label_size);
+        scaled.font.comment_size = self.s(theme.font.comment_size);
+        scaled.font.preedit_size = self.s(theme.font.preedit_size);
+        scaled.panel.corner_radius = self.s(theme.panel.corner_radius);
+        scaled.candidate.corner_radius = self.s(theme.candidate.corner_radius);
+        scaled.candidate.min_height = self.s(theme.candidate.min_height);
+        scaled.candidate.padding_x = self.s(theme.candidate.padding_x);
+        scaled.candidate.padding_y = self.s(theme.candidate.padding_y);
+        scaled.candidate.inline_gap = self.s(theme.candidate.inline_gap);
+        scaled
+    }
+
+    fn build_correction_runs(
+        &self,
+        replace: &str,
+        text: &str,
+        replace_tail: Option<&str>,
+        styles: ai_card::CorrectionStyles,
+    ) -> Vec<CorrectionRun> {
+        let clamp_muted_weight = |weight: FontWeight| {
+            if font_weight_css(weight) < 400 {
+                FontWeight::Regular
+            } else {
+                weight
+            }
         };
-        let single_option_height = min_option_height.max(single_line_height + option_pad_y * 2.0);
-        let ai_loading = state.prediction_loading;
-        let has_ai_results = state.prediction || state.cloud_start.is_some();
-        let show_ai_badge = ai_loading || has_ai_results;
-        let ai_phase = ai_loading.then(ai_sparkle::ai_sparkle_phase);
-        let ai_color = ai_sparkle::ai_accent_color(&theme);
-        if ai_loading && model.candidates.is_empty() && model.preedit.is_none() {
-            let pill_h_f = single_option_height + panel_pad_top + panel_pad_bottom;
-            let pill_w_f = pill_h_f.ceil().max(1.0) + self.s(8.0);
-            let Some(mut pm) = allocate_panel_pixmap(
-                pill_w_f,
-                pill_h_f,
-                screen_width,
-                MAX_PIXMAP_HEIGHT as f32,
-            ) else {
-                tracing::warn!("loading pill: failed to allocate pixmap {pill_w_f}x{pill_h_f}");
-                return (Vec::new(), 0, 0, PanelHitAreas::default());
-            };
-            let (pill_w, pill_h) = (pm.width(), pm.height());
+        let mut context_style = styles.context;
+        context_style.weight = clamp_muted_weight(context_style.weight);
+        context_style.opacity = ai_card::muted_span_opacity(context_style.opacity);
+        let mut wrong_style = styles.wrong;
+        wrong_style.weight = clamp_muted_weight(wrong_style.weight);
+        wrong_style.opacity = ai_card::muted_span_opacity(wrong_style.opacity);
+        let mut arrow_style = styles.arrow;
+        arrow_style.opacity = ai_card::muted_span_opacity(arrow_style.opacity);
+
+        let pieces = ai_card::correction_pieces(replace, text, replace_tail);
+        let mut runs = Vec::new();
+        for piece in pieces {
+            match piece {
+                ai_card::CorrectionPiece::Context(ctx) => {
+                    if !ctx.is_empty() {
+                        runs.push(CorrectionRun {
+                            text: ctx,
+                            style: context_style,
+                            strike: false,
+                            baseline_up: self.s(0.5),
+                            arrow_whole_word: None,
+                        });
+                    }
+                }
+                ai_card::CorrectionPiece::Change {
+                    wrong,
+                    fixed,
+                    whole_word,
+                } => {
+                    if !wrong.is_empty() {
+                        runs.push(CorrectionRun {
+                            text: wrong.clone(),
+                            style: wrong_style,
+                            strike: true,
+                            baseline_up: self.s(0.3),
+                            arrow_whole_word: None,
+                        });
+                    }
+                    if !wrong.is_empty() && !fixed.is_empty() {
+                        runs.push(CorrectionRun {
+                            text: String::new(),
+                            style: arrow_style,
+                            strike: false,
+                            baseline_up: self.s(0.8),
+                            arrow_whole_word: Some(whole_word),
+                        });
+                    }
+                    if !fixed.is_empty() {
+                        runs.push(CorrectionRun {
+                            text: fixed,
+                            style: styles.fixed,
+                            strike: false,
+                            baseline_up: 0.0,
+                            arrow_whole_word: None,
+                        });
+                    }
+                }
+            }
+        }
+        runs
+    }
+
+    fn correction_run_width(&self, run: &CorrectionRun) -> f32 {
+        if let Some(whole_word) = run.arrow_whole_word {
+            correction_arrow_slot_width(run.style.size, whole_word)
+        } else {
+            self.text_width_weighted(&run.text, run.style.size, run.style.weight)
+        }
+    }
+
+    fn measure_correction_runs(&self, runs: &[CorrectionRun]) -> f32 {
+        runs.iter().map(|run| self.correction_run_width(run)).sum()
+    }
+
+    fn wrap_correction_runs(
+        &self,
+        runs: Vec<CorrectionRun>,
+        max_width: f32,
+    ) -> Vec<Vec<CorrectionRun>> {
+        let max_width = max_width.max(1.0);
+        let mut lines: Vec<Vec<CorrectionRun>> = Vec::new();
+        let mut current_line: Vec<CorrectionRun> = Vec::new();
+        let mut line_w = 0.0_f32;
+
+        for run in runs {
+            if run.arrow_whole_word.is_some() {
+                let cw = self.correction_run_width(&run);
+                if line_w > 0.0 && line_w + cw > max_width {
+                    if !current_line.is_empty() {
+                        lines.push(std::mem::take(&mut current_line));
+                    }
+                    line_w = 0.0;
+                }
+                line_w += cw;
+                current_line.push(run);
+                continue;
+            }
+            let mut chunk = String::new();
+            for ch in run.text.chars() {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let cw = self.text_width_weighted(s, run.style.size, run.style.weight);
+                if line_w > 0.0 && line_w + cw > max_width {
+                    if !chunk.is_empty() {
+                        current_line.push(CorrectionRun {
+                            text: std::mem::take(&mut chunk),
+                            style: run.style,
+                            strike: run.strike,
+                            baseline_up: run.baseline_up,
+                            arrow_whole_word: None,
+                        });
+                    }
+                    if !current_line.is_empty() {
+                        lines.push(std::mem::take(&mut current_line));
+                    }
+                    line_w = 0.0;
+                }
+                chunk.push(ch);
+                line_w += cw;
+            }
+            if !chunk.is_empty() {
+                current_line.push(CorrectionRun {
+                    text: chunk,
+                    style: run.style,
+                    strike: run.strike,
+                    baseline_up: run.baseline_up,
+                    arrow_whole_word: None,
+                });
+            }
+        }
+        if !current_line.is_empty() {
+            lines.push(current_line);
+        }
+        if lines.is_empty() {
+            lines.push(Vec::new());
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_card_box(
+        &mut self,
+        parts: &ai_card::PanelParts,
+        max_width: f32,
+        theme: &ResolvedImeTheme,
+        hovered: Option<PanelClick>,
+        pressed: Option<PanelClick>,
+    ) -> Option<(Pixmap, f32, Vec<(usize, PanelRect)>)> {
+        let scaled_theme = self.scale_theme_for_ai_card(theme);
+        let card_theme = ai_card::card_theme(&scaled_theme, self.scale);
+        let card_font_size = card_theme.font.size;
+        let card_label_size = card_theme.font.label_size;
+        let card_pad_x = card_theme.candidate.padding_x;
+        let card_pad_y = card_theme.candidate.padding_y;
+        let card_min_height = card_theme.candidate.min_height;
+        let card_inline_gap = card_theme.candidate.inline_gap;
+        let card_icon = ai_card::card_icon_size(card_font_size, self.scale);
+        let ai_color = ai_card::ai_accent_color(theme);
+
+        if parts.loading_only {
+            let layout = ai_card::layout_loading_pill(card_icon, max_width, self.scale);
+            let mut pm =
+                allocate_panel_pixmap(layout.width, layout.height, max_width, MAX_PIXMAP_HEIGHT as f32)?;
             if !self.supports_alpha {
                 let color = theme.panel.background;
                 pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
@@ -1310,181 +2501,457 @@ impl PanelRenderer {
             self.background.draw(
                 &mut pm,
                 theme.panel.background_image.as_deref(),
-                pill_h as f32 * 0.5,
+                layout.radius,
                 theme.panel.background,
                 theme.panel.border_color,
                 self.s(theme.panel.border_width),
                 None,
                 theme.panel.material,
-                Finish::panel(&theme, self.s(1.0)),
+                Finish::panel(theme, self.s(1.0)),
             );
-            let icon_size = self.s(18.0).min(single_option_height * 0.72);
             ai_sparkle::draw_ai_sparkle(
                 &mut pm,
-                pill_w as f32 * 0.5,
-                pill_h as f32 * 0.5,
-                icon_size,
+                layout.icon.x + layout.icon.width * 0.5,
+                layout.icon.y + layout.icon.height * 0.5,
+                layout.icon.width,
                 ai_color,
-                ai_phase,
+                Some(ai_sparkle::ai_sparkle_phase()),
             );
-            let (pm, _) = with_panel_shadow(
-                pm,
-                pill_h as f32 * 0.5,
-                self.shadow(&theme, allow_shadow && theme.panel.shadow),
-                self.scale,
-            );
-            let (buffer_width, buffer_height) = (pm.width(), pm.height());
-            let mut out = pm.take();
-            for px in out.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            return (out, buffer_width, buffer_height, PanelHitAreas::default());
+            return Some((pm, layout.radius, Vec::new()));
         }
-        let ai_badge_slot = if show_ai_badge { self.s(24.0) } else { 0.0 };
-        let ai_divider_w = self.scale.max(1.0);
-        let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
-            panel_gap + ai_divider_w + panel_gap
-        } else {
-            0.0
-        };
-        let ai_horizontal_extra =
-            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
-                ai_badge_slot + ai_divider_slot
-            } else {
-                0.0
-            };
-        let ai_leading = show_ai_badge
-            && state.prediction
-            && model.orientation == PanelOrientation::Horizontal;
-        let nav_button = self.s(theme.navigation.button_size);
-        let nav_count = usize::from(model.navigation.can_go_previous)
-            + usize::from(model.navigation.can_go_next);
-        let has_preedit = model.preedit.is_some();
-        let vertical_ai_header =
-            show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
-        let nav_in_header =
-            model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
-        let preedit_padding = self.s(theme.panel.preedit_padding_x.unwrap_or(0.0));
-        let header_row_height = if has_preedit {
-            let line = preedit_size.max(self.s(theme.panel.preedit_min_height.unwrap_or(0.0)));
-            let base = if nav_in_header {
-                line.max(nav_button)
-            } else {
-                line
-            };
-            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
-                base.max(ai_badge_slot)
-            } else {
-                base
-            }
-        } else if vertical_ai_header {
-            ai_badge_slot
-        } else {
-            0.0
-        };
-        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit || vertical_ai_header {
-            header_row_height
-                + if has_body {
-                    self.s(theme.panel.preedit_gap)
-                } else {
-                    0.0
-                }
-        } else {
-            0.0
-        };
-        let (natural_widths, mut stacked): (Vec<_>, Vec<_>) = model
-            .candidates
+
+        let tab_font_size = self.s(9.0).max(card_label_size);
+        let tab_weight = card_theme.font.weight;
+        let (tab_l, tab_t, tab_r, tab_b) =
+            self.text_bounds_weighted("Tab", tab_font_size, tab_weight);
+        let tab_text_w = (tab_r - tab_l)
+            .max(self.text_width_weighted("Tab", tab_font_size, tab_weight));
+        let tab_text_h = (tab_b - tab_t).max((tab_font_size * 1.2).ceil());
+        let tab_w = tab_text_w.ceil() + self.s(10.0);
+        let tab_h = tab_text_h.ceil() + self.s(4.0);
+
+        let card_inner_max = (max_width.min(self.s(540.0)) - self.s(20.0)).max(1.0);
+        let corr_styles = ai_card::correction_styles(&card_theme.font, self.scale);
+        let line_advance = (card_font_size * 1.25).ceil();
+
+        let measures: Vec<CardOptionMeasure> = parts
+            .card
             .iter()
             .map(|candidate| {
-                let wrong_width = candidate
-                    .replace
-                    .as_deref()
-                    .filter(|text| !text.is_empty())
-                    .map_or(0.0, |wrong| {
-                        self.text_width(wrong, font_size) + inline_gap * 0.6
-                    });
-                let comment = candidate.comment.as_deref().filter(|_| below);
-                if comment.is_some() || align_stacked_row {
-                    let (_, label_top, label_right, label_bottom) =
-                        self.text_bounds(&candidate.label, label_size);
-                    let (word_left, word_top, word_right, word_bottom) =
-                        self.text_bounds(&candidate.text, font_size);
-                    let (comment_left, comment_top, comment_right, comment_bottom) = comment
-                        .map(|text| self.text_bounds(text, comment_size))
-                        .unwrap_or_default();
-                    let word_x = label_right + inline_gap - word_left.min(comment_left);
-                    let word_baseline = -label_top.min(word_top);
-                    let word_bottom = word_baseline + label_bottom.max(word_bottom);
-                    let comment_baseline = word_bottom + inline_gap * 0.5 - comment_top;
-                    let height = if comment.is_some() {
-                        comment_baseline + comment_bottom
-                    } else {
-                        word_bottom
+                let label_width = self.text_width_weighted(
+                    &candidate.label,
+                    card_label_size,
+                    card_theme.font.weight,
+                );
+                // Keep `card_inline_gap` even when an item has no number (e.g.
+                // 10th AI suggestion), matching macOS and Windows.
+                let label_slot = label_width + card_inline_gap;
+                if let Some(wrong) = candidate.replace.as_deref().filter(|s| !s.is_empty()) {
+                    let runs = self.build_correction_runs(
+                        wrong,
+                        &candidate.text,
+                        candidate.replace_tail.as_deref(),
+                        corr_styles,
+                    );
+                    let natural_runs_w = self.measure_correction_runs(&runs);
+                    let single_w = card_pad_x * 2.0 + label_slot + natural_runs_w;
+                    if single_w > card_inner_max {
+                        let text_budget = (card_inner_max - label_slot - card_pad_x * 2.0).max(1.0);
+                        let lines = self.wrap_correction_runs(runs, text_budget);
+                        let content_h = card_font_size
+                            + (lines.len().saturating_sub(1) as f32) * line_advance;
+                        return CardOptionMeasure {
+                            natural_width: card_inner_max,
+                            natural_height: card_min_height.max(content_h + card_pad_y * 2.0),
+                            label_width,
+                            correction_lines: Some(lines),
+                        };
+                    }
+                    let single_h = card_font_size.max(card_label_size);
+                    return CardOptionMeasure {
+                        natural_width: single_w,
+                        natural_height: card_min_height.max(single_h + card_pad_y * 2.0),
+                        label_width,
+                        correction_lines: Some(vec![runs]),
                     };
-                    let width = word_x
-                        + (wrong_width + word_right).max(comment_right)
-                        + option_pad_x * 2.0;
-                    return (
-                        width,
-                        Some(StackedCandidate {
-                            word_x,
-                            word_baseline,
-                            comment_baseline,
-                            height,
-                        }),
+                }
+                let text_w = self.text_width_weighted(
+                    &candidate.text,
+                    card_font_size,
+                    card_theme.font.weight,
+                );
+                let single_h = card_font_size.max(card_label_size);
+                CardOptionMeasure {
+                    natural_width: card_pad_x * 2.0 + label_slot + text_w,
+                    natural_height: card_min_height.max(single_h + card_pad_y * 2.0),
+                    label_width,
+                    correction_lines: None,
+                }
+            })
+            .collect();
+
+        let option_widths: Vec<f32> = measures.iter().map(|m| m.natural_width).collect();
+        let row_height = measures
+            .iter()
+            .map(|m| m.natural_height)
+            .fold(card_icon.max(tab_h), f32::max)
+            .ceil();
+
+        let card_layout = ai_card::layout_card(
+            &option_widths,
+            max_width,
+            card_icon,
+            (tab_w, tab_h),
+            row_height,
+            &card_theme,
+            self.scale,
+        );
+        let mut pm = allocate_panel_pixmap(
+            card_layout.width,
+            card_layout.height,
+            max_width,
+            MAX_PIXMAP_HEIGHT as f32,
+        )?;
+        if !self.supports_alpha {
+            let color = theme.panel.background;
+            pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
+        }
+        self.background.draw(
+            &mut pm,
+            theme.panel.background_image.as_deref(),
+            card_layout.radius,
+            theme.panel.background,
+            theme.panel.border_color,
+            self.s(theme.panel.border_width),
+            None,
+            theme.panel.material,
+            Finish::panel(theme, self.s(1.0)),
+        );
+
+        ai_sparkle::draw_ai_sparkle(
+            &mut pm,
+            card_layout.icon.x + card_layout.icon.width * 0.5,
+            card_layout.icon.y + card_layout.icon.height * 0.5,
+            card_layout.icon.width,
+            ai_color,
+            None,
+        );
+
+        let fg = theme.candidate.foreground;
+        if let Some(tab_rect) = card_layout.tab {
+            let tab_bg = with_opacity(fg, 0.08);
+            let tab_border = with_opacity(fg, 0.18);
+            draw_rounded_rect(
+                &mut pm,
+                tab_rect.x,
+                tab_rect.y,
+                tab_rect.width,
+                tab_rect.height,
+                self.s(5.0),
+                tab_bg,
+                tab_border,
+                self.s(0.5),
+            );
+            let text_x = tab_rect.x + (tab_rect.width - (tab_r - tab_l)) * 0.5 - tab_l;
+            let text_baseline = tab_rect.y + (tab_rect.height - (tab_b - tab_t)) * 0.5 - tab_t;
+            self.draw_text_weighted(
+                &mut pm,
+                "Tab",
+                text_x,
+                text_baseline,
+                bgra(ai_color),
+                tab_font_size,
+                tab_weight,
+            );
+        }
+
+        let divider_color = with_opacity(fg, 0.14);
+        draw_rounded_rect(
+            &mut pm,
+            card_layout.divider.x,
+            card_layout.divider.y,
+            card_layout.divider.width,
+            card_layout.divider.height,
+            0.0,
+            divider_color,
+            divider_color,
+            0.0,
+        );
+
+        let mut option_hits = Vec::with_capacity(parts.card.len());
+        let strike_color = ai_card::CORRECTION_STRIKE_COLOR;
+
+        for ((candidate, measure), rect) in parts
+            .card
+            .iter()
+            .zip(&measures)
+            .zip(&card_layout.options)
+        {
+            let opt_rect = PanelRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            };
+            option_hits.push((candidate.index, opt_rect));
+            let is_hovered = hovered == Some(PanelClick::Candidate(candidate.index));
+            let is_pressed = pressed == Some(PanelClick::Candidate(candidate.index));
+            let candidate_theme = &theme.candidate;
+            let background = if is_pressed {
+                candidate_theme.pressed_background
+            } else if candidate.selected {
+                candidate_theme.selected_background
+            } else if is_hovered {
+                candidate_theme.hover_background
+            } else {
+                candidate_theme.background
+            };
+            let border = if candidate.selected {
+                candidate_theme.selected_border_color
+            } else {
+                candidate_theme.border_color
+            };
+            let finish = if candidate.selected && !is_pressed {
+                Finish::selection(theme)
+            } else {
+                Finish::default()
+            };
+            draw_finished_rect(
+                &mut pm,
+                opt_rect.x,
+                opt_rect.y,
+                opt_rect.width,
+                opt_rect.height,
+                card_layout.option_radius,
+                background,
+                border,
+                self.s(candidate_theme.border_width),
+                finish,
+            );
+            if let Some(color) = candidate_theme
+                .selected_indicator_color
+                .filter(|color| candidate.selected && color.alpha > 0)
+            {
+                let indicator_width = self.s(3.0).min(card_pad_x / 3.0).min(opt_rect.width / 3.0);
+                let indicator_height = self.s(20.0).min(opt_rect.height * 0.55);
+                if indicator_width >= 1.0 && indicator_height >= 1.0 {
+                    draw_rounded_rect(
+                        &mut pm,
+                        opt_rect.x + indicator_width,
+                        opt_rect.y + (opt_rect.height - indicator_height) * 0.5,
+                        indicator_width,
+                        indicator_height,
+                        indicator_width * 0.5,
+                        color,
+                        color,
+                        0.0,
                     );
                 }
-                let width = option_pad_x * 2.0
-                    + self.text_width(&candidate.label, label_size)
-                    + inline_gap
-                    + wrong_width
-                    + self.text_width(&candidate.text, font_size)
-                    + candidate.comment.as_ref().map_or(0.0, |comment| {
-                        inline_gap + self.text_width(comment, comment_size)
-                    });
-                (width, None)
-            })
-            .unzip();
-        if align_stacked_row {
-            let row_baseline = stacked
-                .iter()
-                .flatten()
-                .map(|option| option.word_baseline)
-                .fold(0.0, f32::max);
-            for option in stacked.iter_mut().flatten() {
-                let offset = row_baseline - option.word_baseline;
-                option.word_baseline = row_baseline;
-                option.comment_baseline += offset;
-                option.height += offset;
+            }
+            let label_color = if candidate.selected {
+                candidate_theme.selected_label_color
+            } else {
+                candidate_theme.label_color
+            };
+            let text_color = if is_pressed {
+                candidate_theme.pressed_foreground
+            } else if candidate.selected {
+                candidate_theme.selected_foreground
+            } else {
+                candidate_theme.foreground
+            };
+            let label_x = opt_rect.x + card_pad_x;
+            let text_x = label_x + measure.label_width + card_inline_gap;
+            let right = opt_rect.x + opt_rect.width - card_pad_x;
+
+            if let Some(lines) = measure.correction_lines.as_ref() {
+                let first_baseline = self.top_line_baseline_weighted(
+                    opt_rect.y + card_pad_y,
+                    card_font_size,
+                    card_theme.font.weight,
+                );
+                if !candidate.label.is_empty() {
+                    self.draw_text_weighted(
+                        &mut pm,
+                        &candidate.label,
+                        label_x,
+                        first_baseline,
+                        bgra(label_color),
+                        card_label_size,
+                        card_theme.font.weight,
+                    );
+                }
+                for (line_idx, line) in lines.iter().enumerate() {
+                    let line_baseline = first_baseline + line_idx as f32 * line_advance;
+                    let mut draw_x = text_x;
+                    for run in line {
+                        let run_color = with_opacity(text_color, run.style.opacity);
+                        let run_baseline = line_baseline - run.baseline_up;
+                        let run_w = self.correction_run_width(run);
+                        if let Some(whole_word) = run.arrow_whole_word {
+                            let center_y = run_baseline - card_font_size * 0.34;
+                            draw_correction_arrow(
+                                &mut pm,
+                                draw_x,
+                                center_y,
+                                run.style.size,
+                                whole_word,
+                                run_color,
+                            );
+                        } else {
+                            self.draw_text_weighted(
+                                &mut pm,
+                                &run.text,
+                                draw_x,
+                                run_baseline,
+                                bgra(run_color),
+                                run.style.size,
+                                run.style.weight,
+                            );
+                            if run.strike {
+                                let strike_h = self.s(1.25).max(1.0);
+                                let strike_y = run_baseline - run.style.size * 0.34;
+                                draw_rounded_rect(
+                                    &mut pm,
+                                    draw_x,
+                                    strike_y,
+                                    run_w,
+                                    strike_h,
+                                    0.0,
+                                    strike_color,
+                                    strike_color,
+                                    0.0,
+                                );
+                            }
+                        }
+                        draw_x += run_w;
+                    }
+                }
+            } else {
+                let baseline = self.top_line_baseline_weighted(
+                    opt_rect.y + card_pad_y,
+                    card_font_size,
+                    card_theme.font.weight,
+                );
+                if !candidate.label.is_empty() {
+                    let label = if opt_rect.width < measure.natural_width {
+                        self.fit_line_weighted(
+                            &candidate.label,
+                            card_label_size,
+                            right - label_x,
+                            card_theme.font.weight,
+                        )
+                    } else {
+                        Cow::Borrowed(candidate.label.as_str())
+                    };
+                    self.draw_text_weighted(
+                        &mut pm,
+                        &label,
+                        label_x,
+                        baseline,
+                        bgra(label_color),
+                        card_label_size,
+                        card_theme.font.weight,
+                    );
+                }
+                let text = if opt_rect.width < measure.natural_width {
+                    self.fit_line_weighted(
+                        &candidate.text,
+                        card_font_size,
+                        right - text_x,
+                        card_theme.font.weight,
+                    )
+                } else {
+                    Cow::Borrowed(candidate.text.as_str())
+                };
+                self.draw_text_weighted(
+                    &mut pm,
+                    &text,
+                    text_x,
+                    baseline,
+                    bgra(text_color),
+                    card_font_size,
+                    card_theme.font.weight,
+                );
             }
         }
-        let option_heights = below.then(|| {
-            stacked
-                .iter()
-                .map(|option| {
-                    option.map_or(single_option_height, |option| {
-                        min_option_height.max(option.height + option_pad_y * 2.0)
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-        let option_height = option_heights
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .fold(single_option_height, f32::max);
-        let nav_width = if nav_count == 0 {
-            0.0
+
+        Some((pm, card_layout.radius, option_hits))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        theme: &keytao_theme::ResolvedImeTheme,
+        include_preedit: bool,
+        allow_shadow: bool,
+        align_left_when_wider: bool,
+        pointer: PanelPointerState,
+        card_entrance: Option<(f32, f32)>,
+    ) -> RenderedPanel {
+        self.render_panel_in_bounds(
+            state,
+            screen_width,
+            None,
+            theme,
+            include_preedit,
+            allow_shadow,
+            align_left_when_wider,
+            pointer,
+            card_entrance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel_in_bounds(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        available_body_height: Option<f32>,
+        theme: &keytao_theme::ResolvedImeTheme,
+        include_preedit: bool,
+        allow_shadow: bool,
+        align_left_when_wider: bool,
+        pointer: PanelPointerState,
+        card_entrance: Option<(f32, f32)>,
+    ) -> RenderedPanel {
+        let theme = scaled_candidate_panel(theme);
+        self.update_theme_font_with_weight(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+            theme.font.weight,
+        );
+        let mut input = state_to_panel_input(state);
+        let preedit_caret = if !include_preedit || input.preedit.is_empty() {
+            input.preedit.clear();
+            None
+        } else if theme.ui.hide_candidate_panel {
+            None
         } else {
-            nav_count as f32 * nav_button + nav_count.saturating_sub(1) as f32 * panel_gap
+            let (with_caret, caret_index) = preedit_with_caret(state);
+            input.preedit = with_caret;
+            Some(caret_index)
         };
-        let shadow_inset = if allow_shadow {
-            self.shadow_inset(&theme, theme.panel.shadow) as f32
-        } else {
-            0.0
-        };
+        let model = theme.candidate_panel_model(input, &UiCapabilities::full_custom());
+        let total_candidates = model.candidates.len();
+        let parts = ai_card::split_panel(
+            &model,
+            ai_card::AiFocus {
+                prediction: state.prediction,
+                cloud_start: state.cloud_start,
+                cloud_focused: state.cloud_focused,
+                loading: state.prediction_loading,
+            },
+        );
+        if !parts.shows_native && !parts.shows_card {
+            return RenderedPanel::empty();
+        }
+        let (hovered, pressed) = pointer.visual_pair();
+        let shadow = self.shadow(&theme, allow_shadow && theme.panel.shadow);
+        let shadow_inset = shadow.map_or(0.0, |s| self.s(s.margin).ceil());
         let screen_max_width = (screen_width
             - self.s(theme.panel.screen_margin).ceil() * 2.0
             - shadow_inset * 2.0)
@@ -1495,328 +2962,685 @@ impl PanelRenderer {
             .candidate_panel_max_width
             .unwrap_or(keytao_theme::DEFAULT_CANDIDATE_PANEL_MAX_WIDTH);
         let max_width = screen_max_width.min(self.s(width_limit).floor().max(1.0));
-        let row_width = (max_width - panel_pad_left - panel_pad_right).max(0.0);
-        let candidate_count = model.candidates.len();
-        let option_widths = if model.orientation == PanelOrientation::Horizontal {
-            let gaps = candidate_count.saturating_sub(1) + if nav_count > 0 { 2 } else { 0 };
-            let available =
-                (row_width - nav_width - ai_horizontal_extra - gaps as f32 * panel_gap).max(0.0);
-            if natural_widths.iter().sum::<f32>() <= available {
-                natural_widths.clone()
-            } else {
-                let selected = state
-                    .highlighted_candidate_index
-                    .min(candidate_count.saturating_sub(1));
-                let ellipsis_width = self.text_bounds(self.ellipsis(), font_size).2;
-                let minimum_widths: Vec<_> = model
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, candidate)| {
-                        let word_x = stacked[index].map_or_else(
-                            || self.text_width(&candidate.label, label_size) + inline_gap,
-                            |option| option.word_x,
-                        );
-                        let leading_width = if index.abs_diff(selected) <= 1 {
-                            candidate.text.chars().next().map_or(0.0, |ch| {
-                                self.layout_glyph(ch, font_size)
-                                    .map_or(font_size * 0.5, |glyph| glyph.advance)
-                            })
-                        } else {
-                            0.0
-                        };
-                        option_pad_x * 2.0 + word_x + leading_width + ellipsis_width
-                    })
-                    .collect();
-                fit_candidate_widths(&natural_widths, &minimum_widths, selected, available)
-            }
-        } else {
-            let mut widths: Vec<_> = natural_widths
-                .iter()
-                .map(|width| width.min(row_width))
-                .collect();
-            if theme.candidate.vertical_full_width {
-                let max_option_width = widths.iter().copied().fold(0.0, f32::max);
-                widths.fill(max_option_width);
-            }
-            widths
-        };
-        let visible_count = option_widths.iter().filter(|&&width| width > 0.0).count();
-        let last_visible = option_widths.iter().rposition(|&width| width > 0.0);
-        let preedit_width = model
-            .preedit
-            .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
-            .unwrap_or(0.0);
-        let header_width = if has_preedit {
-            let mut width = preedit_width;
-            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
-                width += panel_gap + ai_badge_slot;
-            }
-            if nav_in_header {
-                width += panel_gap + nav_width;
-            }
-            width
-        } else if vertical_ai_header {
-            ai_badge_slot
-        } else {
-            0.0
-        };
 
-        let (content_width, content_height) = if model.orientation == PanelOrientation::Vertical {
-            let max_option_width = option_widths.iter().copied().fold(0.0, f32::max);
-            let candidate_height = option_heights.as_deref().map_or_else(
-                || model.candidates.len() as f32 * option_height,
-                |heights| heights.iter().sum(),
-            ) + model.candidates.len().saturating_sub(1) as f32 * panel_gap;
-            (
-                max_option_width.max(if nav_in_header { 0.0 } else { nav_width }),
-                preedit_height
-                    + candidate_height
-                    + if !nav_in_header && nav_count > 0 {
-                        panel_gap + nav_button
-                    } else {
-                        0.0
-                    },
-            )
+        let card_box = if parts.shows_card {
+            self.render_card_box(&parts, max_width, &theme, hovered, pressed)
         } else {
-            let candidate_width = option_widths.iter().sum::<f32>()
-                + visible_count.saturating_sub(1) as f32 * panel_gap;
-            let nav_extra = if nav_count > 0 {
-                panel_gap * if visible_count == 0 { 1.0 } else { 2.0 } + nav_width
+            None
+        };
+        let card_reserved_height = card_box
+            .as_ref()
+            .map_or(0.0, |(pm, _, _)| pm.height() as f32 + self.s(4.0));
+
+        let native_box = if parts.shows_native {
+            let font_size = self.s(theme.font.size);
+            let label_size = self.s(theme.font.label_size);
+            let comment_size = self.s(theme.font.comment_size);
+            let preedit_size = self.s(theme.font.preedit_size);
+            let panel_pad_left = self.s(theme.panel.padding_left);
+            let panel_pad_right = self.s(theme.panel.padding_right);
+            let panel_pad_top = self.s(theme.panel.padding_top);
+            let panel_pad_bottom = self.s(theme.panel.padding_bottom);
+            let panel_gap = self.s(theme.panel.gap);
+            let option_pad_x = self.s(theme.candidate.padding_x);
+            let option_pad_y = self.s(theme.candidate.padding_y);
+            let inline_gap = self.s(theme.candidate.inline_gap);
+            let below = theme.candidate.comment_position == CommentPosition::Below;
+            let align_stacked_row = below
+                && model.orientation == PanelOrientation::Horizontal
+                && parts
+                    .native
+                    .iter()
+                    .any(|candidate| candidate.comment.is_some());
+            let min_option_height = self.s(theme.candidate.min_height);
+            let single_line_height = font_size.max(label_size);
+            let single_line_height = if below {
+                single_line_height
+            } else {
+                single_line_height.max(comment_size)
+            };
+            let single_option_height =
+                min_option_height.max(single_line_height + option_pad_y * 2.0);
+            let nav_count = usize::from(model.navigation.can_go_previous)
+                + usize::from(model.navigation.can_go_next);
+            let nav_button = if nav_count > 0 {
+                self.s(theme.navigation.button_size).max(font_size * 1.3)
+            } else {
+                self.s(theme.navigation.button_size)
+            };
+            let has_preedit = model.preedit.is_some();
+            let nav_in_header =
+                model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
+            let preedit_padding = self.s(theme.panel.preedit_padding_x.unwrap_or(0.0));
+            let (natural_widths, mut stacked): (Vec<_>, Vec<_>) = parts
+                .native
+                .iter()
+                .map(|candidate| {
+                    let wrong_width = candidate
+                        .replace
+                        .as_deref()
+                        .filter(|text| !text.is_empty())
+                        .map_or(0.0, |wrong| {
+                            self.text_width(wrong, font_size) + inline_gap * 0.6
+                        });
+                    let comment = candidate.comment.as_deref().filter(|_| below);
+                    // Keep the label gap even when the AI card has focus and hides
+                    // native numbers, matching macOS and Windows so words do not shift.
+                    let label_gap = inline_gap;
+                    if comment.is_some() || align_stacked_row {
+                        let (_, label_top, label_right, label_bottom) =
+                            if candidate.label.is_empty() {
+                                (0.0, 0.0, 0.0, 0.0)
+                            } else {
+                                self.text_bounds(&candidate.label, label_size)
+                            };
+                        let (word_left, word_top, word_right, word_bottom) =
+                            self.text_bounds(&candidate.text, font_size);
+                        let (comment_left, comment_top, comment_right, comment_bottom) = comment
+                            .map(|text| self.text_bounds(text, comment_size))
+                            .unwrap_or_default();
+                        let word_x = label_right + label_gap - word_left.min(comment_left);
+                        let word_baseline = -label_top.min(word_top);
+                        let word_bottom = word_baseline + label_bottom.max(word_bottom);
+                        let comment_baseline = word_bottom + inline_gap * 0.5 - comment_top;
+                        let height = if comment.is_some() {
+                            comment_baseline + comment_bottom
+                        } else {
+                            word_bottom
+                        };
+                        let width = word_x
+                            + (wrong_width + word_right).max(comment_right)
+                            + option_pad_x * 2.0;
+                        return (
+                            width,
+                            Some(StackedCandidate {
+                                word_x,
+                                word_baseline,
+                                comment_baseline,
+                                height,
+                            }),
+                        );
+                    }
+                    let label_w = if candidate.label.is_empty() {
+                        inline_gap
+                    } else {
+                        self.text_width(&candidate.label, label_size) + inline_gap
+                    };
+                    let width = option_pad_x * 2.0
+                        + label_w
+                        + wrong_width
+                        + self.text_width(&candidate.text, font_size)
+                        + candidate.comment.as_ref().map_or(0.0, |comment| {
+                            inline_gap + self.text_width(comment, comment_size)
+                        });
+                    (width, None)
+                })
+                .unzip();
+            if align_stacked_row {
+                let row_baseline = stacked
+                    .iter()
+                    .flatten()
+                    .map(|option| option.word_baseline)
+                    .fold(0.0, f32::max);
+                for option in stacked.iter_mut().flatten() {
+                    let offset = row_baseline - option.word_baseline;
+                    option.word_baseline = row_baseline;
+                    option.comment_baseline += offset;
+                    option.height += offset;
+                }
+            }
+            let option_heights = below.then(|| {
+                stacked
+                    .iter()
+                    .map(|option| {
+                        option.map_or(single_option_height, |option| {
+                            min_option_height.max(option.height + option_pad_y * 2.0)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let option_height = option_heights
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .fold(single_option_height, f32::max);
+            let nav_width = if nav_count == 0 {
+                0.0
+            } else {
+                nav_count as f32 * nav_button + nav_count.saturating_sub(1) as f32 * panel_gap
+            };
+            let row_width = (max_width - panel_pad_left - panel_pad_right).max(0.0);
+            let preedit_width = model
+                .preedit
+                .as_ref()
+                .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
+                .unwrap_or(0.0);
+            let candidate_count = parts.native.len();
+            let selected = parts
+                .native
+                .iter()
+                .position(|c| c.selected)
+                .unwrap_or(0)
+                .min(candidate_count.saturating_sub(1));
+            let header_row_height = if has_preedit {
+                let line =
+                    preedit_size.max(self.s(theme.panel.preedit_min_height.unwrap_or(0.0)));
+                if nav_in_header {
+                    line.max(nav_button)
+                } else {
+                    line
+                }
             } else {
                 0.0
             };
-            (
-                candidate_width + ai_horizontal_extra + nav_extra,
-                preedit_height + option_height,
-            )
-        };
-        let width_f = self
-            .s(theme.panel.min_width)
-            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
-        let height_f = (content_height + panel_pad_top + panel_pad_bottom)
-            .min(self.s(theme.panel.max_height));
+            let has_body = !parts.native.is_empty() || (!nav_in_header && nav_count > 0);
+            let preedit_height = if has_preedit {
+                header_row_height
+                    + if has_body {
+                        self.s(theme.panel.preedit_gap)
+                    } else {
+                        0.0
+                    }
+            } else {
+                0.0
+            };
+            let option_widths = if model.orientation == PanelOrientation::Horizontal {
+                let gaps = candidate_count.saturating_sub(1) + if nav_count > 0 { 2 } else { 0 };
+                let available = (row_width - nav_width - gaps as f32 * panel_gap).max(0.0);
+                if natural_widths.iter().sum::<f32>() <= available {
+                    natural_widths.clone()
+                } else {
+                    let ellipsis_width = self.text_bounds(self.ellipsis(), font_size).2;
+                    let minimum_widths: Vec<_> = parts
+                        .native
+                        .iter()
+                        .enumerate()
+                        .map(|(index, candidate)| {
+                            let word_x = stacked[index].map_or_else(
+                                || {
+                                    if candidate.label.is_empty() {
+                                        inline_gap
+                                    } else {
+                                        self.text_width(&candidate.label, label_size) + inline_gap
+                                    }
+                                },
+                                |option| option.word_x,
+                            );
+                            let leading_width = if index.abs_diff(selected) <= 1 {
+                                candidate.text.chars().next().map_or(0.0, |ch| {
+                                    self.layout_glyph(ch, font_size, self.theme_weight)
+                                        .map_or(font_size * 0.5, |glyph| glyph.advance)
+                                })
+                            } else {
+                                0.0
+                            };
+                            option_pad_x * 2.0 + word_x + leading_width + ellipsis_width
+                        })
+                        .collect();
+                    fit_candidate_widths(&natural_widths, &minimum_widths, selected, available)
+                }
+            } else {
+                let mut widths: Vec<_> = natural_widths
+                    .iter()
+                    .map(|width| width.min(row_width))
+                    .collect();
+                if theme.candidate.vertical_full_width {
+                    let max_option_width = widths.iter().copied().fold(0.0, f32::max);
+                    widths.fill(max_option_width);
+                }
+                widths
+            };
+            let visible_count = option_widths.iter().filter(|&&width| width > 0.0).count();
+            let last_visible = option_widths.iter().rposition(|&width| width > 0.0);
+            let header_width = if has_preedit {
+                if nav_in_header {
+                    preedit_width + panel_gap + nav_width
+                } else {
+                    preedit_width
+                }
+            } else {
+                0.0
+            };
 
-        let Some(mut pm) =
-            allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
-        else {
-            tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
-            return (Vec::new(), 0, 0, PanelHitAreas::default());
-        };
-        let (width, height) = (pm.width(), pm.height());
-        if !self.supports_alpha {
-            // A root-depth X11 visual treats premultiplied RGB as opaque.
-            let color = theme.panel.background;
-            pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
-        }
-        self.background.draw(
-            &mut pm,
-            theme.panel.background_image.as_deref(),
-            self.s(theme.panel.corner_radius),
-            theme.panel.background,
-            theme.panel.border_color,
-            self.s(theme.panel.border_width),
-            None,
-            theme.panel.material,
-            Finish::panel(&theme, self.s(1.0)),
-        );
-
-        let mut y = panel_pad_top;
-        if let Some(preedit) = model.preedit.as_ref() {
-            let preedit_top = y + (header_row_height - preedit_size) * 0.5;
-            let baseline = self.centered_line_baseline(y, header_row_height, preedit_size);
-            if theme.ui.hide_candidate_panel {
-                draw_rounded_rect(
-                    &mut pm,
-                    panel_pad_left + preedit_padding,
-                    preedit_top,
-                    self.text_width(preedit, preedit_size),
-                    preedit_size,
-                    0.0,
-                    theme.candidate.selected_background,
-                    theme.candidate.selected_background,
-                    0.0,
+            let (content_width, content_height) =
+                if model.orientation == PanelOrientation::Vertical {
+                    let max_option_width = option_widths.iter().copied().fold(0.0, f32::max);
+                    let candidate_height = option_heights.as_deref().map_or_else(
+                        || parts.native.len() as f32 * option_height,
+                        |heights| heights.iter().sum(),
+                    ) + parts.native.len().saturating_sub(1) as f32 * panel_gap;
+                    (
+                        max_option_width.max(if nav_in_header { 0.0 } else { nav_width }),
+                        preedit_height
+                            + candidate_height
+                            + if !nav_in_header && nav_count > 0 {
+                                panel_gap + nav_button
+                            } else {
+                                0.0
+                            },
+                    )
+                } else {
+                    let candidate_width = option_widths.iter().sum::<f32>()
+                        + visible_count.saturating_sub(1) as f32 * panel_gap;
+                    let nav_extra = if nav_count > 0 {
+                        panel_gap * if visible_count == 0 { 1.0 } else { 2.0 } + nav_width
+                    } else {
+                        0.0
+                    };
+                    (
+                        candidate_width + nav_extra,
+                        preedit_height
+                            + if has_body {
+                                option_height.max(if nav_count > 0 { nav_button } else { 0.0 })
+                            } else {
+                                0.0
+                            },
+                    )
+                };
+            let width_f = self
+                .s(theme.panel.min_width)
+                .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
+            let max_native_h = (self.s(theme.panel.max_height) - card_reserved_height)
+                .max(1.0)
+                .min(
+                    available_body_height
+                        .map_or(f32::INFINITY, |avail| (avail - card_reserved_height).max(1.0)),
                 );
+            let height_f = (content_height + panel_pad_top + panel_pad_bottom).min(max_native_h);
+
+            let Some(mut pm) =
+                allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
+            else {
+                tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
+                return RenderedPanel::empty();
+            };
+            let (width, height) = (pm.width(), pm.height());
+            if !self.supports_alpha {
+                let color = theme.panel.background;
+                pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
             }
-            self.draw_text(
+            self.background.draw(
                 &mut pm,
-                preedit,
-                panel_pad_left + preedit_padding,
-                baseline,
-                bgra(if theme.ui.hide_candidate_panel {
+                theme.panel.background_image.as_deref(),
+                self.s(theme.panel.corner_radius),
+                theme.panel.background,
+                theme.panel.border_color,
+                self.s(theme.panel.border_width),
+                None,
+                theme.panel.material,
+                Finish::panel(&theme, self.s(1.0)),
+            );
+
+            let mut y = panel_pad_top;
+            if let Some(preedit) = model.preedit.as_ref() {
+                let preedit_top = y + (header_row_height - preedit_size) * 0.5;
+                let baseline = (preedit_top + preedit_size - 0.5 * self.scale).round();
+                if theme.ui.hide_candidate_panel {
+                    draw_rounded_rect(
+                        &mut pm,
+                        panel_pad_left + preedit_padding,
+                        preedit_top,
+                        self.text_width(preedit, preedit_size),
+                        preedit_size,
+                        0.0,
+                        theme.candidate.selected_background,
+                        theme.candidate.selected_background,
+                        0.0,
+                    );
+                }
+                let preedit_color = if theme.ui.hide_candidate_panel {
                     theme.candidate.selected_foreground
                 } else {
                     theme.candidate.foreground
-                }),
-                preedit_size,
-            );
-            y += preedit_height;
-        } else if vertical_ai_header {
-            y += preedit_height;
+                };
+                self.draw_text_with_caret(
+                    &mut pm,
+                    preedit,
+                    panel_pad_left + preedit_padding,
+                    baseline,
+                    bgra(preedit_color),
+                    preedit_size,
+                    self.theme_weight,
+                    preedit_caret.map(|index| {
+                        (index, ai_card::effective_preedit_caret_color(preedit_color))
+                    }),
+                );
+                y += preedit_height;
+            }
+
+            let header_right_x = panel_pad_left
+                + content_width
+                    .max(header_width)
+                    .max(
+                        (self.s(theme.panel.min_width) - panel_pad_left - panel_pad_right)
+                            .max(0.0),
+                    )
+                    .min(row_width);
+            let mut native_areas = layout(&PanelGeometry {
+                vertical: model.orientation == PanelOrientation::Vertical,
+                pad_x: panel_pad_left,
+                top: y,
+                gap: panel_gap,
+                option_widths: &option_widths,
+                option_heights: option_heights.as_deref(),
+                option_height,
+                nav_button,
+                can_go_previous: model.navigation.can_go_previous,
+                can_go_next: model.navigation.can_go_next,
+                header_nav: nav_in_header
+                    .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
+            });
+
+            // Rule 8: when cloud_focused, dim ONLY native candidates and their
+            // separators to 0.65 while leaving preedit, arrows, and panel background at 1.0.
+            let mut dim_layer = (parts.native_opacity < 0.999)
+                .then(|| Pixmap::new(width, height))
+                .flatten();
+            let cand_target = dim_layer.as_mut().unwrap_or(&mut pm);
+            for (index, (candidate, rect)) in parts
+                .native
+                .iter()
+                .zip(native_areas.candidates.iter())
+                .enumerate()
+            {
+                if rect.width <= 0.0 {
+                    continue;
+                }
+                self.draw_candidate_option(
+                    cand_target,
+                    candidate,
+                    *rect,
+                    stacked[index],
+                    label_size,
+                    font_size,
+                    comment_size,
+                    &theme,
+                    align_stacked_row,
+                    rect.width < natural_widths[index],
+                    hovered == Some(PanelClick::Candidate(candidate.index)),
+                    pressed == Some(PanelClick::Candidate(candidate.index)),
+                );
+                if theme.candidate.separator_visible
+                    && last_visible.is_some_and(|last| index < last)
+                {
+                    let (sx, sy, sw, sh) = if model.orientation == PanelOrientation::Vertical {
+                        (
+                            rect.x,
+                            rect.y + rect.height + panel_gap * 0.5,
+                            rect.width,
+                            self.scale,
+                        )
+                    } else {
+                        (
+                            rect.x + rect.width + panel_gap * 0.5,
+                            rect.y,
+                            self.scale,
+                            rect.height,
+                        )
+                    };
+                    draw_rounded_rect(
+                        cand_target,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        0.0,
+                        theme.candidate.separator_color,
+                        theme.candidate.separator_color,
+                        0.0,
+                    );
+                }
+            }
+            if let Some(layer) = dim_layer {
+                let paint = PixmapPaint {
+                    opacity: parts.native_opacity,
+                    ..PixmapPaint::default()
+                };
+                pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+            }
+            for (rect, glyph, target) in [
+                (native_areas.previous_page, "‹", PanelClick::PreviousPage),
+                (native_areas.next_page, "›", PanelClick::NextPage),
+            ] {
+                if let Some(rect) = rect {
+                    self.draw_navigation_button(
+                        &mut pm,
+                        rect,
+                        glyph == "‹",
+                        font_size,
+                        &theme,
+                        hovered == Some(target) || pressed == Some(target),
+                    );
+                }
+            }
+            for rect in native_areas
+                .candidates
+                .iter_mut()
+                .chain(native_areas.previous_page.iter_mut())
+                .chain(native_areas.next_page.iter_mut())
+            {
+                rect.width = rect.width.min((width as f32 - rect.x).max(0.0));
+                rect.height = rect.height.min((height as f32 - rect.y).max(0.0));
+            }
+            Some((pm, self.s(theme.panel.corner_radius), native_areas))
+        } else {
+            None
+        };
+
+        let placement = ai_card::stack(
+            native_box
+                .as_ref()
+                .map(|(pm, _, _)| (pm.width() as f32, pm.height() as f32)),
+            card_box
+                .as_ref()
+                .map(|(pm, _, _)| (pm.width() as f32, pm.height() as f32)),
+            self.scale,
+            align_left_when_wider,
+        );
+        let content_w = placement.width.ceil().max(1.0) as u32;
+        let content_h = placement.height.ceil().max(1.0) as u32;
+        let inset = shadow.map_or(0, |s| (s.margin * self.scale).ceil() as u32);
+        let total_w = content_w
+            .saturating_add(inset.saturating_mul(2))
+            .min(MAX_PIXMAP_WIDTH);
+        let total_h = content_h
+            .saturating_add(inset.saturating_mul(2))
+            .min(MAX_PIXMAP_HEIGHT);
+        let Some(mut canvas) = Pixmap::new(total_w, total_h) else {
+            return RenderedPanel::empty();
+        };
+
+        // Without a compositor (24-bit X11), do not slide or alpha-fade the card
+        // inside a static XShape bounding box (which would expose a black strip).
+        let (card_slide_y, card_opacity) = if self.supports_alpha {
+            card_entrance.unwrap_or((0.0, 1.0))
+        } else {
+            (0.0, 1.0)
+        };
+        let inset_f = inset as f32;
+        let native_pos = native_box.as_ref().map(|(pm, radius, _)| {
+            (
+                inset_f + placement.native_x,
+                inset_f + placement.native_y,
+                pm.width() as f32,
+                pm.height() as f32,
+                *radius,
+            )
+        });
+        let card_pos = card_box.as_ref().map(|(pm, radius, _)| {
+            (
+                inset_f + placement.card_x,
+                inset_f + placement.card_y + card_slide_y,
+                pm.width() as f32,
+                pm.height() as f32,
+                *radius,
+            )
+        });
+
+        if let Some(shadow) = shadow {
+            if let Some(mut shadow_layer) = Pixmap::new(total_w, total_h) {
+                if let Some((pm, radius, _)) = native_box.as_ref() {
+                    if let Some((sb, _)) =
+                        shadow_backdrop(pm.width(), pm.height(), *radius, &shadow, self.scale)
+                    {
+                        shadow_layer.draw_pixmap(
+                            placement.native_x.round() as i32,
+                            placement.native_y.round() as i32,
+                            sb.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+                if let Some((pm, radius, _)) = card_box.as_ref() {
+                    if let Some((sb, _)) =
+                        shadow_backdrop(pm.width(), pm.height(), *radius, &shadow, self.scale)
+                    {
+                        let paint = PixmapPaint {
+                            opacity: card_opacity,
+                            ..PixmapPaint::default()
+                        };
+                        shadow_layer.draw_pixmap(
+                            placement.card_x.round() as i32,
+                            (placement.card_y + card_slide_y).round() as i32,
+                            sb.as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+                // Punch out each box interior so neither box's shadow tints the other's
+                // translucent background (matches macOS PanelShadowBackdropView).
+                let mut clear_paint = Paint::default();
+                clear_paint.blend_mode = BlendMode::Clear;
+                clear_paint.anti_alias = true;
+                for rect in [native_pos, card_pos].into_iter().flatten() {
+                    if let Some(path) =
+                        panel_rounded_rect_path(rect.0, rect.1, rect.2, rect.3, rect.4)
+                    {
+                        shadow_layer.fill_path(
+                            &path,
+                            &clear_paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+                canvas.draw_pixmap(
+                    0,
+                    0,
+                    shadow_layer.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
 
-        let header_right_x = panel_pad_left
-            + content_width
-                .max(header_width)
-                .max((self.s(theme.panel.min_width) - panel_pad_left - panel_pad_right).max(0.0))
-                .min(row_width);
-        let candidates_pad_x = if ai_leading {
-            panel_pad_left + ai_badge_slot + ai_divider_slot
-        } else {
-            panel_pad_left
-        };
-        let mut areas = layout(&PanelGeometry {
-            vertical: model.orientation == PanelOrientation::Vertical,
-            pad_x: candidates_pad_x,
-            top: y,
-            gap: panel_gap,
-            option_widths: &option_widths,
-            option_heights: option_heights.as_deref(),
-            option_height,
-            nav_button,
-            can_go_previous: model.navigation.can_go_previous,
-            can_go_next: model.navigation.can_go_next,
-            header_nav: nav_in_header
-                .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
-        });
-        if show_ai_badge && model.orientation == PanelOrientation::Horizontal && !ai_leading {
-            for rect in areas
-                .previous_page
-                .iter_mut()
-                .chain(areas.next_page.iter_mut())
-            {
-                rect.x += ai_horizontal_extra;
-            }
-        }
-        let draw_divider = |pm: &mut Pixmap, x: f32, cy: f32| {
-            let h = (option_height * 0.56).max(self.s(12.0));
-            let color = RgbaColor {
-                red: theme.candidate.foreground.red,
-                green: theme.candidate.foreground.green,
-                blue: theme.candidate.foreground.blue,
-                alpha: 38,
-            };
-            draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
-        };
-        if show_ai_badge {
-            let icon_size = self.s(18.0).min(option_height * 0.72);
-            if model.orientation == PanelOrientation::Vertical {
-                let cy = panel_pad_top + header_row_height * 0.5;
-                let cx = if vertical_ai_header {
-                    panel_pad_left + ai_badge_slot * 0.5
-                } else if nav_in_header {
-                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
-                } else {
-                    header_right_x - ai_badge_slot * 0.5
+        let mut box_rects = Vec::with_capacity(2);
+        let mut final_areas = PanelHitAreas {
+            candidates: vec![
+                PanelRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
                 };
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
-            } else if ai_leading {
-                let cy = y + option_height * 0.5;
-                ai_sparkle::draw_ai_sparkle(
-                    &mut pm,
-                    panel_pad_left + ai_badge_slot * 0.5,
-                    cy,
-                    icon_size,
-                    ai_color,
-                    ai_phase,
-                );
-                if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
-                }
-            } else {
-                let cy = y + option_height * 0.5;
-                let tail_x = last_visible
-                    .map(|idx| areas.candidates[idx].x + areas.candidates[idx].width)
-                    .unwrap_or(panel_pad_left);
-                if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, tail_x + panel_gap, cy);
-                }
-                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
-            }
-        }
-        for (index, (candidate, rect)) in model
-            .candidates
-            .iter()
-            .zip(areas.candidates.iter())
-            .enumerate()
-        {
-            if rect.width <= 0.0 {
-                continue;
-            }
-            self.draw_candidate_option(
-                &mut pm,
-                candidate,
-                *rect,
-                stacked[index],
-                label_size,
-                font_size,
-                comment_size,
-                &theme,
-                align_stacked_row,
-                rect.width < natural_widths[index],
+                total_candidates
+            ],
+            previous_page: None,
+            next_page: None,
+        };
+
+        if let Some((native_pm, _, native_areas)) = native_box {
+            let ox = inset_f + placement.native_x;
+            let oy = inset_f + placement.native_y;
+            canvas.draw_pixmap(
+                ox.round() as i32,
+                oy.round() as i32,
+                native_pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
             );
-            if theme.candidate.separator_visible && last_visible.is_some_and(|last| index < last) {
-                let (x, y, width, height) = if model.orientation == PanelOrientation::Vertical {
-                    (
-                        rect.x,
-                        rect.y + rect.height + panel_gap * 0.5,
-                        rect.width,
-                        self.scale,
-                    )
-                } else {
-                    (
-                        rect.x + rect.width + panel_gap * 0.5,
-                        rect.y,
-                        self.scale,
-                        rect.height,
-                    )
-                };
-                draw_rounded_rect(
-                    &mut pm,
-                    x,
-                    y,
-                    width,
-                    height,
-                    0.0,
-                    theme.candidate.separator_color,
-                    theme.candidate.separator_color,
-                    0.0,
-                );
+            box_rects.push(PanelRect {
+                x: ox,
+                y: oy,
+                width: native_pm.width() as f32,
+                height: native_pm.height() as f32,
+            });
+            for (candidate, mut rect) in parts.native.iter().zip(native_areas.candidates) {
+                if rect.width > 0.0 && candidate.index < final_areas.candidates.len() {
+                    rect.x += ox;
+                    rect.y += oy;
+                    final_areas.candidates[candidate.index] = rect;
+                }
             }
+            final_areas.previous_page = native_areas.previous_page.map(|mut r| {
+                r.x += ox;
+                r.y += oy;
+                r
+            });
+            final_areas.next_page = native_areas.next_page.map(|mut r| {
+                r.x += ox;
+                r.y += oy;
+                r
+            });
         }
-        for (rect, glyph) in [(areas.previous_page, "‹"), (areas.next_page, "›")] {
-            if let Some(rect) = rect {
-                self.draw_navigation_button(&mut pm, rect, glyph, font_size, &theme);
+
+        if let Some((card_pm, _, card_hits)) = card_box {
+            let ox = inset_f + placement.card_x;
+            let oy = inset_f + placement.card_y;
+            let paint = PixmapPaint {
+                opacity: card_opacity,
+                ..PixmapPaint::default()
+            };
+            canvas.draw_pixmap(
+                ox.round() as i32,
+                (oy + card_slide_y).round() as i32,
+                card_pm.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
+            );
+            box_rects.push(PanelRect {
+                x: ox,
+                y: oy,
+                width: card_pm.width() as f32,
+                height: card_pm.height() as f32,
+            });
+            for (cand_index, mut rect) in card_hits {
+                if rect.width > 0.0 && cand_index < final_areas.candidates.len() {
+                    rect.x += ox;
+                    rect.y += oy;
+                    final_areas.candidates[cand_index] = rect;
+                }
             }
-        }
-        let (pm, inset) = with_panel_shadow(
-            pm,
-            self.s(theme.panel.corner_radius),
-            self.shadow(&theme, allow_shadow && theme.panel.shadow),
-            self.scale,
-        );
-        let (buffer_width, buffer_height) = (pm.width(), pm.height());
-        for rect in areas
-            .candidates
-            .iter_mut()
-            .chain(areas.previous_page.iter_mut())
-            .chain(areas.next_page.iter_mut())
-        {
-            rect.width = rect.width.min((width as f32 - rect.x).max(0.0));
-            rect.height = rect.height.min((height as f32 - rect.y).max(0.0));
-            rect.x += inset;
-            rect.y += inset;
         }
 
         // Convert RGBA (tiny-skia) → BGRA (platform native)
-        let mut out = pm.take();
+        let mut out = canvas.take();
         for px in out.chunks_exact_mut(4) {
             px.swap(0, 2); // R↔B
         }
 
-        (out, buffer_width, buffer_height, areas)
+        RenderedPanel {
+            pixels: out,
+            width: total_w,
+            height: total_h,
+            hit_areas: final_areas,
+            box_rects,
+            shadow_inset: inset as i32,
+            native_offset_x: if parts.shows_native {
+                placement.native_x.round() as i32
+            } else {
+                0
+            },
+        }
     }
 
     pub fn render_mode_hint(&mut self, ascii_mode: bool) -> (Vec<u8>, u32, u32) {
@@ -1844,10 +3668,11 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32) {
-        self.update_theme_font(
+        self.update_theme_font_with_weight(
             theme.font.effective_family.as_deref(),
             theme.font.effective_file.as_deref(),
             theme.font.effective_index,
+            theme.font.weight,
         );
         let hint_size = self.s(theme.mode_hint.font_size);
         let padding = hint_size / 6.0;
@@ -1934,6 +3759,8 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         align_stacked_row: bool,
         constrained: bool,
+        hovered: bool,
+        pressed: bool,
     ) {
         let PanelRect {
             x,
@@ -1942,8 +3769,12 @@ impl PanelRenderer {
             height,
         } = rect;
         let candidate_theme = &theme.candidate;
-        let background = if candidate.selected {
+        let background = if pressed {
+            candidate_theme.pressed_background
+        } else if candidate.selected {
             candidate_theme.selected_background
+        } else if hovered {
+            candidate_theme.hover_background
         } else {
             candidate_theme.background
         };
@@ -1952,7 +3783,7 @@ impl PanelRenderer {
         } else {
             candidate_theme.border_color
         };
-        let finish = if candidate.selected {
+        let finish = if candidate.selected && !pressed {
             Finish::selection(theme)
         } else {
             Finish::default()
@@ -2005,19 +3836,27 @@ impl PanelRenderer {
                 top + stacked.comment_baseline,
             )
         } else {
-            let baseline = self.centered_line_baseline(y, height, font_size);
-            (
-                label_x + self.text_width(&candidate.label, label_size) + inline_gap,
-                baseline,
-                baseline,
-            )
+            let baseline = self.top_line_baseline_weighted(
+                y + self.s(candidate_theme.padding_y),
+                font_size,
+                self.theme_weight,
+            );
+            let label_w = if candidate.label.is_empty() {
+                0.0
+            } else {
+                self.text_width(&candidate.label, label_size)
+            };
+            let text_x = label_x + label_w + inline_gap;
+            (text_x, baseline, baseline)
         };
         let label_color = if candidate.selected {
             candidate_theme.selected_label_color
         } else {
             candidate_theme.label_color
         };
-        let text_color = if candidate.selected {
+        let text_color = if pressed {
+            candidate_theme.pressed_foreground
+        } else if candidate.selected {
             candidate_theme.selected_foreground
         } else {
             candidate_theme.foreground
@@ -2106,38 +3945,55 @@ impl PanelRenderer {
         &self,
         pm: &mut Pixmap,
         rect: PanelRect,
-        glyph: &str,
+        left: bool,
         font_size: f32,
         theme: &keytao_theme::ResolvedImeTheme,
+        hovered: bool,
     ) {
-        let (left, top, right, bottom) = self.text_bounds(glyph, font_size);
-        let x = rect.x + (rect.width - (right - left)) * 0.5 - left;
-        let baseline = (rect.y + (rect.height - (bottom - top)) * 0.5 - top).round();
-        self.draw_text(
+        if hovered {
+            draw_rounded_rect(
+                pm,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                self.s(theme.navigation.corner_radius),
+                theme.navigation.hover_background,
+                theme.navigation.hover_background,
+                0.0,
+            );
+        }
+        draw_nav_chevron(
             pm,
-            glyph,
-            x,
-            baseline,
-            bgra(theme.navigation.foreground),
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
             font_size,
+            left,
+            theme.navigation.foreground,
         );
     }
 
-    fn centered_line_baseline(&self, y: f32, height: f32, size: f32) -> f32 {
+    /// Pin single-line candidate/card baselines to `padding_y` from the top of
+    /// the option box, matching macOS `CandidateOptionView` and Windows.
+    fn top_line_baseline_weighted(&self, top_y: f32, size: f32, weight: FontWeight) -> f32 {
         for sample in ['中', '候', 'H'] {
-            if let Some(layout) = self.layout_glyph(sample, size) {
+            if let Some(layout) = self.layout_glyph(sample, size, weight) {
                 if layout.width > 0 && layout.rows > 0 {
-                    let top = -layout.top;
-                    let bottom = top + layout.rows as f32;
-                    return (y + (height - (bottom - top)) * 0.5 - top).round();
+                    return (top_y + layout.top + size * 0.095).round();
                 }
             }
         }
-        (y + height * 0.5 + size * 0.38).round()
+        (top_y + size * 0.96).round()
     }
 
     fn ellipsis(&self) -> &'static str {
-        if self.face_for_char('…').is_some() {
+        self.ellipsis_weighted(self.theme_weight)
+    }
+
+    fn ellipsis_weighted(&self, weight: FontWeight) -> &'static str {
+        if self.has_glyph_for_char('…', weight) {
             "…"
         } else {
             "..."
@@ -2145,21 +4001,31 @@ impl PanelRenderer {
     }
 
     fn fit_line<'a>(&self, text: &'a str, size: f32, width: f32) -> Cow<'a, str> {
+        self.fit_line_weighted(text, size, width, self.theme_weight)
+    }
+
+    fn fit_line_weighted<'a>(
+        &self,
+        text: &'a str,
+        size: f32,
+        width: f32,
+        weight: FontWeight,
+    ) -> Cow<'a, str> {
         if width <= 0.0 {
             return Cow::Borrowed("");
         }
-        let ellipsis = self.ellipsis();
-        let ellipsis_width = self.text_bounds(ellipsis, size).2;
+        let ellipsis = self.ellipsis_weighted(weight);
+        let ellipsis_width = self.text_bounds_weighted(ellipsis, size, weight).2;
         let mut pen = 0.0;
         let mut prefix = 0;
         for (index, ch) in text.char_indices() {
             if !is_zero_width_selector(ch) {
-                let (advance, right) =
-                    self.layout_glyph(ch, size)
-                        .map_or((size * 0.5, size * 0.5), |layout| {
-                            let right = layout.left + layout.width as f32;
-                            (layout.advance, right.max(layout.advance))
-                        });
+                let (advance, right) = self
+                    .layout_glyph(ch, size, weight)
+                    .map_or((size * 0.5, size * 0.5), |layout| {
+                        let right = layout.left + layout.width as f32;
+                        (layout.advance, right.max(layout.advance))
+                    });
                 if pen + right > width {
                     if ellipsis_width > width {
                         return Cow::Borrowed("");
@@ -2182,10 +4048,22 @@ impl PanelRenderer {
         value * self.scale
     }
 
+    #[cfg(test)]
     fn update_theme_font(&mut self, family: Option<&str>, file: Option<&str>, index: u32) {
+        self.update_theme_font_with_weight(family, file, index, self.theme_weight);
+    }
+
+    fn update_theme_font_with_weight(
+        &mut self,
+        family: Option<&str>,
+        file: Option<&str>,
+        index: u32,
+        weight: FontWeight,
+    ) {
         let family = family.unwrap_or("").trim();
         let file = file.map(str::trim).filter(|path| !path.is_empty());
         let index = if file.is_some() { index } else { 0 };
+        self.theme_weight = weight;
         if self.font_family == family
             && self.font_file.as_deref() == file
             && self.font_index == index
@@ -2198,30 +4076,122 @@ impl PanelRenderer {
                 return;
             }
         }
-        self.theme_face = None;
+        self.weight_faces.borrow_mut().clear();
         self.failed_import_stamp = None;
-        self.theme_face = if let Some(path) = file {
-            // Stamp first: a file replaced during the load must count as changed.
-            let stamp = imported_font_stamp(path);
-            let face = load_imported_face(&self._library, path, index);
-            if face.is_none() {
-                self.failed_import_stamp = Some(stamp);
-            }
-            face
-        } else if family.is_empty() {
-            None
-        } else {
-            fc_match(&fontconfig_pattern(family, Some("zh")))
-                .and_then(|(path, index)| self._library.new_face(path, index.unwrap_or(0)).ok())
-        };
         self.font_family = family.to_owned();
         self.font_file = file.map(str::to_owned);
         self.font_index = index;
         self.glyph_cache.get_mut().clear();
+        if let Some(path) = file {
+            // Stamp first: a file replaced during the load must count as changed.
+            let stamp = imported_font_stamp(path);
+            let loaded = load_imported_face_for_weight(
+                &self.library,
+                path,
+                (!family.is_empty()).then_some(family),
+                index,
+                weight,
+            );
+            if loaded.is_none() {
+                self.failed_import_stamp = Some(stamp);
+            } else {
+                let default_face = self.load_default_face_for_weight(weight);
+                self.weight_faces.borrow_mut().insert(
+                    font_weight_css(weight),
+                    WeightFaces {
+                        theme_face: loaded,
+                        default_face,
+                    },
+                );
+            }
+        }
     }
 
-    fn layout_glyph(&self, ch: char, size: f32) -> Option<RefMut<'_, GlyphLayout>> {
-        let key = (ch, size.to_bits());
+    fn load_default_face_for_weight(&self, weight: FontWeight) -> Option<LoadedFace> {
+        if self.base_source.allow_weight_lookup {
+            if let Some((source, fc_weight)) = load_font_with_weight(weight) {
+                if let Some(loaded) = load_face_for_weight(
+                    &self.library,
+                    &source.path,
+                    source.index,
+                    weight,
+                    fc_weight,
+                ) {
+                    return Some(loaded);
+                }
+            }
+        } else if font_weight_css(weight) >= 600 {
+            if let Some(source) = load_bold_fallback_source(&self.base_source.path) {
+                if let Some(loaded) = load_face_for_weight(
+                    &self.library,
+                    &source.path,
+                    source.index,
+                    weight,
+                    None,
+                ) {
+                    return Some(loaded);
+                }
+            }
+        }
+        load_face_for_weight(
+            &self.library,
+            &self.base_source.path,
+            self.base_source.index,
+            weight,
+            None,
+        )
+    }
+
+    fn load_theme_face_for_weight(&self, weight: FontWeight) -> Option<LoadedFace> {
+        if let Some(path) = self.font_file.as_deref() {
+            if self.failed_import_stamp.is_some() {
+                return None;
+            }
+            return load_imported_face_for_weight(
+                &self.library,
+                path,
+                (!self.font_family.is_empty()).then_some(self.font_family.as_str()),
+                self.font_index,
+                weight,
+            );
+        }
+        if self.font_family.is_empty() {
+            return None;
+        }
+        let pattern = fontconfig_pattern(&self.font_family, Some("zh-cn"), Some(weight));
+        let (path, index, fc_weight) = fc_match(&pattern)?;
+        load_face_for_weight(
+            &self.library,
+            &path,
+            index.unwrap_or(0),
+            weight,
+            fc_weight,
+        )
+    }
+
+    fn ensure_weight_faces(&self, weight: FontWeight) {
+        let key = font_weight_css(weight);
+        if self.weight_faces.borrow().contains_key(&key) {
+            return;
+        }
+        let theme_face = self.load_theme_face_for_weight(weight);
+        let default_face = self.load_default_face_for_weight(weight);
+        self.weight_faces.borrow_mut().insert(
+            key,
+            WeightFaces {
+                theme_face,
+                default_face,
+            },
+        );
+    }
+
+    fn layout_glyph(
+        &self,
+        ch: char,
+        size: f32,
+        weight: FontWeight,
+    ) -> Option<RefMut<'_, GlyphLayout>> {
+        let key = (ch, size.to_bits(), font_weight_css(weight));
         let mut cache = self.glyph_cache.borrow_mut();
         if cache.len() == MAX_CACHED_GLYPHS && !cache.contains_key(&key) {
             cache.clear();
@@ -2229,30 +4199,74 @@ impl PanelRenderer {
         RefMut::filter_map(cache, |cache| {
             cache
                 .entry(key)
-                .or_insert_with(|| self.rasterize_glyph(ch, size))
+                .or_insert_with(|| self.rasterize_glyph(ch, size, weight))
                 .as_mut()
         })
         .ok()
     }
 
-    fn rasterize_glyph(&self, ch: char, size: f32) -> Option<GlyphLayout> {
-        let face = self.face_for_char(ch)?;
-        if let Some(layout) = Self::rasterize_from_face(face, ch, size) {
-            return Some(layout);
+    fn rasterize_glyph(&self, ch: char, size: f32, weight: FontWeight) -> Option<GlyphLayout> {
+        self.ensure_weight_faces(weight);
+        let faces = self.weight_faces.borrow();
+        let entry = faces.get(&font_weight_css(weight))?;
+        let prefer_color = is_default_emoji_presentation(ch);
+
+        let try_loaded = |loaded: &LoadedFace| -> Option<GlyphLayout> {
+            if loaded.face.get_char_index(ch as usize).unwrap_or_default() != 0 {
+                Self::rasterize_from_face(&loaded.face, ch, size, loaded.embolden_strength)
+            } else {
+                None
+            }
+        };
+        let try_symbol = |face: &Face| -> Option<GlyphLayout> {
+            if face.get_char_index(ch as usize).unwrap_or_default() != 0 {
+                Self::rasterize_from_face(face, ch, size, 0.0)
+            } else {
+                None
+            }
+        };
+
+        if prefer_color {
+            if let Some(theme) = entry.theme_face.as_ref().filter(|f| f.face.has_color()) {
+                if let Some(layout) = try_loaded(theme) {
+                    return Some(layout);
+                }
+            }
+            if let Some(default) = entry.default_face.as_ref().filter(|f| f.face.has_color()) {
+                if let Some(layout) = try_loaded(default) {
+                    return Some(layout);
+                }
+            }
+            for face in self.symbol_faces.iter().filter(|f| f.has_color()) {
+                if let Some(layout) = try_symbol(face) {
+                    return Some(layout);
+                }
+            }
         }
-        if self
-            .theme_face
-            .as_ref()
-            .is_some_and(|theme| std::ptr::eq(face, theme))
-        {
-            if let Some(fallback) = self.fallback_face_for_char(ch) {
-                return Self::rasterize_from_face(fallback, ch, size);
+        if let Some(theme) = entry.theme_face.as_ref() {
+            if let Some(layout) = try_loaded(theme) {
+                return Some(layout);
+            }
+        }
+        if let Some(default) = entry.default_face.as_ref() {
+            if let Some(layout) = try_loaded(default) {
+                return Some(layout);
+            }
+        }
+        for face in &self.symbol_faces {
+            if let Some(layout) = try_symbol(face) {
+                return Some(layout);
             }
         }
         None
     }
 
-    fn rasterize_from_face(face: &Face, ch: char, size: f32) -> Option<GlyphLayout> {
+    fn rasterize_from_face(
+        face: &Face,
+        ch: char,
+        size: f32,
+        embolden_strength: f32,
+    ) -> Option<GlyphLayout> {
         if !size.is_finite() || size <= 0.0 {
             return None;
         }
@@ -2261,15 +4275,22 @@ impl PanelRenderer {
         let load_flags = if color_face {
             LoadFlag::RENDER | LoadFlag::COLOR
         } else {
-            LoadFlag::TARGET_NORMAL
+            // Avoid per-glyph hinting so narrow Latin letters (e.g. 'i' in "nihk")
+            // keep smooth proportional advances instead of rounding letter by letter.
+            LoadFlag::NO_HINTING
         };
-        if face.set_pixel_sizes(0, size.ceil() as u32).is_err() {
+        let char_size = (size * 64.0).round().max(64.0) as ffi::FT_F26Dot6;
+        let sized = unsafe {
+            ffi::FT_Set_Char_Size(face.raw() as *const _ as ffi::FT_Face, 0, char_size, 0, 72) == 0
+        };
+        if !sized && face.set_pixel_sizes(0, size.ceil() as u32).is_err() {
             let _ = face.select_size(0);
         }
         face.load_char(ch as usize, load_flags).ok()?;
+        let mut embolden_advance_px = 0.0_f32;
         if !color_face {
             let glyph = face.glyph();
-            let raw_advance = glyph.advance().x as f32 / 64.0;
+            let raw_advance = glyph.linear_hori_advance() as f32 / 65536.0;
             let metrics = glyph.metrics();
             let outline_w = metrics.width as f32 / 64.0;
             let outline_h = metrics.height as f32 / 64.0;
@@ -2292,8 +4313,27 @@ impl PanelRenderer {
                 return None;
             }
             let slot = glyph.raw() as *const _ as ffi::FT_GlyphSlot;
+            let strength = if embolden_strength > 0.0
+                && embolden_strength < 0.99
+                && ch.is_ascii_digit()
+            {
+                (embolden_strength * 1.65).min(1.60)
+            } else {
+                embolden_strength
+            };
             unsafe {
-                ffi::FT_GlyphSlot_Embolden(slot);
+                if strength > 0.0 {
+                    if (*slot).format == ffi::FT_GLYPH_FORMAT_OUTLINE {
+                        let xstr_px = ((size / 26.0) * strength).clamp(0.2, 3.0);
+                        let ystr_px = ((size / 42.0) * strength).clamp(0.15, 2.0);
+                        let xstr = (xstr_px * 64.0).round() as ffi::FT_Pos;
+                        let ystr = (ystr_px * 64.0).round() as ffi::FT_Pos;
+                        ffi::FT_Outline_EmboldenXY(&mut (*slot).outline, xstr, ystr);
+                        embolden_advance_px = xstr_px;
+                    } else {
+                        ffi::FT_GlyphSlot_Embolden(slot);
+                    }
+                }
                 if ffi::FT_Render_Glyph(slot, ffi::FT_RENDER_MODE_NORMAL) != 0 {
                     return None;
                 }
@@ -2338,7 +4378,13 @@ impl PanelRenderer {
         let advance = if visible && color {
             width as f32 + size * 0.1
         } else {
-            (glyph.advance().x as f32 / 64.0).max(size * 0.35)
+            let linear = glyph.linear_hori_advance() as f32 / 65536.0;
+            let base = if linear.is_finite() && linear > 0.0 {
+                linear
+            } else {
+                glyph.advance().x as f32 / 64.0
+            };
+            (base + embolden_advance_px).max(0.0)
         };
         if !left.is_finite()
             || !top.is_finite()
@@ -2371,20 +4417,79 @@ impl PanelRenderer {
         &self,
         pm: &mut Pixmap,
         text: &str,
-        mut x: f32,
+        x: f32,
         baseline: f32,
         color: [u8; 4],
         size: f32,
     ) {
-        for ch in text.chars().filter(|ch| !is_zero_width_selector(*ch)) {
-            let Some(layout) = self.layout_glyph(ch, size) else {
+        self.draw_text_weighted(pm, text, x, baseline, color, size, self.theme_weight);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_weighted(
+        &self,
+        pm: &mut Pixmap,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        color: [u8; 4],
+        size: f32,
+        weight: FontWeight,
+    ) {
+        self.draw_text_with_caret(pm, text, x, baseline, color, size, weight, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_caret(
+        &self,
+        pm: &mut Pixmap,
+        text: &str,
+        mut x: f32,
+        baseline: f32,
+        color: [u8; 4],
+        size: f32,
+        weight: FontWeight,
+        caret: Option<(usize, RgbaColor)>,
+    ) {
+        for (char_index, ch) in text.chars().enumerate() {
+            if is_zero_width_selector(ch) {
+                continue;
+            }
+            if ch == '\u{200A}' {
+                x += (size * 0.12).max(1.0);
+                continue;
+            }
+            if let Some((caret_index, caret_color)) = caret {
+                if caret_index == char_index {
+                    let advance = self
+                        .layout_glyph(ch, size, weight)
+                        .map_or(size * 0.5, |layout| layout.advance);
+                    let (bar_x, bar_top, bar_w, bar_h) =
+                        ai_card::preedit_caret_rect(x, advance, baseline, size);
+                    draw_rounded_rect(
+                        pm,
+                        bar_x,
+                        bar_top,
+                        bar_w,
+                        bar_h,
+                        0.0,
+                        caret_color,
+                        caret_color,
+                        0.0,
+                    );
+                    x += advance;
+                    continue;
+                }
+            }
+            let draw_color = color;
+            let Some(layout) = self.layout_glyph(ch, size, weight) else {
                 x += size * 0.5;
                 continue;
             };
             let pitch = layout.pitch.unsigned_abs() as usize;
             let buffer = &layout.bitmap;
-            let gx = (x + layout.left) as i32;
-            let gy = (baseline - layout.top) as i32;
+            let gx = (x + layout.left).round() as i32;
+            let gy = (baseline - layout.top).round() as i32;
 
             for row in 0..layout.rows {
                 let scaled_row = (row as f32 / layout.scale).floor() as usize;
@@ -2415,7 +4520,7 @@ impl PanelRenderer {
                                 continue;
                             }
                             let alpha = buffer[offset];
-                            (color[2], color[1], color[0], alpha)
+                            (draw_color[2], draw_color[1], draw_color[0], alpha)
                         }
                     };
                     if alpha == 0 {
@@ -2435,7 +4540,7 @@ impl PanelRenderer {
                             g,
                             b,
                             alpha,
-                            color[3] as f32 / 255.0,
+                            draw_color[3] as f32 / 255.0,
                         );
                     } else {
                         blend_pixel(
@@ -2445,7 +4550,7 @@ impl PanelRenderer {
                             r,
                             g,
                             b,
-                            alpha as f32 / 255.0 * color[3] as f32 / 255.0,
+                            alpha as f32 / 255.0 * draw_color[3] as f32 / 255.0,
                         );
                     }
                 }
@@ -2455,23 +4560,44 @@ impl PanelRenderer {
     }
 
     fn text_width(&self, text: &str, size: f32) -> f32 {
+        self.text_width_weighted(text, size, self.theme_weight)
+    }
+
+    fn text_width_weighted(&self, text: &str, size: f32, weight: FontWeight) -> f32 {
         text.chars()
             .filter(|ch| !is_zero_width_selector(*ch))
             .map(|ch| {
-                self.layout_glyph(ch, size)
-                    .map_or(size * 0.5, |layout| layout.advance)
+                if ch == '\u{200A}' {
+                    (size * 0.12).max(1.0)
+                } else {
+                    self.layout_glyph(ch, size, weight)
+                        .map_or(size * 0.5, |layout| layout.advance)
+                }
             })
             .sum()
     }
 
     fn text_bounds(&self, text: &str, size: f32) -> (f32, f32, f32, f32) {
+        self.text_bounds_weighted(text, size, self.theme_weight)
+    }
+
+    fn text_bounds_weighted(
+        &self,
+        text: &str,
+        size: f32,
+        weight: FontWeight,
+    ) -> (f32, f32, f32, f32) {
         let mut x: f32 = 0.0;
         let mut left: f32 = 0.0;
         let mut right: f32 = 0.0;
         let mut top = f32::INFINITY;
         let mut bottom = f32::NEG_INFINITY;
         for ch in text.chars().filter(|ch| !is_zero_width_selector(*ch)) {
-            let Some(layout) = self.layout_glyph(ch, size) else {
+            if ch == '\u{200A}' {
+                x += (size * 0.12).max(1.0);
+                continue;
+            }
+            let Some(layout) = self.layout_glyph(ch, size, weight) else {
                 x += size * 0.5;
                 continue;
             };
@@ -2492,39 +4618,56 @@ impl PanelRenderer {
         (left, top, right.max(x), bottom)
     }
 
-    fn face_for_char(&self, ch: char) -> Option<&Face> {
-        let prefer_color = is_default_emoji_presentation(ch);
-        if prefer_color {
-            if let Some(face) = self
-                .theme_face
-                .iter()
-                .chain(self.faces.iter())
-                .find(|face| face.has_color() && face.get_char_index(ch as usize).unwrap_or_default() != 0)
-            {
-                return Some(face);
-            }
-        }
-        self.theme_face
+    fn has_glyph_for_char(&self, ch: char, weight: FontWeight) -> bool {
+        self.ensure_weight_faces(weight);
+        let faces = self.weight_faces.borrow();
+        let entry = faces.get(&font_weight_css(weight));
+        entry.is_some_and(|e| {
+            e.theme_face
+                .as_ref()
+                .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+                || e.default_face
+                    .as_ref()
+                    .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+        }) || self
+            .symbol_faces
             .iter()
-            .chain(self.faces.iter())
-            .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
+            .any(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
     }
 
-    fn fallback_face_for_char(&self, ch: char) -> Option<&Face> {
-        let prefer_color = is_default_emoji_presentation(ch);
-        if prefer_color {
-            if let Some(face) = self
-                .faces
-                .iter()
-                .find(|face| face.has_color() && face.get_char_index(ch as usize).unwrap_or_default() != 0)
-            {
-                return Some(face);
-            }
-        }
-        self.faces
-            .iter()
-            .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    #[cfg(test)]
+    fn has_theme_face(&self) -> bool {
+        self.weight_faces
+            .borrow()
+            .get(&font_weight_css(self.theme_weight))
+            .is_some_and(|entry| entry.theme_face.is_some())
     }
+
+    #[cfg(test)]
+    fn glyph_uses_theme_face(&self, ch: char) -> bool {
+        self.ensure_weight_faces(self.theme_weight);
+        self.weight_faces
+            .borrow()
+            .get(&font_weight_css(self.theme_weight))
+            .and_then(|entry| entry.theme_face.as_ref())
+            .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    }
+}
+
+/// `ImeState::cursor` counts Unicode scalar values.
+fn preedit_with_caret(state: &ImeState) -> (String, usize) {
+    if state.preedit.is_empty() {
+        return (String::new(), 0);
+    }
+    let caret = state.cursor.min(state.preedit.chars().count());
+    let mut text = state.preedit.clone();
+    let byte = state
+        .preedit
+        .char_indices()
+        .nth(caret)
+        .map_or(text.len(), |(index, _)| index);
+    text.insert(byte, '|');
+    (text, caret)
 }
 
 fn is_zero_width_selector(ch: char) -> bool {
@@ -2586,11 +4729,25 @@ fn is_default_emoji_presentation(ch: char) -> bool {
 }
 
 pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
+    state_to_panel_input_with_tab_comment(state, false)
+}
+
+pub(crate) fn state_to_desktop_panel_input(state: &ImeState) -> CandidatePanelInput {
+    state_to_panel_input_with_tab_comment(state, true)
+}
+
+fn state_to_panel_input_with_tab_comment(
+    state: &ImeState,
+    include_tab_comment: bool,
+) -> CandidatePanelInput {
     let cloud_start = if state.prediction {
         Some(0)
     } else {
         state.cloud_start
     };
+    let tab_index = (include_tab_comment && !state.prediction_loading)
+        .then_some(cloud_start)
+        .flatten();
     CandidatePanelInput {
         preedit: state.preedit.clone(),
         candidates: state
@@ -2598,16 +4755,10 @@ pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
             .iter()
             .enumerate()
             .map(|(index, candidate)| {
-                let is_cloud = cloud_start.is_some_and(|start| index >= start);
-                let comment = candidate.comment.clone().or_else(|| {
-                    if !is_cloud {
-                        None
-                    } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                        Some("Tab".into())
-                    } else {
-                        None
-                    }
-                });
+                let comment = candidate
+                    .comment
+                    .clone()
+                    .or_else(|| (Some(index) == tab_index).then(|| "Tab".into()));
                 ThemeCandidate {
                     text: candidate.text.clone(),
                     comment,
@@ -2626,6 +4777,33 @@ pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
 
 fn bgra(color: RgbaColor) -> [u8; 4] {
     [color.blue, color.green, color.red, color.alpha]
+}
+
+fn with_opacity(color: RgbaColor, opacity: f32) -> RgbaColor {
+    RgbaColor {
+        alpha: ((color.alpha as f32) * opacity.clamp(0.0, 1.0)).round() as u8,
+        ..color
+    }
+}
+
+fn panel_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
+    let k = r * 0.5523;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
 }
 
 fn with_panel_shadow(
@@ -2711,8 +4889,10 @@ fn lerp(bg: u8, fg: u8, a: f32) -> u8 {
 #[cfg(test)]
 mod x11_shadow_tests {
     use super::{
-        effective_caret_height, select_monitor_rect, x11_panel_position,
-        x11_panel_position_for_caret, x11_shadow_supported, MonitorRect,
+        effective_caret_height, encode_x11_shape_rectangles, select_monitor_rect,
+        state_prefers_above_anchor, x11_panel_position, x11_panel_position_for_caret,
+        x11_panel_position_with_options, x11_shadow_supported, CardEntrance, MonitorRect,
+        PanelRect, X11_SHAPE_KIND_INPUT,
     };
 
     #[test]
@@ -2830,6 +5010,255 @@ mod x11_shadow_tests {
         assert_eq!(effective_caret_height(32, 2.0), 32);
         assert_eq!(effective_caret_height(0, 1.0), 20);
         assert_eq!(effective_caret_height(-4, 2.0), 40);
+    }
+
+    #[test]
+    fn native_offset_keeps_native_left_edge_at_caret_and_clamps_to_monitor() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Card wider than native by 80px -> native_offset_x = 80, inset = 24.
+        let origin = x11_panel_position_with_options(
+            (400, 300),
+            20,
+            (360, 180),
+            24,
+            80,
+            false,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(origin.0 + 24 + 80, 400);
+
+        // Near left screen edge, clamp window inside monitor margin.
+        let left_clamped = x11_panel_position_with_options(
+            (40, 300),
+            20,
+            (360, 180),
+            24,
+            80,
+            false,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(left_clamped.0, 8);
+
+        // Near right screen edge, clamp full window inside monitor margin.
+        let right_clamped = x11_panel_position_with_options(
+            (1890, 300),
+            20,
+            (360, 180),
+            24,
+            80,
+            false,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(right_clamped.0 + 360 + 8, 1920);
+    }
+
+    #[test]
+    fn xshape_rectangles_packet_matches_x11_shape_wire_format() {
+        let rects = [
+            PanelRect {
+                x: 24.0,
+                y: 80.0,
+                width: 200.0,
+                height: 44.0,
+            },
+            PanelRect {
+                x: 24.0,
+                y: 24.0,
+                width: 300.0,
+                height: 52.0,
+            },
+        ];
+        let packet = encode_x11_shape_rectangles(129, X11_SHAPE_KIND_INPUT, 0x1234_5678, &rects);
+        assert_eq!(packet.len(), (4 + 2 * 2) * 4);
+        assert_eq!(packet[0], 129);
+        assert_eq!(packet[1], 1); // X_ShapeRectangles
+        assert_eq!(u16::from_ne_bytes([packet[2], packet[3]]), 8);
+        assert_eq!(packet[4], 0); // ShapeSet
+        assert_eq!(packet[5], X11_SHAPE_KIND_INPUT);
+        assert_eq!(
+            u32::from_ne_bytes([packet[8], packet[9], packet[10], packet[11]]),
+            0x1234_5678
+        );
+        assert_eq!(i16::from_ne_bytes([packet[16], packet[17]]), 24);
+        assert_eq!(i16::from_ne_bytes([packet[18], packet[19]]), 80);
+        assert_eq!(u16::from_ne_bytes([packet[20], packet[21]]), 200);
+        assert_eq!(u16::from_ne_bytes([packet[22], packet[23]]), 44);
+    }
+
+    #[test]
+    fn correction_prefers_above_caret_when_room_exists_and_flips_below_at_top_edge() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut correction = keytao_core::ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        assert!(state_prefers_above_anchor(&correction));
+
+        let mut plain = keytao_core::ImeState::empty();
+        plain.prediction = true;
+        plain.candidates = vec![keytao_core::Candidate {
+            text: "明天见".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert!(!state_prefers_above_anchor(&plain));
+
+        // Plenty of room above caret at y = 300: placed above caret line.
+        let above = x11_panel_position_with_options(
+            (400, 300),
+            24,
+            (248, 108),
+            24,
+            0,
+            true,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(above.1 + 108 - 24, 300 - 4);
+
+        // Caret near top edge (y = 20): no room above, flips below caret line.
+        let below = x11_panel_position_with_options(
+            (400, 20),
+            24,
+            (248, 108),
+            24,
+            0,
+            true,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(below.1 + 24, 20 + 24 + 4);
+    }
+
+    #[test]
+    fn card_entrance_runs_180ms_only_when_card_appears_above_native_and_stops_at_rest() {
+        let t0 = std::time::Instant::now();
+        let mut entrance = CardEntrance::default();
+
+        // Card alone (post-commit suggestions) does not animate.
+        let mut suggestions = keytao_core::ImeState::empty();
+        suggestions.prediction = true;
+        suggestions.candidates = vec![keytao_core::Candidate {
+            text: "明天见".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        entrance.update(&suggestions, true, true, t0);
+        assert!(!entrance.is_active());
+        assert_eq!(entrance.sample(2.0, t0), None);
+
+        // Card alone with Wayland embedded preedit (include_preedit=false) does not animate.
+        let mut embedded_card_only = keytao_core::ImeState::empty();
+        embedded_card_only.preedit = "nihk".into();
+        embedded_card_only.cloud_start = Some(0);
+        embedded_card_only.candidates = vec![keytao_core::Candidate {
+            text: "你好世界".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        entrance.clear();
+        entrance.update(&embedded_card_only, true, false, t0);
+        assert!(!entrance.is_active());
+
+        // Native panel appears, then AI card arrives above it -> starts 180 ms animation.
+        let mut native_only = keytao_core::ImeState::empty();
+        native_only.preedit = "nihk".into();
+        native_only.candidates = vec![keytao_core::Candidate {
+            text: "你好".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        entrance.clear();
+        entrance.update(&native_only, true, true, t0);
+        assert!(!entrance.is_active());
+
+        let mut with_card = native_only.clone();
+        with_card.cloud_start = Some(1);
+        with_card.candidates.push(keytao_core::Candidate {
+            text: "你好世界".into(),
+            ..keytao_core::Candidate::default()
+        });
+        entrance.update(&with_card, true, true, t0);
+        assert!(entrance.is_active());
+        let start = entrance.sample(2.0, t0).expect("initial frame");
+        assert!(start.0 > 0.0 && start.1 < 0.05);
+        let mid = entrance
+            .sample(2.0, t0 + std::time::Duration::from_millis(90))
+            .expect("mid frame");
+        assert!(mid.0 < start.0 && mid.1 > start.1 && mid.1 < 1.0);
+
+        // At 180 ms, sample returns None and deactivates so event loops sleep at rest.
+        assert_eq!(
+            entrance.sample(2.0, t0 + std::time::Duration::from_millis(180)),
+            None
+        );
+        assert!(!entrance.is_active());
+    }
+
+    #[test]
+    fn card_entrance_expires_after_180ms_even_without_sample() {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(250))
+            .unwrap();
+        let mut entrance = CardEntrance::default();
+        let mut state = keytao_core::ImeState::empty();
+        state.preedit = "nihk".into();
+        state.cloud_start = Some(1);
+        state.candidates = vec![
+            keytao_core::Candidate {
+                text: "你好".into(),
+                ..keytao_core::Candidate::default()
+            },
+            keytao_core::Candidate {
+                text: "你好世界".into(),
+                ..keytao_core::Candidate::default()
+            },
+        ];
+        entrance.update(&state, true, true, past);
+        // Even if SHM slots stayed busy and sample() was never called, is_active()
+        // must become false after 180 ms so the event loop never spins at 60 Hz.
+        assert!(!entrance.is_active());
+    }
+
+    #[test]
+    fn pointer_reposition_updates_hover_and_clears_stale_press() {
+        use super::{PanelClick, PanelPointerState};
+        let mut pointer = PanelPointerState::default();
+        assert!(pointer.press(Some(PanelClick::Candidate(0))));
+        assert_eq!(pointer.hovered, Some(PanelClick::Candidate(0)));
+        assert_eq!(pointer.pressed, Some(PanelClick::Candidate(0)));
+
+        // Moving to the same hit keeps the press intact (no spurious redraw).
+        assert!(!pointer.reposition(Some(PanelClick::Candidate(0))));
+        assert_eq!(pointer.pressed, Some(PanelClick::Candidate(0)));
+
+        // Moving the panel so a different item sits under the resting pointer
+        // updates hover and clears the stale press.
+        assert!(pointer.reposition(Some(PanelClick::Candidate(1))));
+        assert_eq!(pointer.hovered, Some(PanelClick::Candidate(1)));
+        assert_eq!(pointer.pressed, None);
+
+        // Moving the panel completely away clears hover too.
+        assert!(pointer.reposition(None));
+        assert_eq!(pointer.hovered, None);
+        assert_eq!(pointer.pressed, None);
     }
 }
 
@@ -3048,7 +5477,7 @@ mod tests {
         };
 
         assert!(
-            renderer.face_for_char('🚫').is_some(),
+            renderer.has_glyph_for_char('🚫', FontWeight::Regular),
             "emoji hint has no fallback font"
         );
     }
@@ -3223,9 +5652,12 @@ mod tests {
                 let (word_top, word_bottom) = y_span(theme.candidate.selected_foreground, rect);
                 let word_top_gap = word_top - rect.y;
                 let word_bottom_gap = (rect.y + rect.height - 1.0) - word_bottom;
+                let expected_top = theme.candidate.padding_y * scale;
                 assert!(
-                    (word_top_gap - word_bottom_gap).abs() <= 2.5 * scale,
-                    "candidate glyph off-center at scale={scale} font_size={font_size}: top_gap={word_top_gap}, bottom_gap={word_bottom_gap}"
+                    word_top_gap >= (expected_top - 2.0 * scale).max(0.0)
+                        && word_top_gap <= expected_top + font_size * scale * 0.25
+                        && word_bottom_gap >= (expected_top - 2.0 * scale).max(0.0),
+                    "candidate glyph baseline should sit at padding_y={expected_top} at scale={scale} font_size={font_size}: top_gap={word_top_gap}, bottom_gap={word_bottom_gap}"
                 );
 
                 let (nav_top, nav_bottom) = y_span(theme.navigation.foreground, nav_rect);
@@ -3240,66 +5672,219 @@ mod tests {
     }
 
     #[test]
-    fn ai_sparkle_renders_for_loading_and_ai_results_without_fake_candidate() {
+    fn ai_card_renders_separate_boxes_dimming_corrections_and_hit_areas() {
         let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
         else {
-            eprintln!("skipping AI sparkle test: no CJK font found");
+            eprintln!("skipping AI card test: no CJK font found");
             return;
-        };
-        let color = |red, green, blue| RgbaColor {
-            red,
-            green,
-            blue,
-            alpha: 255,
         };
         let mut theme = keytao_theme::ResolvedImeTheme::default();
         theme.panel.shadow = false;
-        theme.panel.background = color(20, 24, 30);
-        theme.candidate.selected_border_color = color(0, 220, 255);
+        theme.ui.embedded_composition = false;
 
-        let count_accent = |pixels: &[u8]| {
-            pixels
-                .chunks_exact(4)
-                .filter(|px| px[0] > 100 && px[1] > 90 && px[2] < 60 && px[3] > 0)
-                .count()
-        };
-
-        // 1) Post-commit loading-only compact pill (no candidates, no text)
+        // 1) Loading-only pill (no candidates, no preedit)
         let mut loading_only = ImeState::empty();
+        loading_only.prediction = true;
         loading_only.prediction_loading = true;
-        let (pill_px, pill_w, pill_h, pill_areas) =
-            renderer.render_themed(&loading_only, 1920.0, &theme, false);
-        assert!(pill_w > 0 && pill_h > 0 && pill_w < 80, "expected compact pill, got {pill_w}x{pill_h}");
-        assert!(pill_areas.candidates.is_empty());
-        assert!(count_accent(&pill_px) > 10, "expected visible AI sparkle pixels in loading pill");
+        let pill = renderer.render_panel(
+            &loading_only,
+            1920.0,
+            &theme,
+            true,
+            false,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        assert!(pill.width > 0 && pill.height > 0 && pill.width < 80);
+        assert_eq!(pill.box_rects.len(), 1);
+        assert!(pill.hit_areas.candidates.is_empty());
 
-        // 2) Composing + loading: no fake candidate added, panel expands for AI badge
+        // 2) Composing + loading: native box below loading pill, no fake candidate.
         let mut base = ImeState::empty();
-        base.candidates = vec![Candidate {
-            text: "不错".into(),
-            ..Candidate::default()
-        }];
-        let (_, base_w, _, base_areas) = renderer.render_themed(&base, 1920.0, &theme, false);
-        let mut composing_loading = base.clone();
-        composing_loading.prediction_loading = true;
-        let (comp_px, comp_w, _, comp_areas) =
-            renderer.render_themed(&composing_loading, 1920.0, &theme, false);
-        assert_eq!(comp_areas.candidates.len(), base_areas.candidates.len());
-        assert!(comp_w > base_w, "expected AI sparkle slot to widen horizontal row");
-        assert!(count_accent(&comp_px) > 10);
+        base.preedit = "nihk".into();
+        base.cursor = 4;
+        base.candidates = vec![
+            Candidate {
+                text: "你好".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "您好".into(),
+                ..Candidate::default()
+            },
+        ];
+        let mut comp_loading = base.clone();
+        comp_loading.prediction_loading = true;
+        let base_r = renderer.render_panel(
+            &base,
+            1920.0,
+            &theme,
+            true,
+            false,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        let load_r = renderer.render_panel(
+            &comp_loading,
+            1920.0,
+            &theme,
+            true,
+            false,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        assert_eq!(load_r.box_rects.len(), 2);
+        assert!(load_r.height > base_r.height);
+        assert_eq!(
+            load_r.hit_areas.candidates.len(),
+            base_r.hit_areas.candidates.len()
+        );
+        // Gap between the two boxes misses every candidate hit area.
+        let native_box = load_r.box_rects[0];
+        let card_box = load_r.box_rects[1];
+        assert!(card_box.y + card_box.height < native_box.y);
+        let gap_y = (card_box.y + card_box.height + native_box.y) * 0.5;
+        assert_eq!(
+            load_r
+                .hit_areas
+                .click_at((native_box.x + 8.0).into(), gap_y.into()),
+            None
+        );
 
-        // 3) Post-commit AI results: leading static AI sparkle before candidate 0
+        // 3) Composing + AI results: card above native, results win over loading,
+        // hit areas return exact candidate.index for both boxes, and focusing AI dims native.
+        let mut comp_ai = base.clone();
+        comp_ai.cloud_start = Some(2);
+        comp_ai.prediction_loading = true; // Rule 6: results win over loading
+        comp_ai.candidates.push(Candidate {
+            text: "你好世界".into(),
+            ..Candidate::default()
+        });
+        comp_ai.candidates.push(Candidate {
+            text: "你好朋友".into(),
+            ..Candidate::default()
+        });
+        let comp_ai_r = renderer.render_panel(
+            &comp_ai,
+            1920.0,
+            &theme,
+            true,
+            false,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        assert_eq!(comp_ai_r.box_rects.len(), 2);
+        assert_eq!(comp_ai_r.hit_areas.candidates.len(), 4);
+        for idx in 0..4 {
+            let rect = comp_ai_r.hit_areas.candidates[idx];
+            assert!(rect.width > 0.0 && rect.height > 0.0, "candidate {idx} has rect");
+            assert_eq!(
+                comp_ai_r.hit_areas.click_at(
+                    (rect.x + rect.width * 0.5).into(),
+                    (rect.y + rect.height * 0.5).into(),
+                ),
+                Some(PanelClick::Candidate(idx))
+            );
+        }
+        // Card candidates sit above native candidates.
+        assert!(comp_ai_r.hit_areas.candidates[2].y < comp_ai_r.hit_areas.candidates[0].y);
+
+        // Rule 8: cloud_focused dims native candidate area while keeping card crisp.
+        let mut comp_focused = comp_ai.clone();
+        comp_focused.cloud_focused = true;
+        comp_focused.highlighted_candidate_index = 2;
+        let focused_r = renderer.render_panel(
+            &comp_focused,
+            1920.0,
+            &theme,
+            true,
+            false,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        assert_ne!(focused_r.pixels, comp_ai_r.pixels);
+
+        // 4) Desktop panel inputs (IBus / kimpanel) keep "Tab" comment unchanged.
         let mut ai_post = ImeState::empty();
         ai_post.prediction = true;
         ai_post.candidates = vec![Candidate {
             text: "开会吧".into(),
             ..Candidate::default()
         }];
-        let (post_px, post_w, _, post_areas) =
-            renderer.render_themed(&ai_post, 1920.0, &theme, false);
-        assert!(post_w > base_w);
-        assert!(post_areas.candidates[0].x > base_areas.candidates[0].x);
-        assert!(count_accent(&post_px) > 10);
+        assert_eq!(state_to_panel_input(&ai_post).candidates[0].comment, None);
+        assert_eq!(
+            super::state_to_desktop_panel_input(&ai_post).candidates[0]
+                .comment
+                .as_deref(),
+            Some("Tab")
+        );
+
+        // 5) Inline correction (Rule 10) renders red strikethrough on wrong characters only,
+        // and works across scales 1.0, 1.5, and 2.0.
+        let mut correction = ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![Candidate {
+            text: "我们明天去吃饭".into(),
+            replace: Some("我门明天去吃反".into()),
+            ..Candidate::default()
+        }];
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let mut r = PanelRenderer::with_scale(load_font().unwrap(), scale).unwrap();
+            let out = r.render_panel(
+                &correction,
+                1920.0 * scale,
+                &theme,
+                true,
+                true,
+                false,
+                PanelPointerState::default(),
+                None,
+            );
+            assert_eq!(out.box_rects.len(), 1);
+            assert_eq!(out.hit_areas.candidates.len(), 1);
+            let red_pixels = out
+                .pixels
+                .chunks_exact(4)
+                .filter(|px| px[2] > 200 && px[1] < 100 && px[0] < 100 && px[3] > 100)
+                .count();
+            assert!(
+                red_pixels > 0,
+                "expected red strikethrough pixels at scale={scale}"
+            );
+        }
+
+        // 6) Wayland render returns logical box_rects: 2 for composing+AI, 0 for hints.
+        let mut wl_renderer = PanelRenderer::with_scale(load_font().unwrap(), 2.0).unwrap();
+        let wl_two = wl_renderer.render_wayland(
+            Some(&comp_ai),
+            false,
+            2.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert_eq!(wl_two.box_rects.len(), 2);
+        for rect in &wl_two.box_rects {
+            assert!(rect.width > 0.0 && rect.height > 0.0);
+            assert!(rect.x + rect.width <= wl_two.logical_width as f32 + 1.0);
+            assert!(rect.y + rect.height <= wl_two.logical_height as f32 + 1.0);
+        }
+        let wl_hint = wl_renderer.render_wayland(
+            None,
+            false,
+            2.0,
+            1920.0,
+            Some("中"),
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert!(wl_hint.box_rects.is_empty());
     }
 
     #[test]
@@ -3324,7 +5909,15 @@ mod tests {
         let include_preedit = !theme.ui.effective_embedded_composition();
         let (_, shadow_w, shadow_h, shadow_areas) =
             renderer.render_themed_with_shadow(&state, 1920.0, &theme, include_preedit, true);
-        let wayland = renderer.render_wayland(Some(&state), false, 1.0, 1920.0, None, &theme);
+        let wayland = renderer.render_wayland(
+            Some(&state),
+            false,
+            1.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
 
         // X11 shadow adds 24px margin on all four sides (48px total width/height).
         assert_eq!(wayland.width + 48, shadow_w);
@@ -3337,7 +5930,15 @@ mod tests {
         // Mode hint and loading pill also omit exterior shadow padding on Wayland.
         let (_, hint_shadow_w, hint_shadow_h) =
             renderer.render_text_hint_with_shadow("中", &theme, true);
-        let wayland_hint = renderer.render_wayland(None, false, 1.0, 1920.0, Some("中"), &theme);
+        let wayland_hint = renderer.render_wayland(
+            None,
+            false,
+            1.0,
+            1920.0,
+            Some("中"),
+            &theme,
+            PanelPointerState::default(),
+        );
         assert_eq!(wayland_hint.width + 48, hint_shadow_w);
         assert_eq!(wayland_hint.height + 48, hint_shadow_h);
 
@@ -3345,7 +5946,15 @@ mod tests {
         loading.prediction_loading = true;
         let (_, pill_shadow_w, pill_shadow_h, _) =
             renderer.render_themed_with_shadow(&loading, 1920.0, &theme, false, true);
-        let wayland_pill = renderer.render_wayland(Some(&loading), false, 1.0, 1920.0, None, &theme);
+        let wayland_pill = renderer.render_wayland(
+            Some(&loading),
+            false,
+            1.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
         assert_eq!(wayland_pill.width + 48, pill_shadow_w);
         assert_eq!(wayland_pill.height + 48, pill_shadow_h);
     }
@@ -3662,6 +6271,7 @@ mod tests {
         let base_source = load_font().unwrap_or(FontSource {
             path: narrow_path.to_string_lossy().into_owned(),
             index: 0,
+            allow_weight_lookup: false,
         });
         let mut renderer = PanelRenderer::with_scale(base_source, 1.0).expect("build renderer");
 
@@ -3693,15 +6303,12 @@ mod tests {
         let (narrow_px, narrow_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
         let (narrow_hint_px, _, _) =
             renderer.render_text_hint_with_shadow("A", &theme, false);
-        assert!(renderer.theme_face.is_some());
+        assert!(renderer.has_theme_face());
 
         // Missing glyph ('中') falls back to the base face when a CJK font is installed.
         if load_font().is_some() {
-            let fallback_face = renderer.face_for_char('中').expect("fallback CJK face");
-            assert!(!std::ptr::eq(
-                fallback_face,
-                renderer.theme_face.as_ref().unwrap()
-            ));
+            assert!(renderer.has_glyph_for_char('中', renderer.theme_weight));
+            assert!(!renderer.glyph_uses_theme_face('中'));
         }
 
         // 2) Changing ONLY effective_file (same family) changes the drawn glyph and pixels.
@@ -3733,7 +6340,7 @@ mod tests {
             theme.font.effective_index = index;
             let (fallback_px, fallback_w, fallback_h, _) =
                 renderer.render_themed(&state, 1920.0, &theme, true);
-            assert!(renderer.theme_face.is_none());
+            assert!(!renderer.has_theme_face());
             assert_eq!((fallback_w, fallback_h), (baseline_w, baseline_h));
             assert_eq!(fallback_px, baseline_px);
         }
@@ -3763,6 +6370,7 @@ mod tests {
             FontSource {
                 path: a.to_string_lossy().into_owned(),
                 index: 0,
+                allow_weight_lookup: false,
             },
             1.0,
         )
@@ -3785,7 +6393,7 @@ mod tests {
         // Changing only index clears the cache (invalid index -> fallback).
         renderer.update_theme_font(Some("SameFamily"), b.to_str(), 1);
         assert_eq!(renderer.glyph_cache.borrow().len(), 0);
-        assert!(renderer.theme_face.is_none());
+        assert!(!renderer.has_theme_face());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3851,6 +6459,7 @@ mod tests {
             FontSource {
                 path: base_path.to_string_lossy().into_owned(),
                 index: 0,
+                allow_weight_lookup: false,
             },
             1.0,
         )
@@ -3919,6 +6528,7 @@ mod tests {
             FontSource {
                 path: base_path.to_string_lossy().into_owned(),
                 index: 0,
+                allow_weight_lookup: false,
             },
             1.0,
         )
@@ -3927,7 +6537,7 @@ mod tests {
 
         // 1) Missing file fails and records a stamp; repeated unchanged paints do not retry.
         renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
-        assert!(renderer.theme_face.is_none());
+        assert!(!renderer.has_theme_face());
         assert!(renderer.failed_import_stamp.is_some());
         let _ = renderer.text_width("A", 24.0);
         let cached = renderer.glyph_cache.borrow().len();
@@ -3939,7 +6549,7 @@ mod tests {
         // and subsequent unchanged paints again avoid retrying.
         std::fs::write(&target_path, b"corrupt font bytes").expect("write corrupt");
         renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
-        assert!(renderer.theme_face.is_none());
+        assert!(!renderer.has_theme_face());
         assert!(renderer.failed_import_stamp.is_some());
         let _ = renderer.text_width("A", 24.0);
         let cached_after_corrupt = renderer.glyph_cache.borrow().len();
@@ -3950,10 +6560,1339 @@ mod tests {
         std::fs::write(&target_path, build_test_ttf("Reimported", 920, 20, 880))
             .expect("write good font");
         renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
-        assert!(renderer.theme_face.is_some());
+        assert!(renderer.has_theme_face());
         assert!(renderer.failed_import_stamp.is_none());
         assert!(renderer.text_width("A", 24.0) > base_width);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_test_ttc_with_weights(faces: &[(&str, u16, i16, i16, u16)]) -> Vec<u8> {
+        let table_sets: Vec<_> = faces
+            .iter()
+            .map(|&(family, advance, x_min, x_max, weight_class)| {
+                let mut tables = build_test_ttf_tables(family, advance, x_min, x_max);
+                for (tag, data) in &mut tables {
+                    if tag == b"OS/2" {
+                        data[4..6].copy_from_slice(&weight_class.to_be_bytes());
+                    }
+                }
+                tables
+            })
+            .collect();
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_table_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_table_offsets.push(offsets);
+        }
+        let mut out = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &dir_offset in &dir_offsets {
+            out.extend_from_slice(&dir_offset.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_table_offsets) {
+            write_sfnt_directory(&mut out, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn font_weight_embolden_lazy_loading_and_imported_ttc_selection() {
+        // Shared synthetic thickening rule (ai_card::synthetic_bold_strength):
+        // gentle 0.45 for missing Medium (500..600, found < wanted - 50),
+        // full 1.0 for missing SemiBold/Bold (>= 600, found < wanted - 150),
+        // 0.0 when a real face is close enough.
+        assert_eq!(embolden_strength_for_weight(FontWeight::Light, 300), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Regular, 400), 0.0);
+        assert!(
+            (embolden_strength_for_weight(FontWeight::Medium, 400)
+                - ai_card::FREETYPE_SYNTHETIC_MEDIUM_STRENGTH)
+                .abs()
+                < 1e-5
+        );
+        assert_eq!(embolden_strength_for_weight(FontWeight::Medium, 500), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 400), 1.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 500), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 700), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 400), 1.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 500), 1.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 600), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 700), 0.0);
+        assert_eq!(fc_weight_to_css(80), 400);
+        assert_eq!(fc_weight_to_css(100), 500);
+        assert_eq!(fc_weight_to_css(180), 600);
+        assert_eq!(fc_weight_to_css(200), 700);
+
+        let dir = test_temp_dir("weights");
+        let ttc_path = dir.join("family-weights.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("KeyTaoWeightFamily", 360, 40, 220, 400),
+                ("KeyTaoWeightFamily", 920, 20, 880, 700),
+            ]),
+        )
+        .expect("write weight ttc");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: ttc_path.to_string_lossy().into_owned(),
+                index: 0,
+                allow_weight_lookup: false,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+        assert!(
+            renderer.weight_faces.borrow().is_empty(),
+            "weight faces must load lazily"
+        );
+
+        // Requesting Regular loads only Regular (400), not Bold (700).
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.font.effective_family = Some("KeyTaoWeightFamily".into());
+        theme.font.effective_file = Some(ttc_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        theme.font.weight = FontWeight::Regular;
+        let mut state = ImeState::empty();
+        state.candidates = vec![Candidate {
+            text: "A".into(),
+            ..Candidate::default()
+        }];
+        let (_, reg_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert_eq!(renderer.weight_faces.borrow().len(), 1);
+        assert!(renderer.weight_faces.borrow().contains_key(&400));
+
+        // Requesting Bold from the same imported TTC selects the 700 face (wider)
+        // and keeps Regular cached alongside it.
+        theme.font.weight = FontWeight::Bold;
+        let (_, bold_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert!(bold_w > reg_w, "expected Bold face (700) to be selected from TTC");
+        assert!(renderer.weight_faces.borrow().contains_key(&700));
+        assert_eq!(
+            renderer.weight_faces.borrow()[&700]
+                .theme_face
+                .as_ref()
+                .unwrap()
+                .embolden_strength,
+            0.0,
+            "true Bold face must not be synthetically emboldened"
+        );
+
+        // Requesting Medium on a Regular-only TTC triggers gentle 0.45 thickening;
+        // measured width equals the rasterized glyph advance, and a true Medium face
+        // gets zero thickening (never thickened twice).
+        let med_path = dir.join("regular-and-medium.ttc");
+        std::fs::write(
+            &med_path,
+            build_test_ttc_with_weights(&[
+                ("KeyTaoMediumFamily", 360, 40, 220, 400),
+                ("KeyTaoMediumFamily", 420, 35, 280, 500),
+            ]),
+        )
+        .expect("write medium ttc");
+        theme.font.weight = FontWeight::Medium;
+        let (_, synth_med_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert!(
+            (renderer.weight_faces.borrow()[&500]
+                .theme_face
+                .as_ref()
+                .unwrap()
+                .embolden_strength
+                - ai_card::FREETYPE_SYNTHETIC_MEDIUM_STRENGTH)
+                .abs()
+                < 1e-5,
+            "missing Medium face must use FreeType synthetic Medium thickening"
+        );
+        assert!(synth_med_w >= reg_w);
+        let measured = renderer.text_width_weighted("A", 34.0, FontWeight::Medium);
+        let drawn_adv = renderer
+            .layout_glyph('A', 34.0, FontWeight::Medium)
+            .expect("layout A")
+            .advance;
+        assert!((measured - drawn_adv).abs() < 1e-4);
+
+        theme.font.effective_family = Some("KeyTaoMediumFamily".into());
+        theme.font.effective_file = Some(med_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        theme.font.weight = FontWeight::Medium;
+        let _ = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert_eq!(
+            renderer.weight_faces.borrow()[&500]
+                .theme_face
+                .as_ref()
+                .unwrap()
+                .embolden_strength,
+            0.0,
+            "true Medium face must not be synthetically thickened"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_arrows_scale_by_1_3_in_regular_weight_and_expand_button() {
+        let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
+        else {
+            eprintln!("skipping arrow size test: no CJK font found");
+            return;
+        };
+        let mut state = ImeState::empty();
+        state.is_last_page = false;
+        state.candidates = vec![Candidate {
+            text: "你好".into(),
+            ..Candidate::default()
+        }];
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.font.size = 24.0;
+        theme.font.weight = FontWeight::Bold;
+        theme.navigation.button_size = 20.0;
+        let (pixels, width, _, areas) = renderer.render_themed(&state, 1920.0, &theme, false);
+        let next = areas.next_page.expect("next page button");
+        assert!(
+            next.height >= 24.0_f32 * 1.3 - 0.5,
+            "expected nav button height >= font_size * 1.3, got {}",
+            next.height
+        );
+        // Vector chevron draws centered visible pixels without loading an extra font weight.
+        let mut ink = 0usize;
+        for y in next.y.floor() as u32..(next.y + next.height).ceil() as u32 {
+            for x in next.x.floor() as u32..(next.x + next.width).ceil() as u32 {
+                let idx = (y as usize * width as usize + x as usize) * 4;
+                if pixels.get(idx + 3).copied().unwrap_or(0) > 0
+                    && pixels[idx] != theme.panel.background.blue
+                {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 20, "expected visible vector chevron pixels, got {ink}");
+        assert!(renderer.weight_faces.borrow().contains_key(&700));
+    }
+
+    #[test]
+    fn preedit_caret_mutes_only_its_glyph_without_moving_letters() {
+        let Some(renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0)) else {
+            eprintln!("skipping preedit caret test: no CJK font found");
+            return;
+        };
+        let mut state = ImeState::empty();
+        state.preedit = "nihk".into();
+        state.cursor = 2;
+        assert_eq!(preedit_with_caret(&state), ("ni|hk".into(), 2));
+        state.cursor = 99;
+        assert_eq!(preedit_with_caret(&state), ("nihk|".into(), 4));
+
+        let foreground = RgbaColor {
+            red: 74,
+            green: 141,
+            blue: 246,
+            alpha: 255,
+        };
+        let caret_color = ai_card::effective_preedit_caret_color(foreground);
+        for (text, caret_index) in [("|ab", 0), ("a||b", 1), ("a||b", 2), ("ab|", 2), ("中|文", 1)] {
+            let mut original = Pixmap::new(200, 40).unwrap();
+            original.fill(Color::from_rgba8(248, 250, 255, 255));
+            let mut muted = original.clone();
+            renderer.draw_text_weighted(
+                &mut original,
+                text,
+                4.0,
+                30.0,
+                bgra(foreground),
+                24.0,
+                FontWeight::Regular,
+            );
+            renderer.draw_text_with_caret(
+                &mut muted,
+                text,
+                4.0,
+                30.0,
+                bgra(foreground),
+                24.0,
+                FontWeight::Regular,
+                Some((caret_index, caret_color)),
+            );
+            let prefix: String = text.chars().take(caret_index).collect();
+            let slot_x = 4.0 + renderer.text_width_weighted(&prefix, 24.0, FontWeight::Regular);
+            let slot_w = renderer.text_width_weighted("|", 24.0, FontWeight::Regular);
+            let mut changed = 0usize;
+            for (idx, (orig_px, muted_px)) in original
+                .data()
+                .chunks_exact(4)
+                .zip(muted.data().chunks_exact(4))
+                .enumerate()
+            {
+                if orig_px != muted_px {
+                    changed += 1;
+                    let px_x = (idx % 200) as f32;
+                    assert!(
+                        px_x >= slot_x.floor() - 1.0 && px_x <= (slot_x + slot_w).ceil() + 1.0,
+                        "caret mutated pixel x={px_x} outside caret slot [{slot_x}..{}] for {text:?}@{caret_index}",
+                        slot_x + slot_w
+                    );
+                }
+            }
+            assert!(
+                changed > 0,
+                "expected muted caret pixels for {text:?}@{caret_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_hover_and_pressed_states_draw_feedback_and_redraw_only_on_change() {
+        let mut pointer = PanelPointerState::default();
+        assert!(!pointer.set_hover(None));
+        assert!(pointer.set_hover(Some(PanelClick::Candidate(1))));
+        assert!(!pointer.set_hover(Some(PanelClick::Candidate(1))));
+        assert!(pointer.press(Some(PanelClick::Candidate(1))));
+        assert_eq!(pointer.active_pressed(), Some(PanelClick::Candidate(1)));
+        // Dragging away clears visual pressed without losing the pressed target.
+        assert!(pointer.set_hover(Some(PanelClick::Candidate(0))));
+        assert_eq!(pointer.active_pressed(), None);
+        // Dragging back restores visual pressed.
+        assert!(pointer.set_hover(Some(PanelClick::Candidate(1))));
+        assert_eq!(pointer.active_pressed(), Some(PanelClick::Candidate(1)));
+        // Release over same item confirms click.
+        assert_eq!(
+            pointer.release(Some(PanelClick::Candidate(1))),
+            (Some(PanelClick::Candidate(1)), true)
+        );
+        // Leave when hovered triggers one redraw; second leave does not.
+        assert!(pointer.leave());
+        assert!(!pointer.leave());
+
+        let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
+        else {
+            eprintln!("skipping hover/pressed render test: no CJK font found");
+            return;
+        };
+        let mut state = ImeState::empty();
+        state.is_last_page = false;
+        state.candidates = vec![
+            Candidate {
+                text: "你好".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "您好".into(),
+                ..Candidate::default()
+            },
+        ];
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.panel.background = RgbaColor {
+            red: 20,
+            green: 20,
+            blue: 20,
+            alpha: 255,
+        };
+        theme.candidate.hover_background = RgbaColor {
+            red: 0,
+            green: 200,
+            blue: 0,
+            alpha: 255,
+        };
+        theme.candidate.pressed_background = RgbaColor {
+            red: 200,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        };
+        theme.navigation.hover_background = RgbaColor {
+            red: 0,
+            green: 0,
+            blue: 200,
+            alpha: 255,
+        };
+
+        let (base_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState::default(),
+        );
+        let (hover_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState {
+                hovered: Some(PanelClick::Candidate(1)),
+                pressed: None,
+            },
+        );
+        let (press_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState {
+                hovered: Some(PanelClick::Candidate(1)),
+                pressed: Some(PanelClick::Candidate(1)),
+            },
+        );
+        let (nav_hover_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState {
+                hovered: Some(PanelClick::NextPage),
+                pressed: None,
+            },
+        );
+        assert_ne!(hover_px, base_px);
+        assert_ne!(press_px, hover_px);
+        assert_ne!(nav_hover_px, base_px);
+    }
+
+    enum FixtureJson {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Str(String),
+        Arr(Vec<FixtureJson>),
+        Obj(Vec<(String, FixtureJson)>),
+    }
+
+    impl FixtureJson {
+        fn field(&self, key: &str) -> Option<&FixtureJson> {
+            match self {
+                FixtureJson::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        fn as_str(&self) -> Option<&str> {
+            match self {
+                FixtureJson::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        fn as_bool(&self) -> Option<bool> {
+            match self {
+                FixtureJson::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+        fn as_usize(&self) -> Option<usize> {
+            match self {
+                FixtureJson::Int(n) if *n >= 0 => Some(*n as usize),
+                _ => None,
+            }
+        }
+        fn as_arr(&self) -> Option<&[FixtureJson]> {
+            match self {
+                FixtureJson::Arr(items) => Some(items.as_slice()),
+                _ => None,
+            }
+        }
+    }
+
+    fn parse_fixture_json(input: &str) -> FixtureJson {
+        let bytes = input.as_bytes();
+        let mut i = 0usize;
+        fn skip_ws(b: &[u8], i: &mut usize) {
+            while *i < b.len() && b[*i].is_ascii_whitespace() {
+                *i += 1;
+            }
+        }
+        fn parse_str(b: &[u8], i: &mut usize) -> String {
+            assert_eq!(b[*i], b'"');
+            *i += 1;
+            let mut out = String::new();
+            while *i < b.len() {
+                let c = b[*i];
+                *i += 1;
+                if c == b'"' {
+                    return out;
+                }
+                if c == b'\\' {
+                    let esc = b[*i];
+                    *i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        other => panic!("unsupported JSON escape: {}", other as char),
+                    }
+                } else {
+                    let start = *i - 1;
+                    let s = std::str::from_utf8(&b[start..]).expect("valid utf-8 in fixture");
+                    let ch = s.chars().next().unwrap();
+                    out.push(ch);
+                    *i = start + ch.len_utf8();
+                }
+            }
+            panic!("unterminated JSON string");
+        }
+        fn parse_val(b: &[u8], i: &mut usize) -> FixtureJson {
+            skip_ws(b, i);
+            match b[*i] {
+                b'"' => FixtureJson::Str(parse_str(b, i)),
+                b'{' => {
+                    *i += 1;
+                    let mut entries = Vec::new();
+                    loop {
+                        skip_ws(b, i);
+                        if b[*i] == b'}' {
+                            *i += 1;
+                            return FixtureJson::Obj(entries);
+                        }
+                        let key = parse_str(b, i);
+                        skip_ws(b, i);
+                        assert_eq!(b[*i], b':');
+                        *i += 1;
+                        let val = parse_val(b, i);
+                        entries.push((key, val));
+                        skip_ws(b, i);
+                        if b[*i] == b',' {
+                            *i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    *i += 1;
+                    let mut items = Vec::new();
+                    loop {
+                        skip_ws(b, i);
+                        if b[*i] == b']' {
+                            *i += 1;
+                            return FixtureJson::Arr(items);
+                        }
+                        items.push(parse_val(b, i));
+                        skip_ws(b, i);
+                        if b[*i] == b',' {
+                            *i += 1;
+                        }
+                    }
+                }
+                b't' => {
+                    assert!(&b[*i..].starts_with(b"true"));
+                    *i += 4;
+                    FixtureJson::Bool(true)
+                }
+                b'f' => {
+                    assert!(&b[*i..].starts_with(b"false"));
+                    *i += 5;
+                    FixtureJson::Bool(false)
+                }
+                b'n' => {
+                    assert!(&b[*i..].starts_with(b"null"));
+                    *i += 4;
+                    FixtureJson::Null
+                }
+                _ => {
+                    let start = *i;
+                    if b[*i] == b'-' {
+                        *i += 1;
+                    }
+                    while *i < b.len() && b[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                    let num = std::str::from_utf8(&b[start..*i])
+                        .unwrap()
+                        .parse::<i64>()
+                        .unwrap();
+                    FixtureJson::Int(num)
+                }
+            }
+        }
+        parse_val(bytes, &mut i)
+    }
+
+    fn load_shared_panel_scenes() -> Vec<(String, ImeState)> {
+        let raw = include_str!("../../keytao-theme/fixtures/panel_scenes.json");
+        let root = parse_fixture_json(raw);
+        root.as_arr()
+            .expect("panel_scenes.json root array")
+            .iter()
+            .map(|entry| {
+                let name = entry
+                    .field("name")
+                    .and_then(FixtureJson::as_str)
+                    .expect("scene name")
+                    .to_string();
+                let st = entry.field("state").expect("scene state");
+                let mut state = ImeState::empty();
+                state.preedit = st
+                    .field("preedit")
+                    .and_then(FixtureJson::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                state.commit_preview = st
+                    .field("commit_preview")
+                    .and_then(FixtureJson::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                state.cursor = st.field("cursor").and_then(FixtureJson::as_usize).unwrap_or(0);
+                state.sel_start = st
+                    .field("sel_start")
+                    .and_then(FixtureJson::as_usize)
+                    .unwrap_or(0);
+                state.sel_end = st
+                    .field("sel_end")
+                    .and_then(FixtureJson::as_usize)
+                    .unwrap_or(0);
+                state.candidates = st
+                    .field("candidates")
+                    .and_then(FixtureJson::as_arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|cand| Candidate {
+                        text: cand
+                            .field("text")
+                            .and_then(FixtureJson::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        comment: cand
+                            .field("comment")
+                            .and_then(FixtureJson::as_str)
+                            .map(str::to_string),
+                        replace: cand
+                            .field("replace")
+                            .and_then(FixtureJson::as_str)
+                            .map(str::to_string),
+                        delete_chars: cand
+                            .field("delete_chars")
+                            .and_then(FixtureJson::as_usize),
+                        replace_tail: cand
+                            .field("replace_tail")
+                            .and_then(FixtureJson::as_str)
+                            .map(str::to_string),
+                        ..Candidate::default()
+                    })
+                    .collect();
+                state.prediction = st
+                    .field("prediction")
+                    .and_then(FixtureJson::as_bool)
+                    .unwrap_or(false);
+                state.prediction_loading = st
+                    .field("prediction_loading")
+                    .and_then(FixtureJson::as_bool)
+                    .unwrap_or(false);
+                state.cloud_start = st.field("cloud_start").and_then(FixtureJson::as_usize);
+                state.cloud_focused = st
+                    .field("cloud_focused")
+                    .and_then(FixtureJson::as_bool)
+                    .unwrap_or(false);
+                state.highlighted_candidate_index = st
+                    .field("highlighted_candidate_index")
+                    .and_then(FixtureJson::as_usize)
+                    .unwrap_or(0);
+                state.page_size = st
+                    .field("page_size")
+                    .and_then(FixtureJson::as_usize)
+                    .unwrap_or(5);
+                state.page = st.field("page").and_then(FixtureJson::as_usize).unwrap_or(0);
+                state.is_last_page = st
+                    .field("is_last_page")
+                    .and_then(FixtureJson::as_bool)
+                    .unwrap_or(true);
+                state.committed = st
+                    .field("committed")
+                    .and_then(FixtureJson::as_str)
+                    .map(str::to_string);
+                state.delete_before = st
+                    .field("delete_before")
+                    .and_then(FixtureJson::as_usize)
+                    .unwrap_or(0);
+                state.select_keys = st
+                    .field("select_keys")
+                    .and_then(FixtureJson::as_str)
+                    .map(str::to_string);
+                state.ascii_mode = st
+                    .field("ascii_mode")
+                    .and_then(FixtureJson::as_bool)
+                    .unwrap_or(false);
+                state.chord_composer = st
+                    .field("chord_composer")
+                    .and_then(FixtureJson::as_bool)
+                    .unwrap_or(false);
+                state.schema_id = st
+                    .field("schema_id")
+                    .and_then(FixtureJson::as_str)
+                    .unwrap_or("keytao")
+                    .to_string();
+                state.schema_name = st
+                    .field("schema_name")
+                    .and_then(FixtureJson::as_str)
+                    .unwrap_or("键道")
+                    .to_string();
+                (name, state)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn panel_pictures() {
+        let scenes = load_shared_panel_scenes();
+        assert_eq!(scenes.len(), 10, "expected 10 shared panel scenes");
+        let Ok(out_dir) = std::env::var("KEYTAO_PANEL_SHOTS") else {
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out_dir.trim());
+        if out_dir.as_os_str().is_empty() {
+            return;
+        }
+        std::fs::create_dir_all(&out_dir).expect("create KEYTAO_PANEL_SHOTS directory");
+
+        let source = load_font().expect("CJK font required for panel_pictures");
+        let scale = 2.0_f32;
+        let mut renderer = PanelRenderer::with_scale(source, scale).expect("build PanelRenderer");
+
+        for (scheme, scheme_name) in [
+            (keytao_theme::EffectiveColorScheme::Light, "light"),
+            (keytao_theme::EffectiveColorScheme::Dark, "dark"),
+        ] {
+            let mut base_theme =
+                keytao_theme::resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            base_theme.ui.embedded_composition = false;
+            for (orientation, orient_name) in [
+                (PanelOrientation::Horizontal, "horizontal"),
+                (PanelOrientation::Vertical, "vertical"),
+            ] {
+                let mut theme = base_theme.clone();
+                theme.panel.orientation = orientation;
+                for (scene_name, state) in &scenes {
+                    let (mut pixels, width, height, _) =
+                        renderer.render_themed(state, 1920.0 * scale, &theme, true);
+                    assert!(
+                        width > 0 && height > 0 && !pixels.is_empty(),
+                        "empty render for {scene_name}-{orient_name}-{scheme_name}"
+                    );
+                    for px in pixels.chunks_exact_mut(4) {
+                        px.swap(0, 2); // BGRA -> RGBA for tiny-skia Pixmap
+                    }
+                    let pixmap = Pixmap::from_vec(
+                        pixels,
+                        IntSize::from_wh(width, height).expect("valid pixmap size"),
+                    )
+                    .expect("wrap rendered buffer");
+                    let path = out_dir.join(format!("{scene_name}-{orient_name}-{scheme_name}.png"));
+                    pixmap.save_png(&path).expect("save panel picture PNG");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x11_onscreen_picture() {
+        let Ok(out_path) = std::env::var("KEYTAO_XVFB_SHOT") else {
+            return;
+        };
+        let out_path = out_path.trim();
+        if out_path.is_empty() {
+            return;
+        }
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, CreateGCAux, Rectangle,
+        };
+        let (conn, screen_num) = RustConnection::connect(None).expect("connect to Xvfb DISPLAY");
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let sw = screen.width_in_pixels;
+        let sh = screen.height_in_pixels;
+
+        // Paint a distinct slate desktop background and a red caret bar at (540, 220).
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().background_pixel(0x00C8D6E5),
+        )
+        .expect("set root bg");
+        conn.clear_area(false, root, 0, 0, sw, sh)
+            .expect("clear root");
+        let gc = conn.generate_id().expect("gen root gc");
+        conn.create_gc(gc, root, &CreateGCAux::new().foreground(0x00E53935))
+            .expect("create root gc");
+        let anchor = CursorAnchor {
+            x: 540,
+            y: 220,
+            height: 24,
+        };
+        conn.poly_fill_rectangle(
+            root,
+            gc,
+            &[Rectangle {
+                x: anchor.x as i16,
+                y: anchor.y as i16,
+                width: 2,
+                height: anchor.height as u16,
+            }],
+        )
+        .expect("draw caret marker");
+        conn.flush().expect("flush root");
+
+        let scenes = load_shared_panel_scenes();
+        let (_, state) = scenes
+            .iter()
+            .find(|(name, _)| name == "ai-wrapped")
+            .expect("ai-wrapped scene");
+        let mut panel = X11OverlayPanel::new().expect("create X11OverlayPanel");
+        panel.show(state, anchor);
+        thread::sleep(Duration::from_millis(220));
+        // Second show settles the 180 ms entrance animation to resting opacity 1.0.
+        panel.show(state, anchor);
+        thread::sleep(Duration::from_millis(120));
+
+        let reply = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, sw, sh, u32::MAX)
+            .expect("get_image request")
+            .reply()
+            .expect("get_image reply");
+        let mut rgba = reply.data;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRX -> RGBX
+            px[3] = 255;
+        }
+        let pixmap = Pixmap::from_vec(
+            rgba,
+            IntSize::from_wh(u32::from(sw), u32::from(sh)).expect("valid screen size"),
+        )
+        .expect("wrap root image");
+        pixmap.save_png(out_path).expect("save Xvfb screen PNG");
+    }
+
+    #[test]
+    fn review_f6_n1_n2_f4_regressions() {
+        let Some(source) = load_font() else {
+            eprintln!("skipping review regression tests: no CJK font found");
+            return;
+        };
+        let mut renderer = PanelRenderer::with_scale(source.clone(), 2.0).unwrap();
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.ui.embedded_composition = false;
+        let mut state = ImeState::empty();
+        state.preedit = "nihk".into();
+        state.cloud_start = Some(1);
+        state.candidates = vec![
+            Candidate {
+                text: "你好".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "你好世界".into(),
+                ..Candidate::default()
+            },
+        ];
+
+        // F6: zero and extreme scales are clamped safely without u32::MAX or panic.
+        let zero_wl = renderer.render_wayland(
+            Some(&state),
+            false,
+            0.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert!(
+            zero_wl.width > 0 && zero_wl.width <= 4096 && zero_wl.logical_width <= 4096,
+            "zero scale produced unsafe buffer {}x{} (logical {}x{})",
+            zero_wl.width,
+            zero_wl.height,
+            zero_wl.logical_width,
+            zero_wl.logical_height
+        );
+        let huge_wl = renderer.render_wayland(
+            Some(&state),
+            false,
+            10_000.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert!(
+            huge_wl.width > 0 && huge_wl.width <= 16_384 && huge_wl.height <= 16_384,
+            "huge scale produced unsafe buffer {}x{}",
+            huge_wl.width,
+            huge_wl.height
+        );
+
+        // N1: empty render (prediction=true, preedit non-empty, no candidates) returns 0x0.
+        let mut empty_pred = ImeState::empty();
+        empty_pred.prediction = true;
+        empty_pred.preedit = "x".into();
+        let empty_wl = renderer.render_wayland(
+            Some(&empty_pred),
+            false,
+            2.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert_eq!(
+            (empty_wl.width, empty_wl.height, empty_wl.logical_width),
+            (0, 0, 0),
+            "empty render must return 0x0 so Wayland hides the surface"
+        );
+
+        // N2: non-composited X11 entrance must not expose a [0,0,0,0] strip inside card box.
+        let mut non_comp = PanelRenderer::new_x11(source.clone(), false).unwrap();
+        let rendered = non_comp.render_panel(
+            &state,
+            1920.0,
+            &theme,
+            true,
+            true,
+            false,
+            PanelPointerState::default(),
+            Some((12.0, 0.0)),
+        );
+        assert_eq!(rendered.box_rects.len(), 2);
+        let card = rendered.box_rects[1];
+        let probe_x = (card.x + card.width * 0.5) as usize;
+        let probe_y = (card.y + 3.0) as usize;
+        let px_idx = (probe_y * rendered.width as usize + probe_x) * 4;
+        assert!(
+            rendered.pixels[px_idx + 3] > 200,
+            "non-composited card top strip must not be transparent/black: {:?}",
+            &rendered.pixels[px_idx..px_idx + 4]
+        );
+
+        // F4: tall vertical list + AI card on 1920x1080@2x with caret at y=500, h=40
+        // must not cover the caret line [500, 540].
+        let mut vert_theme = theme.clone();
+        vert_theme.panel.orientation = PanelOrientation::Vertical;
+        let mut tall = ImeState::empty();
+        tall.preedit = "nihk".into();
+        tall.cloud_start = Some(8);
+        for i in 0..8 {
+            tall.candidates.push(Candidate {
+                text: format!("候选词{i}"),
+                ..Candidate::default()
+            });
+        }
+        tall.candidates.push(Candidate {
+            text: "你好世界欢迎来到键道输入法".into(),
+            ..Candidate::default()
+        });
+        let mut r2 = PanelRenderer::with_scale(source, 2.0).unwrap();
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let avail_body = x11_available_panel_body_height(
+            500,
+            540,
+            monitor,
+            8,
+            r2.panel_shadow_inset(),
+            r2.screen_margin(),
+        );
+        let out = r2.render_panel_in_bounds(
+            &tall,
+            monitor.width as f32,
+            Some(avail_body),
+            &vert_theme,
+            true,
+            true,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        let (wx, wy) = x11_panel_position_with_options(
+            (400, 500),
+            40,
+            (out.width, out.height),
+            out.shadow_inset,
+            out.native_offset_x,
+            false,
+            monitor,
+            r2.screen_margin(),
+            8,
+        );
+        let body_top = wy + out.shadow_inset;
+        let body_bottom = wy + out.height as i32 - out.shadow_inset;
+        let covers_caret = body_top < 540 && body_bottom > 500;
+        assert!(
+            !covers_caret,
+            "panel body [{body_top}..{body_bottom}] at x={wx} covers caret [500..540] (total_h={} inset={})",
+            out.height,
+            out.shadow_inset
+        );
+    }
+
+    #[test]
+    fn preedit_latin_spacing_is_even_without_artificial_narrow_floor() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let renderer = PanelRenderer::with_scale(source, 2.0).unwrap();
+        let mut pm = Pixmap::new(160, 48).unwrap();
+        pm.fill(Color::from_rgba8(255, 255, 255, 255));
+        renderer.draw_text_weighted(
+            &mut pm,
+            "nihk",
+            12.0,
+            34.0,
+            [22, 29, 46, 255],
+            26.0,
+            FontWeight::Medium,
+        );
+        // Find inked column runs for n, i, h, k.
+        let w = pm.width() as usize;
+        let h = pm.height() as usize;
+        let data = pm.data();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut start = None;
+        for x in 0..w {
+            let hit = (0..h).any(|y| {
+                let o = (y * w + x) * 4;
+                data[o] < 220 || data[o + 1] < 220 || data[o + 2] < 220
+            });
+            match (hit, start) {
+                (true, None) => start = Some(x),
+                (false, Some(s)) => {
+                    runs.push((s, x - 1));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(runs.len(), 4, "expected 4 letter runs in 'nihk', got {runs:?}");
+        let gap_ni = runs[1].0.saturating_sub(runs[0].1 + 1);
+        let gap_ih = runs[2].0.saturating_sub(runs[1].1 + 1);
+        let gap_hk = runs[3].0.saturating_sub(runs[2].1 + 1);
+        assert!(
+            gap_ih <= gap_ni + 2 && gap_ih <= gap_hk + 2,
+            "gap between 'i' and 'h' ({gap_ih}) must stay even with n-i ({gap_ni}) and h-k ({gap_hk}); runs={runs:?}"
+        );
+    }
+
+    #[test]
+    fn preferred_collection_index_wins_over_zero() {
+        let dir = test_temp_dir("preferred_idx");
+        let ttc_path = dir.join("two-faces.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("FaceZero", 360, 40, 220, 400),
+                ("FaceOne", 920, 20, 880, 400),
+            ]),
+        )
+        .expect("write ttc");
+        let path_str = ttc_path.to_str().unwrap();
+        let picked = load_font_source_with_samples(path_str, Some(1), &['A'])
+            .expect("should load face 1");
+        assert_eq!(
+            picked.index, 1,
+            "preferred index 1 must win over index 0 (got {})",
+            picked.index
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collection_opened_by_path_picks_cjk_sc_face() {
+        let dir = test_temp_dir("cjk_sc_path");
+        let ttc_path = dir.join("fake-noto-cjk.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("Fake Sans CJK JP", 360, 40, 220, 400),
+                ("Fake Sans CJK KR", 400, 40, 260, 400),
+                ("Fake Sans CJK SC", 920, 20, 880, 400),
+            ]),
+        )
+        .expect("write fake cjk ttc");
+        let picked = load_font_source_with_samples(ttc_path.to_str().unwrap(), None, &['A'])
+            .expect("should load SC face from path");
+        assert_eq!(
+            picked.index, 2,
+            "collection opened by path without preferred index must pick the 'CJK SC' face by name (got index {})",
+            picked.index
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Also verify real system NotoSansCJK-Regular.ttc and -Bold.ttc when present.
+        let lib = Library::init().expect("ft init");
+        for path in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ] {
+            if !StdPath::new(path).exists() {
+                continue;
+            }
+            let src = load_font_source(path, None).expect("load noto cjk by path");
+            let face = lib.new_face(&src.path, src.index).expect("open picked face");
+            let family = face.family_name().unwrap_or_default();
+            assert!(
+                family.trim().ends_with("CJK SC"),
+                "expected CJK SC face for {path}, got index={} family={family:?}",
+                src.index
+            );
+        }
+    }
+
+    #[test]
+    fn panel_renders_simplified_chinese_men_glyph_in_regular_and_bold() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let lib = Library::init().expect("ft init");
+        let renderer = PanelRenderer::with_scale(source, 2.0).expect("build renderer");
+        for (weight, noto_path) in [
+            (
+                FontWeight::Regular,
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ),
+            (
+                FontWeight::Bold,
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            ),
+        ] {
+            if !StdPath::new(noto_path).exists() {
+                continue;
+            }
+            // Locate SC face (by family name) and JP face (face 0) in Noto CJK.
+            let mut sc_index = None;
+            for idx in 0..MAX_COLLECTION_FACES {
+                if let Ok(face) = lib.new_face(noto_path, idx) {
+                    if face
+                        .family_name()
+                        .as_deref()
+                        .is_some_and(|n| n.trim().ends_with("CJK SC"))
+                    {
+                        sc_index = Some(idx);
+                        break;
+                    }
+                }
+            }
+            let Some(sc_index) = sc_index else { continue };
+            let sc_face = lib.new_face(noto_path, sc_index).expect("sc face");
+            let jp_face = lib.new_face(noto_path, 0).expect("jp face");
+            let sc_gid = sc_face.get_char_index('门' as usize).expect("sc 门 gid");
+            let jp_gid = jp_face.get_char_index('门' as usize).expect("jp 门 gid");
+            assert_ne!(sc_gid, jp_gid, "Noto SC and JP must use distinct glyph ids for 门");
+
+            renderer.ensure_weight_faces(weight);
+            let faces = renderer.weight_faces.borrow();
+            let entry = faces.get(&font_weight_css(weight)).expect("weight entry");
+            let loaded = entry
+                .theme_face
+                .as_ref()
+                .or(entry.default_face.as_ref())
+                .expect("loaded face");
+            let panel_gid = loaded.face.get_char_index('门' as usize).expect("panel 门 gid");
+            let panel_family = loaded.face.family_name().unwrap_or_default();
+            assert_eq!(
+                panel_gid, sc_gid,
+                "panel {weight:?} drew 门 with gid={panel_gid} (family={panel_family:?}), expected SC gid={sc_gid} (JP gid={jp_gid})"
+            );
+        }
+    }
+
+    #[test]
+    fn unnumbered_card_option_preserves_inline_gap_like_macos() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let mut renderer = PanelRenderer::with_scale(source, 2.0).expect("build renderer");
+        let theme = keytao_theme::ResolvedImeTheme::default();
+        let mut state = ImeState::empty();
+        state.prediction = true;
+        // 10 items so item 10 (index 9) has an empty label ("").
+        for i in 0..10 {
+            state.candidates.push(Candidate {
+                text: format!("测试词{i}"),
+                ..Candidate::default()
+            });
+        }
+        let rendered = renderer.render_panel(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            true,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        assert_eq!(rendered.hit_areas.candidates.len(), 10);
+        let r9 = rendered.hit_areas.candidates[9];
+        // Measure the inked left edge of item 10's text inside r9.
+        let w = rendered.width as usize;
+        let bg_off = ((r9.y as usize + 4) * w + (r9.x as usize + 4)) * 4;
+        let bg = &rendered.pixels[bg_off..bg_off + 4];
+        let mut first_ink_x = None;
+        for px in (r9.x.floor() as usize)..(r9.x + r9.width).ceil() as usize {
+            let hit = ((r9.y.floor() as usize + 6)..(r9.y + r9.height).ceil() as usize - 6).any(|py| {
+                let o = (py * w + px) * 4;
+                let p = &rendered.pixels[o..o + 4];
+                (p[0] as i32 - bg[0] as i32).abs()
+                    + (p[1] as i32 - bg[1] as i32).abs()
+                    + (p[2] as i32 - bg[2] as i32).abs()
+                    > 60
+            });
+            if hit {
+                first_ink_x = Some(px as f32);
+                break;
+            }
+        }
+        let scaled = renderer.scale_theme_for_ai_card(&theme);
+        let card_theme = ai_card::card_theme(&scaled, 2.0);
+        let expected_left = r9.x + card_theme.candidate.padding_x + card_theme.candidate.inline_gap;
+        let ink_x = first_ink_x.expect("item 10 should draw text");
+        assert!(
+            ink_x >= expected_left - 2.0,
+            "unnumbered card item text starts at {ink_x}, expected >= {expected_left} (rect.x={}, pad_x={}, inline_gap={})",
+            r9.x,
+            card_theme.candidate.padding_x,
+            card_theme.candidate.inline_gap
+        );
+    }
+
+    #[test]
+    fn no_fontconfig_bold_uses_bold_ttc_when_present() {
+        let regular_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        let bold_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc";
+        if !std::path::Path::new(regular_path).exists() || !std::path::Path::new(bold_path).exists()
+        {
+            return;
+        }
+        // Simulate load_font() falling back to PATHS when fontconfig is absent.
+        let source = load_font_source(regular_path, None).expect("load regular Noto CJK");
+        assert!(!source.allow_weight_lookup);
+        let renderer = PanelRenderer::with_scale(source, 2.0).expect("build renderer");
+        let loaded = renderer
+            .load_default_face_for_weight(FontWeight::Bold)
+            .expect("bold face");
+        assert_eq!(
+            loaded.embolden_strength, 0.0,
+            "without fontconfig, Bold should load NotoSansCJK-Bold.ttc instead of synthetically emboldening Regular (style={:?})",
+            loaded.face.style_name()
+        );
+        assert_eq!(loaded.face.style_name().as_deref(), Some("Bold"));
+    }
+
+    #[test]
+    fn direct_path_collection_recognizes_source_han_and_noto_sans_sc() {
+        let noto_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        if !std::path::Path::new(noto_path).exists() {
+            return;
+        }
+        // Build temporary TTC copies where the SC face is named "Noto Sans SC" or
+        // "Source Han Sans SC" (preserving exact byte length inside the OpenType
+        // name table by replacing same-length ASCII/UTF-16BE names).
+        let orig = std::fs::read(noto_path).expect("read NotoSansCJK-Regular.ttc");
+        let patch_name = |data: &[u8], from: &str, to: &str| -> Vec<u8> {
+            assert_eq!(from.len(), to.len(), "in-place patch needs equal ASCII length");
+            let mut out = data.to_vec();
+            let from_b = from.as_bytes();
+            let to_b = to.as_bytes();
+            let mut i = 0;
+            while i + from_b.len() <= out.len() {
+                if &out[i..i + from_b.len()] == from_b {
+                    out[i..i + from_b.len()].copy_from_slice(to_b);
+                    i += from_b.len();
+                } else {
+                    i += 1;
+                }
+            }
+            let from_u16: Vec<u8> = from.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let to_u16: Vec<u8> = to.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let mut j = 0;
+            while j + from_u16.len() <= out.len() {
+                if &out[j..j + from_u16.len()] == from_u16.as_slice() {
+                    out[j..j + from_u16.len()].copy_from_slice(&to_u16);
+                    j += from_u16.len();
+                } else {
+                    j += 1;
+                }
+            }
+            out
+        };
+        let lib = Library::init().expect("freetype");
+        let dir = std::env::temp_dir().join(format!("keytao-sc-name-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Rename "Noto Sans CJK SC" (16) -> "    Noto Sans SC" (16, trimmed = "Noto Sans SC")
+        // and "Noto Sans Mono CJK SC" (21) -> "   Source Han Sans SC" (21, trimmed = "Source Han Sans SC")
+        // while renaming face 2 in the second test so only "Source Han Sans SC" matches SC!
+        let noto_sc_bytes = patch_name(&orig, "Noto Sans CJK SC", "    Noto Sans SC");
+        let noto_sc_bytes = patch_name(&noto_sc_bytes, "Noto Sans Mono CJK SC", "Noto Sans Mono CJK XX");
+        let noto_sc_file = dir.join("NotoSansSC-Test.ttc");
+        std::fs::write(&noto_sc_file, &noto_sc_bytes).unwrap();
+        let src1 = load_font_source(noto_sc_file.to_str().unwrap(), None).expect("load Noto Sans SC");
+        let f1 = lib.new_face(&src1.path, src1.index).unwrap();
+        assert_eq!(
+            f1.family_name().as_deref().map(str::trim),
+            Some("Noto Sans SC"),
+            "direct path must select Noto Sans SC instead of JP face 0 (got index={} family={:?})",
+            src1.index,
+            f1.family_name()
+        );
+
+        let shs_bytes = patch_name(&orig, "Noto Sans CJK SC", "Noto Sans CJK XX");
+        let shs_bytes = patch_name(&shs_bytes, "Noto Sans Mono CJK SC", "   Source Han Sans SC");
+        let shs_file = dir.join("SourceHanSansSC-Test.ttc");
+        std::fs::write(&shs_file, &shs_bytes).unwrap();
+        let src2 = load_font_source(shs_file.to_str().unwrap(), None).expect("load Source Han Sans SC");
+        let f2 = lib.new_face(&src2.path, src2.index).unwrap();
+        assert_eq!(
+            f2.family_name().as_deref().map(str::trim),
+            Some("Source Han Sans SC"),
+            "direct path must select Source Han Sans SC instead of JP face 0 (got index={} family={:?})",
+            src2.index,
+            f2.family_name()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x11_available_panel_body_height_respects_screen_margin() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Caret at [500..540], caret_gap=8, shadow_inset=0, screen_margin=16.
+        // Below room inside margin: (1080 - 16) - 540 - 8 - 0 = 516.
+        // Without subtracting screen_margin it would return 532, touching the bottom edge.
+        let avail = x11_available_panel_body_height(500, 540, monitor, 8, 0, 16);
+        assert_eq!(avail, 516.0);
+        // Symmetric check above caret: caret at [540..580], above = 540 - 16 - 8 - 0 = 516.
+        let avail_above = x11_available_panel_body_height(540, 580, monitor, 8, 0, 16);
+        assert_eq!(avail_above, 516.0);
     }
 }
