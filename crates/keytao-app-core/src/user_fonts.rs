@@ -20,18 +20,16 @@ use keytao_theme::font_resolution::metadata::{
 use sha2::{Digest, Sha256};
 #[cfg(feature = "font-import")]
 use std::{
-    collections::HashSet,
     fmt::Write as _,
-    io::Write,
+    io::{Read, Write},
 };
 use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Read},
+    collections::{BTreeMap, HashSet},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
     },
 };
 #[cfg(feature = "font-import")]
@@ -52,6 +50,20 @@ const MAX_TRASH_FILENAME_BYTES: usize = 255;
 const MAX_COMPOSITE_PARTS: u32 = 1_000;
 #[cfg(feature = "font-import")]
 const MAX_COMPOSITE_DEPTH: u16 = 16;
+/// Upstream `wuff` (0.2.10) hard-caps WOFF2 decoded output at 128 MiB.
+/// Use the smaller of `MAX_FONT_BYTES` and `wuff`'s own cap so oversized WOFF2
+/// files always report `REASON_TOO_LARGE` (`文件太大`) instead of `文件已损坏`.
+#[cfg(feature = "font-import")]
+const WUFF_WOFF2_MAX_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(feature = "font-import")]
+const fn max_woff2_decoded_bytes(max_font_bytes: usize) -> usize {
+    if max_font_bytes < WUFF_WOFF2_MAX_OUTPUT_BYTES {
+        max_font_bytes
+    } else {
+        WUFF_WOFF2_MAX_OUTPUT_BYTES
+    }
+}
 
 static USER_FONTS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -178,7 +190,9 @@ pub fn import_fonts_at(
     cleanup_trashed_fonts_unlocked(&fonts_dir);
 
     let mut imported = Vec::<String>::new();
+    let mut seen_imported = HashSet::<String>::new();
     let mut imported_aliases = Vec::<String>::new();
+    let mut seen_aliases = HashSet::<String>::new();
     let mut failed = Vec::<FontImportFailure>::new();
 
     for path in paths {
@@ -186,18 +200,12 @@ pub fn import_fonts_at(
         match import_single_font(&fonts_dir, path) {
             Ok((families, aliases)) => {
                 for family in families {
-                    if !imported
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(&family))
-                    {
+                    if seen_imported.insert(family.to_ascii_lowercase()) {
                         imported.push(family);
                     }
                 }
                 for alias in aliases {
-                    if !imported_aliases
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(&alias))
-                    {
+                    if seen_aliases.insert(alias.to_ascii_lowercase()) {
                         imported_aliases.push(alias);
                     }
                 }
@@ -260,6 +268,7 @@ fn delete_imported_font_with_remover(
 
     let mut matched_files = Vec::new();
     let mut matched_aliases = vec![target.to_owned()];
+    let mut seen_matched = HashSet::from([target.to_ascii_lowercase()]);
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -271,26 +280,22 @@ fn delete_imported_font_with_remover(
             continue;
         };
         let mut file_aliases = Vec::new();
+        let mut seen_file_aliases = HashSet::new();
+        let mut seen_name_ptrs = HashSet::new();
         for face in &parsed.faces {
-            for alias in &face.families {
-                if !file_aliases
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(alias))
-                {
+            if !seen_name_ptrs.insert(Arc::as_ptr(&face.names) as usize) {
+                continue;
+            }
+            for alias in &face.names.families {
+                if seen_file_aliases.insert(alias.to_ascii_lowercase()) {
                     file_aliases.push(alias.clone());
                 }
             }
         }
-        if file_aliases
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(target))
-        {
+        if seen_file_aliases.contains(&target.to_ascii_lowercase()) {
             matched_files.push(path);
             for alias in file_aliases {
-                if !matched_aliases
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
-                {
+                if seen_matched.insert(alias.to_ascii_lowercase()) {
                     matched_aliases.push(alias);
                 }
             }
@@ -359,6 +364,7 @@ pub(crate) fn scan_imported_font_families(
     fonts_dir: &Path,
 ) -> BTreeMap<String, ImportedFontCatalogEntry> {
     let mut families = BTreeMap::<String, ImportedFontCatalogEntry>::new();
+    let mut entry_aliases = BTreeMap::<String, HashSet<String>>::new();
     let Ok(entries) = fs::read_dir(fonts_dir) else {
         return families;
     };
@@ -382,20 +388,21 @@ pub(crate) fn scan_imported_font_families(
         let Ok(parsed) = parse_font_metadata_from_file(&path) else {
             continue;
         };
+        let mut merged_name_ptrs = HashSet::<(String, usize)>::new();
         for face in parsed.faces {
-            let primary_family = face.primary_family;
-            let display_name = face.display_name;
+            let primary_family = &face.names.primary_family;
+            let display_name = &face.names.display_name;
             let weight = face.weight;
             let normal_style = face.normal_style;
             let mapped_weight = theme_weight(weight);
 
             let key = families
                 .keys()
-                .find(|existing| existing.eq_ignore_ascii_case(&primary_family))
+                .find(|existing| existing.eq_ignore_ascii_case(primary_family))
                 .cloned()
                 .unwrap_or_else(|| primary_family.clone());
 
-            let entry = families.entry(key).or_insert_with(|| ImportedFontCatalogEntry {
+            let entry = families.entry(key.clone()).or_insert_with(|| ImportedFontCatalogEntry {
                 info: SystemFontFamily {
                     family: primary_family.clone(),
                     display_name: display_name.clone(),
@@ -410,15 +417,14 @@ pub(crate) fn scan_imported_font_families(
             });
 
             if entry.info.display_name == entry.info.family && display_name != primary_family {
-                entry.info.display_name = display_name;
+                entry.info.display_name = display_name.clone();
             }
-            for alias in face.families {
-                if !entry
-                    .all_names
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
-                {
-                    entry.all_names.push(alias);
+            if merged_name_ptrs.insert((key.clone(), Arc::as_ptr(&face.names) as usize)) {
+                let seen = entry_aliases.entry(key).or_default();
+                for alias in &face.names.families {
+                    if seen.insert(alias.to_ascii_lowercase()) {
+                        entry.all_names.push(alias.clone());
+                    }
                 }
             }
             if !entry
@@ -462,7 +468,7 @@ fn import_single_font(
 ) -> Result<(Vec<String>, Vec<String>), &'static str> {
     let raw_bytes = read_bounded_bytes(path)?;
     let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        decode_and_validate_font(&raw_bytes)
+        decode_and_validate_font(raw_bytes)
     }))
     .map_err(|_| REASON_CORRUPT)??;
 
@@ -470,7 +476,11 @@ fn import_single_font(
     Ok((validated.primary_families, validated.all_family_names))
 }
 
-fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<fs::File, &'static str> {
+pub(crate) fn open_font_file_nonblocking(
+    path: &Path,
+    follow_symlinks: bool,
+    max_file_bytes: Option<u64>,
+) -> Result<fs::File, &'static str> {
     let pre_meta = if follow_symlinks {
         fs::metadata(path)
     } else {
@@ -480,7 +490,7 @@ fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<f
     if !pre_meta.is_file() {
         return Err(REASON_READ_FAILED);
     }
-    if pre_meta.len() > MAX_FONT_BYTES as u64 {
+    if max_file_bytes.is_some_and(|limit| pre_meta.len() > limit) {
         return Err(REASON_TOO_LARGE);
     }
 
@@ -501,36 +511,56 @@ fn open_regular_file_nonblocking(path: &Path, follow_symlinks: bool) -> Result<f
     if !handle_meta.is_file() {
         return Err(REASON_READ_FAILED);
     }
-    if handle_meta.len() > MAX_FONT_BYTES as u64 {
+    if max_file_bytes.is_some_and(|limit| handle_meta.len() > limit) {
         return Err(REASON_TOO_LARGE);
     }
     Ok(file)
 }
 
-fn read_handle_bounded(file: fs::File) -> Result<Vec<u8>, &'static str> {
-    let hint = file
+#[cfg(feature = "font-import")]
+fn read_handle_bounded(mut file: fs::File) -> Result<Vec<u8>, &'static str> {
+    let file_len = file
         .metadata()
-        .map(|meta| meta.len() as usize)
-        .unwrap_or(0)
-        .min(1024 * 1024);
-    let mut bytes = Vec::with_capacity(hint);
-    file.take(MAX_FONT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| REASON_READ_FAILED)?;
-    if bytes.len() > MAX_FONT_BYTES {
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0);
+    if file_len > MAX_FONT_BYTES {
         return Err(REASON_TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(file_len)
+        .map_err(|_| REASON_READ_FAILED)?;
+    bytes.resize(file_len, 0);
+    let mut filled = 0usize;
+    while filled < file_len {
+        let n = file
+            .read(&mut bytes[filled..])
+            .map_err(|_| REASON_READ_FAILED)?;
+        if n == 0 {
+            bytes.truncate(filled);
+            return Ok(bytes);
+        }
+        filled += n;
+    }
+    // Probe EOF on a stack buffer so exact-sized files never trigger Vec doubling.
+    let mut extra = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut extra).map_err(|_| REASON_READ_FAILED)?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > MAX_FONT_BYTES {
+            return Err(REASON_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&extra[..n]);
     }
     Ok(bytes)
 }
 
 #[cfg(feature = "font-import")]
 fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let file = open_regular_file_nonblocking(path, true)?;
-    read_handle_bounded(file)
-}
-
-pub(crate) fn read_imported_font_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let file = open_regular_file_nonblocking(path, false)?;
+    let file = open_font_file_nonblocking(path, true, Some(MAX_FONT_BYTES as u64))?;
     read_handle_bounded(file)
 }
 
@@ -572,11 +602,19 @@ fn is_eot_magic(bytes: &[u8]) -> bool {
 }
 
 #[cfg(feature = "font-import")]
-fn decode_and_validate_font(raw_bytes: &[u8]) -> Result<ValidatedFont, &'static str> {
-    let sfnt = match detect_format(raw_bytes) {
-        DetectedFormat::Ttf | DetectedFormat::Otf | DetectedFormat::Collection => raw_bytes.to_vec(),
-        DetectedFormat::Woff1 => decode_woff1_bounded(raw_bytes)?,
-        DetectedFormat::Woff2 => decode_woff2_bounded(raw_bytes)?,
+fn decode_and_validate_font(raw_bytes: Vec<u8>) -> Result<ValidatedFont, &'static str> {
+    let sfnt = match detect_format(&raw_bytes) {
+        DetectedFormat::Ttf | DetectedFormat::Otf | DetectedFormat::Collection => raw_bytes,
+        DetectedFormat::Woff1 => {
+            let decoded = decode_woff1_bounded(&raw_bytes)?;
+            drop(raw_bytes);
+            decoded
+        }
+        DetectedFormat::Woff2 => {
+            let decoded = decode_woff2_bounded(&raw_bytes)?;
+            drop(raw_bytes);
+            decoded
+        }
         DetectedFormat::Unsupported => return Err(REASON_UNSUPPORTED_FORMAT),
         DetectedFormat::NotAFont => return Err(REASON_NOT_A_FONT),
     };
@@ -646,23 +684,23 @@ fn decode_and_validate_font(raw_bytes: &[u8]) -> Result<ValidatedFont, &'static 
         }
     }
 
+    let mut seen_primary = HashSet::new();
+    let mut seen_all = HashSet::new();
+    let mut seen_name_ptrs = HashSet::new();
     for meta in &parsed.faces {
         if !meta.has_valid_head
             || !(MIN_UNITS_PER_EM..=MAX_UNITS_PER_EM).contains(&meta.units_per_em)
         {
             return Err(REASON_CORRUPT);
         }
-        if !primary_families
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&meta.primary_family))
-        {
-            primary_families.push(meta.primary_family.clone());
+        if !seen_name_ptrs.insert(Arc::as_ptr(&meta.names) as usize) {
+            continue;
         }
-        for name in &meta.families {
-            if !all_family_names
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(name))
-            {
+        if seen_primary.insert(meta.names.primary_family.to_ascii_lowercase()) {
+            primary_families.push(meta.names.primary_family.clone());
+        }
+        for name in &meta.names.families {
+            if seen_all.insert(name.to_ascii_lowercase()) {
                 all_family_names.push(name.clone());
             }
         }
@@ -1062,8 +1100,17 @@ fn read_woff2_255_uint16(input: &mut &[u8]) -> Result<u16, &'static str> {
 
 /// Validate WOFF2 header, table directory, and collection directory BEFORE
 /// handing untrusted bytes to `wuff`, preventing collection-header memory bombs.
-#[cfg(feature = "font-import")]
+#[cfg(all(test, feature = "font-import"))]
 fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
+    prevalidate_woff2_header_with_limit(bytes, MAX_FONT_BYTES)
+}
+
+#[cfg(feature = "font-import")]
+fn prevalidate_woff2_header_with_limit(
+    bytes: &[u8],
+    max_font_bytes: usize,
+) -> Result<(), &'static str> {
+    let max_decoded = max_woff2_decoded_bytes(max_font_bytes);
     if bytes.len() < 48 {
         return Err(REASON_CORRUPT);
     }
@@ -1095,7 +1142,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
     {
         return Err(REASON_CORRUPT);
     }
-    if total_sfnt_size > MAX_FONT_BYTES {
+    if total_sfnt_size > max_decoded {
         return Err(REASON_TOO_LARGE);
     }
 
@@ -1124,7 +1171,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
             format != 0
         };
         let orig_len = read_woff2_uint_base128(&mut cursor)? as usize;
-        if orig_len > MAX_FONT_BYTES {
+        if orig_len > max_decoded {
             return Err(REASON_TOO_LARGE);
         }
         let woff_len = if transformed {
@@ -1132,7 +1179,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
             if is_loca && tlen != 0 {
                 return Err(REASON_CORRUPT);
             }
-            if tlen > MAX_FONT_BYTES {
+            if tlen > max_decoded {
                 return Err(REASON_TOO_LARGE);
             }
             tlen
@@ -1142,14 +1189,14 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
         uncompressed_sum = uncompressed_sum
             .checked_add(woff_len)
             .ok_or(REASON_TOO_LARGE)?;
-        if uncompressed_sum > MAX_FONT_BYTES {
+        if uncompressed_sum > max_decoded {
             return Err(REASON_TOO_LARGE);
         }
         let padded = orig_len.checked_next_multiple_of(4).ok_or(REASON_TOO_LARGE)?;
         padded_orig_sum = padded_orig_sum
             .checked_add(padded)
             .ok_or(REASON_TOO_LARGE)?;
-        if padded_orig_sum > MAX_FONT_BYTES {
+        if padded_orig_sum > max_decoded {
             return Err(REASON_TOO_LARGE);
         }
     }
@@ -1179,7 +1226,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
             hdr = hdr
                 .checked_add(12 + usize::from(font_tables) * 16)
                 .ok_or(REASON_TOO_LARGE)?;
-            if hdr > MAX_FONT_BYTES {
+            if hdr > max_decoded {
                 return Err(REASON_TOO_LARGE);
             }
         }
@@ -1191,7 +1238,7 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
     output_header_size = output_header_size
         .checked_add(padded_orig_sum)
         .ok_or(REASON_TOO_LARGE)?;
-    if output_header_size > MAX_FONT_BYTES {
+    if output_header_size > max_decoded {
         return Err(REASON_TOO_LARGE);
     }
 
@@ -1207,16 +1254,22 @@ fn prevalidate_woff2_header(bytes: &[u8]) -> Result<(), &'static str> {
 
 #[cfg(feature = "font-import")]
 fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
-    prevalidate_woff2_header(bytes)?;
+    decode_woff2_with_limit(bytes, MAX_FONT_BYTES)
+}
+
+#[cfg(feature = "font-import")]
+fn decode_woff2_with_limit(bytes: &[u8], max_font_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let max_decoded = max_woff2_decoded_bytes(max_font_bytes);
+    prevalidate_woff2_header_with_limit(bytes, max_font_bytes)?;
 
     let mut too_large = false;
     let sfnt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         wuff::decompress_woff2_with_custom_brotli(bytes, &mut |compressed, expected_len| {
-            if expected_len > MAX_FONT_BYTES {
+            if expected_len > max_decoded {
                 too_large = true;
                 return Err(io::Error::other("font exceeds size limit").into());
             }
-            let limit = expected_len.min(MAX_FONT_BYTES);
+            let limit = expected_len.min(max_decoded);
             let mut decoder =
                 brotli_decompressor::Decompressor::new(compressed, 4096).take((limit + 1) as u64);
             let initial_cap = compressed
@@ -1231,7 +1284,7 @@ fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
                 if read == 0 {
                     break;
                 }
-                if out.len().saturating_add(read) > MAX_FONT_BYTES {
+                if out.len().saturating_add(read) > max_decoded {
                     too_large = true;
                     return Err(io::Error::other("font exceeds size limit").into());
                 }
@@ -1255,7 +1308,7 @@ fn decode_woff2_bounded(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
     })?;
 
-    if too_large || sfnt.len() > MAX_FONT_BYTES {
+    if too_large || sfnt.len() > max_decoded {
         return Err(REASON_TOO_LARGE);
     }
     Ok(sfnt)
@@ -1318,6 +1371,33 @@ fn has_outline_or_bitmap_glyph(face: &Face<'_>) -> bool {
     })
 }
 
+#[cfg(feature = "font-import")]
+fn file_matches_bytes(path: &Path, content: &[u8]) -> bool {
+    let Ok(mut file) = open_font_file_nonblocking(path, false, Some(MAX_FONT_BYTES as u64)) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() != content.len() as u64 {
+        return false;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    while offset < content.len() {
+        let to_read = buf.len().min(content.len() - offset);
+        let Ok(n) = file.read(&mut buf[..to_read]) else {
+            return false;
+        };
+        if n == 0 || buf[..n] != content[offset..offset + n] {
+            return false;
+        }
+        offset += n;
+    }
+    let mut trailing = [0u8; 1];
+    matches!(file.read(&mut trailing), Ok(0))
+}
+
 /// Write `content` atomically to `dest`, creating the temporary file with final
 /// `0o600` permissions on Unix instead of changing permissions after rename.
 #[cfg(feature = "font-import")]
@@ -1337,10 +1417,7 @@ fn write_font_file_atomic(dest: &Path, content: &[u8]) -> io::Result<()> {
                 true
             }
         };
-        if mode_ok
-            && meta.len() == content.len() as u64
-            && read_imported_font_bytes(dest).is_ok_and(|existing| existing == content)
-        {
+        if mode_ok && meta.len() == content.len() as u64 && file_matches_bytes(dest, content) {
             return Ok(());
         }
     }
@@ -2354,8 +2431,8 @@ mod tests {
         assert!(ttf_parser::fonts_in_collection(&beta_bytes).is_none());
         let alpha_meta = parse_font_metadata_from_bytes(&alpha_bytes).unwrap();
         let beta_meta = parse_font_metadata_from_bytes(&beta_bytes).unwrap();
-        assert_eq!(alpha_meta.faces[0].primary_family, "AlphaOnlyLatin");
-        assert_eq!(beta_meta.faces[0].primary_family, "BetaOnlyLatin");
+        assert_eq!(alpha_meta.faces[0].names.primary_family, "AlphaOnlyLatin");
+        assert_eq!(beta_meta.faces[0].names.primary_family, "BetaOnlyLatin");
     }
 
     #[test]
@@ -2547,7 +2624,7 @@ mod tests {
                     }
                 }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_and_validate_font(&mutated)
+                    decode_and_validate_font(mutated)
                 }));
                 let result = outcome.unwrap_or_else(|_| {
                     panic!("decoder panicked on {label} mutated variant {idx}")
@@ -3072,5 +3149,306 @@ mod tests {
             Some("VisibleCollectionFam")
         );
         assert!(resolved_mixed.font.effective_file.is_some());
+    }
+
+    #[test]
+    fn hostile_5460_name_128_face_ttc_imports_and_resolves_within_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+
+        // Build a 128-face TTC sharing one name table with 5,460 distinct 100-char names.
+        let num_names = 5_460usize;
+        let name_chars = 100usize;
+        let storage_chars = name_chars + num_names;
+        let mut string_data = Vec::with_capacity(storage_chars * 2);
+        let mut state: u32 = 0x1234_5678;
+        let mut chars = Vec::with_capacity(storage_chars);
+        for _ in 0..storage_chars {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let ch = (b'A' + ((state >> 24) % 26) as u8) as char;
+            chars.push(ch);
+            string_data.extend_from_slice(&(ch as u16).to_be_bytes());
+        }
+        let first_family: String = chars[..name_chars].iter().collect();
+
+        let header_len = 6 + num_names * 12;
+        let mut hostile_name = Vec::with_capacity(header_len + string_data.len());
+        hostile_name.extend_from_slice(&0u16.to_be_bytes());
+        hostile_name.extend_from_slice(&(num_names as u16).to_be_bytes());
+        hostile_name.extend_from_slice(&(header_len as u16).to_be_bytes());
+        let byte_len = (name_chars * 2) as u16;
+        for i in 0..num_names {
+            let byte_off = (i * 2) as u16;
+            hostile_name.extend_from_slice(&3u16.to_be_bytes());
+            hostile_name.extend_from_slice(&1u16.to_be_bytes());
+            hostile_name.extend_from_slice(&0x0409u16.to_be_bytes());
+            hostile_name.extend_from_slice(&1u16.to_be_bytes());
+            hostile_name.extend_from_slice(&byte_len.to_be_bytes());
+            hostile_name.extend_from_slice(&byte_off.to_be_bytes());
+        }
+        hostile_name.extend_from_slice(&string_data);
+
+        let mut shared_tables = build_minimal_ttf_tables("Placeholder", 400, false, true);
+        for (tag, data) in &mut shared_tables {
+            if tag == b"name" {
+                *data = hostile_name.clone();
+            }
+        }
+        let num_faces = 128usize;
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&(num_faces as u32).to_be_bytes());
+        let offsets_pos = ttc.len();
+        ttc.resize(offsets_pos + num_faces * 4, 0);
+        let count = shared_tables.len() as u16;
+        let selector = (u16::BITS - 1 - count.leading_zeros()) as u16;
+        let search_range = (1u16 << selector) * 16;
+        let range_shift = count * 16 - search_range;
+        let mut dir_starts = Vec::with_capacity(num_faces);
+        for i in 0..num_faces {
+            let face_off = ttc.len() as u32;
+            ttc[offsets_pos + i * 4..offsets_pos + (i + 1) * 4]
+                .copy_from_slice(&face_off.to_be_bytes());
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&count.to_be_bytes());
+            ttc.extend_from_slice(&search_range.to_be_bytes());
+            ttc.extend_from_slice(&selector.to_be_bytes());
+            ttc.extend_from_slice(&range_shift.to_be_bytes());
+            dir_starts.push(ttc.len());
+            ttc.resize(ttc.len() + shared_tables.len() * 16, 0);
+        }
+        let mut table_locs = Vec::with_capacity(shared_tables.len());
+        for (tag, data) in &shared_tables {
+            let offset = ttc.len() as u32;
+            let len = data.len() as u32;
+            let sum = sfnt_checksum(data);
+            ttc.extend_from_slice(data);
+            while ttc.len() % 4 != 0 {
+                ttc.push(0);
+            }
+            table_locs.push((*tag, sum, offset, len));
+        }
+        for dir_start in dir_starts {
+            for (idx, (tag, sum, offset, len)) in table_locs.iter().enumerate() {
+                let entry = dir_start + idx * 16;
+                ttc[entry..entry + 4].copy_from_slice(tag);
+                ttc[entry + 4..entry + 8].copy_from_slice(&sum.to_be_bytes());
+                ttc[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+                ttc[entry + 12..entry + 16].copy_from_slice(&len.to_be_bytes());
+            }
+        }
+
+        let hostile_path = src.join("hostile_names.ttc");
+        fs::write(&hostile_path, &ttc).unwrap();
+
+        let started = std::time::Instant::now();
+        let res = import_fonts_at(&theme_path, &[hostile_path], || Ok(())).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "importing hostile 5460-name TTC took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(res.failed.is_empty(), "expected usable import, got {:?}", res.failed);
+        assert_eq!(res.imported, vec![first_family.clone()]);
+
+        fs::write(&theme_path, format!("font:\n  family: \"{first_family}\"\n")).unwrap();
+        let resolved = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(resolved.font.effective_family.as_deref(), Some(first_family.as_str()));
+        assert!(resolved.font.effective_file.is_some());
+    }
+
+    #[test]
+    fn decode_and_validate_font_reuses_sfnt_buffer_without_copy() {
+        let raw = build_minimal_ttf("ZeroCopyFamily", 400, false);
+        let orig_ptr = raw.as_ptr();
+        let validated = decode_and_validate_font(raw).unwrap();
+        assert_eq!(
+            validated.sfnt.as_ptr(),
+            orig_ptr,
+            "import must move raw_bytes into sfnt without a second full copy"
+        );
+    }
+
+    #[test]
+    fn file_matches_bytes_compares_in_blocks_and_detects_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("block.bin");
+        let mut data = vec![0xA5u8; 200 * 1024 + 17];
+        data[0] = 0x11;
+        data[131_072] = 0x22;
+        *data.last_mut().unwrap() = 0x33;
+        fs::write(&path, &data).unwrap();
+        assert!(file_matches_bytes(&path, &data));
+
+        let mut changed = data.clone();
+        *changed.last_mut().unwrap() ^= 0xFF;
+        assert!(!file_matches_bytes(&path, &changed));
+        assert!(!file_matches_bytes(&path, &data[..data.len() - 1]));
+
+        let mut extended = data.clone();
+        extended.push(0);
+        assert!(!file_matches_bytes(&path, &extended));
+    }
+
+    #[test]
+    fn woff2_above_decoder_limit_reports_too_large_not_corrupt() {
+        assert_eq!(
+            max_woff2_decoded_bytes(100 * 1024 * 1024),
+            100 * 1024 * 1024
+        );
+        assert_eq!(
+            max_woff2_decoded_bytes(200 * 1024 * 1024),
+            WUFF_WOFF2_MAX_OUTPUT_BYTES
+        );
+
+        // Build a WOFF2 whose decoded output is 130 MiB (above wuff's 128 MiB cap).
+        let big_size: u32 = 130 * 1024 * 1024;
+        let mut woff2_130m = encode_woff2_from_sfnt(&build_minimal_ttf("BigWoff2", 400, false));
+        woff2_130m[16..20].copy_from_slice(&big_size.to_be_bytes());
+        assert_eq!(decode_woff2_bounded(&woff2_130m), Err(REASON_TOO_LARGE));
+        assert_eq!(
+            decode_woff2_with_limit(&woff2_130m, 200 * 1024 * 1024),
+            Err(REASON_TOO_LARGE),
+            "WOFF2 exceeding wuff's 128 MiB cap must still say 文件太大, not 文件已损坏"
+        );
+
+        // Lying totalSfntSize (50 MiB) with table origLength = 130 MiB also says 文件太大.
+        let mut lying_dir = Vec::new();
+        lying_dir.push(63u8); // custom tag, untransformed
+        lying_dir.extend_from_slice(b"XDAT");
+        encode_uint_base128(big_size, &mut lying_dir);
+        let compressed = [0x06u8]; // minimal placeholder compressed stream
+        let mut lying_woff2 = vec![0u8; 48];
+        lying_woff2[0..4].copy_from_slice(b"wOF2");
+        lying_woff2[4..8].copy_from_slice(b"\x00\x01\x00\x00");
+        lying_woff2[12..14].copy_from_slice(&1u16.to_be_bytes());
+        lying_woff2[16..20].copy_from_slice(&(50 * 1024 * 1024u32).to_be_bytes());
+        lying_woff2[20..24].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+        lying_woff2[24..26].copy_from_slice(&1u16.to_be_bytes());
+        lying_woff2.extend_from_slice(&lying_dir);
+        lying_woff2.extend_from_slice(&compressed);
+        while lying_woff2.len() % 4 != 0 {
+            lying_woff2.push(0);
+        }
+        let wlen = lying_woff2.len() as u32;
+        lying_woff2[8..12].copy_from_slice(&wlen.to_be_bytes());
+        assert_eq!(
+            decode_woff2_with_limit(&lying_woff2, 200 * 1024 * 1024),
+            Err(REASON_TOO_LARGE)
+        );
+    }
+
+    #[test]
+    fn imported_alias_hiding_system_family_is_not_listed_twice_and_agrees_with_preview_and_theme() {
+        let system_only = list_system_font_families_in(None).unwrap();
+        let Some(existing) = system_only.iter().find(|f| !f.imported) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+        let fonts_dir = user_fonts_dir(&theme_path);
+
+        // Build an imported font whose en-US primary is CustomAliasShadowPrimary
+        // and whose secondary zh-CN alias matches the system family name.
+        let mut tables = build_minimal_ttf_tables("CustomAliasShadowPrimary", 400, false, true);
+        let records: [(u16, u16, &str); 3] = [
+            (0x0409, 1, "CustomAliasShadowPrimary"),
+            (0x0804, 1, existing.family.as_str()),
+            (0x0409, 2, "Regular"),
+        ];
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for (lang, id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((lang, id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut name_table = Vec::with_capacity(header_len + string_data.len());
+        name_table.extend_from_slice(&0u16.to_be_bytes());
+        name_table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (lang, id, len, offset) in entries {
+            name_table.extend_from_slice(&3u16.to_be_bytes());
+            name_table.extend_from_slice(&1u16.to_be_bytes());
+            name_table.extend_from_slice(&lang.to_be_bytes());
+            name_table.extend_from_slice(&id.to_be_bytes());
+            name_table.extend_from_slice(&len.to_be_bytes());
+            name_table.extend_from_slice(&offset.to_be_bytes());
+        }
+        name_table.extend_from_slice(&string_data);
+        for (tag, data) in &mut tables {
+            if tag == b"name" {
+                *data = name_table.clone();
+            }
+        }
+        let font_bytes = pack_sfnt(*b"\x00\x01\x00\x00", &tables);
+        let custom = src.join("alias_shadow.ttf");
+        fs::write(&custom, &font_bytes).unwrap();
+
+        let imported = import_fonts_at(&theme_path, &[custom], || Ok(())).unwrap();
+        assert!(imported.failed.is_empty());
+        assert_eq!(imported.imported, vec!["CustomAliasShadowPrimary"]);
+
+        // 1) List must include the imported primary and must NOT also list the shadowed system family.
+        let merged = list_system_font_families_in(Some(&fonts_dir)).unwrap();
+        assert!(
+            merged
+                .iter()
+                .any(|f| f.imported && f.family == "CustomAliasShadowPrimary"),
+            "imported primary family must be listed"
+        );
+        assert!(
+            !merged
+                .iter()
+                .any(|f| !f.imported && f.family.eq_ignore_ascii_case(&existing.family)),
+            "system family {:?} hidden by imported alias must not also appear in list",
+            existing.family
+        );
+
+        // 2) Preview and theme must agree on the imported file for both primary and alias.
+        let preview_primary =
+            system_font_path_in(Some(&fonts_dir), "CustomAliasShadowPrimary").unwrap();
+        let preview_alias = system_font_path_in(Some(&fonts_dir), &existing.family).unwrap();
+        assert_eq!(preview_primary, preview_alias);
+        assert!(Path::new(&preview_alias).starts_with(&fonts_dir));
+
+        let bytes_primary =
+            load_system_font_bytes_in(Some(&fonts_dir), "CustomAliasShadowPrimary".to_owned())
+                .unwrap();
+        let bytes_alias =
+            load_system_font_bytes_in(Some(&fonts_dir), existing.family.clone()).unwrap();
+        assert_eq!(bytes_primary, bytes_alias);
+
+        for choice in ["CustomAliasShadowPrimary", existing.family.as_str()] {
+            fs::write(
+                &theme_path,
+                format!("font:\n  family: {}\n", serde_json::to_string(choice).unwrap()),
+            )
+            .unwrap();
+            let resolved = resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&theme_path),
+                EffectiveColorScheme::Light,
+            );
+            assert_eq!(
+                resolved.font.effective_file.as_deref(),
+                Some(preview_primary.as_str()),
+                "theme resolution for {choice:?} must agree with preview"
+            );
+        }
     }
 }

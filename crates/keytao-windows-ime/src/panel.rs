@@ -90,18 +90,7 @@ use crate::{
 // ── Font loader ───────────────────────────────────────────────────────────────
 
 const FONT_PROBE_SIZE: f32 = 24.0;
-/// Cap full-file heap reads on network or removable drives so one font cannot
-/// commit 200 MiB of private memory in every Windows host process.
-const MAX_PRIVATE_READ_FONT_BYTES: u64 = 100 * 1024 * 1024;
 const DRIVE_FIXED: u32 = 3;
-
-fn imported_font_size_limit(fixed_drive: bool) -> u64 {
-    if fixed_drive {
-        keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES
-    } else {
-        MAX_PRIVATE_READ_FONT_BYTES
-    }
-}
 const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
 const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
 const MAX_PIXMAP_WIDTH: u32 = 4096;
@@ -293,20 +282,16 @@ fn map_font(path: &Path) -> Option<FontData> {
 }
 
 /// Map an imported font from a fixed local drive instead of copying it into
-/// private memory; read from network/removable volumes with a 100 MiB cap to
+/// private memory; read from network/removable volumes instead of mapping to
 /// avoid SEH EXCEPTION_IN_PAGE_ERROR when the volume disconnects.
 fn load_imported_font_data(path: &Path) -> Option<FontData> {
     let file = open_shared_read(path)?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 {
+    let limit = keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit {
         return None;
     }
-    let fixed_drive = is_on_fixed_drive(&file);
-    let limit = imported_font_size_limit(fixed_drive);
-    if meta.len() > limit {
-        return None;
-    }
-    if fixed_drive {
+    if is_on_fixed_drive(&file) {
         // SAFETY: the file lives on a fixed local volume, is opened without
         // FILE_SHARE_WRITE, Windows refuses to truncate a mapped file, and
         // FILE_SHARE_DELETE lets the App rename an in-use file to `.trash-*`.
@@ -3177,22 +3162,5 @@ mod tests {
         clear_font_cache();
         drop(renderer);
         std::fs::remove_file(&hostile_path).expect("delete hostile font after clear");
-    }
-
-    #[test]
-    fn imported_font_size_limits_follow_theme_for_mmap_and_cap_private_reads() {
-        let mib = 1024 * 1024;
-        assert_eq!(
-            super::imported_font_size_limit(true),
-            keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES
-        );
-        assert_eq!(super::imported_font_size_limit(true), 200 * mib);
-        assert_eq!(
-            super::imported_font_size_limit(false),
-            super::MAX_PRIVATE_READ_FONT_BYTES
-        );
-        assert_eq!(super::imported_font_size_limit(false), 100 * mib);
-        assert!(150 * mib <= super::imported_font_size_limit(true));
-        assert!(150 * mib > super::imported_font_size_limit(false));
     }
 }
