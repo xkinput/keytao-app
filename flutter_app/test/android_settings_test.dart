@@ -1,6 +1,9 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
+import 'package:keytao/src/ui/features/settings/keyboard_preview.dart';
 
 void main() {
   test('editing one keyboard setting preserves the entire original DTO', () {
@@ -152,5 +155,71 @@ void main() {
     expect(reset.clipboardSuggestionTimeoutSec, 30);
     expect(reset.clipboardReturnAfterPaste, isTrue);
     expect(reset.clipboardHideSensitive, isTrue);
+  });
+
+  test('split keyboard preview ignores non-numeric and out-of-range key gaps without throwing', () {
+    final layoutJson = jsonEncode({
+      'rows': [
+        [
+          {'label': 'q', 'weight': 1, 'gapLeft': 'bad', 'gapRight': 5.0},
+          {'label': 'w', 'weight': 1, 'gapLeft': -1.0, 'gapRight': true},
+          {'label': 'e', 'weight': 1, 'gapLeft': 0.5},
+          {'label': 'r', 'weight': 1},
+          {'label': 't', 'weight': 1},
+          {'label': 'y', 'weight': 1},
+          {'label': 'u', 'weight': 1},
+        ],
+        [
+          {'label': '空格', 'weight': 5},
+        ],
+      ],
+    });
+    final settings = AndroidImeInputSettingsDto(
+      hapticsEnabled: true,
+      hapticIntensity: 50,
+      enterKeyBehavior: 'newline',
+      keyPreviewEnabled: true,
+      longPressDelayMs: 300,
+      keyboardHeightScale: 100,
+      deleteSpeed: 'normal',
+      englishMode: 'schema',
+      backspaceGestureMode: 'selectThenDelete',
+      keyboardHeightDp: 238,
+      candidateBarHeightDp: 50,
+      swipeThresholdDp: 28,
+      keySoundEnabled: false,
+      keySoundVolume: 50,
+      keyHintVisible: true,
+      mnemonicHintsEnabled: false,
+      flickKeysEnabled: true,
+      numberRowEnabled: false,
+      candidateFontScale: 1.0,
+      doubleSpacePeriodEnabled: false,
+      symbolAutoReturn: false,
+      phrases: const [],
+      clipboardHistoryEnabled: true,
+      clipboardHistoryLimit: 50,
+      clipboardSuggestionEnabled: true,
+      clipboardSuggestionTimeoutSec: 30,
+      clipboardReturnAfterPaste: false,
+      clipboardHideSensitive: true,
+      floatingPortraitEnabled: false,
+      floatingPortraitScale: 100,
+      floatingLandscapeEnabled: true,
+      floatingLandscapeScale: 100,
+      configPath: '',
+      reloadStampPath: '',
+      keyboardLayoutJson: layoutJson,
+      message: '',
+    );
+    final split = splitKeyboardLayoutForPreview(settings);
+    expect(split, isNotNull);
+    final decoded = jsonDecode(split!) as Map<String, dynamic>;
+    final row0 = (decoded['rows'] as List).first as List;
+    final gap = row0.firstWhere(
+      (k) => (k as Map<String, dynamic>)['value'] == 'split-gap',
+    ) as Map<String, dynamic>;
+    // Valid row0 weight = 7 keys + 0.5 valid gap = 7.5; split gap = 7.5 * 0.11 = 0.825.
+    expect((gap['weight'] as num).toDouble(), closeTo(0.825, 1e-6));
   });
 }
