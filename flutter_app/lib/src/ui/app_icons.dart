@@ -17,6 +17,7 @@ abstract final class AppIcons {
   static const arrowBarToUp = IconData(0xec8b, fontFamily: _family);
   static const arrowBigUp = IconData(0xeddd, fontFamily: _family);
   static const arrowBigUpFilled = IconData(0xf6cf, fontFamily: _family);
+  static const arrowForwardUp = IconData(0xeb78, fontFamily: _family);
   static const arrowLeft = IconData(0xea19, fontFamily: _family);
   static const arrowRight = IconData(0xea1f, fontFamily: _family);
   static const backspace = IconData(0xea2d, fontFamily: _family);
@@ -36,6 +37,7 @@ abstract final class AppIcons {
   static const circleCheck = IconData(0xea67, fontFamily: _family);
   static const circleX = IconData(0xea6a, fontFamily: _family);
   static const clipboard = IconData(0xea6f, fontFamily: _family);
+  static const clipboardText = IconData(0xf089, fontFamily: _family);
   static const clockHour4 = IconData(0xf319, fontFamily: _family);
   static const cloud = IconData(0xea76, fontFamily: _family);
   static const cloudOff = IconData(0xed3e, fontFamily: _family);
