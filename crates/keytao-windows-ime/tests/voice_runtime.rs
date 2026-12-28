@@ -31,7 +31,7 @@ use voice_runtime::{
 };
 use voice_state::{
     FieldMatch, FieldSnapshot, VoiceClientAction, VoiceController, VoiceRpcResult,
-    VOICE_COMMIT_TIMEOUT,
+    VOICE_COMMIT_TIMEOUT, VOICE_REQUEST_TIMEOUT,
 };
 
 fn finished_view(finished_id: u64, text: &str) -> VoiceView {
@@ -975,6 +975,7 @@ fn stop_at_each_step_of_opening_aborts_cleanly_and_cancels_hello_io() {
                 &mut self,
                 pipe: &Self::Pipe,
                 stop: &AtomicBool,
+                _deadline: Instant,
             ) -> Result<(), VoiceRpcResult> {
                 self.saw_hello.store(true, Ordering::Release);
                 if self.pause_at == OpenStep::SendHello {
@@ -1005,6 +1006,7 @@ fn stop_at_each_step_of_opening_aborts_cleanly_and_cancels_hello_io() {
                 _pipe: &Self::Pipe,
                 _request: Request,
                 _stop: &AtomicBool,
+                _deadline: Instant,
             ) -> Result<VoiceRpcResult, PipeRequestError> {
                 self.saw_request.store(true, Ordering::Release);
                 Ok(VoiceRpcResult::View(VoiceView::default()))
@@ -1119,6 +1121,8 @@ fn stop_at_each_step_of_opening_aborts_cleanly_and_cancels_hello_io() {
 fn managed_transport_increments_connection_id_on_reconnect() {
     struct ReconnectBackend {
         fail_next_request: bool,
+        hello_deadlines: Arc<Mutex<Vec<Instant>>>,
+        request_deadlines: Arc<Mutex<Vec<Instant>>>,
     }
     impl VoicePipeBackend for ReconnectBackend {
         type Pipe = usize;
@@ -1128,7 +1132,13 @@ fn managed_transport_increments_connection_id_on_reconnect() {
         fn verify_server(&mut self, _pipe: &usize) -> Result<(), VoiceRpcResult> {
             Ok(())
         }
-        fn send_hello(&mut self, _pipe: &usize, _stop: &AtomicBool) -> Result<(), VoiceRpcResult> {
+        fn send_hello(
+            &mut self,
+            _pipe: &usize,
+            _stop: &AtomicBool,
+            deadline: Instant,
+        ) -> Result<(), VoiceRpcResult> {
+            self.hello_deadlines.lock().unwrap().push(deadline);
             Ok(())
         }
         fn send_request(
@@ -1136,7 +1146,9 @@ fn managed_transport_increments_connection_id_on_reconnect() {
             _pipe: &usize,
             _request: Request,
             _stop: &AtomicBool,
+            deadline: Instant,
         ) -> Result<VoiceRpcResult, PipeRequestError> {
+            self.request_deadlines.lock().unwrap().push(deadline);
             if self.fail_next_request {
                 self.fail_next_request = false;
                 Err(PipeRequestError::ClosePipe)
@@ -1150,11 +1162,25 @@ fn managed_transport_increments_connection_id_on_reconnect() {
     }
 
     let stop = AtomicBool::new(false);
+    let hello_deadlines = Arc::new(Mutex::new(Vec::new()));
+    let request_deadlines = Arc::new(Mutex::new(Vec::new()));
     let mut transport = ManagedVoiceTransport::new(ReconnectBackend {
         fail_next_request: false,
+        hello_deadlines: Arc::clone(&hello_deadlines),
+        request_deadlines: Arc::clone(&request_deadlines),
     });
+    let before_cold = Instant::now();
     let (conn1, _) = transport.send(Request::VoiceToggle, &stop);
     assert_eq!(conn1, 1);
+    // Cold send shares one single 2 s deadline across Hello and the first request.
+    {
+        let hd = hello_deadlines.lock().unwrap();
+        let rd = request_deadlines.lock().unwrap();
+        assert_eq!(hd.len(), 1);
+        assert_eq!(rd.len(), 1);
+        assert_eq!(hd[0], rd[0], "cold send must share one deadline between Hello and request");
+        assert!(rd[0].saturating_duration_since(before_cold) <= VOICE_REQUEST_TIMEOUT + Duration::from_millis(50));
+    }
     let (conn1_again, _) = transport.send(Request::VoicePoll { ack: 0 }, &stop);
     assert_eq!(conn1_again, 1);
 

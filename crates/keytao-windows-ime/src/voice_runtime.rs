@@ -8,11 +8,12 @@ use std::{
         atomic::{AtomicBool, AtomicIsize, Ordering},
         Arc, Condvar, Mutex,
     },
+    time::Instant,
 };
 
 use keytao_ime_ipc::{Request, VoiceView};
 
-use crate::voice_state::VoiceRpcResult;
+use crate::voice_state::{VoiceRpcResult, VOICE_REQUEST_TIMEOUT};
 
 const MAX_MAILBOX_ITEMS: usize = 16;
 pub(crate) const MAX_VOICE_WINDOW_SYNC_PASSES: usize = 8;
@@ -34,12 +35,18 @@ pub(crate) trait VoicePipeBackend: Send + 'static {
 
     fn open_pipe(&mut self) -> Result<Self::Pipe, VoiceRpcResult>;
     fn verify_server(&mut self, pipe: &Self::Pipe) -> Result<(), VoiceRpcResult>;
-    fn send_hello(&mut self, pipe: &Self::Pipe, stop: &AtomicBool) -> Result<(), VoiceRpcResult>;
+    fn send_hello(
+        &mut self,
+        pipe: &Self::Pipe,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), VoiceRpcResult>;
     fn send_request(
         &mut self,
         pipe: &Self::Pipe,
         request: Request,
         stop: &AtomicBool,
+        deadline: Instant,
     ) -> Result<VoiceRpcResult, PipeRequestError>;
     fn send_cancel_best_effort(&mut self, pipe: &Self::Pipe, stop: &AtomicBool);
     fn cancel_io(pipe: &Self::Pipe);
@@ -89,7 +96,11 @@ impl<B: VoicePipeBackend> ManagedVoiceTransport<B> {
         self.backend.close_pipe(pipe);
     }
 
-    fn ensure_connection(&mut self, stop: &AtomicBool) -> Result<(), VoiceRpcResult> {
+    fn ensure_connection(
+        &mut self,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), VoiceRpcResult> {
         if self.pipe.is_some() {
             return Ok(());
         }
@@ -112,7 +123,7 @@ impl<B: VoicePipeBackend> ManagedVoiceTransport<B> {
             self.abort_opening(pipe);
             return Err(VoiceRpcResult::TransientError);
         }
-        if let Err(err) = self.backend.send_hello(&pipe, stop) {
+        if let Err(err) = self.backend.send_hello(&pipe, stop, deadline) {
             self.abort_opening(pipe);
             return Err(err);
         }
@@ -134,11 +145,14 @@ impl<B: VoicePipeBackend> Drop for ManagedVoiceTransport<B> {
 
 impl<B: VoicePipeBackend> VoiceTransport for ManagedVoiceTransport<B> {
     fn send(&mut self, request: Request, stop: &AtomicBool) -> (u64, VoiceRpcResult) {
+        // Share a single VOICE_REQUEST_TIMEOUT budget across Hello and the
+        // first request on a cold connection.
+        let deadline = Instant::now() + VOICE_REQUEST_TIMEOUT;
         if stop.load(Ordering::Acquire) {
             self.close();
             return (self.connection_id, VoiceRpcResult::TransientError);
         }
-        if let Err(err) = self.ensure_connection(stop) {
+        if let Err(err) = self.ensure_connection(stop, deadline) {
             return (self.connection_id, err);
         }
         if stop.load(Ordering::Acquire) {
@@ -147,7 +161,7 @@ impl<B: VoicePipeBackend> VoiceTransport for ManagedVoiceTransport<B> {
         }
         let conn_id = self.connection_id;
         let pipe = self.pipe.as_ref().unwrap().clone();
-        match self.backend.send_request(&pipe, request, stop) {
+        match self.backend.send_request(&pipe, request, stop, deadline) {
             Ok(result) => (conn_id, result),
             Err(PipeRequestError::Unsupported) => {
                 self.close();

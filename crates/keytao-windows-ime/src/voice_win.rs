@@ -1330,9 +1330,16 @@ fn drain_worker_results(shared_state: &SharedState, sync_now: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{destroy_voice, ensure_voice_worker};
+    use super::{
+        destroy_voice, ensure_voice_worker, VoiceWindow, VOICE_RPC_RESULT_MESSAGE,
+    };
     use crate::globals::is_module_pinned;
     use crate::state::new_shared_state;
+    use crate::voice_state::VoiceRpcResult;
+    use keytao_ime_ipc::VoiceView;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
 
     #[test]
     fn worker_start_pins_module_before_spawning() {
@@ -1358,5 +1365,68 @@ mod tests {
         assert!(state.borrow().voice_worker.is_some());
         destroy_voice(&state);
         assert!(state.borrow().voice_worker.is_none());
+    }
+
+    #[test]
+    fn ensure_window_wakes_pre_hwnd_mailbox_items_and_skips_empty_mailbox() {
+        // 1. Pre-HWND queued item must cause ensure_window to post VOICE_RPC_RESULT_MESSAGE.
+        let state = new_shared_state();
+        let (result_hwnd, mailbox) = {
+            let st = state.borrow();
+            (
+                Arc::clone(&st.voice_result_hwnd),
+                Arc::clone(&st.voice_mailbox),
+            )
+        };
+        mailbox
+            .lock()
+            .unwrap()
+            .push_back((1, VoiceRpcResult::View(VoiceView::default())));
+        let mut win = VoiceWindow::new(result_hwnd, mailbox);
+        assert!(win.ensure_window(&Rc::downgrade(&state)));
+        let mut msg = MSG::default();
+        let woke = unsafe {
+            PeekMessageW(
+                &mut msg,
+                win.hwnd,
+                VOICE_RPC_RESULT_MESSAGE,
+                VOICE_RPC_RESULT_MESSAGE,
+                PM_REMOVE,
+            )
+        }
+        .as_bool();
+        assert!(
+            woke,
+            "ensure_window must post VOICE_RPC_RESULT_MESSAGE when mailbox already holds items"
+        );
+        win.destroy();
+
+        // 2. Empty mailbox must not post a spurious VOICE_RPC_RESULT_MESSAGE.
+        let state_empty = new_shared_state();
+        let (result_hwnd_empty, mailbox_empty) = {
+            let st = state_empty.borrow();
+            (
+                Arc::clone(&st.voice_result_hwnd),
+                Arc::clone(&st.voice_mailbox),
+            )
+        };
+        let mut win_empty = VoiceWindow::new(result_hwnd_empty, mailbox_empty);
+        assert!(win_empty.ensure_window(&Rc::downgrade(&state_empty)));
+        let mut msg_empty = MSG::default();
+        let woke_empty = unsafe {
+            PeekMessageW(
+                &mut msg_empty,
+                win_empty.hwnd,
+                VOICE_RPC_RESULT_MESSAGE,
+                VOICE_RPC_RESULT_MESSAGE,
+                PM_REMOVE,
+            )
+        }
+        .as_bool();
+        assert!(
+            !woke_empty,
+            "ensure_window must not post VOICE_RPC_RESULT_MESSAGE for an empty mailbox"
+        );
+        win_empty.destroy();
     }
 }

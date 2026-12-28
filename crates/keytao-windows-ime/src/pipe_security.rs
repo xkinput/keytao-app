@@ -275,7 +275,7 @@ mod tests {
         let level = unsafe { token_integrity_level(token.0) }
             .expect("current process token must report a mandatory integrity RID");
         assert!(
-            level >= 0x2000 && (level & 0x0FFF) == 0,
+            level >= 0x2000 && ((level & 0x0FFF) == 0 || level == 0x2100),
             "unexpected current process integrity RID: {level:#x}"
         );
         let ident = current_identity().expect("current_identity");

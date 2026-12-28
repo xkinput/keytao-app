@@ -1197,6 +1197,7 @@ impl crate::voice_runtime::VoicePipeBackend for VoicePipeClient {
         &mut self,
         pipe: &Self::Pipe,
         stop: &AtomicBool,
+        deadline: Instant,
     ) -> Result<(), crate::voice_state::VoiceRpcResult> {
         let Some(identity) = self.identity.as_ref() else {
             return Err(crate::voice_state::VoiceRpcResult::TransientError);
@@ -1205,7 +1206,6 @@ impl crate::voice_runtime::VoicePipeBackend for VoicePipeClient {
         let reaper = self
             .reaper()
             .map_err(|()| crate::voice_state::VoiceRpcResult::TransientError)?;
-        let deadline = Instant::now() + crate::voice_state::VOICE_REQUEST_TIMEOUT;
         match send_pipe_request(
             pipe,
             &reaper,
@@ -1232,11 +1232,11 @@ impl crate::voice_runtime::VoicePipeBackend for VoicePipeClient {
         pipe: &Self::Pipe,
         request: Request,
         stop: &AtomicBool,
+        deadline: Instant,
     ) -> Result<crate::voice_state::VoiceRpcResult, crate::voice_runtime::PipeRequestError> {
         let reaper = self
             .reaper()
             .map_err(|()| crate::voice_runtime::PipeRequestError::ClosePipe)?;
-        let deadline = Instant::now() + crate::voice_state::VOICE_REQUEST_TIMEOUT;
         match send_pipe_request(
             pipe,
             &reaper,

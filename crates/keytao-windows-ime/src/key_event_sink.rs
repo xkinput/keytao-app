@@ -5667,7 +5667,7 @@ mod tests {
         should_apply_processed_state, should_arm_caret_reprobe, should_consume_processed_state,
         should_hold_panel_anchor, should_schedule_layout_reposition,
         system_caret_extent_is_usable, AdjacentChar, CaretSource, CompositionPlan,
-        CompositionTarget, ImeWriteSessionGuard,
+        CompositionTarget, ImeWriteSessionGuard, VoiceEditSessionGuard,
     };
 
     fn empty_state() -> ImeState {
@@ -5779,6 +5779,33 @@ mod tests {
         assert!(state.borrow().composition_clear_pending);
         drop(outer);
         assert!(!state.borrow().ime_write_session_active);
+    }
+
+    #[test]
+    fn voice_edit_session_guard_restores_flag_on_normal_nested_and_unwind_exit() {
+        let state = crate::state::new_shared_state();
+        {
+            let outer = VoiceEditSessionGuard::enter(&state);
+            assert!(state.borrow().voice_edit_session_active);
+
+            // flush_pending_ime_ui must defer while voice_edit_session_active is set.
+            state.borrow_mut().windows_dirty = false;
+            crate::state::flush_pending_ime_ui(&state);
+            assert!(state.borrow().windows_dirty);
+
+            drop(VoiceEditSessionGuard::enter(&state));
+            assert!(state.borrow().voice_edit_session_active);
+            drop(outer);
+        }
+        assert!(!state.borrow().voice_edit_session_active);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = VoiceEditSessionGuard::enter(&state);
+            assert!(state.borrow().voice_edit_session_active);
+            panic!("voice edit session panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!state.borrow().voice_edit_session_active);
     }
 
     #[test]

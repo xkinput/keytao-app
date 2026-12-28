@@ -1133,6 +1133,7 @@ fn voice_commit_uses_async_session_and_acks_only_after_write() {
     assert_eq!(&*host.text.borrow(), "语音提交");
     assert_eq!(state.borrow().voice.pending_ack(), 7);
     assert!(state.borrow().voice.is_written(1, 7));
+    assert!(!state.borrow().voice_edit_session_active);
 }
 
 #[test]
@@ -1203,4 +1204,5 @@ fn voice_commit_drops_when_input_scope_becomes_password_before_async_session_run
     assert_eq!(&*host.text.borrow(), "");
     assert!(!state.borrow().voice.is_written(1, 12));
     assert!(!state.borrow().voice.is_active());
+    assert!(!state.borrow().voice_edit_session_active);
 }
