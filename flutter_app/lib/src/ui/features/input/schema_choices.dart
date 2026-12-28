@@ -16,159 +16,46 @@ typedef _Schema = ({
   bool ready,
 });
 
-const double schemeMenuLogoSize = 20;
+const _menuLogoSize = 20.0;
+final _unsafeLogoName = RegExp(r'[/\\:\x00]|^\.\.?$|[. ]$');
 
-/// Resolves the logo file path for the currently active schema in [CurrentSchemeCard].
-///
-/// Returns `null` when no scheme is installed, no logo is available, or the
-/// file is missing / already known to be broken.
-String? resolveActiveSchemaLogoPath(AppController c) {
-  if (!c.activeSchemeDownloaded) return null;
-  final activePackage = c.isolatedPackages
-      .where((package) => package.active)
-      .firstOrNull;
-  final packageKey = activePackage?.packageKey ?? c.activeSchemeKey;
-  final schemaId = c.currentSchemaId ?? activePackage?.schemas.firstOrNull?.id;
-  final candidate = _resolveForActive(
-    c,
-    packageKey: packageKey,
-    schemaId: schemaId,
-  );
-  return _usableLogoPath(c, candidate);
-}
-
-/// Resolves the logo file path for one schema entry in the scheme menu.
-String? resolveSchemaLogoPath(
+/// Logo path for a schema (or the active schema when omitted): rendered schema
+/// logo first, then package logo, else null.
+String? schemaLogoPath(
   AppController c, {
-  required String packageKey,
-  required String schemaId,
-  required bool active,
+  String? packageKey,
+  String? schemaId,
+  bool active = true,
 }) {
-  final String? candidate;
-  if (active && schemaId == c.currentSchemaId) {
-    candidate = _resolveForActive(
-      c,
-      packageKey: packageKey,
-      schemaId: schemaId,
-    );
-  } else if (active) {
-    candidate =
-        _renderedSiblingLogo(c.activeSchemaLogoPath, schemaId) ??
-        _renderedUserLogo(c, schemaId) ??
-        (packageKey.isEmpty
-            ? c.effectiveSchemeLogoPath(schemaId)
-            : _packageOrSchemaLogo(c, packageKey, schemaId));
-  } else {
-    candidate = _packageOrSchemaLogo(c, packageKey, schemaId);
-  }
-  return _usableLogoPath(c, candidate);
-}
-
-String? _resolveForActive(
-  AppController c, {
-  required String packageKey,
-  required String? schemaId,
-}) {
+  if (active && !c.activeSchemeDownloaded) return null;
+  final sep = Platform.pathSeparator;
+  final pkg = packageKey ??
+      c.isolatedPackages.where((p) => p.active).firstOrNull?.packageKey ??
+      c.activeSchemeKey;
+  final id = schemaId ?? c.currentSchemaId;
   final activePath = c.activeSchemaLogoPath;
-  if (activePath != null && activePath.isNotEmpty) {
-    final logoDir = _logoDirOf(activePath);
-    if (logoDir != null && schemaId != null && _validLogoName(schemaId)) {
-      final stem = _pngStem(activePath);
-      if (stem != null && stem != schemaId) {
-        return _renderedLogoIn(logoDir, schemaId) ??
-            _renderedUserLogo(c, schemaId) ??
-            _fallbackPackageLogo(c, packageKey, schemaId);
-      }
-    }
+  final inLogoDir = activePath != null &&
+      File(activePath).parent.path.endsWith('$sep.keytao-logo');
+  if (active && id != null && id.isNotEmpty && !_unsafeLogoName.hasMatch(id)) {
+    final dir = inLogoDir
+        ? File(activePath).parent.path
+        : '${c.info.userRoot}$sep.keytao-logo';
+    final rendered = '$dir$sep$id.png';
+    if (File(rendered).existsSync()) return rendered;
+  }
+  if (active &&
+      !inLogoDir &&
+      (schemaId == null || schemaId == c.currentSchemaId) &&
+      activePath != null &&
+      activePath.isNotEmpty &&
+      File(activePath).existsSync()) {
     return activePath;
   }
-  if (schemaId != null) {
-    final rendered = _renderedUserLogo(c, schemaId);
-    if (rendered != null) return rendered;
-  }
-  return _fallbackPackageLogo(c, packageKey, schemaId);
-}
-
-String? _fallbackPackageLogo(
-  AppController c,
-  String packageKey,
-  String? schemaId,
-) {
-  if (packageKey.isNotEmpty) {
-    return _packageOrSchemaLogo(c, packageKey, schemaId);
-  }
-  return (schemaId != null ? c.effectiveSchemeLogoPath(schemaId) : null) ??
-      c.effectiveSchemeLogoPath(c.activeSchemeKey) ??
-      c.installedPackageFor(c.activeSchemeKey)?.logoPath;
-}
-
-String? _packageOrSchemaLogo(
-  AppController c,
-  String packageKey,
-  String? schemaId,
-) {
-  final pkgLogo =
-      c.effectiveSchemeLogoPath(packageKey) ??
-      c.installedPackageFor(packageKey)?.logoPath;
-  if (schemaId != null) {
-    final sibling = _renderedSiblingLogo(pkgLogo, schemaId);
-    if (sibling != null) return sibling;
-  }
-  return pkgLogo;
-}
-
-String? _usableLogoPath(AppController c, String? path) {
-  if (path == null || path.isEmpty) return null;
-  if (!SchemaLogo.isReadableLogoFile(path)) return null;
-  if (SchemaLogo.isBroken(path, c.schemaLogoVersion(path))) return null;
-  return path;
-}
-
-bool _validLogoName(String name) =>
-    name.isNotEmpty &&
-    name != '.' &&
-    name != '..' &&
-    !name.contains('/') &&
-    !name.contains('\\') &&
-    !name.contains(':') &&
-    !name.contains('\x00') &&
-    !name.endsWith('.') &&
-    !name.endsWith(' ');
-
-String? _logoDirOf(String? path) {
-  if (path == null || path.isEmpty) return null;
-  final parent = File(path).parent;
-  final name = parent.path
-      .split(RegExp(r'[/\\]'))
-      .where((segment) => segment.isNotEmpty)
-      .lastOrNull;
-  return name == '.keytao-logo' ? parent.path : null;
-}
-
-String? _pngStem(String path) {
-  final name = path
-      .split(RegExp(r'[/\\]'))
-      .where((segment) => segment.isNotEmpty)
-      .lastOrNull;
-  if (name == null || !name.endsWith('.png')) return null;
-  return name.substring(0, name.length - 4);
-}
-
-String? _renderedLogoIn(String dirPath, String schemaId) {
-  if (!_validLogoName(schemaId)) return null;
-  final path = '$dirPath${Platform.pathSeparator}$schemaId.png';
-  return SchemaLogo.fileExists(path) ? path : null;
-}
-
-String? _renderedSiblingLogo(String? referencePath, String schemaId) {
-  final dir = _logoDirOf(referencePath);
-  return dir == null ? null : _renderedLogoIn(dir, schemaId);
-}
-
-String? _renderedUserLogo(AppController c, String schemaId) {
-  final root = c.info.userRoot;
-  if (root.isEmpty) return null;
-  return _renderedLogoIn('$root${Platform.pathSeparator}.keytao-logo', schemaId);
+  final key = pkg.isNotEmpty ? pkg : (id ?? '');
+  final pkgLogo = key.isEmpty ? null : c.effectiveSchemeLogoPath(key);
+  return pkgLogo != null && pkgLogo.isNotEmpty && File(pkgLogo).existsSync()
+      ? pkgLogo
+      : null;
 }
 
 /// The menu below the name of the current scheme: every schema of the active
@@ -180,17 +67,12 @@ List<MenuEntry> schemaChoices(AppController c) {
     counts[schema.name] = (counts[schema.name] ?? 0) + 1;
   }
   final logos = [
-    for (final schema in all)
-      resolveSchemaLogoPath(
-        c,
-        packageKey: schema.packageKey,
-        schemaId: schema.id,
-        active: schema.active,
-      ),
+    for (final s in all)
+      schemaLogoPath(c, packageKey: s.packageKey, schemaId: s.id, active: s.active),
   ];
-  final anyLogo = logos.any((path) => path != null);
+  final anyLogo = logos.any((p) => p != null);
   return [
-    for (final (index, schema) in all.indexed)
+    for (final (i, schema) in all.indexed)
       MenuEntry(
         [
           schema.name,
@@ -206,19 +88,16 @@ List<MenuEntry> schemaChoices(AppController c) {
         ].join(' · '),
         leading: !anyLogo
             ? null
-            : switch (logos[index]) {
-                final path? => SchemaLogo(
-                  controller: c,
-                  size: schemeMenuLogoSize,
-                  logoPath: path,
-                  appLogoFallback: false,
-                  borderRadius: BorderRadius.circular(AppRadius.xs),
-                  emptyFallback: const SizedBox.square(
-                    dimension: schemeMenuLogoSize,
-                  ),
-                ),
-                null => const SizedBox.square(dimension: schemeMenuLogoSize),
-              },
+            : logos[i] == null
+            ? const SizedBox.square(dimension: _menuLogoSize)
+            : SchemaLogo(
+                controller: c,
+                size: _menuLogoSize,
+                logoPath: logos[i],
+                appLogoFallback: false,
+                borderRadius: BorderRadius.circular(AppRadius.xs),
+                emptyFallback: const SizedBox.square(dimension: _menuLogoSize),
+              ),
         checked:
             schema.active &&
             schema.id == c.currentSchemaId &&

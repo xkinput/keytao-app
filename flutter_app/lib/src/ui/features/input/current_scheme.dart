@@ -354,16 +354,10 @@ class _Heading extends StatelessWidget {
     );
   }
 
-  Widget _nameMenu(BuildContext context, String title, String? caption) =>
-      ValueListenableBuilder<int>(
-        valueListenable: SchemaLogo.brokenLogos,
-        builder: (context, _, _) => _buildNameMenu(context, title, caption),
-      );
-
-  Widget _buildNameMenu(BuildContext context, String title, String? caption) {
+  Widget _nameMenu(BuildContext context, String title, String? caption) {
     final c = controller;
     final choices = schemaChoices(c);
-    final logoPath = resolveActiveSchemaLogoPath(c);
+    final logoPath = schemaLogoPath(c);
     final logo = logoPath == null
         ? null
         : SchemaLogo(
@@ -375,24 +369,19 @@ class _Heading extends StatelessWidget {
             borderRadius: BorderRadius.circular(AppRadius.sm),
             padding: const EdgeInsetsDirectional.only(end: AppSpace.s8),
           );
+    final text = Flexible(
+      child: Text(
+        title,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: AppType.display,
+        strutStyle: AppType.displayStrut,
+      ),
+    );
     if (choices.isEmpty) {
       return KeyedSubtree(
         key: const ValueKey('current-schema-selector'),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ?logo,
-            Flexible(
-              child: Text(
-                title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: AppType.display,
-                strutStyle: AppType.displayStrut,
-              ),
-            ),
-          ],
-        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [?logo, text]),
       );
     }
     Widget trigger(
@@ -413,15 +402,7 @@ class _Heading extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             ?logo,
-            Flexible(
-              child: Text(
-                title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: AppType.display,
-                strutStyle: AppType.displayStrut,
-              ),
-            ),
+            text,
             const SizedBox(width: AppSpace.s8),
             Icon(
               AppIcons.chevronDown,
@@ -444,7 +425,7 @@ class _Heading extends StatelessWidget {
           showAppDialog<void>(
             context,
             builder: (sheetContext) => ListenableBuilder(
-              listenable: Listenable.merge([c, SchemaLogo.brokenLogos]),
+              listenable: c,
               builder: (_, _) => DialogPane(
                 title: '切换方案',
                 child: MenuLines(
