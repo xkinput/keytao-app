@@ -397,19 +397,9 @@ Future<void> _dialogs(_Skin skin) async {
     ..writeAsBytesSync([0x25, 0x50, 0x44, 0x46]);
   await skin.open(
     setUp: (app) {
-      app.core.current = 'my.celadon';
-      final celadon = app.core.find('my.celadon');
-      celadon.source['common']['font'] = {
-        'family': 'LXGW ZhenKai',
-        'weight': 'regular',
-      };
-      for (final look in const ['light', 'dark']) {
-        celadon.looks[look]['font']['family'] = 'LXGW ZhenKai';
-        celadon.looks[look]['font']['effectiveFile'] = '/tmp/lxgw-zhenkai.ttf';
-      }
       app.systemFonts = List.of(sampleFonts);
-      app.onLoadSystemFontBytes = (_) async => Uint8List.sublistView(
-        await rootBundle.load('packages/forui/assets/fonts/inter/Inter.ttf'),
+      app.onLoadSystemFontBytes = (family) => loadShotFontBytes(
+        mono: family == 'Maple Mono' || family == 'Menlo',
       );
       app.pickedFontFiles = [XFile(badFontFile.path)];
       app.onImportFonts = (_) async => const FontImportResultDto(
@@ -419,24 +409,38 @@ Future<void> _dialogs(_Skin skin) async {
     },
   );
   await skin.tap(find.text('字体'));
-  await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-  await s.settle();
-  await s.shoot('skin-font');
-  await skin.tap(find.bySemanticsLabel('删除霞鹜臻楷'));
-  await s.shoot('skin-font-delete');
-  await skin.text('取消');
-  await skin.tap(find.text('导入字体'));
-  for (
-    var i = 0;
-    i < 10 && find.text('「说明.pdf」不是字体文件').evaluate().isEmpty;
-    i++
-  ) {
+  for (var i = 0; i < 16; i++) {
     await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      () => Future<void>.delayed(const Duration(milliseconds: 25)),
     );
     await s.settle();
   }
-  await s.shoot('skin-font-error');
+  await s.shoot('skin-font');
+  if (parity == null) {
+    await skin.tap(find.text('霞鹜臻楷'));
+    await skin.tap(find.text('字体'));
+    for (var i = 0; i < 4; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await s.settle();
+    }
+    await skin.tap(find.bySemanticsLabel('删除霞鹜臻楷'));
+    await s.shoot('skin-font-delete');
+    await skin.text('取消');
+    await skin.tap(find.text('导入字体'));
+    for (
+      var i = 0;
+      i < 10 && find.text('「说明.pdf」不是字体文件').evaluate().isEmpty;
+      i++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await s.settle();
+    }
+    await s.shoot('skin-font-error');
+  }
 
   void clipboard(SkinController app) =>
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
