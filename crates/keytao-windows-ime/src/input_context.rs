@@ -26,7 +26,7 @@ use keytao_core::InputContextPolicy;
 use windows::{
     core::{Interface, GUID, HRESULT, VARIANT},
     Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, LPARAM, S_FALSE, S_OK, WPARAM},
+        Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HWND, LPARAM, S_FALSE, S_OK, WPARAM},
         System::Com::CoTaskMemFree,
         System::Threading::GetCurrentThreadId,
         UI::Controls::EM_GETPASSWORDCHAR,
@@ -551,16 +551,19 @@ fn read_password_scope(ec: u32, context: &ITfContext) -> ContextProbe {
     }
 }
 
-/// RichEdit exposes its password state independently of the optional TSF
-/// input-scope property. Use only the exact view's native RichEdit window, on
-/// this thread: a container/foreground window says nothing about its field.
-unsafe fn native_edit_password_probe(context: &ITfContext) -> ContextProbe {
-    let Ok(view) = context.GetActiveView() else {
-        return ContextProbe::Unknown;
-    };
-    let Ok(window) = view.GetWnd() else {
-        return ContextProbe::Unknown;
-    };
+/// Freshly probe the context's input scope and native Edit/RichEdit password
+/// state using an already-held TSF edit cookie (inside `DoEditSession`).
+pub(crate) fn probe_password_scope_in_session(ec: u32, context: &ITfContext) -> ContextProbe {
+    read_password_scope(ec, context)
+}
+
+/// Cheap synchronous check for native Win32 Edit / RichEdit password controls
+/// on the current UI thread (`ES_PASSWORD` style or nonzero `EM_GETPASSWORDCHAR`).
+pub(crate) fn is_native_password_window(window: HWND) -> bool {
+    unsafe { native_window_password_probe(window) == ContextProbe::Restricted }
+}
+
+unsafe fn native_window_password_probe(window: HWND) -> ContextProbe {
     if window.0.is_null() || GetWindowThreadProcessId(window, None) != GetCurrentThreadId() {
         return ContextProbe::Unknown;
     }
@@ -571,6 +574,7 @@ unsafe fn native_edit_password_probe(context: &ITfContext) -> ContextProbe {
     }
     let name = String::from_utf16_lossy(&name[..length]);
     if ![
+        "Edit",
         "RichEdit20A",
         "RichEdit20W",
         "RICHEDIT50A",
@@ -603,6 +607,20 @@ unsafe fn native_edit_password_probe(context: &ITfContext) -> ContextProbe {
         return ContextProbe::Unknown;
     }
     ContextProbe::declared(password_char != 0)
+}
+
+/// RichEdit and standard Win32 Edit controls expose password state
+/// independently of the optional TSF input-scope property. Use only the exact
+/// view's native window, on this thread: a container/foreground window says
+/// nothing about its field.
+unsafe fn native_edit_password_probe(context: &ITfContext) -> ContextProbe {
+    let Ok(view) = context.GetActiveView() else {
+        return ContextProbe::Unknown;
+    };
+    let Ok(window) = view.GetWnd() else {
+        return ContextProbe::Unknown;
+    };
+    native_window_password_probe(window)
 }
 
 /// Record only the failing API and numeric result, never document text or keys.

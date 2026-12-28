@@ -1,30 +1,28 @@
 //! Floating Win32 layered voice-input bar and lazy pipe worker thread.
 //!
 //! Nothing is created before the first `VoiceToggle`: no window, no timer, no
-//! worker thread, no pipe connection. `Deactivate` cancels any active
-//! dictation, stops and joins the worker thread, kills all timers, and destroys
-//! the window.
+//! worker thread, no pipe connection. `Deactivate` raises the window epoch,
+//! signals the worker to stop + interrupts in-flight I/O via `CancelIoEx`
+//! without joining, kills all timers, and destroys the window.
 
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
+        atomic::{AtomicIsize, Ordering},
         Arc, Mutex,
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use keytao_ime_ipc::{Request, VoicePhase, VoiceView};
+use keytao_ime_ipc::{VoicePhase, VoiceView};
 use keytao_theme::voice_bar::{
     fade_state, place_voice_bar, Rect as BarRect, Size as BarSize, VoiceBarButtonAction,
     VoiceBarPhase,
 };
 use windows::{
-    core::{Interface, Result},
+    core::Result,
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
@@ -41,9 +39,10 @@ use windows::{
                 RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
                 UpdateLayeredWindow, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
                 HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-                WM_NCDESTROY, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
+                WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -58,10 +57,16 @@ use crate::{
     engine_pipe::VoicePipeClient,
     globals::{pin_module, DllActivityGuard},
     guard,
+    input_context::{context_block_reason, is_native_password_window},
     panel::{load_font_with_weight, PanelRenderer},
-    state::{current_theme, fallback_focus_window, CaretPosition, SharedState, TsfState, WeakState},
+    state::{
+        current_theme, fallback_focus_window, input_is_blocked_fresh, same_com_object,
+        CaretPosition, SharedState, TsfState, WeakState,
+    },
+    voice_runtime::{ReattachOutcome, VoiceWorker},
     voice_state::{
-        VoiceClientAction, VoiceRpcResult, VOICE_ANIM_INTERVAL_MS, VOICE_POLL_INTERVAL_MS,
+        FieldMatch, FieldSnapshot, VoiceClientAction, VoiceRpcResult, VOICE_ANIM_INTERVAL_MS,
+        VOICE_POLL_INTERVAL_MS,
     },
 };
 
@@ -69,6 +74,7 @@ const VOICE_CLASS_NAME: &str = "KeyTaoVoiceBar\0";
 const VOICE_POLL_TIMER_ID: usize = 1;
 const VOICE_ANIM_TIMER_ID: usize = 2;
 const VOICE_RPC_RESULT_MESSAGE: u32 = WM_APP + 0x51;
+const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x52;
 
 fn voice_class_name_wide() -> Vec<u16> {
     VOICE_CLASS_NAME.encode_utf16().collect()
@@ -88,6 +94,7 @@ fn map_bar_phase(phase: VoicePhase) -> VoiceBarPhase {
 
 struct VoiceWindowTarget {
     alive: Rc<Cell<bool>>,
+    result_hwnd: Arc<AtomicIsize>,
     state: WeakState,
     button_hit: RefCell<Option<(BarRect, VoiceBarButtonAction)>>,
 }
@@ -107,12 +114,36 @@ unsafe extern "system" fn voice_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    guard(|| Ok(voice_wnd_proc_inner(hwnd, msg, wparam, lparam))).unwrap_or(LRESULT(0))
+    guard(|| Ok(voice_wnd_proc_inner(hwnd, msg, wparam, lparam)))
+        .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETTINGCHANGE => {
+            let _ = PostMessageW(hwnd, CLEAR_HOST_BACKDROP_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if let Some(state) = window_target(hwnd).and_then(|t| t.state.upgrade()) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.last_caret = None;
+                    st.last_shown_caret = None;
+                    st.last_shown_caret_source = None;
+                }
+                let should_redraw = state
+                    .try_borrow()
+                    .is_ok_and(|st| st.voice.visible_view(has_open_composition(&st)).is_some());
+                if should_redraw {
+                    update_voice_bar(&state);
+                }
+            }
+            let _ = PostMessageW(hwnd, CLEAR_HOST_BACKDROP_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+        CLEAR_HOST_BACKDROP_MESSAGE => {
+            clear_host_backdrop(hwnd);
+            return LRESULT(0);
+        }
         WM_NCHITTEST => {
             if let Some(target) = window_target(hwnd) {
                 let mut pt = POINT {
@@ -120,9 +151,11 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 if ScreenToClient(hwnd, &mut pt).as_bool() {
-                    if let Some((rect, _)) = *target.button_hit.borrow() {
-                        if rect.contains(pt.x as f32, pt.y as f32) {
-                            return LRESULT(HTCLIENT as isize);
+                    if let Ok(hit) = target.button_hit.try_borrow() {
+                        if let Some((rect, _)) = *hit {
+                            if rect.contains(pt.x as f32, pt.y as f32) {
+                                return LRESULT(HTCLIENT as isize);
+                            }
                         }
                     }
                     return LRESULT(HTTRANSPARENT as isize);
@@ -133,7 +166,7 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let clicked = window_target(hwnd).and_then(|target| {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let (rect, action) = (*target.button_hit.borrow())?;
+                let (rect, action) = (*target.button_hit.try_borrow().ok()?)?;
                 rect.contains(x, y).then(|| (target.state.clone(), action))
             });
             if let Some((weak_state, action)) = clicked {
@@ -177,6 +210,12 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if raw != 0 {
                 let target = Box::from_raw(raw as *mut VoiceWindowTarget);
                 target.alive.set(false);
+                let _ = target.result_hwnd.compare_exchange(
+                    hwnd.0 as isize,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         }
         _ => {}
@@ -184,113 +223,7 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-enum VoiceWorkerCmd {
-    Toggle,
-    Poll { ack: u64 },
-    Cancel,
-    CloseIdle,
-    Stop,
-}
-
-struct VoicePipeWorker {
-    tx: Sender<VoiceWorkerCmd>,
-    poll_queued: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl VoicePipeWorker {
-    fn spawn(
-        hwnd: HWND,
-        mailbox: Arc<Mutex<VecDeque<(u64, VoiceRpcResult)>>>,
-    ) -> std::result::Result<Self, String> {
-        pin_module().map_err(|e| format!("pin voice worker module: {e}"))?;
-        let (tx, rx) = mpsc::channel::<VoiceWorkerCmd>();
-        let poll_queued = Arc::new(AtomicBool::new(false));
-        let poll_flag = Arc::clone(&poll_queued);
-        let hwnd_raw = hwnd.0 as isize;
-        let dll_guard = DllActivityGuard::new();
-        let handle = std::thread::Builder::new()
-            .name("keytao-voice-pipe".into())
-            .spawn(move || {
-                let _dll_guard = dll_guard;
-                let mut client = VoicePipeClient::new();
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        VoiceWorkerCmd::Stop => {
-                            // Closing the pipe triggers immediate server-side session-close cancel
-                            // without stalling Deactivate on another round-trip.
-                            client.close();
-                            break;
-                        }
-                        VoiceWorkerCmd::CloseIdle => {
-                            client.close();
-                        }
-                        VoiceWorkerCmd::Cancel => {
-                            let _ = client.send(Request::VoiceCancel);
-                            client.close();
-                        }
-                        VoiceWorkerCmd::Toggle => {
-                            let result = client.send(Request::VoiceToggle);
-                            let server_pid = client.server_pid();
-                            post_rpc_result(hwnd_raw, &mailbox, server_pid, result);
-                        }
-                        VoiceWorkerCmd::Poll { ack } => {
-                            poll_flag.store(false, Ordering::Release);
-                            let result = client.send(Request::VoicePoll { ack });
-                            let server_pid = client.server_pid();
-                            post_rpc_result(hwnd_raw, &mailbox, server_pid, result);
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("spawn voice pipe worker: {e}"))?;
-        Ok(Self {
-            tx,
-            poll_queued,
-            handle: Some(handle),
-        })
-    }
-
-    fn send_toggle(&self) {
-        let _ = self.tx.send(VoiceWorkerCmd::Toggle);
-    }
-
-    fn send_poll(&self, ack: u64) {
-        if ack != 0 || !self.poll_queued.swap(true, Ordering::AcqRel) {
-            let _ = self.tx.send(VoiceWorkerCmd::Poll { ack });
-        }
-    }
-
-    fn send_cancel(&self) {
-        self.poll_queued.store(false, Ordering::Release);
-        let _ = self.tx.send(VoiceWorkerCmd::Cancel);
-    }
-
-    fn send_close_idle(&self) {
-        let _ = self.tx.send(VoiceWorkerCmd::CloseIdle);
-    }
-
-    fn stop_and_join(&mut self) {
-        let _ = self.tx.send(VoiceWorkerCmd::Stop);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn post_rpc_result(
-    hwnd_raw: isize,
-    mailbox: &Arc<Mutex<VecDeque<(u64, VoiceRpcResult)>>>,
-    server_pid: u64,
-    result: VoiceRpcResult,
-) {
-    {
-        let mut queue = mailbox.lock().unwrap_or_else(|p| p.into_inner());
-        if queue.len() >= 16 {
-            queue.pop_front();
-        }
-        queue.push_back((server_pid, result));
-    }
+fn post_rpc_result_hwnd(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         if IsWindow(hwnd).as_bool() {
@@ -302,6 +235,7 @@ fn post_rpc_result(
 pub(crate) struct VoiceWindow {
     hwnd: HWND,
     alive: Rc<Cell<bool>>,
+    result_hwnd: Arc<AtomicIsize>,
     renderer: Option<PanelRenderer>,
     visible: bool,
     showing: bool,
@@ -311,7 +245,7 @@ pub(crate) struct VoiceWindow {
     anim_timer_active: bool,
     last_rendered_view: Option<VoiceView>,
     mailbox: Arc<Mutex<VecDeque<(u64, VoiceRpcResult)>>>,
-    worker: Option<VoicePipeWorker>,
+    worker: Option<VoiceWorker>,
 }
 
 impl Default for VoiceWindow {
@@ -319,6 +253,7 @@ impl Default for VoiceWindow {
         Self {
             hwnd: HWND::default(),
             alive: Rc::new(Cell::new(false)),
+            result_hwnd: Arc::new(AtomicIsize::new(0)),
             renderer: None,
             visible: false,
             showing: false,
@@ -340,9 +275,12 @@ impl VoiceWindow {
 
     fn ensure_window(&mut self, state: &WeakState) -> bool {
         if self.has_live_window() {
+            self.result_hwnd
+                .store(self.hwnd.0 as isize, Ordering::Release);
             return true;
         }
         self.hwnd = HWND::default();
+        self.result_hwnd.store(0, Ordering::Release);
         self.visible = false;
         self.poll_timer_active = false;
         self.anim_timer_active = false;
@@ -351,6 +289,7 @@ impl VoiceWindow {
                 self.alive = Rc::new(Cell::new(true));
                 let target = Box::new(VoiceWindowTarget {
                     alive: Rc::clone(&self.alive),
+                    result_hwnd: Arc::clone(&self.result_hwnd),
                     state: state.clone(),
                     button_hit: RefCell::new(None),
                 });
@@ -358,6 +297,7 @@ impl VoiceWindow {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(target) as _);
                 }
                 self.hwnd = hwnd;
+                self.result_hwnd.store(hwnd.0 as isize, Ordering::Release);
                 true
             }
             Err(_) => false,
@@ -393,12 +333,25 @@ impl VoiceWindow {
         Ok(hwnd)
     }
 
-    fn ensure_worker(&mut self, state: &WeakState) -> Option<&VoicePipeWorker> {
+    fn ensure_worker(&mut self, state: &WeakState) -> Option<&VoiceWorker> {
         if !self.ensure_window(state) {
             return None;
         }
         if self.worker.is_none() {
-            self.worker = VoicePipeWorker::spawn(self.hwnd, Arc::clone(&self.mailbox)).ok();
+            if pin_module().is_err() {
+                return None;
+            }
+            let client = VoicePipeClient::new();
+            let cancel_io = client.cancel_handle();
+            self.worker = VoiceWorker::spawn(
+                Arc::clone(&self.result_hwnd),
+                Arc::clone(&self.mailbox),
+                client,
+                cancel_io,
+                post_rpc_result_hwnd,
+                DllActivityGuard::new(),
+            )
+            .ok();
         }
         self.worker.as_ref()
     }
@@ -471,7 +424,9 @@ impl VoiceWindow {
         self.last_rendered_view = None;
         if self.has_live_window() {
             if let Some(target) = unsafe { window_target(self.hwnd) } {
-                *target.button_hit.borrow_mut() = None;
+                if let Ok(mut hit) = target.button_hit.try_borrow_mut() {
+                    *hit = None;
+                }
             }
             if self.visible {
                 unsafe {
@@ -531,7 +486,9 @@ impl VoiceWindow {
         };
         let fade_elapsed = self
             .fade_started
-            .map_or(Duration::from_secs(1), |started| now.saturating_duration_since(started));
+            .map_or(Duration::from_secs(1), |started| {
+                now.saturating_duration_since(started)
+            });
         let (opacity, offset_y_logical, fade_next) =
             fade_state(fade_elapsed, self.showing, reduce_motion);
         if !self.showing && opacity <= 0.001 {
@@ -588,11 +545,13 @@ impl VoiceWindow {
         let win_y = pos.y.round() as i32 - inset + (offset_y_logical * scale).round() as i32;
         let alpha = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
         if let Some(target) = unsafe { window_target(self.hwnd) } {
-            *target.button_hit.borrow_mut() = if self.showing {
-                rendered.button_hit
-            } else {
-                None
-            };
+            if let Ok(mut hit) = target.button_hit.try_borrow_mut() {
+                *hit = if self.showing {
+                    rendered.button_hit
+                } else {
+                    None
+                };
+            }
         }
         unsafe {
             self.upload_pixels(
@@ -630,7 +589,9 @@ impl VoiceWindow {
         if !self.has_live_window() || w == 0 || h == 0 {
             return false;
         }
-        let Some(expected) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4))
+        let Some(expected) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
         else {
             return false;
         };
@@ -703,10 +664,13 @@ impl VoiceWindow {
     }
 
     pub(crate) fn destroy(&mut self) {
+        self.result_hwnd.store(0, Ordering::Release);
         self.stop_poll_timer();
         self.stop_anim_timer();
-        if let Some(mut worker) = self.worker.take() {
-            worker.stop_and_join();
+        if let Some(worker) = self.worker.take() {
+            // Non-blocking stop: sets stop flag, wakes worker, calls CancelIoEx
+            // on the active pipe handle, and returns immediately without join.
+            worker.stop();
         }
         self.hide_immediately();
         if self.has_live_window() {
@@ -734,8 +698,6 @@ fn resolve_bar_anchor(caret: Option<CaretPosition>) -> (BarRect, HWND) {
             c.owner_hwnd,
         );
     }
-    // Unknown caret place does NOT cancel; fall back to the host window's
-    // bottom-left area (or monitor work area), matching candidate panel fallback.
     let owner = fallback_focus_window();
     if !owner.0.is_null() {
         let mut rect = RECT::default();
@@ -764,7 +726,7 @@ pub(crate) fn has_open_composition(st: &TsfState) -> bool {
         || st.deferred_keys.front().is_some()
 }
 
-fn current_focus_hwnd() -> Option<isize> {
+pub(crate) fn current_focus_hwnd() -> Option<isize> {
     let hwnd = unsafe {
         let focus = GetFocus();
         if !focus.0.is_null() {
@@ -776,12 +738,79 @@ fn current_focus_hwnd() -> Option<isize> {
     (!hwnd.0.is_null()).then_some(hwnd.0 as isize)
 }
 
-fn current_focused_context_raw(st: &TsfState) -> Option<usize> {
-    st.thread_mgr
-        .as_ref()
-        .and_then(|mgr| unsafe { mgr.GetFocus() }.ok())
-        .and_then(|doc| unsafe { doc.GetTop() }.ok())
-        .map(|ctx| ctx.as_raw() as usize)
+/// Inspect live TSF focus, HWND, compartments, and native Edit/RichEdit
+/// password state with NO `RefCell` borrow held across any COM or Win32 call.
+pub(crate) fn capture_field_snapshot(shared_state: &SharedState) -> FieldSnapshot {
+    let (generation, keyboard_open, thread_mgr, fallback_ctx, started_ctx, started_hwnd) = {
+        let st = shared_state.borrow();
+        (
+            st.input_generation,
+            st.keyboard_open,
+            st.thread_mgr.clone(),
+            st.thread_mgr.is_none().then(|| st.key_context.clone()).flatten(),
+            st.voice_context.clone(),
+            st.voice_hwnd,
+        )
+    };
+    let focused_ctx = match &thread_mgr {
+        Some(mgr) => unsafe { mgr.GetFocus() }
+            .ok()
+            .and_then(|doc| unsafe { doc.GetTop() }.ok()),
+        None => fallback_ctx,
+    };
+    let context_match = match (&started_ctx, &focused_ctx) {
+        (Some(started), Some(focused)) => {
+            if same_com_object(started, focused) {
+                FieldMatch::Same
+            } else {
+                FieldMatch::Different
+            }
+        }
+        (Some(_), None) => FieldMatch::Unknown,
+        (None, _) => FieldMatch::Same,
+    };
+    let focused_hwnd = current_focus_hwnd();
+    let hwnd_match = match (started_hwnd, focused_hwnd) {
+        (Some(started), Some(focused)) => {
+            if started == focused {
+                FieldMatch::Same
+            } else {
+                FieldMatch::Different
+            }
+        }
+        (Some(_), None) => FieldMatch::Unknown,
+        (None, _) => FieldMatch::Same,
+    };
+    let native_pw = focused_hwnd.is_some_and(|raw| is_native_password_window(HWND(raw as *mut _)))
+        || focused_ctx.as_ref().is_some_and(|ctx| {
+            unsafe { ctx.GetActiveView() }
+                .ok()
+                .and_then(|v| unsafe { v.GetWnd() }.ok())
+                .is_some_and(is_native_password_window)
+        });
+    let compartment_blocked = focused_ctx.as_ref().is_some_and(|ctx| {
+        context_block_reason(thread_mgr.as_ref(), Some(ctx)).is_some()
+    });
+    FieldSnapshot {
+        generation,
+        context: context_match,
+        hwnd: hwnd_match,
+        blocked_or_password: !keyboard_open || native_pw || compartment_blocked,
+    }
+}
+
+fn clear_voice_binding_if_inactive(shared_state: &SharedState) {
+    let released = {
+        let mut st = shared_state.borrow_mut();
+        if !st.voice.is_active() {
+            st.voice_hwnd = None;
+            st.voice_context.take()
+        } else {
+            None
+        }
+    };
+    // Drop COM reference outside RefCell borrow.
+    drop(released);
 }
 
 fn with_detached_voice_window<R>(
@@ -789,22 +818,39 @@ fn with_detached_voice_window<R>(
     create_if_missing: bool,
     f: impl FnOnce(&mut VoiceWindow) -> R,
 ) -> Option<R> {
-    let mut win = {
-        let mut st = shared_state.borrow_mut();
-        match st.voice_win.take() {
-            Some(win) => win,
-            None if create_if_missing => VoiceWindow::default(),
-            None => return None,
-        }
-    };
+    let (epoch, mut win) = shared_state
+        .borrow_mut()
+        .voice_win
+        .detach(create_if_missing, VoiceWindow::default)?;
     let result = f(&mut win);
-    let mut st = shared_state.borrow_mut();
-    if st.voice_win.is_none() {
-        st.voice_win = Some(win);
-    } else {
-        win.destroy();
+    let outcome = shared_state.borrow_mut().voice_win.reattach(epoch, win);
+    match outcome {
+        ReattachOutcome::Destroy(mut win) => {
+            win.destroy();
+        }
+        ReattachOutcome::Restored { drain_pending } => {
+            if drain_pending {
+                drain_worker_results(shared_state);
+            }
+        }
     }
     Some(result)
+}
+
+pub(crate) fn update_voice_bar(shared_state: &SharedState) {
+    let weak = Rc::downgrade(shared_state);
+    let (view, caret) = {
+        let st = shared_state.borrow();
+        let composing = has_open_composition(&st);
+        (
+            st.voice.visible_view(composing).cloned(),
+            st.last_caret.or(st.last_shown_caret),
+        )
+    };
+    let create = view.is_some();
+    let _ = with_detached_voice_window(shared_state, create, |win| {
+        win.update_bar(view, caret, &weak);
+    });
 }
 
 fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>) {
@@ -846,18 +892,7 @@ fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>) 
                 });
             }
             VoiceClientAction::UpdateBar => {
-                let (view, caret) = {
-                    let st = shared_state.borrow();
-                    let composing = has_open_composition(&st);
-                    (
-                        st.voice.visible_view(composing).cloned(),
-                        st.last_caret.or(st.last_shown_caret),
-                    )
-                };
-                let create = view.is_some();
-                let _ = with_detached_voice_window(shared_state, create, |win| {
-                    win.update_bar(view, caret, &weak);
-                });
+                update_voice_bar(shared_state);
             }
             VoiceClientAction::DisableVoiceForSession => {
                 let mut st = shared_state.borrow_mut();
@@ -866,40 +901,76 @@ fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>) 
                     ime_state.voice_toggle = false;
                 }
             }
-            VoiceClientAction::CommitText { dictation_id, text } => {
-                crate::key_event_sink::commit_voice_text(shared_state, dictation_id, text, false);
+            VoiceClientAction::CommitOpenComposition => {
+                crate::key_event_sink::commit_open_composition_for_voice(shared_state);
             }
-            VoiceClientAction::CommitOpenCompositionThenWrite { dictation_id, text } => {
-                crate::key_event_sink::commit_voice_text(shared_state, dictation_id, text, true);
+            VoiceClientAction::CommitText {
+                connection_id,
+                dictation_id,
+                text,
+            } => {
+                crate::key_event_sink::commit_voice_text(
+                    shared_state,
+                    connection_id,
+                    dictation_id,
+                    text,
+                );
             }
         }
     }
+    clear_voice_binding_if_inactive(shared_state);
 }
 
 pub(crate) fn toggle_voice(shared_state: &SharedState, context: &ITfContext) {
-    let actions = {
+    if input_is_blocked_fresh(shared_state, context) {
+        return;
+    }
+    let hwnd = current_focus_hwnd();
+    let (actions, started_new, old_context) = {
         let mut st = shared_state.borrow_mut();
-        let blocked = st.input_context.is_sensitive() || !st.keyboard_open;
+        let was_active = st.voice.is_active();
         let generation = st.input_generation;
-        let ctx_raw = Some(context.as_raw() as usize);
-        let hwnd = current_focus_hwnd();
-        st.voice.on_toggle(generation, ctx_raw, hwnd, blocked)
+        let actions = st.voice.on_toggle(generation, false);
+        let started_new = !was_active && st.voice.is_active();
+        let old_context = if started_new {
+            st.voice_hwnd = hwnd;
+            st.voice_context.replace(context.clone())
+        } else {
+            None
+        };
+        (actions, started_new, old_context)
     };
+    drop(old_context);
+    if started_new {
+        crate::key_event_sink::probe_caret_for_voice(shared_state, context);
+    }
     execute_actions(shared_state, actions);
 }
 
 pub(crate) fn cancel_voice(shared_state: &SharedState) {
-    let actions = shared_state.borrow_mut().voice.on_cancel();
+    let (actions, old_context) = {
+        let mut st = shared_state.borrow_mut();
+        let actions = st.voice.on_cancel();
+        st.voice_hwnd = None;
+        (actions, st.voice_context.take())
+    };
+    drop(old_context);
     if !actions.is_empty() {
         execute_actions(shared_state, actions);
     }
 }
 
-/// Called from `TextService::Deactivate`: cancels active voice, stops and joins
-/// the worker thread, kills all timers, and destroys the layered window.
+/// Called from `TextService::Deactivate`: raises the epoch so any detached
+/// window is destroyed on return, cancels active voice, signals the worker to
+/// stop + calls `CancelIoEx` WITHOUT joining, kills timers, and destroys HWND.
 pub(crate) fn destroy_voice(shared_state: &SharedState) {
-    let _ = shared_state.borrow_mut().voice.on_cancel();
-    let win = shared_state.borrow_mut().voice_win.take();
+    let (win, old_context) = {
+        let mut st = shared_state.borrow_mut();
+        let _ = st.voice.on_cancel();
+        st.voice_hwnd = None;
+        (st.voice_win.deactivate(), st.voice_context.take())
+    };
+    drop(old_context);
     if let Some(mut win) = win {
         win.destroy();
     }
@@ -916,39 +987,45 @@ pub(crate) fn on_composition_state_changed(shared_state: &SharedState) {
     let actions = if composing {
         vec![VoiceClientAction::UpdateBar]
     } else {
+        let field = capture_field_snapshot(shared_state);
         shared_state
             .borrow_mut()
             .voice
-            .on_composition_ended(Instant::now())
+            .on_composition_ended(field, Instant::now())
     };
     execute_actions(shared_state, actions);
 }
 
-pub(crate) fn on_voice_commit_succeeded(shared_state: &SharedState, dictation_id: u64) {
+pub(crate) fn on_voice_commit_succeeded(
+    shared_state: &SharedState,
+    connection_id: u64,
+    dictation_id: u64,
+) {
     let actions = shared_state
         .borrow_mut()
         .voice
-        .on_commit_succeeded(dictation_id);
+        .on_commit_succeeded(connection_id, dictation_id);
     execute_actions(shared_state, actions);
 }
 
-pub(crate) fn on_voice_commit_refused(shared_state: &SharedState, dictation_id: u64) {
+pub(crate) fn on_voice_commit_refused(
+    shared_state: &SharedState,
+    connection_id: u64,
+    dictation_id: u64,
+) {
     let actions = shared_state
         .borrow_mut()
         .voice
-        .on_commit_refused(dictation_id, Instant::now());
+        .on_commit_refused(connection_id, dictation_id, Instant::now());
     execute_actions(shared_state, actions);
 }
 
 fn handle_poll_timer(shared_state: &SharedState) {
+    let field = capture_field_snapshot(shared_state);
     let actions = {
         let mut st = shared_state.borrow_mut();
-        let generation = st.input_generation;
-        let ctx_raw = current_focused_context_raw(&st);
-        let hwnd = current_focus_hwnd();
         let composing = has_open_composition(&st);
-        st.voice
-            .on_poll_tick(generation, ctx_raw, hwnd, composing, Instant::now())
+        st.voice.on_poll_tick(field, composing, Instant::now())
     };
     execute_actions(shared_state, actions);
 }
@@ -967,7 +1044,10 @@ fn handle_anim_timer(shared_state: &SharedState) {
 
 fn drain_worker_results(shared_state: &SharedState) {
     let mailbox = {
-        let st = shared_state.borrow();
+        let mut st = shared_state.borrow_mut();
+        if !st.voice_win.begin_result_drain() {
+            return;
+        }
         st.voice_win.as_ref().map(|win| Arc::clone(&win.mailbox))
     };
     let Some(mailbox) = mailbox else {
@@ -977,14 +1057,13 @@ fn drain_worker_results(shared_state: &SharedState) {
         let mut queue = mailbox.lock().unwrap_or_else(|p| p.into_inner());
         queue.drain(..).collect()
     };
-    for (server_pid, result) in items {
+    for (connection_id, result) in items {
+        let field = capture_field_snapshot(shared_state);
         let actions = {
             let mut st = shared_state.borrow_mut();
-            if server_pid != 0 {
-                st.voice.set_server_key(server_pid);
-            }
             let composing = has_open_composition(&st);
-            st.voice.on_rpc_result(result, composing, Instant::now())
+            st.voice
+                .on_rpc_result(connection_id, result, field, composing, Instant::now())
         };
         execute_actions(shared_state, actions);
     }

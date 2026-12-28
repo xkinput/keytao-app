@@ -45,6 +45,7 @@ mod solo_shift;
 mod state;
 mod text_service;
 mod voice_bar_paint;
+mod voice_runtime;
 mod voice_state;
 mod voice_win;
 

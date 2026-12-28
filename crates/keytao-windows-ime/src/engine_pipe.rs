@@ -384,6 +384,10 @@ impl ImeEngineBackend for PipeEngine {
         }
     }
 
+    fn supports_voice(&self) -> bool {
+        true
+    }
+
     fn process_key(&self, keysym: u32, mods: u32) -> Option<KeyProcessResult> {
         self.process_keys(&[(keysym, mods)])
     }
@@ -1057,24 +1061,41 @@ fn log_disconnect(error: &str) {
 /// polls never contend with the key-processing pipe mutex or block the STA.
 pub(crate) struct VoicePipeClient {
     connection: Option<Connection>,
-    server_pid: u64,
+    connection_id: u64,
     reaper: Option<Sender<ReaperMessage>>,
+    active_pipe: Arc<Mutex<Option<Arc<OwnedHandle>>>>,
 }
 
 impl VoicePipeClient {
     pub(crate) fn new() -> Self {
         Self {
             connection: None,
-            server_pid: 0,
+            connection_id: 0,
             reaper: None,
+            active_pipe: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub(crate) fn server_pid(&self) -> u64 {
-        self.server_pid
+    /// Returns a thread-safe cancellation closure for `Deactivate` that calls
+    /// `CancelIoEx` while holding an `Arc<OwnedHandle>` clone, so the OS handle
+    /// cannot be closed or recycled underneath the call.
+    pub(crate) fn cancel_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let active_pipe = Arc::clone(&self.active_pipe);
+        Arc::new(move || {
+            let pipe = active_pipe
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(pipe) = pipe {
+                unsafe {
+                    let _ = CancelIoEx(pipe.0, None);
+                }
+            }
+        })
     }
 
     pub(crate) fn close(&mut self) {
+        *self.active_pipe.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(conn) = self.connection.take() {
             unsafe {
                 let _ = CancelIoEx(conn.pipe.0, None);
@@ -1092,16 +1113,19 @@ impl VoicePipeClient {
         Ok(reaper)
     }
 
-    fn ensure_connection(&mut self, deadline: Instant) -> Result<&mut Connection, crate::voice_state::VoiceRpcResult> {
+    fn ensure_connection(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<&mut Connection, crate::voice_state::VoiceRpcResult> {
         if self.connection.is_none() {
             let reaper = self
                 .ensure_reaper()
                 .map_err(|()| crate::voice_state::VoiceRpcResult::TransientError)?;
             match Connection::open_with_protocol(reaper, PROTOCOL_VERSION, deadline) {
                 Ok(conn) => {
-                    let mut pid = 0u32;
-                    let _ = unsafe { GetNamedPipeServerProcessId(conn.pipe.0, &mut pid) };
-                    self.server_pid = u64::from(pid);
+                    self.connection_id = self.connection_id.wrapping_add(1).max(1);
+                    *self.active_pipe.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(Arc::clone(&conn.pipe));
                     self.connection = Some(conn);
                 }
                 Err(OpenError::HelloRejected(_)) => {
@@ -1116,26 +1140,59 @@ impl VoicePipeClient {
         Ok(self.connection.as_mut().unwrap())
     }
 
-    pub(crate) fn send(&mut self, request: Request) -> crate::voice_state::VoiceRpcResult {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let conn = match self.ensure_connection(deadline) {
-            Ok(conn) => conn,
-            Err(result) => return result,
-        };
-        match conn.request(request, deadline) {
-            Ok(Response::Voice(view)) => crate::voice_state::VoiceRpcResult::View(view),
+    pub(crate) fn send(&mut self, request: Request) -> (u64, crate::voice_state::VoiceRpcResult) {
+        let deadline = Instant::now() + crate::voice_state::VOICE_REQUEST_TIMEOUT;
+        if let Err(result) = self.ensure_connection(deadline) {
+            return (self.connection_id, result);
+        }
+        let conn_id = self.connection_id;
+        let reply = self
+            .connection
+            .as_mut()
+            .unwrap()
+            .request(request, deadline);
+        match reply {
+            Ok(Response::Voice(view)) => (conn_id, crate::voice_state::VoiceRpcResult::View(view)),
             Ok(Response::Err(EngineError::Unsupported)) => {
                 self.close();
-                crate::voice_state::VoiceRpcResult::Unsupported
+                (conn_id, crate::voice_state::VoiceRpcResult::Unsupported)
             }
             Ok(Response::Err(EngineError::Busy | EngineError::NotReady)) => {
-                crate::voice_state::VoiceRpcResult::TransientError
+                (conn_id, crate::voice_state::VoiceRpcResult::TransientError)
+            }
+            Err(err) if !err.written && err.timed_out => {
+                // Nothing was written to the pipe; stream framing is still intact.
+                (conn_id, crate::voice_state::VoiceRpcResult::TransientError)
             }
             Ok(_) | Err(_) => {
                 self.close();
-                crate::voice_state::VoiceRpcResult::TransientError
+                (conn_id, crate::voice_state::VoiceRpcResult::TransientError)
             }
         }
+    }
+
+    /// Send `VoiceCancel` ONLY if a pipe connection is already open, then close
+    /// it. Never opens a new connection just to cancel.
+    pub(crate) fn cancel_if_connected(&mut self) {
+        if let Some(conn) = self.connection.as_mut() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let _ = conn.request(Request::VoiceCancel, deadline);
+        }
+        self.close();
+    }
+}
+
+impl crate::voice_runtime::VoiceTransport for VoicePipeClient {
+    fn send(&mut self, request: Request) -> (u64, crate::voice_state::VoiceRpcResult) {
+        VoicePipeClient::send(self, request)
+    }
+
+    fn cancel_if_connected(&mut self) {
+        VoicePipeClient::cancel_if_connected(self);
+    }
+
+    fn close(&mut self) {
+        VoicePipeClient::close(self);
     }
 }
 

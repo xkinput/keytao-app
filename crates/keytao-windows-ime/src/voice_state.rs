@@ -1,9 +1,10 @@
 //! Pure, deterministic voice-dictation client state machine for the Windows TSF DLL.
 //!
-//! Covers session-bound polling, ack-after-write idempotency (including across
-//! pipe reconnects), lost answers, commit refusal retries up to 10 s,
-//! composition opened while listening (hide bar, wait up to 10 s then commit
-//! composition + write), Esc swallowing, error dismissal on next key, and old
+//! Covers session-bound polling, ack-after-write idempotency keyed by
+//! `(connection_id, dictation_id)`, lost answers, two-step open-composition
+//! commit (Amendment 1 rule 1), refusal retries for 10 s from the first write
+//! attempt, field identity + 300 ms unknown-field cancel (Amendment 1 rule 3),
+//! Esc swallowing without modifiers, error dismissal on next key, and old
 //! server `Unsupported` fallback.
 
 use std::{
@@ -16,8 +17,44 @@ use keytao_ime_ipc::{VoicePhase, VoiceView};
 pub(crate) const VOICE_POLL_INTERVAL_MS: u32 = 80;
 pub(crate) const VOICE_ANIM_INTERVAL_MS: u32 = 16;
 pub(crate) const VOICE_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const VOICE_FIELD_UNKNOWN_TIMEOUT: Duration = Duration::from_millis(300);
+pub(crate) const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_WRITTEN_IDS: usize = 64;
 const MAX_CONSECUTIVE_ERRORS: u8 = 25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldMatch {
+    Same,
+    Different,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FieldSnapshot {
+    pub generation: u64,
+    pub context: FieldMatch,
+    pub hwnd: FieldMatch,
+    pub blocked_or_password: bool,
+}
+
+impl FieldSnapshot {
+    #[cfg(test)]
+    pub(crate) fn same(generation: u64) -> Self {
+        Self {
+            generation,
+            context: FieldMatch::Same,
+            hwnd: FieldMatch::Same,
+            blocked_or_password: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldDecision {
+    OkToWrite,
+    WaitUnknown,
+    Cancel,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum VoiceRpcResult {
@@ -31,8 +68,12 @@ pub(crate) enum VoiceClientAction {
     SendToggle,
     SendCancel,
     SendPoll { ack: u64 },
-    CommitText { dictation_id: u64, text: String },
-    CommitOpenCompositionThenWrite { dictation_id: u64, text: String },
+    CommitOpenComposition,
+    CommitText {
+        connection_id: u64,
+        dictation_id: u64,
+        text: String,
+    },
     StartPollTimer,
     StopPollTimer,
     UpdateBar,
@@ -41,16 +82,36 @@ pub(crate) enum VoiceClientAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingVoiceCommit {
+    connection_id: u64,
     dictation_id: u64,
     text: String,
     arrived_at: Instant,
+    write_started_at: Option<Instant>,
     in_flight: bool,
     composition_commit_sent: bool,
 }
 
+/// Esc only cancels voice when pressed with no modifiers (Shift/Ctrl/Alt/Super).
+pub(crate) fn is_plain_esc(
+    vk: u16,
+    mods: u32,
+    vk_escape: u16,
+    mod_shift: u32,
+    mod_control: u32,
+    mod_alt: u32,
+    mod_super: u32,
+) -> bool {
+    vk == vk_escape && (mods & (mod_shift | mod_control | mod_alt | mod_super)) == 0
+}
+
+/// Voice shortcuts are active only when backed by the pipe server and not
+/// disabled as unsupported.
+pub(crate) fn voice_shortcut_enabled(engine_supports_voice: bool, voice_unsupported: bool) -> bool {
+    engine_supports_voice && !voice_unsupported
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct VoiceController {
-    server_key: u64,
     written_ids: VecDeque<(u64, u64)>,
     unsupported: bool,
     active: bool,
@@ -59,8 +120,7 @@ pub(crate) struct VoiceController {
     pending_commit: Option<PendingVoiceCommit>,
     pending_ack: u64,
     started_generation: Option<u64>,
-    started_context_raw: Option<usize>,
-    started_hwnd: Option<isize>,
+    field_unknown_since: Option<Instant>,
     consecutive_errors: u8,
 }
 
@@ -76,6 +136,12 @@ impl VoiceController {
     #[cfg(test)]
     pub(crate) fn pending_ack(&self) -> u64 {
         self.pending_ack
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn has_pending_commit(&self) -> bool {
+        self.pending_commit.is_some()
     }
 
     pub(crate) fn should_swallow_esc(&self, composing: bool) -> bool {
@@ -107,32 +173,26 @@ impl VoiceController {
         }
     }
 
-    pub(crate) fn is_written(&self, dictation_id: u64) -> bool {
+    /// Already-written deduplication is keyed by `(connection_id, dictation_id)`.
+    /// A new pipe connection (e.g. after server restart) gets a new `connection_id`
+    /// so ids restarting from 1 are never dropped, while duplicates on the same
+    /// session are never written twice.
+    pub(crate) fn is_written(&self, connection_id: u64, dictation_id: u64) -> bool {
         dictation_id != 0
             && self
                 .written_ids
                 .iter()
-                .any(|&(server, id)| server == self.server_key && id == dictation_id)
+                .any(|&(conn, id)| conn == connection_id && id == dictation_id)
     }
 
-    fn record_written(&mut self, dictation_id: u64) {
-        if dictation_id == 0 || self.is_written(dictation_id) {
+    fn record_written(&mut self, connection_id: u64, dictation_id: u64) {
+        if dictation_id == 0 || self.is_written(connection_id, dictation_id) {
             return;
         }
         if self.written_ids.len() >= MAX_WRITTEN_IDS {
             self.written_ids.pop_front();
         }
-        self.written_ids.push_back((self.server_key, dictation_id));
-    }
-
-    /// Call when connecting to a pipe server (or reconnecting after a disconnect).
-    /// Reconnecting to the same `server_key` keeps `written_ids` intact so an id
-    /// that was written is never written again even across a new connection.
-    pub(crate) fn set_server_key(&mut self, server_key: u64) {
-        if self.server_key != server_key {
-            self.server_key = server_key;
-            self.unsupported = false;
-        }
+        self.written_ids.push_back((connection_id, dictation_id));
     }
 
     pub(crate) fn reset_unsupported(&mut self) {
@@ -146,16 +206,34 @@ impl VoiceController {
         self.pending_commit = None;
         self.pending_ack = 0;
         self.started_generation = None;
-        self.started_context_raw = None;
-        self.started_hwnd = None;
+        self.field_unknown_since = None;
         self.consecutive_errors = 0;
+    }
+
+    fn check_field(&mut self, field: FieldSnapshot, now: Instant) -> FieldDecision {
+        let changed = self
+            .started_generation
+            .is_some_and(|started| started != field.generation)
+            || field.context == FieldMatch::Different
+            || field.hwnd == FieldMatch::Different
+            || field.blocked_or_password;
+        if changed {
+            return FieldDecision::Cancel;
+        }
+        if field.context == FieldMatch::Unknown || field.hwnd == FieldMatch::Unknown {
+            let since = *self.field_unknown_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= VOICE_FIELD_UNKNOWN_TIMEOUT {
+                return FieldDecision::Cancel;
+            }
+            return FieldDecision::WaitUnknown;
+        }
+        self.field_unknown_since = None;
+        FieldDecision::OkToWrite
     }
 
     pub(crate) fn on_toggle(
         &mut self,
         generation: u64,
-        context_raw: Option<usize>,
-        hwnd: Option<isize>,
         blocked_or_password: bool,
     ) -> Vec<VoiceClientAction> {
         if blocked_or_password || self.unsupported {
@@ -163,8 +241,7 @@ impl VoiceController {
         }
         if !self.active {
             self.started_generation = Some(generation);
-            self.started_context_raw = context_raw;
-            self.started_hwnd = hwnd;
+            self.field_unknown_since = None;
             self.active = true;
             self.awaiting_start = true;
             self.consecutive_errors = 0;
@@ -189,22 +266,36 @@ impl VoiceController {
 
     pub(crate) fn on_rpc_result(
         &mut self,
+        connection_id: u64,
         result: VoiceRpcResult,
+        field: FieldSnapshot,
         composing: bool,
         now: Instant,
     ) -> Vec<VoiceClientAction> {
         let mut actions = Vec::new();
+        if matches!(result, VoiceRpcResult::Unsupported) {
+            self.unsupported = true;
+            self.reset_active_state();
+            actions.push(VoiceClientAction::StopPollTimer);
+            actions.push(VoiceClientAction::UpdateBar);
+            actions.push(VoiceClientAction::DisableVoiceForSession);
+            return actions;
+        }
+        if !self.is_active() {
+            return actions;
+        }
+        let field_decision = self.check_field(field, now);
+        if field_decision == FieldDecision::Cancel {
+            return self.on_cancel();
+        }
+
         match result {
-            VoiceRpcResult::Unsupported => {
-                self.unsupported = true;
-                self.reset_active_state();
-                actions.push(VoiceClientAction::StopPollTimer);
-                actions.push(VoiceClientAction::UpdateBar);
-                actions.push(VoiceClientAction::DisableVoiceForSession);
-            }
+            VoiceRpcResult::Unsupported => unreachable!(),
             VoiceRpcResult::TransientError => {
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                self.try_dispatch_pending_commit(composing, now, &mut actions);
+                if field_decision == FieldDecision::OkToWrite {
+                    self.try_dispatch_pending_commit(composing, now, &mut actions);
+                }
                 if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS
                     && self.pending_commit.is_none()
                 {
@@ -223,21 +314,22 @@ impl VoiceController {
                 }
                 if let Some(text) = view.finished.as_deref() {
                     if !text.is_empty() && view.dictation != 0 {
-                        if self.is_written(view.dictation) {
-                            // Never write an already-written id again (even after reconnect).
+                        if self.is_written(connection_id, view.dictation) {
+                            // Never write an already-written id again on the same connection.
                             self.pending_ack = view.dictation;
                             actions.push(VoiceClientAction::SendPoll {
                                 ack: view.dictation,
                             });
-                        } else if self
-                            .pending_commit
-                            .as_ref()
-                            .is_none_or(|pending| pending.dictation_id != view.dictation)
-                        {
+                        } else if self.pending_commit.as_ref().is_none_or(|pending| {
+                            pending.connection_id != connection_id
+                                || pending.dictation_id != view.dictation
+                        }) {
                             self.pending_commit = Some(PendingVoiceCommit {
+                                connection_id,
                                 dictation_id: view.dictation,
                                 text: text.to_owned(),
                                 arrived_at: now,
+                                write_started_at: None,
                                 in_flight: false,
                                 composition_commit_sent: false,
                             });
@@ -245,15 +337,16 @@ impl VoiceController {
                     }
                 }
                 self.last_view = view;
-                self.try_dispatch_pending_commit(composing, now, &mut actions);
+                if field_decision == FieldDecision::OkToWrite {
+                    self.try_dispatch_pending_commit(composing, now, &mut actions);
+                }
                 let server_idle = self.last_view.dictation == 0
                     && self.last_view.phase == VoicePhase::Hidden
                     && self.last_view.finished.is_none();
                 if server_idle && self.pending_commit.is_none() && self.pending_ack == 0 {
                     self.active = false;
                     self.started_generation = None;
-                    self.started_context_raw = None;
-                    self.started_hwnd = None;
+                    self.field_unknown_since = None;
                     actions.push(VoiceClientAction::StopPollTimer);
                 }
                 actions.push(VoiceClientAction::UpdateBar);
@@ -264,51 +357,58 @@ impl VoiceController {
 
     pub(crate) fn on_poll_tick(
         &mut self,
-        current_generation: u64,
-        current_context_raw: Option<usize>,
-        current_hwnd: Option<isize>,
+        field: FieldSnapshot,
         composing: bool,
         now: Instant,
     ) -> Vec<VoiceClientAction> {
         if !self.is_active() {
             return vec![VoiceClientAction::StopPollTimer];
         }
-        let focus_changed = self
-            .started_generation
-            .is_some_and(|started| started != current_generation)
-            || (self.started_context_raw.is_some()
-                && current_context_raw.is_some()
-                && self.started_context_raw != current_context_raw)
-            || (self.started_hwnd.is_some()
-                && current_hwnd.is_some()
-                && self.started_hwnd != current_hwnd);
-        if focus_changed {
+        let field_decision = self.check_field(field, now);
+        if field_decision == FieldDecision::Cancel {
             return self.on_cancel();
         }
         let mut actions = Vec::new();
-        self.try_dispatch_pending_commit(composing, now, &mut actions);
+        if field_decision == FieldDecision::OkToWrite {
+            self.try_dispatch_pending_commit(composing, now, &mut actions);
+        }
         actions.push(VoiceClientAction::SendPoll {
             ack: self.pending_ack,
         });
         actions
     }
 
-    pub(crate) fn on_composition_ended(&mut self, now: Instant) -> Vec<VoiceClientAction> {
+    pub(crate) fn on_composition_ended(
+        &mut self,
+        field: FieldSnapshot,
+        now: Instant,
+    ) -> Vec<VoiceClientAction> {
+        if !self.is_active() {
+            return Vec::new();
+        }
+        let field_decision = self.check_field(field, now);
+        if field_decision == FieldDecision::Cancel {
+            return self.on_cancel();
+        }
         let mut actions = Vec::new();
-        self.try_dispatch_pending_commit(false, now, &mut actions);
+        if field_decision == FieldDecision::OkToWrite {
+            self.try_dispatch_pending_commit(false, now, &mut actions);
+        }
         if self.is_active() {
             actions.push(VoiceClientAction::UpdateBar);
         }
         actions
     }
 
-    pub(crate) fn on_commit_succeeded(&mut self, dictation_id: u64) -> Vec<VoiceClientAction> {
-        self.record_written(dictation_id);
-        if self
-            .pending_commit
-            .as_ref()
-            .is_some_and(|pending| pending.dictation_id == dictation_id)
-        {
+    pub(crate) fn on_commit_succeeded(
+        &mut self,
+        connection_id: u64,
+        dictation_id: u64,
+    ) -> Vec<VoiceClientAction> {
+        self.record_written(connection_id, dictation_id);
+        if self.pending_commit.as_ref().is_some_and(|pending| {
+            pending.connection_id == connection_id && pending.dictation_id == dictation_id
+        }) {
             self.pending_commit = None;
         }
         self.pending_ack = dictation_id;
@@ -317,15 +417,18 @@ impl VoiceController {
 
     pub(crate) fn on_commit_refused(
         &mut self,
+        connection_id: u64,
         dictation_id: u64,
         now: Instant,
     ) -> Vec<VoiceClientAction> {
         let expired = if let Some(pending) = self.pending_commit.as_mut() {
-            if pending.dictation_id != dictation_id {
+            if pending.connection_id != connection_id || pending.dictation_id != dictation_id {
                 return Vec::new();
             }
             pending.in_flight = false;
-            now.saturating_duration_since(pending.arrived_at) >= VOICE_COMMIT_TIMEOUT
+            pending
+                .write_started_at
+                .is_some_and(|first| now.saturating_duration_since(first) >= VOICE_COMMIT_TIMEOUT)
         } else {
             return Vec::new();
         };
@@ -349,30 +452,35 @@ impl VoiceController {
         let Some(pending) = self.pending_commit.as_mut() else {
             return;
         };
-        if pending.in_flight {
-            return;
-        }
-        let timed_out = now.saturating_duration_since(pending.arrived_at) >= VOICE_COMMIT_TIMEOUT;
         if composing {
-            if timed_out && !pending.composition_commit_sent {
+            // Amendment 1 rule 1a: wait 10 s, then commit the COMPOSITION alone
+            // without touching the voice text.
+            if !pending.composition_commit_sent
+                && now.saturating_duration_since(pending.arrived_at) >= VOICE_COMMIT_TIMEOUT
+            {
                 pending.composition_commit_sent = true;
-                pending.in_flight = true;
-                actions.push(VoiceClientAction::CommitOpenCompositionThenWrite {
-                    dictation_id: pending.dictation_id,
-                    text: pending.text.clone(),
-                });
+                actions.push(VoiceClientAction::CommitOpenComposition);
             }
             return;
         }
-        if timed_out {
+        if pending.in_flight {
+            return;
+        }
+        // Amendment 1 rule 1b: 10 s refusal timeout starts with the FIRST try
+        // of writing the voice text (after no composition is open), not when
+        // the text arrived.
+        let first_try = *pending.write_started_at.get_or_insert(now);
+        if now.saturating_duration_since(first_try) >= VOICE_COMMIT_TIMEOUT {
             let dropped_id = pending.dictation_id;
             self.pending_commit = None;
             self.pending_ack = dropped_id;
             actions.push(VoiceClientAction::SendPoll { ack: dropped_id });
+            actions.push(VoiceClientAction::UpdateBar);
             return;
         }
         pending.in_flight = true;
         actions.push(VoiceClientAction::CommitText {
+            connection_id: pending.connection_id,
             dictation_id: pending.dictation_id,
             text: pending.text.clone(),
         });

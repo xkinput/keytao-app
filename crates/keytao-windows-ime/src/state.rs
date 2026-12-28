@@ -166,7 +166,12 @@ pub struct TsfState {
     pub candidate_win: Option<crate::candidate_win::CandidateWindow>,
     pub mode_hint_win: Option<crate::candidate_win::CandidateWindow>,
     pub(crate) voice: crate::voice_state::VoiceController,
-    pub(crate) voice_win: Option<crate::voice_win::VoiceWindow>,
+    pub(crate) voice_win: crate::voice_runtime::DetachedWindowSlot<crate::voice_win::VoiceWindow>,
+    /// Strong COM reference to the `ITfContext` where the active dictation
+    /// started, kept alive for the lifetime of the dictation so its address
+    /// cannot be reused and identity is always compared via `IUnknown`.
+    pub(crate) voice_context: Option<ITfContext>,
+    pub(crate) voice_hwnd: Option<isize>,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -362,7 +367,9 @@ impl TsfState {
             candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
             mode_hint_win: Some(crate::candidate_win::CandidateWindow::new_mode_hint()),
             voice: crate::voice_state::VoiceController::default(),
-            voice_win: None,
+            voice_win: crate::voice_runtime::DetachedWindowSlot::default(),
+            voice_context: None,
+            voice_hwnd: None,
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
@@ -544,6 +551,14 @@ impl TsfState {
     pub(crate) fn adopt_input_context(&mut self, context: &ITfContext) {
         self.input_context_source = Some(context.clone());
         self.input_policy_applied = Some(self.input_context.input_policy());
+    }
+
+    pub(crate) fn supports_voice(&self) -> bool {
+        let engine_supports = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.supports_voice());
+        crate::voice_state::voice_shortcut_enabled(engine_supports, self.voice.is_unsupported())
     }
 
     pub(crate) fn engine_ready(&self) -> bool {
@@ -1646,6 +1661,32 @@ fn apply_external_conversion_mode(shared_state: &SharedState, ascii_mode: bool) 
             });
         }
     }
+}
+
+/// Freshly inspect compartments, input scope, and native Edit/RichEdit
+/// password state for voice shortcut / pre-write checks (Amendment 1 rule 4).
+/// Never relies on a cached `ContextProbe::Clear`.
+pub(crate) fn input_is_blocked_fresh(shared_state: &SharedState, context: &ITfContext) -> bool {
+    let same_context = input_context_matches(shared_state, Some(context));
+    let (thread_mgr, client_id, keyboard_open, previous) = {
+        let st = shared_state.borrow();
+        (
+            st.thread_mgr.clone(),
+            st.client_id,
+            st.keyboard_open,
+            same_context.then_some(st.input_context),
+        )
+    };
+    if !keyboard_open || !crate::input_context::keyboard_is_open(thread_mgr.as_ref()) {
+        return true;
+    }
+    let focus_hwnd = unsafe { GetFocus() };
+    if crate::input_context::is_native_password_window(focus_hwnd) {
+        return true;
+    }
+    let (inspected, _) = inspect_context(thread_mgr.as_ref(), Some(context), client_id);
+    let merged = merge_probe_failed_state(previous, inspected);
+    merged.is_sensitive()
 }
 
 /// True when neither the context nor the system state allows composing.
