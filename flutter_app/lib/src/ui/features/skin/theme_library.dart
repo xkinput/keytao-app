@@ -216,12 +216,25 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     () => renameTheme(context, _controller, id: theme.id, name: theme.name),
   );
 
+  ThemeSummaryDto? _fallbackTheme(Iterable<ThemeSummaryDto> remaining) {
+    final preferred = switch (_controller.info.platform) {
+      BridgePlatform.macOs => const ['keytao.macos'],
+      BridgePlatform.windows => const ['keytao.windows'],
+      BridgePlatform.linux => const ['keytao.gnome'],
+      BridgePlatform.ios => const ['keytao.liquid-glass'],
+      BridgePlatform.android => const ['keytao.material-you', 'keytao.flow'],
+    };
+    for (final id in preferred) {
+      final found = remaining.where((other) => other.id == id).firstOrNull;
+      if (found != null) return found;
+    }
+    return remaining.firstOrNull;
+  }
+
   Future<void> _delete(ThemeSummaryDto theme) async {
     if (!_enabled) return;
     final remaining = _themes.where((other) => other.id != theme.id);
-    final fallback =
-        remaining.where((other) => other.id == 'keytao.blank').firstOrNull ??
-        remaining.firstOrNull;
+    final fallback = _fallbackTheme(remaining);
     if (theme.builtIn && theme.current && fallback == null) return;
     final confirmed = await confirm(
       context,
