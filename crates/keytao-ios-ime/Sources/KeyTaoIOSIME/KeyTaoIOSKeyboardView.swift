@@ -143,6 +143,11 @@ private enum SettingsPanelLayout {
     static let customSwatchSegments = 24
 }
 
+enum KeyTaoEditHintGlyphs {
+    static let all: Set<String> = ["☑", "✂", "❐", "▣"]
+    static func usesIconFont(_ hint: String) -> Bool { all.contains(hint) }
+}
+
 final class KeyTaoIOSKeyboardView: UIView {
     weak var delegate: KeyTaoIOSKeyboardViewDelegate?
 
@@ -5467,6 +5472,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         return hint
     }
 
+    private static func keyHintFont(for hint: String, baseFont: UIFont) -> UIFont {
+        if KeyTaoEditHintGlyphs.usesIconFont(hint), let iconFont = Self.iconFont {
+            return iconFont.withSize(baseFont.pointSize)
+        }
+        return baseFont
+    }
+
     private func drawKeyHint(
         _ hint: String,
         align: String,
@@ -5476,7 +5488,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         style: KeyTaoImeTheme.KeyStyle
     ) {
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
+            .font: Self.keyHintFont(for: hint, baseFont: font),
             .foregroundColor: (hint.count == 1 ? style.swipeHintForeground : style.hintForeground).uiColor,
         ]
         let size = hint.size(withAttributes: attributes)
@@ -5530,7 +5542,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 drawText(tc, in: topRect, color: hintColor, font: fitting(tc, font: hintFont, rect: topRect), alignment: .center)
             }
             if let tr = slots.topRight, !tr.isEmpty {
-                drawText(tr, in: topRect, color: hintColor, font: fitting(tr, font: hintFont, rect: topRect), alignment: .right)
+                let topRightFont = Self.keyHintFont(for: tr, baseFont: hintFont)
+                drawText(tr, in: topRect, color: hintColor, font: fitting(tr, font: topRightFont, rect: topRect), alignment: .right)
             }
         }
         if !bottomLines.isEmpty {
