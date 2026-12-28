@@ -120,26 +120,27 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     if (c.bridgeReady && !_voiceRouteScheduled && c.takeVoiceRouteRequest()) {
       _voiceRouteScheduled = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
         _voiceRouteScheduled = false;
         if (!mounted) return;
-        if (!await closeSubPages(c)) return;
-        if (!mounted) return;
-        c.selectPage(AppPage.settings);
-        if (c.isMobile) {
-          unawaited(
-            openSubPage(context, c, (_) => ToolsPage(controller: c)),
-          );
-          SearchReveal.of(c).request(
-            page: ToolsPage.title,
-            targetId: 'voice-section',
-          );
-        } else if (c.supportsDesktopVoice) {
-          SearchReveal.of(c).request(
-            page: AppPage.settings.heading,
-            targetId: 'voice-card',
-          );
-        }
+        closeSubPages(c).then((left) {
+          if (!left || !mounted) return;
+          c.selectPage(AppPage.settings);
+          if (c.isMobile) {
+            unawaited(
+              openSubPage(context, c, (_) => ToolsPage(controller: c)),
+            );
+            SearchReveal.of(c).request(
+              page: ToolsPage.title,
+              targetId: 'voice-section',
+            );
+          } else if (c.supportsDesktopVoice) {
+            SearchReveal.of(c).request(
+              page: AppPage.settings.heading,
+              targetId: 'voice-card',
+            );
+          }
+        });
       });
     }
     if (_aiDialogScheduled) return;
