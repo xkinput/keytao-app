@@ -118,6 +118,44 @@ pub fn clamp_utf16_fetched(fetched: u32, buf_len: usize) -> Option<usize> {
     (count <= buf_len).then_some(count)
 }
 
+/// AppKit's attributed-string foreground alpha curve (`1 - (1 - a)^2`),
+/// matching macOS rendered contrast on muted preedit carets (`0.35 -> 0.5775`)
+/// and correction strikethroughs (`0.88 -> 0.9856`).
+pub fn effective_appkit_alpha(base_alpha: u8) -> u8 {
+    let a = (base_alpha as f32 / 255.0).clamp(0.0, 1.0);
+    let eff = 1.0 - (1.0 - a) * (1.0 - a);
+    (eff * 255.0).round() as u8
+}
+
+/// Vector preedit caret bar `(x, y, width, height)` matching macOS SF Pro `|`
+/// geometry relative to `baseline` and `font_size` (`width = max(1, 0.11 * size)`,
+/// `top = baseline - 0.705 * size`, `bottom = baseline + 0.177 * size`,
+/// `height = 0.882 * size`), centered inside the glyph's horizontal `advance`.
+pub fn preedit_caret_rect(
+    x: f32,
+    advance: f32,
+    baseline: f32,
+    font_size: f32,
+) -> (f32, f32, f32, f32) {
+    let width = (font_size * 0.11).max(1.0);
+    let raw_x = x + ((advance - width) * 0.5).max(0.0);
+    let cx = if advance - width >= 1.0 {
+        raw_x.round()
+    } else {
+        raw_x
+    };
+    let top = baseline - font_size * 0.705;
+    let height = font_size * 0.882;
+    (cx, top, width, height)
+}
+
+/// Crossed-out red line RGBA matching macOS `NSColor.systemRed.withAlphaComponent(0.88)`
+/// over the selected pill (`(255, 66, 69)` at effective alpha `251/255`, giving
+/// `(254, 68, 72)` on the light selected pill and `(252, 66, 70)` on dark).
+pub fn correction_strikethrough_rgba() -> [u8; 4] {
+    [255, 66, 69, effective_appkit_alpha(224)]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailShiftStatus {
     Full,

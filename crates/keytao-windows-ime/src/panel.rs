@@ -3,12 +3,15 @@
 //! Renders to a raw BGRA pixel buffer.  On Windows this buffer is fed to
 //! UpdateLayeredWindow; on Linux to wl_shm / XCB image upload.
 //!
+use crate::panel_placement::{
+    correction_strikethrough_rgba, effective_appkit_alpha, preedit_caret_rect,
+};
 use keytao_core::ImeState;
 use keytao_theme::{
     ai_card::{self, AiCardLayout, AiFocus, CorrectionPiece},
     panel_hit::{fit_candidate_widths, layout, PanelClick, PanelGeometry, PanelHitAreas, PanelRect},
     preedit_caret_color, resolved_panel_shadow, scaled_candidate_panel, CandidateOptionModel,
-    CandidatePanelInput, CandidatePanelModel, CommentPosition, EffectiveColorScheme, FontWeight,
+    CandidatePanelInput, CandidatePanelModel, CommentPosition, FontWeight,
     PanelOrientation, PanelShadow, ResolvedImeTheme, RgbaColor, ThemeCandidate, ThemeResolver,
     UiCapabilities,
 };
@@ -1406,8 +1409,16 @@ impl PanelRenderer {
                 bgra(theme.candidate.foreground),
                 preedit_size,
                 font_weight,
-                preedit_caret
-                    .map(|index| (index, bgra(preedit_caret_color(theme.candidate.foreground)))),
+                preedit_caret.map(|index| {
+                    let base = preedit_caret_color(theme.candidate.foreground);
+                    (
+                        index,
+                        bgra(RgbaColor {
+                            alpha: effective_appkit_alpha(base.alpha),
+                            ..base
+                        }),
+                    )
+                }),
             );
             y += preedit_height;
         }
@@ -1991,19 +2002,12 @@ impl PanelRenderer {
         }
         if let Some(lines) = measure.correction_lines.as_ref() {
             let line_step = self.line_advance(font_size, font_weight);
-            let strike_color = match c_theme.ui.effective_color_scheme {
-                EffectiveColorScheme::Dark => RgbaColor {
-                    red: 255,
-                    green: 69,
-                    blue: 58,
-                    alpha: 224,
-                },
-                EffectiveColorScheme::Light => RgbaColor {
-                    red: 255,
-                    green: 59,
-                    blue: 48,
-                    alpha: 224,
-                },
+            let [sr, sg, sb, sa] = correction_strikethrough_rgba();
+            let strike_color = RgbaColor {
+                red: sr,
+                green: sg,
+                blue: sb,
+                alpha: sa,
             };
             for (line_idx, line) in lines.iter().enumerate() {
                 let mut draw_x = text_x;
@@ -2601,6 +2605,21 @@ impl PanelRenderer {
         caret: Option<(usize, [u8; 4])>,
     ) {
         for cluster in text_clusters(text) {
+            if let Some((caret_index, caret_color)) = caret {
+                if caret_index == cluster.char_start && cluster.text == "|" {
+                    let advance = self.char_advance('|', size, weight);
+                    let (cx, cy, cw, ch) = preedit_caret_rect(x, advance, baseline, size);
+                    let rgba = RgbaColor {
+                        red: caret_color[2],
+                        green: caret_color[1],
+                        blue: caret_color[0],
+                        alpha: caret_color[3],
+                    };
+                    draw_rounded_rect(pm, cx, cy, cw, ch, 0.0, rgba, rgba, 0.0);
+                    x += advance;
+                    continue;
+                }
+            }
             let draw_color = match caret {
                 Some((caret_index, caret_color)) if caret_index == cluster.char_start => {
                     caret_color
@@ -4003,9 +4022,20 @@ mod tests {
         let renderer =
             PanelRenderer::new(load_font(None, None, 0).expect("load Windows candidate fonts"));
         for (background, foreground) in [
-            ([248, 250, 255, 255], [74, 141, 246, 255]),
-            ([23, 26, 32, 255], [182, 227, 255, 255]),
+            ([252, 253, 254, 255], [22, 29, 46, 255]),
+            ([36, 46, 71, 255], [242, 245, 253, 255]),
         ] {
+            let fg_rgba = keytao_theme::RgbaColor {
+                red: foreground[0],
+                green: foreground[1],
+                blue: foreground[2],
+                alpha: foreground[3],
+            };
+            let base_caret = keytao_theme::preedit_caret_color(fg_rgba);
+            let caret_rgba = keytao_theme::RgbaColor {
+                alpha: crate::panel_placement::effective_appkit_alpha(base_caret.alpha),
+                ..base_caret
+            };
             for (text, caret_index) in [
                 ("|ab", 0),
                 ("a||b", 1),
@@ -4014,7 +4044,9 @@ mod tests {
                 ("中|文", 1),
                 ("a😀|b", 2),
             ] {
-                let mut original = tiny_skia::Pixmap::new(200, 40).unwrap();
+                let width = 200usize;
+                let height = 40usize;
+                let mut original = tiny_skia::Pixmap::new(width as u32, height as u32).unwrap();
                 original.fill(tiny_skia::Color::from_rgba8(
                     background[0],
                     background[1],
@@ -4023,18 +4055,12 @@ mod tests {
                 ));
                 let mut muted = original.clone();
                 let mut mask = original.clone();
-                let caret_color = keytao_theme::preedit_caret_color(keytao_theme::RgbaColor {
-                    red: foreground[0],
-                    green: foreground[1],
-                    blue: foreground[2],
-                    alpha: foreground[3],
-                });
                 renderer.draw_text(
                     &mut original,
                     text,
                     4.0,
                     30.0,
-                    foreground,
+                    super::bgra(fg_rgba),
                     24.0,
                     FontWeight::Regular,
                 );
@@ -4043,52 +4069,61 @@ mod tests {
                     text,
                     4.0,
                     30.0,
-                    foreground,
+                    super::bgra(fg_rgba),
                     24.0,
                     FontWeight::Regular,
-                    Some((
-                        caret_index,
-                        [
-                            caret_color.red,
-                            caret_color.green,
-                            caret_color.blue,
-                            caret_color.alpha,
-                        ],
-                    )),
+                    Some((caret_index, super::bgra(caret_rgba))),
                 );
                 let prefix: String = text.chars().take(caret_index).collect();
+                let caret_x0 = 4.0 + renderer.text_width(&prefix, 24.0, FontWeight::Regular);
+                let pipe_adv = renderer.char_advance('|', 24.0, FontWeight::Regular);
+                let (cx, cy, cw, ch) =
+                    crate::panel_placement::preedit_caret_rect(caret_x0, pipe_adv, 30.0, 24.0);
                 renderer.draw_text(
                     &mut mask,
                     "|",
-                    4.0 + renderer.text_width(&prefix, 24.0, FontWeight::Regular),
+                    caret_x0,
                     30.0,
-                    foreground,
+                    super::bgra(fg_rgba),
                     24.0,
                     FontWeight::Regular,
                 );
-                let mut changed = 0;
-                for ((original, muted), mask) in original
-                    .data()
-                    .chunks_exact(4)
-                    .zip(muted.data().chunks_exact(4))
-                    .zip(mask.data().chunks_exact(4))
-                {
-                    assert_eq!(original[3], muted[3]);
-                    if mask == background {
-                        assert_eq!(original, muted, "letters moved or changed color: {text}");
-                    } else {
-                        changed += usize::from(original != muted);
-                        for channel in 0..3 {
-                            let expected = super::lerp(
-                                background[channel],
-                                original[channel],
-                                caret_color.alpha as f32 / 255.0,
+                let cx0 = cx.floor().max(0.0) as usize;
+                let cx1 = (cx + cw).ceil().min(width as f32) as usize;
+                let cy0 = cy.floor().max(0.0) as usize;
+                let cy1 = (cy + ch).ceil().min(height as f32) as usize;
+                for y in 0..height {
+                    for x in 0..width {
+                        let off = (y * width + x) * 4;
+                        let orig_px = &original.data()[off..off + 4];
+                        let mut_px = &muted.data()[off..off + 4];
+                        let mask_px = &mask.data()[off..off + 4];
+                        let in_bar = x >= cx0 && x < cx1 && y >= cy0 && y < cy1;
+                        assert_eq!(orig_px[3], mut_px[3]);
+                        if mask_px == background && !in_bar {
+                            assert_eq!(
+                                orig_px, mut_px,
+                                "letters moved or changed color at ({x},{y}): {text}"
                             );
-                            assert!((muted[channel] as i16 - expected as i16).abs() <= 1);
                         }
                     }
                 }
-                assert!(changed > 0, "caret was not muted: {text}");
+                let mid_x = (cx + cw * 0.5).floor() as usize;
+                let mid_y = (cy + ch * 0.5).floor() as usize;
+                let mid_off = (mid_y * width + mid_x) * 4;
+                let center_px = &muted.data()[mid_off..mid_off + 4];
+                for channel in 0..3 {
+                    let expected = super::lerp(
+                        background[channel],
+                        foreground[channel],
+                        caret_rgba.alpha as f32 / 255.0,
+                    );
+                    assert!(
+                        (center_px[channel] as i16 - expected as i16).abs() <= 1,
+                        "caret center channel {channel} mismatch for {text}: got {}, want {expected}",
+                        center_px[channel]
+                    );
+                }
             }
         }
     }
