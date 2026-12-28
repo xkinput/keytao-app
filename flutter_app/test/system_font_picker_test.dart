@@ -917,7 +917,7 @@ void main() {
     final coreController = _AndroidPickController(
       onImport: (paths) async {
         imported.add(List.of(paths));
-        if (nextError != null) throw nextError!;
+        if (nextError != null) throw nextError;
         return nextResult!;
       },
     );
