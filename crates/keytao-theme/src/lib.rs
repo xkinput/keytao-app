@@ -378,10 +378,8 @@ impl Serialize for UiTheme {
 pub struct FontTheme {
     pub family: Option<String>,
     pub effective_family: Option<String>,
-    #[cfg(target_os = "android")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_file: Option<String>,
-    #[cfg(target_os = "android")]
     #[serde(skip_serializing_if = "is_zero_font_index")]
     pub effective_index: u32,
     pub size: f32,
@@ -391,7 +389,6 @@ pub struct FontTheme {
     pub weight: FontWeight,
 }
 
-#[cfg(target_os = "android")]
 fn is_zero_font_index(index: &u32) -> bool {
     *index == 0
 }
@@ -756,6 +753,11 @@ impl ThemeResolver {
         .flatten()
         .map(path_signature)
         .collect::<Vec<_>>();
+        if let Some(user_theme_path) = self.user_theme_path.as_deref() {
+            parts.push(font_resolution::user_fonts_dir_signature(
+                &font_resolution::user_fonts_dir(user_theme_path),
+            ));
+        }
         parts.push(format!("system:{system_scheme:?}"));
         parts.join("|")
     }
@@ -912,6 +914,11 @@ pub fn resolve_candidate_panel_preview_from_paths(
             UiColorScheme::Dark => EffectiveColorScheme::Dark,
         };
         let mut theme = source::resolve_theme_source(&source, scheme);
+        if let Some(path) = user_theme_path {
+            theme
+                .font
+                .resolve_family_in(Some(&font_resolution::user_fonts_dir(path)));
+        }
         let local = current.ui;
         theme.ui.color_scheme = color_scheme;
         theme.ui.embedded_composition = local.embedded_composition;
@@ -963,13 +970,28 @@ fn resolve_theme_with_pending_settings(
             return theme;
         }
     }
-    resolve_runtime_theme(bundled.into_iter().chain(user), system_scheme, pending_settings)
+    let fonts_dir = user_theme_path.map(font_resolution::user_fonts_dir);
+    resolve_runtime_theme_in(
+        bundled.into_iter().chain(user),
+        system_scheme,
+        pending_settings,
+        fonts_dir.as_deref(),
+    )
 }
 
 fn resolve_runtime_theme(
     overlays: impl IntoIterator<Item = serde_yaml::Value>,
     system_scheme: EffectiveColorScheme,
     pending_settings: Option<PartialTheme>,
+) -> ResolvedImeTheme {
+    resolve_runtime_theme_in(overlays, system_scheme, pending_settings, None)
+}
+
+fn resolve_runtime_theme_in(
+    overlays: impl IntoIterator<Item = serde_yaml::Value>,
+    system_scheme: EffectiveColorScheme,
+    pending_settings: Option<PartialTheme>,
+    user_fonts_dir: Option<&Path>,
 ) -> ResolvedImeTheme {
     let mut partials = Vec::new();
     let mut compiled = None;
@@ -995,7 +1017,7 @@ fn resolve_runtime_theme(
     }
     let has_pending = pending_settings.is_some();
     partials.extend(pending_settings);
-    let mut theme = resolve_legacy_partials(partials, system_scheme);
+    let mut theme = resolve_legacy_partials_in(partials, system_scheme, user_fonts_dir);
     if let Some(compiled) = compiled.filter(|_| !has_pending) {
         restore_compiled_theme(&mut theme, &compiled);
     }
@@ -1120,6 +1142,14 @@ fn resolve_legacy_partials(
     partials: Vec<PartialTheme>,
     system_scheme: EffectiveColorScheme,
 ) -> ResolvedImeTheme {
+    resolve_legacy_partials_in(partials, system_scheme, None)
+}
+
+fn resolve_legacy_partials_in(
+    partials: Vec<PartialTheme>,
+    system_scheme: EffectiveColorScheme,
+    user_fonts_dir: Option<&Path>,
+) -> ResolvedImeTheme {
     let mut ui = UiTheme::default();
     for partial in &partials {
         if let Some(partial_ui) = partial.ui.clone() {
@@ -1198,7 +1228,7 @@ fn resolve_legacy_partials(
         theme.apply_accent_color(accent_color);
     }
 
-    let mut theme = theme.sanitized();
+    let mut theme = theme.sanitized_in(user_fonts_dir);
     theme.mobile = mobile_theme::resolve_mobile_theme(
         &theme,
         &serde_json::Value::Null,
@@ -1243,9 +1273,7 @@ impl ResolvedImeTheme {
             font: FontTheme {
                 family: None,
                 effective_family: None,
-                #[cfg(target_os = "android")]
                 effective_file: None,
-                #[cfg(target_os = "android")]
                 effective_index: 0,
                 size: 17.0,
                 label_size: 13.0,
@@ -1486,7 +1514,11 @@ impl ResolvedImeTheme {
         self.mode_hint.border_color = opaque(accent);
     }
 
-    fn sanitized(mut self) -> Self {
+    fn sanitized(self) -> Self {
+        self.sanitized_in(None)
+    }
+
+    fn sanitized_in(mut self, user_fonts_dir: Option<&Path>) -> Self {
         self.version = THEME_SCHEMA_VERSION;
         self.font.size = clamp(
             self.font.size,
@@ -1566,7 +1598,7 @@ impl ResolvedImeTheme {
         self.mode_hint.height = clamp(self.mode_hint.height, 22.0, 140.0);
         self.mode_hint.corner_radius = clamp(self.mode_hint.corner_radius, 0.0, 32.0);
         self.mode_hint.duration = clamp(self.mode_hint.duration, 0.15, 4.0);
-        self.font.resolve_family();
+        self.font.resolve_family_in(user_fonts_dir);
         self
     }
 }
