@@ -131,7 +131,7 @@ pub fn record_android_result(
 #[cfg(any(target_os = "android", test))]
 pub(crate) const ANDROID_DEPLOY_PLAN_FILE: &str = ".keytao-android-deploy-plan.json";
 /// Returned by standalone Android deployment when the App's deployment plan
-/// appears while waiting for `.keytao-deploy-plan.lock`.
+/// appears while waiting for `.keytao-deploy-plan.lock`, or the wait runs out.
 /// Must stay identical to `KeytaoRimeDeployService.busyDeployError` in
 /// `flutter_app/android/app/src/main/kotlin/ink/rea/keytao_app/KeytaoRimeDeployService.kt`.
 #[cfg(any(target_os = "android", test))]
