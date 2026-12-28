@@ -41,9 +41,22 @@ class DesktopSettings extends StatelessWidget {
   Widget _keys(BuildContext context) {
     final c = controller;
     final isMacOs = c.info.platform == BridgePlatform.macOs;
+    final isLinux = c.info.platform == BridgePlatform.linux;
     final editable = !c.busyOutsideDeployment;
     final englishKeys = c.desktopSchemaEnglishSwitchKeys;
     final menuKeys = c.desktopSchemaSwitcherHotkeys;
+    Map<String, String> conflictsFor(String excludeOwner) =>
+        buildShortcutConflicts(
+          englishSwitchKey: c.desktopEnglishSwitchKey,
+          schemaEnglishSwitchKeys: englishKeys,
+          switcherHotkey: c.desktopSwitcherHotkey,
+          schemaSwitcherHotkeys: menuKeys,
+          includeAiShortcuts: true,
+          aiAssistantHotkey: c.desktopAiAssistantHotkey,
+          aiLiveTranslateHotkey: c.desktopAiLiveTranslateHotkey,
+          aiLivePolishHotkey: c.desktopAiLivePolishHotkey,
+          excludeOwner: excludeOwner,
+        );
     return SettingGroup(
       title: '输入与快捷键',
       children: [
@@ -74,6 +87,7 @@ class DesktopSettings extends StatelessWidget {
               currentKey: current,
               isMacOs: isMacOs,
               schemaKeys: englishKeys,
+              takenKeys: conflictsFor(AppStrings.englishSwitchKey),
             ),
           ),
           _KeyRow(
@@ -93,8 +107,52 @@ class DesktopSettings extends StatelessWidget {
               currentKey: current,
               isMacOs: isMacOs,
               schemaKeys: menuKeys,
+              takenKeys: conflictsFor(AppStrings.switcherHotkey),
             ),
           ),
+          for (final (action, label, value, recordKey) in [
+            (
+              'assistant',
+              'AI 润色与翻译',
+              c.desktopAiAssistantHotkey,
+              const ValueKey('ai-assistant-hotkey-record-button'),
+            ),
+            (
+              'live_translate',
+              '边输边译',
+              c.desktopAiLiveTranslateHotkey,
+              const ValueKey('ai-live-translate-hotkey-record-button'),
+            ),
+            (
+              'live_polish',
+              '边输边润色',
+              c.desktopAiLivePolishHotkey,
+              const ValueKey('ai-live-polish-hotkey-record-button'),
+            ),
+          ])
+            _KeyRow(
+              label: label,
+              byScheme: null,
+              value: value,
+              presets: aiShortcutPresets(
+                action,
+                isLinux: isLinux,
+                isMacOs: isMacOs,
+              ),
+              nameOf: (key) => aiShortcutLabel(key, isMacOs: isMacOs),
+              recordKey: recordKey,
+              onChanged: editable
+                  ? (next) => c.saveDesktopAiShortcut(action, next)
+                  : null,
+              onRecord: (current) => showAiShortcutDialog(
+                context,
+                title: '录制$label快捷键',
+                currentKey: current,
+                defaultKey: aiShortcutDefault(action, isLinux: isLinux),
+                isMacOs: isMacOs,
+                takenKeys: conflictsFor(label),
+              ),
+            ),
         ],
         SettingTile.action(
           label: '候选设置',
@@ -214,7 +272,7 @@ class _KeyRow extends StatelessWidget {
         children: [
           Flexible(
             child: SizedBox(
-              width: 144,
+              width: 180,
               child: AppSelect<String>(
                 label: label,
                 options: {

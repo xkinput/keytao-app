@@ -1,6 +1,6 @@
 use crate::engine::ibus_cursor_pos;
 use crate::ibus_shared::candidate_display_text;
-use crate::panel::state_to_panel_input;
+use crate::panel::state_to_desktop_panel_input;
 use keytao_core::ImeState;
 use keytao_theme::{ResolvedImeTheme, UiCapabilities};
 use zbus::{connection, interface, object_server::SignalContext, Proxy};
@@ -226,7 +226,7 @@ impl KimpanelHandle {
         }
 
         let model = theme.candidate_panel_model(
-            state_to_panel_input(state),
+            state_to_desktop_panel_input(state),
             &UiCapabilities::system_lookup_table(),
         );
         let labels: Vec<String> = model

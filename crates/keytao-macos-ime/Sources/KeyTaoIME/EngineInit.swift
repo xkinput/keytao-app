@@ -83,6 +83,7 @@ final class KeyTaoRuntime {
 
     /// Posted on the main queue after the runtime became usable or reloaded.
     static let didReloadNotification = Notification.Name("ink.rea.keytao.runtimeDidReload")
+    static let aiShortcutsDidChangeNotification = Notification.Name("ink.rea.keytao.aiShortcutsDidChange")
     static let stateDidChangeNotification = Notification.Name("ink.rea.keytao.runtimeStateDidChange")
     static let deploymentDidChangeNotification = Notification.Name("ink.rea.keytao.deploymentDidChange")
 
@@ -140,6 +141,7 @@ final class KeyTaoRuntime {
         claimRequests = claims
 
         queue.async {
+            self.refreshAiShortcuts()
             self.initializeIfNeeded()
             self.startWatchingReloadStamp()
         }
@@ -215,6 +217,12 @@ final class KeyTaoRuntime {
         queue.async { self.consumeReloadRequest() }
     }
 
+    /// Re-read resolved AI shortcuts off the IMKit callback thread (e.g. after
+    /// an in-IME schema switch that did not write a reload stamp).
+    func requestAiShortcutsRefresh() {
+        queue.async { self.refreshAiShortcuts() }
+    }
+
     func requestPrewarm() {
         queue.async {
             guard !self.stopIfDisabled() else { return }
@@ -251,6 +259,7 @@ final class KeyTaoRuntime {
                 }
             }
             if reloaded {
+                self.refreshAiShortcuts()
                 self.discardSpareSession()
                 _ = keytao_prewarm()
                 self.fillSessionPool()
@@ -309,20 +318,36 @@ final class KeyTaoRuntime {
         lastInitializationAttempt = Date()
         initializeEngine()
         if keytao_is_initialized() {
+            refreshAiShortcuts()
             fillSessionPool()
             postDidReload()
+        }
+    }
+
+    private func refreshAiShortcuts() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let userDir = resolveUserDataDir(home: home)
+        guard let ptr = userDir.withCString({ keytao_ai_shortcuts_json_at($0) }) else { return }
+        defer { keytao_free_string(ptr) }
+        if let shortcuts = KeyTaoAiShortcuts.decode(json: String(cString: ptr)),
+           KeyTaoAiShortcutsStore.shared.update(shortcuts) {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.aiShortcutsDidChangeNotification, object: nil)
+            }
         }
     }
 
     private func consumeReloadRequest() {
         guard !stopIfDisabled() else { return }
         guard keytao_is_initialized() else {
+            refreshAiShortcuts()
             initializeIfNeeded()
             return
         }
         refreshSharedDataStatus()
         let reloaded = keytao_reload_if_stamp_changed()
         if reloaded {
+            refreshAiShortcuts()
             discardSpareSession()
             _ = keytao_prewarm()
         }

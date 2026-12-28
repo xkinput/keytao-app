@@ -27,4 +27,5 @@ xcrun --sdk macosx swiftc \
     "$IOS_IME_DIR/Tests/ThemeTests/main.swift"
 
 cp "$SOURCES/Resources/default-theme-light.json" "$BUILD_DIR/"
-"$BUILD_DIR/theme-tests" "$IOS_IME_DIR"/../keytao-theme/tests/fixtures/{standard,default,default-ios}-{light,dark}.json "$@"
+KEYTAO_TEST_FONT_PATH="$SOURCES/Resources/keytao_icons.ttf" \
+    "$BUILD_DIR/theme-tests" "$IOS_IME_DIR"/../keytao-theme/tests/fixtures/{standard,default,default-ios}-{light,dark}.json "$@"

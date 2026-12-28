@@ -291,7 +291,6 @@ class AppUpdateDto {
   final String runtime;
   final String channel;
   final String currentRuntime;
-  final bool requiresUninstall;
 
   const AppUpdateDto({
     required this.hasUpdate,
@@ -303,7 +302,6 @@ class AppUpdateDto {
     this.runtime = r"flutter",
     this.channel = r"stable",
     this.currentRuntime = r"flutter",
-    this.requiresUninstall = false,
   });
 
   @override
@@ -316,8 +314,7 @@ class AppUpdateDto {
       tagName.hashCode ^
       runtime.hashCode ^
       channel.hashCode ^
-      currentRuntime.hashCode ^
-      requiresUninstall.hashCode;
+      currentRuntime.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -332,8 +329,7 @@ class AppUpdateDto {
           tagName == other.tagName &&
           runtime == other.runtime &&
           channel == other.channel &&
-          currentRuntime == other.currentRuntime &&
-          requiresUninstall == other.requiresUninstall;
+          currentRuntime == other.currentRuntime;
 }
 
 class BridgeConfig {
@@ -698,6 +694,42 @@ enum DeployStepDto { materialize, compile, validate, prune, skip, done, failed }
 enum EffectiveColorSchemeDto { light, dark }
 
 enum EnglishModeDto { ascii, schema }
+
+class FontImportFailureDto {
+  final String fileName;
+  final String reason;
+
+  const FontImportFailureDto({required this.fileName, required this.reason});
+
+  @override
+  int get hashCode => fileName.hashCode ^ reason.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FontImportFailureDto &&
+          runtimeType == other.runtimeType &&
+          fileName == other.fileName &&
+          reason == other.reason;
+}
+
+class FontImportResultDto {
+  final List<String> imported;
+  final List<FontImportFailureDto> failed;
+
+  const FontImportResultDto({required this.imported, required this.failed});
+
+  @override
+  int get hashCode => imported.hashCode ^ failed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FontImportResultDto &&
+          runtimeType == other.runtimeType &&
+          imported == other.imported &&
+          failed == other.failed;
+}
 
 class GitSchemeConfigDto {
   final String repoUrl;
@@ -1843,15 +1875,21 @@ class SystemFontFamilyDto {
   final String family;
   final String displayName;
   final List<String> weights;
+  final bool imported;
 
   const SystemFontFamilyDto({
     required this.family,
     required this.displayName,
     required this.weights,
+    this.imported = false,
   });
 
   @override
-  int get hashCode => family.hashCode ^ displayName.hashCode ^ weights.hashCode;
+  int get hashCode =>
+      family.hashCode ^
+      displayName.hashCode ^
+      weights.hashCode ^
+      imported.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1860,7 +1898,8 @@ class SystemFontFamilyDto {
           runtimeType == other.runtimeType &&
           family == other.family &&
           displayName == other.displayName &&
-          weights == other.weights;
+          weights == other.weights &&
+          imported == other.imported;
 }
 
 class ThemeExportDto {

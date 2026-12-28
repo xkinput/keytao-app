@@ -77,25 +77,6 @@ pub async fn set_app_update_prereleases(core: &Core, enabled: bool) -> Result<()
     })
 }
 
-/// Returns true when switching from `(current, current_runtime)` to `(latest, target_runtime)`
-/// crosses client runtimes (Flutter <-> Exact) or crosses a SemVer major version boundary
-/// (e.g., `2.x` <-> `6.x` or `2.x` -> `3.x`). Such transitions must not use one-click in-place
-/// installation; the user must uninstall the existing version first.
-pub(crate) fn update_requires_uninstall(
-    current: &str,
-    current_runtime: AppRuntime,
-    target_runtime: AppRuntime,
-    latest: &str,
-) -> bool {
-    if target_runtime != current_runtime {
-        return true;
-    }
-    match (parse_version(current), parse_version(latest)) {
-        (Some(cur), Some(lat)) => cur.major != lat.major,
-        _ => false,
-    }
-}
-
 /// Picks the highest-semver release (tag, release page) for `target_runtime` & `include_prereleases`.
 /// Returns `(version, tag_name, has_update, release_url)`.
 /// Cross-runtime switches (e.g. Flutter -> Exact or Exact -> Flutter) always report `has_update = true`
@@ -161,11 +142,8 @@ fn app_update_info_from_entries(
             runtime: target_runtime.as_str().to_owned(),
             channel: channel.to_owned(),
             current_runtime: current_runtime.as_str().to_owned(),
-            requires_uninstall: false,
         };
     }
-    let requires_uninstall =
-        has_update && update_requires_uninstall(current, current_runtime, target_runtime, &latest);
     AppUpdateInfo {
         current_version: current.to_owned(),
         latest_version: latest,
@@ -176,7 +154,6 @@ fn app_update_info_from_entries(
         runtime: target_runtime.as_str().to_owned(),
         channel: channel.to_owned(),
         current_runtime: current_runtime.as_str().to_owned(),
-        requires_uninstall,
     }
 }
 
@@ -415,54 +392,5 @@ mod tests {
         );
         assert_eq!(latest, "1.2.1-alpha.100");
         assert!(has);
-    }
-
-    #[test]
-    fn cross_runtime_and_cross_major_require_uninstall_first() {
-        // Cross-runtime switches always require uninstalling the existing app first.
-        assert!(super::update_requires_uninstall(
-            "2.4.0",
-            AppRuntime::Flutter,
-            AppRuntime::Exact,
-            "6.0.0-alpha.1"
-        ));
-        assert!(super::update_requires_uninstall(
-            "6.0.0-alpha.1",
-            AppRuntime::Exact,
-            AppRuntime::Flutter,
-            "2.4.0"
-        ));
-        // Same runtime, cross-major jump also requires uninstalling first.
-        assert!(super::update_requires_uninstall(
-            "2.4.0",
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
-            "3.0.0"
-        ));
-        assert!(super::update_requires_uninstall(
-            "6.0.0-alpha.1",
-            AppRuntime::Exact,
-            AppRuntime::Exact,
-            "7.0.0"
-        ));
-        // Same runtime, same major version allows normal in-place upgrade.
-        assert!(!super::update_requires_uninstall(
-            "2.4.0",
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
-            "2.5.0"
-        ));
-        assert!(!super::update_requires_uninstall(
-            "6.0.0-alpha.1",
-            AppRuntime::Exact,
-            AppRuntime::Exact,
-            "6.0.0-alpha.2"
-        ));
-        assert!(!super::update_requires_uninstall(
-            "6.0.0-alpha.1",
-            AppRuntime::Exact,
-            AppRuntime::Exact,
-            "6.0.0"
-        ));
     }
 }

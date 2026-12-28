@@ -408,7 +408,7 @@ void main() {
       expect(find.text('前往下载新版'), findsOneWidget);
       await tester.tap(find.text('前往下载新版'));
       await tester.pump(const Duration(milliseconds: 250));
-      expect(controller.openedUrls, ['$repositoryUrl/releases']);
+      expect(controller.openedUrls, [installPageUrl]);
     },
   );
 

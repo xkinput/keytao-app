@@ -34,10 +34,23 @@ pub struct BridgeInfo {
     pub reduce_motion: bool,
 }
 
+#[flutter_rust_bridge::frb]
 pub struct SystemFontFamilyDto {
     pub family: String,
     pub display_name: String,
     pub weights: Vec<String>,
+    #[frb(default = false)]
+    pub imported: bool,
+}
+
+pub struct FontImportFailureDto {
+    pub file_name: String,
+    pub reason: String,
+}
+
+pub struct FontImportResultDto {
+    pub imported: Vec<String>,
+    pub failed: Vec<FontImportFailureDto>,
 }
 
 #[derive(serde::Deserialize)]
@@ -215,9 +228,6 @@ pub struct AppUpdateDto {
     #[serde(default)]
     #[frb(default = "flutter")]
     pub current_runtime: String,
-    #[serde(default)]
-    #[frb(default = false)]
-    pub requires_uninstall: bool,
 }
 
 pub struct OnboardingDto {

@@ -7,6 +7,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import 'candidate_panel_preview.dart';
 import 'color_popover.dart';
 
@@ -271,7 +272,10 @@ class AccentPicker extends StatelessWidget {
       label: '$_name：恢复默认',
       onPress: canSave && hasOverride ? () => _save('') : null,
     );
-    return Semantics(
+    return SearchMark(
+      label: _name,
+      radius: AppRadius.md,
+      child: Semantics(
       container: true,
       explicitChildNodes: true,
       label: _name,
@@ -319,6 +323,7 @@ class AccentPicker extends StatelessWidget {
           );
         },
       ),
+    ),
     );
   }
 }

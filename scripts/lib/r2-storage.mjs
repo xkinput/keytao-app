@@ -9,8 +9,8 @@ const execFileAsync = promisify(execFile)
 
 export const DEFAULT_CDN_BASE_URL = "https://dl.keytao.rea.ink"
 export const DEFAULT_R2_BUCKET_NAME = "keytao-public-cdn"
-export const MANIFEST_CACHE_CONTROL =
-  "public, max-age=300, s-maxage=300, stale-while-revalidate=600"
+// One minute, and no stale copy first: the App and the website show a release from these files.
+export const MANIFEST_CACHE_CONTROL = "public, max-age=60, s-maxage=60"
 export const IMMUTABLE_CACHE_CONTROL =
   "public, max-age=31536000, s-maxage=31536000, immutable"
 

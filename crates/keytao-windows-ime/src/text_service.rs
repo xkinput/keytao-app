@@ -164,10 +164,7 @@ fn activate_service(
         st.converted_display_attribute_atom = converted_display_attribute_atom;
     }
 
-    let key_sink = KeyEventSink {
-        state: std::rc::Rc::downgrade(state),
-        _dll_guard: DllActivityGuard::new(),
-    };
+    let key_sink = KeyEventSink::new(std::rc::Rc::downgrade(state), DllActivityGuard::new());
     let key_sink_iface: ITfKeyEventSink = key_sink.into();
 
     let keystroke_mgr: ITfKeystrokeMgr = thread_mgr

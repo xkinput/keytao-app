@@ -20,27 +20,75 @@ use windows::{
 };
 
 use super::{
-    create_context_menu, dispatch_menu_action, handle_button_click, AppAction, LanguageBarButton,
-    LanguageBarModel, MenuOpenGuard, MENU_AI_ASSISTANT, MENU_AI_LIVE_POLISH,
+    create_context_menu_with_shortcuts, dispatch_menu_action, handle_button_click, AppAction,
+    LanguageBarButton, LanguageBarModel, MenuOpenGuard, MENU_AI_ASSISTANT, MENU_AI_LIVE_POLISH,
     MENU_AI_LIVE_TRANSLATE, MENU_OPEN_APP, MENU_REDEPLOY,
 };
 use crate::globals::DllActivityGuard;
+use keytao_core::ai_shortcuts::{AiShortcut, AiShortcutAction, AiShortcutPlatform, AiShortcuts};
 
 #[test]
 fn native_menu_has_expected_ai_and_app_labels_and_commands() {
-    let menu = create_context_menu().unwrap();
+    let defaults = AiShortcuts::for_platform(AiShortcutPlatform::Windows);
+    let menu = create_context_menu_with_shortcuts(&defaults).unwrap();
     // Creating an HMENU does not display it or change desktop focus.
     unsafe {
         assert_eq!(GetMenuItemCount(menu.0), 6);
         for (position, id, expected) in [
-            (0, MENU_AI_ASSISTANT, "AI 润色与翻译"),
-            (1, MENU_AI_LIVE_TRANSLATE, "边输边译"),
-            (2, MENU_AI_LIVE_POLISH, "边输边润色"),
+            (0, MENU_AI_ASSISTANT, "AI 润色与翻译 (Ctrl+Alt+A)"),
+            (1, MENU_AI_LIVE_TRANSLATE, "边输边译 (Ctrl+Alt+T)"),
+            (2, MENU_AI_LIVE_POLISH, "边输边润色 (Ctrl+Alt+P)"),
             (4, MENU_REDEPLOY, "重新部署"),
             (5, MENU_OPEN_APP, "打开 App"),
         ] {
             assert_eq!(GetMenuItemID(menu.0, position), id);
-            let mut label = [0u16; 32];
+            let mut label = [0u16; 128];
+            let count = GetMenuStringW(menu.0, position as u32, Some(&mut label), MF_BYPOSITION);
+            assert_eq!(
+                String::from_utf16(&label[..count as usize]).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn native_menu_reflects_custom_and_disabled_ai_shortcuts() {
+    let mut shortcuts = AiShortcuts::for_platform(AiShortcutPlatform::Windows);
+    shortcuts.set(
+        AiShortcutAction::Assistant,
+        AiShortcut::parse("Control+Shift+k").unwrap(),
+    );
+    shortcuts.set(AiShortcutAction::LiveTranslate, AiShortcut::Disabled);
+    let menu = create_context_menu_with_shortcuts(&shortcuts).unwrap();
+    unsafe {
+        for (position, expected) in [
+            (0, "AI 润色与翻译 (Ctrl+Shift+K)"),
+            (1, "边输边译"),
+            (2, "边输边润色 (Ctrl+Alt+P)"),
+        ] {
+            let mut label = [0u16; 128];
+            let count = GetMenuStringW(menu.0, position as u32, Some(&mut label), MF_BYPOSITION);
+            assert_eq!(
+                String::from_utf16(&label[..count as usize]).unwrap(),
+                expected
+            );
+        }
+
+        // Blocked switcher/English shortcuts and hand-edited duplicates drop from the menu.
+        let blocked = [
+            keytao_core::switcher_model::SwitcherHotkey::parse("Control+Alt+a")
+                .unwrap()
+                .effective_hotkeys(&[])[0],
+        ];
+        let defaults = AiShortcuts::for_platform(AiShortcutPlatform::Windows);
+        let menu = super::create_context_menu_with_shortcuts_and_blocked(&defaults, &blocked).unwrap();
+        for (position, expected) in [
+            (0, "AI 润色与翻译"),
+            (1, "边输边译 (Ctrl+Alt+T)"),
+            (2, "边输边润色 (Ctrl+Alt+P)"),
+        ] {
+            let mut label = [0u16; 128];
             let count = GetMenuStringW(menu.0, position as u32, Some(&mut label), MF_BYPOSITION);
             assert_eq!(
                 String::from_utf16(&label[..count as usize]).unwrap(),

@@ -239,15 +239,19 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         marginPx = (marginDp.coerceIn(0f, 24f) * resources.displayMetrics.density).roundToInt()
         normalHeightPx = (normalHeightDp.coerceAtLeast(1f) * resources.displayMetrics.density).roundToInt()
         safeBottomInsetPx = (safeBottomInsetDp.coerceIn(0f, 80f) * resources.displayMetrics.density).roundToInt()
-        sideSwitchView.updateTheme(theme)
-        cloudBar.updateTheme(theme)
-        aiPanel?.updateTheme(theme)
+        updateTheme(theme)
         aiPanel?.updateBottomInset(effectiveAiBottomInsetPx())
         sideSwitchView.destination = layoutState.oneHandedSide.opposite
         if (layoutState.mode != KeyboardLayoutMode.FLOATING) {
             resetDragState()
         }
         requestLayout()
+    }
+
+    fun updateTheme(theme: KeytaoImeTheme) {
+        sideSwitchView.updateTheme(theme)
+        cloudBar.updateTheme(theme)
+        aiPanel?.updateTheme(theme)
     }
 
     fun populateFloatingTouchableRegion(outRegion: Region): Boolean {
@@ -742,6 +746,7 @@ private class KeyboardSideSwitchView(context: Context) : View(context) {
     }
 
     fun updateTheme(next: KeytaoImeTheme) {
+        if (theme === next) return
         theme = next
         invalidate()
     }

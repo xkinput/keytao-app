@@ -16,7 +16,7 @@
 use crate::engine::{
     candidate_panel_layout, ibus_content_type_policy, shift_key_modifiers, ControlAltTap, ImeSession,
 };
-use crate::panel::state_to_panel_input;
+use crate::panel::state_to_desktop_panel_input;
 use keytao_core::{key_policy, ImeState, InputContextPolicy, KeyProcessResult, RIME_RELEASE_MASK};
 use keytao_theme::{
     CandidateOptionModel, CandidatePanelModel, PanelOrientation, ThemeResolver, UiCapabilities,
@@ -415,6 +415,7 @@ pub fn press_route(keyval: u32, mods: u32, before: &ImeState) -> PressRoute {
     }
     if key_policy::is_enter_key(keyval)
         && !key_policy::is_configured_schema_shortcut(keyval, mods, before)
+        && !key_policy::is_configured_ai_shortcut(keyval, mods, before)
         && key_policy::enter_action(before) == key_policy::EnterAction::ForwardToRime
     {
         return PressRoute::Enter;
@@ -427,6 +428,8 @@ pub fn press_route(keyval: u32, mods: u32, before: &ImeState) -> PressRoute {
 pub enum KeyOutcome {
     /// Nothing to publish; the client keeps the key.
     Forward,
+    /// Key was swallowed without mutating composition or panel UI.
+    Consumed,
     /// Tear the preedit and candidate UI down, then the client keeps the key.
     ClearUi,
     /// Publish the new IME state.
@@ -441,6 +444,7 @@ impl KeyOutcome {
     pub fn accepted(&self) -> bool {
         match self {
             KeyOutcome::Forward | KeyOutcome::ClearUi => false,
+            KeyOutcome::Consumed => true,
             KeyOutcome::Publish { accepted, .. } => *accepted,
         }
     }
@@ -465,26 +469,35 @@ impl KeyOutcome {
 pub fn process_key_event(
     session: &ImeSession,
     control_alt_tap: &ControlAltTap,
+    swallowed_ai_keys: &crate::ai_actions::SwallowedAiKeys,
     keyval: u32,
+    keycode: u32,
     state: u32,
     theme_resolver: &ThemeResolver,
 ) -> KeyOutcome {
+    // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
+    // Mask off our private repeat bit defensively from untrusted client masks.
+    let state = (state & !keytao_core::RIME_REPEAT_MASK)
+        | if state & (1 << 6) != 0 {
+            keytao_core::RIME_MOD_SUPER
+        } else {
+            0
+        };
+    let physical_key = crate::ai_actions::LinuxPhysicalKey::new(keycode, keyval);
     match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
             control_alt_tap.clear();
+            swallowed_ai_keys.clear();
             KeyOutcome::Forward
         }
         KeyPhase::OtherRelease => {
+            if swallowed_ai_keys.take_release(physical_key, None) {
+                return KeyOutcome::Consumed;
+            }
             if let Some(result) = control_alt_tap.release(keyval, state, session) {
                 return KeyOutcome::from_result(Some(result));
             }
             if key_policy::should_forward_chord_release(keyval, state, &session.state()) {
-                // IBus can report Super as the X11 Mod4 bit instead of Rime's bit 26.
-                let state = if state & (1 << 6) != 0 {
-                    state | keytao_core::RIME_MOD_SUPER
-                } else {
-                    state
-                };
                 KeyOutcome::from_result(session.process_key_result(keyval, state))
             } else {
                 KeyOutcome::Forward
@@ -497,10 +510,15 @@ pub fn process_key_event(
             KeyOutcome::from_result(session.process_key_result(keyval, shift_key_modifiers(state)))
         }
         KeyPhase::Press => {
+            if swallowed_ai_keys.on_press(physical_key, None) {
+                return KeyOutcome::Consumed;
+            }
             if control_alt_tap.press(keyval, state) {
                 return KeyOutcome::Forward;
             }
-            tracing::trace!("IBus ProcessKeyEvent keyval={keyval:#x} state={state:#x}");
+            tracing::trace!(
+                "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
+            );
             let before = session.state();
             match press_route(keyval, state, &before) {
                 PressRoute::SystemShortcut => KeyOutcome::Forward,
@@ -518,7 +536,15 @@ pub fn process_key_event(
                         &before,
                         candidate_panel_layout(&theme_resolver.current()),
                     );
-                    KeyOutcome::from_result(session.process_key_result(keysym, mods))
+                    let result = session.process_key_result(keysym, mods);
+                    if let Some(result) = &result {
+                        if let Some(action) = result.state.ai_action {
+                            swallowed_ai_keys.record_swallowed(physical_key);
+                            crate::ai_actions::launch_ai_action(action);
+                            return KeyOutcome::Consumed;
+                        }
+                    }
+                    KeyOutcome::from_result(result)
                 }
             }
         }
@@ -776,7 +802,7 @@ pub fn state_to_panel_model(
 ) -> CandidatePanelModel {
     let theme = theme_resolver.current();
     theme.candidate_panel_model(
-        state_to_panel_input(state),
+        state_to_desktop_panel_input(state),
         &UiCapabilities {
             supports_vertical: true,
             ..UiCapabilities::system_lookup_table()
@@ -1055,6 +1081,38 @@ mod tests {
         assert_eq!(
             ibus_text_variant("你").value_signature().as_str(),
             "(sa{sv}sv)"
+        );
+
+        // Desktop-drawn lookup tables (GNOME IBus, kimpanel) append "Tab" to the
+        // first AI candidate for suggestions as well as corrections.
+        let mut suggestion = ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![
+            Candidate {
+                text: "真不错".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "挺好的".into(),
+                ..Candidate::default()
+            },
+        ];
+        let sug_model = state_to_panel_model(&suggestion, &ThemeResolver::new(None, None));
+        assert_eq!(super::candidate_display_text(&sug_model.candidates[0]), "真不错 Tab");
+        assert_eq!(super::candidate_display_text(&sug_model.candidates[1]), "挺好的");
+
+        let mut composing = composing_state();
+        composing.cloud_start = Some(composing.candidates.len());
+        composing.candidates.push(Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..Candidate::default()
+        });
+        let comp_model = state_to_panel_model(&composing, &ThemeResolver::new(None, None));
+        let start = composing.cloud_start.unwrap();
+        assert_eq!(
+            super::candidate_display_text(&comp_model.candidates[start]),
+            "格试→格式 Tab"
         );
     }
 

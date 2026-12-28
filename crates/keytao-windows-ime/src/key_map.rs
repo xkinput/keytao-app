@@ -515,6 +515,120 @@ pub fn is_application_shortcut(vk: u16, mods: u32, has_composition: bool) -> boo
     true
 }
 
+/// On Windows, AltGr arrives as Left Control + Right Alt (`VK_LCONTROL` +
+/// `VK_RMENU`). Reject any Ctrl+Alt chord where Right Alt is held or Left Alt
+/// is not held so Polish and other AltGr layouts keep typing their letters.
+pub fn is_altgr_chord(mods: u32, lmenu_down: bool, rmenu_down: bool) -> bool {
+    mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) == (RIME_MOD_CONTROL | RIME_MOD_ALT)
+        && (rmenu_down || !lmenu_down)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchedAiShortcut {
+    pub keysym: u32,
+    pub mods: u32,
+    pub action: Option<keytao_core::ai_shortcuts::AiShortcutAction>,
+}
+
+/// Match an active desktop AI shortcut from the cached `ImeState` snapshot on
+/// the TSF key callbacks, filtering out AltGr and system-reserved chords.
+pub fn ai_shortcut_binding(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    state: &keytao_core::ImeState,
+) -> Option<MatchedAiShortcut> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_RMENU};
+
+    let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
+    let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
+    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+}
+
+#[cfg(test)]
+pub fn ai_shortcut_key_with_alt_state(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    lmenu_down: bool,
+    rmenu_down: bool,
+    state: &keytao_core::ImeState,
+) -> Option<(u32, u32)> {
+    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+        .map(|hit| (hit.keysym, hit.mods))
+}
+
+pub fn ai_shortcut_binding_with_alt_state(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    lmenu_down: bool,
+    rmenu_down: bool,
+    state: &keytao_core::ImeState,
+) -> Option<MatchedAiShortcut> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    if (state.ai_bindings.is_empty() && state.ai_shortcuts.is_empty())
+        || key_policy::is_system_reserved_modifier(mods)
+        || is_shift_vk(vk)
+        || is_caps_lock_vk(vk)
+        || is_altgr_chord(mods, lmenu_down, rmenu_down)
+    {
+        return None;
+    }
+    let key = VIRTUAL_KEY(vk);
+    let control = mods & RIME_MOD_CONTROL != 0;
+    let alt = mods & RIME_MOD_ALT != 0;
+    let chord = mods & !RIME_MOD_LOCK;
+    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
+        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
+        || (chord == (RIME_MOD_CONTROL | RIME_MOD_ALT) && key == VK_DELETE)
+        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
+    {
+        return None;
+    }
+
+    let keysym = if is_letter_vk(key) {
+        b'a' as u32 + u32::from(key.0 - VK_A.0)
+    } else if is_printable_vk(key) && (control || alt) {
+        match translated_printable_keysym(vk, lparam, true) {
+            PrintableTranslation::Character(keysym) => keysym,
+            PrintableTranslation::DeadKey => return None,
+            PrintableTranslation::Unavailable => fallback_printable_keysym(key, mods)?,
+        }
+    } else {
+        vk_to_keysym(vk, lparam, mods)?
+    };
+    let unshifted = (!is_letter_vk(key) && mods & (RIME_MOD_SHIFT | RIME_MOD_LOCK) != 0)
+        .then(|| fallback_printable_keysym(key, 0))
+        .flatten();
+    for symbol in [Some(keysym), unshifted].into_iter().flatten() {
+        if let Some(binding) = state
+            .ai_bindings
+            .iter()
+            .find(|binding| binding.shortcut.matches_ai_key(symbol, mods))
+        {
+            return Some(MatchedAiShortcut {
+                keysym: binding.shortcut.key,
+                mods: binding.shortcut.modifiers,
+                action: Some(binding.action),
+            });
+        }
+        if let Some(shortcut) = state
+            .ai_shortcuts
+            .iter()
+            .find(|shortcut| shortcut.matches_ai_key(symbol, mods))
+        {
+            return Some(MatchedAiShortcut {
+                keysym: shortcut.key,
+                mods: shortcut.modifiers,
+                action: None,
+            });
+        }
+    }
+    None
+}
+
 /// Only shortcuts declared by the active Rime schema override
 /// the ordinary host shortcut rule. Use the cached snapshot on the TSF test path.
 pub fn schema_shortcut_key(
@@ -1023,5 +1137,60 @@ mod tests {
         assert!(should_bypass_empty_composition(VK_DECIMAL.0, 0, &empty));
         assert!(should_eat_key(VK_DECIMAL.0, true, 0));
         assert!(!should_bypass_empty_composition(VK_DECIMAL.0, 0, &composing));
+    }
+
+    #[test]
+    fn ai_shortcuts_reject_altgr_and_match_left_alt_with_capslock() {
+        use keytao_core::ai_shortcuts::{AiShortcutPlatform, AiShortcuts};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_P, VK_T};
+
+        let mut state = ImeState::empty();
+        AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut state, &[]);
+        let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
+
+        // AltGr (Ctrl + Right Alt) must pass through for Polish and other layouts.
+        assert!(super::is_altgr_chord(ctrl_alt, false, true));
+        assert!(!super::is_altgr_chord(ctrl_alt, true, false));
+        for vk in [VK_A, VK_T, VK_P] {
+            assert_eq!(
+                super::ai_shortcut_key_with_alt_state(vk.0, 0, ctrl_alt, false, true, &state),
+                None
+            );
+            assert_eq!(
+                super::ai_shortcut_key_with_alt_state(vk.0, 0, ctrl_alt, true, true, &state),
+                None
+            );
+        }
+
+        // Left Ctrl + Left Alt matches the three defaults even with CapsLock on.
+        for (vk, letter) in [(VK_A, b'a'), (VK_T, b't'), (VK_P, b'p')] {
+            assert_eq!(
+                super::ai_shortcut_key_with_alt_state(
+                    vk.0,
+                    0,
+                    ctrl_alt | RIME_MOD_LOCK,
+                    true,
+                    false,
+                    &state
+                ),
+                Some((u32::from(letter), ctrl_alt))
+            );
+        }
+        // Unbound letter and extra Shift do not match.
+        assert_eq!(
+            super::ai_shortcut_key_with_alt_state(VK_B.0, 0, ctrl_alt, true, false, &state),
+            None
+        );
+        assert_eq!(
+            super::ai_shortcut_key_with_alt_state(
+                VK_A.0,
+                0,
+                ctrl_alt | RIME_MOD_SHIFT,
+                true,
+                false,
+                &state
+            ),
+            None
+        );
     }
 }

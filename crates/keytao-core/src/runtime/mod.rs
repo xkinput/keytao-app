@@ -231,6 +231,7 @@ pub(crate) struct ImeRuntimeState {
     user_data_dir: Option<PathBuf>,
     shared_data_dir: Option<String>,
     pub(crate) ime_host: bool,
+    pub(crate) ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform,
     pub(crate) prediction: Arc<prediction::PredictionRuntime>,
     #[cfg(windows)]
     pub(crate) libjd_server: bool,
@@ -323,6 +324,7 @@ pub(crate) fn with_rime_finalized(
 pub(crate) struct ImeRuntimeSessionInner {
     pub(crate) user_data_dir: PathBuf,
     pub(crate) ime_host: bool,
+    pub(crate) ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform,
     #[cfg(windows)]
     pub(crate) libjd_server: bool,
     /// `None` after teardown. Pending switch requests rebuild all live engines
@@ -364,6 +366,7 @@ impl ImeRuntime {
             user_data_dir,
             shared_data_dir,
             ime_host: false,
+            ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform::current(),
             prediction: Arc::new(prediction::PredictionRuntime::default()),
             #[cfg(windows)]
             libjd_server: false,
@@ -401,6 +404,14 @@ impl ImeRuntime {
     /// App previews, test input and deployment runtimes must keep the default.
     pub fn with_ime_host(mut self) -> Self {
         Arc::make_mut(&mut self.0).ime_host = true;
+        self
+    }
+
+    pub fn with_ai_shortcut_platform(
+        mut self,
+        platform: ai_shortcuts::AiShortcutPlatform,
+    ) -> Self {
+        Arc::make_mut(&mut self.0).ai_shortcut_platform = platform;
         self
     }
 
@@ -1128,6 +1139,12 @@ impl ImeRuntime {
                 let mode = english_mode::read_english_mode(&dirs.user);
                 let switch_key = english_mode::read_english_switch_key(&dirs.user);
                 let switcher_hotkey = switcher_model::read_switcher_hotkey(&dirs.user);
+                let ai_shortcuts = ai_shortcuts::read_ai_shortcuts_for_platform(
+                    &dirs.user,
+                    self.0.ai_shortcut_platform,
+                );
+                let schema_english =
+                    ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root);
                 let schemas = engine.list_schemas();
                 if self.0.ime_host {
                     engine.apply_reset_switch_request(&schema_root)?;
@@ -1151,11 +1168,20 @@ impl ImeRuntime {
                         mode,
                         switch_key.clone(),
                         switcher_hotkey.clone(),
+                        ai_shortcuts.clone(),
+                        schema_english.clone(),
                         schemas.clone(),
                     );
                     global.apply(engine.as_ref(), &schema_root)?;
                 }
-                english_mode.configure_with_keys(mode, switch_key, switcher_hotkey, schemas);
+                english_mode.configure_with_keys(
+                    mode,
+                    switch_key,
+                    switcher_hotkey,
+                    ai_shortcuts,
+                    schema_english,
+                    schemas,
+                );
                 if request.is_some() {
                     PROCESS_RIME.apply_switch_request(
                         &dirs.user,
@@ -1173,6 +1199,7 @@ impl ImeRuntime {
             let inner = Arc::new(Mutex::new(ImeRuntimeSessionInner {
                 user_data_dir: dirs.user.clone(),
                 ime_host: self.0.ime_host,
+                ai_shortcut_platform: self.0.ai_shortcut_platform,
                 #[cfg(windows)]
                 libjd_server: self.0.libjd_server,
                 engine,

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../../platform/theme_background.dart';
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
+import '../../search/search_match.dart' show highlightedText;
 import '../color_picker.dart';
 import '../theme_background_preview.dart';
 import 'field_tile.dart';
@@ -20,11 +21,15 @@ class FieldBlock extends StatelessWidget {
     super.key,
     required this.draft,
     required this.field,
+    this.query = '',
+    this.choiceHit,
     this.control,
     this.child,
   });
   final ThemeDraft draft;
   final ThemeField field;
+  final String query;
+  final String? choiceHit;
   final Widget? control, child;
 
   @override
@@ -53,12 +58,21 @@ class FieldBlock extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
+                      highlightedText(
                         field.label,
+                        query,
                         style: density.labelStyle.copyWith(
                           color: supported ? palette.ink : palette.unselected,
                         ),
+                        highlightColor: palette.accentText,
                       ),
+                      if (choiceHit case final hit?)
+                        highlightedText(
+                          hit,
+                          query,
+                          style: AppType.caption.copyWith(color: palette.muted),
+                          highlightColor: palette.accentText,
+                        ),
                       if (!supported) const UnsupportedNote(),
                     ],
                   ),
@@ -77,9 +91,17 @@ class FieldBlock extends StatelessWidget {
 
 /// 背景图: the pictures of the App and one of the user.
 class ImageBlock extends StatefulWidget {
-  const ImageBlock({super.key, required this.draft, required this.field});
+  const ImageBlock({
+    super.key,
+    required this.draft,
+    required this.field,
+    this.query = '',
+    this.choiceHit,
+  });
   final ThemeDraft draft;
   final ThemeField field;
+  final String query;
+  final String? choiceHit;
 
   @override
   State<ImageBlock> createState() => _ImageBlockState();
@@ -145,6 +167,8 @@ class _ImageBlockState extends State<ImageBlock> {
     return FieldBlock(
       draft: draft,
       field: widget.field,
+      query: widget.query,
+      choiceHit: widget.choiceHit,
       control: AppButton(
         '导入图片',
         icon: AppIcons.photo,
@@ -278,9 +302,17 @@ class _Picture extends StatelessWidget {
 
 /// 渐变: none, two or three colours and the direction.
 class GradientBlock extends StatelessWidget {
-  const GradientBlock({super.key, required this.draft, required this.field});
+  const GradientBlock({
+    super.key,
+    required this.draft,
+    required this.field,
+    this.query = '',
+    this.choiceHit,
+  });
   final ThemeDraft draft;
   final ThemeField field;
+  final String query;
+  final String? choiceHit;
 
   String get _stopsPath => field.paths.first;
   String get _anglePath => field.paths.last;
@@ -313,6 +345,8 @@ class GradientBlock extends StatelessWidget {
     return FieldBlock(
       draft: draft,
       field: field,
+      query: query,
+      choiceHit: choiceHit,
       control: Segmented<int>(
         label: field.label,
         options: const {0: '无', 2: '双色', 3: '三色'},
@@ -389,9 +423,15 @@ class GradientBlock extends StatelessWidget {
 
 /// 面板内边距: sides that are linked share one slider.
 class PaddingBlock extends StatefulWidget {
-  const PaddingBlock({super.key, required this.draft, required this.field});
+  const PaddingBlock({
+    super.key,
+    required this.draft,
+    required this.field,
+    this.query = '',
+  });
   final ThemeDraft draft;
   final ThemeField field;
+  final String query;
 
   @override
   State<PaddingBlock> createState() => _PaddingBlockState();
@@ -449,6 +489,7 @@ class _PaddingBlockState extends State<PaddingBlock> {
     return FieldBlock(
       draft: draft,
       field: widget.field,
+      query: widget.query,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,

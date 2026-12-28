@@ -630,6 +630,26 @@ pub extern "C" fn keytao_engine_enabled_at(user_dir: *const c_char) -> bool {
     })
 }
 
+/// Read resolved macOS AI shortcuts for `user_dir` as JSON.
+/// Free with keytao_free_string().
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn keytao_ai_shortcuts_json_at(user_dir: *const c_char) -> *mut c_char {
+    guard("keytao_ai_shortcuts_json_at", std::ptr::null_mut(), || {
+        let Ok(user_dir) = c_string_arg(user_dir, "user_dir") else {
+            return std::ptr::null_mut();
+        };
+        let resolved = keytao_core::ai_shortcuts::resolve_ai_shortcuts_for_root(
+            Path::new(&user_dir),
+            keytao_core::ai_shortcuts::AiShortcutPlatform::MacOs,
+        );
+        serde_json::to_string(&resolved)
+            .ok()
+            .as_deref()
+            .map_or(std::ptr::null_mut(), to_cstring)
+    })
+}
+
 /// Initialize the Rime runtime. Must be called once before any other function.
 /// Both `user_dir` and `shared_dir` must be non-null UTF-8 strings.
 /// Returns true on success.
@@ -3244,5 +3264,62 @@ light:
         assert!(!keytao_session_get_english_mode(std::ptr::null_mut()));
         // Destroying nothing is not an error either.
         keytao_destroy_session(std::ptr::null_mut());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ai_shortcuts_json_reflects_defaults_custom_disabled_and_conflicts() {
+        use keytao_core::ai_shortcuts::{
+            AiShortcut, AiShortcutAction, AiShortcutPlatform, write_ai_shortcut,
+        };
+        use keytao_core::switcher_model::{SwitcherHotkey, write_switcher_hotkey};
+
+        assert!(keytao_ai_shortcuts_json_at(std::ptr::null()).is_null());
+
+        let dir =
+            std::env::temp_dir().join(format!("keytao-ffi-ai-shortcuts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_dir = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+
+        let read_json = || -> serde_json::Value {
+            let ptr = keytao_ai_shortcuts_json_at(c_dir.as_ptr());
+            assert!(!ptr.is_null());
+            let raw = c_string_arg(ptr, "ai_shortcuts").unwrap();
+            unsafe { keytao_free_string(ptr) };
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        let defaults = read_json();
+        assert_eq!(defaults["assistant"]["display"], "⌃⌥A");
+        assert_eq!(defaults["assistant"]["isDefault"], true);
+        assert_eq!(defaults["liveTranslate"]["display"], "⌃⌥T");
+        assert_eq!(defaults["livePolish"]["display"], "⌃⌥P");
+
+        write_ai_shortcut(
+            &dir,
+            AiShortcutPlatform::MacOs,
+            AiShortcutAction::Assistant,
+            &AiShortcut::parse("F8").unwrap(),
+        )
+        .unwrap();
+        write_ai_shortcut(
+            &dir,
+            AiShortcutPlatform::MacOs,
+            AiShortcutAction::LivePolish,
+            &AiShortcut::Disabled,
+        )
+        .unwrap();
+        write_switcher_hotkey(&dir, &SwitcherHotkey::parse("Control+Alt+t").unwrap()).unwrap();
+
+        let updated = read_json();
+        assert_eq!(updated["assistant"]["display"], "F8");
+        assert_eq!(updated["assistant"]["isDefault"], false);
+        assert_eq!(updated["assistant"]["key"], 0xffc5);
+        assert_eq!(updated["assistant"]["modifiers"], 0);
+        assert!(updated["liveTranslate"].is_null());
+        assert!(updated["livePolish"].is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

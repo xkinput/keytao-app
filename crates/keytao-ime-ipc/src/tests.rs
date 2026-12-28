@@ -42,6 +42,22 @@ fn state() -> ImeState {
             "condition": "Switcher",
         }]))
         .unwrap(),
+        ai_shortcuts: serde_json::from_value(serde_json::json!([{
+            "key": b'a' as u32,
+            "modifiers": keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT,
+            "condition": "Always",
+        }]))
+        .unwrap(),
+        ai_bindings: vec![keytao_core::ai_shortcuts::ActiveAiBinding {
+            action: keytao_core::ai_shortcuts::AiShortcutAction::Assistant,
+            shortcut: serde_json::from_value(serde_json::json!({
+                "key": b'a' as u32,
+                "modifiers": keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT,
+                "condition": "Always",
+            }))
+            .unwrap(),
+        }],
+        ai_action: Some(keytao_core::ai_shortcuts::AiShortcutAction::Assistant),
         modifier_taps: vec![0xffe3],
         schema_id: "xmjd6".into(),
         schema_name: "星猫键道".into(),
@@ -174,11 +190,15 @@ fn older_engine_states_default_to_no_chord_composer_or_shortcuts() {
     let fields = value.as_object_mut().unwrap();
     fields.remove("chord_composer");
     fields.remove("schema_shortcuts");
+    fields.remove("ai_shortcuts");
+    fields.remove("ai_action");
     fields.remove("modifier_taps");
     fields.remove("switch_hint");
     let decoded: ImeState = serde_json::from_value(value).unwrap();
     assert!(!decoded.chord_composer);
     assert!(decoded.schema_shortcuts.is_empty());
+    assert!(decoded.ai_shortcuts.is_empty());
+    assert!(decoded.ai_action.is_none());
     assert!(decoded.modifier_taps.is_empty());
     assert!(decoded.switch_hint.is_none());
 }

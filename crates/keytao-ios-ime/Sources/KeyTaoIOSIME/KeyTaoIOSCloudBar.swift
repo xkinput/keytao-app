@@ -112,24 +112,13 @@ final class KeyTaoIOSCloudBar: UIView {
         let chipHeight = Self.height - 6
         let cornerRadius = min(max(6, style.cornerRadius), chipHeight / 2)
         let fontSize = 14.5 * max(0.85, min(1.2, style.fontScale))
-        let chipFont: UIFont = {
-            let weight: UIFont.Weight = switch theme.font.weight {
-            case .ultraLight: .ultraLight
-            case .thin: .thin
-            case .light: .light
-            case .regular: .regular
-            case .medium: .medium
-            case .semiBold: .semibold
-            case .bold: .bold
-            case .heavy: .heavy
-            case .black: .black
-            }
-            if let family = theme.font.effectiveFamily, !family.isEmpty,
-               let custom = UIFont(name: family, size: fontSize) {
-                return custom
-            }
-            return .systemFont(ofSize: fontSize, weight: weight)
-        }()
+        let chipFont = UIFont.keytaoThemeFont(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            size: fontSize,
+            weight: theme.font.weight
+        )
 
         let rawSelectedBg = style.selectedBackground.alpha > 0
             ? style.selectedBackground.rgba
@@ -219,6 +208,11 @@ final class KeyTaoIOSCloudBar: UIView {
             chip.configuration?.background.cornerRadius = cornerRadius
             chip.configuration?.background.strokeColor = highlighted ? selectedBorder : itemBorder
             chip.configuration?.background.strokeWidth = highlighted ? selectedBorderWidth : itemBorderWidth
+            chip.configuration?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = chipFont
+                return attributes
+            }
             if let wrong = candidates[position].replace {
                 let strikeColor = (highlighted ? selectedFg : itemFg).uiColor.withAlphaComponent(0.58)
                 let diff = NSMutableAttributedString(string: wrong, attributes: [

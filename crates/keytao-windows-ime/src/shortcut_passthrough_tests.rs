@@ -158,11 +158,7 @@ fn state_and_sink(ime: ImeState) -> (SharedState, ITfKeyEventSink) {
         // A passed-through chord must still disarm solo-Shift tracking.
         st.modifier_tap_press = Some((0xffe1, std::time::Instant::now()));
     }
-    let sink = KeyEventSink {
-        state: Rc::downgrade(&state),
-        _dll_guard: DllActivityGuard::new(),
-    }
-    .into();
+    let sink = KeyEventSink::new(Rc::downgrade(&state), DllActivityGuard::new()).into();
     (state, sink)
 }
 
@@ -596,11 +592,82 @@ fn deployment_hint_entry_requires_a_handled_key_even_before_engine_ready() {
                 .as_bool()
         );
         let st = state.borrow();
-        assert!(st.key_context.is_some(), "typing skipped the hint entry");
+        assert!(state.borrow().key_context.is_some(), "typing skipped the hint entry");
         assert_eq!(st.claimed_key, Some((VK_A.0, 0)));
         assert!(st.deferred_keys.front().is_none());
         assert!(st.runtime.is_none() && st.session.is_none());
         assert_eq!(mapped_input_modules(), initial_modules);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn ai_shortcuts_let_altgr_through_and_claim_only_configured_left_alt_chords() {
+    use keytao_core::ai_shortcuts::{AiShortcutPlatform, AiShortcuts};
+
+    std::thread::spawn(|| {
+        let keyboard = KeyboardStateGuard::save();
+        let mut ime = ImeState::empty();
+        AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut ime, &[]);
+
+        // AltGr = VK_LCONTROL + VK_RMENU must never probe context or be eaten.
+        let mut altgr_table = [0u8; 256];
+        altgr_table[VK_CONTROL.0 as usize] = 0x80;
+        altgr_table[VK_LCONTROL.0 as usize] = 0x80;
+        altgr_table[VK_MENU.0 as usize] = 0x80;
+        altgr_table[VK_RMENU.0 as usize] = 0x80;
+        altgr_table[VK_A.0 as usize] = 0x80;
+        unsafe { SetKeyboardState(&altgr_table).unwrap() };
+        for test_callback in [true, false] {
+            let (_state, sink) = state_and_sink(ime.clone());
+            let calls = Calls::default();
+            let context: ITfContext = SpyContext {
+                calls: calls.clone(),
+                allow_input: false,
+            }
+            .into();
+            let eaten = unsafe {
+                if test_callback {
+                    sink.OnTestKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0))
+                } else {
+                    sink.OnKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0))
+                }
+            }
+            .unwrap()
+            .as_bool();
+            assert!(!eaten, "AltGr+A must not be swallowed");
+            assert!(calls.borrow().is_empty(), "AltGr+A must not probe context");
+        }
+
+        // Left Ctrl + Left Alt + A probes context; Left Ctrl + Left Alt + B passes through.
+        for (key, should_probe) in [
+            (VK_A, true),
+            (VK_T, true),
+            (VK_P, true),
+            (VK_B, false),
+        ] {
+            keyboard.set(key, RIME_MOD_CONTROL | RIME_MOD_ALT);
+            let (_state, sink) = state_and_sink(ime.clone());
+            let calls = Calls::default();
+            let context: ITfContext = SpyContext {
+                calls: calls.clone(),
+                allow_input: false,
+            }
+            .into();
+            let eaten = unsafe {
+                sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0))
+            }
+            .unwrap()
+            .as_bool();
+            assert!(!eaten, "spy refuses context");
+            assert_eq!(
+                !calls.borrow().is_empty(),
+                should_probe,
+                "vk={}",
+                key.0
+            );
+        }
     })
     .join()
     .unwrap();

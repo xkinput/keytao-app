@@ -122,6 +122,7 @@ fn unhandled_keysym_text(sym: u32, mods: u32) -> Option<char> {
 struct App {
     session: ImeSession,
     control_alt_tap: ControlAltTap,
+    swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
     deployment: crate::engine::DeploymentHint,
     deployment_text: Option<&'static str>,
     renderer: Option<PanelRenderer>,
@@ -186,6 +187,7 @@ impl App {
         Self {
             session,
             control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
             deployment: crate::engine::DeploymentHint::default(),
             deployment_text: None,
             renderer: None,
@@ -529,6 +531,7 @@ impl App {
         let policy = content_type_policy(hint, purpose);
         if !policy.composing {
             self.control_alt_tap.clear();
+            self.swallowed_ai_keys.clear();
             self.deployment.reset();
             self.deployment_text = None;
         }
@@ -621,6 +624,7 @@ impl App {
         tracing::info!("Wayland IME: clearing composition after librime reload");
         self.key_repeat.cancel();
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         self.deployment.reset();
         self.session.clear_composition();
         self.clear_client_preedit();
@@ -694,6 +698,7 @@ impl App {
 
         // Password and PIN fields: nothing reaches librime and nothing is drawn.
         if !reload_bus::engine_enabled() || !self.session.input_policy().composing {
+            self.swallowed_ai_keys.clear();
             self.forward_unhandled_key(
                 evdev_keycode,
                 key_sym(self.xkb_state.as_ref(), evdev_keycode),
@@ -726,6 +731,19 @@ impl App {
         } else {
             self.mods
         };
+        let dispatch_mods = if self
+            .xkb_state
+            .as_ref()
+            .is_some_and(|s| s.mod_name_is_active("Mod5", xkb::STATE_MODS_EFFECTIVE))
+        {
+            effective_mods | (1 << 7)
+        } else {
+            effective_mods
+        };
+        let physical_key = crate::ai_actions::LinuxPhysicalKey::new(evdev_keycode, base_sym);
+        if self.swallowed_ai_keys.on_press(physical_key, None) {
+            return;
+        }
 
         let theme = self.theme_resolver.current();
         self.deployment_text = self.deployment.key_pressed();
@@ -753,7 +771,7 @@ impl App {
             self.forward_unhandled_key(evdev_keycode, sym_raw);
             return;
         }
-        if key_policy::should_bypass_empty_composition(sym_raw, effective_mods, &before_state) {
+        if key_policy::should_bypass_empty_composition(sym_raw, dispatch_mods, &before_state) {
             self.forward_unhandled_key(evdev_keycode, sym_raw);
             return;
         }
@@ -761,7 +779,8 @@ impl App {
         // confirms the highlighted candidate or commits the raw code.  Space
         // and the digits are ordinary keys for the same reason.
         if key_policy::is_enter_key(sym_raw)
-            && !key_policy::is_configured_schema_shortcut(sym_raw, effective_mods, &before_state)
+            && !key_policy::is_configured_schema_shortcut(sym_raw, dispatch_mods, &before_state)
+            && !key_policy::is_configured_ai_shortcut(sym_raw, dispatch_mods, &before_state)
             && key_policy::enter_action(&before_state) == key_policy::EnterAction::ForwardToRime
         {
             let Some(result) = self.session.process_enter() else {
@@ -780,11 +799,11 @@ impl App {
 
         let keysym = key_policy::candidate_arrow_key(
             if shift_press { base_sym } else { sym_raw },
-            effective_mods,
+            dispatch_mods,
             &before_state,
             candidate_panel_layout(&theme),
         );
-        let result = match self.session.process_key_result(keysym, effective_mods) {
+        let result = match self.session.process_key_result(keysym, dispatch_mods) {
             Some(r) => r,
             None => {
                 // librime says it cannot process this key at all.
@@ -792,6 +811,12 @@ impl App {
                 return;
             }
         };
+
+        if let Some(action) = result.state.ai_action {
+            self.swallowed_ai_keys.record_swallowed(physical_key);
+            crate::ai_actions::launch_ai_action(action);
+            return;
+        }
 
         let ime_state = result.state;
 
@@ -874,6 +899,11 @@ impl App {
             }
         } else if self.active && composing {
             let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
+            let physical_key = crate::ai_actions::LinuxPhysicalKey::new(evdev_keycode, sym_raw);
+            if self.swallowed_ai_keys.take_release(physical_key, None) {
+                self.forwarded_keys.remove(&evdev_keycode);
+                return;
+            }
             let tap_mods = ControlAltTap::xkb_modifiers(sym, self.mods, self.xkb_state.as_ref());
             if let Some(result) = self.control_alt_tap.release(sym, tap_mods, &self.session) {
                 let theme = self.theme_resolver.current();
@@ -1086,6 +1116,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         match event {
             zwp_input_method_v2::Event::Activate => {
                 state.control_alt_tap.clear();
+                state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
                 state.pending_active = Some(true);
                 // activate resets the content type together with everything
@@ -1100,6 +1131,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             }
             zwp_input_method_v2::Event::Deactivate => {
                 state.control_alt_tap.clear();
+                state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
                 state.pending_active = Some(false);
                 tracing::debug!("IME deactivate pending until done");
@@ -1628,6 +1660,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             app.deactivate_deadline = None;
             app.active = false;
             app.key_repeat.cancel();
+            app.swallowed_ai_keys.clear();
             // `grab_keyboard` hands out an object whose `release` request is a
             // destructor; dropping the proxy alone leaves it alive in the
             // compositor, and the next activate takes a fresh grab.

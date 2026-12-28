@@ -8,6 +8,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../theme.dart';
+import '../settings/switch_keys.dart';
 import '../skin/candidate_panel_preview.dart';
 import '../skin/system_font_picker.dart';
 import '../skin/theme_background_preview.dart';
@@ -692,12 +693,18 @@ class ShowcaseDemoScene extends StatelessWidget {
   List<Widget> _desktopAssistant(BuildContext context) {
     final isMacOs = controller.info.platform == BridgePlatform.macOs;
     if (isMacOs) {
+      final assistantTag =
+          aiShortcutCompactLabel(
+            controller.desktopAiAssistantHotkey,
+            isMacOs: true,
+          ) ??
+          '输入法菜单';
       return switch (step) {
         0 => [
           _editor(
             context,
             spans: [_markSpan(context, '明天开会改到下午三点'), _caretSpan(context)],
-            tag: '⌃⌥A',
+            tag: assistantTag,
           ),
           const SizedBox(height: 76),
         ],
@@ -1491,7 +1498,7 @@ class ShowcaseDemoScene extends StatelessWidget {
         children: [
           _sparkle(busy: loading),
           if (!loading) ...[
-            if (showTab)
+            if (showTab) ...[
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 decoration: BoxDecoration(
@@ -1508,6 +1515,15 @@ class ShowcaseDemoScene extends StatelessWidget {
                   ),
                 ),
               ),
+              SizedBox(
+                key: const ValueKey('ai-cloud-divider'),
+                width: 1,
+                height: 14,
+                child: ColoredBox(
+                  color: tokens.candFg.withValues(alpha: 0.14),
+                ),
+              ),
+            ],
             child,
           ],
         ],

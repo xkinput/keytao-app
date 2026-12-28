@@ -17,7 +17,8 @@ import 'theme_view.dart';
 class ThemeDraft extends ChangeNotifier {
   ThemeDraft(this.controller)
     : mobile = controller.isMobile,
-      _revision = controller.themeLibraryRevision {
+      _revision = controller.themeLibraryRevision,
+      _skinRevision = controller.skinRevision {
     final settings = _settings = controller.uiSettings;
     previewEmbedded = settings?.effectiveEmbeddedComposition ?? false;
     _storage = storageReady;
@@ -43,6 +44,7 @@ class ThemeDraft extends ChangeNotifier {
 
   ImeUiSettingsDto? _settings;
   int _revision;
+  int _skinRevision;
   bool _storage = false, _loading = false, _pending = false, _disposed = false;
   Future<void>? _saving;
   String _target = 'light';
@@ -228,17 +230,56 @@ class ThemeDraft extends ChangeNotifier {
     _notify();
   }
 
-  void _put(String path, Object? value) {
-    _edits.remove((_target, path));
-    final other = _target == 'light' ? 'dark' : 'light';
+  void _put(String path, Object? value) => _putFor(_target, path, value);
+
+  void _putFor(String mode, String path, Object? value) {
+    _edits.remove((mode, path));
+    final other = mode == 'light' ? 'dark' : 'light';
     // Taken out for the other appearance, the value is missing here too.
     final removed =
         _edits.containsKey((other, path)) && _edits[(other, path)] == null;
-    final saved = _saved[_target] ??= _resolved(_source, _target);
+    final saved = _saved[mode] ??= _resolved(_source, mode);
     final same = value == null
         ? saved.own(path) == null
         : !removed && _same(value, saved.value(path, mobile: mobile));
-    if (!same) _edits[(_target, path)] = value;
+    if (!same) _edits[(mode, path)] = value;
+  }
+
+  /// Font families currently used in either light or dark mode of this draft.
+  List<String> fontFamiliesInUse() {
+    if (_snapshot == null) return const [];
+    final source = _draftSource();
+    final result = <String>[];
+    for (final mode in targets) {
+      final family =
+          _resolved(source, mode).value('common.font.family', mobile: mobile)
+              as String?;
+      if (family != null && family.isNotEmpty) result.add(family);
+    }
+    return result;
+  }
+
+  /// Replaces a deleted imported font with the default font across light and
+  /// dark appearances of the open draft and refreshes the preview immediately.
+  void clearDeletedFont(String deletedFamily) {
+    if (_disposed || _snapshot == null || deletedFamily.isEmpty) return;
+    _endLive();
+    final source = _draftSource();
+    var changed = false;
+    for (final mode in targets) {
+      final current =
+          _resolved(source, mode).value('common.font.family', mobile: mobile)
+              as String? ??
+          '';
+      if (!fontFamilyMatches(current, deletedFamily)) continue;
+      _putFor(mode, 'common.font.family', '');
+      changed = true;
+    }
+    if (!changed) return;
+    _saved.clear();
+    error = null;
+    _resolve();
+    _notify();
   }
 
   static bool _same(Object? a, Object? b) {
@@ -268,14 +309,19 @@ class ThemeDraft extends ChangeNotifier {
   ThemeView _resolved(Json source, String target) =>
       ThemeView(source, target, controller.resolveThemeEditorPreview);
 
-  /// Brings [view] up to date. False when the core refuses a value.
-  bool _resolve() {
-    if (_snapshot == null) return true;
-    if (!targets.contains(_target)) _target = targets.single;
+  Json _draftSource() {
     final source = copyJson(_source);
     for (final MapEntry(key: (target, path), :value) in _edits.entries) {
       editThemeSource(source, target, path, value);
     }
+    return source;
+  }
+
+  /// Brings [view] up to date. False when the core refuses a value.
+  bool _resolve() {
+    if (_snapshot == null) return true;
+    if (!targets.contains(_target)) _target = targets.single;
+    final source = _draftSource();
     _live?.forEach(
       (path, value) => editThemeSource(source, _target, path, value),
     );
@@ -304,6 +350,12 @@ class ThemeDraft extends ChangeNotifier {
   }
 
   void _changed() {
+    var reResolve = false;
+    if (_skinRevision != controller.skinRevision) {
+      _skinRevision = controller.skinRevision;
+      _saved.clear();
+      reResolve = true;
+    }
     if (!identical(_settings, controller.uiSettings) ||
         _revision != controller.themeLibraryRevision ||
         _storage != storageReady) {
@@ -312,6 +364,9 @@ class ThemeDraft extends ChangeNotifier {
       _revision = controller.themeLibraryRevision;
       _storage = storageReady;
       _pending = true;
+    }
+    if (reResolve && _snapshot != null) {
+      _resolve();
     }
     if (_pending && !_loading && !saving && !controller.savingTheme) {
       unawaited(_load());

@@ -23,6 +23,7 @@ import 'options.dart'
     show
         AppPage,
         SchemeLibraryTag,
+        installPageUrl,
         keytaoWordPlatformUrl,
         recommendedSchemes,
         schemeAssets,
@@ -279,7 +280,6 @@ enum AppUpdateAction {
   openPackage,
   restart,
   openLink,
-  uninstallRequired,
 }
 
 enum ImeBadgeState {
@@ -413,6 +413,7 @@ class AppController extends ChangeNotifier {
     this.pickDesktopDirectory = getDirectoryPath,
     this.pickDesktopArchive = _pickDesktopArchive,
     this.pickDesktopLocalSource = _pickMacosLocalSchemeSource,
+    this.pickFontFiles = _pickFontFiles,
     this.runDesktopOpen = Process.run,
     this.relaunchMacOsApp,
   });
@@ -456,6 +457,7 @@ class AppController extends ChangeNotifier {
   final Future<String?> Function() pickDesktopDirectory;
   final Future<String?> Function() pickDesktopArchive;
   final Future<String?> Function() pickDesktopLocalSource;
+  final Future<List<XFile>> Function() pickFontFiles;
   final Future<ProcessResult> Function(String, List<String>) runDesktopOpen;
   final Future<void> Function()? relaunchMacOsApp;
 
@@ -466,6 +468,34 @@ class AppController extends ChangeNotifier {
       const MethodChannel(
         'ink.rea.keytao/window',
       ).invokeMethod<String>('pickLocalSchemeSource');
+
+  static const _maxFontImportBytes = 100 * 1024 * 1024;
+  static const fontFileTypeGroup = XTypeGroup(
+    label: '字体文件',
+    extensions: ['ttf', 'otf', 'ttc', 'otc', 'woff', 'woff2'],
+    mimeTypes: [
+      'font/ttf',
+      'font/otf',
+      'font/collection',
+      'font/woff',
+      'font/woff2',
+      'application/x-font-ttf',
+      'application/x-font-otf',
+      'application/font-woff',
+      'application/font-woff2',
+    ],
+    uniformTypeIdentifiers: [
+      'public.font',
+      'public.truetype-ttf-font',
+      'public.opentype-font',
+      'public.truetype-collection-font',
+      'org.w3.woff',
+      'org.w3.woff2',
+    ],
+  );
+
+  static Future<List<XFile>> _pickFontFiles() =>
+      openFiles(acceptedTypeGroups: const [fontFileTypeGroup]);
 
   static Future<String?> _pickDesktopArchive() async {
     final file = await openFile(
@@ -974,21 +1004,11 @@ class AppController extends ChangeNotifier {
   Timer? _appUpdateRetryTimer;
   DateTime Function() appUpdateClock = DateTime.now;
 
-  bool get appUpdateRequiresUninstall {
-    final update = appUpdate;
-    if (update == null) return false;
-    return update.requiresUninstall ||
-        update.installMode == 'uninstall_required';
-  }
-
   AppUpdateAction get appUpdateAction {
     final update = appUpdate;
     if (update == null) return AppUpdateAction.openLink;
-    if (update.requiresUninstall ||
-        update.installMode == 'uninstall_required') {
-      return AppUpdateAction.uninstallRequired;
-    }
-    if ((update.installMode != 'package' && update.installMode != 'restart') ||
+    if (update.runtime != update.currentRuntime ||
+        (update.installMode != 'package' && update.installMode != 'restart') ||
         (isAndroid && _androidAppUpdateSource != 'package') ||
         _appUpdateMissingPackageVersion == update.latestVersion) {
       return AppUpdateAction.openLink;
@@ -1002,14 +1022,12 @@ class AppController extends ChangeNotifier {
   }
 
   bool get canChangeAppUpdateChannel => !appUpdateBusy && !checkingAppUpdate;
-  bool get canDownloadAppUpdate =>
-      canChangeAppUpdateChannel && !appUpdateRequiresUninstall;
+  bool get canDownloadAppUpdate => canChangeAppUpdateChannel;
   bool get canRunAppUpdate =>
       canChangeAppUpdateChannel &&
       ((!busy && !savingTheme) ||
           appUpdateAction == AppUpdateAction.download ||
-          appUpdateAction == AppUpdateAction.openLink ||
-          appUpdateAction == AppUpdateAction.uninstallRequired);
+          appUpdateAction == AppUpdateAction.openLink);
 
   List<InstalledPackageDto> installedPackages = [];
   List<IsolatedPackageDto> isolatedPackages = [];
@@ -1358,6 +1376,28 @@ class AppController extends ChangeNotifier {
   List<String> desktopSchemaEnglishSwitchKeys = const [];
   String desktopSwitcherHotkey = 'schema';
   List<String> desktopSchemaSwitcherHotkeys = const [];
+  String? _desktopAiAssistantHotkey;
+  String? _desktopAiLiveTranslateHotkey;
+  String? _desktopAiLivePolishHotkey;
+  String get desktopAiAssistantHotkey =>
+      _desktopAiAssistantHotkey ?? 'Control+Alt+a';
+  set desktopAiAssistantHotkey(String value) =>
+      _desktopAiAssistantHotkey = value;
+  String get desktopAiLiveTranslateHotkey =>
+      _desktopAiLiveTranslateHotkey ??
+      (isLinux ? 'Control+Alt+y' : 'Control+Alt+t');
+  set desktopAiLiveTranslateHotkey(String value) =>
+      _desktopAiLiveTranslateHotkey = value;
+  String get desktopAiLivePolishHotkey =>
+      _desktopAiLivePolishHotkey ?? 'Control+Alt+p';
+  set desktopAiLivePolishHotkey(String value) =>
+      _desktopAiLivePolishHotkey = value;
+
+  void _applyDesktopAiShortcuts(core.DesktopAiShortcutsDto shortcuts) {
+    _desktopAiAssistantHotkey = shortcuts.assistant;
+    _desktopAiLiveTranslateHotkey = shortcuts.liveTranslate;
+    _desktopAiLivePolishHotkey = shortcuts.livePolish;
+  }
   ComponentVersionsDto? versions;
   RuntimeLogSettingsDto? logSettings;
   DebugLogFileDto? runtimeLog;
@@ -3013,6 +3053,12 @@ class AppController extends ChangeNotifier {
           desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
         }
       } catch (_) {}
+      try {
+        final aiShortcuts = await core.getDesktopAiShortcuts();
+        if (!_disposed && request == _schemaSwitchesRequest) {
+          _applyDesktopAiShortcuts(aiShortcuts);
+        }
+      } catch (_) {}
     }
   }
 
@@ -3178,6 +3224,9 @@ class AppController extends ChangeNotifier {
           final switcherHotkey = await core.getDesktopSwitcherHotkey();
           desktopSwitcherHotkey = switcherHotkey.key;
           desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
+        }),
+        read(() async {
+          _applyDesktopAiShortcuts(await core.getDesktopAiShortcuts());
         }),
       ],
     ]);
@@ -6210,9 +6259,18 @@ class AppController extends ChangeNotifier {
     }
     if (settings['desktop_switcher_hotkey'] case final String key
         when !isMobile) {
-      final saved = await core.setDesktopSwitcherHotkey(key: key);
-      desktopSwitcherHotkey = saved.key;
-      desktopSchemaSwitcherHotkeys = saved.schemaKeys;
+      // An AI shortcut of this computer may use the key: keep the local one,
+      // the rest of the profile must still arrive.
+      try {
+        final saved = await core.setDesktopSwitcherHotkey(key: key);
+        desktopSwitcherHotkey = saved.key;
+        desktopSchemaSwitcherHotkeys = saved.schemaKeys;
+      } catch (_) {}
+    }
+    if (!isMobile &&
+        (settings.containsKey('desktop_english_switch_key') ||
+            settings.containsKey('desktop_switcher_hotkey'))) {
+      await _refreshDesktopAiShortcuts();
     }
     _changed();
   }
@@ -7689,6 +7747,191 @@ class AppController extends ChangeNotifier {
   Future<List<SystemFontFamilyDto>> listSystemFontFamilies() =>
       core.listSystemFontFamilies();
 
+  Future<FontImportResultDto> importFonts({required List<String> paths}) async {
+    final result = await core.importFonts(paths: paths);
+    if (result.imported.isNotEmpty) {
+      skinRevision++;
+      _changed();
+    }
+    return result;
+  }
+
+  /// Picks and imports user font files. On Android uses the native document
+  /// picker so large fonts stream into a cache directory off the main thread.
+  /// Always deletes temporary copies after success, error, or cancel.
+  Future<FontImportResultDto?> pickAndImportFonts({
+    VoidCallback? onFilesPicked,
+  }) async {
+    if (isAndroid && identical(pickFontFiles, _pickFontFiles)) {
+      final picked = await android.pickFontFiles();
+      if (picked == null) return null;
+      final tempDirPath = picked['temporaryDirectory'] as String?;
+      try {
+        final paths = (picked['paths'] as List? ?? const []).cast<String>();
+        final preFailed = [
+          for (final item in (picked['failed'] as List? ?? const []))
+            FontImportFailureDto(
+              fileName: (item as Map)['fileName'] as String? ?? '',
+              reason: item['reason'] as String? ?? '读取失败',
+            ),
+        ];
+        if (paths.isEmpty && preFailed.isEmpty) return null;
+        onFilesPicked?.call();
+        if (paths.isEmpty) {
+          return FontImportResultDto(imported: const [], failed: preFailed);
+        }
+        final result = await importFonts(paths: paths);
+        return FontImportResultDto(
+          imported: result.imported,
+          failed: [...preFailed, ...result.failed],
+        );
+      } finally {
+        if (tempDirPath != null && tempDirPath.isNotEmpty) {
+          await _deleteTempDirectory(tempDirPath);
+        }
+      }
+    }
+    final files = await pickFontFiles();
+    if (files.isEmpty) return null;
+    try {
+      onFilesPicked?.call();
+      return await importFontFiles(files);
+    } catch (_) {
+      if (isIos) {
+        for (final file in files) {
+          await _deletePickedIosTempFile(file.path);
+        }
+      }
+      rethrow;
+    }
+  }
+
+  /// Imports user-picked font files. Copies content URIs or synthetic files to
+  /// a temporary directory and removes all temporary copies (including iOS
+  /// plugin Inbox copies inside the App temp dir) after success or error.
+  Future<FontImportResultDto> importFontFiles(List<XFile> files) async {
+    if (files.isEmpty) {
+      return const FontImportResultDto(imported: [], failed: []);
+    }
+    Directory? tempDir;
+    final preFailed = <FontImportFailureDto>[];
+    try {
+      final paths = <String>[];
+      for (var i = 0; i < files.length; i++) {
+        final file = files[i];
+        final rawPath = file.path;
+        final rawName = file.name.isNotEmpty
+            ? file.name
+            : rawPath.split(RegExp(r'[/\\]')).last;
+        final safeName = rawName
+            .split(RegExp(r'[/\\]'))
+            .last
+            .replaceAll(RegExp(r'[\x00-\x1F]'), '')
+            .trim();
+        final fileName =
+            safeName.isEmpty || safeName == '.' || safeName == '..'
+            ? 'font-$i'
+            : safeName;
+        final entityType = rawPath.isEmpty || rawPath.startsWith('content://')
+            ? FileSystemEntityType.notFound
+            : FileSystemEntity.typeSync(rawPath, followLinks: false);
+        final needsCopy =
+            rawPath.isEmpty ||
+            rawPath.startsWith('content://') ||
+            entityType == FileSystemEntityType.notFound;
+        if (!needsCopy) {
+          paths.add(rawPath);
+          continue;
+        }
+        Directory? slot;
+        try {
+          tempDir ??= await Directory.systemTemp.createTemp(
+            'keytao-font-import-',
+          );
+          slot = await Directory(
+            '${tempDir.path}${Platform.pathSeparator}$i',
+          ).create();
+          final dest = File('${slot.path}${Platform.pathSeparator}$fileName');
+          final sink = dest.openWrite();
+          var written = 0;
+          try {
+            await for (final chunk in file.openRead()) {
+              final remaining = (_maxFontImportBytes + 1) - written;
+              if (remaining <= 0) break;
+              if (chunk.length <= remaining) {
+                sink.add(chunk);
+                written += chunk.length;
+              } else {
+                sink.add(chunk.sublist(0, remaining));
+                written += remaining;
+                break;
+              }
+            }
+            await sink.flush();
+          } finally {
+            await sink.close();
+          }
+          paths.add(dest.path);
+        } catch (_) {
+          if (slot != null) {
+            await _deleteTempDirectory(slot.path);
+          }
+          preFailed.add(
+            FontImportFailureDto(fileName: fileName, reason: '读取失败'),
+          );
+        }
+      }
+      if (paths.isEmpty) {
+        return FontImportResultDto(imported: const [], failed: preFailed);
+      }
+      final result = await importFonts(paths: paths);
+      return FontImportResultDto(
+        imported: result.imported,
+        failed: [...preFailed, ...result.failed],
+      );
+    } finally {
+      if (tempDir != null) {
+        await _deleteTempDirectory(tempDir.path);
+      }
+      if (isIos) {
+        for (final file in files) {
+          await _deletePickedIosTempFile(file.path);
+        }
+      }
+    }
+  }
+
+  static Future<void> _deleteTempDirectory(String path) async {
+    try {
+      final dir = Directory(path);
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> _deletePickedIosTempFile(String rawPath) async {
+    if (rawPath.isEmpty || rawPath.startsWith('content://')) return;
+    try {
+      final type = await FileSystemEntity.type(rawPath, followLinks: false);
+      if (type != FileSystemEntityType.file) return;
+      final tempRoot = await Directory.systemTemp.resolveSymbolicLinks();
+      final prefix = tempRoot.endsWith(Platform.pathSeparator)
+          ? tempRoot
+          : '$tempRoot${Platform.pathSeparator}';
+      final file = File(rawPath);
+      final resolved = await file.resolveSymbolicLinks();
+      if (!resolved.startsWith(prefix)) return;
+      await file.delete();
+    } catch (_) {}
+  }
+
+  Future<void> deleteImportedFont({required String family}) async {
+    await core.deleteImportedFont(family: family);
+    skinRevision++;
+    _changed();
+  }
+
   Future<String?> systemFontPath({required String family}) =>
       core.systemFontPath(family: family);
 
@@ -7859,18 +8102,34 @@ class AppController extends ChangeNotifier {
     desktopEnglishMode = await core.setDesktopEnglishMode(mode: value);
     await _persistSchemeSettings();
   }, waitForDeployment: true);
+  Future<void> _refreshDesktopAiShortcuts() async {
+    if (isMobile || _disposed) return;
+    try {
+      final shortcuts = await core.getDesktopAiShortcuts();
+      if (!_disposed) _applyDesktopAiShortcuts(shortcuts);
+    } catch (_) {}
+  }
+
   Future<bool> saveDesktopEnglishSwitchKey(String value) => run(() async {
     final saved = await core.setDesktopEnglishSwitchKey(key: value);
     desktopEnglishSwitchKey = saved.key;
     desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
+    await _refreshDesktopAiShortcuts();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopSwitcherHotkey(String value) => run(() async {
     final saved = await core.setDesktopSwitcherHotkey(key: value);
     desktopSwitcherHotkey = saved.key;
     desktopSchemaSwitcherHotkeys = saved.schemaKeys;
+    await _refreshDesktopAiShortcuts();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
+  Future<bool> saveDesktopAiShortcut(String action, String value) =>
+      run(() async {
+        _applyDesktopAiShortcuts(
+          await core.setDesktopAiShortcut(action: action, key: value),
+        );
+      }, waitForDeployment: true);
 
   Future<bool> open(String value) async {
     if (_disposed) return false;
@@ -8004,16 +8263,15 @@ class AppController extends ChangeNotifier {
           }
           if (!isWindows) await _open(path);
           return true;
-        case AppUpdateAction.uninstallRequired:
-          await _open(update.releaseUrl);
-          return true;
         case AppUpdateAction.openLink:
           await _open(
-            isAndroid &&
-                    _androidAppUpdateSource == 'play' &&
-                    !version.contains('-')
+            update.runtime == 'exact'
+                ? update.releaseUrl
+                : isAndroid &&
+                      _androidAppUpdateSource == 'play' &&
+                      !version.contains('-')
                 ? 'https://play.google.com/store/apps/details?id=ink.rea.keytao_app'
-                : update.releaseUrl,
+                : installPageUrl,
           );
           return true;
       }

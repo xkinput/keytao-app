@@ -16,6 +16,8 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/system_font_picker.dart'
+    show SystemFontCatalog;
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 
@@ -550,7 +552,10 @@ class Shots {
         reason: '$device $name',
       );
       expect(
-        (seen['fonts']! as List).toSet().difference(_loaded),
+        (seen['fonts']! as List)
+            .toSet()
+            .difference(_loaded)
+            .difference(SystemFontCatalog.loadedFontAliases),
         isEmpty,
         reason: '$device $name',
       );
@@ -646,9 +651,15 @@ void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
         final messenger = tester.binding.defaultBinaryMessenger
           ..setMockMethodCallHandler(
             window,
-            (call) async => call.method == 'resolveSystemFontFamily'
-                ? (call.arguments as Map)['family']
-                : null,
+            (call) async {
+              if (call.method != 'resolveSystemFontFamily') return null;
+              final family = (call.arguments as Map)['family'] as String?;
+              if (parity == null || family == null) return family;
+              return switch (family) {
+                'Menlo' || 'Consolas' || 'Maple Mono' => 'Menlo',
+                _ => _system,
+              };
+            },
           );
         addTearDown(() => messenger.setMockMethodCallHandler(window, null));
         tester.view.devicePixelRatio = 1;
@@ -766,6 +777,25 @@ Future<void> _load(String family, List<Future<ByteData>> files) async {
   final loader = FontLoader(family);
   files.forEach(loader.addFont);
   await loader.load();
+}
+
+Uint8List? _shotLatinBytes;
+Uint8List? _shotMonoBytes;
+
+Future<Uint8List> loadShotFontBytes({bool mono = false}) async {
+  final folder = parity == null ? null : '$parity/fonts';
+  if (mono) {
+    return _shotMonoBytes ??= [
+      if (folder != null) '$folder/mono.ttf',
+      '/System/Library/Fonts/SFNSMono.ttf',
+    ].map(File.new).firstWhere((file) => file.existsSync()).readAsBytesSync();
+  }
+  if (folder != null && File('$folder/latin.ttf').existsSync()) {
+    return _shotLatinBytes ??= File('$folder/latin.ttf').readAsBytesSync();
+  }
+  return _shotLatinBytes ??= Uint8List.sublistView(
+    await rootBundle.load('packages/forui/assets/fonts/inter/Inter.ttf'),
+  );
 }
 
 Future<ByteData> _read(List<String> paths) async => ByteData.sublistView(

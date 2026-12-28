@@ -14,6 +14,7 @@
 #![allow(non_snake_case)]
 
 mod accessible_caret;
+mod ai_key_tracker;
 mod app_actions;
 mod appcontainer;
 mod candidate_ui;
@@ -43,7 +44,7 @@ mod state;
 mod text_service;
 
 #[doc(hidden)]
-pub use panel::load_font;
+pub use panel::{clear_font_cache, load_font};
 
 use std::path::PathBuf;
 use windows::{

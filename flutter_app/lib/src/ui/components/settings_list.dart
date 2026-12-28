@@ -4,6 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icons.dart';
+import '../features/search/search_reveal.dart' show SearchMark;
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
 import 'controls.dart';
@@ -14,12 +15,14 @@ class SettingGroup extends StatelessWidget {
   const SettingGroup({
     super.key,
     this.title,
+    this.titleWidget,
     this.description,
     this.trailing = const [],
     required this.children,
   });
 
   final String? title;
+  final Widget? titleWidget;
   final String? description;
   final List<Widget> trailing;
   final List<Widget> children;
@@ -35,6 +38,7 @@ class SettingGroup extends StatelessWidget {
         if (title case final title?)
           SectionHeader(
             title: title,
+            titleWidget: titleWidget,
             description: description,
             trailing: trailing,
           ),
@@ -94,6 +98,7 @@ class SettingTile extends StatelessWidget {
        chevron = false,
        endIcon = null,
        danger = false,
+       accent = false,
        expanded = null,
        below = null;
 
@@ -108,6 +113,7 @@ class SettingTile extends StatelessWidget {
     this.chevron = true,
     this.endIcon,
     this.danger = false,
+    this.accent = false,
     this.expanded,
     required this.onPress,
   }) : control = null,
@@ -130,6 +136,7 @@ class SettingTile extends StatelessWidget {
        chevron = false,
        endIcon = null,
        danger = false,
+       accent = false,
        expanded = null;
 
   final String? label;
@@ -146,6 +153,7 @@ class SettingTile extends StatelessWidget {
   /// In place of the chevron, for a line that leaves the App.
   final IconData? endIcon;
   final bool danger;
+  final bool accent;
   final bool enabled;
 
   /// Set for a line that shows more lines below it.
@@ -171,11 +179,12 @@ class SettingTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final density = AppDensity.of(context);
+    final Widget content;
     if (below case final below?) {
       final vertical = description != null && density.isTouch
           ? AppSpace.s12
           : AppSpace.s8;
-      return Padding(
+      content = Padding(
         padding: EdgeInsets.symmetric(
           horizontal: AppSpace.s16,
           vertical: vertical,
@@ -190,29 +199,31 @@ class SettingTile extends StatelessWidget {
           ],
         ),
       );
+    } else if (control != null || onPress == null && !chevron && !danger) {
+      content = _line(context, density, off: !enabled);
+    } else {
+      content = Pressable(
+        label: [label!, ?description, ?value].join('，'),
+        radius: AppRadius.lg,
+        ringInside: true,
+        bounce: false,
+        expanded: expanded,
+        onPress: onPress,
+        builder: (context, state) {
+          final palette = AppPalette.of(context);
+          return ColoredBox(
+            color: switch (state) {
+              PressState.hovered => palette.hover,
+              PressState.pressed => palette.control,
+              _ => const Color(0x00000000),
+            },
+            child: _line(context, density, off: state == PressState.disabled),
+          );
+        },
+      );
     }
-    if (control != null || onPress == null && !chevron && !danger) {
-      return _line(context, density, off: !enabled);
-    }
-    return Pressable(
-      label: [label!, ?description, ?value].join('，'),
-      radius: AppRadius.lg,
-      ringInside: true,
-      bounce: false,
-      expanded: expanded,
-      onPress: onPress,
-      builder: (context, state) {
-        final palette = AppPalette.of(context);
-        return ColoredBox(
-          color: switch (state) {
-            PressState.hovered => palette.hover,
-            PressState.pressed => palette.control,
-            _ => const Color(0x00000000),
-          },
-          child: _line(context, density, off: state == PressState.disabled),
-        );
-      },
-    );
+    if (label == null) return content;
+    return SearchMark(label: label, radius: AppRadius.md, child: content);
   }
 
   Widget _text(BuildContext context, {required bool off}) {
@@ -224,10 +235,13 @@ class SettingTile extends StatelessWidget {
         Text(
           label!,
           style: AppDensity.of(context).labelStyle.copyWith(
+            fontWeight: accent ? FontWeight.w600 : null,
             color: off
                 ? palette.unselected
                 : danger
                 ? palette.error
+                : accent
+                ? palette.accentText
                 : palette.ink,
           ),
         ),
@@ -284,7 +298,11 @@ class SettingTile extends StatelessWidget {
                 Icon(
                   icon,
                   size: AppIconSize.normal,
-                  color: danger && !off ? palette.error : palette.mutedControl,
+                  color: danger && !off
+                      ? palette.error
+                      : accent && !off
+                      ? palette.accentUi
+                      : palette.mutedControl,
                 ),
               ?leading,
               if (control case final AppSwitch toggle

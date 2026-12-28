@@ -8,7 +8,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
-keytao-app-core = { path = "../keytao-app-core" }
+keytao-app-core = { path = "../keytao-app-core", features = ["font-import"] }
 keytao-core = { path = "../keytao-core" }
 keytao-theme = { path = "../keytao-theme" }
 tokio.workspace = true

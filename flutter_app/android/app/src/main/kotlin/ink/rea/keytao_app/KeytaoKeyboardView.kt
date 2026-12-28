@@ -850,6 +850,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidate()
     }
 
+    internal fun hasTheme(candidate: KeytaoImeTheme): Boolean = theme === candidate
+
     fun updateTheme(next: KeytaoImeTheme) {
         val themeChanged = theme !== next
         if (pressFx != null || next.hasPressFx) {
@@ -859,6 +861,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             pressFx = fx.takeIf { next.hasPressFx }
         }
         theme = next
+        textPaint.typeface = next.typeface
         if (themeChanged) updateBackgroundGradient()
         updateKeyboardTexture()
         updateBackgroundImage()

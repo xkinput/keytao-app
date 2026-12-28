@@ -3,15 +3,22 @@
 //! Lookup, flattening and rounding follow fontdue 0.9, which expands every glyph
 //! of a face on load: hundreds of megabytes for a CJK font, in every host process.
 
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 use ab_glyph_rasterizer::{point, Point, Rasterizer};
-use ttf_parser::{cmap::Format, Face, GlyphId, OutlineBuilder};
+use ttf_parser::{cmap::Format, Face, GlyphId, OutlineBuilder, Tag};
 
 pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// Far above any real glyph; stops a corrupt font from exhausting the host.
 const MAX_GLYPH_PIXELS: f32 = 4_194_304.0;
+/// Cap flattened segments per glyph so hostile curves or composites cannot OOM the host.
+const MAX_GLYPH_SEGMENTS: usize = 32_768;
+/// Cap total composite component visits so binary composite DAG bombs fail in microseconds.
+const MAX_COMPOSITE_VISITS: usize = 256;
+/// Reject advances or outlines far beyond any real glyph relative to the requested font size.
+const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Metrics {
@@ -63,22 +70,43 @@ impl OutlineFont {
 
     /// Coverage rows run top to bottom. A missing character yields glyph 0.
     pub fn rasterize(&self, ch: char, px: f32) -> (Metrics, Vec<u8>) {
-        let Some(face) = self.face().filter(|_| px > 0.0) else {
+        let Some(face) = self.face().filter(|_| px.is_finite() && px > 0.0) else {
             return Default::default();
         };
         let id = glyph_id(&face, ch);
+        let scale = px / self.units_per_em;
+        let max_extent = (px * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
+        let advance_width = scale * f32::from(face.glyph_hor_advance(id).unwrap_or(0));
+        if !advance_width.is_finite() || advance_width < 0.0 || advance_width > max_extent {
+            return Default::default();
+        }
+        if !composite_within_budget(&face, id) {
+            return Default::default();
+        }
         let mut outline = Outline::new(self.units_per_em);
         face.outline_glyph(id, &mut outline);
+        if outline.overflowed {
+            return Default::default();
+        }
 
-        let scale = px / self.units_per_em;
         let (min, max) = (outline.min, outline.max);
         let xmin = min.x * scale;
         let ymin = min.y * scale;
         let outline_width = (max.x - min.x) * scale;
         let outline_height = (max.y - min.y) * scale;
+        if !xmin.is_finite()
+            || !ymin.is_finite()
+            || !outline_width.is_finite()
+            || !outline_height.is_finite()
+            || xmin.abs() > max_extent
+            || ymin.abs() > max_extent
+            || outline_width > max_extent
+            || outline_height > max_extent
+        {
+            return Default::default();
+        }
         let offset_x = positive_fract(xmin);
         let offset_y = positive_fract(1.0 - outline_height.fract() - ymin.fract());
-        let advance_width = scale * f32::from(face.glyph_hor_advance(id).unwrap_or(0));
         let pixels = (outline_width + 2.0) * (outline_height + 2.0);
         if pixels.is_nan() || pixels > MAX_GLYPH_PIXELS {
             return Default::default();
@@ -148,6 +176,81 @@ fn positive_fract(value: f32) -> f32 {
     }
 }
 
+/// Reject TrueType composite DAG bombs before `ttf_parser::Face::outline_glyph`
+/// walks them exponentially (ttf-parser caps depth at 32 but not total visits).
+// ponytail: CFF/OTF subroutine DAG bombs are not pre-scanned here (accepted risk:
+// themes carry no fonts, the user must choose the file on purpose, and a
+// system-installed OTF has the same effect).
+fn composite_within_budget(face: &Face, id: GlyphId) -> bool {
+    let raw = face.raw_face();
+    let (Some(glyf), Some(loca_bytes)) = (
+        raw.table(Tag::from_bytes(b"glyf")),
+        raw.table(Tag::from_bytes(b"loca")),
+    ) else {
+        return true;
+    };
+    let Some(num_glyphs) = NonZeroU16::new(face.number_of_glyphs()) else {
+        return false;
+    };
+    let Some(loca) = ttf_parser::loca::Table::parse(
+        num_glyphs,
+        face.tables().head.index_to_location_format,
+        loca_bytes,
+    ) else {
+        return true;
+    };
+
+    let mut stack = vec![(id, 0u8)];
+    let mut visits = 0usize;
+    while let Some((glyph_id, depth)) = stack.pop() {
+        if depth >= 32 {
+            return false;
+        }
+        visits += 1;
+        if visits > MAX_COMPOSITE_VISITS {
+            return false;
+        }
+        let Some(range) = loca.glyph_range(glyph_id) else {
+            continue;
+        };
+        let Some(data) = glyf.get(range) else {
+            continue;
+        };
+        if data.len() < 10 {
+            continue;
+        }
+        let contours = i16::from_be_bytes([data[0], data[1]]);
+        if contours >= 0 {
+            continue;
+        }
+        let mut cursor = 10usize;
+        loop {
+            if cursor + 4 > data.len() {
+                return false;
+            }
+            let flags = u16::from_be_bytes([data[cursor], data[cursor + 1]]);
+            let component_id = GlyphId(u16::from_be_bytes([data[cursor + 2], data[cursor + 3]]));
+            cursor += 4;
+            cursor += if flags & 0x0001 != 0 { 4 } else { 2 };
+            if flags & 0x0008 != 0 {
+                cursor += 2;
+            } else if flags & 0x0040 != 0 {
+                cursor += 4;
+            } else if flags & 0x0080 != 0 {
+                cursor += 8;
+            }
+            if cursor > data.len() {
+                return false;
+            }
+            stack.push((component_id, depth + 1));
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+    }
+    true
+}
+
 /// Flattened outline in font units. The bounds cover the flattened segments,
 /// not the control points, and skip horizontal ones.
 struct Outline {
@@ -157,6 +260,7 @@ struct Outline {
     start: Point,
     previous: Point,
     max_area: f32,
+    overflowed: bool,
 }
 
 impl Outline {
@@ -170,11 +274,19 @@ impl Outline {
             previous: origin,
             // fontdue: 3 px of error at its default 40 px scale.
             max_area: 3.0 * 2.0 * (units_per_em / 40.0),
+            overflowed: false,
         }
     }
 
     fn push(&mut self, start: Point, end: Point) {
+        if self.overflowed {
+            return;
+        }
         if start.y.to_bits() == end.y.to_bits() {
+            return;
+        }
+        if self.lines.len() >= MAX_GLYPH_SEGMENTS {
+            self.overflowed = true;
             return;
         }
         if self.lines.is_empty() {
@@ -188,10 +300,16 @@ impl Outline {
     }
 
     fn flatten(&mut self, end: Point, curve: impl Fn(f32) -> Point) {
+        if self.overflowed {
+            return;
+        }
         // Real curves need about 32 segments; the limit only stops corrupt outlines.
         const MIN_STEP: f32 = 1.0 / 1024.0;
         let mut stack = vec![(self.previous, 0.0, end, 1.0)];
         while let Some((a, at, c, ct)) = stack.pop() {
+            if self.overflowed {
+                return;
+            }
             let bt = (at + ct) * 0.5;
             let b = curve(bt);
             let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -208,17 +326,26 @@ impl Outline {
 
 impl OutlineBuilder for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
+        if self.overflowed {
+            return;
+        }
         self.start = point(x, y);
         self.previous = self.start;
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
+        if self.overflowed {
+            return;
+        }
         let end = point(x, y);
         self.push(self.previous, end);
         self.previous = end;
     }
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        if self.overflowed {
+            return;
+        }
         let (p0, p1, p2) = (self.previous, point(x1, y1), point(x, y));
         self.flatten(p2, |t| {
             let tm = 1.0 - t;
@@ -231,6 +358,9 @@ impl OutlineBuilder for Outline {
     }
 
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        if self.overflowed {
+            return;
+        }
         let (p0, p1, p2, p3) = (self.previous, point(x1, y1), point(x2, y2), point(x, y));
         self.flatten(p3, |t| {
             let tm = 1.0 - t;
@@ -246,6 +376,9 @@ impl OutlineBuilder for Outline {
     }
 
     fn close(&mut self) {
+        if self.overflowed {
+            return;
+        }
         if self.start != self.previous {
             self.push(self.previous, self.start);
         }

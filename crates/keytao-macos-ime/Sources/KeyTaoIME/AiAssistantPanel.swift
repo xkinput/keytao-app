@@ -2,11 +2,6 @@ import Carbon
 import Cocoa
 import CKeytaoCore
 
-enum AiLiveMode: Int {
-    case polish = 0
-    case translate = 1
-}
-
 private struct AiTransformReply: Decodable {
     struct Data: Decodable {
         let result: String
@@ -300,8 +295,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
     }
 
     static func isToggle(_ event: NSEvent) -> Bool {
-        event.keyCode == kVK_ANSI_A &&
-            event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.control, .option]
+        KeyTaoAiShortcutsStore.shared.current.matchesAssistant(event)
     }
 
     func handleShortcut(_ event: NSEvent) -> Bool {
@@ -641,14 +635,7 @@ final class AiLiveBarPanel: NSPanel {
     }
 
     static func liveToggleMode(_ event: NSEvent) -> AiLiveMode? {
-        guard event.type == .keyDown else { return nil }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags == [.control, .option] else { return nil }
-        switch Int(event.keyCode) {
-        case kVK_ANSI_T: return .translate
-        case kVK_ANSI_P: return .polish
-        default: return nil
-        }
+        KeyTaoAiShortcutsStore.shared.current.liveToggleMode(event)
     }
 
     static func isApplyShortcut(_ event: NSEvent) -> Bool {
@@ -954,12 +941,21 @@ final class AiLiveBarPanel: NSPanel {
 
     @objc private func openModeMenu() {
         let menu = NSMenu()
-        let translateItem = NSMenuItem(title: "边输边译 (⌃⌥T)", action: #selector(selectTranslateMode), keyEquivalent: "")
+        let aiShortcuts = KeyTaoAiShortcutsStore.shared.current
+        let translateItem = NSMenuItem(
+            title: aiShortcuts.menuTitle(base: "边输边译", binding: aiShortcuts.liveTranslate),
+            action: #selector(selectTranslateMode),
+            keyEquivalent: ""
+        )
         translateItem.target = self
         translateItem.state = liveMode == .translate ? .on : .off
         menu.addItem(translateItem)
 
-        let polishItem = NSMenuItem(title: "边输边润色 (⌃⌥P)", action: #selector(selectPolishMode), keyEquivalent: "")
+        let polishItem = NSMenuItem(
+            title: aiShortcuts.menuTitle(base: "边输边润色", binding: aiShortcuts.livePolish),
+            action: #selector(selectPolishMode),
+            keyEquivalent: ""
+        )
         polishItem.target = self
         polishItem.state = liveMode == .polish ? .on : .off
         menu.addItem(polishItem)
@@ -993,7 +989,11 @@ final class AiLiveBarPanel: NSPanel {
         }
 
         menu.addItem(.separator())
-        let expandItem = NSMenuItem(title: "展开完整 AI 面板 (⌃⌥A)", action: #selector(expandFullPanel), keyEquivalent: "")
+        let expandItem = NSMenuItem(
+            title: aiShortcuts.menuTitle(base: "展开完整 AI 面板", binding: aiShortcuts.assistant),
+            action: #selector(expandFullPanel),
+            keyEquivalent: ""
+        )
         expandItem.target = self
         menu.addItem(expandItem)
 

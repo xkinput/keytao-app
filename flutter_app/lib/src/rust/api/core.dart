@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'types.dart';
 
-// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `theme_library_host`
+// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `theme_library_host`, `user_fonts_dir`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 
 /// Creates the process-wide Core, or returns its existing info when the resolved
@@ -822,6 +822,12 @@ Future<void> loadSystemFontBytes({
   receive: receive,
 );
 
+Future<FontImportResultDto> importFonts({required List<String> paths}) =>
+    RustLib.instance.api.crateApiCoreImportFonts(paths: paths);
+
+Future<void> deleteImportedFont({required String family}) =>
+    RustLib.instance.api.crateApiCoreDeleteImportedFont(family: family);
+
 Future<String> updateThemeEditor({
   required String target,
   required String path,
@@ -997,6 +1003,17 @@ Future<DesktopSwitcherHotkeyDto> getDesktopSwitcherHotkey() =>
 Future<DesktopSwitcherHotkeyDto> setDesktopSwitcherHotkey({
   required String key,
 }) => RustLib.instance.api.crateApiCoreSetDesktopSwitcherHotkey(key: key);
+
+Future<DesktopAiShortcutsDto> getDesktopAiShortcuts() =>
+    RustLib.instance.api.crateApiCoreGetDesktopAiShortcuts();
+
+Future<DesktopAiShortcutsDto> setDesktopAiShortcut({
+  required String action,
+  required String key,
+}) => RustLib.instance.api.crateApiCoreSetDesktopAiShortcut(
+  action: action,
+  key: key,
+);
 
 Future<int?> getCandidatePageSize() =>
     RustLib.instance.api.crateApiCoreGetCandidatePageSize();
@@ -1317,6 +1334,31 @@ class BatchAddUserWordsDto {
           duplicateCount == other.duplicateCount &&
           invalidLines == other.invalidLines &&
           addedEntries == other.addedEntries;
+}
+
+class DesktopAiShortcutsDto {
+  final String assistant;
+  final String liveTranslate;
+  final String livePolish;
+
+  const DesktopAiShortcutsDto({
+    required this.assistant,
+    required this.liveTranslate,
+    required this.livePolish,
+  });
+
+  @override
+  int get hashCode =>
+      assistant.hashCode ^ liveTranslate.hashCode ^ livePolish.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DesktopAiShortcutsDto &&
+          runtimeType == other.runtimeType &&
+          assistant == other.assistant &&
+          liveTranslate == other.liveTranslate &&
+          livePolish == other.livePolish;
 }
 
 class DesktopEnglishSwitchKeyDto {

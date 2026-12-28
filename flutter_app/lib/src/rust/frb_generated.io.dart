@@ -249,6 +249,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DeployStepDto dco_decode_deploy_step_dto(dynamic raw);
 
   @protected
+  DesktopAiShortcutsDto dco_decode_desktop_ai_shortcuts_dto(dynamic raw);
+
+  @protected
   DesktopEnglishSwitchKeyDto dco_decode_desktop_english_switch_key_dto(
     dynamic raw,
   );
@@ -270,6 +273,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double dco_decode_f_32(dynamic raw);
+
+  @protected
+  FontImportFailureDto dco_decode_font_import_failure_dto(dynamic raw);
+
+  @protected
+  FontImportResultDto dco_decode_font_import_result_dto(dynamic raw);
 
   @protected
   GitSchemeConfigDto dco_decode_git_scheme_config_dto(dynamic raw);
@@ -339,6 +348,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DictionaryRowDto> dco_decode_list_dictionary_row_dto(dynamic raw);
+
+  @protected
+  List<FontImportFailureDto> dco_decode_list_font_import_failure_dto(
+    dynamic raw,
+  );
 
   @protected
   List<GrammarModelItemDto> dco_decode_list_grammar_model_item_dto(dynamic raw);
@@ -988,6 +1002,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DeployStepDto sse_decode_deploy_step_dto(SseDeserializer deserializer);
 
   @protected
+  DesktopAiShortcutsDto sse_decode_desktop_ai_shortcuts_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DesktopEnglishSwitchKeyDto sse_decode_desktop_english_switch_key_dto(
     SseDeserializer deserializer,
   );
@@ -1015,6 +1034,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double sse_decode_f_32(SseDeserializer deserializer);
+
+  @protected
+  FontImportFailureDto sse_decode_font_import_failure_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FontImportResultDto sse_decode_font_import_result_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   GitSchemeConfigDto sse_decode_git_scheme_config_dto(
@@ -1114,6 +1143,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DictionaryRowDto> sse_decode_list_dictionary_row_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FontImportFailureDto> sse_decode_list_font_import_failure_dto(
     SseDeserializer deserializer,
   );
 
@@ -1941,6 +1975,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_deploy_step_dto(DeployStepDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_desktop_ai_shortcuts_dto(
+    DesktopAiShortcutsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_desktop_english_switch_key_dto(
     DesktopEnglishSwitchKeyDto self,
     SseSerializer serializer,
@@ -1978,6 +2018,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_f_32(double self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_font_import_failure_dto(
+    FontImportFailureDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_font_import_result_dto(
+    FontImportResultDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_git_scheme_config_dto(
@@ -2102,6 +2154,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_dictionary_row_dto(
     List<DictionaryRowDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_font_import_failure_dto(
+    List<FontImportFailureDto> self,
     SseSerializer serializer,
   );
 

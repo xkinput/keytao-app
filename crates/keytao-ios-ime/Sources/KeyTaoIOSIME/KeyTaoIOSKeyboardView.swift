@@ -10056,7 +10056,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func themedFont(size: CGFloat, weight: KeyTaoThemeFontWeight) -> UIFont {
         .keytaoThemeFont(
             family: theme.font.effectiveFamily,
-            size: size, weight: weight
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            size: size,
+            weight: weight
         )
     }
 

@@ -122,9 +122,8 @@ class CandidatePanel: NSPanel {
         let showsCloudLoading = model.isPredictionLoading && cloudCandidates.isEmpty
         let showsCloud = !cloudCandidates.isEmpty || showsCloudLoading
         candidateContent.alphaValue = showNative && model.cloudFocused ? 0.65 : 1
-        let tabInHeader = showNative && cloudCandidates.first?.replace == nil
         let cloudSize = layoutCloud(cloudCandidates, loading: showsCloudLoading, start: cloudStart ?? 0,
-                                    focused: model.isPrediction || model.cloudFocused, tabInHeader: tabInHeader,
+                                    focused: model.isPrediction || model.cloudFocused,
                                     maxWidth: maxWidth, theme: theme)
         let cloudGap: CGFloat = showsCloud && showNative ? 4 : 0
         let maxHeight = min(theme.panel.maxHeight, max(1, visibleFrame.height - theme.panel.screenMargin * 2
@@ -393,7 +392,7 @@ class CandidatePanel: NSPanel {
         super.orderOut(sender)
     }
 
-    private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], loading: Bool, start: Int, focused: Bool, tabInHeader: Bool,
+    private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], loading: Bool, start: Int, focused: Bool,
                              maxWidth: CGFloat, theme: ImeTheme) -> NSSize {
         guard !candidates.isEmpty || loading else {
             cloudSparkle.stopAnimating()
@@ -407,7 +406,6 @@ class CandidatePanel: NSPanel {
         let fonts = CandidatePanelFonts(font)
         let iconWidth: CGFloat = max(16, min(font.size + 2, 24))
         let foreground = ink.nsColor
-        let tint = foreground.withAlphaComponent(0.65)
         let aiColor = aiAccentColor(theme: theme)
         cloudDivider.layer?.backgroundColor = foreground.withAlphaComponent(0.14).cgColor
 
@@ -453,26 +451,20 @@ class CandidatePanel: NSPanel {
 
         let active = cloudOptions.prefix(candidates.count)
         cloudTabHint.font = .systemFont(ofSize: max(9, font.labelSize))
-        cloudTabHint.textColor = tint
+        cloudTabHint.textColor = aiColor
         cloudTabKeycap.layer?.backgroundColor = foreground.withAlphaComponent(0.08).cgColor
         cloudTabKeycap.layer?.borderColor = foreground.withAlphaComponent(0.18).cgColor
         let hintSize = cloudTabHint.intrinsicContentSize
         let hintWidth = ceil(hintSize.width) + 10
         let hintHeight = ceil(hintSize.height) + 4
-        let tabBeforeFirst = !tabInHeader && candidates.first?.replace != nil
         let innerWidth = min(maxWidth, CloudCardLayout.maximumWidth) - 2 * CloudCardLayout.padX
-        let hintReservation = hintWidth + CloudCardLayout.candidateTabGap
         for (index, option) in active.enumerated() where candidates[index].replace != nil {
-            let maxOptionWidth = index == 0 && tabBeforeFirst
-                ? innerWidth - (hintReservation < innerWidth ? hintReservation : 0)
-                : innerWidth
-            option.wrapCorrection(to: maxOptionWidth)
+            option.wrapCorrection(to: innerWidth)
         }
         let rowHeight = ceil(max(iconWidth, hintHeight,
                                  active.map { $0.naturalHeight(alignsFirstRow: false) }.max() ?? 0))
         let layout = CloudCardLayout(widths: active.map(\.naturalWidth), maxWidth: maxWidth,
                                      iconWidth: iconWidth, tabWidth: hintWidth,
-                                     tabInHeader: tabInHeader, tabBeforeFirst: tabBeforeFirst,
                                      rowHeight: rowHeight)
         let radius = min(theme.panel.cornerRadius, layout.rowCount == 1 ? layout.size.height / 2 : 14)
         styleCloudCard(theme: theme, radius: radius)
@@ -609,17 +601,17 @@ private struct CandidatePanelFonts {
 
     init(_ style: ImeTheme.Font) {
         self.style = style
-        preedit = .keytaoThemeFont(family: style.effectiveFamily, size: style.preeditSize, weight: style.weight)
-        label = .keytaoThemeFont(family: style.effectiveFamily, size: style.labelSize, weight: style.weight)
-        text = .keytaoThemeFont(family: style.effectiveFamily, size: style.size, weight: style.weight)
-        comment = .keytaoThemeFont(family: style.effectiveFamily, size: style.commentSize, weight: style.weight)
+        preedit = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.preeditSize, weight: style.weight)
+        label = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.labelSize, weight: style.weight)
+        text = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size, weight: style.weight)
+        comment = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.commentSize, weight: style.weight)
         let lightWeight = Self.lighterWeight(than: style.weight)
         let boldWeight = Self.emphasizedWeight(for: style.weight)
-        correctionContext = .keytaoThemeFont(family: style.effectiveFamily, size: max(11, style.size - 2), weight: lightWeight)
-        correctionWrong = .keytaoThemeFont(family: style.effectiveFamily, size: max(11, style.size - 1.5), weight: lightWeight)
-        correctionFixed = .keytaoThemeFont(family: style.effectiveFamily, size: style.size, weight: boldWeight)
-        correctionArrow = .keytaoThemeFont(family: style.effectiveFamily, size: max(10, style.size - 3), weight: .regular)
-        navigation = .keytaoThemeFont(family: style.effectiveFamily, size: style.size * 1.3)
+        correctionContext = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(11, style.size - 2), weight: lightWeight)
+        correctionWrong = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(11, style.size - 1.5), weight: lightWeight)
+        correctionFixed = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size, weight: boldWeight)
+        correctionArrow = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(10, style.size - 3), weight: .regular)
+        navigation = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size * 1.3)
         let navigationLabel = NSTextField(labelWithString: "‹")
         navigationLabel.font = navigation
         navigationHeight = navigationLabel.intrinsicContentSize.height
@@ -627,7 +619,10 @@ private struct CandidatePanelFonts {
     }
 
     func matches(_ other: ImeTheme.Font) -> Bool {
-        style.effectiveFamily == other.effectiveFamily && style.weight == other.weight
+        style.effectiveFamily == other.effectiveFamily
+            && style.effectiveFile == other.effectiveFile
+            && style.effectiveIndex == other.effectiveIndex
+            && style.weight == other.weight
             && style.size == other.size && style.labelSize == other.labelSize
             && style.commentSize == other.commentSize && style.preeditSize == other.preeditSize
     }

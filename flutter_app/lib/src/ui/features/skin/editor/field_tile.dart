@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
+import '../../search/search_match.dart'
+    show highlightedText, matchedThemeFieldChoices;
 import '../color_picker.dart';
 import '../color_popover.dart';
 import '../system_font_picker.dart';
@@ -11,16 +13,27 @@ import 'theme_fields.dart';
 
 /// One setting of the theme with its control.
 class ThemeFieldTile extends StatelessWidget {
-  const ThemeFieldTile({super.key, required this.draft, required this.field});
+  const ThemeFieldTile({
+    super.key,
+    required this.draft,
+    required this.field,
+    this.category,
+    this.query = '',
+  });
   final ThemeDraft draft;
   final ThemeField field;
+  final ThemeCategory? category;
+  final String query;
 
   bool get _supported => draft.supports(field.at);
   bool get _on => draft.enabled && _supported;
+  String? get _choiceHit => category == null || query.isEmpty
+      ? null
+      : matchedThemeFieldChoices(category!, field, query);
 
   @override
   Widget build(BuildContext context) => switch (field.kind) {
-    FieldKind.color => _ColorCell(draft: draft, field: field),
+    FieldKind.color => _ColorCell(draft: draft, field: field, query: query),
     FieldKind.opacity || FieldKind.number => _number(context),
     FieldKind.choice => _choice(),
     FieldKind.toggle => _row(
@@ -40,9 +53,19 @@ class ThemeFieldTile extends StatelessWidget {
     ),
     FieldKind.font => _row(_FontButton(draft: draft, field: field)),
     FieldKind.weight => _row(_weights()),
-    FieldKind.image => ImageBlock(draft: draft, field: field),
-    FieldKind.gradient => GradientBlock(draft: draft, field: field),
-    FieldKind.padding => PaddingBlock(draft: draft, field: field),
+    FieldKind.image => ImageBlock(
+      draft: draft,
+      field: field,
+      query: query,
+      choiceHit: _choiceHit,
+    ),
+    FieldKind.gradient => GradientBlock(
+      draft: draft,
+      field: field,
+      query: query,
+      choiceHit: _choiceHit,
+    ),
+    FieldKind.padding => PaddingBlock(draft: draft, field: field, query: query),
     FieldKind.tempo => _tempo(),
   };
 
@@ -51,6 +74,10 @@ class ThemeFieldTile extends StatelessWidget {
       final palette = AppPalette.of(context), density = AppDensity.of(context);
       final hasReset =
           draft.supports(field.at) && draft.overrides(field.paths);
+      final labelStyle = density.labelStyle.copyWith(
+        color: _supported ? palette.ink : palette.unselected,
+      );
+      final choiceHit = _choiceHit;
       return ConstrainedBox(
         constraints: BoxConstraints(minHeight: density.row),
         child: Padding(
@@ -64,12 +91,19 @@ class ThemeFieldTile extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
+                      highlightedText(
                         field.label,
-                        style: density.labelStyle.copyWith(
-                          color: _supported ? palette.ink : palette.unselected,
-                        ),
+                        query,
+                        style: labelStyle,
+                        highlightColor: palette.accentText,
                       ),
+                      if (choiceHit != null)
+                        highlightedText(
+                          choiceHit,
+                          query,
+                          style: AppType.caption.copyWith(color: palette.muted),
+                          highlightColor: palette.accentText,
+                        ),
                       if (!_supported) const UnsupportedNote(),
                     ],
                   ),
@@ -94,6 +128,7 @@ class ThemeFieldTile extends StatelessWidget {
   );
 
   Widget _number(BuildContext context) {
+    final palette = AppPalette.of(context), density = AppDensity.of(context);
     final opacity = field.kind == FieldKind.opacity;
     final factor = field.unit == '%' || opacity ? 100.0 : 1.0;
     final color = opacity ? draft.color(field.path) : '';
@@ -104,6 +139,16 @@ class ThemeFieldTile extends StatelessWidget {
     };
     final slider = AppSlider(
       label: field.label,
+      labelWidget: query.isEmpty
+          ? null
+          : highlightedText(
+              field.label,
+              query,
+              style: density.labelStyle.copyWith(
+                color: _on ? palette.ink : palette.unselected,
+              ),
+              highlightColor: palette.accentText,
+            ),
       value:
           factor *
           (opacity
@@ -206,6 +251,8 @@ class ThemeFieldTile extends StatelessWidget {
             : FieldBlock(
                 draft: draft,
                 field: field,
+                query: query,
+                choiceHit: _choiceHit,
                 child: segments(full: true),
               );
       },
@@ -313,9 +360,14 @@ Future<void> editThemeColor(
 }
 
 class _ColorCell extends StatelessWidget {
-  const _ColorCell({required this.draft, required this.field});
+  const _ColorCell({
+    required this.draft,
+    required this.field,
+    this.query = '',
+  });
   final ThemeDraft draft;
   final ThemeField field;
+  final String query;
 
   @override
   Widget build(BuildContext context) {
@@ -371,13 +423,15 @@ class _ColorCell extends StatelessWidget {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            highlightedText(
                               field.label,
+                              query,
                               style: density.labelStyle.copyWith(
                                 color: state == PressState.disabled
                                     ? palette.unselected
                                     : palette.ink,
                               ),
+                              highlightColor: palette.accentText,
                             ),
                             if (!supported) const UnsupportedNote(),
                           ],
@@ -472,6 +526,10 @@ class _FontButtonState extends State<_FontButton> {
       context,
       controller: draft.controller,
       selected: draft.value(path) as String? ?? '',
+      inUseFamilies: draft.fontFamiliesInUse(),
+      onDeletedInUse: (deletedFamily) async {
+        draft.clearDeletedFont(deletedFamily);
+      },
     );
     // The list knows the name to show now.
     if (mounted) setState(() {});
@@ -490,7 +548,7 @@ class _FontButtonState extends State<_FontButton> {
     final draft = widget.draft, path = widget.field.path;
     final family = draft.value(path) as String? ?? '';
     final name = SystemFontCatalog.forController(draft.controller).families
-        ?.where((font) => font.family == family)
+        ?.where((font) => font.family.toLowerCase() == family.toLowerCase())
         .firstOrNull
         ?.displayName;
     return AppButton(

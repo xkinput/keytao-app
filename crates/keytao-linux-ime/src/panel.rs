@@ -48,6 +48,68 @@ const COLOR_GLYPH_HEIGHT_FACTOR: f32 = 1.05;
 const COLOR_GLYPH_WIDTH_FACTOR: f32 = 1.35;
 const MAX_COLLECTION_FACES: isize = 32;
 const MAX_CACHED_GLYPHS: usize = 512;
+const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+
+fn imported_font_size_allowed(len: u64) -> bool {
+    len > 0 && len <= keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailedImportStamp {
+    file: Option<(u64, Option<std::time::SystemTime>)>,
+    dir: Option<std::time::SystemTime>,
+}
+
+fn imported_font_stamp(path: &str) -> FailedImportStamp {
+    let path = StdPath::new(path);
+    let file = std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    let dir = path
+        .parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .and_then(|meta| meta.modified().ok());
+    FailedImportStamp { file, dir }
+}
+const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
+const MAX_COLOR_BITMAP_DIM: usize = 512;
+const MAX_GLYPH_BITMAP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PIXMAP_WIDTH: u32 = 4096;
+const MAX_PIXMAP_HEIGHT: u32 = 2160;
+
+fn clamp_pixmap_size(width: f32, height: f32, max_width: f32, max_height: f32) -> (u32, u32) {
+    let max_w = if max_width.is_finite() && max_width >= 1.0 {
+        (max_width.floor() as u32).clamp(1, MAX_PIXMAP_WIDTH)
+    } else {
+        MAX_PIXMAP_WIDTH
+    };
+    let max_h = if max_height.is_finite() && max_height >= 1.0 {
+        (max_height.floor() as u32).clamp(1, MAX_PIXMAP_HEIGHT)
+    } else {
+        MAX_PIXMAP_HEIGHT
+    };
+    let w = if width.is_finite() && width > 0.0 {
+        (width.ceil() as u32).clamp(1, max_w)
+    } else {
+        1
+    };
+    let h = if height.is_finite() && height > 0.0 {
+        (height.ceil() as u32).clamp(1, max_h)
+    } else {
+        1
+    };
+    (w, h)
+}
+
+fn allocate_panel_pixmap(
+    width: f32,
+    height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<Pixmap> {
+    let (width, height) = clamp_pixmap_size(width, height, max_width, max_height);
+    Pixmap::new(width, height)
+}
 const TEXT_FONT_ENV: &str = "KEYTAO_IME_FONT";
 const SYMBOL_FONT_ENV: &str = "KEYTAO_IME_SYMBOL_FONT";
 const TEXT_FALLBACK_PATTERNS: &[&str] = &[
@@ -95,6 +157,22 @@ fn font_has_any(face: &Face, samples: &[char]) -> bool {
     samples
         .iter()
         .any(|sample| face.get_char_index(*sample as usize).unwrap_or_default() != 0)
+}
+
+fn load_imported_face(library: &Library, path: &str, index: u32) -> Option<Face> {
+    let face_index = isize::try_from(index).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || !imported_font_size_allowed(meta.len()) {
+        tracing::warn!("rejected imported font file: {path}");
+        return None;
+    }
+    match library.new_face(path, face_index) {
+        Ok(face) => Some(face),
+        Err(error) => {
+            tracing::warn!("failed to load imported font {path} (index {index}): {error}");
+            None
+        }
+    }
 }
 
 fn load_font_source_with_samples(
@@ -362,6 +440,9 @@ pub struct PanelRenderer {
     theme_face: Option<Face>,
     glyph_cache: RefCell<HashMap<(char, u32), Option<GlyphLayout>>>,
     font_family: String,
+    font_file: Option<String>,
+    font_index: u32,
+    failed_import_stamp: Option<FailedImportStamp>,
     _library: Library,
     scale: f32,
     theme_resolver: ThemeResolver,
@@ -1022,6 +1103,9 @@ impl PanelRenderer {
             theme_face: None,
             glyph_cache: RefCell::default(),
             font_family: String::new(),
+            font_file: None,
+            font_index: 0,
+            failed_import_stamp: None,
             _library: library,
             scale: clamp_panel_scale(scale),
             theme_resolver: ThemeResolver::from_default_locations(),
@@ -1158,7 +1242,11 @@ impl PanelRenderer {
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
         let theme = scaled_candidate_panel(theme);
-        self.update_theme_font(theme.font.effective_family.as_deref());
+        self.update_theme_font(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+        );
         let mut input = state_to_panel_input(state);
         if !include_preedit {
             input.preedit.clear();
@@ -1198,16 +1286,27 @@ impl PanelRenderer {
         };
         let single_option_height = min_option_height.max(single_line_height + option_pad_y * 2.0);
         let ai_loading = state.prediction_loading;
-        let has_ai_results = state.prediction || state.cloud_start.is_some();
+        let has_ai_results = (state.prediction && !state.candidates.is_empty())
+            || state
+                .cloud_start
+                .is_some_and(|start| start < state.candidates.len());
         let show_ai_badge = ai_loading || has_ai_results;
+        let show_ai_tab_requested = !ai_loading && has_ai_results && !model.candidates.is_empty();
         let ai_phase = ai_loading.then(ai_sparkle::ai_sparkle_phase);
         let ai_color = ai_sparkle::ai_accent_color(&theme);
         if ai_loading && model.candidates.is_empty() && model.preedit.is_none() {
-            let pill_h = (single_option_height + panel_pad_top + panel_pad_bottom)
-                .ceil()
-                .max(1.0) as u32;
-            let pill_w = (pill_h as f32 + self.s(8.0)).ceil().max(1.0) as u32;
-            let mut pm = Pixmap::new(pill_w, pill_h).expect("pixmap alloc");
+            let pill_h_f = single_option_height + panel_pad_top + panel_pad_bottom;
+            let pill_w_f = pill_h_f.ceil().max(1.0) + self.s(8.0);
+            let Some(mut pm) = allocate_panel_pixmap(
+                pill_w_f,
+                pill_h_f,
+                screen_width,
+                MAX_PIXMAP_HEIGHT as f32,
+            ) else {
+                tracing::warn!("loading pill: failed to allocate pixmap {pill_w_f}x{pill_h_f}");
+                return (Vec::new(), 0, 0, PanelHitAreas::default());
+            };
+            let (pill_w, pill_h) = (pm.width(), pm.height());
             if !self.supports_alpha {
                 let color = theme.panel.background;
                 pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
@@ -1245,19 +1344,13 @@ impl PanelRenderer {
             }
             return (out, buffer_width, buffer_height, PanelHitAreas::default());
         }
-        let ai_badge_slot = if show_ai_badge { self.s(24.0) } else { 0.0 };
         let ai_divider_w = self.scale.max(1.0);
+        let ai_divider_gap = panel_gap.max(self.s(4.0));
         let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
-            panel_gap + ai_divider_w + panel_gap
+            ai_divider_gap + ai_divider_w + ai_divider_gap
         } else {
             0.0
         };
-        let ai_horizontal_extra =
-            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
-                ai_badge_slot + ai_divider_slot
-            } else {
-                0.0
-            };
         let ai_leading = show_ai_badge
             && state.prediction
             && model.orientation == PanelOrientation::Horizontal;
@@ -1270,34 +1363,6 @@ impl PanelRenderer {
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
         let preedit_padding = self.s(theme.panel.preedit_padding_x.unwrap_or(0.0));
-        let header_row_height = if has_preedit {
-            let line = preedit_size.max(self.s(theme.panel.preedit_min_height.unwrap_or(0.0)));
-            let base = if nav_in_header {
-                line.max(nav_button)
-            } else {
-                line
-            };
-            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
-                base.max(ai_badge_slot)
-            } else {
-                base
-            }
-        } else if vertical_ai_header {
-            ai_badge_slot
-        } else {
-            0.0
-        };
-        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit || vertical_ai_header {
-            header_row_height
-                + if has_body {
-                    self.s(theme.panel.preedit_gap)
-                } else {
-                    0.0
-                }
-        } else {
-            0.0
-        };
         let (natural_widths, mut stacked): (Vec<_>, Vec<_>) = model
             .candidates
             .iter()
@@ -1401,7 +1466,131 @@ impl PanelRenderer {
             .unwrap_or(keytao_theme::DEFAULT_CANDIDATE_PANEL_MAX_WIDTH);
         let max_width = screen_max_width.min(self.s(width_limit).floor().max(1.0));
         let row_width = (max_width - panel_pad_left - panel_pad_right).max(0.0);
+        let preedit_width = model
+            .preedit
+            .as_ref()
+            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
+            .unwrap_or(0.0);
         let candidate_count = model.candidates.len();
+        let selected = state
+            .highlighted_candidate_index
+            .min(candidate_count.saturating_sub(1));
+        let ai_icon_size = self.s(18.0).min(option_height * 0.72);
+        let ai_sparkle_only_slot = self.s(24.0);
+        let ai_tab_font_size = label_size.max(self.s(9.0));
+        let (tab_left, tab_top, tab_right, tab_bottom) = self.text_bounds("Tab", ai_tab_font_size);
+        let tab_ink_w = (tab_right - tab_left).max(self.text_width("Tab", ai_tab_font_size));
+        let tab_ink_h = (tab_bottom - tab_top).max(ai_tab_font_size * 0.72);
+        let ai_tab_w = (tab_ink_w + self.s(10.0)).ceil();
+        let ai_tab_h = ((tab_ink_h + self.s(6.0)).max(ai_tab_font_size * 1.2 + self.s(4.0)))
+            .ceil()
+            .min(option_height);
+        let ai_tab_gap = self.s(6.0);
+        let ai_slot_inset = self.s(3.0);
+        let ai_slot_with_tab = ai_slot_inset + ai_icon_size + ai_tab_gap + ai_tab_w + ai_slot_inset;
+        let compute_minimum_widths = || {
+            let ellipsis_width = self.text_bounds(self.ellipsis(), font_size).2;
+            model
+                .candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    let word_x = stacked[index].map_or_else(
+                        || self.text_width(&candidate.label, label_size) + inline_gap,
+                        |option| option.word_x,
+                    );
+                    let leading_width = if index.abs_diff(selected) <= 1 {
+                        candidate.text.chars().next().map_or(0.0, |ch| {
+                            self.layout_glyph(ch, font_size)
+                                .map_or(font_size * 0.5, |glyph| glyph.advance)
+                        })
+                    } else {
+                        0.0
+                    };
+                    option_pad_x * 2.0 + word_x + leading_width + ellipsis_width
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut minimum_widths_cache: Option<Vec<f32>> = None;
+        let show_ai_tab = if show_ai_tab_requested {
+            if model.orientation == PanelOrientation::Horizontal {
+                let gaps = candidate_count.saturating_sub(1) + if nav_count > 0 { 2 } else { 0 };
+                let available_with_tab = row_width
+                    - nav_width
+                    - (ai_slot_with_tab + ai_divider_slot)
+                    - gaps as f32 * panel_gap;
+                if natural_widths.iter().sum::<f32>() <= available_with_tab {
+                    true
+                } else {
+                    let mins = minimum_widths_cache.get_or_insert_with(compute_minimum_widths);
+                    let min_keep = mins[selected].min(natural_widths[selected]);
+                    available_with_tab >= min_keep
+                }
+            } else {
+                let reserved = if has_preedit {
+                    preedit_width
+                        + panel_gap
+                        + if nav_in_header {
+                            panel_gap + nav_width
+                        } else {
+                            0.0
+                        }
+                } else {
+                    0.0
+                };
+                reserved + ai_slot_with_tab <= row_width
+            }
+        } else {
+            false
+        };
+        let ai_badge_slot = if !show_ai_badge {
+            0.0
+        } else if show_ai_tab {
+            ai_slot_with_tab
+        } else {
+            ai_sparkle_only_slot
+        };
+        let ai_badge_height = if !show_ai_badge {
+            0.0
+        } else if show_ai_tab {
+            ai_sparkle_only_slot.max(ai_tab_h)
+        } else {
+            ai_sparkle_only_slot
+        };
+        let ai_horizontal_extra =
+            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
+                ai_badge_slot + ai_divider_slot
+            } else {
+                0.0
+            };
+        let header_row_height = if has_preedit {
+            let line = preedit_size.max(self.s(theme.panel.preedit_min_height.unwrap_or(0.0)));
+            let base = if nav_in_header {
+                line.max(nav_button)
+            } else {
+                line
+            };
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                base.max(ai_badge_height)
+            } else {
+                base
+            }
+        } else if vertical_ai_header {
+            ai_badge_height
+        } else {
+            0.0
+        };
+        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
+        let preedit_height = if has_preedit || vertical_ai_header {
+            header_row_height
+                + if has_body {
+                    self.s(theme.panel.preedit_gap)
+                } else {
+                    0.0
+                }
+        } else {
+            0.0
+        };
         let option_widths = if model.orientation == PanelOrientation::Horizontal {
             let gaps = candidate_count.saturating_sub(1) + if nav_count > 0 { 2 } else { 0 };
             let available =
@@ -1409,30 +1598,8 @@ impl PanelRenderer {
             if natural_widths.iter().sum::<f32>() <= available {
                 natural_widths.clone()
             } else {
-                let selected = state
-                    .highlighted_candidate_index
-                    .min(candidate_count.saturating_sub(1));
-                let ellipsis_width = self.text_bounds(self.ellipsis(), font_size).2;
-                let minimum_widths: Vec<_> = model
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, candidate)| {
-                        let word_x = stacked[index].map_or_else(
-                            || self.text_width(&candidate.label, label_size) + inline_gap,
-                            |option| option.word_x,
-                        );
-                        let leading_width = if index.abs_diff(selected) <= 1 {
-                            candidate.text.chars().next().map_or(0.0, |ch| {
-                                self.layout_glyph(ch, font_size)
-                                    .map_or(font_size * 0.5, |glyph| glyph.advance)
-                            })
-                        } else {
-                            0.0
-                        };
-                        option_pad_x * 2.0 + word_x + leading_width + ellipsis_width
-                    })
-                    .collect();
+                let minimum_widths =
+                    minimum_widths_cache.unwrap_or_else(compute_minimum_widths);
                 fit_candidate_widths(&natural_widths, &minimum_widths, selected, available)
             }
         } else {
@@ -1448,11 +1615,6 @@ impl PanelRenderer {
         };
         let visible_count = option_widths.iter().filter(|&&width| width > 0.0).count();
         let last_visible = option_widths.iter().rposition(|&width| width > 0.0);
-        let preedit_width = model
-            .preedit
-            .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
-            .unwrap_or(0.0);
         let header_width = if has_preedit {
             let mut width = preedit_width;
             if show_ai_badge && model.orientation == PanelOrientation::Vertical {
@@ -1497,18 +1659,19 @@ impl PanelRenderer {
                 preedit_height + option_height,
             )
         };
-        let width = self
+        let width_f = self
             .s(theme.panel.min_width)
-            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right)
-            .ceil()
-            .max(1.0)
-            .min(max_width) as u32;
-        let height = (content_height + panel_pad_top + panel_pad_bottom)
-            .min(self.s(theme.panel.max_height))
-            .ceil()
-            .max(1.0) as u32;
+            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
+        let height_f = (content_height + panel_pad_top + panel_pad_bottom)
+            .min(self.s(theme.panel.max_height));
 
-        let mut pm = Pixmap::new(width, height).expect("pixmap alloc");
+        let Some(mut pm) =
+            allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
+        else {
+            tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
+            return (Vec::new(), 0, 0, PanelHitAreas::default());
+        };
+        let (width, height) = (pm.width(), pm.height());
         if !self.supports_alpha {
             // A root-depth X11 visual treats premultiplied RGB as opaque.
             let color = theme.panel.background;
@@ -1604,29 +1767,79 @@ impl PanelRenderer {
             draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
         };
         if show_ai_badge {
-            let icon_size = self.s(18.0).min(option_height * 0.72);
+            let draw_ai_badge = |pm: &mut Pixmap, slot_x: f32, cy: f32| {
+                if show_ai_tab {
+                    let content_x = slot_x + ai_slot_inset;
+                    ai_sparkle::draw_ai_sparkle(
+                        pm,
+                        content_x + ai_icon_size * 0.5,
+                        cy,
+                        ai_icon_size,
+                        ai_color,
+                        ai_phase,
+                    );
+                    let fg = theme.candidate.foreground;
+                    let key_x = content_x + ai_icon_size + ai_tab_gap;
+                    let key_y = cy - ai_tab_h * 0.5;
+                    let tab_bg = RgbaColor {
+                        red: fg.red,
+                        green: fg.green,
+                        blue: fg.blue,
+                        alpha: ((fg.alpha as f32) * 0.08).round() as u8,
+                    };
+                    let tab_border = RgbaColor {
+                        red: fg.red,
+                        green: fg.green,
+                        blue: fg.blue,
+                        alpha: ((fg.alpha as f32) * 0.18).round() as u8,
+                    };
+                    draw_rounded_rect(
+                        pm,
+                        key_x,
+                        key_y,
+                        ai_tab_w,
+                        ai_tab_h,
+                        self.s(5.0),
+                        tab_bg,
+                        tab_border,
+                        self.s(0.5).max(1.0),
+                    );
+                    let text_x = key_x + (ai_tab_w - (tab_right - tab_left)) * 0.5 - tab_left;
+                    let text_baseline = cy - (tab_top + tab_bottom) * 0.5;
+                    self.draw_text(
+                        pm,
+                        "Tab",
+                        text_x,
+                        text_baseline,
+                        bgra(ai_color),
+                        ai_tab_font_size,
+                    );
+                } else {
+                    ai_sparkle::draw_ai_sparkle(
+                        pm,
+                        slot_x + ai_badge_slot * 0.5,
+                        cy,
+                        ai_icon_size,
+                        ai_color,
+                        ai_phase,
+                    );
+                }
+            };
             if model.orientation == PanelOrientation::Vertical {
                 let cy = panel_pad_top + header_row_height * 0.5;
-                let cx = if vertical_ai_header {
-                    panel_pad_left + ai_badge_slot * 0.5
+                let slot_x = if vertical_ai_header {
+                    panel_pad_left
                 } else if nav_in_header {
-                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
+                    header_right_x - nav_width - panel_gap - ai_badge_slot
                 } else {
-                    header_right_x - ai_badge_slot * 0.5
+                    header_right_x - ai_badge_slot
                 };
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+                draw_ai_badge(&mut pm, slot_x, cy);
             } else if ai_leading {
                 let cy = y + option_height * 0.5;
-                ai_sparkle::draw_ai_sparkle(
-                    &mut pm,
-                    panel_pad_left + ai_badge_slot * 0.5,
-                    cy,
-                    icon_size,
-                    ai_color,
-                    ai_phase,
-                );
+                draw_ai_badge(&mut pm, panel_pad_left, cy);
                 if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
+                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + ai_divider_gap, cy);
                 }
             } else {
                 let cy = y + option_height * 0.5;
@@ -1634,10 +1847,9 @@ impl PanelRenderer {
                     .map(|idx| areas.candidates[idx].x + areas.candidates[idx].width)
                     .unwrap_or(panel_pad_left);
                 if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, tail_x + panel_gap, cy);
+                    draw_divider(&mut pm, tail_x + ai_divider_gap, cy);
                 }
-                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+                draw_ai_badge(&mut pm, tail_x + ai_divider_slot, cy);
             }
         }
         for (index, (candidate, rect)) in model
@@ -1748,23 +1960,30 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32) {
-        self.update_theme_font(theme.font.effective_family.as_deref());
+        self.update_theme_font(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+        );
         let hint_size = self.s(theme.mode_hint.font_size);
         let padding = hint_size / 6.0;
         let (left, top, right, bottom) = self.text_bounds(&label, hint_size);
         let text_width = right - left;
         let text_height = bottom - top;
-        let width = self
-            .s(theme.mode_hint.width)
-            .max(text_width + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let hint_height = self
+        let width_f = self.s(theme.mode_hint.width).max(text_width + padding * 2.0);
+        let height_f = self
             .s(theme.mode_hint.height)
-            .max(text_height + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let mut pm = Pixmap::new(width, hint_height).expect("pixmap alloc");
+            .max(text_height + padding * 2.0);
+        let Some(mut pm) = allocate_panel_pixmap(
+            width_f,
+            height_f,
+            MAX_PIXMAP_WIDTH as f32,
+            MAX_PIXMAP_HEIGHT as f32,
+        ) else {
+            tracing::warn!("text hint: failed to allocate pixmap {width_f}x{height_f}");
+            return (Vec::new(), 0, 0);
+        };
+        let (width, hint_height) = (pm.width(), pm.height());
         if !self.supports_alpha {
             let color = theme.mode_hint.background;
             pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
@@ -2079,18 +2298,41 @@ impl PanelRenderer {
         value * self.scale
     }
 
-    fn update_theme_font(&mut self, family: Option<&str>) {
+    fn update_theme_font(&mut self, family: Option<&str>, file: Option<&str>, index: u32) {
         let family = family.unwrap_or("").trim();
-        if self.font_family == family {
-            return;
+        let file = file.map(str::trim).filter(|path| !path.is_empty());
+        let index = if file.is_some() { index } else { 0 };
+        if self.font_family == family
+            && self.font_file.as_deref() == file
+            && self.font_index == index
+        {
+            let Some(failed_stamp) = self.failed_import_stamp.as_ref() else {
+                return;
+            };
+            // Retry a failed imported file only after the file or its directory changes.
+            if file.is_some_and(|path| imported_font_stamp(path) == *failed_stamp) {
+                return;
+            }
         }
-        self.theme_face = if family.is_empty() {
+        self.theme_face = None;
+        self.failed_import_stamp = None;
+        self.theme_face = if let Some(path) = file {
+            // Stamp first: a file replaced during the load must count as changed.
+            let stamp = imported_font_stamp(path);
+            let face = load_imported_face(&self._library, path, index);
+            if face.is_none() {
+                self.failed_import_stamp = Some(stamp);
+            }
+            face
+        } else if family.is_empty() {
             None
         } else {
             fc_match(&fontconfig_pattern(family, Some("zh")))
                 .and_then(|(path, index)| self._library.new_face(path, index.unwrap_or(0)).ok())
         };
         self.font_family = family.to_owned();
+        self.font_file = file.map(str::to_owned);
+        self.font_index = index;
         self.glyph_cache.get_mut().clear();
     }
 
@@ -2111,6 +2353,26 @@ impl PanelRenderer {
 
     fn rasterize_glyph(&self, ch: char, size: f32) -> Option<GlyphLayout> {
         let face = self.face_for_char(ch)?;
+        if let Some(layout) = Self::rasterize_from_face(face, ch, size) {
+            return Some(layout);
+        }
+        if self
+            .theme_face
+            .as_ref()
+            .is_some_and(|theme| std::ptr::eq(face, theme))
+        {
+            if let Some(fallback) = self.fallback_face_for_char(ch) {
+                return Self::rasterize_from_face(fallback, ch, size);
+            }
+        }
+        None
+    }
+
+    fn rasterize_from_face(face: &Face, ch: char, size: f32) -> Option<GlyphLayout> {
+        if !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        let max_extent = (size * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
         let color_face = face.has_color();
         let load_flags = if color_face {
             LoadFlag::RENDER | LoadFlag::COLOR
@@ -2122,7 +2384,30 @@ impl PanelRenderer {
         }
         face.load_char(ch as usize, load_flags).ok()?;
         if !color_face {
-            let slot = face.glyph().raw() as *const _ as ffi::FT_GlyphSlot;
+            let glyph = face.glyph();
+            let raw_advance = glyph.advance().x as f32 / 64.0;
+            let metrics = glyph.metrics();
+            let outline_w = metrics.width as f32 / 64.0;
+            let outline_h = metrics.height as f32 / 64.0;
+            let bearing_x = metrics.horiBearingX as f32 / 64.0;
+            let bearing_y = metrics.horiBearingY as f32 / 64.0;
+            if !raw_advance.is_finite()
+                || raw_advance < 0.0
+                || raw_advance > max_extent
+                || !outline_w.is_finite()
+                || !outline_h.is_finite()
+                || outline_w < 0.0
+                || outline_h < 0.0
+                || outline_w > max_extent
+                || outline_h > max_extent
+                || !bearing_x.is_finite()
+                || !bearing_y.is_finite()
+                || bearing_x.abs() > max_extent
+                || bearing_y.abs() > max_extent
+            {
+                return None;
+            }
+            let slot = glyph.raw() as *const _ as ffi::FT_GlyphSlot;
             unsafe {
                 ffi::FT_GlyphSlot_Embolden(slot);
                 if ffi::FT_Render_Glyph(slot, ffi::FT_RENDER_MODE_NORMAL) != 0 {
@@ -2136,9 +2421,19 @@ impl PanelRenderer {
         let bitmap_width = bitmap.width().max(0) as usize;
         let bitmap_rows = bitmap.rows().max(0) as usize;
         let buffer = bitmap.buffer();
+        if buffer.len() > MAX_GLYPH_BITMAP_BYTES {
+            return None;
+        }
         let visible = bitmap_width > 0 && bitmap_rows > 0 && !buffer.is_empty();
         let pixel_mode = bitmap.pixel_mode().ok();
         let color = pixel_mode == Some(PixelMode::Bgra);
+        if color {
+            if bitmap_width > MAX_COLOR_BITMAP_DIM || bitmap_rows > MAX_COLOR_BITMAP_DIM {
+                return None;
+            }
+        } else if bitmap_width as f32 > max_extent || bitmap_rows as f32 > max_extent {
+            return None;
+        }
         let scale = if visible && color {
             (size * COLOR_GLYPH_HEIGHT_FACTOR / bitmap_rows as f32)
                 .min(size * COLOR_GLYPH_WIDTH_FACTOR / bitmap_width as f32)
@@ -2154,22 +2449,37 @@ impl PanelRenderer {
         } else {
             (0, 0)
         };
+        let left = glyph.bitmap_left() as f32 * scale;
+        let top = glyph.bitmap_top() as f32 * scale;
+        let advance = if visible && color {
+            width as f32 + size * 0.1
+        } else {
+            (glyph.advance().x as f32 / 64.0).max(size * 0.35)
+        };
+        if !left.is_finite()
+            || !top.is_finite()
+            || !advance.is_finite()
+            || advance < 0.0
+            || advance > max_extent
+            || left.abs() > max_extent
+            || top.abs() > max_extent
+            || width as f32 > max_extent
+            || rows as f32 > max_extent
+        {
+            return None;
+        }
         Some(GlyphLayout {
             bitmap: buffer.to_vec(),
             bitmap_width,
             bitmap_rows,
             pitch: bitmap.pitch(),
             pixel_mode,
-            left: glyph.bitmap_left() as f32 * scale,
-            top: glyph.bitmap_top() as f32 * scale,
+            left,
+            top,
             scale,
             width,
             rows,
-            advance: if visible && color {
-                width as f32 + size * 0.1
-            } else {
-                (glyph.advance().x as f32 / 64.0).max(size * 0.35)
-            },
+            advance,
         })
     }
 
@@ -2315,6 +2625,22 @@ impl PanelRenderer {
             .chain(self.faces.iter())
             .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
     }
+
+    fn fallback_face_for_char(&self, ch: char) -> Option<&Face> {
+        let prefer_color = is_default_emoji_presentation(ch);
+        if prefer_color {
+            if let Some(face) = self
+                .faces
+                .iter()
+                .find(|face| face.has_color() && face.get_char_index(ch as usize).unwrap_or_default() != 0)
+            {
+                return Some(face);
+            }
+        }
+        self.faces
+            .iter()
+            .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    }
 }
 
 fn is_zero_width_selector(ch: char) -> bool {
@@ -2376,11 +2702,25 @@ fn is_default_emoji_presentation(ch: char) -> bool {
 }
 
 pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
+    state_to_panel_input_with_tab_comment(state, false)
+}
+
+pub(crate) fn state_to_desktop_panel_input(state: &ImeState) -> CandidatePanelInput {
+    state_to_panel_input_with_tab_comment(state, true)
+}
+
+fn state_to_panel_input_with_tab_comment(
+    state: &ImeState,
+    include_tab_comment: bool,
+) -> CandidatePanelInput {
     let cloud_start = if state.prediction {
         Some(0)
     } else {
         state.cloud_start
     };
+    let tab_index = (include_tab_comment && !state.prediction_loading)
+        .then_some(cloud_start)
+        .flatten();
     CandidatePanelInput {
         preedit: state.preedit.clone(),
         candidates: state
@@ -2388,16 +2728,10 @@ pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
             .iter()
             .enumerate()
             .map(|(index, candidate)| {
-                let is_cloud = cloud_start.is_some_and(|start| index >= start);
-                let comment = candidate.comment.clone().or_else(|| {
-                    if !is_cloud {
-                        None
-                    } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                        Some("Tab".into())
-                    } else {
-                        None
-                    }
-                });
+                let comment = candidate
+                    .comment
+                    .clone()
+                    .or_else(|| (Some(index) == tab_index).then(|| "Tab".into()));
                 ThemeCandidate {
                     text: candidate.text.clone(),
                     comment,
@@ -3078,18 +3412,92 @@ mod tests {
         assert!(comp_w > base_w, "expected AI sparkle slot to widen horizontal row");
         assert!(count_accent(&comp_px) > 10);
 
-        // 3) Post-commit AI results: leading static AI sparkle before candidate 0
+        // 3) Post-commit AI results: leading static AI sparkle + Tab keycap before candidate 0,
+        // without injecting a "Tab" candidate comment into the custom panel input.
         let mut ai_post = ImeState::empty();
         ai_post.prediction = true;
         ai_post.candidates = vec![Candidate {
             text: "开会吧".into(),
             ..Candidate::default()
         }];
+        assert_eq!(state_to_panel_input(&ai_post).candidates[0].comment, None);
+        assert_eq!(
+            super::state_to_desktop_panel_input(&ai_post).candidates[0]
+                .comment
+                .as_deref(),
+            Some("Tab")
+        );
+        let mut ai_correction = ImeState::empty();
+        ai_correction.prediction = true;
+        ai_correction.candidates = vec![Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..Candidate::default()
+        }];
+        assert_eq!(
+            state_to_panel_input(&ai_correction).candidates[0].comment,
+            None
+        );
+        assert_eq!(
+            super::state_to_desktop_panel_input(&ai_correction).candidates[0]
+                .comment
+                .as_deref(),
+            Some("Tab")
+        );
         let (post_px, post_w, _, post_areas) =
             renderer.render_themed(&ai_post, 1920.0, &theme, false);
-        assert!(post_w > base_w);
-        assert!(post_areas.candidates[0].x > base_areas.candidates[0].x);
+        let mut ai_post_loading = ai_post.clone();
+        ai_post_loading.prediction_loading = true;
+        let (_, post_load_w, _, post_load_areas) =
+            renderer.render_themed(&ai_post_loading, 1920.0, &theme, false);
+        assert!(post_w > post_load_w, "expected Tab keycap to widen leading AI badge slot");
+        assert!(post_areas.candidates[0].x > post_load_areas.candidates[0].x);
         assert!(count_accent(&post_px) > 10);
+
+        // 4) Composing + AI results: trailing sparkle + Tab keycap shifts page buttons.
+        let mut composing_ai = base.clone();
+        composing_ai.is_last_page = false;
+        composing_ai.cloud_start = Some(1);
+        composing_ai.candidates.push(Candidate {
+            text: "真不错".into(),
+            ..Candidate::default()
+        });
+        let mut composing_ai_loading = composing_ai.clone();
+        composing_ai_loading.prediction_loading = true;
+        let (_, trail_load_w, _, trail_load_areas) =
+            renderer.render_themed(&composing_ai_loading, 1920.0, &theme, false);
+        let (_, trail_ready_w, _, trail_ready_areas) =
+            renderer.render_themed(&composing_ai, 1920.0, &theme, false);
+        assert!(trail_ready_w > trail_load_w);
+        assert!(
+            trail_ready_areas.next_page.unwrap().x > trail_load_areas.next_page.unwrap().x
+        );
+
+        // 5) Narrow panel omits Tab keycap while keeping the suggestions.
+        let narrow_screen = (post_load_w as f32).min(115.0);
+        let (_, _, _, narrow_load_areas) =
+            renderer.render_themed(&ai_post_loading, narrow_screen, &theme, false);
+        let (_, _, _, narrow_ready_areas) =
+            renderer.render_themed(&ai_post, narrow_screen, &theme, false);
+        assert_eq!(
+            narrow_ready_areas.candidates[0].x,
+            narrow_load_areas.candidates[0].x
+        );
+        assert!(narrow_ready_areas.candidates[0].width > 0.0);
+
+        // 6) Vertical panel header holds sparkle + Tab without inflating header height.
+        let mut vertical_theme = theme.clone();
+        vertical_theme.panel.orientation = PanelOrientation::Vertical;
+        let (_, _, vert_load_h, vert_load_areas) =
+            renderer.render_themed(&ai_post_loading, 1920.0, &vertical_theme, false);
+        let (_, vert_ready_w, vert_ready_h, vert_ready_areas) =
+            renderer.render_themed(&ai_post, 1920.0, &vertical_theme, false);
+        assert_eq!(vert_ready_h, vert_load_h);
+        assert!(vert_ready_w > 0);
+        assert_eq!(
+            vert_ready_areas.candidates[0].y,
+            vert_load_areas.candidates[0].y
+        );
     }
 
     #[test]
@@ -3138,5 +3546,612 @@ mod tests {
         let wayland_pill = renderer.render_wayland(Some(&loading), false, 1.0, 1920.0, None, &theme);
         assert_eq!(wayland_pill.width + 48, pill_shadow_w);
         assert_eq!(wayland_pill.height + 48, pill_shadow_h);
+    }
+
+    fn test_temp_dir(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-linux-panel-font-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        data.chunks(4).fold(0u32, |sum, chunk| {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum.wrapping_add(u32::from_be_bytes(word))
+        })
+    }
+
+    fn build_test_name_table(family: &str) -> Vec<u8> {
+        let ps_name: String = family
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+            .collect();
+        let records = [
+            (1u16, family),
+            (2u16, "Regular"),
+            (4u16, family),
+            (6u16, ps_name.as_str()),
+        ];
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for (name_id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((name_id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (name_id, len, offset) in entries {
+            table.extend_from_slice(&3u16.to_be_bytes());
+            table.extend_from_slice(&1u16.to_be_bytes());
+            table.extend_from_slice(&0x0409u16.to_be_bytes());
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
+
+    fn build_test_ttf_tables(
+        family: &str,
+        advance: u16,
+        x_min: i16,
+        x_max: i16,
+    ) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0031u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0x0062u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        // Map '1', 'A', 'T', 'a', 'b' -> glyph 1 (deliberately omitting CJK).
+        let chars: &[u16] = &[0x0031, 0x0041, 0x0054, 0x0061, 0x0062];
+        let seg_count = (chars.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let entry_selector = (seg_count as u32).ilog2() as u16;
+        let search_range = 2 * (1u16 << entry_selector);
+        let range_shift = seg_count_x2 - search_range;
+        let sub_len = 16 + seg_count_x2 * 4;
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &code in chars {
+            let delta = 1i16.wrapping_sub(code as i16);
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes());
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&x_max.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&3u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(x_max - x_min).to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(-700i16).to_be_bytes());
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&x_min.to_be_bytes());
+        head[40..42].copy_from_slice(&x_max.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance.max(500).to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&advance.to_be_bytes());
+        hmtx.extend_from_slice(&x_min.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", build_test_name_table(family)),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        tables
+    }
+
+    fn write_sfnt_directory(
+        out: &mut Vec<u8>,
+        tables: &[([u8; 4], Vec<u8>)],
+        table_offsets: &[u32],
+    ) {
+        let num_tables = tables.len() as u16;
+        let entry_selector = (num_tables as u32).ilog2() as u16;
+        let search_range = 16 * (1u16 << entry_selector);
+        let range_shift = num_tables * 16 - search_range;
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        for ((tag, data), &offset) in tables.iter().zip(table_offsets) {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&sfnt_checksum(data).to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+    }
+
+    fn build_test_ttf(family: &str, advance: u16, x_min: i16, x_max: i16) -> Vec<u8> {
+        let tables = build_test_ttf_tables(family, advance, x_min, x_max);
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut out = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut out, &tables, &offsets);
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    fn build_test_ttc(faces: &[(&str, u16, i16, i16)]) -> Vec<u8> {
+        let table_sets: Vec<_> = faces
+            .iter()
+            .map(|&(family, advance, x_min, x_max)| {
+                build_test_ttf_tables(family, advance, x_min, x_max)
+            })
+            .collect();
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_table_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_table_offsets.push(offsets);
+        }
+        let mut out = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &dir_offset in &dir_offsets {
+            out.extend_from_slice(&dir_offset.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_table_offsets) {
+            write_sfnt_directory(&mut out, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn imported_font_draws_without_fontconfig_falls_back_and_updates_on_file_or_index_change() {
+        let dir = test_temp_dir("imported");
+        let narrow_path = dir.join("narrow.ttf");
+        let wide_path = dir.join("wide.ttf");
+        let ttc_path = dir.join("pair.ttc");
+        let missing_path = dir.join("missing.ttf");
+        let broken_path = dir.join("broken.ttf");
+        let empty_path = dir.join("empty.ttf");
+        let truncated_path = dir.join("truncated.ttf");
+        let narrow_bytes = build_test_ttf("KeyTaoUnregisteredTestFont", 360, 40, 220);
+        std::fs::write(&narrow_path, &narrow_bytes).expect("write narrow");
+        std::fs::write(
+            &wide_path,
+            build_test_ttf("KeyTaoUnregisteredTestFont", 920, 20, 880),
+        )
+        .expect("write wide");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc(&[
+                ("KeyTaoUnregisteredTestFont", 360, 40, 220),
+                ("KeyTaoUnregisteredTestFont", 920, 20, 880),
+            ]),
+        )
+        .expect("write ttc");
+        std::fs::write(&broken_path, b"not a valid sfnt font").expect("write broken");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        std::fs::write(&truncated_path, &narrow_bytes[..64]).expect("write truncated");
+
+        // Always build the fallback source from a real system font if present,
+        // or the narrow test font as a minimal base so the test never silently skips.
+        let base_source = load_font().unwrap_or(FontSource {
+            path: narrow_path.to_string_lossy().into_owned(),
+            index: 0,
+        });
+        let mut renderer = PanelRenderer::with_scale(base_source, 1.0).expect("build renderer");
+
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        theme.mode_hint.english_text = "A".into();
+
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.cloud_start = Some(0);
+        state.candidates = vec![Candidate {
+            text: "A中".into(),
+            comment: None,
+            replace: Some("a".into()),
+            ..Candidate::default()
+        }];
+
+        // Baseline without an imported file.
+        let (baseline_px, baseline_w, baseline_h, _) =
+            renderer.render_themed(&state, 1920.0, &theme, true);
+        let (baseline_hint_px, _, _) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+
+        // 1) Imported file is used even though fontconfig does not know the family.
+        theme.font.effective_family = Some("KeyTaoUnregisteredTestFont".into());
+        theme.font.effective_file = Some(narrow_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let (narrow_px, narrow_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        let (narrow_hint_px, _, _) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert!(renderer.theme_face.is_some());
+
+        // Missing glyph ('中') falls back to the base face when a CJK font is installed.
+        if load_font().is_some() {
+            let fallback_face = renderer.face_for_char('中').expect("fallback CJK face");
+            assert!(!std::ptr::eq(
+                fallback_face,
+                renderer.theme_face.as_ref().unwrap()
+            ));
+        }
+
+        // 2) Changing ONLY effective_file (same family) changes the drawn glyph and pixels.
+        theme.font.effective_file = Some(wide_path.to_string_lossy().into_owned());
+        let (wide_px, wide_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        let (wide_hint_px, _, _) = renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert_ne!(narrow_px, wide_px);
+        assert!(wide_w > narrow_w);
+        assert_ne!(narrow_hint_px, wide_hint_px);
+
+        // 3) Changing ONLY effective_index inside a TTC changes the drawn glyph.
+        theme.font.effective_file = Some(ttc_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let (ttc0_px, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        theme.font.effective_index = 1;
+        let (ttc1_px, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        assert_eq!(ttc0_px, narrow_px);
+        assert_eq!(ttc1_px, wide_px);
+
+        // 4) Missing, empty, broken, truncated, and bad-index files fall back cleanly.
+        for (path, index) in [
+            (&missing_path, 0),
+            (&empty_path, 0),
+            (&broken_path, 0),
+            (&truncated_path, 0),
+            (&narrow_path, 99),
+        ] {
+            theme.font.effective_file = Some(path.to_string_lossy().into_owned());
+            theme.font.effective_index = index;
+            let (fallback_px, fallback_w, fallback_h, _) =
+                renderer.render_themed(&state, 1920.0, &theme, true);
+            assert!(renderer.theme_face.is_none());
+            assert_eq!((fallback_w, fallback_h), (baseline_w, baseline_h));
+            assert_eq!(fallback_px, baseline_px);
+        }
+
+        // 5) Leaving the imported font restores byte-identical baseline pixels.
+        theme.font.effective_family = None;
+        theme.font.effective_file = None;
+        theme.font.effective_index = 0;
+        let (restored_px, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        let (restored_hint_px, _, _) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert_eq!(restored_px, baseline_px);
+        assert_eq!(restored_hint_px, baseline_hint_px);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_theme_font_compares_family_file_and_index() {
+        let dir = test_temp_dir("cache-key");
+        let a = dir.join("a.ttf");
+        let b = dir.join("b.ttf");
+        std::fs::write(&a, build_test_ttf("SameFamily", 360, 40, 220)).expect("write a");
+        std::fs::write(&b, build_test_ttf("SameFamily", 920, 20, 880)).expect("write b");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: a.to_string_lossy().into_owned(),
+                index: 0,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+
+        renderer.update_theme_font(Some("SameFamily"), a.to_str(), 0);
+        let a_width = renderer.text_width("A", 24.0);
+        // Same (family, file, index) keeps cached glyphs.
+        let cached_before = renderer.glyph_cache.borrow().len();
+        assert!(cached_before > 0);
+        renderer.update_theme_font(Some("SameFamily"), a.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), cached_before);
+
+        // Changing only file clears the cache and loads the new face.
+        renderer.update_theme_font(Some("SameFamily"), b.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), 0);
+        let b_width = renderer.text_width("A", 24.0);
+        assert!(b_width > a_width);
+
+        // Changing only index clears the cache (invalid index -> fallback).
+        renderer.update_theme_font(Some("SameFamily"), b.to_str(), 1);
+        assert_eq!(renderer.glyph_cache.borrow().len(), 0);
+        assert!(renderer.theme_face.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_extreme_metrics_font_counts_as_missing_and_pixmaps_stay_bounded() {
+        let dir = test_temp_dir("hostile-metrics");
+        let base_path = dir.join("base.ttf");
+        let hostile_path = dir.join("hostile.ttf");
+        std::fs::write(&base_path, build_test_ttf("KeyTaoBaseFont", 500, 40, 420))
+            .expect("write base");
+
+        // Build hostile TTF with units_per_em=16, advance=65535 (~73,727 px at 18px).
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&16u16.to_be_bytes());
+        head[40..42].copy_from_slice(&12i16.to_be_bytes());
+        head[42..44].copy_from_slice(&12i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&16i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-4i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&65535u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&16u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&65535u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut tables = build_test_ttf_tables("KeyTaoHostileMetrics", 65535, 0, 12);
+        for (tag, data) in &mut tables {
+            match &*tag {
+                b"head" => *data = head.clone(),
+                b"hhea" => *data = hhea.clone(),
+                b"hmtx" => *data = hmtx.clone(),
+                _ => {}
+            }
+        }
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut hostile_bytes = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut hostile_bytes, &tables, &offsets);
+        for (_, data) in &tables {
+            hostile_bytes.extend_from_slice(data);
+            while hostile_bytes.len() % 4 != 0 {
+                hostile_bytes.push(0);
+            }
+        }
+        std::fs::write(&hostile_path, &hostile_bytes).expect("write hostile");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: base_path.to_string_lossy().into_owned(),
+                index: 0,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.candidates = vec![Candidate {
+            text: "A".into(),
+            comment: Some("ab".into()),
+            ..Candidate::default()
+        }];
+        let (baseline_px, baseline_w, baseline_h, _) =
+            renderer.render_themed(&state, 1920.0, &theme, true);
+        let (baseline_hint_px, baseline_hint_w, baseline_hint_h) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+
+        // With the hostile font active, its out-of-range glyph counts as missing and
+        // falls back cleanly to the base face without panicking or blowing up pixmaps.
+        theme.font.effective_family = Some("KeyTaoHostileMetrics".into());
+        theme.font.effective_file = Some(hostile_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let (px, w, h, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        assert_eq!((w, h), (baseline_w, baseline_h));
+        assert_eq!(px, baseline_px);
+        let (hint_px, hint_w, hint_h) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert_eq!((hint_w, hint_h), (baseline_hint_w, baseline_hint_h));
+        assert_eq!(hint_px, baseline_hint_px);
+
+        // Even an absurdly long hint stays clamped to screen-sized pixmap bounds.
+        let (_, long_w, long_h) =
+            renderer.render_text_hint_with_shadow(&"A".repeat(400), &theme, false);
+        assert!(long_w > 0 && long_w <= MAX_PIXMAP_WIDTH);
+        assert!(long_h > 0 && long_h <= MAX_PIXMAP_HEIGHT);
+        assert_eq!(
+            clamp_pixmap_size(100_000.0, f32::NAN, 1920.0, 1080.0),
+            (1920, 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_font_size_limit_matches_keytao_theme() {
+        let limit = keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES;
+        assert_eq!(limit, 100 * 1024 * 1024);
+        assert!(!imported_font_size_allowed(0));
+        assert!(imported_font_size_allowed(50 * 1024 * 1024));
+        assert!(imported_font_size_allowed(limit));
+        assert!(!imported_font_size_allowed(limit + 1));
+    }
+
+    #[test]
+    fn failed_imported_font_retries_when_file_or_directory_changes_not_every_paint() {
+        let dir = test_temp_dir("failed-retry");
+        let base_path = dir.join("base.ttf");
+        let target_path = dir.join("reimported.ttf");
+        std::fs::write(&base_path, build_test_ttf("KeyTaoBaseFont", 360, 40, 220))
+            .expect("write base");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: base_path.to_string_lossy().into_owned(),
+                index: 0,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+        let base_width = renderer.text_width("A", 24.0);
+
+        // 1) Missing file fails and records a stamp; repeated unchanged paints do not retry.
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert!(renderer.theme_face.is_none());
+        assert!(renderer.failed_import_stamp.is_some());
+        let _ = renderer.text_width("A", 24.0);
+        let cached = renderer.glyph_cache.borrow().len();
+        assert!(cached > 0);
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), cached);
+
+        // 2) Corrupt file written at the same path triggers a retry (still fails),
+        // and subsequent unchanged paints again avoid retrying.
+        std::fs::write(&target_path, b"corrupt font bytes").expect("write corrupt");
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert!(renderer.theme_face.is_none());
+        assert!(renderer.failed_import_stamp.is_some());
+        let _ = renderer.text_width("A", 24.0);
+        let cached_after_corrupt = renderer.glyph_cache.borrow().len();
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), cached_after_corrupt);
+
+        // 3) Good file written at the SAME path triggers a retry and succeeds.
+        std::fs::write(&target_path, build_test_ttf("Reimported", 920, 20, 880))
+            .expect("write good font");
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert!(renderer.theme_face.is_some());
+        assert!(renderer.failed_import_stamp.is_none());
+        assert!(renderer.text_width("A", 24.0) > base_width);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

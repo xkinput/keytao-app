@@ -1,6 +1,8 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
@@ -9,6 +11,8 @@ import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/about/licences.dart';
 import 'package:keytao/src/ui/features/about/logs_page.dart';
+import 'package:keytao/src/ui/features/search/app_search.dart';
+import 'package:keytao/src/ui/features/search/search_index.dart';
 
 import 'shots.dart';
 
@@ -187,16 +191,12 @@ class _Controller extends ShotController {
 
   /// One of the update states that the prototype can show.
   void update(String state) {
-    final blocked = state == 'uninstall' || state == 'blocked';
-    appUpdate = AppUpdateDto(
+    appUpdate = const AppUpdateDto(
       hasUpdate: true,
       latestVersion: '3.1.0',
       currentVersion: '3.0.4',
       releaseUrl: 'https://example.invalid/release',
-      installMode: blocked ? 'uninstall_required' : 'restart',
-      requiresUninstall: blocked,
-      currentRuntime: state == 'uninstall' ? 'exact' : 'flutter',
-      runtime: state == 'blocked' ? 'exact' : 'flutter',
+      installMode: 'restart',
     );
     schemeUpdates = const [
       SchemeUpdateDto(
@@ -210,7 +210,6 @@ class _Controller extends ShotController {
       'opening' || 'openPackage' => AppUpdateAction.openPackage,
       'openLink' => AppUpdateAction.openLink,
       'restart' || 'installing' || 'installError' => AppUpdateAction.restart,
-      _ when blocked => AppUpdateAction.uninstallRequired,
       _ => AppUpdateAction.download,
     };
     appUpdateBusy = const {'busy', 'opening', 'installing'}.contains(state);
@@ -302,8 +301,6 @@ Future<void> _about(Shots s) async {
     'restart',
     'installing',
     'installError',
-    'uninstall',
-    'blocked',
   ]) {
     final c = await open();
     c.update(state);
@@ -315,11 +312,7 @@ Future<void> _about(Shots s) async {
     c
       ..appUpdateBusy = busy
       ..dismissSchemeUpdate(c.schemeUpdates.single);
-    await s.shoot(switch (state) {
-      'download' => 'about-update',
-      'blocked' => 'about-blocked',
-      _ => 'about-update-$state',
-    });
+    await s.shoot(state == 'download' ? 'about-update' : 'about-update-$state');
   }
 
   await open();
@@ -463,7 +456,6 @@ Future<void> _frame(Shots s) async {
     'restart',
     'installing',
     'installError',
-    'uninstall',
   ]) {
     await open(change: (c) => c.update(state));
     await s.shoot('shell-update-$state');
@@ -481,6 +473,31 @@ Future<void> _frame(Shots s) async {
       ),
   );
   await s.shoot('shell-scheme-busy');
+
+  // App search dialog (desktop) and full page (phone).
+  if (s.phone || s.size.width >= 1200) {
+    final c = await open(page: AppPage.input);
+    final data = await loadSearchCatalogData(c);
+    Future<void> shootSearch(String name, String query) async {
+      final ctx = s.tester.element(find.byType(PageScaffold).first);
+      unawaited(
+        showAppSearch(ctx, c, initialQuery: query, catalogData: data),
+      );
+      await s.settle();
+      await s.shoot(name);
+      Navigator.of(ctx).pop();
+      await s.settle();
+    }
+
+    await shootSearch('shell-search-empty', '');
+    if (s.phone) {
+      await shootSearch('shell-search-radius', '圆角');
+    } else {
+      await shootSearch('shell-search-shadow', '阴影');
+      await shootSearch('shell-search-qinghua', '青花');
+      await shootSearch('shell-search-wusong', '雾凇');
+    }
+  }
 }
 
 void main() {

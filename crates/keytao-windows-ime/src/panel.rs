@@ -14,10 +14,22 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
+    io::Read,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use tiny_skia::*;
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumePathNameW, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, VOLUME_NAME_DOS,
+        },
+    },
+};
 
 #[path = "../../keytao-theme/src/ai_sparkle.rs"]
 mod ai_sparkle;
@@ -45,7 +57,11 @@ impl AiPanelBadge {
             Self::Loading {
                 leading: state.prediction,
             }
-        } else if state.prediction || state.cloud_start.is_some() {
+        } else if (state.prediction && !state.candidates.is_empty())
+            || state
+                .cloud_start
+                .is_some_and(|start| start < state.candidates.len())
+        {
             Self::Ready {
                 leading: state.prediction,
             }
@@ -65,6 +81,10 @@ impl AiPanelBadge {
     fn is_leading(self) -> bool {
         matches!(self, Self::Loading { leading: true } | Self::Ready { leading: true })
     }
+
+    pub(crate) fn shows_tab(self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
 }
 
 use crate::{
@@ -78,35 +98,233 @@ use crate::{
 // ── Font loader ───────────────────────────────────────────────────────────────
 
 const FONT_PROBE_SIZE: f32 = 24.0;
+const DRIVE_FIXED: u32 = 3;
+const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
+const MAX_PIXMAP_WIDTH: u32 = 4096;
+const MAX_PIXMAP_HEIGHT: u32 = 2160;
+
+fn clamp_pixmap_size(width: f32, height: f32, max_width: f32, max_height: f32) -> (u32, u32) {
+    let max_w = if max_width.is_finite() && max_width >= 1.0 {
+        (max_width.floor() as u32).clamp(1, MAX_PIXMAP_WIDTH)
+    } else {
+        MAX_PIXMAP_WIDTH
+    };
+    let max_h = if max_height.is_finite() && max_height >= 1.0 {
+        (max_height.floor() as u32).clamp(1, MAX_PIXMAP_HEIGHT)
+    } else {
+        MAX_PIXMAP_HEIGHT
+    };
+    let w = if width.is_finite() && width > 0.0 {
+        (width.ceil() as u32).clamp(1, max_w)
+    } else {
+        1
+    };
+    let h = if height.is_finite() && height > 0.0 {
+        (height.ceil() as u32).clamp(1, max_h)
+    } else {
+        1
+    };
+    (w, h)
+}
+
+fn allocate_panel_pixmap(
+    width: f32,
+    height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<Pixmap> {
+    let (width, height) = clamp_pixmap_size(width, height, max_width, max_height);
+    Pixmap::new(width, height)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FontCacheKey {
+    family: String,
+    file: Option<String>,
+    index: u32,
+}
+
+impl FontCacheKey {
+    fn new(family: Option<&str>, file: Option<&str>, index: u32) -> Self {
+        let family = family.unwrap_or("").trim().to_owned();
+        let file = file
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        let index = if file.is_some() { index } else { 0 };
+        Self {
+            family,
+            file,
+            index,
+        }
+    }
+}
 
 pub struct FontSet {
-    family: String,
+    key: FontCacheKey,
+    imported_loaded: bool,
     fonts: Vec<Arc<OutlineFont>>,
 }
 
 impl FontSet {
+    pub(crate) fn imported_loaded(&self) -> bool {
+        self.imported_loaded
+    }
+
     /// First visible glyph in fallback order.
     pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
+        if !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        let max_extent = (size * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
         self.fonts.iter().find_map(|font| {
-            if !font.has_glyph(ch) {
-                return None;
-            }
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            (ch.is_whitespace()
-                || (metrics.width > 0
-                    && metrics.height > 0
-                    && bitmap.iter().any(|alpha| *alpha != 0)))
-            .then_some((metrics, bitmap))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !font.has_glyph(ch) {
+                    return None;
+                }
+                let (metrics, bitmap) = font.rasterize(ch, size);
+                let sane_advance = metrics.advance_width.is_finite()
+                    && metrics.advance_width >= 0.0
+                    && metrics.advance_width <= max_extent;
+                let sane_bitmap = (metrics.width as f32) <= max_extent
+                    && (metrics.height as f32) <= max_extent
+                    && (metrics.xmin as f32).abs() <= max_extent
+                    && (metrics.ymin as f32).abs() <= max_extent;
+                let visible = if ch.is_whitespace() {
+                    metrics.advance_width > 0.0
+                } else {
+                    metrics.width > 0
+                        && metrics.height > 0
+                        && bitmap.iter().any(|alpha| *alpha != 0)
+                };
+                (sane_advance && sane_bitmap && visible).then_some((metrics, bitmap))
+            }))
+            .ok()
+            .flatten()
         })
     }
 }
 
+fn open_shared_read(path: &Path) -> Option<std::fs::File> {
+    // Do not share for writing so no process can overwrite mapped bytes in place;
+    // FILE_SHARE_DELETE still lets the App rename an in-use font to `.trash-*`.
+    let share = (FILE_SHARE_READ | FILE_SHARE_DELETE).0;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(path)
+        .ok()
+}
+
+fn is_on_fixed_drive(file: &std::fs::File) -> bool {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut path_buf = vec![0u16; 260];
+    let len = loop {
+        let written = unsafe { GetFinalPathNameByHandleW(handle, &mut path_buf, VOLUME_NAME_DOS) };
+        if written == 0 {
+            return false;
+        }
+        let needed = written as usize;
+        if needed < path_buf.len() {
+            break needed;
+        }
+        if needed > 32_768 {
+            return false;
+        }
+        path_buf.resize(needed + 1, 0);
+    };
+    let mut slice = &path_buf[..len];
+    let ascii_eq = |word: u16, ch: u8| word < 128 && (word as u8).eq_ignore_ascii_case(&ch);
+    let prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if slice.len() >= 8
+        && slice[..4] == prefix
+        && ascii_eq(slice[4], b'u')
+        && ascii_eq(slice[5], b'n')
+        && ascii_eq(slice[6], b'c')
+        && slice[7] == b'\\' as u16
+    {
+        return false;
+    }
+    if slice.len() >= 7
+        && slice[..4] == prefix
+        && slice[4] < 128
+        && (slice[4] as u8).is_ascii_alphabetic()
+        && slice[5] == b':' as u16
+        && slice[6] == b'\\' as u16
+    {
+        slice = &slice[4..];
+    }
+    let mut wide = Vec::with_capacity(slice.len() + 1);
+    wide.extend_from_slice(slice);
+    wide.push(0);
+    let mut volume = vec![0u16; wide.len().max(260)];
+    if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume) }.is_err() {
+        return false;
+    }
+    unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) == DRIVE_FIXED }
+}
+
+fn read_bounded_font(file: std::fs::File, max_bytes: u64) -> Option<FontData> {
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(Arc::new(buf))
+}
+
 /// Mapped pages are shared with GDI and other hosts instead of private memory.
 fn map_font(path: &Path) -> Option<FontData> {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: callers pass system fonts only, and Windows refuses to truncate a mapped file.
+    let file = open_shared_read(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    // SAFETY: callers pass system fonts only, opened without FILE_SHARE_WRITE,
+    // and Windows refuses to truncate a mapped file.
     let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     Some(Arc::new(data))
+}
+
+/// Map an imported font from a fixed local drive instead of copying it into
+/// private memory; read from network/removable volumes instead of mapping to
+/// avoid SEH EXCEPTION_IN_PAGE_ERROR when the volume disconnects.
+fn load_imported_font_data(path: &Path) -> Option<FontData> {
+    let file = open_shared_read(path)?;
+    let meta = file.metadata().ok()?;
+    let limit = keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit {
+        return None;
+    }
+    if is_on_fixed_drive(&file) {
+        // SAFETY: the file lives on a fixed local volume, is opened without
+        // FILE_SHARE_WRITE, Windows refuses to truncate a mapped file, and
+        // FILE_SHARE_DELETE lets the App rename an in-use file to `.trash-*`.
+        let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        Some(Arc::new(data))
+    } else {
+        read_bounded_font(file, limit)
+    }
+}
+
+fn load_imported_font(path: &Path, index: u32) -> Option<OutlineFont> {
+    let data = load_imported_font_data(path)?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let face = ttf_parser::Face::parse((*data).as_ref(), index).ok()?;
+        if face.units_per_em() == 0 || face.number_of_glyphs() == 0 {
+            return None;
+        }
+        let font = OutlineFont::new(Arc::clone(&data), index)?;
+        font.horizontal_line_metrics(FONT_PROBE_SIZE)
+            .new_line_size
+            .is_finite()
+            .then_some(font)
+    }))
+    .ok()
+    .flatten()
 }
 
 /// A mapping would block uninstalling or replacing a font that the user installed.
@@ -153,15 +371,31 @@ fn font_database() -> &'static fontdb::Database {
     keytao_theme::font_resolution::system_font_database()
 }
 
-/// Share the active theme's faces and the default CJK/emoji fallbacks process-wide.
-pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
-    static DEFAULT_FONTS: OnceLock<FontSet> = OnceLock::new();
+fn font_cache() -> &'static Mutex<Option<Arc<FontSet>>> {
     static FONTS: Mutex<Option<Arc<FontSet>>> = Mutex::new(None);
-    let family = family.unwrap_or("").trim();
-    let mut cached = FONTS.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(fonts) = cached.as_ref().filter(|fonts| fonts.family == family) {
-        return Some(Arc::clone(fonts));
+    &FONTS
+}
+
+/// Drop the process-wide cached `FontSet` so any imported-font mapping is
+/// released and a later re-import at the same path loads fresh.
+pub fn clear_font_cache() {
+    let mut cached = font_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *cached = None;
+}
+
+pub(crate) fn drop_font_cache_if_stale(family: Option<&str>, file: Option<&str>, index: u32) {
+    let key = FontCacheKey::new(family, file, index);
+    let mut cached = font_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cached.as_ref().is_some_and(|fonts| fonts.key != key) {
+        *cached = None;
     }
+}
+
+fn load_family_fonts(family: &str) -> Vec<Arc<OutlineFont>> {
     let mut fonts = Vec::new();
     for name in family
         .split(',')
@@ -187,6 +421,39 @@ pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
             fonts.push(Arc::new(font));
         }
     }
+    fonts
+}
+
+/// Share the active theme's faces and the default CJK/emoji fallbacks process-wide.
+/// Failed imported-font loads are never cached as successes in the static cache.
+pub fn load_font(
+    family: Option<&str>,
+    file: Option<&str>,
+    index: u32,
+) -> Option<Arc<FontSet>> {
+    static DEFAULT_FONTS: OnceLock<FontSet> = OnceLock::new();
+    let key = FontCacheKey::new(family, file, index);
+    let mut cached = font_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(fonts) = cached.as_ref().filter(|fonts| fonts.key == key) {
+        return Some(Arc::clone(fonts));
+    }
+    // Release the previous mapping before opening the next one.
+    *cached = None;
+    let (mut fonts, imported_loaded) = if let Some(path) = key.file.as_deref() {
+        if let Some(font) = load_imported_font(Path::new(path), key.index) {
+            (vec![Arc::new(font)], true)
+        } else {
+            tracing::warn!(
+                "failed to load imported font {path} (index {}); falling back",
+                key.index
+            );
+            (load_family_fonts(&key.family), false)
+        }
+    } else {
+        (load_family_fonts(&key.family), true)
+    };
     if DEFAULT_FONTS.get().is_none() {
         if let Some(defaults) = load_font_set() {
             let _ = DEFAULT_FONTS.set(defaults);
@@ -199,10 +466,13 @@ pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
         return None;
     }
     let fonts = Arc::new(FontSet {
-        family: family.to_owned(),
+        key,
+        imported_loaded,
         fonts,
     });
-    *cached = Some(Arc::clone(&fonts));
+    if imported_loaded {
+        *cached = Some(Arc::clone(&fonts));
+    }
     Some(fonts)
 }
 
@@ -245,7 +515,8 @@ fn load_font_set() -> Option<FontSet> {
     }
 
     Some(FontSet {
-        family: String::new(),
+        key: FontCacheKey::default(),
+        imported_loaded: true,
         fonts,
     })
 }
@@ -315,8 +586,17 @@ impl PanelRenderer {
         }
     }
 
-    pub fn font_family(&self) -> &str {
-        &self.fonts.family
+    pub(crate) fn matches_font(&self, family: Option<&str>, file: Option<&str>, index: u32) -> bool {
+        self.fonts.key == FontCacheKey::new(family, file, index)
+    }
+
+    pub(crate) fn imported_loaded(&self) -> bool {
+        self.fonts.imported_loaded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fonts(&self) -> &Arc<FontSet> {
+        &self.fonts
     }
 
     /// Render panel to a premultiplied BGRA byte buffer plus the hit areas the
@@ -441,13 +721,17 @@ impl PanelRenderer {
         let ai_phase = ai_badge.is_loading().then(ai_sparkle::ai_sparkle_phase);
         let ai_color = ai_sparkle::ai_accent_color(&theme);
         if ai_badge.is_loading() && model.candidates.is_empty() && model.preedit.is_none() {
-            let pill_h = (option_height + panel_pad_top + panel_pad_bottom)
-                .ceil()
-                .max(1.0) as u32;
-            let pill_w = (pill_h as f32 + 8.0 * scale).ceil().max(1.0) as u32;
-            let Some(mut pm) = Pixmap::new(pill_w, pill_h) else {
+            let pill_h_f = option_height + panel_pad_top + panel_pad_bottom;
+            let pill_w_f = pill_h_f.ceil().max(1.0) + 8.0 * scale;
+            let Some(mut pm) = allocate_panel_pixmap(
+                pill_w_f,
+                pill_h_f,
+                available_width,
+                MAX_PIXMAP_HEIGHT as f32,
+            ) else {
                 return RenderedPanel::empty();
             };
+            let (pill_w, pill_h) = (pm.width(), pm.height());
             pm.fill(Color::from_rgba8(0, 0, 0, 0));
             self.background.borrow_mut().draw(
                 &mut pm,
@@ -484,19 +768,26 @@ impl PanelRenderer {
                 shadow_inset: inset,
             };
         }
-        let ai_badge_slot = if show_ai_badge { 24.0 * scale } else { 0.0 };
+        let ai_icon_size = (18.0 * scale).min(option_height * 0.72);
+        let ai_sparkle_only_slot = 24.0 * scale;
+        let ai_tab_font_size = label_size.max(9.0 * scale);
+        let (tab_left, tab_bottom, tab_right, tab_top) = self.text_bounds("Tab", ai_tab_font_size);
+        let tab_ink_w = (tab_right - tab_left).max(self.text_width("Tab", ai_tab_font_size));
+        let tab_ink_h = (tab_top - tab_bottom).max(ai_tab_font_size * 0.72);
+        let ai_tab_w = (tab_ink_w + 10.0 * scale).ceil();
+        let ai_tab_h = ((tab_ink_h + 6.0 * scale).max(ai_tab_font_size * 1.2 + 4.0 * scale))
+            .ceil()
+            .min(option_height);
+        let ai_tab_gap = 6.0 * scale;
+        let ai_slot_inset = 3.0 * scale;
+        let ai_slot_with_tab = ai_slot_inset + ai_icon_size + ai_tab_gap + ai_tab_w + ai_slot_inset;
         let ai_divider_w = scale.max(1.0);
+        let ai_divider_gap = panel_gap.max(4.0 * scale);
         let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
-            panel_gap + ai_divider_w + panel_gap
+            ai_divider_gap + ai_divider_w + ai_divider_gap
         } else {
             0.0
         };
-        let ai_horizontal_extra =
-            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
-                ai_badge_slot + ai_divider_slot
-            } else {
-                0.0
-            };
         let ai_leading = show_ai_badge
             && ai_badge.is_leading()
             && model.orientation == PanelOrientation::Horizontal;
@@ -520,29 +811,6 @@ impl PanelRenderer {
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
         let preedit_padding = theme.panel.preedit_padding_x.unwrap_or(0.0);
-        let header_row_height = if has_preedit {
-            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
-            let base = if nav_in_header {
-                line.max(nav_button)
-            } else {
-                line
-            };
-            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
-                base.max(ai_badge_slot)
-            } else {
-                base
-            }
-        } else if vertical_ai_header {
-            ai_badge_slot
-        } else {
-            0.0
-        };
-        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit || vertical_ai_header {
-            header_row_height + if has_body { theme.panel.preedit_gap } else { 0.0 }
-        } else {
-            0.0
-        };
         let screen_max_width = (available_width
             - resolved_panel_shadow(theme.panel.shadow, &theme.panel.shadow_layers)
                 .map_or(0.0, |shadow| (shadow.margin * scale).ceil() * 2.0))
@@ -561,7 +829,117 @@ impl PanelRenderer {
                 nav_width + panel_gap * if candidate_count == 0 { 1.0 } else { 2.0 }
             }
         };
+        let preedit_width = model
+            .preedit
+            .as_ref()
+            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
+            .unwrap_or(0.0);
         let natural_widths: Vec<_> = measurements.iter().map(|measure| measure.width).collect();
+        let selected = model
+            .candidates
+            .iter()
+            .position(|option| option.selected)
+            .unwrap_or(0);
+        let compute_minimum_widths = || {
+            let ellipsis_width = self.char_advance('…', font_size);
+            model
+                .candidates
+                .iter()
+                .zip(&measurements)
+                .enumerate()
+                .map(|(index, (candidate, measure))| {
+                    let leading_width = if index.abs_diff(selected) <= 1 {
+                        candidate
+                            .text
+                            .chars()
+                            .next()
+                            .map_or(0.0, |ch| self.char_advance(ch, font_size))
+                    } else {
+                        0.0
+                    };
+                    option_pad_x * 2.0
+                        + measure.label_width
+                        + inline_gap
+                        + leading_width
+                        + ellipsis_width
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut minimum_widths_cache: Option<Vec<f32>> = None;
+        let show_ai_tab = if ai_badge.shows_tab() && !model.candidates.is_empty() {
+            if model.orientation == PanelOrientation::Horizontal {
+                let count = natural_widths.len();
+                let budget_with_tab = inner_width
+                    - navigation_space(count)
+                    - (ai_slot_with_tab + ai_divider_slot)
+                    - count.saturating_sub(1) as f32 * panel_gap;
+                if natural_widths.iter().sum::<f32>() <= budget_with_tab {
+                    true
+                } else {
+                    let mins = minimum_widths_cache.get_or_insert_with(compute_minimum_widths);
+                    let min_keep = mins[selected].min(natural_widths[selected]);
+                    budget_with_tab >= min_keep
+                }
+            } else {
+                let reserved = if has_preedit {
+                    preedit_width
+                        + panel_gap
+                        + if nav_in_header {
+                            panel_gap + nav_width
+                        } else {
+                            0.0
+                        }
+                } else {
+                    0.0
+                };
+                reserved + ai_slot_with_tab <= inner_width
+            }
+        } else {
+            false
+        };
+        let ai_badge_slot = if !show_ai_badge {
+            0.0
+        } else if show_ai_tab {
+            ai_slot_with_tab
+        } else {
+            ai_sparkle_only_slot
+        };
+        let ai_badge_height = if !show_ai_badge {
+            0.0
+        } else if show_ai_tab {
+            ai_sparkle_only_slot.max(ai_tab_h)
+        } else {
+            ai_sparkle_only_slot
+        };
+        let ai_horizontal_extra =
+            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
+                ai_badge_slot + ai_divider_slot
+            } else {
+                0.0
+            };
+        let header_row_height = if has_preedit {
+            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
+            let base = if nav_in_header {
+                line.max(nav_button)
+            } else {
+                line
+            };
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                base.max(ai_badge_height)
+            } else {
+                base
+            }
+        } else if vertical_ai_header {
+            ai_badge_height
+        } else {
+            0.0
+        };
+        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
+        let preedit_height = if has_preedit || vertical_ai_header {
+            header_row_height + if has_body { theme.panel.preedit_gap } else { 0.0 }
+        } else {
+            0.0
+        };
         let option_widths = if model.orientation == PanelOrientation::Horizontal {
             let count = natural_widths.len();
             let budget = inner_width
@@ -571,31 +949,8 @@ impl PanelRenderer {
             if natural_widths.iter().sum::<f32>() <= budget {
                 natural_widths
             } else {
-                let selected = model
-                    .candidates
-                    .iter()
-                    .position(|option| option.selected)
-                    .unwrap_or(0);
-                let ellipsis_width = self.char_advance('…', font_size);
-                let minimum_widths: Vec<_> = model
-                    .candidates
-                    .iter()
-                    .zip(&measurements)
-                    .enumerate()
-                    .map(|(index, (candidate, measure))| {
-                        let leading_width = if index.abs_diff(selected) <= 1 {
-                            candidate
-                                .text
-                                .chars()
-                                .next()
-                                .map_or(0.0, |ch| self.char_advance(ch, font_size))
-                        } else {
-                            0.0
-                        };
-                        option_pad_x * 2.0
-                            + measure.label_width + inline_gap + leading_width + ellipsis_width
-                    })
-                    .collect();
+                let minimum_widths =
+                    minimum_widths_cache.unwrap_or_else(compute_minimum_widths);
                 fit_candidate_widths(&natural_widths, &minimum_widths, selected, budget)
             }
         } else {
@@ -609,11 +964,6 @@ impl PanelRenderer {
             }
             widths
         };
-        let preedit_width = model
-            .preedit
-            .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
-            .unwrap_or(0.0);
         let header_width = if has_preedit {
             let mut width = preedit_width;
             if show_ai_badge && model.orientation == PanelOrientation::Vertical {
@@ -655,20 +1005,17 @@ impl PanelRenderer {
                 preedit_height + option_height,
             )
         };
-        let width = theme
+        let width_f = theme
             .panel
             .min_width
-            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right)
-            .ceil()
-            .max(1.0)
-            .min(max_width) as u32;
-        let height = (content_height + panel_pad_top + panel_pad_bottom)
-            .min(theme.panel.max_height)
-            .ceil()
-            .max(1.0) as u32;
+            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
+        let height_f = (content_height + panel_pad_top + panel_pad_bottom)
+            .min(theme.panel.max_height);
 
-        let Some(mut pm) = Pixmap::new(width, height) else {
-            tracing::warn!("candidate panel: failed to allocate pixmap {width}x{height}");
+        let Some(mut pm) =
+            allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
+        else {
+            tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
             return RenderedPanel::empty();
         };
         pm.fill(Color::from_rgba8(0, 0, 0, 0));
@@ -747,29 +1094,79 @@ impl PanelRenderer {
             draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
         };
         if show_ai_badge {
-            let icon_size = (18.0 * scale).min(option_height * 0.72);
+            let draw_ai_badge = |pm: &mut Pixmap, slot_x: f32, cy: f32| {
+                if show_ai_tab {
+                    let content_x = slot_x + ai_slot_inset;
+                    ai_sparkle::draw_ai_sparkle(
+                        pm,
+                        content_x + ai_icon_size * 0.5,
+                        cy,
+                        ai_icon_size,
+                        ai_color,
+                        ai_phase,
+                    );
+                    let fg = theme.candidate.foreground;
+                    let key_x = content_x + ai_icon_size + ai_tab_gap;
+                    let key_y = cy - ai_tab_h * 0.5;
+                    let tab_bg = RgbaColor {
+                        red: fg.red,
+                        green: fg.green,
+                        blue: fg.blue,
+                        alpha: ((fg.alpha as f32) * 0.08).round() as u8,
+                    };
+                    let tab_border = RgbaColor {
+                        red: fg.red,
+                        green: fg.green,
+                        blue: fg.blue,
+                        alpha: ((fg.alpha as f32) * 0.18).round() as u8,
+                    };
+                    draw_rounded_rect(
+                        pm,
+                        key_x,
+                        key_y,
+                        ai_tab_w,
+                        ai_tab_h,
+                        5.0 * scale,
+                        tab_bg,
+                        tab_border,
+                        (0.5 * scale).max(1.0),
+                    );
+                    let text_x = key_x + (ai_tab_w - (tab_right - tab_left)) * 0.5 - tab_left;
+                    let text_baseline = cy + (tab_top + tab_bottom) * 0.5;
+                    self.draw_text(
+                        pm,
+                        "Tab",
+                        text_x,
+                        text_baseline,
+                        bgra(ai_color),
+                        ai_tab_font_size,
+                    );
+                } else {
+                    ai_sparkle::draw_ai_sparkle(
+                        pm,
+                        slot_x + ai_badge_slot * 0.5,
+                        cy,
+                        ai_icon_size,
+                        ai_color,
+                        ai_phase,
+                    );
+                }
+            };
             if model.orientation == PanelOrientation::Vertical {
                 let cy = panel_pad_top + header_row_height * 0.5;
-                let cx = if vertical_ai_header {
-                    panel_pad_left + ai_badge_slot * 0.5
+                let slot_x = if vertical_ai_header {
+                    panel_pad_left
                 } else if nav_in_header {
-                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
+                    header_right_x - nav_width - panel_gap - ai_badge_slot
                 } else {
-                    header_right_x - ai_badge_slot * 0.5
+                    header_right_x - ai_badge_slot
                 };
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+                draw_ai_badge(&mut pm, slot_x, cy);
             } else if ai_leading {
                 let cy = y + option_height * 0.5;
-                ai_sparkle::draw_ai_sparkle(
-                    &mut pm,
-                    panel_pad_left + ai_badge_slot * 0.5,
-                    cy,
-                    icon_size,
-                    ai_color,
-                    ai_phase,
-                );
+                draw_ai_badge(&mut pm, panel_pad_left, cy);
                 if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
+                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + ai_divider_gap, cy);
                 }
             } else {
                 let cy = y + option_height * 0.5;
@@ -777,10 +1174,9 @@ impl PanelRenderer {
                     .map(|idx| hit_areas.candidates[idx].x + hit_areas.candidates[idx].width)
                     .unwrap_or(panel_pad_left);
                 if !model.candidates.is_empty() {
-                    draw_divider(&mut pm, tail_x + panel_gap, cy);
+                    draw_divider(&mut pm, tail_x + ai_divider_gap, cy);
                 }
-                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+                draw_ai_badge(&mut pm, tail_x + ai_divider_slot, cy);
             }
         }
         for (index, ((candidate, measure), rect)) in model
@@ -916,23 +1312,19 @@ impl PanelRenderer {
         let (text_left, text_bottom, text_right, text_top) = self.text_bounds(label, font_size);
         let text_width = text_right - text_left;
         let text_height = text_top - text_bottom;
-        let width = theme
-            .mode_hint
-            .width
-            .max(text_width + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let height = theme
-            .mode_hint
-            .height
-            .max(text_height + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
+        let width_f = theme.mode_hint.width.max(text_width + padding * 2.0);
+        let height_f = theme.mode_hint.height.max(text_height + padding * 2.0);
 
-        let Some(mut pm) = Pixmap::new(width, height) else {
-            tracing::warn!("mode hint: failed to allocate pixmap {width}x{height}");
+        let Some(mut pm) = allocate_panel_pixmap(
+            width_f,
+            height_f,
+            MAX_PIXMAP_WIDTH as f32,
+            MAX_PIXMAP_HEIGHT as f32,
+        ) else {
+            tracing::warn!("mode hint: failed to allocate pixmap {width_f}x{height_f}");
             return RenderedPanel::empty();
         };
+        let (width, height) = (pm.width(), pm.height());
         self.background.borrow_mut().draw(
             &mut pm,
             theme.panel.background_image.as_deref(),
@@ -1205,7 +1597,10 @@ impl PanelRenderer {
         self.fonts
             .fonts
             .iter()
-            .map(|font| font.horizontal_line_metrics(size).new_line_size)
+            .filter_map(|font| {
+                let line = font.horizontal_line_metrics(size).new_line_size;
+                line.is_finite().then_some(line)
+            })
             .fold(size * 1.25, f32::max)
     }
 
@@ -1602,25 +1997,12 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
     let candidates: Vec<ThemeCandidate> = state
         .candidates
         .iter()
-        .enumerate()
-        .map(|(index, candidate)| {
-            let is_cloud = cloud_start.is_some_and(|start| index >= start);
-            let comment = candidate.comment.clone().or_else(|| {
-                if !is_cloud {
-                    None
-                } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                    Some("Tab".into())
-                } else {
-                    None
-                }
-            });
-            ThemeCandidate {
-                text: candidate.text.clone(),
-                comment,
-                replace: candidate.replace.clone(),
-                delete_chars: candidate.delete_chars,
-                replace_tail: candidate.replace_tail.clone(),
-            }
+        .map(|candidate| ThemeCandidate {
+            text: candidate.text.clone(),
+            comment: candidate.comment.clone(),
+            replace: candidate.replace.clone(),
+            delete_chars: candidate.delete_chars,
+            replace_tail: candidate.replace_tail.clone(),
         })
         .collect();
     let loading_only = state.prediction_loading && cloud_start.is_none() && state.candidates.is_empty();
@@ -1662,7 +2044,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        is_zero_width_emoji_component, load_font, state_to_panel_input, FontSet, PanelRenderer,
+        clear_font_cache, is_zero_width_emoji_component, load_font, state_to_panel_input,
+        AiPanelBadge, FontCacheKey, FontSet, PanelRenderer,
     };
     use keytao_core::ImeState;
     use keytao_theme::{
@@ -1673,7 +2056,8 @@ mod tests {
     #[test]
     fn selected_indicator_paints_only_in_the_selected_gutter() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -1727,7 +2111,8 @@ mod tests {
     #[test]
     fn below_comments_use_their_own_line_and_fit_the_candidate_hit_area() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1788,7 +2173,8 @@ mod tests {
     #[test]
     fn multiline_candidate_text_and_comments_preserve_lines_and_hit_areas() {
         let renderer = PanelRenderer::new(
-            load_font(Some("Consolas, Menlo, DejaVu Sans Mono")).expect("load a test font"),
+            load_font(Some("Consolas, Menlo, DejaVu Sans Mono"), None, 0)
+                .expect("load a test font"),
         );
         let report = "AA\r\n\r\n  BB\nCC";
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1879,7 +2265,8 @@ mod tests {
     #[test]
     fn long_candidates_and_comments_respect_panel_and_screen_widths() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1934,7 +2321,8 @@ mod tests {
         use keytao_theme::panel_hit::PanelClick;
 
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -1984,7 +2372,8 @@ mod tests {
     #[test]
     fn candidate_hit_areas_scale_with_font_size_and_dpi_in_both_orientations() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let default_theme = ResolvedImeTheme::default();
@@ -2061,7 +2450,8 @@ mod tests {
             Some(keytao_theme::EffectiveColorScheme::Light),
         );
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let render = || {
@@ -2114,7 +2504,8 @@ mod tests {
     #[test]
     fn mode_hint_uses_resolved_font_and_box_fields() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -2192,8 +2583,190 @@ mod tests {
     }
 
     #[test]
+    fn ai_tab_hint_uses_badge_slot_in_all_positions_without_candidate_comment() {
+        let mut correction = ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        let correction_input = state_to_panel_input(&correction, true);
+        assert_eq!(correction_input.candidates[0].comment, None);
+        assert!(AiPanelBadge::from_state(&correction).shows_tab());
+
+        let mut suggestion = ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![keytao_core::Candidate {
+            text: "真不错".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            state_to_panel_input(&suggestion, true).candidates[0].comment,
+            None
+        );
+        assert!(AiPanelBadge::from_state(&suggestion).shows_tab());
+
+        let mut loading = suggestion.clone();
+        loading.prediction_loading = true;
+        assert!(!AiPanelBadge::from_state(&loading).shows_tab());
+
+        let renderer = PanelRenderer::new(Arc::new(FontSet {
+            key: FontCacheKey::default(),
+            imported_loaded: true,
+            fonts: Vec::new(),
+        }));
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.panel.orientation = PanelOrientation::Horizontal;
+        let model = theme.candidate_panel_model(
+            CandidatePanelInput {
+                preedit: String::new(),
+                candidates: vec![
+                    ThemeCandidate {
+                        text: "真不错".into(),
+                        comment: None,
+                        ..ThemeCandidate::default()
+                    },
+                    ThemeCandidate {
+                        text: "挺好的".into(),
+                        comment: None,
+                        ..ThemeCandidate::default()
+                    },
+                ],
+                highlighted_candidate_index: 0,
+                page: 0,
+                is_last_page: false,
+                select_keys: None,
+            },
+            &UiCapabilities::full_custom(),
+        );
+
+        // 1) Horizontal leading (post-commit suggestion/correction): sparkle + Tab widens slot and shifts candidates.
+        let lead_loading = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: true },
+        );
+        let lead_ready = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: true },
+        );
+        assert!(lead_ready.width > lead_loading.width);
+        assert!(lead_ready.hit_areas.candidates[0].x > lead_loading.hit_areas.candidates[0].x);
+
+        // 2) Horizontal trailing (composing with AI suggestions): widens slot and shifts page button.
+        let trail_loading = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: false },
+        );
+        let trail_ready = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: false },
+        );
+        assert!(trail_ready.width > trail_loading.width);
+        let next_loading = trail_loading.hit_areas.next_page.expect("next page button");
+        let next_ready = trail_ready.hit_areas.next_page.expect("next page button");
+        assert!(next_ready.x > next_loading.x);
+
+        // 3) Narrow horizontal panel omits Tab keycap while keeping the suggestions.
+        let narrow_limit = (lead_loading.width as f32).min(115.0);
+        let narrow_loading = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            narrow_limit,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: true },
+        );
+        let narrow_ready = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            narrow_limit,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: true },
+        );
+        assert_eq!(narrow_ready.hit_areas.candidates[0].x, narrow_loading.hit_areas.candidates[0].x);
+        assert!(narrow_ready.hit_areas.candidates[0].width > 0.0);
+
+        // 4) Vertical panel header holds sparkle + Tab without inflating header height to slot width.
+        let mut vertical_theme = theme.clone();
+        vertical_theme.panel.orientation = PanelOrientation::Vertical;
+        let vertical_model = vertical_theme.candidate_panel_model(
+            CandidatePanelInput {
+                preedit: String::new(),
+                candidates: vec![ThemeCandidate {
+                    text: "真".into(),
+                    comment: None,
+                    ..ThemeCandidate::default()
+                }],
+                highlighted_candidate_index: 0,
+                page: 0,
+                is_last_page: true,
+                select_keys: None,
+            },
+            &UiCapabilities::full_custom(),
+        );
+        let vert_loading = renderer.render_with_pointer(
+            &vertical_model,
+            1.0,
+            &vertical_theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: true },
+        );
+        let vert_ready = renderer.render_with_pointer(
+            &vertical_model,
+            1.0,
+            &vertical_theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: true },
+        );
+        assert_eq!(vert_ready.height, vert_loading.height);
+        assert!(vert_ready.width >= vert_loading.width);
+        assert_eq!(
+            vert_ready.hit_areas.candidates[0].y,
+            vert_loading.hit_areas.candidates[0].y
+        );
+    }
+
+    #[test]
     fn preedit_caret_mutes_only_its_glyph_without_moving_letters() {
-        let renderer = PanelRenderer::new(load_font(None).expect("load Windows candidate fonts"));
+        let renderer =
+            PanelRenderer::new(load_font(None, None, 0).expect("load Windows candidate fonts"));
         for (background, foreground) in [
             ([248, 250, 255, 255], [74, 141, 246, 255]),
             ([23, 26, 32, 255], [182, 227, 255, 255]),
@@ -2277,7 +2850,7 @@ mod tests {
 
     #[test]
     fn windows_system_fonts_cover_common_emoji_and_symbols() {
-        let fonts = load_font(None).expect("load Windows candidate fonts");
+        let fonts = load_font(None, None, 0).expect("load Windows candidate fonts");
         let renderer = PanelRenderer::new(fonts);
 
         for ch in ['🚫', '😀', '⚠', '♥'] {
@@ -2291,7 +2864,7 @@ mod tests {
 
     #[test]
     fn theme_family_selects_its_collection_face_and_shares_default_fallbacks() {
-        let defaults = load_font(None).expect("load Windows candidate fonts");
+        let defaults = load_font(None, None, 0).expect("load Windows candidate fonts");
         let database = super::font_database();
         let mut checked = 0;
         for family in ["SimSun", "宋体", "NSimSun", "新宋体", "SimHei", "黑体"] {
@@ -2311,8 +2884,8 @@ mod tests {
                 .expect("load selected Windows face");
             assert!(super::has_visible_sample(&expected, &['中', '候']));
             let requested = format!("Missing KeyTao Font, {family}");
-            let selected = load_font(Some(&requested)).expect("load theme font family");
-            assert_eq!(selected.family, requested);
+            let selected = load_font(Some(&requested), None, 0).expect("load theme font family");
+            assert_eq!(selected.key.family, requested);
             assert_eq!(selected.fonts.len(), defaults.fonts.len() + 1);
             assert_eq!(
                 selected.fonts[0].rasterize('中', 24.0),
@@ -2324,7 +2897,8 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no Windows CJK test family installed");
-        let missing = load_font(Some("Missing KeyTao Font")).expect("fallback to default fonts");
+        let missing =
+            load_font(Some("Missing KeyTao Font"), None, 0).expect("fallback to default fonts");
         assert_eq!(missing.fonts.len(), defaults.fonts.len());
         for (missing, default) in missing.fonts.iter().zip(&defaults.fonts) {
             assert!(Arc::ptr_eq(missing, default));
@@ -2346,5 +2920,541 @@ mod tests {
             assert!(is_zero_width_emoji_component(ch));
         }
         assert!(!is_zero_width_emoji_component('👍'));
+    }
+
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        data.chunks(4).fold(0u32, |sum, chunk| {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum.wrapping_add(u32::from_be_bytes(word))
+        })
+    }
+
+    fn build_test_name_table(family: &str) -> Vec<u8> {
+        let ps_name: String = family
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+            .collect();
+        let records = [
+            (1u16, family),
+            (2u16, "Regular"),
+            (4u16, family),
+            (6u16, ps_name.as_str()),
+        ];
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for (name_id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((name_id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (name_id, len, offset) in entries {
+            table.extend_from_slice(&3u16.to_be_bytes());
+            table.extend_from_slice(&1u16.to_be_bytes());
+            table.extend_from_slice(&0x0409u16.to_be_bytes());
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
+
+    fn build_test_ttf_tables(
+        family: &str,
+        advance: u16,
+        x_min: i16,
+        x_max: i16,
+    ) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0031u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0x0062u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        // Map '1', 'A', 'T', 'a', 'b' -> glyph 1 (deliberately omitting CJK).
+        let chars: &[u16] = &[0x0031, 0x0041, 0x0054, 0x0061, 0x0062];
+        let seg_count = (chars.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let entry_selector = (seg_count as u32).ilog2() as u16;
+        let search_range = 2 * (1u16 << entry_selector);
+        let range_shift = seg_count_x2 - search_range;
+        let sub_len = 16 + seg_count_x2 * 4;
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &code in chars {
+            let delta = 1i16.wrapping_sub(code as i16);
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        // Solid clockwise rectangle (x_min, 0) -> (x_min, 700) -> (x_max, 700) -> (x_max, 0).
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes());
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&x_max.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&3u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(x_max - x_min).to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(-700i16).to_be_bytes());
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&x_min.to_be_bytes());
+        head[38..40].copy_from_slice(&0i16.to_be_bytes());
+        head[40..42].copy_from_slice(&x_max.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+        head[50..52].copy_from_slice(&0i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance.max(500).to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&advance.to_be_bytes());
+        hmtx.extend_from_slice(&x_min.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", build_test_name_table(family)),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        tables
+    }
+
+    fn write_sfnt_directory(
+        out: &mut Vec<u8>,
+        tables: &[([u8; 4], Vec<u8>)],
+        table_offsets: &[u32],
+    ) {
+        let num_tables = tables.len() as u16;
+        let entry_selector = (num_tables as u32).ilog2() as u16;
+        let search_range = 16 * (1u16 << entry_selector);
+        let range_shift = num_tables * 16 - search_range;
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        for ((tag, data), &offset) in tables.iter().zip(table_offsets) {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&sfnt_checksum(data).to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+    }
+
+    fn build_test_ttf(family: &str, advance: u16, x_min: i16, x_max: i16) -> Vec<u8> {
+        let tables = build_test_ttf_tables(family, advance, x_min, x_max);
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut out = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut out, &tables, &offsets);
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    fn build_test_ttc(faces: &[(&str, u16, i16, i16)]) -> Vec<u8> {
+        let table_sets: Vec<_> = faces
+            .iter()
+            .map(|&(family, advance, x_min, x_max)| {
+                build_test_ttf_tables(family, advance, x_min, x_max)
+            })
+            .collect();
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_table_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_table_offsets.push(offsets);
+        }
+        let mut out = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &dir_offset in &dir_offsets {
+            out.extend_from_slice(&dir_offset.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_table_offsets) {
+            write_sfnt_directory(&mut out, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn imported_font_draws_unregistered_family_and_falls_back_for_missing_glyphs() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let narrow_path = dir.path().join("narrow.ttf");
+        let wide_path = dir.path().join("wide.ttf");
+        let ttc_path = dir.path().join("pair.ttc");
+        std::fs::write(
+            &narrow_path,
+            build_test_ttf("KeyTaoUnregisteredTestFont", 360, 40, 220),
+        )
+        .expect("write narrow font");
+        std::fs::write(
+            &wide_path,
+            build_test_ttf("KeyTaoUnregisteredTestFont", 920, 20, 880),
+        )
+        .expect("write wide font");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc(&[
+                ("KeyTaoUnregisteredTestFont", 360, 40, 220),
+                ("KeyTaoUnregisteredTestFont", 920, 20, 880),
+            ]),
+        )
+        .expect("write ttc font");
+
+        let defaults = load_font(None, None, 0).expect("load default Windows fonts");
+        let narrow = load_font(
+            Some("KeyTaoUnregisteredTestFont"),
+            narrow_path.to_str(),
+            0,
+        )
+        .expect("load narrow imported font");
+        let wide = load_font(Some("KeyTaoUnregisteredTestFont"), wide_path.to_str(), 0)
+            .expect("load wide imported font");
+
+        // Unregistered family is drawn from the imported file, and changing only
+        // the file changes the drawn glyph.
+        let narrow_a = narrow.rasterize('A', 24.0).expect("narrow A");
+        let wide_a = wide.rasterize('A', 24.0).expect("wide A");
+        let default_a = defaults.rasterize('A', 24.0).expect("default A");
+        assert_ne!(narrow_a, wide_a);
+        assert_ne!(narrow_a, default_a);
+        assert!(wide_a.0.advance_width > narrow_a.0.advance_width);
+
+        // Missing CJK glyphs still come from the default fallback faces.
+        assert_eq!(narrow.rasterize('中', 24.0), defaults.rasterize('中', 24.0));
+
+        // Collection index is part of the cache key and selects the right face.
+        let ttc_0 = load_font(Some("KeyTaoUnregisteredTestFont"), ttc_path.to_str(), 0)
+            .expect("load ttc index 0");
+        let ttc_1 = load_font(Some("KeyTaoUnregisteredTestFont"), ttc_path.to_str(), 1)
+            .expect("load ttc index 1");
+        assert_eq!(ttc_0.rasterize('A', 24.0), Some(narrow_a.clone()));
+        assert_eq!(ttc_1.rasterize('A', 24.0), Some(wide_a.clone()));
+
+        // Digits, preedit, comments, cloud bar (replace + Tab keycap), and mode hint
+        // all reflect the active imported font.
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        theme.mode_hint.english_text = "A".into();
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.cloud_start = Some(0);
+        state.candidates = vec![keytao_core::Candidate {
+            text: "A中".into(),
+            comment: None,
+            replace: Some("a".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        let model = super::candidate_panel_model(&state, false, &theme);
+        let badge = AiPanelBadge::from_state(&state);
+        let narrow_renderer = PanelRenderer::new(narrow);
+        let wide_renderer = PanelRenderer::new(wide);
+        let narrow_panel =
+            narrow_renderer.render_with_pointer(&model, 1.0, &theme, 1920.0, None, None, None, badge);
+        let wide_panel =
+            wide_renderer.render_with_pointer(&model, 1.0, &theme, 1920.0, None, None, None, badge);
+        assert_ne!(narrow_panel.pixels, wide_panel.pixels);
+        assert!(wide_panel.width > narrow_panel.width);
+
+        let narrow_hint = narrow_renderer.render_mode_hint(true, 1.0, theme.clone(), None);
+        let wide_hint = wide_renderer.render_mode_hint(true, 1.0, theme, None);
+        assert_ne!(narrow_hint.pixels, wide_hint.pixels);
+
+        let _ = load_font(None, None, 0);
+    }
+
+    #[test]
+    fn imported_font_mapping_blocks_write_allows_rename_and_drops_handle_on_clear() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let path = dir.path().join("in-use.ttf");
+        let renamed = dir.path().join(".trash-in-use.ttf");
+        std::fs::write(
+            &path,
+            build_test_ttf("KeyTaoRenameableFont", 480, 40, 400),
+        )
+        .expect("write font");
+
+        let loaded = load_font(Some("KeyTaoRenameableFont"), path.to_str(), 0)
+            .expect("load mapped imported font");
+        assert!(loaded.imported_loaded());
+        // No FILE_SHARE_WRITE: another writer cannot mutate a mapped font in place.
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&path).is_err(),
+            "mapped imported font must not allow concurrent write sharing"
+        );
+        // FILE_SHARE_DELETE allows the App to rename a mapped font to .trash-*.
+        std::fs::rename(&path, &renamed).expect("rename mapped imported font");
+
+        // Clearing the cache + dropping local references releases every handle immediately.
+        clear_font_cache();
+        drop(loaded);
+        std::fs::remove_file(&renamed).expect("delete unmapped font after leaving it");
+    }
+
+    #[test]
+    fn missing_and_broken_imported_files_fall_back_and_retry_when_good_file_arrives() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let missing = dir.path().join("missing.ttf");
+        let empty = dir.path().join("empty.ttf");
+        let garbage = dir.path().join("garbage.ttf");
+        let truncated = dir.path().join("truncated.ttf");
+        let valid = dir.path().join("valid.ttf");
+        let valid_bytes = build_test_ttf("KeyTaoValidForBadIndex", 500, 40, 420);
+        std::fs::write(&empty, b"").expect("write empty");
+        std::fs::write(&garbage, b"not a valid sfnt font file").expect("write garbage");
+        std::fs::write(&truncated, &valid_bytes[..64]).expect("write truncated");
+        std::fs::write(&valid, &valid_bytes).expect("write valid");
+
+        let defaults = load_font(None, None, 0).expect("load default Windows fonts");
+        let default_renderer = PanelRenderer::new(Arc::clone(&defaults));
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.candidates = vec![keytao_core::Candidate {
+            text: "A中".into(),
+            comment: Some("ab".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        let model = super::candidate_panel_model(&state, false, &theme);
+        let baseline = default_renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+
+        for (path, index) in [
+            (&missing, 0),
+            (&empty, 0),
+            (&garbage, 0),
+            (&truncated, 0),
+            (&valid, 99),
+        ] {
+            let fallback = load_font(Some("KeyTaoUnregisteredTestFont"), path.to_str(), index)
+                .expect("fall back to default fonts");
+            assert!(!fallback.imported_loaded());
+            let renderer = PanelRenderer::new(Arc::clone(&fallback));
+            assert!(renderer.matches_font(
+                Some("KeyTaoUnregisteredTestFont"),
+                path.to_str(),
+                index
+            ));
+            let rendered = renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+            assert_eq!(rendered.pixels, baseline.pixels);
+        }
+
+        // Failed load is NOT cached as a success: writing a valid font to the SAME path
+        // lets the next load_font pick it up immediately.
+        let repaired = dir.path().join("repaired.ttf");
+        let failed = load_font(Some("KeyTaoRepairedFont"), repaired.to_str(), 0)
+            .expect("fallback on missing path");
+        assert!(!failed.imported_loaded());
+        std::fs::write(
+            &repaired,
+            build_test_ttf("KeyTaoRepairedFont", 920, 20, 880),
+        )
+        .expect("write repaired font at same path");
+        let recovered = load_font(Some("KeyTaoRepairedFont"), repaired.to_str(), 0)
+            .expect("load good file at same path");
+        assert!(recovered.imported_loaded());
+        assert_ne!(
+            recovered.rasterize('A', 24.0),
+            defaults.rasterize('A', 24.0)
+        );
+        clear_font_cache();
+        drop(recovered);
+        std::fs::remove_file(&repaired).expect("no handle open after clearing cache");
+
+        // Without an imported file, pixels stay identical to the baseline.
+        let plain = load_font(None, None, 0).expect("plain default fonts");
+        let plain_rendered =
+            PanelRenderer::new(plain).render(&model, 1.0, theme, 1920.0, None);
+        assert_eq!(plain_rendered.pixels, baseline.pixels);
+    }
+
+    #[test]
+    fn hostile_extreme_metrics_and_composite_bomb_fall_back_with_bounded_pixmaps() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        // Hostile extreme-metrics font: units_per_em=16, advance=65535 (~98,302 px at 24px).
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&16u16.to_be_bytes());
+        head[40..42].copy_from_slice(&12i16.to_be_bytes());
+        head[42..44].copy_from_slice(&12i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&16i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-4i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&65535u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&16u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&65535u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut tables = build_test_ttf_tables("KeyTaoHostileMetrics", 65535, 0, 12);
+        for (tag, data) in &mut tables {
+            match &*tag {
+                b"head" => *data = head.clone(),
+                b"hhea" => *data = hhea.clone(),
+                b"hmtx" => *data = hmtx.clone(),
+                _ => {}
+            }
+        }
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut hostile_bytes = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut hostile_bytes, &tables, &offsets);
+        for (_, data) in &tables {
+            hostile_bytes.extend_from_slice(data);
+            while hostile_bytes.len() % 4 != 0 {
+                hostile_bytes.push(0);
+            }
+        }
+        let hostile_path = dir.path().join("hostile-metrics.ttf");
+        std::fs::write(&hostile_path, &hostile_bytes).expect("write hostile metrics font");
+
+        let defaults = load_font(None, None, 0).expect("default fonts");
+        let loaded = load_font(Some("KeyTaoHostileMetrics"), hostile_path.to_str(), 0)
+            .expect("load hostile font");
+        // Hostile advance (> 8x font size) counts as missing in imported face -> falls back.
+        assert_eq!(loaded.rasterize('A', 24.0), defaults.rasterize('A', 24.0));
+
+        let renderer = PanelRenderer::new(loaded);
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        theme.mode_hint.english_text = "A".repeat(40);
+        let hint = renderer.render_mode_hint(true, 1.0, theme.clone(), None);
+        assert!(hint.width > 0 && hint.width <= super::MAX_PIXMAP_WIDTH);
+        assert!(hint.height > 0 && hint.height <= super::MAX_PIXMAP_HEIGHT);
+
+        let clamped = super::clamp_pixmap_size(999_999.0, f32::INFINITY, 1920.0, 1080.0);
+        assert_eq!(clamped, (1920, 1));
+        clear_font_cache();
+        drop(renderer);
+        std::fs::remove_file(&hostile_path).expect("delete hostile font after clear");
     }
 }
