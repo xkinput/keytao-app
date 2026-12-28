@@ -236,6 +236,8 @@ pub struct TsfState {
     pub last_caret: Option<CaretPosition>,
     pub last_shown_caret: Option<CaretPosition>,
     pub(crate) last_shown_caret_source: Option<CaretSource>,
+    pub(crate) shown_correction_anchor: Option<crate::panel_placement::ShownCorrectionAnchor>,
+    pub(crate) pending_accessible_correction: Option<crate::key_event_sink::PendingAccessibleCorrection>,
     pub caret_retry_attempts: u8,
     pub caret_retry_armed: bool,
     pub caret_retry_active: bool,
@@ -402,6 +404,8 @@ impl TsfState {
             last_caret: None,
             last_shown_caret: None,
             last_shown_caret_source: None,
+            shown_correction_anchor: None,
+            pending_accessible_correction: None,
             caret_retry_attempts: 0,
             caret_retry_armed: false,
             caret_retry_active: false,
@@ -588,6 +592,8 @@ impl TsfState {
         }
         self.runtime = None;
         self.ime_state = None;
+        self.shown_correction_anchor = None;
+        self.pending_accessible_correction = None;
         self.reload_clear_pending = true;
         self.reload_retry_after = None;
         true
@@ -2072,6 +2078,7 @@ pub(crate) fn update_ime_windows(
             let mut st = shared_state.borrow_mut();
             st.last_shown_caret = None;
             st.last_shown_caret_source = None;
+            st.shown_correction_anchor = None;
         }
         let caret_source = caret.map(|(_, source)| source);
         let retry_armed = shared_state.borrow().caret_retry_armed;
@@ -2207,6 +2214,9 @@ pub(crate) fn hide_ime_windows(shared_state: &SharedState) {
         st.pending_window_update = None;
         st.caret_rearm_pending = false;
         st.last_shown_caret = None;
+        st.last_shown_caret_source = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
@@ -2398,6 +2408,8 @@ fn take_active_composition(
     st.prediction_context = None;
     st.last_caret = None;
     st.last_shown_caret = None;
+    st.shown_correction_anchor = None;
+    st.pending_accessible_correction = None;
     st.layout_reposition_pending = false;
     st.caret_retry_attempts = 0;
     st.caret_retry_armed = false;
@@ -2477,6 +2489,9 @@ pub(crate) fn clear_input_after_composition_terminated(
         st.ime_state = None;
         st.last_caret = None;
         st.last_shown_caret = None;
+        st.last_shown_caret_source = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
         st.layout_reposition_pending = false;
         st.caret_retry_attempts = 0;
         st.caret_retry_armed = false;
@@ -2542,6 +2557,9 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
         st.pending_window_update = None;
         st.caret_rearm_pending = false;
         st.last_shown_caret = None;
+        st.last_shown_caret_source = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
@@ -2550,6 +2568,23 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
     let _ = with_detached_windows(shared_state, true, |candidate_win, _mode_hint_win| {
         candidate_win.hide();
     });
+}
+
+/// Dismiss a stale or aborted inline correction: clear cached prediction state,
+/// invalidate any shown correction anchor, mark the engine session for reset,
+/// hide the candidate window, and immediately apply the reset when possible.
+pub(crate) fn clear_stale_correction_session(shared_state: &SharedState) {
+    {
+        let mut st = shared_state.borrow_mut();
+        st.ime_state = None;
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
+        st.prediction_poll_ticks = 0;
+        st.prediction_context = None;
+        st.session_reset_pending = true;
+    }
+    hide_candidate_window(shared_state);
+    let _ = apply_pending_session_reset(shared_state);
 }
 
 pub(crate) fn with_detached_windows<R>(

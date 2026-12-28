@@ -67,16 +67,17 @@ use crate::{
     candidate_win::client_area_animations_enabled,
     panel_anchor::{start_panel_anchor, PanelAnchor},
     panel_placement::{
-        clamp_utf16_fetched, clamped_estimated_anchor_x, classify_tail_shift,
-        correction_tail_matches, estimated_text_advance, word_rect_precedes_caret,
-        TailShiftStatus,
+        allows_no_text_fallback, clamp_utf16_fetched, clamped_estimated_anchor_x,
+        classify_tail_shift, correction_tail_matches, estimated_text_advance,
+        verify_tsf_read_utf16, word_rect_precedes_caret, CaretMeasurementSource,
+        ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
     },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
         append_diagnostic, apply_pending_session_reset, clear_host_ascii_override,
         clear_input_after_composition_terminated, clear_input_for_blocked_context,
-        clear_layout_sink, defer_ime_ui_hide, diagnostics_enabled, embedded_composition,
-        fallback_focus_window, flush_pending_ime_ui, hide_candidate_window, host_is_uiless,
+        clear_layout_sink, clear_stale_correction_session, defer_ime_ui_hide, diagnostics_enabled,
+        embedded_composition, fallback_focus_window, flush_pending_ime_ui, hide_candidate_window, host_is_uiless,
         input_is_blocked, layout_sink_context, poll_engine_builds, post_pending_ime_ui,
         prime_theme_resolver, refresh_engine_for_focus, refresh_input_context,
         reset_input_for_focus_change, start_engine_warmup, start_reload_if_needed,
@@ -406,6 +407,21 @@ pub(crate) struct PendingCommitRetry {
     client_id: u32,
     input_generation: u64,
     ime_state: ImeState,
+}
+
+pub(crate) struct PendingAccessibleCorrection {
+    pub(crate) context_raw: usize,
+    pub(crate) shown: ShownCorrectionAnchor,
+    pub(crate) input_generation: u64,
+    pub(crate) delete_chars: usize,
+    pub(crate) insert_text: String,
+}
+
+fn invalidate_correction_anchor(state: &SharedState) {
+    if let Ok(mut st) = state.try_borrow_mut() {
+        st.shown_correction_anchor = None;
+        st.pending_accessible_correction = None;
+    }
 }
 
 type ApplyEdit = Box<dyn FnOnce(u32, &ITfContext) -> Result<()>>;
@@ -1254,6 +1270,58 @@ fn caret_monitor_rect(owner_hwnd: HWND, x: i32, y: i32) -> Option<RECT> {
     }
 }
 
+enum TsfTailProbe {
+    /// Shifted the full `requested_utf16` units before the caret into the range.
+    Full(ITfRange),
+    /// Host exposes a readable document with fewer than `requested_utf16` units
+    /// before the caret (including 0 before the caret with text following).
+    Shorter,
+    /// Host exposes no readable TSF text (failed Clone/Collapse/ShiftStart, or
+    /// 0 units before and 0 units after the caret).
+    NoText,
+}
+
+/// Shared TSF shift classification used by both `probe_correction_word_rect`
+/// and `try_replace_surrounding_tsf`.
+unsafe fn shift_tail_before_caret(
+    ec: u32,
+    caret: &ITfRange,
+    requested_utf16: usize,
+) -> TsfTailProbe {
+    if requested_utf16 == 0 || requested_utf16 > i32::MAX as usize {
+        return TsfTailProbe::Shorter;
+    }
+    let Ok(tail_range) = caret.Clone() else {
+        return TsfTailProbe::NoText;
+    };
+    if tail_range.Collapse(ec, TF_ANCHOR_START).is_err() {
+        return TsfTailProbe::NoText;
+    }
+    let mut shifted = 0i32;
+    if tail_range
+        .ShiftStart(ec, -(requested_utf16 as i32), &mut shifted, std::ptr::null())
+        .is_err()
+    {
+        return TsfTailProbe::NoText;
+    }
+    let has_following = if shifted == 0 {
+        tail_range.Clone().ok().is_some_and(|fwd_range| {
+            let mut fwd = 0i32;
+            fwd_range
+                .ShiftEnd(ec, 1, &mut fwd, std::ptr::null())
+                .is_ok()
+                && fwd > 0
+        })
+    } else {
+        false
+    };
+    match classify_tail_shift(requested_utf16, shifted, has_following) {
+        TailShiftStatus::Full => TsfTailProbe::Full(tail_range),
+        TailShiftStatus::Shorter => TsfTailProbe::Shorter,
+        TailShiftStatus::Empty => TsfTailProbe::NoText,
+    }
+}
+
 /// Verify that the text immediately before `caret` still matches `replace_tail`
 /// and ask `ITfContextView::GetTextExt` for the screen rectangle of `wrong`.
 unsafe fn probe_correction_word_rect(
@@ -1270,87 +1338,63 @@ unsafe fn probe_correction_word_rect(
         let tail_utf16 = tail.encode_utf16().count();
         let wrong_utf16 = wrong.encode_utf16().count();
         if tail_utf16 > 0 && tail_utf16 <= MAX_TAIL_UTF16 {
-            if let Ok(tail_range) = caret.Clone() {
-                let mut shifted = 0i32;
-                if tail_range
-                    .ShiftStart(ec, -(tail_utf16 as i32), &mut shifted, std::ptr::null())
-                    .is_ok()
-                {
-                    let has_following = if shifted == 0 {
-                        tail_range.Clone().ok().is_some_and(|fwd_range| {
-                            let mut fwd = 0i32;
-                            fwd_range
-                                .ShiftEnd(ec, 1, &mut fwd, std::ptr::null())
-                                .is_ok()
-                                && fwd > 0
-                        })
-                    } else {
-                        false
-                    };
-                    match classify_tail_shift(tail_utf16, shifted, has_following) {
-                        TailShiftStatus::Shorter => return CorrectionRangeProbe::Stale,
-                        TailShiftStatus::Empty => {}
-                        TailShiftStatus::Full => {
-                            let mut buf = [0u16; MAX_TAIL_UTF16];
-                            let mut fetched = 0u32;
-                            if tail_range.GetText(ec, 0, &mut buf, &mut fetched).is_ok()
-                                && fetched > 0
-                            {
-                                let Some(len) = clamp_utf16_fetched(fetched, buf.len()) else {
-                                    // Corrupt host count (> buffer length): ignore and leave
-                                    // the plain caret position instead of panicking.
-                                    return CorrectionRangeProbe::Unavailable;
-                                };
-                                let live_tail = String::from_utf16_lossy(&buf[..len]);
-                                if !correction_tail_matches(Some(&live_tail), tail) {
-                                    return CorrectionRangeProbe::Stale;
-                                }
-                                if wrong_utf16 > 0 && wrong_utf16 <= tail_utf16 {
-                                    if let Ok(word_range) = tail_range.Clone() {
-                                        if word_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
-                                            let mut word_shifted = 0i32;
-                                            if word_range
-                                                .ShiftEnd(
-                                                    ec,
-                                                    wrong_utf16 as i32,
-                                                    &mut word_shifted,
-                                                    std::ptr::null(),
+            match shift_tail_before_caret(ec, caret, tail_utf16) {
+                TsfTailProbe::Shorter => return CorrectionRangeProbe::Stale,
+                TsfTailProbe::NoText => {}
+                TsfTailProbe::Full(tail_range) => {
+                    let mut buf = [0u16; MAX_TAIL_UTF16];
+                    let mut fetched = 0u32;
+                    if tail_range.GetText(ec, 0, &mut buf, &mut fetched).is_ok() && fetched > 0 {
+                        let Some(len) = clamp_utf16_fetched(fetched, buf.len()) else {
+                            // Corrupt host count (> buffer length): ignore and leave
+                            // the plain caret position instead of panicking.
+                            return CorrectionRangeProbe::Unavailable;
+                        };
+                        let live_tail = String::from_utf16_lossy(&buf[..len]);
+                        if !correction_tail_matches(Some(&live_tail), tail) {
+                            return CorrectionRangeProbe::Stale;
+                        }
+                        if wrong_utf16 > 0 && wrong_utf16 <= tail_utf16 {
+                            if let Ok(word_range) = tail_range.Clone() {
+                                if word_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                                    let mut word_shifted = 0i32;
+                                    if word_range
+                                        .ShiftEnd(
+                                            ec,
+                                            wrong_utf16 as i32,
+                                            &mut word_shifted,
+                                            std::ptr::null(),
+                                        )
+                                        .is_ok()
+                                        && word_shifted == wrong_utf16 as i32
+                                    {
+                                        let mut rect = RECT::default();
+                                        let mut clipped = BOOL::default();
+                                        if view
+                                            .GetTextExt(
+                                                ec,
+                                                &word_range,
+                                                &mut rect,
+                                                &mut clipped,
+                                            )
+                                            .is_ok()
+                                            && caret_probe_extent_is_usable(&rect, clipped.as_bool())
+                                            && caret_is_inside_owner_monitor(
+                                                owner_hwnd,
+                                                rect.left,
+                                                rect.bottom,
+                                            )
+                                            && caret_pos.map_or(true, |(cx, ctop, _)| {
+                                                word_rect_precedes_caret(
+                                                    rect.left, rect.top, cx, ctop,
                                                 )
-                                                .is_ok()
-                                                && word_shifted == wrong_utf16 as i32
-                                            {
-                                                let mut rect = RECT::default();
-                                                let mut clipped = BOOL::default();
-                                                if view
-                                                    .GetTextExt(
-                                                        ec,
-                                                        &word_range,
-                                                        &mut rect,
-                                                        &mut clipped,
-                                                    )
-                                                    .is_ok()
-                                                    && caret_probe_extent_is_usable(
-                                                        &rect,
-                                                        clipped.as_bool(),
-                                                    )
-                                                    && caret_is_inside_owner_monitor(
-                                                        owner_hwnd,
-                                                        rect.left,
-                                                        rect.bottom,
-                                                    )
-                                                    && caret_pos.map_or(true, |(cx, ctop, _)| {
-                                                        word_rect_precedes_caret(
-                                                            rect.left, rect.top, cx, ctop,
-                                                        )
-                                                    })
-                                                {
-                                                    return CorrectionRangeProbe::WordRect(
-                                                        rect.left,
-                                                        rect.top,
-                                                        rect.bottom,
-                                                    );
-                                                }
-                                            }
+                                            })
+                                        {
+                                            return CorrectionRangeProbe::WordRect(
+                                                rect.left,
+                                                rect.top,
+                                                rect.bottom,
+                                            );
                                         }
                                     }
                                 }
@@ -2242,7 +2286,81 @@ fn window_update_is_current(
         && st.pending_window_update.is_none()
 }
 
+/// Execute a deferred Accessibility-measured rule (b) correction immediately
+/// after the TSF edit lock is released (zero wait between check and SendInput).
+fn execute_pending_accessible_correction(shared_state: &SharedState) -> bool {
+    let Some(pending) = shared_state.borrow_mut().pending_accessible_correction.take() else {
+        return false;
+    };
+    let still_current = {
+        let st = shared_state.borrow();
+        let active_ctx = st
+            .panel_context
+            .as_ref()
+            .or(st.key_context.as_ref())
+            .map(|c| c.as_raw() as usize)
+            .unwrap_or(0);
+        st.input_generation == pending.input_generation && active_ctx == pending.context_raw
+    };
+    if !still_current {
+        clear_stale_correction_session(shared_state);
+        return false;
+    }
+    let owner_hwnd = HWND(pending.shown.owner_hwnd as *mut _);
+    let current_caret = crate::accessible_caret::accessible_caret_rect(owner_hwnd)
+        .filter(|rect| {
+            rect.right >= rect.left
+                && keytao_core::caret_extent_is_usable(
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                )
+                && caret_is_inside_owner_monitor(owner_hwnd, rect.left, rect.bottom)
+        })
+        .map(|rect| {
+            (
+                CaretMeasurementSource::Accessibility,
+                rect.left,
+                rect.top.min(rect.bottom),
+                rect.bottom,
+            )
+        });
+    let (current_ctx, current_gen) = {
+        let st = shared_state.borrow();
+        let active_ctx = st
+            .panel_context
+            .as_ref()
+            .or(st.key_context.as_ref())
+            .map(|c| c.as_raw() as usize)
+            .unwrap_or(0);
+        (active_ctx, st.input_generation)
+    };
+    if allows_no_text_fallback(
+        SurroundingReplaceOutcome::NoHostText,
+        Some(pending.shown),
+        current_ctx,
+        current_gen,
+        current_caret,
+    ) && send_atomic_backspace_and_unicode(pending.delete_chars, &pending.insert_text)
+    {
+        append_key_diagnostic!(
+            "commit path=replace-sendinput-accessible delete_chars={} len={}",
+            pending.delete_chars,
+            pending.insert_text.chars().count()
+        );
+        true
+    } else {
+        append_key_diagnostic!("commit path=replace-sendinput-accessible-aborted");
+        clear_stale_correction_session(shared_state);
+        false
+    }
+}
+
 pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
+    if shared_state.borrow().pending_accessible_correction.is_some() {
+        let _ = execute_pending_accessible_correction(shared_state);
+    }
     let Some(mut update) = shared_state.borrow_mut().pending_window_update.take() else {
         return;
     };
@@ -2251,12 +2369,7 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         return;
     }
     if update.caret.stale_correction {
-        if let Ok(mut st) = shared_state.try_borrow_mut() {
-            if st.ime_state.as_ref().is_some_and(|s| s.prediction) {
-                st.ime_state = None;
-            }
-        }
-        crate::state::hide_candidate_window(shared_state);
+        clear_stale_correction_session(shared_state);
         return;
     }
 
@@ -2351,6 +2464,37 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         }
         return;
     }
+    if !update.reposition_only && window_update_is_current(shared_state, &update, generation) {
+        let live_caret = if let Some((x, y)) = update.caret.position {
+            Some((
+                CaretMeasurementSource::Probe,
+                x,
+                update.caret.line_top.unwrap_or(y),
+                y,
+            ))
+        } else {
+            match caret {
+                Some((pos, CaretSource::System)) => {
+                    Some((CaretMeasurementSource::System, pos.x, pos.top, pos.y))
+                }
+                Some((pos, CaretSource::Accessibility)) => {
+                    Some((CaretMeasurementSource::Accessibility, pos.x, pos.top, pos.y))
+                }
+                _ => None,
+            }
+        };
+        let mut st = shared_state.borrow_mut();
+        if active_correction(&update.ime_state).is_some() && st.last_shown_caret.is_some() {
+            st.shown_correction_anchor = Some(ShownCorrectionAnchor {
+                context_raw: update.context.as_raw() as usize,
+                owner_hwnd: update.caret.owner_hwnd.0 as usize,
+                input_generation: update.input_generation,
+                caret: live_caret,
+            });
+        } else {
+            st.shown_correction_anchor = None;
+        }
+    }
     // If the host just denied our candidate window via BeginUIElement(pbShow=FALSE)
     // during a non-embedded frame, immediately resync the active preedit into a
     // TSF composition (without replaying any already-committed text).
@@ -2430,6 +2574,8 @@ fn apply_ime_state(
     let failed_commit_retry_for_session = Rc::clone(&failed_commit_retry_scheduled);
     let committed_written = Rc::new(Cell::new(false));
     let committed_written_for_session = Rc::clone(&committed_written);
+    let aborted_correction = Rc::new(Cell::new(false));
+    let aborted_correction_for_session = Rc::clone(&aborted_correction);
     let committed_for_retry = ime_state
         .committed
         .as_deref()
@@ -2544,7 +2690,6 @@ fn apply_ime_state(
         let apply_result = (|| -> Result<()> {
             if let Some(committed) = committed {
                 let committed_len = committed.chars().count();
-                let mut commit_text_override: Option<&str> = None;
                 let mut replaced_surrounding = false;
                 if ime_state_clone.delete_before > 0 && composition.is_none() {
                     let (full_utf16, prefix_utf16, delete_chars, insert_text) =
@@ -2559,19 +2704,15 @@ fn apply_ime_state(
                                     ins_suffix,
                                 )
                             }
-                            None => (
-                                ime_state_clone.delete_before,
-                                0,
-                                ime_state_clone.delete_before,
-                                committed,
-                            ),
+                            None => (0, 0, ime_state_clone.delete_before, committed),
                         };
-                    if delete_chars == 0 {
-                        if insert_text.is_empty() {
-                            replaced_surrounding = true;
-                        } else {
-                            commit_text_override = Some(insert_text);
-                        }
+                    let shown_anchor = {
+                        let mut st = state_arc_for_session.borrow_mut();
+                        st.pending_accessible_correction = None;
+                        st.shown_correction_anchor.take()
+                    };
+                    if delete_chars == 0 && insert_text.is_empty() {
+                        replaced_surrounding = true;
                     } else {
                         append_key_diagnostic!(
                             "commit path=replace-surrounding full_utf16={full_utf16} delete_chars={delete_chars} len={}",
@@ -2591,29 +2732,126 @@ fn apply_ime_state(
                                 committed_written_for_session.set(true);
                                 replaced_surrounding = true;
                             }
-                            SurroundingReplaceOutcome::Mismatch => {
+                            SurroundingReplaceOutcome::Aborted => {
                                 append_key_diagnostic!(
-                                    "commit path=replace-surrounding-mismatch"
+                                    "commit path=replace-surrounding-aborted"
                                 );
+                                aborted_correction_for_session.set(true);
                                 replaced_surrounding = true;
                             }
-                            SurroundingReplaceOutcome::Unavailable => {
-                                // Hosts that do not expose surrounding text over TSF
+                            SurroundingReplaceOutcome::NoHostText => {
+                                // Rule (b): hosts that expose no TSF text at all
                                 // (Chromium/Electron, Qt/WeChat, Flutter, terminals)
-                                // receive one atomic Win32 SendInput batch of minimal
-                                // Backspaces followed by Unicode UTF-16 events.
-                                if delete_chars <= 24
-                                    && send_atomic_backspace_and_unicode(delete_chars, insert_text)
-                                {
-                                    append_key_diagnostic!(
-                                        "commit path=replace-sendinput delete_chars={delete_chars} len={}",
-                                        insert_text.chars().count()
-                                    );
-                                    committed_written_for_session.set(true);
+                                // may use one atomic Win32 SendInput batch ONLY when
+                                // the caret is known, measured the same way as when
+                                // the card was shown, unmoved, and in the same
+                                // context and input_generation.
+                                let context_raw = ctx.as_raw() as usize;
+                                if delete_chars <= 24 {
+                                    match shown_anchor.and_then(|anchor| {
+                                        anchor.caret.map(|(source, _, _, _)| (anchor, source))
+                                    }) {
+                                        Some((anchor, CaretMeasurementSource::Probe)) => {
+                                            let live_probe = probe_caret(
+                                                ec,
+                                                ctx,
+                                                None,
+                                                &ImeState::empty(),
+                                                false,
+                                            );
+                                            let current_caret = live_probe.position.map(|(x, y)| {
+                                                (
+                                                    CaretMeasurementSource::Probe,
+                                                    x,
+                                                    live_probe.line_top.unwrap_or(y),
+                                                    y,
+                                                )
+                                            });
+                                            let current_gen =
+                                                state_arc_for_session.borrow().input_generation;
+                                            if allows_no_text_fallback(
+                                                outcome,
+                                                Some(anchor),
+                                                context_raw,
+                                                current_gen,
+                                                current_caret,
+                                            ) && send_atomic_backspace_and_unicode(
+                                                delete_chars,
+                                                insert_text,
+                                            ) {
+                                                append_key_diagnostic!(
+                                                    "commit path=replace-sendinput-probe delete_chars={delete_chars} len={}",
+                                                    insert_text.chars().count()
+                                                );
+                                                committed_written_for_session.set(true);
+                                            } else {
+                                                append_key_diagnostic!(
+                                                    "commit path=replace-sendinput-probe-aborted"
+                                                );
+                                                aborted_correction_for_session.set(true);
+                                            }
+                                        }
+                                        Some((anchor, CaretMeasurementSource::System)) => {
+                                            let current_caret =
+                                                system_caret(HWND(anchor.owner_hwnd as *mut _))
+                                                    .map(|c| {
+                                                        (
+                                                            CaretMeasurementSource::System,
+                                                            c.x,
+                                                            c.top,
+                                                            c.y,
+                                                        )
+                                                    });
+                                            let current_gen =
+                                                state_arc_for_session.borrow().input_generation;
+                                            if allows_no_text_fallback(
+                                                outcome,
+                                                Some(anchor),
+                                                context_raw,
+                                                current_gen,
+                                                current_caret,
+                                            ) && send_atomic_backspace_and_unicode(
+                                                delete_chars,
+                                                insert_text,
+                                            ) {
+                                                append_key_diagnostic!(
+                                                    "commit path=replace-sendinput-system delete_chars={delete_chars} len={}",
+                                                    insert_text.chars().count()
+                                                );
+                                                committed_written_for_session.set(true);
+                                            } else {
+                                                append_key_diagnostic!(
+                                                    "commit path=replace-sendinput-system-aborted"
+                                                );
+                                                aborted_correction_for_session.set(true);
+                                            }
+                                        }
+                                        Some((anchor, CaretMeasurementSource::Accessibility)) => {
+                                            // Accessibility queries cannot run inside a TSF edit lock;
+                                            // execute immediately when RequestEditSession returns.
+                                            state_arc_for_session
+                                                .borrow_mut()
+                                                .pending_accessible_correction =
+                                                Some(PendingAccessibleCorrection {
+                                                    context_raw,
+                                                    shown: anchor,
+                                                    input_generation,
+                                                    delete_chars,
+                                                    insert_text: insert_text.to_owned(),
+                                                });
+                                        }
+                                        None => {
+                                            append_key_diagnostic!(
+                                                "commit path=replace-sendinput-unknown-caret"
+                                            );
+                                            aborted_correction_for_session.set(true);
+                                        }
+                                    }
                                 } else {
                                     append_key_diagnostic!(
                                         "commit path=replace-sendinput-skipped delete_chars={delete_chars}"
                                     );
+                                    aborted_correction_for_session.set(true);
                                 }
                                 // Never fall through and append duplicate text after
                                 // an un-deleted wrong word.
@@ -2623,7 +2861,6 @@ fn apply_ime_state(
                     }
                 }
                 if !replaced_surrounding {
-                    let committed = commit_text_override.unwrap_or(committed);
                     if composition.is_some() {
                         append_key_diagnostic!("commit path=composition len={committed_len}");
                     } else {
@@ -2818,10 +3055,25 @@ fn apply_ime_state(
             }
             return Ok(());
         }
+        let effective_ime_state = if aborted_correction_for_session.get() {
+            let mut cleared = ime_state_clone.clone();
+            cleared.committed = None;
+            cleared.delete_before = 0;
+            cleared.replace_original = None;
+            cleared.candidates.clear();
+            cleared.preedit.clear();
+            cleared.prediction = false;
+            cleared.prediction_loading = false;
+            cleared.cloud_start = None;
+            cleared.switch_hint = None;
+            cleared
+        } else {
+            ime_state_clone.clone()
+        };
         let live_panel_anchor = panel_anchor.filter(|anchor| anchor.composition().is_some());
         let mode_changed = {
             let mut st = state_arc_for_session.borrow_mut();
-            let mode_changed = ime_state_clone.is_english_mode() != st.english_mode;
+            let mode_changed = effective_ime_state.is_english_mode() != st.english_mode;
             let same_panel_context = st
                 .panel_context
                 .as_ref()
@@ -2829,10 +3081,10 @@ fn apply_ime_state(
             // Retain the cached caret for a mode-only hint without a commit,
             // and while continuing a non-embedded composition in the same
             // context (no document edit moved the caret).
-            let mode_only_update = (mode_changed || ime_state_clone.switch_hint.is_some())
-                && !has_visible_panel_state(&ime_state_clone);
+            let mode_only_update = (mode_changed || effective_ime_state.switch_hint.is_some())
+                && !has_visible_panel_state(&effective_ime_state);
             if committed.is_some()
-                || (!has_visible_panel_state(&ime_state_clone) && !mode_only_update)
+                || (!has_visible_panel_state(&effective_ime_state) && !mode_only_update)
                 || (composition.is_none() && !mode_only_update && !same_panel_context)
             {
                 st.last_caret = None;
@@ -2841,23 +3093,30 @@ fn apply_ime_state(
             st.composition_in_flight = None;
             st.composition = composition;
             st.panel_anchor = live_panel_anchor;
-            st.ascii_mode = ime_state_clone.ascii_mode;
-            st.english_mode = ime_state_clone.is_english_mode();
+            st.ascii_mode = effective_ime_state.ascii_mode;
+            st.english_mode = effective_ime_state.is_english_mode();
             st.mode_synced = true;
-            if mode_changed || ime_state_clone.switch_hint.is_some() {
+            if mode_changed || effective_ime_state.switch_hint.is_some() {
                 st.clear_host_ascii_override_fields();
             }
-            st.ime_state = Some(ime_state_clone.clone());
+            if aborted_correction_for_session.get() {
+                st.ime_state = None;
+                st.shown_correction_anchor = None;
+                st.prediction_poll_ticks = 0;
+                st.prediction_context = None;
+            } else {
+                st.ime_state = Some(effective_ime_state.clone());
+            }
             mode_changed
         };
-        let show_mode_hint =
-            (show_mode_hint_on_change && mode_changed) || ime_state_clone.switch_hint.is_some();
+        let show_mode_hint = (show_mode_hint_on_change && mode_changed)
+            || effective_ime_state.switch_hint.is_some();
         {
             let mut st = state_arc_for_session.borrow_mut();
             st.pending_window_update = Some(PendingWindowUpdate {
                 context: ctx.clone(),
                 input_generation,
-                ime_state: ime_state_clone.clone(),
+                ime_state: effective_ime_state,
                 caret,
                 document_mgr,
                 show_mode_hint,
@@ -2890,6 +3149,16 @@ fn apply_ime_state(
         flush_pending_ime_ui(&state_arc);
         return session_result;
     }
+    if state_arc.borrow().pending_accessible_correction.is_some() {
+        if execute_pending_accessible_correction(&state_arc) {
+            committed_written.set(true);
+        } else {
+            aborted_correction.set(true);
+        }
+    }
+    if aborted_correction.get() {
+        clear_stale_correction_session(&state_arc);
+    }
     if let Err(error) = &session_result {
         keytao_core::rt_log!(
             Level::Info,
@@ -2898,7 +3167,8 @@ fn apply_ime_state(
             stage = "request",
             hr = error.code().0,
         );
-        if committed_for_retry.is_some() {
+        if committed_for_retry.is_some() && !aborted_correction.get() && ime_state.delete_before == 0
+        {
             queue_lost_commit_once(
                 context,
                 client_id,
@@ -2926,11 +3196,12 @@ fn apply_ime_state(
         flush_pending_ime_ui(&state_arc);
     } else {
         flush_pending_ime_ui(&state_arc);
-        let should_poll_prediction = committed_for_retry.is_some()
-            || ime_state.prediction_loading
-            || (!ime_state.preedit.is_empty()
-                && !ime_state.prediction
-                && ime_state.cloud_start.is_none());
+        let should_poll_prediction = !aborted_correction.get()
+            && (committed_for_retry.is_some()
+                || ime_state.prediction_loading
+                || (!ime_state.preedit.is_empty()
+                    && !ime_state.prediction
+                    && ime_state.cloud_start.is_none()));
         if should_poll_prediction {
             {
                 let mut st = state_arc.borrow_mut();
@@ -3342,13 +3613,6 @@ pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
 
 const KEYTAO_SYNTHETIC_INPUT_TAG: usize = 0x4B54_4352; // "KTCR"
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SurroundingReplaceOutcome {
-    Replaced,
-    Mismatch,
-    Unavailable,
-}
-
 /// Trims the longest shared Unicode-scalar prefix between `original` and
 /// `committed`, returning `(prefix_utf16_len, delete_suffix, insert_suffix)`.
 fn minimal_inline_replacement<'a>(original: &'a str, committed: &'a str) -> (usize, &'a str, &'a str) {
@@ -3371,6 +3635,13 @@ fn try_replace_surrounding_tsf(
     expected_original: Option<&str>,
     insert_text: &str,
 ) -> SurroundingReplaceOutcome {
+    let Some(expected) = expected_original.filter(|s| !s.is_empty()) else {
+        return SurroundingReplaceOutcome::Aborted;
+    };
+    let expected_wide: Vec<u16> = expected.encode_utf16().collect();
+    if full_utf16 == 0 || expected_wide.len() != full_utf16 {
+        return SurroundingReplaceOutcome::Aborted;
+    }
     let mut selection = [TF_SELECTION::default()];
     let mut fetched = 0u32;
     let outcome = unsafe {
@@ -3379,71 +3650,64 @@ fn try_replace_surrounding_tsf(
             .is_err()
             || fetched == 0
         {
-            SurroundingReplaceOutcome::Unavailable
+            SurroundingReplaceOutcome::NoHostText
         } else if let Some(sel_range) = selection[0].range.as_ref() {
-            // Never overwrite an active user selection.
-            if sel_range.IsEmpty(ec).is_ok_and(|empty| !empty.as_bool()) {
-                SurroundingReplaceOutcome::Mismatch
-            } else if let Ok(range) = sel_range.Clone() {
-                let _ = range.Collapse(ec, TF_ANCHOR_START);
-                let requested = -(full_utf16 as i32);
-                let mut shifted = 0;
-                if range
-                    .ShiftStart(ec, requested, &mut shifted, std::ptr::null())
-                    .is_err()
-                    || shifted != requested
-                {
-                    SurroundingReplaceOutcome::Unavailable
-                } else {
-                    // Verify the text before the caret still matches `expected_original`
-                    // whenever the host allows reading it back.
-                    let mut verified = true;
-                    if let Some(expected) = expected_original {
-                        let expected_wide: Vec<u16> = expected.encode_utf16().collect();
-                        if !expected_wide.is_empty() {
+            // Rule (a): never overwrite a non-collapsed selection; if IsEmpty
+            // fails we cannot prove the caret is collapsed.
+            match sel_range.IsEmpty(ec) {
+                Ok(empty) if empty.as_bool() => {
+                    match shift_tail_before_caret(ec, sel_range, full_utf16) {
+                        TsfTailProbe::Shorter => SurroundingReplaceOutcome::Aborted,
+                        TsfTailProbe::NoText => SurroundingReplaceOutcome::NoHostText,
+                        TsfTailProbe::Full(range) => {
                             let mut actual = vec![0u16; expected_wide.len()];
                             let mut actual_len = 0u32;
-                            if range.GetText(ec, 0, &mut actual, &mut actual_len).is_ok()
-                                && actual_len > 0
-                                && clamp_utf16_fetched(actual_len, actual.len())
-                                    .is_some_and(|len| actual[..len] != expected_wide[..])
+                            let read_ok =
+                                range.GetText(ec, 0, &mut actual, &mut actual_len).is_ok();
+                            if !verify_tsf_read_utf16(read_ok, actual_len, &actual, &expected_wide)
                             {
-                                verified = false;
+                                SurroundingReplaceOutcome::Aborted
+                            } else {
+                                let prefix_ok = if prefix_utf16 > 0 {
+                                    let mut adv = 0;
+                                    range
+                                        .ShiftStart(
+                                            ec,
+                                            prefix_utf16 as i32,
+                                            &mut adv,
+                                            std::ptr::null(),
+                                        )
+                                        .is_ok()
+                                        && adv == prefix_utf16 as i32
+                                } else {
+                                    true
+                                };
+                                if !prefix_ok {
+                                    SurroundingReplaceOutcome::Aborted
+                                } else {
+                                    let wide = to_wide(&normalize_commit_newlines(insert_text));
+                                    if range.SetText(ec, 0, &wide).is_err() {
+                                        // A failed SetText must never fall back to Backspaces.
+                                        SurroundingReplaceOutcome::Aborted
+                                    } else {
+                                        let _ = range.Collapse(ec, TF_ANCHOR_END);
+                                        let mut next = [TF_SELECTION::default()];
+                                        next[0].range = std::mem::ManuallyDrop::new(Some(range));
+                                        next[0].style.ase = TF_AE_END;
+                                        next[0].style.fInterimChar = BOOL::from(false);
+                                        let _ = ctx.SetSelection(ec, &next);
+                                        std::mem::ManuallyDrop::drop(&mut next[0].range);
+                                        SurroundingReplaceOutcome::Replaced
+                                    }
+                                }
                             }
                         }
                     }
-                    if !verified {
-                        SurroundingReplaceOutcome::Mismatch
-                    } else {
-                        if prefix_utf16 > 0 {
-                            let mut adv = 0;
-                            let _ = range.ShiftStart(
-                                ec,
-                                prefix_utf16 as i32,
-                                &mut adv,
-                                std::ptr::null(),
-                            );
-                        }
-                        let wide = to_wide(&normalize_commit_newlines(insert_text));
-                        if range.SetText(ec, 0, &wide).is_err() {
-                            SurroundingReplaceOutcome::Unavailable
-                        } else {
-                            let _ = range.Collapse(ec, TF_ANCHOR_END);
-                            let mut next = [TF_SELECTION::default()];
-                            next[0].range = std::mem::ManuallyDrop::new(Some(range));
-                            next[0].style.ase = TF_AE_END;
-                            next[0].style.fInterimChar = BOOL::from(false);
-                            let _ = ctx.SetSelection(ec, &next);
-                            std::mem::ManuallyDrop::drop(&mut next[0].range);
-                            SurroundingReplaceOutcome::Replaced
-                        }
-                    }
                 }
-            } else {
-                SurroundingReplaceOutcome::Unavailable
+                _ => SurroundingReplaceOutcome::Aborted,
             }
         } else {
-            SurroundingReplaceOutcome::Unavailable
+            SurroundingReplaceOutcome::NoHostText
         }
     };
     unsafe { std::mem::ManuallyDrop::drop(&mut selection[0].range) };
@@ -4277,6 +4541,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 && shortcut_hit.is_none()
                 && is_application_shortcut(vk, mods, composing)
             {
+                invalidate_correction_anchor(&state);
                 return Ok(BOOL::from(false));
             }
             poll_engine_builds(&state);
@@ -4299,6 +4564,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 && ascii_mode
                 && ascii_mode_rejects_key(vk, mods)
             {
+                invalidate_correction_anchor(&state);
                 return Ok(BOOL::from(false));
             }
             if !claimed
@@ -4311,6 +4577,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                     .as_ref()
                     .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some())
             {
+                invalidate_correction_anchor(&state);
                 return Ok(BOOL::from(false));
             }
             let context = pic.ok_or(windows::core::Error::from(E_INVALIDARG))?.clone();
@@ -4397,6 +4664,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 && should_bypass_empty_composition(vk, mods, &before_state)
                 && chord_keysym_for_vk(vk, lparam.0, mods, &before_state).is_none()
             {
+                invalidate_correction_anchor(&state);
                 hide_candidate_window(&state);
                 return Ok(BOOL::from(false));
             }
@@ -4459,6 +4727,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             );
 
             if !should_apply_processed_state(processed, &before_state, &ime_state) {
+                invalidate_correction_anchor(&state);
                 return Ok(BOOL::from(false));
             }
 
