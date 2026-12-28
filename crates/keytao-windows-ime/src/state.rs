@@ -165,6 +165,8 @@ pub struct TsfState {
     pub(crate) deployment_hint: Option<String>,
     pub candidate_win: Option<crate::candidate_win::CandidateWindow>,
     pub mode_hint_win: Option<crate::candidate_win::CandidateWindow>,
+    pub(crate) voice: crate::voice_state::VoiceController,
+    pub(crate) voice_win: Option<crate::voice_win::VoiceWindow>,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -359,6 +361,8 @@ impl TsfState {
             deployment_hint: None,
             candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
             mode_hint_win: Some(crate::candidate_win::CandidateWindow::new_mode_hint()),
+            voice: crate::voice_state::VoiceController::default(),
+            voice_win: None,
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
@@ -464,6 +468,7 @@ impl TsfState {
         self.reload_stamp_signature = bundle.reload_stamp_signature;
         self.reload_stamp_path = bundle.reload_stamp_path;
         self.invalidate_reload_stamp_cache();
+        self.voice.reset_unsupported();
         // A fresh session starts with the default policy, so the sensitive
         // policy of the focused context has to be pushed again.
         self.input_policy_applied = None;
@@ -2296,6 +2301,7 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
     crate::key_event_sink::flush_pending_commit_retry(shared_state);
     crate::key_event_sink::flush_pending_ime_apply(shared_state);
     crate::key_event_sink::flush_pending_window_update(shared_state);
+    crate::voice_win::on_composition_state_changed(shared_state);
     if rearm_pending && !hide_pending {
         rearm_caret_reprobe(shared_state);
     }
@@ -2342,6 +2348,7 @@ pub(crate) fn schedule_layout_reposition(shared_state: &SharedState) {
 }
 
 pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
+    crate::voice_win::cancel_voice(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         st.prediction_poll_ticks = 0;
@@ -2363,6 +2370,7 @@ pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
 
 /// Try synchronous cleanup before the host stops pumping edit sessions.
 pub(crate) fn terminate_input_now(shared_state: &SharedState) {
+    crate::voice_win::cancel_voice(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         (st.panel_anchor.take(), st.client_id)

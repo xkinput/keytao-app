@@ -44,6 +44,9 @@ mod registration;
 mod solo_shift;
 mod state;
 mod text_service;
+mod voice_bar_paint;
+mod voice_state;
+mod voice_win;
 
 #[doc(hidden)]
 pub use panel::{clear_font_cache, load_font};

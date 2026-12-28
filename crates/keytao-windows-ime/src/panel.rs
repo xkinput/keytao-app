@@ -833,6 +833,7 @@ pub struct PanelRenderer {
     color_emoji: RefCell<ColorEmojiBackend>,
     shadow_cache: RefCell<Option<(ShadowCacheKey, Pixmap, u32)>>,
     card_shadow_cache: RefCell<Option<(ShadowCacheKey, Pixmap, u32)>>,
+    voice_background: RefCell<crate::voice_bar_paint::VoiceBarBackground>,
 }
 
 pub struct RenderedPanel {
@@ -875,8 +876,60 @@ impl PanelRenderer {
             color_emoji: RefCell::new(ColorEmojiBackend::Uninitialized),
             shadow_cache: RefCell::new(None),
             card_shadow_cache: RefCell::new(None),
+            voice_background: RefCell::default(),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_voice_bar(
+        &self,
+        theme: &ResolvedImeTheme,
+        scale: f32,
+        phase: keytao_theme::voice_bar::VoiceBarPhase,
+        text: &str,
+        level: f32,
+        time: std::time::Duration,
+        reduce_motion: bool,
+    ) -> Option<crate::voice_bar_paint::RenderedVoiceBar> {
+        let mut bg = self.voice_background.borrow_mut();
+        crate::voice_bar_paint::render_voice_bar(
+            self,
+            &mut bg,
+            theme,
+            scale,
+            phase,
+            text,
+            level,
+            time,
+            reduce_motion,
+        )
+    }
+}
+
+impl crate::voice_bar_paint::VoiceTextPainter for PanelRenderer {
+    fn text_width(&self, text: &str, size: f32, weight: FontWeight) -> f32 {
+        PanelRenderer::text_width(self, text, size, weight)
+    }
+
+    fn text_bounds(&self, text: &str, size: f32, weight: FontWeight) -> (f32, f32, f32, f32) {
+        PanelRenderer::text_bounds(self, text, size, weight)
+    }
+
+    fn draw_text(
+        &self,
+        pm: &mut Pixmap,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        color_bgra: [u8; 4],
+        size: f32,
+        weight: FontWeight,
+    ) {
+        PanelRenderer::draw_text(self, pm, text, x, baseline, color_bgra, size, weight);
+    }
+}
+
+impl PanelRenderer {
 
     pub(crate) fn matches_font(&self, family: Option<&str>, file: Option<&str>, index: u32) -> bool {
         self.fonts.key == FontCacheKey::new(family, file, index)

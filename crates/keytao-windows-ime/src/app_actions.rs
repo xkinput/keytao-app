@@ -24,6 +24,8 @@ pub(crate) enum AppAction {
     AiAssistant,
     AiLiveTranslate,
     AiLivePolish,
+    VoiceModelDownload,
+    MicrophoneSettings,
 }
 
 impl From<keytao_core::ai_shortcuts::AiShortcutAction> for AppAction {
@@ -37,7 +39,7 @@ impl From<keytao_core::ai_shortcuts::AiShortcutAction> for AppAction {
 }
 
 impl AppAction {
-    fn uri(self) -> &'static str {
+    pub(crate) fn uri(self) -> &'static str {
         match self {
             Self::OpenApp => "keytao://ime/open",
             Self::Redeploy => "keytao://ime/redeploy",
@@ -45,6 +47,8 @@ impl AppAction {
             Self::AiAssistant => "keytao://ime/ai-assistant",
             Self::AiLiveTranslate => "keytao://ime/ai-assistant?mode=translate&live=1",
             Self::AiLivePolish => "keytao://ime/ai-assistant?mode=polish&live=1",
+            Self::VoiceModelDownload => "keytao://ime/voice",
+            Self::MicrophoneSettings => "ms-settings:privacy-microphone",
         }
     }
 }
@@ -174,5 +178,14 @@ mod tests {
         assert!(!worker.is_finished());
         finish_tx.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn voice_action_uris_match_contract() {
+        assert_eq!(AppAction::VoiceModelDownload.uri(), "keytao://ime/voice");
+        assert_eq!(
+            AppAction::MicrophoneSettings.uri(),
+            "ms-settings:privacy-microphone"
+        );
     }
 }

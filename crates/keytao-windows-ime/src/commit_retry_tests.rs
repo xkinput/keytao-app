@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 use windows::{
-    core::{implement, IUnknown, Result, GUID, HRESULT, PCWSTR, PWSTR},
+    core::{implement, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR, PWSTR},
     Win32::{
         Foundation::{BOOL, E_FAIL, E_NOTIMPL, S_OK},
         System::Com::IDataObject,
@@ -969,4 +969,70 @@ fn five_refused_ends_release_apply_and_clean_up_raw_preedit_on_next_write_sessio
     assert_eq!(host.active_compositions.get(), 0);
     assert_eq!(&*host.writes.borrow(), &["y", "", "字"]);
     assert_eq!(&*host.text.borrow(), "字");
+}
+
+#[test]
+fn voice_commit_uses_async_session_and_acks_only_after_write() {
+    let (host, context, state) = fixture();
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, Some(context.as_raw() as usize), None, false);
+        let _ = st.voice.on_rpc_result(
+            crate::voice_state::VoiceRpcResult::View(keytao_ime_ipc::VoiceView {
+                epoch: 2,
+                dictation: 7,
+                phase: keytao_ime_ipc::VoicePhase::Hidden,
+                text: String::new(),
+                level: 0.0,
+                finished: Some("语音提交".into()),
+            }),
+            false,
+            std::time::Instant::now(),
+        );
+    }
+
+    // Host refuses async edit session first -> text is NOT written and NOT acked.
+    host.fail_async_request.set(true);
+    super::commit_voice_text(&state, 7, "语音提交".into(), false);
+    assert_eq!(&*host.text.borrow(), "");
+    assert_eq!(state.borrow().voice.pending_ack(), 0);
+    assert!(!state.borrow().voice.is_written(7));
+
+    // Host accepts async edit session -> queued, NOT acked until DoEditSession writes it.
+    host.fail_async_request.set(false);
+    super::commit_voice_text(&state, 7, "语音提交".into(), false);
+    assert_eq!(host.queued.borrow().len(), 1);
+    assert_eq!(
+        *host.session_flags.borrow().last().unwrap(),
+        TF_ES_ASYNC | TF_ES_READWRITE
+    );
+    assert_eq!(state.borrow().voice.pending_ack(), 0);
+
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "语音提交");
+    assert_eq!(state.borrow().voice.pending_ack(), 7);
+    assert!(state.borrow().voice.is_written(7));
+}
+
+#[test]
+fn voice_commit_drops_when_focus_changes_before_async_session_runs() {
+    let (host, context, state) = fixture();
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+    }
+
+    super::commit_voice_text(&state, 9, "旧焦点文本".into(), false);
+    assert_eq!(host.queued.borrow().len(), 1);
+
+    // Focus changes before the queued edit session executes.
+    reset_input_for_focus_change(&state);
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "");
+    assert!(!state.borrow().voice.is_written(9));
 }

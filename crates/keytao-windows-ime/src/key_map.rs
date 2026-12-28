@@ -629,6 +629,73 @@ pub fn ai_shortcut_binding_with_alt_state(
     None
 }
 
+/// Match an active desktop voice shortcut from the cached `ImeState` snapshot on
+/// the TSF key callbacks, filtering out AltGr and system-reserved chords.
+pub fn voice_shortcut_key(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    state: &keytao_core::ImeState,
+) -> Option<(u32, u32)> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_RMENU};
+
+    let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
+    let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
+    voice_shortcut_key_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+}
+
+pub fn voice_shortcut_key_with_alt_state(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    lmenu_down: bool,
+    rmenu_down: bool,
+    state: &keytao_core::ImeState,
+) -> Option<(u32, u32)> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    let shortcut = state.voice_shortcut?;
+    if key_policy::is_system_reserved_modifier(mods)
+        || is_shift_vk(vk)
+        || is_caps_lock_vk(vk)
+        || is_altgr_chord(mods, lmenu_down, rmenu_down)
+    {
+        return None;
+    }
+    let key = VIRTUAL_KEY(vk);
+    let control = mods & RIME_MOD_CONTROL != 0;
+    let alt = mods & RIME_MOD_ALT != 0;
+    let chord = mods & !RIME_MOD_LOCK;
+    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
+        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
+        || (chord == (RIME_MOD_CONTROL | RIME_MOD_ALT) && key == VK_DELETE)
+        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
+    {
+        return None;
+    }
+
+    let keysym = if is_letter_vk(key) {
+        b'a' as u32 + u32::from(key.0 - VK_A.0)
+    } else if is_printable_vk(key) && (control || alt) {
+        match translated_printable_keysym(vk, lparam, true) {
+            PrintableTranslation::Character(keysym) => keysym,
+            PrintableTranslation::DeadKey => return None,
+            PrintableTranslation::Unavailable => fallback_printable_keysym(key, mods)?,
+        }
+    } else {
+        vk_to_keysym(vk, lparam, mods)?
+    };
+    let unshifted = (!is_letter_vk(key) && mods & (RIME_MOD_SHIFT | RIME_MOD_LOCK) != 0)
+        .then(|| fallback_printable_keysym(key, 0))
+        .flatten();
+    for symbol in [Some(keysym), unshifted].into_iter().flatten() {
+        if shortcut.matches_ai_key(symbol, mods) {
+            return Some((shortcut.key, shortcut.modifiers));
+        }
+    }
+    None
+}
+
 /// Only shortcuts declared by the active Rime schema override
 /// the ordinary host shortcut rule. Use the cached snapshot on the TSF test path.
 pub fn schema_shortcut_key(
@@ -1190,6 +1257,36 @@ mod tests {
                 false,
                 &state
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn voice_shortcut_rejects_altgr_and_matches_default_ctrl_alt_r() {
+        use keytao_core::ai_shortcuts::{AiShortcutPlatform, AiShortcuts};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_R};
+
+        let mut state = ImeState::empty();
+        AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut state, &[]);
+        let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
+
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state(VK_R.0, 0, ctrl_alt, false, true, &state),
+            None
+        );
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state(
+                VK_R.0,
+                0,
+                ctrl_alt | RIME_MOD_LOCK,
+                true,
+                false,
+                &state
+            ),
+            Some((u32::from(b'r'), ctrl_alt))
+        );
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state(VK_B.0, 0, ctrl_alt, true, false, &state),
             None
         );
     }

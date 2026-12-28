@@ -142,7 +142,10 @@ impl PipeState {
 
 fn request_timeout(request: &Request) -> Duration {
     match request {
-        Request::Generation => REQUEST_TIMEOUT,
+        Request::Generation
+        | Request::VoiceToggle
+        | Request::VoiceCancel
+        | Request::VoicePoll { .. } => REQUEST_TIMEOUT,
         _ => KEY_TIMEOUT,
     }
 }
@@ -1048,6 +1051,98 @@ fn log_disconnect(error: &str) {
         "pipe_disconnected",
         msg = error
     );
+}
+
+/// Dedicated lazy pipe connection used by the voice worker thread so voice
+/// polls never contend with the key-processing pipe mutex or block the STA.
+pub(crate) struct VoicePipeClient {
+    connection: Option<Connection>,
+    server_pid: u64,
+    reaper: Option<Sender<ReaperMessage>>,
+}
+
+impl VoicePipeClient {
+    pub(crate) fn new() -> Self {
+        Self {
+            connection: None,
+            server_pid: 0,
+            reaper: None,
+        }
+    }
+
+    pub(crate) fn server_pid(&self) -> u64 {
+        self.server_pid
+    }
+
+    pub(crate) fn close(&mut self) {
+        if let Some(conn) = self.connection.take() {
+            unsafe {
+                let _ = CancelIoEx(conn.pipe.0, None);
+            }
+        }
+    }
+
+    fn ensure_reaper(&mut self) -> Result<Sender<ReaperMessage>, ()> {
+        if let Some(reaper) = &self.reaper {
+            return Ok(reaper.clone());
+        }
+        let shared = Arc::new(Shared::default());
+        let reaper = start_reaper(Arc::downgrade(&shared)).map_err(|_| ())?;
+        self.reaper = Some(reaper.clone());
+        Ok(reaper)
+    }
+
+    fn ensure_connection(&mut self, deadline: Instant) -> Result<&mut Connection, crate::voice_state::VoiceRpcResult> {
+        if self.connection.is_none() {
+            let reaper = self
+                .ensure_reaper()
+                .map_err(|()| crate::voice_state::VoiceRpcResult::TransientError)?;
+            match Connection::open_with_protocol(reaper, PROTOCOL_VERSION, deadline) {
+                Ok(conn) => {
+                    let mut pid = 0u32;
+                    let _ = unsafe { GetNamedPipeServerProcessId(conn.pipe.0, &mut pid) };
+                    self.server_pid = u64::from(pid);
+                    self.connection = Some(conn);
+                }
+                Err(OpenError::HelloRejected(_)) => {
+                    // Older server that does not speak PROTOCOL_VERSION (no voice support).
+                    return Err(crate::voice_state::VoiceRpcResult::Unsupported);
+                }
+                Err(OpenError::Other(_)) => {
+                    return Err(crate::voice_state::VoiceRpcResult::TransientError);
+                }
+            }
+        }
+        Ok(self.connection.as_mut().unwrap())
+    }
+
+    pub(crate) fn send(&mut self, request: Request) -> crate::voice_state::VoiceRpcResult {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let conn = match self.ensure_connection(deadline) {
+            Ok(conn) => conn,
+            Err(result) => return result,
+        };
+        match conn.request(request, deadline) {
+            Ok(Response::Voice(view)) => crate::voice_state::VoiceRpcResult::View(view),
+            Ok(Response::Err(EngineError::Unsupported)) => {
+                self.close();
+                crate::voice_state::VoiceRpcResult::Unsupported
+            }
+            Ok(Response::Err(EngineError::Busy | EngineError::NotReady)) => {
+                crate::voice_state::VoiceRpcResult::TransientError
+            }
+            Ok(_) | Err(_) => {
+                self.close();
+                crate::voice_state::VoiceRpcResult::TransientError
+            }
+        }
+    }
+}
+
+impl Drop for VoicePipeClient {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 #[cfg(test)]
