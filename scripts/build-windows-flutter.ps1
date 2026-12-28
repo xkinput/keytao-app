@@ -35,6 +35,7 @@ $setupHelperArm64 = Join-Path $repoRoot "target\keytao-windows-tools\keytao-setu
 if ($DryRun) {
     Write-Host "$productName ($identifier): $version ($numericVersion); perMachine; HKLM uninstall key: $productName"
     Write-Host "IME: x86 -> x64 -> arm64 -> arm64x (scripts/build-windows-ime.ps1 + build-windows-arm64x.ps1)"
+    Write-Host "Voice helper: keytao-voice.exe for x64 + arm64 (static CRT, built via cargo without cmake)"
     Write-Host "Setup helper: x64 + arm64 (static CRT, built with each IME runtime)"
     Write-Host "flutter build windows --release --build-name $version --build-number 0"
     Write-Host "Bundle: $bundleDir"

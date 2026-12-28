@@ -1,5 +1,10 @@
 #![cfg(not(target_os = "android"))]
 
+#[cfg(target_os = "macos")]
+mod voice;
+#[cfg(target_os = "macos")]
+pub use voice::*;
+
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -3283,7 +3288,7 @@ light:
     #[test]
     fn macos_ai_shortcuts_json_reflects_defaults_custom_disabled_and_conflicts() {
         use keytao_core::ai_shortcuts::{
-            AiShortcut, AiShortcutAction, AiShortcutPlatform, write_ai_shortcut,
+            AiShortcut, AiShortcutAction, AiShortcutPlatform, write_ai_shortcut, write_voice_hotkey,
         };
         use keytao_core::switcher_model::{SwitcherHotkey, write_switcher_hotkey};
 
@@ -3308,12 +3313,21 @@ light:
         assert_eq!(defaults["assistant"]["isDefault"], true);
         assert_eq!(defaults["liveTranslate"]["display"], "⌃⌥T");
         assert_eq!(defaults["livePolish"]["display"], "⌃⌥P");
+        assert_eq!(defaults["voice"]["display"], "⌃⌥R");
+        assert_eq!(defaults["voice"]["isDefault"], true);
+        assert_eq!(defaults["voice"]["spec"], "Control+Alt+r");
+        assert_eq!(defaults["voice"]["key"], u32::from(b'r'));
+        assert_eq!(
+            defaults["voice"]["modifiers"],
+            keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT
+        );
 
         write_ai_shortcut(
             &dir,
             AiShortcutPlatform::MacOs,
             AiShortcutAction::Assistant,
             &AiShortcut::parse("F8").unwrap(),
+            true,
         )
         .unwrap();
         write_ai_shortcut(
@@ -3321,6 +3335,14 @@ light:
             AiShortcutPlatform::MacOs,
             AiShortcutAction::LivePolish,
             &AiShortcut::Disabled,
+            true,
+        )
+        .unwrap();
+        write_voice_hotkey(
+            &dir,
+            AiShortcutPlatform::MacOs,
+            &AiShortcut::parse("F9").unwrap(),
+            true,
         )
         .unwrap();
         write_switcher_hotkey(&dir, &SwitcherHotkey::parse("Control+Alt+t").unwrap()).unwrap();
@@ -3332,6 +3354,14 @@ light:
         assert_eq!(updated["assistant"]["modifiers"], 0);
         assert!(updated["liveTranslate"].is_null());
         assert!(updated["livePolish"].is_null());
+        assert_eq!(updated["voice"]["display"], "F9");
+        assert_eq!(updated["voice"]["isDefault"], false);
+        assert_eq!(updated["voice"]["key"], 0xffc6);
+        assert_eq!(updated["voice"]["modifiers"], 0);
+
+        write_voice_hotkey(&dir, AiShortcutPlatform::MacOs, &AiShortcut::Disabled, true).unwrap();
+        let disabled_voice = read_json();
+        assert!(disabled_voice["voice"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

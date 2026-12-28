@@ -19,7 +19,7 @@ private let chordModifiers: NSEvent.ModifierFlags = [.command, .control, .option
 
 /// KeyTao's IMKInputController subclass.
 /// macOS creates one controller per client context and routes key events here.
-final class KeyTaoInputController: IMKInputController {
+final class KeyTaoInputController: IMKInputController, VoiceTextClientController {
 
     private static let syntheticCorrectionEventTag: Int64 = 0x4B544352 // "KTCR"
     private static var backspaceReplacementHostCache: [String: Bool] = [:]
@@ -100,7 +100,9 @@ final class KeyTaoInputController: IMKInputController {
     static var canTerminateForRelaunch: Bool { keyHandlingDepth == 0 }
 
     static func prepareForShutdown() {
+        guard !shuttingDown else { return }
         shuttingDown = true
+        VoiceDictationCoordinator.shared.cancelForShutdown()
         for controller in controllers.allObjects {
             if controller.hasComposition || controller.hasMarkedText {
                 controller.endComposition(commit: true, client: controller.client())
@@ -190,6 +192,11 @@ final class KeyTaoInputController: IMKInputController {
         Self.focusedController = self
         activeClient = client
         isActive = true
+        VoiceDictationCoordinator.shared.notifyFocusOrClientChanged(
+            controller: self,
+            client: client,
+            isActive: true
+        )
         lastModifierFlags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
         modifierTap.clear()
         KeyTaoRuntime.shared.checkForReload()
@@ -206,6 +213,7 @@ final class KeyTaoInputController: IMKInputController {
         let generation = invalidateInputContext()
         clearPendingChordReleases()
         isActive = false
+        VoiceDictationCoordinator.shared.cancelForDeactivate(controller: self)
         if Self.focusedController === self { Self.focusedController = nil }
         if Self.aiLiveController === self {
             Self.aiLiveBar?.dismiss()
@@ -234,12 +242,16 @@ final class KeyTaoInputController: IMKInputController {
                   }),
                   KeyTaoExecutableUpdateGuard.shared.hasChanged else { return }
             NSLog("KeyTao: executable replaced; exiting for relaunch")
+            Self.prepareForShutdown()
             NSApp.terminate(nil)
         }
     }
 
     /// The system asks for every visible piece of input method UI to go away.
     override func hidePalettes() {
+        if !isActive {
+            VoiceDictationCoordinator.shared.cancelForDeactivate(controller: self)
+        }
         resetDeploymentInput()
         hideCandidates()
         hideModeIndicator()
@@ -283,6 +295,9 @@ final class KeyTaoInputController: IMKInputController {
             return handleFlagsChanged(event, client: sender as? IMKTextInput)
         }
         if event.type == .keyUp {
+            if VoiceDictationCoordinator.shared.handleKeyUp(event) {
+                return true
+            }
             guard chordComposer else { return false }
             let pressedKeyval = chordReleases.takeRelease(keyCode: event.keyCode)
             let keyval = pressedKeyval ?? rimeKeyValue(from: event)
@@ -300,6 +315,14 @@ final class KeyTaoInputController: IMKInputController {
         }
         guard event.type == .keyDown else { return false }
         pendingCorrectionToken &+= 1
+        if VoiceDictationCoordinator.shared.handleKeyDown(
+            event,
+            controller: self,
+            client: sender as? IMKTextInput
+        ) {
+            modifierTap.clear()
+            return true
+        }
         if AiAssistantPanel.isToggle(event) {
             if !IsSecureEventInputEnabled(), let client = sender as? IMKTextInput {
                 modifierTap.clear()
@@ -497,12 +520,14 @@ final class KeyTaoInputController: IMKInputController {
         guard shouldEndComposition else {
             hideCandidates()
             hideModeIndicator()
+            VoiceDictationCoordinator.shared.notifyCompositionChanged(controller: self)
             return
         }
         endComposition(commit: true, client: (sender as? IMKTextInput) ?? activeClient)
         guard inputContextGeneration.isCurrent(generation) else { return }
         hideCandidates()
         hideModeIndicator()
+        VoiceDictationCoordinator.shared.notifyCompositionChanged(controller: self)
     }
 
     override func cancelComposition() {
@@ -512,6 +537,7 @@ final class KeyTaoInputController: IMKInputController {
         guard inputContextGeneration.isCurrent(generation) else { return }
         hideCandidates()
         hideModeIndicator()
+        VoiceDictationCoordinator.shared.notifyCompositionChanged(controller: self)
     }
 
     /// Ends the composition session in both directions: librime forgets it and
@@ -577,7 +603,9 @@ final class KeyTaoInputController: IMKInputController {
                 guard inputContextGeneration.perform(generation, {
                     defer { invalidatePanelQueries() }
                     measureKeyStage(\.clientIPC) {
-                        client?.insertText(state.committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+                        _ = withObjCExceptionCatch {
+                            client?.insertText(state.committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+                        }
                     }
                 }) else { return }
             }
@@ -629,6 +657,7 @@ final class KeyTaoInputController: IMKInputController {
                 theme: theme
             )
         }
+        VoiceDictationCoordinator.shared.notifyCompositionChanged(controller: self)
     }
 
     private func clearMarkedText(client: IMKTextInput?, preserveCursorRect: Bool = false) {
@@ -740,7 +769,9 @@ final class KeyTaoInputController: IMKInputController {
         invalidatePanelQueries()
         defer { invalidatePanelQueries() }
         measureKeyStage(\.clientIPC) {
-            client.setMarkedText(text, selectionRange: selectionRange, replacementRange: replacementRange)
+            _ = withObjCExceptionCatch {
+                client.setMarkedText(text, selectionRange: selectionRange, replacementRange: replacementRange)
+            }
         }
     }
 
@@ -1233,7 +1264,11 @@ final class KeyTaoInputController: IMKInputController {
         let queries = panelQueries(for: client)
         if let level = queries?.level { return level }
         let revision = panelQueryRevision
-        let clientLevel = Int(client.windowLevel())
+        var rawLevel: CGWindowLevel = 0
+        guard withObjCExceptionCatch({ rawLevel = client.windowLevel() }) else {
+            return .popUpMenu
+        }
+        let clientLevel = Int(rawLevel)
         guard panelQueryRevision == revision else { return nil }
         let level = clientLevel > 0
             ? NSWindow.Level(rawValue: max(clientLevel + 1, NSWindow.Level.popUpMenu.rawValue))
@@ -1296,8 +1331,9 @@ final class KeyTaoInputController: IMKInputController {
         // This IMKit API uses an inline-relative index. Without our own marked
         // text, zero requests the current selection, not document character 0.
         let inlineCursor = hasMarkedText ? lastPreeditCursor : 0
-        _ = client.attributes(forCharacterIndex: inlineCursor, lineHeightRectangle: &lineRect)
-        if let normalizedLineRect = normalizeTextInputRect(lineRect) {
+        if withObjCExceptionCatch({
+            _ = client.attributes(forCharacterIndex: inlineCursor, lineHeightRectangle: &lineRect)
+        }), let normalizedLineRect = normalizeTextInputRect(lineRect) {
             return normalizedLineRect
         }
 
@@ -1308,7 +1344,12 @@ final class KeyTaoInputController: IMKInputController {
         var triedRanges: Set<NSRange> = []
         for query in cursorRectQueries(for: client) where triedRanges.insert(query.range).inserted {
             var actualRange = NSRange(location: NSNotFound, length: 0)
-            let rect = client.firstRect(forCharacterRange: query.range, actualRange: &actualRange)
+            var rect = NSRect.zero
+            guard withObjCExceptionCatch({
+                rect = client.firstRect(forCharacterRange: query.range, actualRange: &actualRange)
+            }) else {
+                continue
+            }
             if let normalizedRect = normalizeTextInputRect(rect) {
                 return normalizedRect
             }
@@ -1328,8 +1369,9 @@ final class KeyTaoInputController: IMKInputController {
         var queries: [(source: String, range: NSRange)] = []
 
         if hasMarkedText {
-            let markedRange = client.markedRange()
-            if markedRange.location != NSNotFound {
+            var markedRange = NSRange(location: NSNotFound, length: 0)
+            if withObjCExceptionCatch({ markedRange = client.markedRange() }),
+               markedRange.location != NSNotFound {
                 let cursor = min(lastPreeditCursor, max(markedRange.length, 0))
                 queries.append((
                     source: "markedRange",
@@ -1338,8 +1380,9 @@ final class KeyTaoInputController: IMKInputController {
             }
         }
 
-        let selectedRange = client.selectedRange()
-        if selectedRange.location != NSNotFound {
+        var selectedRange = NSRange(location: NSNotFound, length: 0)
+        if withObjCExceptionCatch({ selectedRange = client.selectedRange() }),
+           selectedRange.location != NSNotFound {
             queries.append((
                 source: "selectedRange",
                 range: NSRange(location: selectedRange.location, length: 0)
@@ -1417,6 +1460,11 @@ final class KeyTaoInputController: IMKInputController {
         guard activeClient !== client else { return false }
         let previousClient = activeClient
         activeClient = client
+        VoiceDictationCoordinator.shared.notifyFocusOrClientChanged(
+            controller: self,
+            client: client,
+            isActive: isActive
+        )
         keytao_clear_prediction_context()
         if normalCandidateModel?.isPrediction == true
             || normalCandidateModel?.isPredictionLoading == true
@@ -1480,6 +1528,93 @@ final class KeyTaoInputController: IMKInputController {
             showModeIndicator(state.modeHint, client: client, theme: theme)
         }
         return handled
+    }
+
+    // MARK: Voice dictation bridge
+
+    private func liveVoiceClient() -> IMKTextInput? {
+        var live: IMKTextInput?
+        _ = withObjCExceptionCatch {
+            live = self.client()
+        }
+        return live
+    }
+
+    func prepareForVoiceDictation(client: AnyObject) -> Bool {
+        guard let imkClient = client as? IMKTextInput else { return false }
+        guard !IsSecureEventInputEnabled() else { return false }
+        if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+            let commitTarget = liveVoiceClient().flatMap {
+                sameVoiceClient(imkClient, $0) ? $0 : nil
+            } ?? imkClient
+            _ = withObjCExceptionCatch {
+                self.commitComposition(commitTarget)
+            }
+        }
+        guard isActive, !hasMarkedText, let live = liveVoiceClient() else { return false }
+        return sameVoiceClient(imkClient, live)
+    }
+
+    func commitCompositionForVoice(client: AnyObject) {
+        guard let expectedClient = client as? IMKTextInput else { return }
+        let commitTarget = liveVoiceClient().flatMap {
+            sameVoiceClient(expectedClient, $0) ? $0 : nil
+        } ?? expectedClient
+        if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+            _ = withObjCExceptionCatch {
+                self.commitComposition(commitTarget)
+            }
+        }
+    }
+
+    func insertVoiceText(
+        _ text: String,
+        into client: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> Bool {
+        guard !text.isEmpty,
+              !IsSecureEventInputEnabled(),
+              isActive,
+              !hasComposition,
+              !hasMarkedText,
+              let liveClient = liveVoiceClient(),
+              sameVoiceClient(client, liveClient, aIdentifier: expectedClientID) else {
+            return false
+        }
+        invalidatePanelQueries()
+        keytao_clear_prediction_context()
+        // Rule 2: `IMKTextInput.insertText` has no refusal return value; once called
+        // after pre-write checks pass, the text counts as written even if the host
+        // synchronously invalidates context, re-enters `commitComposition`, or raises
+        // an Objective-C `NSException`. Always write into the live client now.
+        _ = withObjCExceptionCatch {
+            liveClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        return true
+    }
+
+    func voiceContextSnapshot(
+        expectedClient: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> VoiceContextSnapshot {
+        let currentClient = liveVoiceClient()
+        let hostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let matchedClient = sameVoiceClient(
+            expectedClient,
+            currentClient,
+            aIdentifier: expectedClientID
+        ) ? currentClient : nil
+        let level = matchedClient.flatMap { panelLevel(for: $0) } ?? .popUpMenu
+        let caret = matchedClient.flatMap { cursorRect(for: $0) }
+        return VoiceContextSnapshot(
+            client: currentClient,
+            hostPID: hostPID,
+            isActive: isActive,
+            hasComposition: hasComposition,
+            hasMarkedText: hasMarkedText,
+            windowLevel: level,
+            cursorRect: caret
+        )
     }
 
     // MARK: Input menu

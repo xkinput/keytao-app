@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' show SpeechModelStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/features/settings/phone_pages.dart'
     show SettingsSubPage;
 import 'package:keytao/src/ui/features/settings/tools_page.dart';
@@ -11,134 +13,9 @@ import 'package:keytao/src/ui/features/settings/voice_section.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'view_fixture.dart';
+import 'controller_parity_test.dart' show FakeAndroid, FakeCore;
 
-class _FakeVoiceController extends ViewController {
-  _FakeVoiceController() : super(BridgePlatform.android);
-
-  final selectedEngines = <String?>[];
-  int downloadCalls = 0;
-  int cancelCalls = 0;
-  int deleteCalls = 0;
-  Completer<bool>? pendingDownload;
-  bool downloadSucceeds = true;
-  BigInt manifestSize = BigInt.from(312000000);
-
-  @override
-  Future<bool> setVoiceEngine(String? component) async {
-    selectedEngines.add(component);
-    final installed =
-        speechModel?.installed == true || voiceInput?['senseVoiceInstalled'] == true;
-    final usesSenseVoice = component == senseVoiceEngineId;
-    final current = Map<String, dynamic>.from(voiceInput ?? const {});
-    final engines = current['engines'] as List? ?? const [];
-    final permissionGranted = current['permissionGranted'] == true;
-    final systemAvailable = engines.isNotEmpty;
-    voiceInput = {
-      ...current,
-      'preferredEngineComponent': component,
-      'usesSenseVoice': usesSenseVoice,
-      'senseVoiceInstalled': installed,
-      'usesSystemDefault': component == null && systemAvailable,
-      'engineInstalled': systemAvailable || installed,
-      'engineSelected': usesSenseVoice ? installed : systemAvailable,
-      'selectedEngineName': usesSenseVoice
-          ? senseVoiceEngineName
-          : component == null
-          ? null
-          : engines
-                .cast<Map>()
-                .where((e) => e['component'] == component)
-                .map((e) => e['label'] as String?)
-                .firstOrNull,
-      'hasModelSettings': !usesSenseVoice && systemAvailable,
-      'ready': permissionGranted && (usesSenseVoice ? installed : systemAvailable),
-    };
-    notifyListeners();
-    return true;
-  }
-
-  @override
-  Future<bool> downloadSpeechModel({bool selectWhenDone = false}) async {
-    downloadCalls++;
-    speechModelBusy = true;
-    speechModel = SpeechModelStatusDto(
-      id: 'sensevoice-small',
-      kind: 'downloading',
-      installed: speechModel?.installed ?? false,
-      done: BigInt.from(120000000),
-      total: manifestSize,
-      availableSize: manifestSize,
-      installedSize: speechModel?.installedSize,
-    );
-    notifyListeners();
-
-    final ok = pendingDownload != null
-        ? await pendingDownload!.future
-        : downloadSucceeds;
-    speechModelBusy = false;
-    if (ok) {
-      speechModel = SpeechModelStatusDto(
-        id: 'sensevoice-small',
-        kind: 'ready',
-        installed: true,
-        done: BigInt.zero,
-        total: BigInt.zero,
-        version: '2026-06-21-test',
-        size: manifestSize,
-        installedVersion: '2026-06-21-test',
-        installedSize: manifestSize,
-        availableVersion: '2026-06-21-test',
-        availableSize: manifestSize,
-      );
-      if (selectWhenDone) {
-        await setVoiceEngine(senseVoiceEngineId);
-      } else {
-        voiceInput = {...?voiceInput, 'senseVoiceInstalled': true};
-        notifyListeners();
-      }
-    } else {
-      speechModel = SpeechModelStatusDto(
-        id: 'sensevoice-small',
-        kind: 'none',
-        installed: false,
-        done: BigInt.zero,
-        total: BigInt.zero,
-        availableSize: manifestSize,
-      );
-      notifyListeners();
-    }
-    return ok;
-  }
-
-  @override
-  Future<void> cancelSpeechModelDownload() async {
-    cancelCalls++;
-    pendingDownload?.complete(false);
-    pendingDownload = null;
-  }
-
-  @override
-  Future<bool> deleteSpeechModel() async {
-    deleteCalls++;
-    final wasUsingSenseVoice = isSenseVoiceSelected;
-    speechModel = SpeechModelStatusDto(
-      id: 'sensevoice-small',
-      kind: 'none',
-      installed: false,
-      done: BigInt.zero,
-      total: BigInt.zero,
-      availableSize: manifestSize,
-    );
-    if (wasUsingSenseVoice) {
-      await setVoiceEngine(null);
-    } else {
-      voiceInput = {...?voiceInput, 'senseVoiceInstalled': false};
-      notifyListeners();
-    }
-    return true;
-  }
-}
+const _kManifestSizeBytes = 312000000;
 
 Map<String, dynamic> _baseStatus({
   List<Map<String, String>> engines = const [
@@ -187,15 +64,77 @@ Map<String, dynamic> _baseStatus({
   };
 }
 
+SpeechModelStatusDto _model(
+  String kind, {
+  int done = 0,
+  int total = 0,
+  bool installed = false,
+  int availableBytes = _kManifestSizeBytes,
+  int installedBytes = _kManifestSizeBytes,
+}) => SpeechModelStatusDto(
+  id: 'sensevoice-small',
+  kind: kind,
+  installed: installed,
+  done: BigInt.from(done),
+  total: BigInt.from(total),
+  version: installed ? '2026-06-21-a' : null,
+  size: installed ? BigInt.from(availableBytes) : null,
+  installedVersion: installed ? '2026-06-21-a' : null,
+  installedSize: installed ? BigInt.from(installedBytes) : null,
+  availableVersion: kind == 'update' ? '2026-07-01-b' : '2026-06-21-a',
+  availableSize: BigInt.from(availableBytes),
+);
+
+(AppController, FakeCore, FakeAndroid) _createAndroidVoice({
+  Map<String, dynamic>? voiceStatus,
+  SpeechModelStatusDto? speechModel,
+}) {
+  final api = FakeCore()
+    ..speechModelStatus = speechModel ?? _model('none');
+  RustLib.initMock(api: api);
+  addTearDown(() async {
+    await api.events.close();
+    RustLib.dispose();
+  });
+
+  final android = FakeAndroid(api.calls);
+  var status = Map<String, dynamic>.from(voiceStatus ?? _baseStatus());
+  android.voiceStatusOverride = status;
+  android.onSetVoiceEngine = (component) {
+    final installed = api.speechModelStatus.installed;
+    final engines = (status['engines'] as List? ?? const [])
+        .cast<Map<String, String>>();
+    status = _baseStatus(
+      engines: engines,
+      preferred: component,
+      senseVoiceInstalled: installed,
+      permissionGranted: status['permissionGranted'] == true,
+    );
+    return status;
+  };
+
+  final c = AppController(
+    info: const BridgeInfo(
+      platform: BridgePlatform.android,
+      appVersion: 'test',
+      userRoot: '/isolated/keytao',
+    ),
+    android: android,
+  )
+    ..voiceInput = status
+    ..speechModel = api.speechModelStatus;
+  addTearDown(c.dispose);
+  return (c, api, android);
+}
+
 Future<void> _pumpVoice(
   WidgetTester tester,
-  _FakeVoiceController controller,
+  AppController controller,
 ) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(390, 844);
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  addTearDown(controller.dispose);
   await tester.pumpWidget(
     KeyTaoTheme(
       platform: BridgePlatform.android,
@@ -215,16 +154,10 @@ void main() {
   testWidgets(
     'renders none, downloading, ready, and update states using manifest sizes',
     (tester) async {
-      final c = _FakeVoiceController()
-        ..voiceInput = _baseStatus()
-        ..speechModel = SpeechModelStatusDto(
-          id: 'sensevoice-small',
-          kind: 'none',
-          installed: false,
-          done: BigInt.zero,
-          total: BigInt.zero,
-          availableSize: BigInt.from(312000000),
-        );
+      final (c, _, _) = _createAndroidVoice(
+        voiceStatus: _baseStatus(),
+        speechModel: _model('none'),
+      );
       await _pumpVoice(tester, c);
 
       // 1. None state uses manifest size (312 MB, not hardcoded 254 MB)
@@ -234,13 +167,10 @@ void main() {
       expect(find.byKey(const ValueKey('speech-model-download')), findsOneWidget);
 
       // 2. Downloading state shows progress and cancel button
-      c.speechModel = SpeechModelStatusDto(
-        id: 'sensevoice-small',
-        kind: 'downloading',
-        installed: false,
-        done: BigInt.from(156000000),
-        total: BigInt.from(312000000),
-        availableSize: BigInt.from(312000000),
+      c.speechModel = _model(
+        'downloading',
+        done: 156000000,
+        total: _kManifestSizeBytes,
       );
       c.notifyListeners();
       await tester.pump();
@@ -248,19 +178,7 @@ void main() {
       expect(find.byKey(const ValueKey('speech-model-cancel')), findsOneWidget);
 
       // 3. Ready state shows installed size and delete button
-      c.speechModel = SpeechModelStatusDto(
-        id: 'sensevoice-small',
-        kind: 'ready',
-        installed: true,
-        done: BigInt.zero,
-        total: BigInt.zero,
-        version: '2026-06-21-a',
-        size: BigInt.from(312000000),
-        installedVersion: '2026-06-21-a',
-        installedSize: BigInt.from(312000000),
-        availableVersion: '2026-06-21-a',
-        availableSize: BigInt.from(312000000),
-      );
+      c.speechModel = _model('ready', installed: true);
       c.notifyListeners();
       await tester.pump();
       expect(find.text('已下载 · 312 MB'), findsOneWidget);
@@ -268,18 +186,11 @@ void main() {
       expect(find.byKey(const ValueKey('speech-model-update')), findsNothing);
 
       // 4. Update state shows new manifest size with update + delete buttons
-      c.speechModel = SpeechModelStatusDto(
-        id: 'sensevoice-small',
-        kind: 'update',
+      c.speechModel = _model(
+        'update',
         installed: true,
-        done: BigInt.zero,
-        total: BigInt.zero,
-        version: '2026-07-01-b',
-        size: BigInt.from(340000000),
-        installedVersion: '2026-06-21-a',
-        installedSize: BigInt.from(312000000),
-        availableVersion: '2026-07-01-b',
-        availableSize: BigInt.from(340000000),
+        availableBytes: 340000000,
+        installedBytes: _kManifestSizeBytes,
       );
       c.notifyListeners();
       await tester.pump();
@@ -291,18 +202,12 @@ void main() {
   );
 
   testWidgets(
-    'rule 1: choosing SenseVoice without model asks to download and selects it when done',
+    'rule 1: choosing SenseVoice without model asks to download and selects it when done via real AppController',
     (tester) async {
-      final c = _FakeVoiceController()
-        ..voiceInput = _baseStatus()
-        ..speechModel = SpeechModelStatusDto(
-          id: 'sensevoice-small',
-          kind: 'none',
-          installed: false,
-          done: BigInt.zero,
-          total: BigInt.zero,
-          availableSize: BigInt.from(312000000),
-        );
+      final (c, api, android) = _createAndroidVoice(
+        voiceStatus: _baseStatus(),
+        speechModel: _model('none'),
+      );
       await _pumpVoice(tester, c);
 
       // Open chooser -> verify 系统 and 离线 groups + manifest size
@@ -321,8 +226,8 @@ void main() {
       // Cancel does not start download or switch engine
       await tester.tap(find.text(AppStrings.cancel));
       await tester.pumpAndSettle();
-      expect(c.downloadCalls, 0);
-      expect(c.selectedEngines, isEmpty);
+      expect(api.calls.where((call) => call == 'downloadSpeechModel'), isEmpty);
+      expect(android.selectedVoiceEngines, isEmpty);
 
       // Pick SenseVoice again and confirm download
       await tester.tap(find.text(AppStrings.voiceEngine));
@@ -330,53 +235,50 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('voice-engine-option-sensevoice')));
       await tester.pumpAndSettle();
 
-      c.pendingDownload = Completer<bool>();
+      final downloadGate = Completer<SpeechModelStatusDto>();
+      api.speechModelDownloadGate = downloadGate;
       await tester.tap(find.text(AppStrings.download).last);
       await tester.pump();
-      expect(c.downloadCalls, 1);
-      expect(c.selectedEngines, isEmpty);
+      expect(
+        api.calls.where((call) => call == 'downloadSpeechModel'),
+        hasLength(1),
+      );
+      expect(c.speechModelBusy, isTrue);
+      expect(android.selectedVoiceEngines, isEmpty);
 
-      // Completing download switches engine to SenseVoice
-      c.pendingDownload!.complete(true);
+      // Completing download switches engine to SenseVoice via real AppController.
+      downloadGate.complete(_model('ready', installed: true));
       await tester.pumpAndSettle();
-      expect(c.selectedEngines, [senseVoiceEngineId]);
+      expect(android.selectedVoiceEngines, [senseVoiceEngineId]);
       expect(c.voiceInput?['usesSenseVoice'], isTrue);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 
   testWidgets(
-    'rule 2 & 3: SenseVoice hides engine settings and deleting active model returns to follow system',
+    'rule 2 & 3: SenseVoice hides engine settings and deleting active model returns to follow system via real AppController',
     (tester) async {
-      final c = _FakeVoiceController()
-        ..voiceInput = _baseStatus(
+      final (c, api, android) = _createAndroidVoice(
+        voiceStatus: _baseStatus(
           preferred: senseVoiceEngineId,
           senseVoiceInstalled: true,
-        )
-        ..speechModel = SpeechModelStatusDto(
-          id: 'sensevoice-small',
-          kind: 'ready',
-          installed: true,
-          done: BigInt.zero,
-          total: BigInt.zero,
-          version: '2026-06-21-a',
-          size: BigInt.from(254208320),
-          installedVersion: '2026-06-21-a',
-          installedSize: BigInt.from(254208320),
-          availableVersion: '2026-06-21-a',
-          availableSize: BigInt.from(254208320),
-        );
+        ),
+        speechModel: _model('ready', installed: true, availableBytes: 254208320, installedBytes: 254208320),
+      );
       await _pumpVoice(tester, c);
 
       // Rule 3: 语音引擎设置 is hidden while SenseVoice is active
       expect(find.text(AppStrings.voiceChooseModel), findsNothing);
       expect(find.text(AppStrings.ready), findsOneWidget);
 
-      // Rule 2: Deleting the model in use goes back to 跟随系统 (null)
+      // Rule 2: Deleting the model in use goes back to 跟随系统 (null) via real AppController
       await tester.tap(find.byKey(const ValueKey('speech-model-delete')));
       await tester.pumpAndSettle();
-      expect(c.deleteCalls, 1);
-      expect(c.selectedEngines, [null]);
+      expect(
+        api.calls.where((call) => call == 'deleteSpeechModel'),
+        hasLength(1),
+      );
+      expect(android.selectedVoiceEngines, [null]);
       expect(c.voiceInput?['usesSenseVoice'], isFalse);
 
       // System engine is active again -> 语音引擎设置 reappears
@@ -388,16 +290,10 @@ void main() {
   testWidgets(
     'without any system recognizer the page offers offline SenseVoice instead of dead-end notice',
     (tester) async {
-      final c = _FakeVoiceController()
-        ..voiceInput = _baseStatus(engines: const [])
-        ..speechModel = SpeechModelStatusDto(
-          id: 'sensevoice-small',
-          kind: 'none',
-          installed: false,
-          done: BigInt.zero,
-          total: BigInt.zero,
-          availableSize: BigInt.from(254208320),
-        );
+      final (c, _, _) = _createAndroidVoice(
+        voiceStatus: _baseStatus(engines: const []),
+        speechModel: _model('none', availableBytes: 254208320),
+      );
       await _pumpVoice(tester, c);
 
       expect(find.text(AppStrings.needsSetup), findsOneWidget);
@@ -413,16 +309,10 @@ void main() {
   testWidgets(
     'when senseVoiceSupported is false SenseVoice is not offered in chooser, banners, or download row',
     (tester) async {
-      final c = _FakeVoiceController()
-        ..voiceInput = _baseStatus(senseVoiceSupported: false)
-        ..speechModel = SpeechModelStatusDto(
-          id: 'sensevoice-small',
-          kind: 'none',
-          installed: false,
-          done: BigInt.zero,
-          total: BigInt.zero,
-          availableSize: BigInt.from(254208320),
-        );
+      final (c, _, _) = _createAndroidVoice(
+        voiceStatus: _baseStatus(senseVoiceSupported: false),
+        speechModel: _model('none', availableBytes: 254208320),
+      );
       await _pumpVoice(tester, c);
 
       // Download row and 离线模型 section are hidden when unsupported and not installed.
@@ -452,21 +342,15 @@ void main() {
   testWidgets(
     'when senseVoiceSupported is false an already installed model can still be deleted without offering update',
     (tester) async {
-      final c = _FakeVoiceController()
-        ..voiceInput = _baseStatus(senseVoiceSupported: false)
-        ..speechModel = SpeechModelStatusDto(
-          id: 'sensevoice-small',
-          kind: 'update',
+      final (c, api, _) = _createAndroidVoice(
+        voiceStatus: _baseStatus(senseVoiceSupported: false),
+        speechModel: _model(
+          'update',
           installed: true,
-          done: BigInt.zero,
-          total: BigInt.zero,
-          version: '2026-07-01-b',
-          size: BigInt.from(340000000),
-          installedVersion: '2026-06-21-a',
-          installedSize: BigInt.from(312000000),
-          availableVersion: '2026-07-01-b',
-          availableSize: BigInt.from(340000000),
-        );
+          availableBytes: 340000000,
+          installedBytes: _kManifestSizeBytes,
+        ),
+      );
       await _pumpVoice(tester, c);
 
       expect(find.text('离线模型'), findsOneWidget);
@@ -476,10 +360,36 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('speech-model-delete')));
       await tester.pumpAndSettle();
-      expect(c.deleteCalls, 1);
+      expect(
+        api.calls.where((call) => call == 'deleteSpeechModel'),
+        hasLength(1),
+      );
       // Once deleted, the unsupported 离线模型 section disappears.
       expect(find.text('离线模型'), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+
+  test('a silent server delays no refresh and its late answer changes nothing', () async {
+    final (c, api, _) = _createAndroidVoice(
+      speechModel: _model('ready', installed: true),
+    );
+    final gate = api.speechModelRemoteGate = Completer<void>();
+
+    expect(
+      await c.refreshState().timeout(const Duration(seconds: 5)),
+      isTrue,
+    );
+    expect(api.calls, contains('speechModelStatus:true'));
+    expect(
+      await c.refreshVoiceInputStatus().timeout(const Duration(seconds: 5)),
+      isTrue,
+    );
+
+    expect(await c.deleteSpeechModel(), isTrue);
+    expect(c.speechModel?.installed, isFalse);
+    gate.complete();
+    await pumpEventQueue();
+    expect(c.speechModel?.installed, isFalse);
+  });
 }

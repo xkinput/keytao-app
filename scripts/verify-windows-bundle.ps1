@@ -5,7 +5,8 @@ param(
     [string]$BundleDir,
     [string]$InstallerPath,
     [switch]$SkipInstaller,
-    [switch]$LayoutOnly
+    [switch]$LayoutOnly,
+    [switch]$Win7
 )
 
 $ErrorActionPreference = "Stop"
@@ -189,6 +190,30 @@ function Require-PeMachine([string]$Path, [UInt16]$ExpectedMachine, [string]$Exp
     }
 }
 
+function Require-PeGuiSubsystem([string]$Path, [string]$Label) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $reader = [System.IO.BinaryReader]::new($stream)
+        if ($reader.ReadUInt16() -ne 0x5A4D) {
+            throw "$Path is not a valid PE file"
+        }
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadUInt32()
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) {
+            throw "$Path does not contain a valid PE header"
+        }
+        # Optional header starts at peOffset + 24; Subsystem is at +68 in both PE32 and PE32+.
+        $stream.Position = $peOffset + 24 + 68
+        $subsystem = $reader.ReadUInt16()
+        if ($subsystem -ne 2) {
+            throw "$Path ($Label) has PE subsystem $subsystem; expected WINDOWS_GUI (2) with no console window"
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Require-EmbeddedIcon([string]$Dll, [int]$ResourceId) {
     if (-not ("KeyTaoResourceProbe" -as [type])) {
         Add-Type -TypeDefinition @"
@@ -315,9 +340,25 @@ foreach ($runtime in @("current", "x86", "arm64x")) {
     if ($runtime -ne "x86") {
         Require-File (Join-Path $root "keytao-windows-ime-server.exe") "Missing $runtime TSF payload: keytao-windows-ime-server.exe"
         Require-PeMachine (Join-Path $root "keytao-windows-ime-server.exe") ([UInt16]$machine) "$runtime IME server"
+        Require-PeGuiSubsystem (Join-Path $root "keytao-windows-ime-server.exe") "$runtime IME server"
+        $voiceExe = Join-Path $root "keytao-voice.exe"
+        if ($Win7) {
+            if (Test-Path -LiteralPath $voiceExe) {
+                throw "Windows 7 $runtime payload must not include keytao-voice.exe: $voiceExe"
+            }
+        } else {
+            Require-File $voiceExe "Missing $runtime TSF payload: keytao-voice.exe"
+            Require-PeMachine $voiceExe ([UInt16]$machine) "$runtime voice helper"
+            Require-PeGuiSubsystem $voiceExe "$runtime voice helper"
+        }
         Require-PeMachine (Join-Path $root "libjd-engine.dll") ([UInt16]$machine) "$runtime libjd-engine"
         Require-File (Join-Path $root "libjd-engine-LICENSE.txt") "Missing $runtime libjd-engine license"
         Require-File (Join-Path $root "libjd-engine-SOURCE.txt") "Missing $runtime libjd-engine source notice"
+    } else {
+        $x86Voice = Join-Path $root "keytao-voice.exe"
+        if (Test-Path -LiteralPath $x86Voice) {
+            throw "x86 TSF payload must not include keytao-voice.exe: $x86Voice"
+        }
     }
     if ($runtime -ne "arm64x") {
         foreach ($dll in Get-ChildItem -LiteralPath $root -Filter "*.dll" -File) {
@@ -366,6 +407,19 @@ if (-not $LayoutOnly) {
         foreach ($id in @(1, 2, 3)) { Require-EmbeddedIcon $dll $id }
         Verify-AuthenticodeSignature $dll
     }
+    foreach ($serverRelative in @("current\keytao-windows-ime-server.exe", "arm64x\keytao-windows-ime-server.exe")) {
+        $serverExe = Join-Path $tsfRoot $serverRelative
+        Require-NoCrtDependency $serverExe
+        Verify-AuthenticodeSignature $serverExe
+    }
+    if (-not $Win7) {
+        foreach ($voiceRelative in @("current\keytao-voice.exe", "arm64x\keytao-voice.exe")) {
+            $voiceExe = Join-Path $tsfRoot $voiceRelative
+            Require-NoCrtDependency $voiceExe
+            Verify-AuthenticodeSignature $voiceExe
+        }
+    }
+    # keytao-voice.exe is explicitly absent on Windows 7 and excluded from Win7 import checks.
     foreach ($win7Relative in @("current\keytao-windows-ime-server.exe", "current\rime.dll", "x86\rime.dll")) {
         Require-Win7CompatibleImports (Join-Path $tsfRoot $win7Relative)
     }

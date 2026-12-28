@@ -39,6 +39,7 @@ Unicode true
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KeyTao"
 !define MANUPRODUCTKEY "Software\rea\KeyTao"
 !define KEYTAO_IME_SERVER_EXE "keytao-windows-ime-server.exe"
+!define KEYTAO_VOICE_EXE "keytao-voice.exe"
 !include "nsis-hooks.nsh"
 
 Name "${PRODUCTNAME}"

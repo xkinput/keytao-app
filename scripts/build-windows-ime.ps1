@@ -3,7 +3,8 @@ param(
     [string]$Arch = "native",
     [string]$Version = $env:LIBRIME_VERSION,
     [switch]$DebugBuild,
-    [switch]$SkipAppRuntime
+    [switch]$SkipAppRuntime,
+    [switch]$SkipVoice
 )
 
 $ErrorActionPreference = "Stop"
@@ -342,8 +343,14 @@ function Find-WindowsRuntimeDll([string]$Name, [string]$WindowsArch) {
 }
 
 $cargoArgs = @("build", "-p", "keytao-windows-ime", "--target", $target)
+$buildVoiceSeparatelyWithClangCl = ($Arch -eq "arm64") -and (-not $SkipVoice)
 if ($Arch -ne "x86") {
     $cargoArgs += @("-p", "keytao-windows-ime-server", "-p", "keytao-setup-helper")
+    # Build keytao-voice.exe (x64 via MSVC cl.exe, ARM64 via LLVM clang-cl.exe; no cmake needed).
+    # CI needs Visual Studio C++ x64 (VC.Tools.x86.x64) + ARM64 (VC.Tools.ARM64) + Windows SDK + LLVM (clang-cl.exe).
+    if (-not $SkipVoice -and -not $buildVoiceSeparatelyWithClangCl) {
+        $cargoArgs += @("-p", "keytao-voice-helper")
+    }
 }
 if (-not $DebugBuild) {
     $cargoArgs += "--release"
@@ -372,6 +379,35 @@ try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
+    }
+    if ($buildVoiceSeparatelyWithClangCl) {
+        # Upstream ggml refuses cl.exe for ARM64. Invoke LLVM's clang-cl.exe
+        # directly (no .cmd wrapper) beside LIBCLANG_PATH, and ONLY for the
+        # cargo call that builds keytao-voice-helper.
+        $clangCl = Join-Path $env:LIBCLANG_PATH "clang-cl.exe"
+        if (-not (Test-Path -LiteralPath $clangCl -PathType Leaf)) {
+            throw "clang-cl.exe was not found beside LIBCLANG_PATH ($env:LIBCLANG_PATH). Building keytao-voice-helper for Windows ARM64 requires LLVM clang-cl.exe."
+        }
+        $targetEnvName = $target.Replace("-", "_")
+        $ccEnvVar = "CC_$targetEnvName"
+        $cxxEnvVar = "CXX_$targetEnvName"
+        $prevCc = [Environment]::GetEnvironmentVariable($ccEnvVar, "Process")
+        $prevCxx = [Environment]::GetEnvironmentVariable($cxxEnvVar, "Process")
+        $voiceCargoArgs = @("build", "-p", "keytao-voice-helper", "--target", $target)
+        if (-not $DebugBuild) {
+            $voiceCargoArgs += "--release"
+        }
+        try {
+            [Environment]::SetEnvironmentVariable($ccEnvVar, $clangCl, "Process")
+            [Environment]::SetEnvironmentVariable($cxxEnvVar, $clangCl, "Process")
+            & cargo @voiceCargoArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build for keytao-voice-helper (ARM64 clang-cl) failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable($ccEnvVar, $prevCc, "Process")
+            [Environment]::SetEnvironmentVariable($cxxEnvVar, $prevCxx, "Process")
+        }
     }
 } finally {
     if ($null -eq $previousWin7Thunks) {
@@ -406,6 +442,10 @@ Copy-Item -Force -LiteralPath $dll -Destination $runtimeDir
 if ($Arch -ne "x86") {
     $server = Join-Path $cargoTargetRoot "$target\$profile\keytao-windows-ime-server.exe"
     Copy-Item -Force -LiteralPath $server -Destination $runtimeDir
+    if (-not $SkipVoice) {
+        $voice = Join-Path $cargoTargetRoot "$target\$profile\keytao-voice.exe"
+        Copy-Item -Force -LiteralPath $voice -Destination $runtimeDir
+    }
 }
 Copy-Item -Force -LiteralPath (Join-Path $repoRoot "crates\keytao-theme\default-theme.yaml") -Destination $runtimeDir
 Copy-Item -Force -LiteralPath (Join-Path $vendorDir "librime-features.txt") -Destination $runtimeDir

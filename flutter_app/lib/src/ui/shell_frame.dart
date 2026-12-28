@@ -85,6 +85,57 @@ Future<bool> mayCloseWindow(AppController controller) =>
     ? SynchronousFuture(true)
     : closeSubPages(controller);
 
+/// Dismisses dialogs (the way Escape/back would) and sub-pages above the shell
+/// route. Waits when a dialog refuses dismissal (`barrierDismissible` is false
+/// or `maybePop` returns false). Returns false if cancelled or a sub-page
+/// [LeaveGuard] declines leaving.
+Future<bool> clearRoutesAboveShell(
+  BuildContext context,
+  AppController controller, {
+  required bool Function() shouldContinue,
+}) async {
+  final shellRoute = ModalRoute.of(context);
+  while (shouldContinue()) {
+    if (!context.mounted) return false;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    Route<dynamic>? topRoute;
+    navigator.popUntil((route) {
+      topRoute = route;
+      return true;
+    });
+    final route = topRoute;
+    if (route == null || route == shellRoute || route.isFirst) {
+      return shouldContinue();
+    }
+    if (route is _SubPageRoute) {
+      final left = await closeSubPages(controller);
+      if (!left || !shouldContinue()) return false;
+      continue;
+    }
+    final blockingBarrier = route is ModalRoute && !route.barrierDismissible;
+    if (blockingBarrier) {
+      await route.popped;
+      await Future<void>.microtask(() {});
+      continue;
+    }
+    final blocksPop =
+        route is ModalRoute &&
+        route.popDisposition == RoutePopDisposition.doNotPop;
+    await navigator.maybePop();
+    if (!shouldContinue() || !context.mounted) return false;
+    Route<dynamic>? afterPop;
+    navigator.popUntil((r) {
+      afterPop = r;
+      return true;
+    });
+    if (blocksPop || afterPop == route) {
+      await route.popped;
+      await Future<void>.microtask(() {});
+    }
+  }
+  return false;
+}
+
 List<_LeaveGuardState> _unsaved(AppController controller) => [
   for (final route in _SubPageRoute.open.reversed)
     if (route.app == controller && route.isActive)

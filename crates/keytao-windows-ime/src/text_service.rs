@@ -344,6 +344,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             self.state.borrow_mut().language_bar_enabled = false;
             // TSF releases its last reference right after this returns, so a queued
             // edit session would never run — end the composition synchronously.
+            crate::voice_win::destroy_voice(&self.state);
             terminate_input_now(&self.state);
             clear_compartment_sinks(&self.state);
             clear_context_compartment_sinks(&self.state);

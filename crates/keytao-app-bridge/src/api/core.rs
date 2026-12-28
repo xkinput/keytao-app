@@ -2496,6 +2496,44 @@ pub async fn set_desktop_ai_shortcut(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopVoiceSettingsDto {
+    pub hotkey: String,
+    pub engine: String,
+}
+
+pub fn get_desktop_voice_settings() -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::get_desktop_voice_settings(
+            runtime::state()?.host.clone(),
+        )
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_voice_hotkey(key: String) -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_voice_hotkey(
+            runtime::state()?.host.clone(),
+            key,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_voice_engine(engine: String) -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_voice_engine(
+            runtime::state()?.host.clone(),
+            engine,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
 pub fn get_candidate_page_size() -> Result<Option<u8>, String> {
     Ok(keytao_app_core::ime_settings::read_candidate_page_size(
         &runtime::state()?.host.user_root()?,
@@ -3053,14 +3091,34 @@ pub async fn windows_prepare_search_schemas() -> Result<(), String> {
     Err("Windows IME is only available on Windows".into())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_unrecognized_keytao_uri(arg: &str) -> bool {
+    let is_keytao_uri = arg
+        .trim_start()
+        .get(..9)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("keytao://"));
+    is_keytao_uri && !matches!(arg, "keytao://ime/open" | "keytao://ime/redeploy")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn filter_windows_app_args(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|arg| !is_unrecognized_keytao_uri(arg))
+        .collect()
+}
+
 /// Forward initial and single-instance arguments after init_core. Core retains
 /// redeploy requests until acknowledged; the event wakes the Dart UI for open
 /// and redeploy URLs. The native shell remains responsible for window focus.
 pub fn handle_app_args(args: Vec<String>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        let filtered = filter_windows_app_args(args);
+        if filtered.is_empty() {
+            return Ok(());
+        }
         let state = runtime::state()?;
-        state.host.actions.receive_args(args);
+        state.host.actions.receive_args(filtered);
         state.core.emit(CoreEvent::WindowsImeAction(()));
         Ok(())
     }
@@ -3338,6 +3396,41 @@ mod tests {
                 "changing {field} must require a process restart"
             );
         }
+    }
+
+    #[test]
+    fn filter_windows_app_args_drops_empty_and_unknown_keytao_uris_only() {
+        assert!(filter_windows_app_args(vec![]).is_empty());
+        assert!(filter_windows_app_args(vec![
+            "keytao://ime/voice/../x".into(),
+            "keytao://ime/voice/".into(),
+            "KEYTAO://ime/unknown".into(),
+            "keytao://other/open".into(),
+            " keytao://ime/open".into(),
+            "keytao://ime/redeploy?x=1".into(),
+        ])
+        .is_empty());
+        assert_eq!(
+            filter_windows_app_args(vec![
+                "keytao://ime/voice/../x".into(),
+                "keytao://ime/open".into(),
+            ]),
+            vec!["keytao://ime/open".to_string()]
+        );
+        assert_eq!(
+            filter_windows_app_args(vec![
+                "keytao-app.exe".into(),
+                "keytao://ime/bad".into(),
+                "keytao://ime/redeploy".into(),
+            ]),
+            vec![
+                "keytao-app.exe".to_string(),
+                "keytao://ime/redeploy".to_string(),
+            ]
+        );
+        // Byte 9 lies inside a character here.
+        let paths = ["D:\\a中文.zip", "--path=中文", "keyta中文测试", "中"].map(String::from);
+        assert_eq!(filter_windows_app_args(paths.to_vec()), paths);
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

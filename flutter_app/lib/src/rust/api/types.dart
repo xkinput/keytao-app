@@ -430,6 +430,7 @@ class BridgeInfo {
   final String? websiteOrigin;
   final bool websiteHidden;
   final bool reduceMotion;
+  final bool desktopVoiceSupported;
 
   const BridgeInfo({
     required this.platform,
@@ -441,6 +442,7 @@ class BridgeInfo {
     this.websiteOrigin,
     this.websiteHidden = false,
     this.reduceMotion = false,
+    this.desktopVoiceSupported = true,
   });
 
   @override
@@ -453,7 +455,8 @@ class BridgeInfo {
       appUpdateRuntime.hashCode ^
       websiteOrigin.hashCode ^
       websiteHidden.hashCode ^
-      reduceMotion.hashCode;
+      reduceMotion.hashCode ^
+      desktopVoiceSupported.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -468,7 +471,8 @@ class BridgeInfo {
           appUpdateRuntime == other.appUpdateRuntime &&
           websiteOrigin == other.websiteOrigin &&
           websiteHidden == other.websiteHidden &&
-          reduceMotion == other.reduceMotion;
+          reduceMotion == other.reduceMotion &&
+          desktopVoiceSupported == other.desktopVoiceSupported;
 }
 
 enum BridgePlatform { windows, macOs, linux, android, ios }

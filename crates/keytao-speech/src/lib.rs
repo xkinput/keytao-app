@@ -21,4 +21,7 @@ pub mod android_jni;
 pub use engine::{Recognizer, compute_fbank, recommended_threads, simd_variant};
 pub use error::Error;
 pub use gguf::{ModelInfo, STRUCTURE_ID, check_model};
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use gguf::write_sparse_valid_model;
 pub use session::{CancelHandle, Session, Update};

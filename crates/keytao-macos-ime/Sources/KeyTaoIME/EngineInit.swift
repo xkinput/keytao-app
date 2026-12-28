@@ -327,6 +327,7 @@ final class KeyTaoRuntime {
     private func refreshAiShortcuts() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let userDir = resolveUserDataDir(home: home)
+        _ = KeyTaoVoiceEngineStore.shared.refresh(userDir: userDir)
         guard let ptr = userDir.withCString({ keytao_ai_shortcuts_json_at($0) }) else { return }
         defer { keytao_free_string(ptr) }
         if let shortcuts = KeyTaoAiShortcuts.decode(json: String(cString: ptr)),

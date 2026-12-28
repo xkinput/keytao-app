@@ -51,7 +51,10 @@ set(PROJECT_BUILD_DIR "${KEYTAO_ROOT}/fixture-engine/" PARENT_SCOPE)
     for arch in ["current", "x86", "arm64x"]:
         runtime = staging / arch
         (runtime / "rime-data").mkdir(parents=True)
-        for name in ["keytao_windows_ime.dll", "rime.dll", "default-theme.yaml", "rime-data/default.yaml"]:
+        files = ["keytao_windows_ime.dll", "rime.dll", "default-theme.yaml", "rime-data/default.yaml"]
+        if arch != "x86":
+            files += ["keytao-windows-ime-server.exe", "keytao-voice.exe"]
+        for name in files:
             (runtime / name).write_text(f"fixture {arch}/{name}")
     app_runtime = root / "target/keytao-windows-app-runtime"
     app_runtime.mkdir()
@@ -80,6 +83,11 @@ set(PROJECT_BUILD_DIR "${KEYTAO_ROOT}/fixture-engine/" PARENT_SCOPE)
     for arch in ["current", "x86", "arm64x"]:
         installed = install / f"keytao-windows-ime-runtime/{arch}/rime-data/default.yaml"
         assert installed.read_bytes() == (staging / arch / "rime-data/default.yaml").read_bytes()
+        voice = install / f"keytao-windows-ime-runtime/{arch}/keytao-voice.exe"
+        if arch == "x86":
+            assert not voice.exists(), "x86 runtime must not receive keytao-voice.exe"
+        else:
+            assert voice.read_bytes() == (staging / arch / "keytao-voice.exe").read_bytes()
     # Incomplete staging must fail the real install rules, even after a good run.
     shutil.rmtree(staging / "x86")
     run(install_command, work / "missing-x86.log", expect_success=False)

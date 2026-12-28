@@ -103,6 +103,27 @@
           hash = "sha256-OXLcl0T2SZ8Pmy2/dmlvKuetivmyPd5m1q+Gyd+zaYY=";
         };
 
+        keytaoVoiceHelper = pkgs.rustPlatform.buildRustPackage {
+          pname = "keytao-voice";
+          inherit version;
+          src = pkgs.lib.cleanSource ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [
+            "--package"
+            "keytao-voice-helper"
+            "--bin"
+            "keytao-voice"
+          ];
+          nativeBuildInputs = with pkgs; [
+            makeWrapper
+          ];
+          doCheck = false;
+          postInstall = ''
+            wrapProgram "$out/bin/keytao-voice" \
+              --set KEYTAO_PULSE_SIMPLE "${pkgs.libpulseaudio}/lib/libpulse-simple.so.0"
+          '';
+        };
+
         keytaoLinuxIme = pkgs.rustPlatform.buildRustPackage {
           pname = "keytao-linux-ime";
           inherit version;
@@ -136,6 +157,7 @@
           # KDE Settings → Virtual Keyboard.  X-KDE-Wayland-VirtualKeyboard=true tells
           # KWin to spawn the process with a private WAYLAND_SOCKET fd.
           postInstall = ''
+            ln -s "${keytaoVoiceHelper}/bin/keytao-voice" "$out/bin/keytao-voice"
             mkdir -p "$out/bin/runtime/lib"
             tar -xJOf "${libjdArchive}" libjd.so > "$out/bin/runtime/lib/libjd-engine.so"
             install -m644 "${libjdLicense}" "$out/bin/runtime/libjd-engine-LICENSE.txt"
@@ -179,6 +201,7 @@
             dpkg
             autoPatchelfHook
             wrapGAppsHook3
+            makeWrapper
           ];
           buildInputs = with pkgs; [
             stdenv.cc.cc.lib
@@ -230,7 +253,14 @@
             gappsWrapperArgs+=(
               --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.procps ]}"
               --prefix LD_LIBRARY_PATH : "$out/lib/KeyTao/lib:$out/lib/KeyTao/runtime/lib"
+              --set KEYTAO_PULSE_SIMPLE "${pkgs.libpulseaudio}/lib/libpulse-simple.so.0"
             )
+          '';
+          postFixup = ''
+            if [ -x "$out/lib/KeyTao/keytao-voice" ]; then
+              wrapProgram "$out/lib/KeyTao/keytao-voice" \
+                --set KEYTAO_PULSE_SIMPLE "${pkgs.libpulseaudio}/lib/libpulse-simple.so.0"
+            fi
           '';
           meta = {
             description = "KeyTao official Linux release, repackaged from deb";
@@ -248,6 +278,7 @@
           default = keytaoAppRelease;
           keytao-app-bin = keytaoAppRelease;
           keytao-linux-ime = keytaoLinuxIme;
+          keytao-voice = keytaoVoiceHelper;
         };
 
         apps = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

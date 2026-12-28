@@ -4,6 +4,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import 'speech_model_widgets.dart';
 
 export 'speech_model_widgets.dart'
@@ -18,7 +19,8 @@ export 'speech_model_widgets.dart'
         senseVoiceEngineId,
         senseVoiceEngineName,
         showSenseVoiceDownloadDialog,
-        showVoiceEngineChooser;
+        showVoiceEngineChooser,
+        speechModelViewFromStatus;
 
 /// How far the voice input is, as shown on this page and in the list of the
 /// settings.
@@ -38,15 +40,19 @@ class VoiceSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => controller.isIos
-      ? const SettingGroup(
-          title: AppStrings.voiceInput,
-          children: [
-            SettingTile(
-              icon: AppIcons.microphone,
-              label: '请点击系统键盘底部的听写按钮使用语音输入',
-              description: 'iOS 第三方输入法暂不支持直接调用系统听写',
-            ),
-          ],
+      ? const SearchMark(
+          targetId: 'voice-section',
+          radius: AppRadius.lg,
+          child: SettingGroup(
+            title: AppStrings.voiceInput,
+            children: [
+              SettingTile(
+                icon: AppIcons.microphone,
+                label: '请点击系统键盘底部的听写按钮使用语音输入',
+                description: 'iOS 第三方输入法暂不支持直接调用系统听写',
+              ),
+            ],
+          ),
         )
       : _android(context);
 
@@ -55,34 +61,24 @@ class VoiceSection extends StatelessWidget {
     required bool senseVoiceSupported,
   }) {
     final c = controller;
-    final dto = c.speechModel;
-    final installedFallback = status?['senseVoiceInstalled'] == true;
-    final SpeechModelPhase rawPhase;
-    if (c.isDownloadingSpeechModel) {
-      rawPhase = SpeechModelPhase.downloading;
-    } else if (dto != null) {
-      rawPhase = switch (dto.kind) {
-        'downloading' => SpeechModelPhase.downloading,
-        'update' => SpeechModelPhase.update,
-        'ready' => SpeechModelPhase.ready,
-        _ => installedFallback ? SpeechModelPhase.ready : SpeechModelPhase.none,
-      };
-    } else if (installedFallback) {
-      rawPhase = SpeechModelPhase.ready;
-    } else {
-      rawPhase = SpeechModelPhase.none;
-    }
-    final phase = !senseVoiceSupported && rawPhase == SpeechModelPhase.update
-        ? SpeechModelPhase.ready
-        : rawPhase;
-    return SpeechModelView(
-      phase: phase,
+    final view = speechModelViewFromStatus(
+      isDownloading: c.isDownloadingSpeechModel,
       doneBytes: c.speechModelDoneBytes,
       totalBytes: c.speechModelTotalBytes,
-      installedSize: dto?.installedSize ?? (phase == SpeechModelPhase.ready ? dto?.size : null),
-      availableSize: dto?.availableSize ?? (phase == SpeechModelPhase.update ? dto?.size : null),
-      version: dto?.version ?? dto?.installedVersion,
+      dto: c.speechModel,
+      installedFallback: status?['senseVoiceInstalled'] == true,
     );
+    if (!senseVoiceSupported && view.phase == SpeechModelPhase.update) {
+      return SpeechModelView(
+        phase: SpeechModelPhase.ready,
+        doneBytes: view.doneBytes,
+        totalBytes: view.totalBytes,
+        installedSize: view.installedSize ?? c.speechModel?.size,
+        availableSize: view.availableSize,
+        version: view.version,
+      );
+    }
+    return view;
   }
 
   Widget _android(BuildContext context) {
@@ -147,7 +143,10 @@ class VoiceSection extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AppSpace.s24,
       children: [
-        PageSection(
+        SearchMark(
+          targetId: 'voice-section',
+          radius: AppRadius.lg,
+          child: PageSection(
           title: AppStrings.voiceInput,
           trailing: [
             StatusDot(state, tone: tone),
@@ -292,6 +291,7 @@ class VoiceSection extends StatelessWidget {
               ],
             ),
           ],
+        ),
         ),
         if (showOfflineModelSection)
           PageSection(

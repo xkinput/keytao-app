@@ -198,6 +198,38 @@ pub fn write_switcher_hotkey(root: &Path, key: &SwitcherHotkey) -> Result<String
     Ok(setting)
 }
 
+/// Check for conflicts against active AI / voice shortcuts and write
+/// `switcherHotkey` under the same `keytao-ime.json` lock.
+pub fn write_switcher_hotkey_checked(
+    root: &Path,
+    key: &SwitcherHotkey,
+    platform: crate::ai_shortcuts::AiShortcutPlatform,
+    voice_supported: bool,
+) -> Result<String, String> {
+    let setting = key.as_setting().into_owned();
+    crate::english_mode::try_update_ime_settings_json(
+        root,
+        "switcher hotkey settings",
+        |object| {
+            if let SwitcherHotkey::Shortcut { shortcut, .. } = key {
+                crate::ai_shortcuts::check_shortcut_conflict_in_object(
+                    root,
+                    object,
+                    platform,
+                    *shortcut,
+                    voice_supported,
+                )?;
+            }
+            if key.is_schema() {
+                object.remove(SWITCHER_HOTKEY_SETTING);
+            } else {
+                object.insert(SWITCHER_HOTKEY_SETTING.into(), serde_json::json!(setting));
+            }
+            Ok(setting.clone())
+        },
+    )
+}
+
 fn yaml_switcher_hotkeys(doc: &serde_yaml::Value) -> Option<Vec<String>> {
     let seq = doc
         .get("switcher")
@@ -520,6 +552,7 @@ pub(crate) struct Menu {
     hotkeys: Vec<SchemaShortcut>,
     ai_shortcuts: Vec<SchemaShortcut>,
     ai_bindings: Vec<crate::ai_shortcuts::ActiveAiBinding>,
+    voice_shortcut: Option<SchemaShortcut>,
 }
 
 impl Menu {
@@ -749,6 +782,7 @@ impl Menu {
                 .collect(),
             ai_shortcuts: state.ai_shortcuts,
             ai_bindings: state.ai_bindings,
+            voice_shortcut: state.voice_shortcut,
         })
     }
 
@@ -772,6 +806,7 @@ impl Menu {
             schema_shortcuts: self.hotkeys.clone(),
             ai_shortcuts: self.ai_shortcuts.clone(),
             ai_bindings: self.ai_bindings.clone(),
+            voice_shortcut: self.voice_shortcut,
             ..ImeState::empty()
         }
     }
@@ -1283,5 +1318,35 @@ mod tests {
         );
         assert_eq!(read_switcher_hotkey(&dir), SwitcherHotkey::Schema);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_preserves_voice_shortcut_and_never_replays_voice_toggle() {
+        let voice = SchemaShortcut::parse("Control+Alt+r", "always").unwrap();
+        let menu = Menu::open(
+            true,
+            ImeState {
+                schema_id: "keytao".into(),
+                voice_shortcut: Some(voice),
+                voice_toggle: true,
+                ..ImeState::empty()
+            },
+            vec![SchemaInfo {
+                id: "keytao".into(),
+                name: "键道6".into(),
+            }],
+            Vec::new(),
+            DEFAULT_PAGE_SIZE,
+            Vec::new,
+        )
+        .unwrap();
+        let menu_state = menu.state();
+        assert_eq!(menu_state.voice_shortcut, Some(voice));
+        assert!(!menu_state.voice_toggle);
+        assert!(crate::key_policy::is_configured_ai_shortcut(
+            u32::from(b'r'),
+            crate::RIME_MOD_CONTROL | crate::RIME_MOD_ALT,
+            &menu_state
+        ));
     }
 }

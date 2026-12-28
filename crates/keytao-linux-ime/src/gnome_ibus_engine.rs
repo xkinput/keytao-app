@@ -24,12 +24,14 @@ use crate::{
         CursorLocation, IbusSurroundingText, KeyOutcome, ModeIndicator,
     },
     panel::{spawn_x11_overlay_panel, OverlayPanelMessage},
+    voice::{self, BackendKind, FieldId},
+    voice_wiring::{self, BackendVoiceGuard, IbusCommitStep},
 };
 use keytao_core::{runtime_log, ImeState};
 use keytao_theme::ThemeResolver;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use zbus::{interface, object_server::SignalContext, proxy, zvariant};
@@ -215,10 +217,13 @@ impl IBusFactory {
             self.x11_panel_tx.clone(),
             cursor.clone(),
         );
+        let engine_field = Arc::new(AtomicU64::new(next_gnome_field_id()));
+        let voice_task = Arc::new(Mutex::new(voice_wiring::VoiceTickerSlot::default()));
         server
             .at(
                 path.clone(),
                 IBusEngine {
+                    field_id: engine_field.clone(),
                     session: session.clone(),
                     control_alt_tap: ControlAltTap::default(),
                     swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
@@ -231,6 +236,7 @@ impl IBusFactory {
                     panel_available: self.panel_available.clone(),
                     content_type: ContentTypeState::new(),
                     surrounding_text: IbusSurroundingText::default(),
+                    voice_task: voice_task.clone(),
                     signal_ctxt,
                 },
             )
@@ -242,6 +248,8 @@ impl IBusFactory {
             .at(
                 path.clone(),
                 IBusEngineService {
+                    field_id: engine_field,
+                    voice_task,
                     session,
                     deployment: deployment.clone(),
                     x11_panel_tx: self.x11_panel_tx.clone(),
@@ -250,6 +258,9 @@ impl IBusFactory {
             .await
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         deployment.watch_reload(|ctxt| async move {
+            if !crate::reload_bus::engine_enabled() {
+                voice::global().on_daemon_disabled();
+            }
             let server = ctxt.connection().object_server();
             if let Ok(engine) = server.interface::<_, IBusEngine>(ctxt.path()).await {
                 // Serialize reset with key replies that may still be publishing.
@@ -289,7 +300,14 @@ impl IBusFactoryService {
 
 // ── IBus Engine ───────────────────────────────────────────────────────────────
 
+static NEXT_GNOME_FIELD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_gnome_field_id() -> u64 {
+    NEXT_GNOME_FIELD_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct IBusEngine {
+    field_id: Arc<AtomicU64>,
     session: ImeSession,
     control_alt_tap: ControlAltTap,
     swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
@@ -304,12 +322,226 @@ pub struct IBusEngine {
     panel_available: Arc<AtomicBool>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
+    voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
     /// Signal context for paths that do not get one from the caller, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
 }
 
 impl IBusEngine {
+    fn current_field_id(&self) -> FieldId {
+        FieldId::GnomeEngine(self.field_id.load(Ordering::Acquire))
+    }
+
+    fn rotate_field_id(&self) -> FieldId {
+        let next = next_gnome_field_id();
+        let prev = self.field_id.swap(next, Ordering::AcqRel);
+        let _ = voice::global().end_field(FieldId::GnomeEngine(prev));
+        FieldId::GnomeEngine(next)
+    }
+
+    fn stop_voice_task(&self) -> bool {
+        if let Some(handle) = self
+            .voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            // Never abort the currently running task; returning `None` ends it
+            // cleanly after UI teardown finishes.
+            if tokio::task::try_id() != Some(handle.id()) {
+                handle.abort();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_voice_task_exiting(&self, token: u64) {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_exiting(token);
+    }
+
+    fn is_current_voice_task(&self, token: u64) -> bool {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current(token)
+    }
+
+    fn finish_voice_task(&self, token: u64) {
+        self.voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(token);
+    }
+
+    async fn hide_voice_ui(&self) {
+        self.overlay(OverlayPanelMessage::VoiceHide);
+        self.deployment.set_voice_aux(None, !self.draws_candidates()).await;
+    }
+
+    /// Single "this field has ended" entry point for GNOME IBus engine.
+    async fn end_voice_field(&self) {
+        let field = self.current_field_id();
+        let ended = voice::global().end_field(field);
+        let stopped = self.stop_voice_task();
+        if ended || stopped {
+            self.hide_voice_ui().await;
+        }
+    }
+
+    fn has_open_composition(&self) -> bool {
+        let state = self.session.peek_state();
+        let theme = self.theme_resolver.current();
+        panel_has_composition(&state, &theme.ui)
+            || !state.preedit.is_empty()
+            || !state.candidates.is_empty()
+    }
+
+    async fn apply_voice_tick(
+        &self,
+        tick: voice::VoiceTick,
+        ctxt: &SignalContext<'_>,
+        ticker_token: Option<u64>,
+    ) -> Option<Duration> {
+        let ui = voice_wiring::plan_ibus_ui(&tick, self.draws_candidates());
+        if ui.stop_ticker {
+            if let Some(token) = ticker_token {
+                self.mark_voice_task_exiting(token);
+            }
+        }
+        let step = voice_wiring::plan_ibus_commit_step(
+            tick.commit,
+            true,
+            false,
+            self.session.input_policy().composing,
+            crate::reload_bus::engine_enabled(),
+            self.has_open_composition(),
+        );
+        match step {
+            IbusCommitStep::None => {}
+            IbusCommitStep::CancelSensitive => {
+                self.end_voice_field().await;
+                return None;
+            }
+            IbusCommitStep::CancelDisabled => {
+                voice::global().on_daemon_disabled();
+                self.stop_voice_task();
+                self.hide_voice_ui().await;
+                return None;
+            }
+            IbusCommitStep::CommitComposition => {
+                let _ = IBusEngine::update_preedit_text(
+                    ctxt,
+                    ibus_text_variant(""),
+                    0,
+                    false,
+                    IBUS_ENGINE_PREEDIT_CLEAR,
+                )
+                .await;
+                if let Some(comp_text) = self
+                    .session
+                    .commit_composition()
+                    .as_ref()
+                    .and_then(|s| s.committed.as_deref())
+                    .filter(|t| !t.is_empty())
+                {
+                    let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(comp_text)).await;
+                    self.surrounding_text.apply_commit("", comp_text);
+                    let _ = Self::require_surrounding_text(ctxt).await;
+                }
+                self.clear_ui(ctxt).await;
+                self.deployment
+                    .apply_state(&ImeState::empty(), false, false)
+                    .await;
+            }
+            IbusCommitStep::WriteText { id, text } => {
+                // Never log recognized voice text.
+                let ok = IBusEngine::commit_text(ctxt, ibus_text_variant(&text))
+                    .await
+                    .is_ok();
+                if ok {
+                    self.surrounding_text.apply_commit("", &text);
+                    let _ = Self::require_surrounding_text(ctxt).await;
+                }
+                voice::global().report_commit_result(self.current_field_id(), id, ok);
+            }
+        }
+        if ticker_token.is_some_and(|token| !self.is_current_voice_task(token)) {
+            return None;
+        }
+        if let Some(frame) = ui.show_overlay {
+            self.overlay(OverlayPanelMessage::VoiceShow {
+                owner: self.current_field_id(),
+                frame,
+                anchor: self.cursor.anchor(),
+            });
+        } else if ui.hide_overlay {
+            self.overlay(OverlayPanelMessage::VoiceHide);
+        }
+        self.deployment
+            .set_voice_aux(ui.aux_text, ui.force_system_aux)
+            .await;
+        if ui.stop_ticker {
+            if let Some(token) = ticker_token {
+                self.finish_voice_task(token);
+            } else {
+                self.stop_voice_task();
+            }
+        }
+        tick.next_poll
+    }
+
+    fn ensure_voice_ticker(&self, dictation: u64, initial_delay: Duration) {
+        let Some(ctxt) = self.signal_ctxt.clone() else {
+            return;
+        };
+        let mut slot = self
+            .voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.needs_spawn(dictation, tokio::task::AbortHandle::is_finished) {
+            return;
+        }
+        let token = slot.reserve_token();
+        let handle = tokio::spawn(async move {
+            let mut delay = initial_delay;
+            loop {
+                tokio::time::sleep(delay).await;
+                let server = ctxt.connection().object_server();
+                let Ok(iface) = server.interface::<_, IBusEngine>(ctxt.path()).await else {
+                    break;
+                };
+                let guard = iface.get().await;
+                if !crate::reload_bus::engine_enabled() {
+                    voice::global().on_daemon_disabled();
+                    guard.finish_voice_task(token);
+                    guard.hide_voice_ui().await;
+                    break;
+                }
+                let comp_open = guard.has_open_composition();
+                let tick = voice::global().tick(guard.current_field_id(), comp_open);
+                match guard.apply_voice_tick(tick, &ctxt, Some(token)).await {
+                    Some(next) => delay = next,
+                    None => {
+                        guard.finish_voice_task(token);
+                        break;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        if let Some(old) = slot.install(token, dictation, handle) {
+            if tokio::task::try_id() != Some(old.id()) {
+                old.abort();
+            }
+        }
+    }
+
     fn overlay(&self, message: OverlayPanelMessage) {
         if let Some(tx) = &self.x11_panel_tx {
             let _ = tx.send(message);
@@ -521,6 +753,7 @@ impl IBusEngine {
         }
         if change.turned_sensitive {
             tracing::debug!("IBus Engine: sensitive content type, passing keys through");
+            self.end_voice_field().await;
             if let Some(ctxt) = &self.signal_ctxt {
                 self.clear_ui(ctxt).await;
             }
@@ -614,7 +847,8 @@ impl IBusEngine {
         self.surrounding_text.prune_session(&self.session);
         // The decision is shared with the standalone IBus shim; this object only
         // publishes the outcome over org.freedesktop.IBus.Engine.
-        let outcome = ibus_shared::process_key_event(
+        let dispatch = ibus_shared::process_key_event(
+            self.current_field_id(),
             &self.session,
             &self.control_alt_tap,
             &self.swallowed_ai_keys,
@@ -623,10 +857,63 @@ impl IBusEngine {
             state,
             &self.theme_resolver,
         );
+        if voice_wiring::should_hide_voice_on_key(dispatch.dismissed_voice_error) {
+            self.stop_voice_task();
+            self.hide_voice_ui().await;
+        }
+        let outcome = dispatch.outcome;
         let accepted = outcome.accepted();
         let forwarded_without_ui = matches!(outcome, KeyOutcome::Forward);
         match outcome {
             KeyOutcome::Forward | KeyOutcome::Consumed => {}
+            KeyOutcome::VoiceCancelled => {
+                let tick = voice::global().tick(self.current_field_id(), false);
+                let dictation = tick.dictation;
+                if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
+                    self.ensure_voice_ticker(dictation, delay);
+                }
+            }
+            KeyOutcome::VoiceToggle {
+                state: ime_state,
+                physical_key,
+            } => {
+                if let Some(tick) = voice_wiring::handle_ibus_voice_toggle(
+                    self.current_field_id(),
+                    physical_key,
+                    &self.swallowed_ai_keys,
+                    self.session.input_policy().composing,
+                    crate::reload_bus::engine_enabled(),
+                    voice::global(),
+                ) {
+                    if let Some(text) = ime_state
+                        .committed
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                    {
+                        let _ = IBusEngine::update_preedit_text(
+                            &ctxt,
+                            ibus_text_variant(""),
+                            0,
+                            false,
+                            IBUS_ENGINE_PREEDIT_CLEAR,
+                        )
+                        .await;
+                        let _ = IBusEngine::commit_text(&ctxt, ibus_text_variant(text)).await;
+                        self.surrounding_text.apply_commit("", text);
+                        let _ = Self::require_surrounding_text(&ctxt).await;
+                    }
+                    self.clear_ui(&ctxt).await;
+                    self.deployment
+                        .apply_state(&ImeState::empty(), false, false)
+                        .await;
+                    let dictation = tick.dictation;
+                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
+                        self.ensure_voice_ticker(dictation, delay);
+                    }
+                } else {
+                    return crate::hot_update::KeyReply::new(false, activity);
+                }
+            }
             KeyOutcome::ClearUi => {
                 self.clear_ui(&ctxt).await;
                 self.deployment
@@ -654,6 +941,11 @@ impl IBusEngine {
     }
 
     async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.stop_voice_task();
+        let new_field = self.rotate_field_id();
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        let _ = voice::global().on_focus_in(new_field);
+        self.hide_voice_ui().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -665,6 +957,7 @@ impl IBusEngine {
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.end_voice_field().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -676,6 +969,7 @@ impl IBusEngine {
     }
 
     async fn reset(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.end_voice_field().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -686,6 +980,11 @@ impl IBusEngine {
     }
 
     async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.stop_voice_task();
+        let new_field = self.rotate_field_id();
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        let _ = voice::global().on_focus_in(new_field);
+        self.hide_voice_ui().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -697,6 +996,7 @@ impl IBusEngine {
     }
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.end_voice_field().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -803,6 +1103,8 @@ impl IBusEngine {
 /// `ibus_proxy_real_destroy()` calls this when the daemon drops an engine; not
 /// answering it would leak one object and one librime session per input context.
 pub struct IBusEngineService {
+    field_id: Arc<AtomicU64>,
+    voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
     session: ImeSession,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     x11_panel_tx: Option<crate::panel::OverlaySender>,
@@ -819,10 +1121,24 @@ impl IBusEngineService {
         let _activity = crate::hot_update::activity();
         tracing::info!("IBus Engine: Destroy {}", ctxt.path());
         runtime_log::drain_key_stats();
+        let _ = voice::global().end_field(FieldId::GnomeEngine(
+            self.field_id.load(Ordering::Acquire),
+        ));
+        if let Some(handle) = self
+            .voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if tokio::task::try_id() != Some(handle.id()) {
+                handle.abort();
+            }
+        }
         self.deployment.reset().await;
         self.session.clear_composition();
         if let Some(tx) = &self.x11_panel_tx {
             let _ = tx.send(OverlayPanelMessage::Hide);
+            let _ = tx.send(OverlayPanelMessage::VoiceHide);
         }
         // Both interfaces have to go before the object server drops the node.
         let path = ctxt.path().to_owned();
@@ -976,6 +1292,74 @@ async fn sleep_or_stop(duration: Duration) -> bool {
     }
 }
 
+async fn wait_for_ibus_disconnect_and_cleanup(
+    conn: &zbus::Connection,
+    mut owner_changes: zbus::proxy::OwnerChangedStream<'_>,
+    mut panel_owner_changes: Option<zbus::fdo::NameOwnerChangedStream<'_>>,
+    panel_available: &AtomicBool,
+    force_overlay: bool,
+    x11_panel_tx: Option<&crate::panel::OverlaySender>,
+) {
+    use zbus::export::futures_util::StreamExt;
+    let mut messages = zbus::MessageStream::from(conn);
+    loop {
+        tokio::select! {
+            _ = owner_changes.next() => {
+                tracing::warn!("IBus daemon owner changed; engine connection dropped");
+                break;
+            }
+            signal = async {
+                match panel_owner_changes.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match signal {
+                    Some(signal) => {
+                        if let Ok(args) = signal.args() {
+                            let now_available = args.new_owner().is_some();
+                            let previously = panel_available.swap(now_available, Ordering::Relaxed);
+                            if previously != now_available {
+                                tracing::info!(
+                                    "IBus desktop panel availability changed: available={now_available}"
+                                );
+                                if now_available && !force_overlay {
+                                    if let Some(tx) = x11_panel_tx {
+                                        let _ = tx.send(OverlayPanelMessage::Hide);
+                                        let _ = tx.send(OverlayPanelMessage::VoiceHide);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        panel_owner_changes = None;
+                    }
+                }
+            }
+            message = messages.next() => match message {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    tracing::error!("IBus engine connection lost: {error}");
+                    break;
+                }
+                None => {
+                    tracing::warn!("IBus engine connection closed");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Finding 6: ibus-daemon restarted or connection dropped — cancel any
+    // active GNOME voice dictation immediately so the mic never stays open.
+    voice::global().end_backend(BackendKind::GnomeIbus);
+    if let Some(tx) = x11_panel_tx {
+        let _ = tx.send(OverlayPanelMessage::Hide);
+        let _ = tx.send(OverlayPanelMessage::VoiceHide);
+    }
+}
+
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Connect to the running IBus daemon (GNOME's ibus-daemon) and register as an
@@ -990,6 +1374,9 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
     let force_overlay = std::env::var_os(FORCE_OVERLAY_ENV).is_some();
     let has_display = std::env::var_os("DISPLAY").is_some();
     let mut x11_panel_tx: Option<crate::panel::OverlaySender> = None;
+    let _voice_guard = BackendVoiceGuard::new(|| {
+        voice::global().end_backend(BackendKind::GnomeIbus);
+    });
 
     loop {
         let connect_started = Instant::now();
@@ -1024,7 +1411,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
             }
         };
 
-        let mut owner_changes = match daemon.inner().receive_owner_changed().await {
+        let owner_changes = match daemon.inner().receive_owner_changed().await {
             Ok(changes) => changes,
             Err(error) => {
                 tracing::error!("IBus daemon owner watch failed: {error}");
@@ -1039,7 +1426,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
         // gnome-shell acquiring `org.freedesktop.IBus.Panel` during cold login
         // is never missed.
         let dbus_proxy = zbus::fdo::DBusProxy::new(&conn).await.ok();
-        let mut panel_owner_changes = match &dbus_proxy {
+        let panel_owner_changes = match &dbus_proxy {
             Some(dbus) => dbus
                 .receive_name_owner_changed_with_args(&[(0, IBUS_PANEL_BUS_NAME)])
                 .await
@@ -1134,59 +1521,15 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
         );
 
         frontend.connected();
-        use zbus::export::futures_util::StreamExt;
-        let mut messages = zbus::MessageStream::from(&conn);
-        loop {
-            tokio::select! {
-                _ = owner_changes.next() => {
-                    tracing::warn!("IBus daemon owner changed; engine connection dropped");
-                    break;
-                }
-                signal = async {
-                    match panel_owner_changes.as_mut() {
-                        Some(stream) => stream.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match signal {
-                        Some(signal) => {
-                            if let Ok(args) = signal.args() {
-                                let now_available = args.new_owner().is_some();
-                                let previously = panel_available.swap(now_available, Ordering::Relaxed);
-                                if previously != now_available {
-                                    tracing::info!(
-                                        "IBus desktop panel availability changed: available={now_available}"
-                                    );
-                                    if now_available && !force_overlay {
-                                        if let Some(tx) = &x11_panel_tx {
-                                            let _ = tx.send(OverlayPanelMessage::Hide);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            panel_owner_changes = None;
-                        }
-                    }
-                }
-                message = messages.next() => match message {
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        tracing::error!("IBus engine connection lost: {error}");
-                        break;
-                    }
-                    None => {
-                        tracing::warn!("IBus engine connection closed");
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(tx) = &x11_panel_tx {
-            let _ = tx.send(OverlayPanelMessage::Hide);
-        }
+        wait_for_ibus_disconnect_and_cleanup(
+            &conn,
+            owner_changes,
+            panel_owner_changes,
+            &panel_available,
+            force_overlay,
+            x11_panel_tx.as_ref(),
+        )
+        .await;
         if !reconnect || crate::stop_requested() {
             return;
         }
@@ -1196,6 +1539,10 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconn
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
+mod smoke_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -1304,5 +1651,233 @@ mod tests {
             false
         ));
         assert!(!should_retry_ibus_connect(false, Duration::ZERO, true));
+    }
+
+    #[tokio::test]
+    async fn gnome_ibus_disconnect_cancels_active_voice_and_hides_overlay() {
+        use super::{wait_for_ibus_disconnect_and_cleanup, IBusBusDaemonProxy};
+        use crate::{
+            panel::OverlayPanelMessage,
+            voice::{self, FieldId, ToggleOutcome},
+        };
+        use std::{
+            process::Stdio,
+            sync::{atomic::AtomicBool, Arc},
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-gnome-b3-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper_script = dir.join("fake-helper.py");
+        std::fs::write(
+            &helper_script,
+            "import json, struct, sys\n\
+             while True:\n\
+                 hdr = sys.stdin.buffer.read(5)\n\
+                 if len(hdr) < 5: break\n\
+                 kind, n = struct.unpack('<BI', hdr)\n\
+                 msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
+                 if kind == 1:\n\
+                     out = json.dumps({'id': msg['id']}).encode()\n\
+                     sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
+                     sys.stdout.buffer.flush()\n",
+        )
+        .unwrap();
+        let _voice_guard = voice::install_test_global_voice(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/env"),
+                args: vec![
+                    "python3".into(),
+                    "-u".into(),
+                    helper_script.display().to_string(),
+                ],
+                mic: true,
+            }),
+            Some(std::path::PathBuf::from("/fake/model.gguf")),
+        );
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated dbus-daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("dbus-daemon start timeout")
+        .unwrap();
+        let addr = address.trim().to_owned();
+
+        // Simulate ibus-daemon owning `org.freedesktop.IBus`.
+        let owner_conn = zbus::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        owner_conn
+            .request_name("org.freedesktop.IBus")
+            .await
+            .unwrap();
+
+        let engine_conn = zbus::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let field = FieldId::GnomeEngine(77);
+        assert!(matches!(
+            voice::global().on_voice_toggle(field, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(voice::global().is_active_for(field));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(tx);
+        let panel_available = AtomicBool::new(false);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                let bus_proxy = IBusBusDaemonProxy::new(&engine_conn).await.unwrap();
+                let owner_changes = bus_proxy.inner().receive_owner_changed().await.unwrap();
+                let _ = ready_tx.send(());
+                wait_for_ibus_disconnect_and_cleanup(
+                    &engine_conn,
+                    owner_changes,
+                    None,
+                    &panel_available,
+                    false,
+                    Some(&tx),
+                )
+                .await;
+            }
+        });
+
+        // Wait until owner_changes subscription is armed, then drop the
+        // simulated ibus-daemon owner (mirrors `ibus-daemon -rd`).
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .expect("owner_changes subscription ready")
+            .unwrap();
+        drop(owner_conn);
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("GNOME disconnect cleanup must finish promptly")
+            .unwrap();
+
+        // B3: voice dictation owned by GnomeIbus MUST be cancelled and overlay hidden!
+        assert!(
+            !voice::global().is_active_for(field),
+            "ibus-daemon disconnect must cancel active GNOME voice dictation"
+        );
+        let msgs: Vec<_> = rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| matches!(m, OverlayPanelMessage::VoiceHide)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gnome_focus_in_and_enable_sync_voice_shortcut_gate() {
+        use super::{next_gnome_field_id, IBusEngine};
+        use crate::{
+            engine::{ControlAltTap, CoreEngine},
+            ibus_shared::{
+                self, ContentTypeState, CursorLocation, IbusSurroundingText, ModeIndicator,
+            },
+            voice,
+        };
+        use keytao_theme::ThemeResolver;
+        use std::{
+            process::Stdio,
+            sync::{
+                atomic::{AtomicBool, AtomicU64},
+                Arc, Mutex,
+            },
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use zbus::object_server::SignalContext;
+
+        let dir = super::smoke_fixture::scratch_dir("gnome-voice-gate");
+        super::smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let guard = voice::install_test_global_voice(None, None);
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated dbus-daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("dbus-daemon start timeout")
+        .unwrap();
+        let conn = zbus::connection::Builder::address(address.trim())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        engine.init().expect("init isolated Rime fixture");
+        let session = crate::engine::create_session(&engine).unwrap();
+        assert!(!session.voice_available());
+
+        let path = "/org/freedesktop/IBus/engines/keytao_gate";
+        let signal_ctxt = SignalContext::new(&conn, path).unwrap();
+        let cursor = Arc::new(CursorLocation::default());
+        let deployment = ibus_shared::IbusDeploymentHint::new(
+            session.clone(),
+            Some(signal_ctxt.clone()),
+            None,
+            "org.freedesktop.IBus.Engine",
+            None,
+            cursor.clone(),
+        );
+        let ibus_engine = IBusEngine {
+            field_id: Arc::new(AtomicU64::new(next_gnome_field_id())),
+            session: session.clone(),
+            control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
+            theme_resolver: Arc::new(ThemeResolver::new(None, None)),
+            cursor,
+            deployment,
+            mode: ModeIndicator::new(),
+            x11_panel_tx: None,
+            force_overlay: false,
+            panel_available: Arc::new(AtomicBool::new(false)),
+            content_type: ContentTypeState::new(),
+            surrounding_text: IbusSurroundingText::default(),
+            voice_task: Arc::new(Mutex::new(crate::voice_wiring::VoiceTickerSlot::default())),
+            signal_ctxt: Some(signal_ctxt.clone()),
+        };
+
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        ibus_engine.focus_in(signal_ctxt.clone()).await;
+        assert!(ibus_engine.session.voice_available());
+
+        guard.set_resolvers(None, None);
+        ibus_engine.enable(signal_ctxt).await;
+        assert!(!ibus_engine.session.voice_available());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,20 +4,21 @@
 set -euo pipefail
 export LC_ALL=C
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-if [[ $# -lt 6 || $# -gt 7 || (${7:-} != '' && ${7:-} != --stage-only) ]]; then
-  echo "Usage: $0 BUNDLE IME RUNTIME OUTPUT VERSION {x86_64|aarch64} [--stage-only]" >&2
+if [[ $# -lt 7 || $# -gt 8 || (${8:-} != '' && ${8:-} != --stage-only) ]]; then
+  echo "Usage: $0 BUNDLE IME VOICE RUNTIME OUTPUT VERSION {x86_64|aarch64} [--stage-only]" >&2
   exit 2
 fi
 BUNDLE="$(cd "$1" && pwd)"
 IME="$2"
-RUNTIME="$(cd "$3" && pwd)"
-OUTPUT="$4"
-VERSION="$5"
+VOICE="$3"
+RUNTIME="$(cd "$4" && pwd)"
+OUTPUT="$5"
+VERSION="$6"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo 'Invalid package version' >&2; exit 2; }
-case "$6" in
+case "$7" in
   x86_64) DEB_ARCH=amd64; RPM_ARCH=x86_64; ASSET_ARCH=x64 ;;
   aarch64) DEB_ARCH=arm64; RPM_ARCH=aarch64; ASSET_ARCH=arm64 ;;
-  *) echo "Unsupported Linux architecture: $6" >&2; exit 2 ;;
+  *) echo "Unsupported Linux architecture: $7" >&2; exit 2 ;;
 esac
 mkdir -p "$OUTPUT"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
@@ -29,6 +30,7 @@ mkdir -p "$APP" "$ROOT/usr/bin" "$ROOT/usr/share/applications" \
   "$ROOT/usr/share/ibus/component" "$ROOT/etc/xdg/autostart"
 cp -a "$BUNDLE/." "$APP/"
 install -m 755 "$IME" "$APP/keytao-ime"
+install -m 755 "$VOICE" "$APP/keytao-voice"
 install -m 755 "$PROJECT_DIR/packaging/linux/install-update.sh" "$APP/install-update"
 cp -a "$RUNTIME" "$APP/runtime"
 ln -s runtime/rime-data "$APP/rime-data"
@@ -51,7 +53,7 @@ for source in sorted((project / 'packaging/icons').rglob('*.png')):
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, dest)
 PY
-if [[ ${7:-} == --stage-only ]]; then
+if [[ ${8:-} == --stage-only ]]; then
   echo "Staged key-tao $VERSION $DEB_ARCH/$RPM_ARCH at $ROOT"
   exit 0
 fi
@@ -61,6 +63,8 @@ fi
 # the private runtime closure. The runner keeps the template's $ORIGIN/lib.
 patchelf --set-rpath '$ORIGIN/lib' "$APP/keytao-app"
 patchelf --set-rpath '$ORIGIN/runtime/lib' "$APP/keytao-ime"
+# keytao-voice links only standard system C/C++ libraries and loads PulseAudio dynamically.
+patchelf --remove-rpath "$APP/keytao-voice"
 while IFS= read -r -d '' library; do
   patchelf --set-rpath '$ORIGIN:$ORIGIN/../runtime/lib' "$library"
 done < <(find "$APP/lib" -type f -name '*.so*' -print0)
@@ -101,6 +105,7 @@ Version: $VERSION
 Architecture: $DEB_ARCH
 Maintainer: Rea <hi@rea.ink>
 Depends: $DEB_DEPENDS
+Recommends: libpulse0
 Section: utils
 Priority: optional
 Installed-Size: $(du -sk "$ROOT/usr" | awk '{print $1}')

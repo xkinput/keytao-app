@@ -13,6 +13,7 @@ path = "src/main.rs"
 keytao-app-core = { path = "../keytao-app-core" }
 keytao-core = { path = "../keytao-core" }
 keytao-theme = { path = "../keytao-theme" }
+keytao-voice = { path = "../keytao-voice" }
 tokio = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -44,3 +45,10 @@ zbus = { version = "4", features = ["tokio"] }
 
 # System tray icon for the daemon
 ksni = "0.2"
+
+[dev-dependencies]
+freetype-rs = { version = "0.38", features = ["bundled"] }
+keytao-theme = { path = "../keytao-theme" }
+keytao-voice = { path = "../keytao-voice" }
+libc = "0.2"
+tiny-skia = "0.11"

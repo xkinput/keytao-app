@@ -19,16 +19,28 @@ mod ibus_shared;
 mod kimpanel;
 #[cfg(target_os = "linux")]
 mod panel;
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+#[path = "../../keytao-theme/src/panel_background.rs"]
+pub(crate) mod panel_background;
 mod panel_hit;
 #[cfg(any(target_os = "linux", test))]
 mod panel_scale;
 #[cfg(target_os = "linux")]
 mod reload_bus;
+#[cfg(any(target_os = "linux", test))]
+mod session_watch;
 mod surrounding;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(target_os = "linux")]
 mod upgrade_deploy;
+#[cfg(any(target_os = "linux", test))]
+mod voice;
+#[cfg(any(target_os = "linux", test))]
+mod voice_painter;
+#[cfg(any(target_os = "linux", test))]
+mod voice_wiring;
 #[cfg(target_os = "linux")]
 mod wayland_backend;
 #[cfg(target_os = "linux")]
@@ -441,6 +453,9 @@ fn install_reload_watcher(
                     Ok(reloaded) => {
                         gate.commit(requested);
                         reload_bus::set_engine_enabled(enabled);
+                        if !enabled {
+                            voice::global().on_daemon_disabled();
+                        }
                         if reloaded || enabled != was_enabled {
                             tracing::info!(enabled, "input engine changed after stamp change");
                             reload_bus::notify();
@@ -823,8 +838,10 @@ fn main() {
             })
         {
             tracing::error!("{error}; exiting keytao-ime");
+            voice::shutdown_global();
             wait_for_backend_threads(kwin_socket);
         }
+        voice::shutdown_global();
         tracing::info!("keytao-ime stopping; readiness removed");
     }
 }
@@ -836,6 +853,7 @@ pub(crate) fn stop_requested() -> bool {
 
 #[cfg(target_os = "linux")]
 fn wait_for_backend_threads(kwin_socket: bool) -> ! {
+    voice::shutdown_global();
     if kwin_socket {
         // This process owns only KWin's private, single-use WAYLAND_SOCKET.
         // It cannot reconnect through WAYLAND_DISPLAY, and has no IBus/XIM

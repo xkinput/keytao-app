@@ -3,6 +3,9 @@
 !include "nsDialogs.nsh"
 !include "TextFunc.nsh"
 !include "x64.nsh"
+!ifndef KEYTAO_VOICE_EXE
+  !define KEYTAO_VOICE_EXE "keytao-voice.exe"
+!endif
 
 Var PreflightStatus
 Var PreflightReport
@@ -165,6 +168,10 @@ Function ${Prefix}EnsureProcessesStopped
     Call ${Prefix}CheckRunningProcesses
     StrCpy $PreflightStopArg ""
     ${If} $PreflightStatus == 0
+      ; Stop the optional voice helper before replacing or removing payload files.
+      nsExec::ExecToStack /TIMEOUT=10000 '"$WINDIR\System32\taskkill.exe" /IM "${KEYTAO_VOICE_EXE}" /F'
+      Pop $0
+      Pop $1
       SetErrorLevel 0
       Return
     ${EndIf}

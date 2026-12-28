@@ -1375,6 +1375,16 @@ pub(crate) fn build_public_english_settings_bytes(
             }
         }
     }
+    match ai_shortcuts.voice {
+        keytao_core::ai_shortcuts::AiShortcut::Default => {}
+        keytao_core::ai_shortcuts::AiShortcut::Disabled => {
+            payload[keytao_core::ai_shortcuts::VOICE_HOTKEY_SETTING] =
+                serde_json::json!("disabled");
+        }
+        keytao_core::ai_shortcuts::AiShortcut::Shortcut { spec, .. } => {
+            payload[keytao_core::ai_shortcuts::VOICE_HOTKEY_SETTING] = serde_json::json!(spec);
+        }
+    }
     serde_json::to_vec(&payload).map_err(|error| error.to_string())
 }
 
@@ -1893,7 +1903,37 @@ mod tests {
         assert_eq!(value["aiAssistantHotkey"], "disabled");
         assert_eq!(value["aiLiveTranslateHotkey"], "Control+Alt+k");
         assert!(value.get("aiLivePolishHotkey").is_none());
+        assert!(value.get("voiceHotkey").is_none());
         assert!(value.get("privateToken").is_none());
+
+        std::fs::write(
+            root.path().join(keytao_core::english_mode::SETTINGS_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "englishMode": "schema",
+                "voiceHotkey": "Control+Alt+v",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bytes = build_public_english_settings_bytes(root.path(), true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["voiceHotkey"], "Control+Alt+v");
+
+        std::fs::write(
+            root.path().join(keytao_core::english_mode::SETTINGS_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "englishMode": "schema",
+                "voiceHotkey": "disabled",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bytes = build_public_english_settings_bytes(root.path(), true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["voiceHotkey"], "disabled");
+        assert!(!is_public_asset_for_test(Path::new(
+            keytao_core::english_mode::SETTINGS_LOCK_FILE
+        )));
     }
 
     #[test]

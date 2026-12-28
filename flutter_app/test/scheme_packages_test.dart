@@ -49,6 +49,15 @@ const packageRelease = ReleaseInfoDto(
 );
 
 class PackageCore extends FakeCore {
+  /// The calls without those that only read settings.
+  List<String> get actions => [
+    for (final call in calls)
+      if (!call.startsWith('get') &&
+          !call.startsWith('speechModelStatus:') &&
+          call != 'voiceInputStatus')
+        call,
+  ];
+
   List<InstalledPackageDto> packages = [keytaoPackage, xmjdPackage];
   List<SchemeUpdateDto> updates = [xmjdUpdate];
   ReleaseInfoDto latestReleaseResponse = packageRelease;
@@ -357,7 +366,7 @@ void main() {
 
     expect(await controller.updateSchemePackage('xmjd'), isFalse);
 
-    expect(core.calls, ['permission', 'permissionSettings']);
+    expect(core.actions, ['permission', 'permissionSettings']);
     expect(core.local, same(activeLocal));
     expect(controller.installedPackageFor('keytao')!.active, isTrue);
     expect(controller.installedPackageFor('xmjd')!.version, '20261101');
@@ -385,11 +394,11 @@ void main() {
     core.calls.clear();
 
     expect(await controller.activateSchemePackage('xmjd'), isTrue);
-    expect(core.calls, ['switch:xmjd']);
+    expect(core.actions, ['switch:xmjd']);
     expect(controller.busy, isFalse);
     expect(controller.deployingSchemeKey, isNull);
     expect(await controller.activateSchemePackage('xmjd'), isFalse);
-    expect(core.calls, ['switch:xmjd']);
+    expect(core.actions, ['switch:xmjd']);
   });
 
   test(
@@ -417,7 +426,7 @@ void main() {
         core.calls.clear();
 
         expect(await controller.activateSchemePackage(key), isTrue);
-        expect(core.calls, ['switch:rime_ice']);
+        expect(core.actions, ['switch:rime_ice']);
         expect(controller.activeSchemeKey, key);
       }
     },
@@ -565,7 +574,7 @@ void main() {
       expect(controller.busy, isTrue);
       expect(await controller.updateSchemePackage('xmjd'), isFalse);
       expect(await controller.removeSchemePackage('xmjd'), isFalse);
-      expect(core.calls, ['packageDownload:keytao', 'switch:keytao']);
+      expect(core.actions, ['packageDownload:keytao', 'switch:keytao']);
 
       core.deployGate!.complete();
       expect(await updating, isTrue);
@@ -594,11 +603,11 @@ void main() {
     expect(controller.deployingSchemeKey, 'xmjd');
     expect(await controller.downloadSchemePackage('keytao'), isFalse);
     expect(await controller.removeSchemePackage('xmjd'), isFalse);
-    expect(core.calls, ['switch:xmjd']);
+    expect(core.actions, ['switch:xmjd']);
 
     core.activationGate!.complete();
     await settle();
-    expect(core.calls, ['switch:xmjd']);
+    expect(core.actions, ['switch:xmjd']);
     expect(controller.busy, isTrue);
     expect(await controller.updateSchemePackage('keytao'), isFalse);
 
@@ -664,7 +673,7 @@ void main() {
       android.permission = {'granted': false, 'writable': false};
       await controller.refreshSchemeUpdates();
       expect(await controller.setPackageSchemas('xmjd', ['beta']), isTrue);
-      expect(core.calls, ['schemas:xmjd:beta']);
+      expect(core.actions, ['schemas:xmjd:beta']);
     },
   );
 
@@ -672,7 +681,7 @@ void main() {
     await controller.refreshSchemeUpdates();
 
     expect(await controller.removeSchemePackage('xmjd'), isTrue);
-    expect(core.calls, ['packageRemove:xmjd']);
+    expect(core.actions, ['packageRemove:xmjd']);
     expect(controller.installedPackageFor('xmjd'), isNull);
     expect(controller.installedPackageFor('keytao')!.active, isTrue);
     expect(controller.scheme, 'keytao');
@@ -729,7 +738,7 @@ void main() {
       expect(controller.activeSchemaLogoPath, isNull);
       expect(controller.schemaSwitches, isEmpty);
       expect(controller.setupReady, isFalse);
-      expect(core.calls, ['packageRemove:xmjd', 'englishMode', 'latest']);
+      expect(core.actions, ['packageRemove:xmjd', 'englishMode', 'latest']);
     },
   );
 
@@ -755,7 +764,7 @@ void main() {
         expect(controller.local!.installed, addonsRemain);
         expect(controller.local!.deployed, addonsRemain);
         expect(controller.setupReady, addonsRemain);
-        expect(core.calls, ['packageRemove:keytao', 'englishMode', 'latest']);
+        expect(core.actions, ['packageRemove:keytao', 'englishMode', 'latest']);
       },
     );
   }
@@ -778,7 +787,7 @@ void main() {
 
       expect(await controller.removeSchemePackage('keytao'), isTrue);
 
-      expect(core.calls, [
+      expect(core.actions, [
         'packageRemove:keytao',
         'deployImeData',
         'permission',
@@ -952,7 +961,7 @@ void main() {
       core.calls.clear();
 
       expect(await controller.downloadSchemePackage('xmjd'), isTrue);
-      expect(core.calls, ['packageDownload:xmjd']);
+      expect(core.actions, ['packageDownload:xmjd']);
       expect(core.calls.any((call) => call.startsWith('switch:')), isFalse);
       final prompt = controller.takePendingSchemaSelectionPrompt();
       expect(

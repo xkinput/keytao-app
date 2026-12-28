@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/strings.dart';
+import '../../../rust/api/core.dart' show SpeechModelStatusDto;
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/fields.dart' show paintBar;
@@ -52,6 +53,41 @@ class SpeechModelView {
     if (denom <= BigInt.zero) return 0;
     return (done.toDouble() / denom.toDouble()).clamp(0.0, 1.0);
   }
+}
+
+/// Builds a [SpeechModelView] from bridge status and live download progress.
+SpeechModelView speechModelViewFromStatus({
+  required bool isDownloading,
+  required BigInt doneBytes,
+  required BigInt totalBytes,
+  SpeechModelStatusDto? dto,
+  bool installedFallback = false,
+}) {
+  final SpeechModelPhase phase;
+  if (isDownloading) {
+    phase = SpeechModelPhase.downloading;
+  } else if (dto != null) {
+    phase = switch (dto.kind) {
+      'downloading' => SpeechModelPhase.downloading,
+      'update' => SpeechModelPhase.update,
+      'ready' => SpeechModelPhase.ready,
+      _ => installedFallback ? SpeechModelPhase.ready : SpeechModelPhase.none,
+    };
+  } else if (installedFallback) {
+    phase = SpeechModelPhase.ready;
+  } else {
+    phase = SpeechModelPhase.none;
+  }
+  return SpeechModelView(
+    phase: phase,
+    doneBytes: doneBytes,
+    totalBytes: totalBytes,
+    installedSize:
+        dto?.installedSize ?? (phase == SpeechModelPhase.ready ? dto?.size : null),
+    availableSize:
+        dto?.availableSize ?? (phase == SpeechModelPhase.update ? dto?.size : null),
+    version: dto?.version ?? dto?.installedVersion,
+  );
 }
 
 /// One system recognizer entry shown in [VoiceEngineChooser].
@@ -210,7 +246,7 @@ class SpeechModelRow extends StatelessWidget {
 
     final trailingHasIconEnd = model.phase != SpeechModelPhase.none;
     return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 72),
+      constraints: BoxConstraints(minHeight: density.isTouch ? 72 : 60),
       child: Padding(
         padding: EdgeInsets.fromLTRB(
           AppSpace.s16,
