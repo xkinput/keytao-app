@@ -29,7 +29,8 @@ mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
 use panel_background::{
-    draw_finished_rect, draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+    correction_arrow_slot_width, draw_correction_arrow, draw_finished_rect, draw_nav_chevron,
+    draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
 };
 
 use crate::panel_hit::{
@@ -197,9 +198,8 @@ fn fc_weight_to_css(fc: i32) -> u16 {
     1000
 }
 
-fn should_embolden(wanted: FontWeight, found_css_weight: u16) -> bool {
-    let wanted_css = font_weight_css(wanted);
-    wanted_css >= 600 && found_css_weight.saturating_add(150) <= wanted_css
+fn embolden_strength_for_weight(wanted: FontWeight, found_css_weight: u16) -> f32 {
+    ai_card::synthetic_bold_strength(font_weight_css(wanted), found_css_weight)
 }
 
 fn face_os2_weight(face: &Face) -> Option<u16> {
@@ -284,7 +284,7 @@ fn load_face_for_weight(
         .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
     Some(LoadedFace {
         face,
-        embolden: should_embolden(wanted, found_weight),
+        embolden_strength: embolden_strength_for_weight(wanted, found_weight),
     })
 }
 
@@ -419,7 +419,7 @@ fn load_imported_face_for_weight(
         .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
     Some(LoadedFace {
         face,
-        embolden: should_embolden(wanted, found_weight),
+        embolden_strength: embolden_strength_for_weight(wanted, found_weight),
     })
 }
 
@@ -706,7 +706,7 @@ fn detect_x11_panel_scale() -> f32 {
 
 struct LoadedFace {
     face: Face,
-    embolden: bool,
+    embolden_strength: f32,
 }
 
 struct WeightFaces {
@@ -771,6 +771,7 @@ struct CorrectionRun {
     style: ai_card::CorrectionStyle,
     strike: bool,
     baseline_up: f32,
+    arrow_whole_word: Option<bool>,
 }
 
 struct CardOptionMeasure {
@@ -2134,6 +2135,22 @@ impl PanelRenderer {
         replace_tail: Option<&str>,
         styles: ai_card::CorrectionStyles,
     ) -> Vec<CorrectionRun> {
+        let clamp_muted_weight = |weight: FontWeight| {
+            if font_weight_css(weight) < 400 {
+                FontWeight::Regular
+            } else {
+                weight
+            }
+        };
+        let mut context_style = styles.context;
+        context_style.weight = clamp_muted_weight(context_style.weight);
+        context_style.opacity = ai_card::muted_span_opacity(context_style.opacity);
+        let mut wrong_style = styles.wrong;
+        wrong_style.weight = clamp_muted_weight(wrong_style.weight);
+        wrong_style.opacity = ai_card::muted_span_opacity(wrong_style.opacity);
+        let mut arrow_style = styles.arrow;
+        arrow_style.opacity = ai_card::muted_span_opacity(arrow_style.opacity);
+
         let pieces = ai_card::correction_pieces(replace, text, replace_tail);
         let mut runs = Vec::new();
         for piece in pieces {
@@ -2142,9 +2159,10 @@ impl PanelRenderer {
                     if !ctx.is_empty() {
                         runs.push(CorrectionRun {
                             text: ctx,
-                            style: styles.context,
+                            style: context_style,
                             strike: false,
                             baseline_up: self.s(0.5),
+                            arrow_whole_word: None,
                         });
                     }
                 }
@@ -2156,22 +2174,19 @@ impl PanelRenderer {
                     if !wrong.is_empty() {
                         runs.push(CorrectionRun {
                             text: wrong.clone(),
-                            style: styles.wrong,
+                            style: wrong_style,
                             strike: true,
                             baseline_up: self.s(0.3),
+                            arrow_whole_word: None,
                         });
                     }
                     if !wrong.is_empty() && !fixed.is_empty() {
-                        let arrow = if whole_word {
-                            " → "
-                        } else {
-                            "\u{200A}→\u{200A}"
-                        };
                         runs.push(CorrectionRun {
-                            text: arrow.to_owned(),
-                            style: styles.arrow,
+                            text: String::new(),
+                            style: arrow_style,
                             strike: false,
                             baseline_up: self.s(0.8),
+                            arrow_whole_word: Some(whole_word),
                         });
                     }
                     if !fixed.is_empty() {
@@ -2180,6 +2195,7 @@ impl PanelRenderer {
                             style: styles.fixed,
                             strike: false,
                             baseline_up: 0.0,
+                            arrow_whole_word: None,
                         });
                     }
                 }
@@ -2188,10 +2204,16 @@ impl PanelRenderer {
         runs
     }
 
+    fn correction_run_width(&self, run: &CorrectionRun) -> f32 {
+        if let Some(whole_word) = run.arrow_whole_word {
+            correction_arrow_slot_width(run.style.size, whole_word)
+        } else {
+            self.text_width_weighted(&run.text, run.style.size, run.style.weight)
+        }
+    }
+
     fn measure_correction_runs(&self, runs: &[CorrectionRun]) -> f32 {
-        runs.iter()
-            .map(|run| self.text_width_weighted(&run.text, run.style.size, run.style.weight))
-            .sum()
+        runs.iter().map(|run| self.correction_run_width(run)).sum()
     }
 
     fn wrap_correction_runs(
@@ -2205,6 +2227,18 @@ impl PanelRenderer {
         let mut line_w = 0.0_f32;
 
         for run in runs {
+            if run.arrow_whole_word.is_some() {
+                let cw = self.correction_run_width(&run);
+                if line_w > 0.0 && line_w + cw > max_width {
+                    if !current_line.is_empty() {
+                        lines.push(std::mem::take(&mut current_line));
+                    }
+                    line_w = 0.0;
+                }
+                line_w += cw;
+                current_line.push(run);
+                continue;
+            }
             let mut chunk = String::new();
             for ch in run.text.chars() {
                 let mut buf = [0u8; 4];
@@ -2217,6 +2251,7 @@ impl PanelRenderer {
                             style: run.style,
                             strike: run.strike,
                             baseline_up: run.baseline_up,
+                            arrow_whole_word: None,
                         });
                     }
                     if !current_line.is_empty() {
@@ -2233,6 +2268,7 @@ impl PanelRenderer {
                     style: run.style,
                     strike: run.strike,
                     baseline_up: run.baseline_up,
+                    arrow_whole_word: None,
                 });
             }
         }
@@ -2296,10 +2332,11 @@ impl PanelRenderer {
         }
 
         let tab_font_size = self.s(9.0).max(card_label_size);
+        let tab_weight = card_theme.font.weight;
         let (tab_l, tab_t, tab_r, tab_b) =
-            self.text_bounds_weighted("Tab", tab_font_size, FontWeight::Regular);
+            self.text_bounds_weighted("Tab", tab_font_size, tab_weight);
         let tab_text_w = (tab_r - tab_l)
-            .max(self.text_width_weighted("Tab", tab_font_size, FontWeight::Regular));
+            .max(self.text_width_weighted("Tab", tab_font_size, tab_weight));
         let tab_text_h = (tab_b - tab_t).max((tab_font_size * 1.2).ceil());
         let tab_w = tab_text_w.ceil() + self.s(10.0);
         let tab_h = tab_text_h.ceil() + self.s(4.0);
@@ -2437,7 +2474,7 @@ impl PanelRenderer {
                 text_baseline,
                 bgra(ai_color),
                 tab_font_size,
-                FontWeight::Regular,
+                tab_weight,
             );
         }
 
@@ -2592,34 +2629,42 @@ impl PanelRenderer {
                     for run in line {
                         let run_color = with_opacity(text_color, run.style.opacity);
                         let run_baseline = line_baseline - run.baseline_up;
-                        let run_w = self.text_width_weighted(
-                            &run.text,
-                            run.style.size,
-                            run.style.weight,
-                        );
-                        self.draw_text_weighted(
-                            &mut pm,
-                            &run.text,
-                            draw_x,
-                            run_baseline,
-                            bgra(run_color),
-                            run.style.size,
-                            run.style.weight,
-                        );
-                        if run.strike {
-                            let strike_h = self.s(1.0).max(1.0);
-                            let strike_y = run_baseline - run.style.size * 0.34;
-                            draw_rounded_rect(
+                        let run_w = self.correction_run_width(run);
+                        if let Some(whole_word) = run.arrow_whole_word {
+                            let center_y = run_baseline - card_font_size * 0.34;
+                            draw_correction_arrow(
                                 &mut pm,
                                 draw_x,
-                                strike_y,
-                                run_w,
-                                strike_h,
-                                0.0,
-                                strike_color,
-                                strike_color,
-                                0.0,
+                                center_y,
+                                run.style.size,
+                                whole_word,
+                                run_color,
                             );
+                        } else {
+                            self.draw_text_weighted(
+                                &mut pm,
+                                &run.text,
+                                draw_x,
+                                run_baseline,
+                                bgra(run_color),
+                                run.style.size,
+                                run.style.weight,
+                            );
+                            if run.strike {
+                                let strike_h = self.s(1.0).max(1.0);
+                                let strike_y = run_baseline - run.style.size * 0.34;
+                                draw_rounded_rect(
+                                    &mut pm,
+                                    draw_x,
+                                    strike_y,
+                                    run_w,
+                                    strike_h,
+                                    0.0,
+                                    strike_color,
+                                    strike_color,
+                                    0.0,
+                                );
+                            }
                         }
                         draw_x += run_w;
                     }
@@ -2773,14 +2818,10 @@ impl PanelRenderer {
             };
             let single_option_height =
                 min_option_height.max(single_line_height + option_pad_y * 2.0);
-            let nav_font_size = font_size * 1.3;
             let nav_count = usize::from(model.navigation.can_go_previous)
                 + usize::from(model.navigation.can_go_next);
             let nav_button = if nav_count > 0 {
-                let (_, nav_top, _, nav_bottom) =
-                    self.text_bounds_weighted("‹", nav_font_size, FontWeight::Regular);
-                let arrow_height = (nav_bottom - nav_top).max(nav_font_size).ceil();
-                self.s(theme.navigation.button_size).max(arrow_height)
+                self.s(theme.navigation.button_size).max(font_size * 1.3)
             } else {
                 self.s(theme.navigation.button_size)
             };
@@ -3178,8 +3219,8 @@ impl PanelRenderer {
                     self.draw_navigation_button(
                         &mut pm,
                         rect,
-                        glyph,
-                        nav_font_size,
+                        glyph == "‹",
+                        font_size,
                         &theme,
                         hovered == Some(target) || pressed == Some(target),
                     );
@@ -3701,7 +3742,7 @@ impl PanelRenderer {
         &self,
         pm: &mut Pixmap,
         rect: PanelRect,
-        glyph: &str,
+        left: bool,
         font_size: f32,
         theme: &keytao_theme::ResolvedImeTheme,
         hovered: bool,
@@ -3719,18 +3760,15 @@ impl PanelRenderer {
                 0.0,
             );
         }
-        let (left, top, right, bottom) =
-            self.text_bounds_weighted(glyph, font_size, FontWeight::Regular);
-        let x = rect.x + (rect.width - (right - left)) * 0.5 - left;
-        let baseline = (rect.y + (rect.height - (bottom - top)) * 0.5 - top).round();
-        self.draw_text_weighted(
+        draw_nav_chevron(
             pm,
-            glyph,
-            x,
-            baseline,
-            bgra(theme.navigation.foreground),
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
             font_size,
-            FontWeight::Regular,
+            left,
+            theme.navigation.foreground,
         );
     }
 
@@ -3970,14 +4008,14 @@ impl PanelRenderer {
 
         let try_loaded = |loaded: &LoadedFace| -> Option<GlyphLayout> {
             if loaded.face.get_char_index(ch as usize).unwrap_or_default() != 0 {
-                Self::rasterize_from_face(&loaded.face, ch, size, loaded.embolden)
+                Self::rasterize_from_face(&loaded.face, ch, size, loaded.embolden_strength)
             } else {
                 None
             }
         };
         let try_symbol = |face: &Face| -> Option<GlyphLayout> {
             if face.get_char_index(ch as usize).unwrap_or_default() != 0 {
-                Self::rasterize_from_face(face, ch, size, false)
+                Self::rasterize_from_face(face, ch, size, 0.0)
             } else {
                 None
             }
@@ -4022,7 +4060,7 @@ impl PanelRenderer {
         face: &Face,
         ch: char,
         size: f32,
-        embolden: bool,
+        embolden_strength: f32,
     ) -> Option<GlyphLayout> {
         if !size.is_finite() || size <= 0.0 {
             return None;
@@ -4063,9 +4101,21 @@ impl PanelRenderer {
                 return None;
             }
             let slot = glyph.raw() as *const _ as ffi::FT_GlyphSlot;
+            let strength = ai_card::effective_synthetic_strength(ch, embolden_strength);
             unsafe {
-                if embolden {
-                    ffi::FT_GlyphSlot_Embolden(slot);
+                if strength > 0.0 {
+                    if (*slot).format == ffi::FT_GLYPH_FORMAT_OUTLINE {
+                        let xstr = ((size * 64.0 / 26.0) * strength)
+                            .clamp(0.2 * 64.0, 3.0 * 64.0)
+                            .round() as ffi::FT_Pos;
+                        let ystr = ((size * 64.0 / 42.0) * strength)
+                            .clamp(0.15 * 64.0, 2.0 * 64.0)
+                            .round() as ffi::FT_Pos;
+                        ffi::FT_Outline_EmboldenXY(&mut (*slot).outline, xstr, ystr);
+                        (*slot).advance.x += xstr;
+                    } else {
+                        ffi::FT_GlyphSlot_Embolden(slot);
+                    }
                 }
                 if ffi::FT_Render_Glyph(slot, ffi::FT_RENDER_MODE_NORMAL) != 0 {
                     return None;
@@ -6264,17 +6314,21 @@ mod tests {
 
     #[test]
     fn font_weight_embolden_lazy_loading_and_imported_ttc_selection() {
-        // Synthetic embolden rule: only when wanted >= 600 and found <= wanted - 150.
-        assert!(!should_embolden(FontWeight::Light, 300));
-        assert!(!should_embolden(FontWeight::Regular, 400));
-        assert!(!should_embolden(FontWeight::Medium, 400));
-        assert!(should_embolden(FontWeight::SemiBold, 400));
-        assert!(!should_embolden(FontWeight::SemiBold, 500));
-        assert!(!should_embolden(FontWeight::SemiBold, 700));
-        assert!(should_embolden(FontWeight::Bold, 400));
-        assert!(should_embolden(FontWeight::Bold, 500));
-        assert!(!should_embolden(FontWeight::Bold, 600));
-        assert!(!should_embolden(FontWeight::Bold, 700));
+        // Shared synthetic thickening rule (ai_card::synthetic_bold_strength):
+        // gentle 0.45 for missing Medium (500..600, found < wanted - 50),
+        // full 1.0 for missing SemiBold/Bold (>= 600, found < wanted - 150),
+        // 0.0 when a real face is close enough.
+        assert_eq!(embolden_strength_for_weight(FontWeight::Light, 300), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Regular, 400), 0.0);
+        assert!((embolden_strength_for_weight(FontWeight::Medium, 400) - 0.45).abs() < 1e-5);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Medium, 500), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 400), 1.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 500), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 700), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 400), 1.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 500), 1.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 600), 0.0);
+        assert_eq!(embolden_strength_for_weight(FontWeight::Bold, 700), 0.0);
         assert_eq!(fc_weight_to_css(80), 400);
         assert_eq!(fc_weight_to_css(100), 500);
         assert_eq!(fc_weight_to_css(180), 600);
@@ -6327,13 +6381,62 @@ mod tests {
         let (_, bold_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
         assert!(bold_w > reg_w, "expected Bold face (700) to be selected from TTC");
         assert!(renderer.weight_faces.borrow().contains_key(&700));
-        assert!(
-            !renderer.weight_faces.borrow()[&700]
+        assert_eq!(
+            renderer.weight_faces.borrow()[&700]
                 .theme_face
                 .as_ref()
                 .unwrap()
-                .embolden,
+                .embolden_strength,
+            0.0,
             "true Bold face must not be synthetically emboldened"
+        );
+
+        // Requesting Medium on a Regular-only TTC triggers gentle 0.45 thickening;
+        // measured width equals the rasterized glyph advance, and a true Medium face
+        // gets zero thickening (never thickened twice).
+        let med_path = dir.join("regular-and-medium.ttc");
+        std::fs::write(
+            &med_path,
+            build_test_ttc_with_weights(&[
+                ("KeyTaoMediumFamily", 360, 40, 220, 400),
+                ("KeyTaoMediumFamily", 420, 35, 280, 500),
+            ]),
+        )
+        .expect("write medium ttc");
+        theme.font.weight = FontWeight::Medium;
+        let (_, synth_med_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert!(
+            (renderer.weight_faces.borrow()[&500]
+                .theme_face
+                .as_ref()
+                .unwrap()
+                .embolden_strength
+                - 0.45)
+                .abs()
+                < 1e-5,
+            "missing Medium face must use gentle 0.45 thickening"
+        );
+        assert!(synth_med_w >= reg_w);
+        let measured = renderer.text_width_weighted("A", 34.0, FontWeight::Medium);
+        let drawn_adv = renderer
+            .layout_glyph('A', 34.0, FontWeight::Medium)
+            .expect("layout A")
+            .advance;
+        assert!((measured - drawn_adv).abs() < 1e-4);
+
+        theme.font.effective_family = Some("KeyTaoMediumFamily".into());
+        theme.font.effective_file = Some(med_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        theme.font.weight = FontWeight::Medium;
+        let _ = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert_eq!(
+            renderer.weight_faces.borrow()[&500]
+                .theme_face
+                .as_ref()
+                .unwrap()
+                .embolden_strength,
+            0.0,
+            "true Medium face must not be synthetically thickened"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -6357,15 +6460,26 @@ mod tests {
         theme.font.size = 24.0;
         theme.font.weight = FontWeight::Bold;
         theme.navigation.button_size = 20.0;
-        let (_, _, _, areas) = renderer.render_themed(&state, 1920.0, &theme, false);
+        let (pixels, width, _, areas) = renderer.render_themed(&state, 1920.0, &theme, false);
         let next = areas.next_page.expect("next page button");
         assert!(
-            next.height >= (24.0_f32 * 1.3).ceil(),
-            "expected nav button height >= ceil(size * 1.3), got {}",
+            next.height >= 24.0_f32 * 1.3 - 0.5,
+            "expected nav button height >= font_size * 1.3, got {}",
             next.height
         );
-        // Arrows must load Regular weight even when theme weight is Bold.
-        assert!(renderer.weight_faces.borrow().contains_key(&400));
+        // Vector chevron draws centered visible pixels without loading an extra font weight.
+        let mut ink = 0usize;
+        for y in next.y.floor() as u32..(next.y + next.height).ceil() as u32 {
+            for x in next.x.floor() as u32..(next.x + next.width).ceil() as u32 {
+                let idx = (y as usize * width as usize + x as usize) * 4;
+                if pixels.get(idx + 3).copied().unwrap_or(0) > 0
+                    && pixels[idx] != theme.panel.background.blue
+                {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 20, "expected visible vector chevron pixels, got {ink}");
         assert!(renderer.weight_faces.borrow().contains_key(&700));
     }
 
