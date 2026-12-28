@@ -283,6 +283,34 @@ fn startup_reclaims_only_unleased_abandoned_stages_without_recovery_data() {
 }
 
 #[test]
+fn install_receipt_waits_briefly_for_a_transient_stage_lease() {
+    let root = TestRoot::new();
+    let lease = stage_lease(&root.path).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(lease);
+    });
+    let receipt = InstallReceipt::new(&root.path).unwrap();
+    releaser.join().unwrap();
+    drop(receipt);
+
+    let held = stage_lease(&root.path).unwrap();
+    assert_eq!(
+        stage_lease(&root.path).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let error = match InstallReceipt::new(&root.path) {
+        Ok(_) => panic!("expected InstallReceipt::new to fail while stage lease stays held"),
+        Err(error) => error,
+    };
+    assert!(
+        error.starts_with("锁定附加方案暂存目录失败："),
+        "unexpected error: {error}"
+    );
+    drop(held);
+}
+
+#[test]
 fn failed_isolated_rollback_discards_download_and_extraction_but_keeps_backups() {
     use crate::scheme_host::tests::AddonHost;
 

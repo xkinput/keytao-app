@@ -11,7 +11,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
@@ -764,12 +764,31 @@ fn stage_owner_exited(pid: u32) -> bool {
     }
 }
 
+const STAGE_LEASE_WAIT: Duration = Duration::from_millis(300);
+const STAGE_LEASE_POLL: Duration = Duration::from_millis(10);
+
 pub(crate) fn stage_lease(root: &Path) -> io::Result<File> {
     let metadata = fs::symlink_metadata(root)?;
     if !metadata.is_dir() || is_link(&metadata) {
         return Err(io::Error::other("invalid add-on staging root"));
     }
     crate::package_fs::file_lease(&root.join(".keytao-wanxiang-stage.lock"), false)
+}
+
+fn wait_stage_lease(root: &Path) -> io::Result<File> {
+    let deadline = Instant::now() + STAGE_LEASE_WAIT;
+    loop {
+        match stage_lease(root) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep((deadline - now).min(STAGE_LEASE_POLL));
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) fn reclaim_abandoned_work(root: &Path) {
@@ -866,8 +885,8 @@ pub struct InstallReceipt {
     store_rollback: Option<tempfile::TempDir>,
     isolated: bool,
     manifest: Option<Vec<u8>>,
-    _operation: MutexGuard<'static, ()>,
     _stage_lease: File,
+    _operation: MutexGuard<'static, ()>,
 }
 
 impl InstallReceipt {
@@ -884,7 +903,8 @@ impl InstallReceipt {
             .try_lock()
             .map_err(|_| "附加方案安装或卸载正在进行中")?;
         fs::create_dir_all(root).map_err(|e| format!("创建用户目录失败：{e}"))?;
-        let stage_lease = stage_lease(root).map_err(|e| format!("锁定附加方案暂存目录失败：{e}"))?;
+        let stage_lease =
+            wait_stage_lease(root).map_err(|e| format!("锁定附加方案暂存目录失败：{e}"))?;
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         reclaim_abandoned_work_locked(&root);
         let work = loop {
@@ -908,8 +928,8 @@ impl InstallReceipt {
             store_rollback: None,
             isolated: false,
             manifest: None,
-            _operation: operation,
             _stage_lease: stage_lease,
+            _operation: operation,
         })
     }
 
