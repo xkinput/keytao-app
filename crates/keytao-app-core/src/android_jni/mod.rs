@@ -1781,13 +1781,6 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetOpti
 }
 
 #[cfg(target_os = "android")]
-#[derive(serde::Deserialize)]
-struct AndroidSwitchOptionUpdate {
-    name: String,
-    enabled: bool,
-}
-
-#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetSwitchOptions(
     mut env: JNIEnv<'_>,
@@ -1802,12 +1795,19 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetSwit
         let Some(raw) = optional_jni_text(&mut env, options_json) else {
             return std::ptr::null_mut();
         };
-        let Ok(updates) = serde_json::from_str::<Vec<AndroidSwitchOptionUpdate>>(&raw) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return std::ptr::null_mut();
         };
-        let pairs: Vec<(String, bool)> = updates
-            .into_iter()
-            .map(|entry| (entry.name, entry.enabled))
+        let Some(items) = value.as_array() else {
+            return std::ptr::null_mut();
+        };
+        let pairs: Vec<(String, bool)> = items
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.get("name")?.as_str()?.to_owned();
+                let enabled = entry.get("enabled")?.as_bool()?;
+                Some((name, enabled))
+            })
             .collect();
         let Some(state) = session.set_schema_switch_options(&pairs) else {
             return std::ptr::null_mut();
