@@ -1433,3 +1433,99 @@ fn cross_schema_request_during_temp_english_never_leaves_zero_radio_options_on()
     runtime.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn composing_private_window_switch_preserves_other_window_mars_and_updates_live_file() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-r3-f3-composing-private", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&path).unwrap();
+        let patched = base.replace(
+            "engine:\n",
+            concat!(
+                "  - options: [s2s, s2t]\n",
+                "    reset: 0\n",
+                "    states: [简体, 繁体]\n",
+                "  - name: char_priority\n",
+                "    states: [词组先, 单字先]\n",
+                "engine:\n",
+            ),
+        );
+        std::fs::write(&path, &patched).unwrap();
+    });
+
+    let normal = runtime.create_session().unwrap();
+    let private = runtime.create_session().unwrap();
+    private
+        .set_input_policy(keytao_core::InputContextPolicy::private())
+        .unwrap();
+
+    // Private window starts composing while mars=false (so its engine lags global.version).
+    assert!(private.process_key_result(b'a'.into(), 0).unwrap().accepted);
+    assert!(!private.state().preedit.is_empty());
+
+    // Other (normal) window sets mars=true via panel.
+    normal
+        .set_schema_switch_options(&[("mars".into(), true)])
+        .unwrap();
+    assert!(normal.get_option("mars"));
+    assert_eq!(
+        read_schema_switch_request(&dir).unwrap().options.get("mars"),
+        Some(&true)
+    );
+
+    // While private window is STILL composing with stale mars=false, user picks s2t
+    // and non-reset non-saved char_priority=true.
+    private
+        .set_schema_switch_options(&[("s2s".into(), false), ("s2t".into(), true)])
+        .unwrap();
+    private
+        .set_schema_switch_options(&[("char_priority".into(), true)])
+        .unwrap();
+
+    // Saved request file must keep mars=true (never clobbered by composing engine's stale mars=false).
+    let req = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(
+        req.options.get("mars"),
+        Some(&true),
+        "composing private window must not clobber mars=true in request file: {req:?}"
+    );
+    assert_eq!(req.options.get("s2t"), Some(&true));
+
+    // App reading live state must see BOTH the other window's mars=1 AND the private
+    // window's s2t=1 and non-reset non-saved char_priority=1 at once.
+    let switches = list_schema_switches(&dir).unwrap();
+    assert_eq!(
+        switch(&switches, "mars").value,
+        1,
+        "App must keep other window's mars=1 in live state"
+    );
+    assert_eq!(switch(&switches, "s2s").value, 1);
+    assert_eq!(
+        switch(&switches, "char_priority").value,
+        1,
+        "App must see private window's non-reset non-saved char_priority=1 in live state"
+    );
+
+    // Note 4: toggling ascii_mode alone in private window is also shown immediately in App.
+    private
+        .set_schema_switch_options(&[("ascii_mode".into(), true)])
+        .unwrap();
+    let switches = list_schema_switches(&dir).unwrap();
+    assert_eq!(switch(&switches, "ascii_mode").value, 1);
+    assert!(!read_schema_switch_request(&dir)
+        .unwrap()
+        .options
+        .contains_key("ascii_mode"));
+
+    // After restart, mars=true and s2t=true remain persisted.
+    drop((normal, private));
+    runtime.reload_without_deploy().unwrap();
+    let reopened = runtime.create_session().unwrap();
+    assert!(reopened.get_option("mars"));
+    assert!(reopened.get_option("s2t"));
+
+    drop(reopened);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

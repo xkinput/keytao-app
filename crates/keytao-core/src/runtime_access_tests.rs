@@ -2026,3 +2026,50 @@ fn f4_package_menu_clears_unlabelled_radio_options_and_records_when_learning() {
     runtime_log::flush_blocking(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn mobile_switch_publish_updates_live_file_for_non_reset_non_saved_switch() {
+    let Some((runtime, dir)) =
+        native_fixture("mobile_switch_publish_updates_live_file_for_non_reset_non_saved_switch")
+    else {
+        return;
+    };
+    let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let schema = std::fs::read_to_string(&path).unwrap().replace(
+        "engine:\n",
+        "  - name: char_priority\n    states: [词组先, 单字先]\nengine:\n",
+    );
+    std::fs::write(&path, schema).unwrap();
+    runtime.reload().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    // Publish initial live file at generation 0 with char_priority=false.
+    assert!(session.process_key_result(b'a'.into(), 0).is_some());
+    session.reset();
+    let before = list_schema_switches(&dir).unwrap();
+    assert_eq!(
+        before.iter().find(|s| s.name == "char_priority").unwrap().value,
+        0
+    );
+
+    // Mobile panel path publishes InputState::read(engine) to the live file
+    // immediately after recording; without that line, the live file stays at
+    // generation 0 while the request is at generation 1, so App falls back to 0.
+    // Use sensitive policy (composing=false) so desktop access.rs skips its own
+    // publish, mirroring a mobile private field where access.rs skips publish.
+    session.set_input_policy(InputContextPolicy::sensitive());
+    let updated =
+        session.set_schema_switch_options_with_publish(&[("char_priority".into(), true)], true);
+    assert!(updated.is_some());
+    let after = list_schema_switches(&dir).unwrap();
+    assert_eq!(
+        after.iter().find(|s| s.name == "char_priority").unwrap().value,
+        1,
+        "mobile publish line must update .keytao-live-switches.json for non-reset non-saved switch"
+    );
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}

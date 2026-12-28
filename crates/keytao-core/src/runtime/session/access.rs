@@ -398,7 +398,7 @@ impl ImeRuntimeSession {
                 if let Some(before) = before {
                     let after = global_input::InputState::read(engine);
                     let changed = global.publish(&before, &after);
-                    if (changed || first_input) && policy.learning && !libjd {
+                    if (changed || first_input) && !libjd {
                         PROCESS_RIME.publish_live_switches(
                             &self.dirs.user,
                             &schema_root,

@@ -225,6 +225,7 @@ impl ImeRuntimeSession {
         mode: &mut english_mode::EnglishModeController,
         ime_host: bool,
         applied: &[(String, bool)],
+        publish_engine_live: bool,
     ) -> ImeState {
         let mut state = None;
         for (name, enabled) in applied {
@@ -238,10 +239,11 @@ impl ImeRuntimeSession {
         if ime_host && !PROCESS_RIME.using_libjd() {
             engine.persist_switch_options(applied);
             let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
-            if matches!(
+            let recorded = matches!(
                 schema_switch_request::record_panel_options(&schema_root, applied),
                 Ok(true)
-            ) {
+            );
+            if publish_engine_live && recorded {
                 let live = global_input::InputState::read(engine);
                 PROCESS_RIME.publish_live_switches(&self.dirs.user, &schema_root, &live);
             }
@@ -275,7 +277,13 @@ impl ImeRuntimeSession {
                     let updates =
                         switch_option_updates(&raw_switches[*raw_index], setting, next_value)
                             .ok()?;
-                    Some(self.apply_switch_updates_locked(engine, mode, ime_host, &updates))
+                    Some(self.apply_switch_updates_locked(
+                        engine,
+                        mode,
+                        ime_host,
+                        &updates,
+                        cfg!(any(target_os = "android", target_os = "ios")),
+                    ))
                 })
                 .flatten()
             },
@@ -288,6 +296,17 @@ impl ImeRuntimeSession {
     /// config and recording the choice in `schema_switch_request` so `reset:`
     /// switches survive keyboard restart and stay aligned with the App.
     pub fn set_schema_switch_options(&self, options: &[(String, bool)]) -> Option<ImeState> {
+        self.set_schema_switch_options_with_publish(
+            options,
+            cfg!(any(target_os = "android", target_os = "ios")),
+        )
+    }
+
+    pub(crate) fn set_schema_switch_options_with_publish(
+        &self,
+        options: &[(String, bool)],
+        publish_engine_live: bool,
+    ) -> Option<ImeState> {
         if options.is_empty() {
             return None;
         }
@@ -302,7 +321,13 @@ impl ImeRuntimeSession {
                     if applied.is_empty() {
                         return None;
                     }
-                    Some(self.apply_switch_updates_locked(engine, mode, ime_host, &applied))
+                    Some(self.apply_switch_updates_locked(
+                        engine,
+                        mode,
+                        ime_host,
+                        &applied,
+                        publish_engine_live,
+                    ))
                 })
                 .flatten()
             },
