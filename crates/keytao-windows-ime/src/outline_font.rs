@@ -45,7 +45,7 @@ pub struct OutlineFont {
     effective_weight: u16,
     weight_variation: Option<f32>,
     default_width: Option<f32>,
-    embolden: bool,
+    embolden_strength: f32,
 }
 
 /// CSS Fonts Module Level 3/4 weight match rank (smaller tuple wins).
@@ -69,10 +69,30 @@ pub fn css_weight_rank(wanted: u16, candidate: u16) -> (u8, u16) {
     }
 }
 
-/// Only thicken when the wanted weight is SemiBold (600) or heavier and the
-/// closest available face is still more than 150 below it.
+/// Synthetic thickening factor when a font family lacks an intermediate or bold
+/// weight:
+/// - `1.0` (bold simulation): wanted >= 600 and no face within 150 below it
+///   (e.g. SimSun/SimHei Regular 400 when SemiBold 600 or Bold 700 is asked).
+/// - `0.45` (gentle medium): wanted in 500..600 (e.g. default theme's Medium
+///   500) and the closest CSS match is still > 50 lighter (e.g. Microsoft YaHei
+///   only ships Light 290, Regular 400, Bold 700 — no Medium 500).
+/// - `0.0`: real face is close enough; no thickening.
+pub fn synthetic_bold_strength(wanted_weight: u16, face_weight: u16) -> f32 {
+    if wanted_weight >= 600 && face_weight.saturating_add(150) < wanted_weight {
+        1.0
+    } else if (500..600).contains(&wanted_weight)
+        && face_weight.saturating_add(50) < wanted_weight
+    {
+        0.45
+    } else {
+        0.0
+    }
+}
+
+/// Only full bold simulation triggers when wanted >= 600 and no face within 150.
+#[allow(dead_code)]
 pub fn needs_synthetic_bold(wanted_weight: u16, face_weight: u16) -> bool {
-    wanted_weight >= 600 && face_weight.saturating_add(150) < wanted_weight
+    synthetic_bold_strength(wanted_weight, face_weight) >= 0.99
 }
 
 /// Select the best face index for `wanted_weight` inside a single font file or
@@ -225,14 +245,14 @@ impl OutlineFont {
             effective_weight,
             weight_variation: None,
             default_width: None,
-            embolden: false,
+            embolden_strength: 0.0,
         })
     }
 
     /// Build a face configured for `wanted_weight`: applies the `wght` axis
-    /// (and default `wdth`) on variable fonts, and enables light synthetic bold
-    /// only when `allow_synthetic_bold` is true and no real weight is within
-    /// 150 of a wanted weight >= 600.
+    /// (and default `wdth`) on variable fonts, and enables proportional
+    /// synthetic thickening when `allow_synthetic_bold` is true and the family
+    /// lacks a real face close to the requested Medium/SemiBold/Bold weight.
     pub fn with_weight(
         data: FontData,
         index: u32,
@@ -251,8 +271,11 @@ impl OutlineFont {
             Some(value) => value.round().clamp(1.0, 1000.0) as u16,
             None => static_face_weight(&face),
         };
-        let embolden =
-            allow_synthetic_bold && needs_synthetic_bold(wanted_weight, effective_weight);
+        let embolden_strength = if allow_synthetic_bold {
+            synthetic_bold_strength(wanted_weight, effective_weight)
+        } else {
+            0.0
+        };
         Some(Self {
             data,
             index,
@@ -261,7 +284,7 @@ impl OutlineFont {
             effective_weight,
             weight_variation,
             default_width,
-            embolden,
+            embolden_strength,
         })
     }
 
@@ -271,8 +294,18 @@ impl OutlineFont {
     }
 
     #[allow(dead_code)]
+    pub fn collection_index(&self) -> u32 {
+        self.index
+    }
+
+    #[allow(dead_code)]
+    pub fn embolden_strength(&self) -> f32 {
+        self.embolden_strength
+    }
+
+    #[allow(dead_code)]
     pub fn is_emboldened(&self) -> bool {
-        self.embolden
+        self.embolden_strength > 0.0
     }
 
     fn face(&self) -> Option<Face<'_>> {
@@ -368,8 +401,8 @@ impl OutlineFont {
             height,
             advance_width,
         };
-        if self.embolden && metrics.width > 0 && metrics.height > 0 {
-            embolden_coverage(metrics, coverage, px)
+        if self.embolden_strength > 0.0 && metrics.width > 0 && metrics.height > 0 {
+            embolden_coverage(metrics, coverage, px, self.embolden_strength)
         } else {
             (metrics, coverage)
         }
@@ -380,11 +413,16 @@ fn blend_over_u8(a: u8, b: u8) -> u8 {
     a + (((255 - a) as u16 * b as u16 + 127) / 255) as u8
 }
 
-/// Subtle horizontal + upward stroke thickening used only when a font family
-/// lacks a real face within 150 of a requested weight >= 600.
-fn embolden_coverage(metrics: Metrics, coverage: Vec<u8>, px: f32) -> (Metrics, Vec<u8>) {
-    let sx = (px / 26.0).clamp(0.4, 3.0);
-    let sy = (px / 42.0).clamp(0.25, 2.0);
+/// Proportional horizontal + upward stroke thickening used when a font family
+/// lacks a real Medium (500) or Bold (>=600) face.
+fn embolden_coverage(
+    metrics: Metrics,
+    coverage: Vec<u8>,
+    px: f32,
+    strength: f32,
+) -> (Metrics, Vec<u8>) {
+    let sx = (px / 26.0 * strength).clamp(0.2, 3.0);
+    let sy = (px / 42.0 * strength).clamp(0.15, 2.0);
     let pad_x = sx.ceil() as usize;
     let pad_y = sy.ceil() as usize;
     let old_w = metrics.width;
@@ -728,13 +766,15 @@ mod tests {
     #[test]
     fn synthetic_bold_triggers_only_when_no_face_within_150_of_600_plus() {
         // Single regular (400) face.
-        assert!(!needs_synthetic_bold(300, 400));
-        assert!(!needs_synthetic_bold(400, 400));
+        assert_eq!(synthetic_bold_strength(300, 400), 0.0);
+        assert_eq!(synthetic_bold_strength(400, 400), 0.0);
+        assert!((synthetic_bold_strength(500, 400) - 0.45).abs() < 1e-5);
         assert!(!needs_synthetic_bold(500, 400));
         assert!(needs_synthetic_bold(600, 400));
         assert!(needs_synthetic_bold(700, 400));
 
-        // Medium (500) face is within 150 of SemiBold (600), not Bold (700).
+        // Real Medium (500) face needs zero thickening for Medium or SemiBold.
+        assert_eq!(synthetic_bold_strength(500, 500), 0.0);
         assert!(!needs_synthetic_bold(600, 500));
         assert!(needs_synthetic_bold(700, 500));
 
@@ -763,19 +803,27 @@ mod tests {
         };
         let shared: FontData = Arc::new(data);
         let regular = OutlineFont::with_weight(Arc::clone(&shared), 0, 400, true).unwrap();
+        let medium = OutlineFont::with_weight(Arc::clone(&shared), 0, 500, true).unwrap();
         let bold = OutlineFont::with_weight(Arc::clone(&shared), 0, 700, true).unwrap();
         let no_fake = OutlineFont::with_weight(Arc::clone(&shared), 0, 700, false).unwrap();
 
         assert!(!regular.is_emboldened());
         assert!(!no_fake.is_emboldened());
         if regular.effective_weight() + 150 < 700 {
+            assert!(medium.is_emboldened());
             assert!(bold.is_emboldened());
-            let (m_reg, b_reg) = regular.rasterize('中', 24.0);
-            let (m_bold, b_bold) = bold.rasterize('中', 24.0);
+            let (m_reg, b_reg) = regular.rasterize('中', 34.0);
+            let (m_med, b_med) = medium.rasterize('中', 34.0);
+            let (m_bold, b_bold) = bold.rasterize('中', 34.0);
             let ink_reg: u64 = b_reg.iter().map(|&a| u64::from(a)).sum();
+            let ink_med: u64 = b_med.iter().map(|&a| u64::from(a)).sum();
             let ink_bold: u64 = b_bold.iter().map(|&a| u64::from(a)).sum();
-            assert!(ink_bold > ink_reg, "bold ink {ink_bold} <= regular {ink_reg}");
-            assert!(m_bold.advance_width > m_reg.advance_width);
+            assert!(
+                ink_reg < ink_med && ink_med < ink_bold,
+                "ink regular={ink_reg} medium={ink_med} bold={ink_bold}"
+            );
+            assert!(m_med.advance_width > m_reg.advance_width);
+            assert!(m_bold.advance_width > m_med.advance_width);
             assert_eq!(m_bold.ymin, m_reg.ymin);
             assert_eq!(m_bold.xmin, m_reg.xmin);
         }

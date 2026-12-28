@@ -4400,8 +4400,9 @@ mod tests {
                 .sum()
         };
         assert!(ink(FontWeight::Light) < ink(FontWeight::Regular));
-        assert!(ink(FontWeight::Regular) < ink(FontWeight::SemiBold));
-        assert_eq!(fonts.loaded_weight_count(), 3);
+        assert!(ink(FontWeight::Regular) < ink(FontWeight::Medium));
+        assert!(ink(FontWeight::Medium) < ink(FontWeight::SemiBold));
+        assert_eq!(fonts.loaded_weight_count(), 4);
 
         // Page arrows use 1.3x text size, regular weight, and button >= arrow height.
         let mut paged_theme = theme.clone();
@@ -4529,6 +4530,76 @@ mod tests {
                 base_theme.font.weight,
             )
             .expect("load real Windows system font");
+            if scheme_name == "light" {
+                println!(
+                    "panel_pictures theme font: family={:?} effective_family={:?} weight={:?} size={}",
+                    base_theme.font.family,
+                    base_theme.font.effective_family,
+                    base_theme.font.weight,
+                    base_theme.font.size,
+                );
+                let db = super::font_database();
+                for family in ["Microsoft YaHei", "Microsoft YaHei UI", "Segoe UI"] {
+                    for weight in [
+                        FontWeight::Light,
+                        FontWeight::Regular,
+                        FontWeight::Medium,
+                        FontWeight::SemiBold,
+                        FontWeight::Bold,
+                    ] {
+                        let w = super::css_weight(weight);
+                        let resolved = db.query(&fontdb::Query {
+                            families: &[fontdb::Family::Name(family)],
+                            weight: fontdb::Weight(w),
+                            stretch: fontdb::Stretch::Normal,
+                            style: fontdb::Style::Normal,
+                        });
+                        if let Some(id) = resolved {
+                            let face = db.face(id);
+                            let src = db.face_source(id);
+                            println!(
+                                "  fontdb({family}, {weight:?}={w}) -> face_w={:?} src={:?}",
+                                face.map(|f| f.weight.0),
+                                src.map(|(s, idx)| match s {
+                                    fontdb::Source::File(p) => format!("{}#{idx}", p.display()),
+                                    _ => format!("binary#{idx}"),
+                                }),
+                            );
+                        } else {
+                            println!("  fontdb({family}, {weight:?}={w}) -> None");
+                        }
+                    }
+                }
+                for weight in [
+                    FontWeight::Light,
+                    FontWeight::Regular,
+                    FontWeight::Medium,
+                    FontWeight::SemiBold,
+                    FontWeight::Bold,
+                ] {
+                    let w = super::css_weight(weight);
+                    let faces = if w == fonts.primary_weight {
+                        fonts.fonts.clone()
+                    } else {
+                        fonts.secondary_faces(w).to_vec()
+                    };
+                    let summary: Vec<String> = faces
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "idx={} eff_w={} embolden={:.2}",
+                                f.collection_index(),
+                                f.effective_weight(),
+                                f.embolden_strength()
+                            )
+                        })
+                        .collect();
+                    let ink: u64 = fonts
+                        .rasterize_weighted('好', 34.0, weight)
+                        .map_or(0, |(_, bm)| bm.iter().map(|&a| u64::from(a)).sum());
+                    println!("  loaded({weight:?}={w}): [{}] ink('好'@34px)={ink}", summary.join(", "));
+                }
+            }
             let renderer = PanelRenderer::new(fonts);
             for (orientation_name, orientation) in [
                 ("horizontal", PanelOrientation::Horizontal),
