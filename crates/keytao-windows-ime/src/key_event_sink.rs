@@ -62,8 +62,7 @@ use crate::{
         ai_shortcut_binding, ascii_mode_rejects_key, chord_keysym_for_vk, current_mod_mask,
         is_application_shortcut, is_caps_lock_vk, is_enter_vk, modifier_tap_is_alone,
         modifier_tap_keysym, rime_mod_mask_for_vk, schema_shortcut_key,
-        should_bypass_empty_composition, should_eat_key, vk_to_keysym, MatchedAiShortcut,
-        RIME_RELEASE_MASK,
+        should_bypass_empty_composition, should_eat_key, vk_to_keysym, RIME_RELEASE_MASK,
     },
     panel_anchor::{start_panel_anchor, PanelAnchor},
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
@@ -3529,10 +3528,7 @@ pub(crate) fn flush_deferred_keys(state: &SharedState) {
                 break;
             };
             state.borrow_mut().deferred_keys.pop();
-            let ai_action = result
-                .state
-                .ai_action
-                .or_else(|| key.claimed_ai_action.and_then(decode_ai_action));
+            let ai_action = result.state.ai_action;
             if ai_action.is_some()
                 || (result.accepted
                     && key.is_repeat
@@ -3760,12 +3756,14 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             state.borrow_mut().claimed_key = None;
             // Intervening application shortcuts may never reach OnKeyDown.
             let modifier = modifier_tap_keysym(vk, lparam.0);
-            if modifier.is_none() {
+            let swallowed_repeat = if modifier.is_none() {
                 state.borrow_mut().modifier_tap_press = None;
                 self.ai_tracker
                     .borrow_mut()
-                    .begin_test_key_down(input_generation, physical_key, lparam.0);
-            }
+                    .begin_test_key_down(input_generation, physical_key, lparam.0)
+            } else {
+                false
+            };
             poll_pending_key_state(&state);
             if let Some(keysym) = modifier {
                 record_modifier_press(&state, keysym, lparam.0, mods);
@@ -3780,7 +3778,8 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                     ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 )
             };
-            if schema_shortcut.is_none()
+            if !swallowed_repeat
+                && schema_shortcut.is_none()
                 && ai_shortcut.is_none()
                 && is_application_shortcut(vk, mods, composing)
             {
@@ -3799,7 +3798,8 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                         .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
                 )
             };
-            if schema_shortcut.is_none()
+            if !swallowed_repeat
+                && schema_shortcut.is_none()
                 && ai_shortcut.is_none()
                 && !chord_key
                 && !should_eat_key(vk, composing, mods)
@@ -3838,6 +3838,26 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                     ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
                 )
             };
+            let claimed_ai_action = ai_shortcut.and_then(|hit| hit.action).map(encode_ai_action);
+            if claimed_ai_action.is_some() || swallowed_repeat {
+                if !engine_ready {
+                    start_engine_warmup(&state);
+                }
+                if reload_needed {
+                    start_reload_if_needed(&state);
+                }
+                let generation = state.borrow().input_generation;
+                state.borrow_mut().claimed_key = Some((vk, lparam.0));
+                self.ai_tracker.borrow_mut().claim_ai_key(
+                    generation,
+                    ClaimedAiKey {
+                        physical_key,
+                        lparam: lparam.0,
+                        action: claimed_ai_action,
+                    },
+                );
+                return Ok(BOOL::from(true));
+            }
             let is_composing = visible || deferred_input_pending(&state, pic);
             let ascii_rejects = schema_shortcut.is_none()
                 && ai_shortcut.is_none()
@@ -3857,44 +3877,14 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 crate::state::refresh_deployment_hint(&state);
                 let eat = !is_caps_lock_vk(vk)
                     && state.borrow_mut().deferred_keys.can_queue(Instant::now());
-                let generation = state.borrow().input_generation;
                 state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
-                if eat {
-                    if let Some(hit) = ai_shortcut {
-                        self.ai_tracker.borrow_mut().claim_ai_key(
-                            generation,
-                            ClaimedAiKey {
-                                physical_key,
-                                lparam: lparam.0,
-                                keysym: hit.keysym,
-                                mods: hit.mods,
-                                action: hit.action.map(encode_ai_action),
-                            },
-                        );
-                    }
-                }
                 return Ok(BOOL::from(eat));
             }
             let eat = schema_shortcut.is_some()
                 || ai_shortcut.is_some()
                 || chord_key
                 || should_eat_key(vk, is_composing, mods);
-            let generation = state.borrow().input_generation;
             state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
-            if eat {
-                if let Some(hit) = ai_shortcut {
-                    self.ai_tracker.borrow_mut().claim_ai_key(
-                        generation,
-                        ClaimedAiKey {
-                            physical_key,
-                            lparam: lparam.0,
-                            keysym: hit.keysym,
-                            mods: hit.mods,
-                            action: hit.action.map(encode_ai_action),
-                        },
-                    );
-                }
-            }
             append_key_diagnostic!(
                 "OnTestKeyDown ready={engine_ready} reload={reload_needed} composing={is_composing} eat={eat}"
             );
@@ -4020,19 +4010,15 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 (
                     ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
                     ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    claimed_ai
-                        .map(|c| MatchedAiShortcut {
-                            keysym: c.keysym,
-                            mods: c.mods,
-                            action: c.action.and_then(decode_ai_action),
-                        })
-                        .or_else(|| {
-                            ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime))
-                        }),
+                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 )
             };
             let shortcut_hit = schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
-            if !claimed && shortcut_hit.is_none() && is_application_shortcut(vk, mods, composing) {
+            if !claimed
+                && claimed_ai.is_none()
+                && shortcut_hit.is_none()
+                && is_application_shortcut(vk, mods, composing)
+            {
                 return Ok(BOOL::from(false));
             }
             poll_engine_builds(&state);
@@ -4041,15 +4027,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 let ime_state = st.ime_state.as_ref();
                 (
                     ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    claimed_ai
-                        .map(|c| MatchedAiShortcut {
-                            keysym: c.keysym,
-                            mods: c.mods,
-                            action: c.action.and_then(decode_ai_action),
-                        })
-                        .or_else(|| {
-                            ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime))
-                        }),
+                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                     ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
                     ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
                 )
@@ -4057,6 +4035,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             let schema_shortcut =
                 schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
             if !claimed
+                && claimed_ai.is_none()
                 && schema_shortcut.is_none()
                 && !composing
                 && ascii_mode
@@ -4065,6 +4044,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 return Ok(BOOL::from(false));
             }
             if !claimed
+                && claimed_ai.is_none()
                 && schema_shortcut.is_none()
                 && !should_eat_key(vk, composing, mods)
                 && !state
@@ -4088,6 +4068,24 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 return Ok(BOOL::from(false));
             }
 
+            // A key OnTestKeyDown already claimed for an AI action (or a repeat
+            // of an already swallowed AI key) never enters the engine or the
+            // deferred queue: it launches the claimed action directly and leaves
+            // composition untouched even if settings reloaded in between.
+            if let Some(claimed) = claimed_ai {
+                let gen = state.borrow().input_generation;
+                if let Some(action_code) = self
+                    .ai_tracker
+                    .borrow_mut()
+                    .consume_claimed_key_down(gen, claimed, lparam.0)
+                {
+                    if let Some(action) = decode_ai_action(action_code) {
+                        let _ = crate::app_actions::launch_action(action.into());
+                    }
+                }
+                return Ok(BOOL::from(true));
+            }
+
             let Some((keysym, mods)) = schema_shortcut.or_else(|| {
                 vk_to_keysym(vk, lparam.0, mods).map(|key| (key, rime_mod_mask_for_vk(vk, mods)))
             }) else {
@@ -4103,7 +4101,6 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 mods: dispatch_mods,
                 enter: schema_shortcut.is_none() && is_enter_vk(vk),
                 modifier_tap: false,
-                claimed_ai_action: claimed_ai.and_then(|c| c.action),
                 is_repeat,
             };
             if deferred_input_pending(&state, Some(&context)) {
@@ -4172,12 +4169,8 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             };
             state.borrow_mut().deferred_keys.reset();
             state.borrow_mut().deployment_loaded_cached();
-            let ai_action = result
-                .state
-                .ai_action
-                .or_else(|| claimed_ai.and_then(|c| c.action).and_then(decode_ai_action));
+            let ai_action = result.state.ai_action;
             let ai_hit = ai_action.is_some()
-                || claimed_ai.is_some()
                 || (result.accepted
                     && is_repeat
                     && key_policy::is_configured_ai_shortcut(keysym, key.mods, &result.state));
@@ -4299,7 +4292,6 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 },
                 enter: false,
                 modifier_tap: is_modifier_tap,
-                claimed_ai_action: None,
                 is_repeat: false,
             };
             if deferred_input_pending(&state, Some(&context)) {
