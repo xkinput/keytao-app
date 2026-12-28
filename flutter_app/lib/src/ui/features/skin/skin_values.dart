@@ -11,6 +11,7 @@ enum SkinValue {
   accent,
   background,
   radius,
+  fontWeight,
   fontSize,
   maxWidth,
   orientation,
@@ -20,11 +21,14 @@ enum SkinValue {
 /// The saved look of the input method and, while a slider or a colour is
 /// dragged, the value under the finger.
 class SkinValues extends ChangeNotifier {
-  SkinValues(this.controller) : _source = controller.uiSettings {
+  SkinValues(this.controller)
+    : _source = controller.uiSettings,
+      _skinRevision = controller.skinRevision {
     controller.addListener(_changed);
   }
   final AppController controller;
   ImeUiSettingsDto? _source;
+  int _skinRevision;
   final _pending = <SkinValue, Object?>{};
   (SkinValue, Object?)? _queued;
   Timer? _timer;
@@ -49,6 +53,9 @@ class SkinValues extends ChangeNotifier {
 
   /// Null means the radius of the theme.
   double? get radius => _value(SkinValue.radius, _saved?.cornerRadius);
+
+  /// Pending weight while saving; null means use the theme's saved weight.
+  String? get fontWeight => _pending[SkinValue.fontWeight] as String?;
   double get fontSize => _value(SkinValue.fontSize, _saved?.fontSize ?? 18);
 
   /// Null means the default width.
@@ -64,8 +71,12 @@ class SkinValues extends ChangeNotifier {
   );
 
   void _changed() {
-    if (identical(_source, controller.uiSettings)) return;
+    if (identical(_source, controller.uiSettings) &&
+        _skinRevision == controller.skinRevision) {
+      return;
+    }
     _source = controller.uiSettings;
+    _skinRevision = controller.skinRevision;
     _clear();
   }
 
@@ -119,6 +130,7 @@ class SkinValues extends ChangeNotifier {
         cornerRadius: next as double?,
         resetCornerRadius: next == null,
       ),
+      SkinValue.fontWeight => c.saveFontWeight(next as String?),
       SkinValue.fontSize => c.saveUi(fontSize: next! as double),
       SkinValue.maxWidth => c.saveCandidatePanelMaxWidth(next as double?),
       SkinValue.orientation => c.saveUi(

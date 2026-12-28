@@ -20,14 +20,32 @@ Map<String, dynamic> skinTheme(
   BuildContext context,
   SkinValues values, [
   UiColorSchemeDto? scheme,
-]) => values.controller.cachedCandidatePanelPreview(
-  colorScheme: scheme ?? values.colorScheme,
-  accentColor: values.accent,
-  cornerRadius: values.radius,
-  backgroundColor: values.background,
-  fontSize: values.fontSize,
-  systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
-);
+]) {
+  final theme = values.controller.cachedCandidatePanelPreview(
+    colorScheme: scheme ?? values.colorScheme,
+    accentColor: values.accent,
+    cornerRadius: values.radius,
+    backgroundColor: values.background,
+    fontSize: values.fontSize,
+    systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
+  );
+  final weight = values.fontWeight;
+  if (weight == null) return theme;
+  final mobile = theme['mobile'] as Map<String, dynamic>;
+  final keyboard = mobile['keyboard'] as Map<String, dynamic>;
+  final key = keyboard['key'] as Map<String, dynamic>;
+  return {
+    ...theme,
+    'font': {...theme['font'] as Map<String, dynamic>, 'weight': weight},
+    'mobile': {
+      ...mobile,
+      'keyboard': {
+        ...keyboard,
+        'key': {...key, 'fontWeight': weight},
+      },
+    },
+  };
+}
 
 /// The keyboard of a phone in the current theme, for a `PreviewStage`.
 class SkinKeyboard extends StatelessWidget {

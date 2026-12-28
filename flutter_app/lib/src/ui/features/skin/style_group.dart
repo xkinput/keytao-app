@@ -1,10 +1,14 @@
+import 'dart:async' show unawaited;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../rust/api/types.dart' show UiColorSchemeDto;
+import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import 'color_picker.dart';
-import 'editor/theme_view.dart' show jsonAt;
+import 'editor/theme_view.dart' show hasThemeWeightOverride, jsonAt;
 import 'reset_slider.dart';
 import 'skin_previews.dart';
 import 'skin_values.dart';
@@ -22,9 +26,65 @@ class SkinStyleGroup extends StatefulWidget {
 
 class _SkinStyleGroupState extends State<SkinStyleGroup> {
   String? _error;
+  bool _hasWeightOverride = false;
+  int _snapshotGeneration = 0;
+  late int _skinRevision = _controller.skinRevision;
+  late int _libraryRevision = _controller.themeLibraryRevision;
+  late String? _activeThemeId = _controller.activeThemeId;
 
   SkinValues get _values => widget.values;
   AppController get _controller => _values.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onControllerChanged);
+    unawaited(_refreshWeightOverride());
+  }
+
+  @override
+  void didUpdateWidget(SkinStyleGroup oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.values.controller != _controller) {
+      oldWidget.values.controller.removeListener(_onControllerChanged);
+      _controller.addListener(_onControllerChanged);
+      _skinRevision = _controller.skinRevision;
+      _libraryRevision = _controller.themeLibraryRevision;
+      _activeThemeId = _controller.activeThemeId;
+      unawaited(_refreshWeightOverride());
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    final c = _controller;
+    if (c.skinRevision == _skinRevision &&
+        c.themeLibraryRevision == _libraryRevision &&
+        c.activeThemeId == _activeThemeId) {
+      return;
+    }
+    _skinRevision = c.skinRevision;
+    _libraryRevision = c.themeLibraryRevision;
+    _activeThemeId = c.activeThemeId;
+    unawaited(_refreshWeightOverride());
+  }
+
+  Future<void> _refreshWeightOverride() async {
+    final generation = ++_snapshotGeneration;
+    try {
+      final snapshot = await _controller.getThemeEditor();
+      if (!mounted || generation != _snapshotGeneration) return;
+      final has = hasThemeWeightOverride(snapshot);
+      if (has != _hasWeightOverride) {
+        setState(() => _hasWeightOverride = has);
+      }
+    } catch (_) {}
+  }
 
   Future<void> _applyFont(String family) async {
     final c = _controller, fonts = SystemFontCatalog.forController(c);
@@ -115,7 +175,19 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
         ((theme['panel'] as Map<String, dynamic>)['cornerRadius'] as num)
             .roundToDouble();
     final family = font['family'] as String? ?? '';
+    final effectiveFamily = font['effectiveFamily'] as String?;
+    final weightFamily =
+        (effectiveFamily != null && effectiveFamily.isNotEmpty)
+        ? effectiveFamily
+        : family;
+    final weight = _values.fontWeight ?? (font['weight'] as String? ?? 'regular');
+    final hasWeightOverride = _values.fontWeight != null || _hasWeightOverride;
     final fontCatalog = SystemFontCatalog.forController(c);
+    if (weightFamily.isNotEmpty && fontCatalog.families == null) {
+      unawaited(
+        fontCatalog.list().then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
     void preview(SkinValue value, String hex, String saved) =>
         hex == saved ? _values.revert(value) : _values.show(value, hex);
     return Column(
@@ -183,6 +255,53 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
                   onPress: canSave ? () => _pickFont(font) : null,
                 );
               },
+            ),
+            ListenableBuilder(
+              listenable: fontCatalog,
+              builder: (context, _) => SearchMark(
+                label: '字重',
+                radius: AppRadius.md,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: AppDensity.of(context).row,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpace.s16,
+                      AppSpace.s4,
+                      AppSpace.s8,
+                      AppSpace.s4,
+                    ),
+                    child: Row(
+                      spacing: AppSpace.s8,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '字重',
+                            style: AppDensity.of(context).labelStyle,
+                          ),
+                        ),
+                        ThemeFontWeightSelect(
+                          catalog: fontCatalog,
+                          family: weightFamily,
+                          value: weight,
+                          onChanged: canSave
+                              ? (value) =>
+                                    _values.save(SkinValue.fontWeight, value)
+                              : null,
+                        ),
+                        AppIconButton(
+                          AppIcons.arrowBackUp,
+                          label: '字重：恢复默认',
+                          onPress: canSave && hasWeightOverride
+                              ? () => _values.save(SkinValue.fontWeight, null)
+                              : null,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
         ),

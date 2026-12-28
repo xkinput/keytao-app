@@ -13,6 +13,7 @@ import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/ui/features/skin/reset_slider.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
+import 'package:keytao/src/ui/features/skin/system_font_picker.dart';
 import 'package:keytao/src/ui/features/skin/theme_cards.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -67,7 +68,7 @@ void main() {
   for (final (platform, size) in const [
     (BridgePlatform.macOs, Size(1440, 1600)),
     (BridgePlatform.windows, Size(700, 1600)),
-    (BridgePlatform.ios, Size(390, 1900)),
+    (BridgePlatform.ios, Size(390, 1980)),
   ]) {
     testWidgets('applying a theme changes no colour and no size of the App '
         'at ${size.width}', (tester) async {
@@ -78,7 +79,12 @@ void main() {
       ];
       // What shows the input theme.
       Iterable<Rect> places() => [
-        for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
+        for (final type in const [
+          PreviewStage,
+          ThemeCard,
+          ThemeColorSwatch,
+          ThemeFontWeightSelect,
+        ])
           ...rects(find.byType(type)),
         // The accent reset and radius that the theme has.
         ...rects(byLabel('主题色：恢复默认')),
@@ -265,6 +271,78 @@ void main() {
       'update dark common.font {"family":"Kaiti SC","weight":"bold"}',
     ]);
   });
+
+  for (final (platform, size) in const [
+    (BridgePlatform.windows, Size(1200, 1600)),
+    (BridgePlatform.ios, Size(390, 1980)),
+  ]) {
+    testWidgets('字重 row sits below 字体, saves both appearances, updates previews, and resets on $platform', (
+      tester,
+    ) async {
+      final app = await _open(tester, platform: platform, size: size);
+      final fontRect = tester.getRect(find.text('字体'));
+      final weightLabel = find.text('字重');
+      expect(weightLabel, findsOneWidget);
+      final weightRect = tester.getRect(weightLabel);
+      expect(weightRect.top, greaterThan(fontRect.top));
+
+      AppSelect<String> select() => tester.widget<AppSelect<String>>(
+        find.byWidgetPredicate(
+          (widget) => widget is AppSelect<String> && widget.label == '字重',
+        ),
+      );
+      expect(select().value, 'regular');
+      expect(select().options.keys, themeFontWeights.keys);
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNull);
+
+      await _tap(tester, byLabel('字重：常规'));
+      await _tap(tester, find.text('粗').last);
+      expect(app.core.calls, [
+        'update light common.font.weight "bold"',
+        'update dark common.font.weight "bold"',
+      ]);
+      expect(select().value, 'bold');
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNotNull);
+      for (final preview in tester.widgetList<CandidatePanelPreview>(
+        find.descendant(
+          of: find.byType(PreviewStage),
+          matching: find.byType(CandidatePanelPreview),
+        ),
+      )) {
+        expect(preview.theme['font']['weight'], 'bold');
+        expect(preview.theme['mobile']['keyboard']['key']['fontWeight'], 'bold');
+      }
+
+      app.core.calls.clear();
+      await _tap(tester, byLabel('字重：恢复默认'));
+      expect(app.core.calls, [
+        'update light common.font.weight null',
+        'update dark common.font.weight null',
+      ]);
+      expect(select().value, 'regular');
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNull);
+      for (final preview in tester.widgetList<CandidatePanelPreview>(
+        find.descendant(
+          of: find.byType(PreviewStage),
+          matching: find.byType(CandidatePanelPreview),
+        ),
+      )) {
+        expect(preview.theme['font']['weight'], 'regular');
+        expect(
+          preview.theme['mobile']['keyboard']['key']['fontWeight'],
+          'regular',
+        );
+      }
+
+      // Choosing a font with limited weights narrows the offered weight options.
+      await _tap(tester, find.text('字体'));
+      await _tap(tester, find.text('Kaiti SC'));
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(select().options.keys, ['regular', 'bold']);
+    });
+  }
 
   testWidgets('a thumb follows the finger and the previews every 80 ms', (
     tester,

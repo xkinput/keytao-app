@@ -38,6 +38,47 @@ String closestThemeFontWeight(String weight, List<String> supported) {
   );
 }
 
+/// The weights offered for [family] (all nine for the default font), keeping
+/// [selected] selectable if it was saved before the font changed.
+Map<String, String> themeFontWeightOptions(
+  SystemFontCatalog catalog,
+  String family, {
+  String? selected,
+}) {
+  final has = catalog.supportedWeights(family);
+  return {
+    for (final MapEntry(key: weight, value: name) in themeFontWeights.entries)
+      if (has == null || has.contains(weight) || weight == selected)
+        weight: name,
+  };
+}
+
+/// Shared weight selector for 调整输入主题 and 编辑主题.
+class ThemeFontWeightSelect extends StatelessWidget {
+  const ThemeFontWeightSelect({
+    super.key,
+    this.label = '字重',
+    required this.catalog,
+    required this.family,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final SystemFontCatalog catalog;
+  final String family;
+  final String? value;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => AppSelect<String>(
+    label: label,
+    options: themeFontWeightOptions(catalog, family, selected: value),
+    value: value ?? 'regular',
+    onChanged: onChanged,
+  );
+}
+
 bool fontFamilyMatches(String raw, String family) {
   if (family.isEmpty || raw.isEmpty) return false;
   final lower = family.toLowerCase();

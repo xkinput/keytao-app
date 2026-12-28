@@ -30,12 +30,42 @@ const _editableGradients = {
   'mobile.keyboard.key.backgroundGradient',
 };
 
+/// Which appearances in [source] carry a weight override.
+List<String> themeWeightOverrideTargets(Object? source) => [
+  for (final target in const ['light', 'dark'])
+    if (jsonAt(source, '$target.common.font.weight') != null ||
+        jsonAt(source, '$target.mobile.keyboard.key.fontWeight') != null)
+      target,
+];
+
+/// Whether an editor snapshot carries a weight override in either appearance.
+bool hasThemeWeightOverride(Object? snapshot) =>
+    themeWeightOverrideTargets(jsonAt(snapshot, 'source')).isNotEmpty;
+
 /// Writes [value] into the light or dark layer of [source], as the core does.
 /// Null takes the value out of this layer and out of the common one, with the
 /// parts that are empty then: an empty part is not the same as none.
 void editThemeSource(Json source, String target, String path, Object? value) {
   final names = path.split('.');
   if (value == null) {
+    if (path == 'common.font.weight') {
+      final hasTarget =
+          jsonAt(source[target], path) != null ||
+          jsonAt(source[target], 'mobile.keyboard.key.fontWeight') != null;
+      if (hasTarget) {
+        _remove(source, [target, ...names]);
+        _remove(source, [
+          target,
+          'mobile',
+          'keyboard',
+          'key',
+          'fontWeight',
+        ]);
+        return;
+      }
+      _remove(source, names);
+      return;
+    }
     _remove(source, names);
     _remove(source, [target, ...names]);
     return;
@@ -45,6 +75,13 @@ void editThemeSource(Json source, String target, String path, Object? value) {
     layer = (layer[name] ??= <String, dynamic>{}) as Json;
   }
   layer[names.last] = value;
+  if (path == 'common.font.weight') {
+    var keyLayer = source;
+    for (final name in [target, 'mobile', 'keyboard', 'key']) {
+      keyLayer = (keyLayer[name] ??= <String, dynamic>{}) as Json;
+    }
+    keyLayer['fontWeight'] = value;
+  }
   // A solid color picked over a gradient without a control of its own replaces
   // it, matching `crates/keytao-theme/src/editor.rs` (`edit_theme_source_field`).
   final gradient = '${path}Gradient';

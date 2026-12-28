@@ -17,6 +17,8 @@ import '../rust/api/core.dart' as core;
 import '../rust/api/timing.dart' show AppOperationName;
 import '../rust/api/types.dart';
 import '../settings/android_settings.dart';
+import '../ui/features/skin/editor/theme_view.dart'
+    show themeWeightOverrideTargets;
 import 'builtin_schemes.dart' show bundledSchemeName, isBundledSchemePackage;
 import 'operation_timing.dart';
 import 'options.dart'
@@ -8115,6 +8117,25 @@ class AppController extends ChangeNotifier {
       );
     }
     uiSettings = await core.getImeUiSettings();
+  });
+
+  Future<bool> saveFontWeight(String? weight) => _saveAppearance(() async {
+    final targets = weight == null
+        ? themeWeightOverrideTargets(
+            (jsonDecode(await core.getThemeEditor())
+                as Map<String, dynamic>)['source'],
+          )
+        : const ['light', 'dark'];
+    for (final target in targets) {
+      await core.updateThemeEditor(
+        target: target,
+        path: 'common.font.weight',
+        valueJson: weight == null ? null : jsonEncode(weight),
+      );
+    }
+    uiSettings = await core.getImeUiSettings();
+    skinRevision++;
+    themeLibraryRevision++;
   });
 
   Future<bool> _saveAppearance(Future<void> Function() save) async {

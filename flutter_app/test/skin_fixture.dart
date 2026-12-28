@@ -550,20 +550,44 @@ class SkinCore extends ShotCore {
     String? json,
   ) {
     final names = path.split('.');
-    void write(Map<String, dynamic> layer) {
-      for (final name in names.take(names.length - 1)) {
+    void write(Map<String, dynamic> layer, List<String> parts) {
+      for (final name in parts.take(parts.length - 1)) {
         layer = (layer[name] ??= <String, dynamic>{}) as Map<String, dynamic>;
       }
       if (json == null) {
-        layer.remove(names.last);
+        layer.remove(parts.last);
       } else {
-        layer[names.last] = jsonDecode(json);
+        layer[parts.last] = jsonDecode(json);
       }
     }
 
-    if (target == 'base' || json == null) write(source);
+    if (path == 'common.font.weight' && target != 'base') {
+      final layer = (source[target] ??= <String, dynamic>{}) as Map<String, dynamic>;
+      if (json == null) {
+        final hadTarget =
+            (layer['common'] as Map?)?['font']?['weight'] != null ||
+            ((layer['mobile'] as Map?)?['keyboard'] as Map?)?['key']
+                    ?['fontWeight'] !=
+                null;
+        if (hadTarget) {
+          write(layer, names);
+          write(layer, const ['mobile', 'keyboard', 'key', 'fontWeight']);
+        } else {
+          write(source, names);
+        }
+      } else {
+        write(layer, names);
+        write(layer, const ['mobile', 'keyboard', 'key', 'fontWeight']);
+      }
+      return;
+    }
+
+    if (target == 'base' || json == null) write(source, names);
     if (target != 'base') {
-      write((source[target] ??= <String, dynamic>{}) as Map<String, dynamic>);
+      write(
+        (source[target] ??= <String, dynamic>{}) as Map<String, dynamic>,
+        names,
+      );
     }
   }
 
