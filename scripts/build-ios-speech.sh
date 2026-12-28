@@ -67,7 +67,12 @@ build_one() {
         cargo rustc -p keytao-speech --offline --target "$target" $profile_flag --lib -- --crate-type staticlib
     )
 
-    source_lib="$PROJECT_DIR/target/$target/$profile_dir/libkeytao_speech.a"
+    local target_dir="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}"
+    case "$target_dir" in
+        /*) ;;
+        *) target_dir="$PROJECT_DIR/$target_dir" ;;
+    esac
+    source_lib="$target_dir/$target/$profile_dir/libkeytao_speech.a"
     [ -f "$source_lib" ] || die "missing built static library: $source_lib"
     stage_dir="$STAGE_ROOT/$runtime_name"
     mkdir -p "$stage_dir/lib" "$stage_dir/include"

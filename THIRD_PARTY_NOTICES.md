@@ -71,7 +71,8 @@ KeyTao's offline speech recognition engine (`crates/keytao-speech`) uses:
 - Minimal CPU-only ggml sources from
   [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/tree/8086439a4cea94c71a5dfb8fe4ad1546aebd640f/ggml),
   pinned to commit `8086439a4cea94c71a5dfb8fe4ad1546aebd640f` and licensed under
-  [MIT](flutter_app/assets/licenses/ggml-LICENSE.txt).
+  [MIT](flutter_app/assets/licenses/ggml-LICENSE.txt), including
+  `ggml-cpu/llamafile/sgemm.cpp` (Copyright 2024 Mozilla Foundation, MIT).
 - Optional downloadable model: SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group
   ([Model card](https://huggingface.co/FunAudioLLM/SenseVoiceSmall),
   [Model license](https://github.com/QwenAudio/SenseVoice/blob/main/MODEL_LICENSE.md)).

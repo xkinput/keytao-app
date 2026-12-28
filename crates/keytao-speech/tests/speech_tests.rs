@@ -938,8 +938,8 @@ fn model_matrix_weight_types_q8_f16_f32_all_run() {
         f.seek(SeekFrom::Start(data_offset + rel)).unwrap();
         f.read_exact(&mut raw).unwrap();
         let mut f16_bytes = Vec::with_capacity(n_elems * 2);
-        for chunk in raw.chunks_exact(4) {
-            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+        for &chunk in raw.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(chunk);
             f16_bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
         }
         f.seek(SeekFrom::Start(data_offset + rel)).unwrap();

@@ -183,7 +183,7 @@ fn main() {
             let target_samples = 300 * SAMPLE_RATE;
             let mut utt_idx = 0usize;
             while total_samples < target_samples {
-                let seg = if utt_idx % 2 == 0 { &zh } else { &en };
+                let seg = if utt_idx.is_multiple_of(2) { &zh } else { &en };
                 let expected_cuts = utt_idx + 1;
                 let t0 = Instant::now();
                 for chunk in seg.chunks(FRAME_SAMPLES) {
@@ -206,7 +206,7 @@ fn main() {
                     g.2.push(rss);
                 }
                 utt_idx += 1;
-                if utt_idx % 9 == 0 {
+                if utt_idx.is_multiple_of(9) {
                     println!(
                         "utterance {:2} ({:3}s pushed): cut_time={:.0} ms, rss={:.1} MiB",
                         utt_idx,
