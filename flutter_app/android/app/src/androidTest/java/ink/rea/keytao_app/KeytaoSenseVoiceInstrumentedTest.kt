@@ -12,7 +12,6 @@ import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.test.core.app.ApplicationProvider
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import ink.rea.keytao_app.speech.KeytaoSpeechContract
 import org.junit.Assert.assertFalse
@@ -20,7 +19,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
-import org.junit.runner.RunWith
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -32,7 +30,6 @@ import java.util.concurrent.atomic.AtomicReference
  * End-to-end instrumentation test exercising the isolated `:speech` process with the real
  * SenseVoiceSmall GGUF model and `zh.wav` via the debug-only audio-source seam.
  */
-@RunWith(AndroidJUnit4::class)
 class KeytaoSenseVoiceInstrumentedTest {
 
     private data class DictationRun(

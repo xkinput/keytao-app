@@ -79,7 +79,7 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "ink.rea.keytao_app.KeytaoAndroidTestRunner"
         buildConfigField("boolean", "GOOGLE_PLAY_DISTRIBUTION", googlePlayDistribution.toString())
     }
 

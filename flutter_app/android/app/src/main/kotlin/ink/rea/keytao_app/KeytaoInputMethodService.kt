@@ -4253,6 +4253,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, silenceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
+            if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                val debugWavRef = File(cacheDir, "speech-test/active-wav.path")
+                if (debugWavRef.isFile) {
+                    val wavPath = runCatching { debugWavRef.readText().trim() }.getOrNull()
+                    if (!wavPath.isNullOrEmpty()) {
+                        putExtra(ink.rea.keytao_app.speech.KeytaoSpeechContract.KEY_TEST_AUDIO_PATH, wavPath)
+                    }
+                }
+            }
         }
     }
 
