@@ -16,11 +16,15 @@ fi
 sed -e '/^import CKeytaoCore$/d' -e '/^enum KeyTaoIOSKeyboardConfigResolver {/,/^}/d' \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIOSConfig.swift" > "$BUILD_DIR/KeyTaoIOSConfig.swift"
 
+sed -n '/^enum KeyTaoEditHintGlyphs {/,/^}/p' \
+    "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIOSKeyboardView.swift" > "$BUILD_DIR/KeyTaoEditHintGlyphs.swift"
+
 # shellcheck disable=SC2086
 $SWIFTC \
     -module-cache-path "$BUILD_DIR/module-cache" \
     -o "$BUILD_DIR/keyboard-config-tests" \
     "$BUILD_DIR/KeyTaoIOSConfig.swift" \
+    "$BUILD_DIR/KeyTaoEditHintGlyphs.swift" \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIOSKeySoundPlayer.swift" \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIMEInteractionPolicy.swift" \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIOSFloatingLayout.swift" \

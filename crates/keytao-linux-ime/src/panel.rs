@@ -48,8 +48,29 @@ const COLOR_GLYPH_HEIGHT_FACTOR: f32 = 1.05;
 const COLOR_GLYPH_WIDTH_FACTOR: f32 = 1.35;
 const MAX_COLLECTION_FACES: isize = 32;
 const MAX_CACHED_GLYPHS: usize = 512;
-const MAX_IMPORTED_FONT_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+
+fn imported_font_size_allowed(len: u64) -> bool {
+    len > 0 && len <= keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailedImportStamp {
+    file: Option<(u64, Option<std::time::SystemTime>)>,
+    dir: Option<std::time::SystemTime>,
+}
+
+fn imported_font_stamp(path: &str) -> FailedImportStamp {
+    let path = StdPath::new(path);
+    let file = std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    let dir = path
+        .parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .and_then(|meta| meta.modified().ok());
+    FailedImportStamp { file, dir }
+}
 const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
 const MAX_COLOR_BITMAP_DIM: usize = 512;
 const MAX_GLYPH_BITMAP_BYTES: usize = 4 * 1024 * 1024;
@@ -141,7 +162,7 @@ fn font_has_any(face: &Face, samples: &[char]) -> bool {
 fn load_imported_face(library: &Library, path: &str, index: u32) -> Option<Face> {
     let face_index = isize::try_from(index).ok()?;
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMPORTED_FONT_BYTES {
+    if !meta.is_file() || !imported_font_size_allowed(meta.len()) {
         tracing::warn!("rejected imported font file: {path}");
         return None;
     }
@@ -421,6 +442,7 @@ pub struct PanelRenderer {
     font_family: String,
     font_file: Option<String>,
     font_index: u32,
+    failed_import_stamp: Option<FailedImportStamp>,
     _library: Library,
     scale: f32,
     theme_resolver: ThemeResolver,
@@ -1083,6 +1105,7 @@ impl PanelRenderer {
             font_family: String::new(),
             font_file: None,
             font_index: 0,
+            failed_import_stamp: None,
             _library: library,
             scale: clamp_panel_scale(scale),
             theme_resolver: ThemeResolver::from_default_locations(),
@@ -2167,11 +2190,22 @@ impl PanelRenderer {
             && self.font_file.as_deref() == file
             && self.font_index == index
         {
-            return;
+            let Some(failed_stamp) = self.failed_import_stamp.as_ref() else {
+                return;
+            };
+            // Retry a failed imported file only after the file or its directory changes.
+            if file.is_some_and(|path| imported_font_stamp(path) == *failed_stamp) {
+                return;
+            }
         }
         self.theme_face = None;
+        self.failed_import_stamp = None;
         self.theme_face = if let Some(path) = file {
-            load_imported_face(&self._library, path, index)
+            let face = load_imported_face(&self._library, path, index);
+            if face.is_none() {
+                self.failed_import_stamp = Some(imported_font_stamp(path));
+            }
+            face
         } else if family.is_empty() {
             None
         } else {
@@ -3857,6 +3891,66 @@ mod tests {
             clamp_pixmap_size(100_000.0, f32::NAN, 1920.0, 1080.0),
             (1920, 1)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_font_size_limit_matches_keytao_theme() {
+        let limit = keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES;
+        assert_eq!(limit, 200 * 1024 * 1024);
+        assert!(!imported_font_size_allowed(0));
+        assert!(imported_font_size_allowed(150 * 1024 * 1024));
+        assert!(imported_font_size_allowed(limit));
+        assert!(!imported_font_size_allowed(limit + 1));
+    }
+
+    #[test]
+    fn failed_imported_font_retries_when_file_or_directory_changes_not_every_paint() {
+        let dir = test_temp_dir("failed-retry");
+        let base_path = dir.join("base.ttf");
+        let target_path = dir.join("reimported.ttf");
+        std::fs::write(&base_path, build_test_ttf("KeyTaoBaseFont", 360, 40, 220))
+            .expect("write base");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: base_path.to_string_lossy().into_owned(),
+                index: 0,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+        let base_width = renderer.text_width("A", 24.0);
+
+        // 1) Missing file fails and records a stamp; repeated unchanged paints do not retry.
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert!(renderer.theme_face.is_none());
+        assert!(renderer.failed_import_stamp.is_some());
+        let _ = renderer.text_width("A", 24.0);
+        let cached = renderer.glyph_cache.borrow().len();
+        assert!(cached > 0);
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), cached);
+
+        // 2) Corrupt file written at the same path triggers a retry (still fails),
+        // and subsequent unchanged paints again avoid retrying.
+        std::fs::write(&target_path, b"corrupt font bytes").expect("write corrupt");
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert!(renderer.theme_face.is_none());
+        assert!(renderer.failed_import_stamp.is_some());
+        let _ = renderer.text_width("A", 24.0);
+        let cached_after_corrupt = renderer.glyph_cache.borrow().len();
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), cached_after_corrupt);
+
+        // 3) Good file written at the SAME path triggers a retry and succeeds.
+        std::fs::write(&target_path, build_test_ttf("Reimported", 920, 20, 880))
+            .expect("write good font");
+        renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
+        assert!(renderer.theme_face.is_some());
+        assert!(renderer.failed_import_stamp.is_none());
+        assert!(renderer.text_width("A", 24.0) > base_width);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

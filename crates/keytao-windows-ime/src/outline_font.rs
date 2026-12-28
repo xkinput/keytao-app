@@ -178,6 +178,9 @@ fn positive_fract(value: f32) -> f32 {
 
 /// Reject TrueType composite DAG bombs before `ttf_parser::Face::outline_glyph`
 /// walks them exponentially (ttf-parser caps depth at 32 but not total visits).
+// ponytail: CFF/OTF subroutine DAG bombs are not pre-scanned here (accepted risk:
+// themes carry no fonts, the user must choose the file on purpose, and a
+// system-installed OTF has the same effect).
 fn composite_within_budget(face: &Face, id: GlyphId) -> bool {
     let raw = face.raw_face();
     let (Some(glyf), Some(loca_bytes)) = (

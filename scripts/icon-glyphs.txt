@@ -28,11 +28,13 @@ circle-arrow-up
 circle-check
 circle-x
 clipboard
+clipboard=U+25A3
 clock-hour-4
 cloud
 code
 color-picker
 copy
+copy=U+2750
 corner-down-left
 cpu
 cursor-text
@@ -95,7 +97,9 @@ refresh
 row-insert-bottom
 row-insert-top
 row-remove
+scissors=U+2702
 search
+select-all=U+2611
 selector
 send
 settings
