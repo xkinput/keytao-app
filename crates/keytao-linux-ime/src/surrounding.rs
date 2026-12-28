@@ -7,11 +7,19 @@ pub struct SurroundingText {
     pending: Option<Snapshot>,
     has_selection: bool,
     pending_selection: bool,
+    /// True once `stage()` has been called since the last `done()`.
+    /// In Wayland `zwp_input_method_v2`, a `done` without a preceding
+    /// `surrounding_text` keeps the current state unchanged.
+    pending_update: bool,
 }
 
 struct Snapshot {
     text: String,
     cursor: usize,
+    /// True when updated in place by `apply_commit` rather than read directly
+    /// from the client. Good enough to verify an inline correction across
+    /// prediction/echo arrival order, but never used by `take_delete`.
+    expected: bool,
 }
 
 impl SurroundingText {
@@ -21,17 +29,30 @@ impl SurroundingText {
     pub fn stage(&mut self, text: String, cursor: u32, anchor: u32) {
         self.current = None;
         self.has_selection = false;
+        self.pending_update = true;
         let cursor = cursor as usize;
         let anchor = anchor as usize;
         self.pending_selection = cursor != anchor;
         self.pending =
-            (cursor == anchor && cursor <= text.len() && text.is_char_boundary(cursor))
-                .then_some(Snapshot { text, cursor });
+            (cursor == anchor && cursor <= text.len() && text.is_char_boundary(cursor)).then_some(
+                Snapshot {
+                    text,
+                    cursor,
+                    expected: false,
+                },
+            );
     }
 
-    pub fn done(&mut self) {
+    /// Commit any staged `surrounding_text` update. A bare `done` without a new
+    /// `surrounding_text` since the previous `done` leaves the current snapshot
+    /// unchanged and returns `false`.
+    pub fn done(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending_update) {
+            return false;
+        }
         self.current = self.pending.take();
         self.has_selection = std::mem::take(&mut self.pending_selection);
+        true
     }
 
     /// Apply a non-double-buffered surrounding-text update immediately
@@ -50,20 +71,59 @@ impl SurroundingText {
         self.pending = None;
         self.has_selection = cursor_chars != anchor_chars;
         self.pending_selection = false;
+        self.pending_update = false;
         if cursor_chars != anchor_chars {
             return;
         }
-        self.current = char_offset_to_byte(&text, cursor_chars as usize)
-            .map(|cursor| Snapshot { text, cursor });
+        self.current = char_offset_to_byte(&text, cursor_chars as usize).map(|cursor| Snapshot {
+            text,
+            cursor,
+            expected: false,
+        });
     }
 
-    /// Focus changes and our own edits invalidate both buffers. Never guess
-    /// the cursor after an edit, or replay a late snapshot optimistically.
+    /// Apply our own commit to the current snapshot in place (removing
+    /// `deleted_before` immediately before the caret first, then inserting
+    /// `inserted` at the caret) and mark the result as expected until the
+    /// client echoes a real snapshot. Unknown stays unknown: without a valid
+    /// collapsed snapshot before the commit, there is none after it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn apply_commit(&mut self, deleted_before: &str, inserted: &str) {
+        self.pending = None;
+        self.pending_selection = false;
+        self.pending_update = false;
+        if self.has_selection {
+            self.current = None;
+            self.has_selection = false;
+            return;
+        }
+        let Some(snapshot) = self.current.as_mut() else {
+            return;
+        };
+        let remove_bytes = if deleted_before.is_empty() {
+            0
+        } else if snapshot.text[..snapshot.cursor].ends_with(deleted_before) {
+            deleted_before.len()
+        } else {
+            self.current = None;
+            return;
+        };
+        let edit_start = snapshot.cursor - remove_bytes;
+        snapshot
+            .text
+            .replace_range(edit_start..snapshot.cursor, inserted);
+        snapshot.cursor = edit_start + inserted.len();
+        snapshot.expected = true;
+    }
+
+    /// Focus changes, resets, sensitive fields, reloads, and forwarded keys
+    /// invalidate both buffers. Never replay a late snapshot optimistically.
     pub fn invalidate(&mut self) {
         self.current = None;
         self.pending = None;
         self.has_selection = false;
         self.pending_selection = false;
+        self.pending_update = false;
     }
 
     /// Verify that the authoritative surrounding text immediately before the
@@ -109,9 +169,13 @@ impl SurroundingText {
         self.matches_before_cursor(orig) == Some(true)
     }
 
-    /// Consume one authoritative snapshot. Repeats must wait for a new one;
-    /// otherwise a delayed reply could make us cut into a multibyte scalar.
+    /// Consume one authoritative real snapshot (never an expected one). Repeats
+    /// must wait for a new real snapshot; otherwise a delayed reply could make
+    /// us cut into a multibyte scalar.
     pub fn take_delete(&mut self, backward: bool) -> Option<(u32, u32)> {
+        if self.current.as_ref().is_some_and(|s| s.expected) {
+            return None;
+        }
         let snapshot = self.current.take()?;
         if backward {
             let ch = snapshot.text[..snapshot.cursor].chars().next_back()?;
@@ -156,30 +220,43 @@ pub fn strip_unverified_corrections(
     if !state.prediction {
         return false;
     }
-    let before = state.candidates.len();
-    state.candidates.retain(|candidate| {
-        if !is_inline_replacement_candidate(candidate) {
-            return true;
+    let highlighted = state.highlighted_candidate_index;
+    let mut new_highlighted = None;
+    let mut kept = Vec::with_capacity(state.candidates.len());
+    let mut removed = false;
+    for (idx, candidate) in state.candidates.drain(..).enumerate() {
+        let keep = if !is_inline_replacement_candidate(&candidate) {
+            true
+        } else {
+            let has_target = candidate
+                .replace_tail
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                || candidate.replace.as_deref().is_some_and(|s| !s.is_empty());
+            has_target
+                && !surrounding.is_stale_replacement(
+                    candidate.replace.as_deref(),
+                    candidate.replace_tail.as_deref(),
+                )
+        };
+        if keep {
+            if idx == highlighted {
+                new_highlighted = Some(kept.len());
+            }
+            kept.push(candidate);
+        } else {
+            removed = true;
         }
-        let has_target = candidate
-            .replace_tail
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || candidate.replace.as_deref().is_some_and(|s| !s.is_empty());
-        has_target
-            && !surrounding.is_stale_replacement(
-                candidate.replace.as_deref(),
-                candidate.replace_tail.as_deref(),
-            )
-    });
-    if state.candidates.len() == before {
+    }
+    state.candidates = kept;
+    if !removed {
         return false;
     }
     if state.candidates.is_empty() {
         state.prediction = false;
         state.highlighted_candidate_index = 0;
-    } else if state.highlighted_candidate_index >= state.candidates.len() {
-        state.highlighted_candidate_index = 0;
+    } else {
+        state.highlighted_candidate_index = new_highlighted.unwrap_or(0);
     }
     true
 }
@@ -312,10 +389,42 @@ mod tests {
     }
 
     #[test]
-    fn done_without_surrounding_text_drops_the_previous_snapshot() {
+    fn done_without_surrounding_text_preserves_the_previous_snapshot() {
         let mut state = snapshot("中", 3);
-        state.done();
+        assert!(!state.done());
+        assert_eq!(state.matches_before_cursor("中"), Some(true));
+        assert_eq!(state.take_delete(true), Some((3, 0)));
+    }
+
+    #[test]
+    fn expected_snapshot_verifies_corrections_never_take_delete_and_unknown_stays_unknown() {
+        // Unknown stays unknown after commit when no snapshot preceded it.
+        let mut unknown = SurroundingText::default();
+        unknown.apply_commit("", "格试文本");
+        assert_eq!(unknown.matches_before_cursor("格试文本"), None);
+        assert!(!unknown.allows_inline_replacement(Some("格试文本")));
+        assert_eq!(unknown.take_delete(true), None);
+
+        // Normal commit updates real snapshot in place and marks it expected.
+        let mut state = snapshot("今天尾部", 6); // caret between "今天" and "尾部"
+        state.apply_commit("", "格试文本");
+        assert!(state.allows_inline_replacement(Some("格试文本")));
+        assert!(state.allows_inline_replacement(Some("今天格试文本")));
+        // take_delete never uses an expected snapshot.
         assert_eq!(state.take_delete(true), None);
+        assert_eq!(state.take_delete(false), None);
+
+        // Correction commit removes deleted suffix before inserting replacement.
+        state.apply_commit("试文本", "式文本");
+        assert!(state.allows_inline_replacement(Some("今天格式文本")));
+        assert!(!state.allows_inline_replacement(Some("格试文本")));
+        assert_eq!(state.take_delete(true), None);
+
+        // A real snapshot replaces the expected one and re-enables take_delete.
+        state.stage("今天格式文本尾部".into(), 18, 18);
+        assert!(state.done());
+        assert!(state.allows_inline_replacement(Some("今天格式文本")));
+        assert_eq!(state.take_delete(true), Some((3, 0)));
     }
 
     #[test]
@@ -362,16 +471,13 @@ mod tests {
         assert!(!staged.allows_inline_replacement(Some("格试文本")));
         assert!(staged.is_stale_replacement(Some("格试"), Some("格试文本")));
 
-        // Valid snapshot becomes allowed after done, then forbidden after a
-        // subsequent done without SurroundingText or after invalidate.
+        // Valid snapshot becomes allowed after done, survives a bare done,
+        // and becomes forbidden after invalidate or a mismatched snapshot.
         staged.done();
         assert!(staged.allows_inline_replacement(Some("格试文本")));
         assert!(!staged.is_stale_replacement(Some("格试"), Some("格试文本")));
-
-        let mut dropped = snapshot("格试文本", 12);
-        dropped.done();
-        assert!(!dropped.allows_inline_replacement(Some("格试文本")));
-        assert!(dropped.is_stale_replacement(Some("格试"), Some("格试文本")));
+        assert!(!staged.done());
+        assert!(staged.allows_inline_replacement(Some("格试文本")));
 
         let mut edited = snapshot("格试文本", 12);
         edited.invalidate();

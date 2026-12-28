@@ -231,7 +231,6 @@ impl IBusFactory {
                     panel_available: self.panel_available.clone(),
                     content_type: ContentTypeState::new(),
                     surrounding_text: IbusSurroundingText::default(),
-                    last_preedit_non_empty: AtomicBool::new(false),
                     signal_ctxt,
                 },
             )
@@ -305,7 +304,6 @@ pub struct IBusEngine {
     panel_available: Arc<AtomicBool>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
-    last_preedit_non_empty: AtomicBool,
     /// Signal context for paths that do not get one from the caller, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
@@ -362,6 +360,17 @@ impl IBusEngine {
         }
     }
 
+    fn note_key_left_to_application(&self, keyval: u32, state: u32) {
+        if state & keytao_core::RIME_RELEASE_MASK != 0
+            || keytao_core::key_policy::is_modifier_keysym(keyval)
+        {
+            return;
+        }
+        self.surrounding_text.invalidate();
+        self.session
+            .key_left_to_application(keyval, ibus_shared::normalize_ibus_mods(state));
+    }
+
     async fn apply_ime_state(&self, mut ime_state: ImeState, ctxt: &SignalContext<'_>) {
         let ascii_mode = ime_state.is_english_mode();
         let theme = self.theme_resolver.current();
@@ -371,18 +380,6 @@ impl IBusEngine {
             && self
                 .surrounding_text
                 .allows_inline_replacement(ime_state.replace_original.as_deref());
-        let had_preedit = self
-            .last_preedit_non_empty
-            .swap(!ime_state.preedit.is_empty(), Ordering::Relaxed);
-        if ime_state
-            .committed
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || !ime_state.preedit.is_empty()
-            || had_preedit
-        {
-            self.surrounding_text.invalidate();
-        }
         if let Some(ref text) = ime_state.committed {
             if !text.is_empty() {
                 tracing::debug!("IBus Engine CommitText: {} chars", text.chars().count());
@@ -420,14 +417,17 @@ impl IBusEngine {
                             let _ =
                                 IBusEngine::commit_text(ctxt, ibus_text_variant(ins_suffix)).await;
                         }
+                        self.surrounding_text.apply_commit(del_suffix, ins_suffix);
+                        let _ = Self::require_surrounding_text(ctxt).await;
                     }
                 } else {
                     let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(text)).await;
+                    self.surrounding_text.apply_commit("", text);
+                    let _ = Self::require_surrounding_text(ctxt).await;
                 }
             }
         }
-        self.surrounding_text
-            .strip_and_prune(&self.session, &mut ime_state);
+        self.surrounding_text.strip_unverified(&mut ime_state);
         let has_content = panel_has_composition(&ime_state, &theme.ui);
         let auxiliary_preedit = !self.draws_candidates()
             && !theme.ui.effective_embedded_composition()
@@ -513,14 +513,11 @@ impl IBusEngine {
         if change.turned_sensitive {
             self.control_alt_tap.clear();
             self.swallowed_ai_keys.clear();
-            self.surrounding_text.invalidate();
-            self.session.clear_inline_corrections();
             self.deployment.reset().await;
         }
         self.session.set_input_policy(change.policy);
         if !change.policy.composing {
             self.surrounding_text.invalidate();
-            self.session.clear_inline_corrections();
         }
         if change.turned_sensitive {
             tracing::debug!("IBus Engine: sensitive content type, passing keys through");
@@ -601,6 +598,7 @@ impl IBusEngine {
     ) -> crate::hot_update::KeyReply {
         let activity = crate::hot_update::activity();
         if !crate::reload_bus::engine_enabled() {
+            self.note_key_left_to_application(keyval, state);
             return crate::hot_update::KeyReply::new(false, activity);
         }
         let started = Instant::now();
@@ -626,6 +624,7 @@ impl IBusEngine {
             &self.theme_resolver,
         );
         let accepted = outcome.accepted();
+        let forwarded_without_ui = matches!(outcome, KeyOutcome::Forward);
         match outcome {
             KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::ClearUi => {
@@ -637,6 +636,18 @@ impl IBusEngine {
             KeyOutcome::Publish { state, .. } => {
                 self.apply_ime_state(*state, &ctxt).await;
                 runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        if !accepted {
+            self.note_key_left_to_application(keyval, state);
+            if forwarded_without_ui
+                && self.deployment.showing_prediction()
+                && !self.session.peek_state().prediction
+            {
+                self.clear_ui(&ctxt).await;
+                self.deployment
+                    .apply_state(&ImeState::empty(), false, false)
+                    .await;
             }
         }
         crate::hot_update::KeyReply::new(accepted, activity)
@@ -657,7 +668,6 @@ impl IBusEngine {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
-        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -669,7 +679,6 @@ impl IBusEngine {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
-        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -691,7 +700,6 @@ impl IBusEngine {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
-        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();

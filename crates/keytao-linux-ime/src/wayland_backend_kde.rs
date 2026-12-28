@@ -347,6 +347,7 @@ impl App {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.deployment.reset();
+        self.surrounding_text.invalidate();
         self.session.clear_composition();
         self.clear_context_preedit();
         self.clear_kimpanel();
@@ -372,7 +373,6 @@ impl App {
         self.session.set_input_policy(policy);
         if !policy.composing {
             self.surrounding_text.invalidate();
-            self.session.clear_inline_corrections();
         }
         if previous.composing && !policy.composing {
             tracing::debug!("KDE: sensitive content type, passing keys through");
@@ -550,9 +550,7 @@ impl App {
         // The content changes, so a press or hover on what was drawn before
         // must not carry over to what is drawn now.
         self.panel_pointer.clear();
-        if strip_stale_corrections(&mut state, &self.surrounding_text) {
-            self.prune_session_corrections();
-        }
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -608,18 +606,6 @@ impl App {
             && self
                 .surrounding_text
                 .allows_inline_replacement(state.replace_original.as_deref());
-        if state
-            .committed
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || !state.preedit.is_empty()
-            || self
-                .ime_state
-                .as_ref()
-                .is_some_and(|old| !old.preedit.is_empty())
-        {
-            self.surrounding_text.invalidate();
-        }
         let Some(ctx) = &self.context else { return };
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
@@ -645,11 +631,13 @@ impl App {
                             );
                             ctx.commit_string(self.serial, ins_suffix.to_owned());
                         }
+                        self.surrounding_text.apply_commit(del_suffix, ins_suffix);
                     }
                 } else {
                     tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
                     tracing::trace!("KDE commit_string: {committed:?}");
                     ctx.commit_string(self.serial, committed.clone());
+                    self.surrounding_text.apply_commit("", committed);
                 }
             }
         }
@@ -702,9 +690,20 @@ impl App {
         }
     }
 
-    fn forward_key_press(&mut self, evdev_keycode: u32) {
+    fn forward_key_press(&mut self, evdev_keycode: u32, sym: u32) {
         self.forwarded_keys.insert(evdev_keycode);
         self.forward_key(evdev_keycode, wl_keyboard::KeyState::Pressed as u32);
+        if !key_policy::is_modifier_keysym(sym) {
+            self.surrounding_text.invalidate();
+            self.session.key_left_to_application(sym, self.mods);
+            if self.panel_visible
+                && self.ime_state.as_ref().is_some_and(|s| s.prediction)
+                && !self.session.peek_state().prediction
+            {
+                self.clear_kimpanel();
+                self.hide_panel_popup();
+            }
+        }
     }
 
     fn forward_modifiers(
@@ -750,14 +749,16 @@ impl App {
         }
 
         if !self.active || !reload_bus::engine_enabled() {
-            self.forward_key_press(evdev_keycode);
+            let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym);
             return;
         }
 
         // Password and PIN fields: nothing reaches librime and nothing is drawn.
         if !self.session.input_policy().composing {
             self.swallowed_ai_keys.clear();
-            self.forward_key_press(evdev_keycode);
+            let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym);
             return;
         }
 
@@ -765,7 +766,7 @@ impl App {
         if sym_raw == xkb::keysyms::KEY_NoSymbol {
             self.control_alt_tap.clear();
             tracing::warn!("KDE IME unmapped key: forwarding without XKB translation");
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         }
 
@@ -811,11 +812,11 @@ impl App {
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
         if self.control_alt_tap.press(sym_raw, tap_mods) {
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         }
         if key_policy::should_bypass_empty_composition(sym_raw, dispatch_mods, &before_state) {
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         }
 
@@ -828,7 +829,7 @@ impl App {
             && key_policy::enter_action(&before_state) == key_policy::EnterAction::ForwardToRime
         {
             let Some(result) = self.session.process_enter() else {
-                self.forward_key_press(evdev_keycode);
+                self.forward_key_press(evdev_keycode, sym_raw);
                 return;
             };
             self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
@@ -837,7 +838,7 @@ impl App {
             self.show_panel(result.state, &theme, qh);
             runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
             if !result.accepted {
-                self.forward_key_press(evdev_keycode);
+                self.forward_key_press(evdev_keycode, sym_raw);
             }
             return;
         }
@@ -849,7 +850,7 @@ impl App {
             candidate_panel_layout(&theme),
         );
         let Some(result) = self.session.process_key_result(keysym, dispatch_mods) else {
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
             return;
         };
         if let Some(action) = result.state.ai_action {
@@ -868,7 +869,7 @@ impl App {
                 && self.session.should_forward_consumed_shortcut(sym_raw, effective_mods);
             self.show_panel(ime_state, &theme, qh);
             if forwards_shortcut {
-                self.forward_key_press(evdev_keycode);
+                self.forward_key_press(evdev_keycode, sym_raw);
             } else {
                 // The grab took this key away from KWin, so a held
                 // Backspace/arrow/select key has to repeat from here.
@@ -885,7 +886,7 @@ impl App {
             self.commit_state_to_context(&ime_state, &theme);
             self.update_kimpanel(&ime_state, &theme);
             self.show_panel(ime_state, &theme, qh);
-            self.forward_key_press(evdev_keycode);
+            self.forward_key_press(evdev_keycode, sym_raw);
         }
         runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
     }

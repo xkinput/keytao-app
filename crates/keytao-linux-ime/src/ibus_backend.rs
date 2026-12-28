@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -59,7 +59,6 @@ struct InputContext {
     theme_resolver: Arc<ThemeResolver>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
-    last_preedit_non_empty: AtomicBool,
     /// Signal context for the paths the caller does not give one, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
@@ -166,18 +165,26 @@ impl InputContext {
         if change.turned_sensitive {
             self.control_alt_tap.clear();
             self.swallowed_ai_keys.clear();
-            self.surrounding_text.invalidate();
-            self.session.clear_inline_corrections();
         }
         self.session.set_input_policy(change.policy);
         if !change.policy.composing {
             self.surrounding_text.invalidate();
-            self.session.clear_inline_corrections();
         }
         if change.turned_sensitive {
             tracing::debug!("IBus InputContext: sensitive content type, passing keys through");
             self.reset_ui(self.signal_ctxt.as_ref(), false).await;
         }
+    }
+
+    fn note_key_left_to_application(&self, keyval: u32, state: u32) {
+        if state & keytao_core::RIME_RELEASE_MASK != 0
+            || keytao_core::key_policy::is_modifier_keysym(keyval)
+        {
+            return;
+        }
+        self.surrounding_text.invalidate();
+        self.session
+            .key_left_to_application(keyval, ibus_shared::normalize_ibus_mods(state));
     }
 
     async fn apply_ime_state(
@@ -199,18 +206,6 @@ impl InputContext {
             && self
                 .surrounding_text
                 .allows_inline_replacement(ime_state.replace_original.as_deref());
-        let had_preedit = self
-            .last_preedit_non_empty
-            .swap(!ime_state.preedit.is_empty(), Ordering::Relaxed);
-        if ime_state
-            .committed
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || !ime_state.preedit.is_empty()
-            || had_preedit
-        {
-            self.surrounding_text.invalidate();
-        }
         if let Some(ref text) = ime_state.committed {
             if !text.is_empty() {
                 tracing::debug!("IBus CommitText: {} chars", text.chars().count());
@@ -241,14 +236,17 @@ impl InputContext {
                             let _ =
                                 Self::commit_text(ctxt, ibus_text_variant(ins_suffix)).await;
                         }
+                        self.surrounding_text.apply_commit(del_suffix, ins_suffix);
+                        let _ = Self::require_surrounding_text(ctxt).await;
                     }
                 } else {
                     let _ = Self::commit_text(ctxt, ibus_text_variant(text)).await;
+                    self.surrounding_text.apply_commit("", text);
+                    let _ = Self::require_surrounding_text(ctxt).await;
                 }
             }
         }
-        self.surrounding_text
-            .strip_and_prune(&self.session, &mut ime_state);
+        self.surrounding_text.strip_unverified(&mut ime_state);
         let has_content = panel_has_composition(&ime_state, &theme.ui);
 
         let (preedit, cursor) =
@@ -381,7 +379,6 @@ impl InputContext {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
-        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
         self.session.clear_composition();
@@ -396,7 +393,6 @@ impl InputContext {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
-        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
         self.session.clear_composition();
@@ -475,7 +471,6 @@ impl InputContext {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
-        self.session.clear_inline_corrections();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Disable");
         self.session.clear_composition();
@@ -540,6 +535,9 @@ impl InputContext {
     ) -> crate::hot_update::KeyReply {
         let activity = crate::hot_update::activity();
         if self.closed || !crate::reload_bus::engine_enabled() {
+            if !self.closed {
+                self.note_key_left_to_application(keyval, state);
+            }
             return crate::hot_update::KeyReply::new(false, activity);
         }
         let started = Instant::now();
@@ -574,6 +572,7 @@ impl InputContext {
             &self.theme_resolver,
         );
         let accepted = outcome.accepted();
+        let forwarded_without_ui = matches!(outcome, KeyOutcome::Forward);
         match outcome {
             KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::ClearUi => {
@@ -582,6 +581,15 @@ impl InputContext {
             KeyOutcome::Publish { state, .. } => {
                 self.apply_ime_state(*state, &ctxt, &active).await;
                 runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        if !accepted {
+            self.note_key_left_to_application(keyval, state);
+            if forwarded_without_ui
+                && self.deployment.showing_prediction()
+                && !self.session.peek_state().prediction
+            {
+                self.clear_ui(&ctxt, is_active).await;
             }
         }
         crate::hot_update::KeyReply::new(accepted, activity)
@@ -775,7 +783,6 @@ impl IBusBus {
             theme_resolver: self.theme_resolver.clone(),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            last_preedit_non_empty: AtomicBool::new(false),
             signal_ctxt,
         };
         server
@@ -1494,6 +1501,7 @@ mod tests {
         {
             let input = ctx_iface.get().await;
             let active = input.active.lock().await;
+            input.surrounding_text.prune_session(&input.session);
             let state = input.session.peek_state();
             input
                 .apply_ime_state(state, ctx_iface.signal_context(), &active)
@@ -1603,6 +1611,297 @@ mod tests {
         let after_selection = session.peek_state();
         assert_eq!(after_selection.candidates.len(), 1);
         assert_eq!(after_selection.candidates[0].text, "继续");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ibus_forwarded_key_and_arrival_orders_and_require_surrounding_after_commit() {
+        struct StaticProvider(Vec<keytao_core::PredictionItem>);
+        impl keytao_core::PredictionProvider for StaticProvider {
+            fn predict(
+                &self,
+                _request: &keytao_core::PredictionRequest,
+            ) -> Result<Vec<keytao_core::PredictionItem>, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated D-Bus daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("D-Bus daemon start timeout")
+        .unwrap();
+        let connect = || {
+            connection::Builder::address(address.trim())
+                .unwrap()
+                .build()
+        };
+        let server = connect().await.unwrap();
+        let dir = smoke_fixture::scratch_dir("ibus-fwd-orders");
+        smoke_fixture::write(&dir).unwrap();
+        let dict = dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID));
+        let text = fs::read_to_string(&dict).unwrap();
+        fs::write(&dict, text.replace("甲\taa", "格试文本\taa")).unwrap();
+        fs::write(
+            dir.join(keytao_core::english_mode::SETTINGS_FILE),
+            r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false}}"#,
+        )
+        .unwrap();
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
+        engine.init().unwrap();
+        engine.set_prediction_provider(Some(Arc::new(StaticProvider(vec![
+            keytao_core::PredictionItem {
+                text: "格式".into(),
+                kind: keytao_core::PredictionKind::Correction,
+                replace: Some("格试".into()),
+                delete_chars: Some(4),
+                commit_text: Some("格式文本".into()),
+            },
+        ]))));
+
+        let contexts = ContextOwners::default();
+        let objects = server.object_server();
+        let (x11_panel_tx, _panel_events) = std::sync::mpsc::channel();
+        objects
+            .at(
+                "/org/freedesktop/IBus",
+                IBusBus {
+                    engine,
+                    ctx_counter: Arc::new(AtomicU64::new(1)),
+                    contexts: contexts.clone(),
+                    active: ActiveContext::default(),
+                    kimpanel_ctxt: None,
+                    x11_panel_tx: Arc::new(x11_panel_tx),
+                    x11_panel_available: false,
+                    theme_resolver: Arc::new(ThemeResolver::with_system_scheme(
+                        None,
+                        None,
+                        Some(keytao_theme::EffectiveColorScheme::Light),
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = connect().await.unwrap();
+        let service = server.unique_name().unwrap().as_str();
+        let path = create_test_context(&client, service).await;
+        let ic_proxy = zbus::Proxy::new(
+            &client,
+            service,
+            &path,
+            "org.freedesktop.IBus.InputContext",
+        )
+        .await
+        .unwrap();
+        let mut require_surr_stream = ic_proxy
+            .receive_signal("RequireSurroundingText")
+            .await
+            .unwrap();
+        let mut delete_stream = ic_proxy
+            .receive_signal("DeleteSurroundingText")
+            .await
+            .unwrap();
+
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "FocusIn",
+                &(),
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), require_surr_stream.next())
+            .await
+            .expect("FocusIn RequireSurroundingText");
+
+        let ctx_iface = objects.interface::<_, InputContext>(&path).await.unwrap();
+        let session = ctx_iface.get().await.session.clone();
+        session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+        session.set_ascii_mode(false);
+
+        // 1. PROBE ibus_forwarded_key: BackSpace, Left, Ctrl+A, Ctrl+Z, Ctrl+V
+        // answered "not accepted" must invalidate surrounding_text and end prediction.
+        for (keyval, mods) in [
+            (key_policy::XK_BACK_SPACE, 0u32),
+            (key_policy::XK_LEFT, 0u32),
+            (b'a' as u32, keytao_core::RIME_MOD_CONTROL),
+            (b'z' as u32, keytao_core::RIME_MOD_CONTROL),
+            (b'v' as u32, keytao_core::RIME_MOD_CONTROL),
+        ] {
+            client
+                .call_method(
+                    Some(service),
+                    &path,
+                    Some("org.freedesktop.IBus.InputContext"),
+                    "SetSurroundingText",
+                    &(ibus_text_variant("格试文本"), 4u32, 4u32),
+                )
+                .await
+                .unwrap();
+            let accepted: bool = client
+                .call_method(
+                    Some(service),
+                    &path,
+                    Some("org.freedesktop.IBus.InputContext"),
+                    "ProcessKeyEvent",
+                    &(keyval, 0u32, mods),
+                )
+                .await
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+            assert!(!accepted);
+            let allows = ctx_iface
+                .get()
+                .await
+                .surrounding_text
+                .allows_inline_replacement(Some("格试文本"));
+            assert!(
+                !allows,
+                "ibus_forwarded_key: keyval={keyval:#x} mods={mods:#x} must invalidate surrounding_text"
+            );
+        }
+
+        // 2. Order B (prediction before echo) + RequireSurroundingText after CommitText.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant(""), 0u32, 0u32),
+            )
+            .await
+            .unwrap();
+        // Commit "格试文本" through ProcessKeyEvent ('a', 'a', Space).
+        for keyval in [b'a' as u32, b'a' as u32, key_policy::XK_SPACE] {
+            let _: bool = client
+                .call_method(
+                    Some(service),
+                    &path,
+                    Some("org.freedesktop.IBus.InputContext"),
+                    "ProcessKeyEvent",
+                    &(keyval, 0u32, 0u32),
+                )
+                .await
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+        }
+        // Must emit RequireSurroundingText after CommitText.
+        tokio::time::timeout(Duration::from_secs(2), require_surr_stream.next())
+            .await
+            .expect("IBus must emit RequireSurroundingText after CommitText")
+            .unwrap();
+        // Wait for prediction to arrive BEFORE client echoes SetSurroundingText.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.peek_state().prediction {
+            assert!(Instant::now() < deadline, "timed out waiting for IBus Order B prediction");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Expected snapshot verifies correction in Order B -> Tab accepts & deletes!
+        let tab_accepted: bool = client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "ProcessKeyEvent",
+                &(key_policy::XK_TAB, 0u32, 0u32),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert!(tab_accepted, "IBus Order B: Tab must accept verified correction");
+        let del = tokio::time::timeout(Duration::from_secs(2), delete_stream.next())
+            .await
+            .expect("IBus Order B: expected DeleteSurroundingText")
+            .unwrap();
+        assert_eq!(del.body().deserialize::<(i32, u32)>().unwrap(), (-3, 3));
+
+        // 3. Order A (echo before prediction) + click (new SetSurroundingText) clears card.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant(""), 0u32, 0u32),
+            )
+            .await
+            .unwrap();
+        for keyval in [b'a' as u32, b'a' as u32, key_policy::XK_SPACE] {
+            let _: bool = client
+                .call_method(
+                    Some(service),
+                    &path,
+                    Some("org.freedesktop.IBus.InputContext"),
+                    "ProcessKeyEvent",
+                    &(keyval, 0u32, 0u32),
+                )
+                .await
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+        }
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("格试文本"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.peek_state().prediction {
+            assert!(Instant::now() < deadline, "timed out waiting for IBus Order A prediction");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Click moves caret to unrelated text -> clears card; Tab is not accepted and deletes nothing.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("别的内容"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
+        assert!(!session.peek_state().prediction);
+        let tab_after_click: bool = client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "ProcessKeyEvent",
+                &(key_policy::XK_TAB, 0u32, 0u32),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert!(!tab_after_click);
 
         let _ = fs::remove_dir_all(dir);
     }

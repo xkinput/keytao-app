@@ -451,9 +451,7 @@ impl App {
         // The content changes, so a press or hover on what was drawn before
         // must not carry over to what is drawn now.
         self.panel_pointer.clear();
-        if strip_stale_corrections(&mut state, &self.surrounding_text) {
-            self.prune_session_corrections();
-        }
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -509,18 +507,6 @@ impl App {
             && self
                 .surrounding_text
                 .allows_inline_replacement(state.replace_original.as_deref());
-        if state
-            .committed
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || !state.preedit.is_empty()
-            || self
-                .ime_state
-                .as_ref()
-                .is_some_and(|old| !old.preedit.is_empty())
-        {
-            self.surrounding_text.invalidate();
-        }
         let Some(im) = &self.input_method else { return };
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
@@ -545,11 +531,13 @@ impl App {
                             );
                             im.commit_string(ins_suffix.to_owned());
                         }
+                        self.surrounding_text.apply_commit(del_suffix, ins_suffix);
                     }
                 } else {
                     tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
                     tracing::trace!("Wayland commit_string: {committed:?}");
                     im.commit_string(committed.clone());
+                    self.surrounding_text.apply_commit("", committed);
                 }
             }
         }
@@ -563,7 +551,6 @@ impl App {
     }
 
     fn clear_client_preedit(&mut self) {
-        self.surrounding_text.invalidate();
         let Some(im) = &self.input_method else { return };
         im.set_preedit_string(String::new(), 0, 0);
         im.commit(self.serial);
@@ -582,7 +569,6 @@ impl App {
         self.session.set_input_policy(policy);
         if !policy.composing {
             self.surrounding_text.invalidate();
-            self.session.clear_inline_corrections();
         }
         if previous.composing && !policy.composing {
             tracing::debug!("Wayland: sensitive content type, passing keys through");
@@ -672,6 +658,7 @@ impl App {
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.deployment.reset();
+        self.surrounding_text.invalidate();
         self.session.clear_composition();
         self.clear_client_preedit();
         self.mode_hint_until = None;
@@ -885,8 +872,8 @@ impl App {
             // it switches mode).  Publishing the state before forwarding is
             // what keeps those characters from being dropped.
             self.apply_state_to_input_method(&ime_state, &theme);
-            self.forward_unhandled_key(evdev_keycode, sym_raw);
             self.show_panel(ime_state, &theme, qh);
+            self.forward_unhandled_key(evdev_keycode, sym_raw);
             runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
             return;
         }
@@ -1017,7 +1004,6 @@ impl App {
 
     fn forward_unhandled_key(&mut self, evdev_keycode: u32, sym: u32) {
         if self.virtual_keyboard.is_some() && self.virtual_keymap.is_some() {
-            self.surrounding_text.invalidate();
             self.forwarded_keys.insert(evdev_keycode);
             self.forward_physical_key(evdev_keycode, WL_KEY_PRESSED);
         } else if self.forward_text_key(sym) {
@@ -1027,6 +1013,16 @@ impl App {
                 evdev_keycode,
                 key_repeats(self.xkb_keymap.as_ref(), evdev_keycode),
             );
+        }
+        if !key_policy::is_modifier_keysym(sym) {
+            self.surrounding_text.invalidate();
+            self.session.key_left_to_application(sym, self.mods);
+            if self.panel_visible
+                && self.ime_state.as_ref().is_some_and(|s| s.prediction)
+                && !self.session.peek_state().prediction
+            {
+                self.hide_panel_popup();
+            }
         }
     }
 
@@ -1054,14 +1050,12 @@ impl App {
         match sym {
             // Space
             0x0020 => {
-                self.surrounding_text.invalidate();
                 im.commit_string(" ".into());
                 im.commit(self.serial);
                 true
             }
             // Return / KP_Enter
             0xff0d | 0xff8d => {
-                self.surrounding_text.invalidate();
                 im.commit_string("\n".into());
                 im.commit(self.serial);
                 true
@@ -1078,7 +1072,6 @@ impl App {
             }
             // Tab
             0xff09 => {
-                self.surrounding_text.invalidate();
                 im.commit_string("\t".into());
                 im.commit(self.serial);
                 true
@@ -1088,7 +1081,6 @@ impl App {
                 // path. Rime declines plain digits and ASCII-mode letters;
                 // they still need to reach the client as committed text.
                 if let Some(ch) = unhandled_keysym_text(sym, self.mods) {
-                    self.surrounding_text.invalidate();
                     im.commit_string(ch.to_string());
                     im.commit(self.serial);
                     true
@@ -1214,15 +1206,16 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 // `done` makes every double-buffered event since the last one
                 // current, in the order the protocol lists them.
                 state.serial = state.serial.wrapping_add(1);
-                state.surrounding_text.done();
-                let session_pruned = state.prune_session_corrections();
-                if state.panel_visible {
-                    if let Some(mut shown) = state.ime_state.clone() {
-                        if strip_stale_corrections(&mut shown, &state.surrounding_text)
-                            || session_pruned
-                        {
-                            let theme = state.theme_resolver.current();
-                            state.show_panel(shown, &theme, qh);
+                if state.surrounding_text.done() {
+                    let session_pruned = state.prune_session_corrections();
+                    if state.panel_visible {
+                        if let Some(mut shown) = state.ime_state.clone() {
+                            if strip_stale_corrections(&mut shown, &state.surrounding_text)
+                                || session_pruned
+                            {
+                                let theme = state.theme_resolver.current();
+                                state.show_panel(shown, &theme, qh);
+                            }
                         }
                     }
                 }
@@ -1247,16 +1240,14 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                             state.hide_panel_popup();
                         }
                         state.surrounding_text.invalidate();
-                        let cleared = state.session.clear_inline_corrections();
-                        if cleared
-                            || (state.panel_visible
-                                && state.ime_state.as_ref().is_some_and(|shown| {
-                                    shown.prediction
-                                        && shown
-                                            .candidates
-                                            .iter()
-                                            .any(crate::surrounding::is_inline_replacement_candidate)
-                                }))
+                        if state.panel_visible
+                            && state.ime_state.as_ref().is_some_and(|shown| {
+                                shown.prediction
+                                    && shown
+                                        .candidates
+                                        .iter()
+                                        .any(crate::surrounding::is_inline_replacement_candidate)
+                            })
                         {
                             let current = state.session.peek_state();
                             let theme = state.theme_resolver.current();
@@ -1276,7 +1267,6 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     // to be published again or the client and Rime silently
                     // disagree about what is being typed.  A sensitive content
                     // type has already emptied the session by now.
-                    state.prune_session_corrections();
                     let mut current = state.session.state();
                     strip_stale_corrections(&mut current, &state.surrounding_text);
                     if !current.preedit.is_empty() || !current.candidates.is_empty() {
@@ -1984,17 +1974,26 @@ mod tests {
             let mut app = super::App::new(session);
             app.renderer = None;
             app.input_method = Some(im.clone());
-            // Install minimal XKB keymap with Tab (15), 1 (2), Return (28).
+            // Install minimal XKB keymap with Tab (15), 1 (2), Return (28),
+            // BackSpace (14), Left (105), a (30), z (44), v (47).
             let keymap = "\
 xkb_keymap {
-  xkb_keycodes { minimum = 8; maximum = 255; <TAB> = 23; <AE01> = 10; <RTRN> = 36; <AC01> = 38; };
+  xkb_keycodes {
+    minimum = 8; maximum = 255;
+    <AE01> = 10; <BKSP> = 22; <TAB> = 23; <RTRN> = 36;
+    <AC01> = 38; <AB01> = 52; <AB04> = 55; <LEFT> = 113;
+  };
   xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };
   xkb_compatibility {};
   xkb_symbols {
-    key <TAB> { [ Tab ] };
     key <AE01> { [ 1 ] };
+    key <BKSP> { [ BackSpace ] };
+    key <TAB>  { [ Tab ] };
     key <RTRN> { [ Return ] };
     key <AC01> { [ a ] };
+    key <AB01> { [ z ] };
+    key <AB04> { [ v ] };
+    key <LEFT> { [ Left ] };
   };
 };";
             let km = super::xkb::Keymap::new_from_string(
@@ -2046,14 +2045,6 @@ xkb_keymap {
             use wayland_client::Proxy;
             let id = self.im.id().protocol_id();
             self.event(id, 0, &[]); // activate
-            self.event(id, 5, &[]); // done
-            self.dispatch();
-        }
-
-        fn send_deactivate_done(&mut self) {
-            use wayland_client::Proxy;
-            let id = self.im.id().protocol_id();
-            self.event(id, 1, &[]); // deactivate
             self.event(id, 5, &[]); // done
             self.dispatch();
         }
@@ -2182,12 +2173,16 @@ xkb_keymap {
         comp.commit_and_receive_correction();
         assert!(comp.app.session.peek_state().prediction);
 
-        // Deactivate starts the 180 ms debounce; correction must be cleared IMMEDIATELY, not after debounce.
-        comp.send_deactivate_done();
+        // Deactivate starts the 180 ms debounce; correction must be cleared IMMEDIATELY
+        // on Deactivate itself, even before Done arrives (catching D-L2).
+        let id = comp.im.id().protocol_id();
+        comp.event(id, 1, &[]); // deactivate only
+        comp.dispatch();
         assert!(
             !comp.app.session.peek_state().prediction,
-            "deactivate must clear inline correction from session immediately before debounce expires"
+            "deactivate must clear inline correction from session immediately before Done or debounce"
         );
+        comp.send_done_only();
 
         // Focus switches to Field B inside the debounce window without SurroundingText.
         comp.send_activate_done();
@@ -2201,5 +2196,172 @@ xkb_keymap {
             !reqs.iter().any(|&(id, op)| id == im_id && op == 2),
             "focus switch inside debounce must not delete text on Field B, got reqs={reqs:?}"
         );
+    }
+
+    #[test]
+    fn v2_order_b_and_bare_done_and_forwarded_keys_and_click() {
+        use wayland_client::Proxy;
+        let mut comp = V2Compositor::new(vec![keytao_core::PredictionItem {
+            text: "格式".into(),
+            kind: keytao_core::PredictionKind::Correction,
+            replace: Some("格试".into()),
+            delete_chars: Some(4),
+            commit_text: Some("格式文本".into()),
+        }]);
+        let im_id = comp.im.id().protocol_id();
+        let theme = super::ResolvedImeTheme::default();
+        comp.send_activate_done();
+
+        // Helper: commit "格试文本" through the real Wayland commit path and wait for prediction.
+        let commit_and_wait = |comp: &mut V2Compositor| {
+            let _ = comp.app.session.process_key_result(b'a' as u32, 0);
+            let _ = comp.app.session.process_key_result(b'a' as u32, 0);
+            let commit = comp.app.session.select_candidate_on_page(0).unwrap();
+            assert_eq!(commit.committed.as_deref(), Some("格试文本"));
+            comp.app.apply_state_to_input_method(&commit, &theme);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !comp.app.session.peek_state().prediction {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for correction overlay");
+                let _ = comp.arrivals.recv_timeout(rem);
+            }
+        };
+
+        // 1. PROBE v2_order_b: initial SurroundingText("", 0, 0), commit "格试文本",
+        // prediction arrives BEFORE client echoes SurroundingText.
+        comp.send_surrounding_done("", 0, 0);
+        commit_and_wait(&mut comp);
+        {
+            let qh = comp.queue.handle();
+            comp.app.handle_prediction(&qh);
+        }
+        assert!(
+            comp.app.session.peek_state().prediction,
+            "v2_order_b: expected snapshot must verify correction when prediction arrives before client echo"
+        );
+        comp.requests();
+        {
+            let qh = comp.queue.handle();
+            comp.app
+                .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh); // Tab accepts
+        }
+        let reqs = comp.requests();
+        assert!(
+            reqs.iter().any(|&(id, op)| id == im_id && op == 2),
+            "v2_order_b: Tab must accept verified correction, got reqs={reqs:?}"
+        );
+
+        // 2. PROBE v2_order_a_bare_done: echo before prediction + bare Done must keep card.
+        comp.send_surrounding_done("", 0, 0);
+        commit_and_wait(&mut comp);
+        comp.send_surrounding_done("格试文本", 12, 12);
+        comp.send_done_only(); // bare Done without SurroundingText
+        {
+            let qh = comp.queue.handle();
+            comp.app.handle_prediction(&qh);
+        }
+        assert!(
+            comp.app.session.peek_state().prediction,
+            "v2_order_a_bare_done: bare Done must not drop surrounding text or kill correction"
+        );
+        comp.send_done_only();
+        assert!(
+            comp.app.session.peek_state().prediction,
+            "v2_order_a_bare_done: second bare Done must keep active correction"
+        );
+
+        // 3. Finding 9 (v2_staged_tab): staging SurroundingText before Done and pressing Tab
+        // must forward Tab without deletion AND hide the visible panel.
+        comp.app.panel_visible = true;
+        comp.app.ime_state = Some(comp.app.session.peek_state());
+        comp.app
+            .surrounding_text
+            .stage("重要内容".into(), 12, 12);
+        comp.requests();
+        {
+            let qh = comp.queue.handle();
+            comp.app
+                .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh); // Tab
+        }
+        assert!(!comp.app.session.peek_state().prediction);
+        assert!(
+            !comp.app.panel_visible,
+            "v2_staged_tab: forwarding Tab when last correction goes must hide panel"
+        );
+        let reqs = comp.requests();
+        assert!(
+            !reqs.iter().any(|&(id, op)| id == im_id && op == 2),
+            "v2_staged_tab must not emit delete_surrounding_text"
+        );
+
+        // 4. Forwarded keys (BackSpace, Left, Ctrl+A, Ctrl+Z, Ctrl+V) and click:
+        // no correction shown and nothing deleted.
+        for (evdev, mods) in [
+            (14u32, 0u32),                              // BackSpace
+            (105u32, 0u32),                             // Left (when idle/before card)
+            (30u32, super::RIME_MOD_CONTROL),           // Ctrl+A
+            (44u32, super::RIME_MOD_CONTROL),           // Ctrl+Z
+            (47u32, super::RIME_MOD_CONTROL),           // Ctrl+V
+        ] {
+            comp.app.mods = 0;
+            comp.send_surrounding_done("", 0, 0);
+            commit_and_wait(&mut comp);
+            if evdev == 105 {
+                // Drop overlay to simulate Left pressed before card appears; surrounding still valid.
+                comp.app.session.clear_inline_corrections();
+            } else {
+                let qh = comp.queue.handle();
+                comp.app.handle_prediction(&qh);
+                assert!(comp.app.session.peek_state().prediction);
+            }
+            comp.app.mods = mods;
+            {
+                let qh = comp.queue.handle();
+                comp.app
+                    .handle_key_event(evdev, super::wl_keyboard::KeyState::Pressed, &qh);
+            }
+            comp.app.mods = 0;
+            assert!(
+                !comp.app.session.peek_state().prediction,
+                "forwarded key evdev={evdev} mods={mods:#x} must end prediction"
+            );
+            assert!(
+                !comp
+                    .app
+                    .surrounding_text
+                    .allows_inline_replacement(Some("格试文本")),
+                "forwarded key evdev={evdev} mods={mods:#x} must invalidate surrounding text"
+            );
+            comp.requests();
+            {
+                let qh = comp.queue.handle();
+                comp.app
+                    .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh); // Tab
+            }
+            let reqs = comp.requests();
+            assert!(
+                !reqs.iter().any(|&(id, op)| id == im_id && op == 2),
+                "no deletion after forwarded key evdev={evdev} mods={mods:#x}"
+            );
+        }
+
+        // Click (new surrounding text) clears correction and deletes nothing.
+        comp.send_surrounding_done("", 0, 0);
+        commit_and_wait(&mut comp);
+        {
+            let qh = comp.queue.handle();
+            comp.app.handle_prediction(&qh);
+        }
+        assert!(comp.app.session.peek_state().prediction);
+        comp.send_surrounding_done("别的内容", 12, 12);
+        assert!(!comp.app.session.peek_state().prediction);
+        comp.requests();
+        {
+            let qh = comp.queue.handle();
+            comp.app
+                .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh);
+        }
+        let reqs = comp.requests();
+        assert!(!reqs.iter().any(|&(id, op)| id == im_id && op == 2));
     }
 }
