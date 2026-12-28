@@ -358,4 +358,102 @@ mod tests {
         assert_eq!(jlong_to_id(1), 1);
         assert_eq!(jlong_to_id(42), 42);
     }
+
+    #[test]
+    fn read_and_write_jstring_preserve_four_byte_utf8_without_jvm() {
+        use jni::strings::{JNIStr, JNIString};
+        use jni::sys::{JNINativeInterface_, jboolean, jstring as sys_jstring};
+        use std::ffi::c_char;
+
+        unsafe extern "system" fn get_string_utf_chars(
+            _env: *mut jni::sys::JNIEnv,
+            s: sys_jstring,
+            is_copy: *mut jboolean,
+        ) -> *const c_char {
+            if !is_copy.is_null() {
+                unsafe { *is_copy = 0 };
+            }
+            s.cast::<c_char>()
+        }
+        unsafe extern "system" fn release_string_utf_chars(
+            _env: *mut jni::sys::JNIEnv,
+            _s: sys_jstring,
+            _chars: *const c_char,
+        ) {
+        }
+        unsafe extern "system" fn new_string_utf(
+            _env: *mut jni::sys::JNIEnv,
+            utf: *const c_char,
+        ) -> sys_jstring {
+            let decoded = unsafe { JNIStr::from_ptr(utf) }.to_owned();
+            Box::into_raw(Box::new(decoded)).cast()
+        }
+        unsafe extern "system" fn exception_check(_env: *mut jni::sys::JNIEnv) -> jboolean {
+            0
+        }
+        unsafe extern "system" fn find_class(
+            _env: *mut jni::sys::JNIEnv,
+            _name: *const c_char,
+        ) -> jni::sys::jclass {
+            std::ptr::without_provenance_mut(1)
+        }
+        unsafe extern "system" fn is_instance_of(
+            _env: *mut jni::sys::JNIEnv,
+            _obj: jni::sys::jobject,
+            _clazz: jni::sys::jclass,
+        ) -> jboolean {
+            1
+        }
+        unsafe extern "system" fn get_object_class(
+            _env: *mut jni::sys::JNIEnv,
+            _obj: jni::sys::jobject,
+        ) -> jni::sys::jclass {
+            std::ptr::without_provenance_mut(1)
+        }
+        unsafe extern "system" fn is_assignable_from(
+            _env: *mut jni::sys::JNIEnv,
+            _sub: jni::sys::jclass,
+            _sup: jni::sys::jclass,
+        ) -> jboolean {
+            1
+        }
+        unsafe extern "system" fn delete_local_ref(
+            _env: *mut jni::sys::JNIEnv,
+            _obj: jni::sys::jobject,
+        ) {
+        }
+
+        let mut table: JNINativeInterface_ = unsafe { std::mem::zeroed() };
+        table.GetStringUTFChars = Some(get_string_utf_chars);
+        table.ReleaseStringUTFChars = Some(release_string_utf_chars);
+        table.NewStringUTF = Some(new_string_utf);
+        table.ExceptionCheck = Some(exception_check);
+        table.FindClass = Some(find_class);
+        table.GetObjectClass = Some(get_object_class);
+        table.IsAssignableFrom = Some(is_assignable_from);
+        table.IsInstanceOf = Some(is_instance_of);
+        table.DeleteLocalRef = Some(delete_local_ref);
+        let mut table_ptr: *const JNINativeInterface_ = &table;
+
+        let mut env =
+            unsafe { JNIEnv::from_raw(&mut table_ptr as *mut *const JNINativeInterface_) }
+                .expect("fake JNIEnv");
+
+        // 4-byte emoji (U+1F600) and CJK Extension B (U+20000) in Java Modified UTF-8 (CESU-8).
+        let sample = "m_😀_𠀀.gguf";
+        let encoded = JNIString::from(sample);
+        assert!(
+            std::str::from_utf8(encoded.to_bytes()).is_err(),
+            "Modified UTF-8 surrogate pairs must not be plain UTF-8"
+        );
+
+        let fake_jstr = unsafe { JString::from_raw(encoded.as_ptr() as sys_jstring) };
+        let got = read_jstring(&mut env, fake_jstr).expect("read_jstring");
+        assert_eq!(got, sample);
+
+        let out_raw = to_jstring(&mut env, "llama_😀_𠀀");
+        assert!(!out_raw.is_null());
+        let out_decoded: Box<JNIString> = unsafe { Box::from_raw(out_raw.cast()) };
+        assert_eq!(String::from(*out_decoded), "llama_😀_𠀀");
+    }
 }

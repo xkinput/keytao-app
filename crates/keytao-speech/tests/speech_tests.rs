@@ -1206,6 +1206,9 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         finish_errored: AtomicBool,
         transcribe_errored: AtomicBool,
         start_errored: AtomicBool,
+        finish_err: Mutex<String>,
+        transcribe_err: Mutex<String>,
+        start_err: Mutex<String>,
         mode: u8, // 0 = check errors + push + cancel; 1 = close from callback; 2 = push while main calls start
     }
     unsafe extern "C" fn reentrant_cb(_u: *const KeytaoSpeechUpdate, ud: *mut c_void) {
@@ -1218,14 +1221,22 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
             }
             let r_fin = unsafe { keytao_speech_session_finish(h, e.as_mut_ptr(), e.len()) };
             st.finish_errored.store(r_fin.is_null(), Ordering::Release);
+            *st.finish_err.lock().unwrap() =
+                unsafe { CStr::from_ptr(e.as_ptr()) }.to_string_lossy().into_owned();
+            e.fill(0);
             let r_tr = unsafe {
                 keytao_speech_transcribe(h, std::ptr::null(), 0, e.as_mut_ptr(), e.len())
             };
             st.transcribe_errored.store(r_tr.is_null(), Ordering::Release);
+            *st.transcribe_err.lock().unwrap() =
+                unsafe { CStr::from_ptr(e.as_ptr()) }.to_string_lossy().into_owned();
+            e.fill(0);
             let r_st = unsafe {
                 keytao_speech_session_start(h, None, std::ptr::null_mut(), e.as_mut_ptr(), e.len())
             };
             st.start_errored.store(r_st != 0, Ordering::Release);
+            *st.start_err.lock().unwrap() =
+                unsafe { CStr::from_ptr(e.as_ptr()) }.to_string_lossy().into_owned();
             let extra = [0i16; 320];
             unsafe {
                 keytao_speech_session_push(h, extra.as_ptr(), extra.len());
@@ -1248,7 +1259,7 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         }
     }
 
-    // 4a: finish/transcribe/start error + push + cancel from callback
+    // 4a: finish/transcribe/start error + exact error text + post-callback handle usability
     unsafe {
         let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
         assert!(!h.is_null());
@@ -1258,6 +1269,9 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
             finish_errored: AtomicBool::new(false),
             transcribe_errored: AtomicBool::new(false),
             start_errored: AtomicBool::new(false),
+            finish_err: Mutex::new(String::new()),
+            transcribe_err: Mutex::new(String::new()),
+            start_err: Mutex::new(String::new()),
             mode: 0,
         });
         let ud = (&*cb_state as *const CbState) as *mut c_void;
@@ -1272,11 +1286,36 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
             assert!(t0.elapsed() < Duration::from_secs(2));
             thread::sleep(Duration::from_millis(5));
         }
-        // Reclaim handle via start/close after callback-cancel
+        // Reclaim handle after callback-cancel and verify exact error texts & handle usability.
         keytao_speech_cancel(h);
         assert!(cb_state.finish_errored.load(Ordering::Acquire));
         assert!(cb_state.transcribe_errored.load(Ordering::Acquire));
         assert!(cb_state.start_errored.load(Ordering::Acquire));
+        let fin_msg = cb_state.finish_err.lock().unwrap().clone();
+        let tr_msg = cb_state.transcribe_err.lock().unwrap().clone();
+        let st_msg = cb_state.start_err.lock().unwrap().clone();
+        assert!(
+            fin_msg.contains("cannot call finish from inside update callback"),
+            "unexpected callback finish error: {fin_msg:?}"
+        );
+        assert!(
+            tr_msg.contains("cannot call transcribe from inside update callback"),
+            "unexpected callback transcribe error: {tr_msg:?}"
+        );
+        assert!(
+            st_msg.contains("cannot call start from inside update callback"),
+            "unexpected callback start error: {st_msg:?}"
+        );
+        // Handle must remain usable afterwards (not stuck in Busy).
+        err.fill(0);
+        let after = keytao_speech_transcribe(h, zh.as_ptr(), zh.len(), err.as_mut_ptr(), err.len());
+        assert!(
+            !after.is_null(),
+            "handle must stay usable after callback re-entrancy errors; err={:?}",
+            CStr::from_ptr(err.as_ptr())
+        );
+        assert_eq!(CStr::from_ptr(after).to_str().unwrap(), "开饭时间早上9点至下午5点。");
+        keytao_speech_string_free(after);
         keytao_speech_close(h);
     }
 
@@ -1290,6 +1329,9 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
             finish_errored: AtomicBool::new(false),
             transcribe_errored: AtomicBool::new(false),
             start_errored: AtomicBool::new(false),
+            finish_err: Mutex::new(String::new()),
+            transcribe_err: Mutex::new(String::new()),
+            start_err: Mutex::new(String::new()),
             mode: 1,
         });
         let ud = (&*cb_state as *const CbState) as *mut c_void;
@@ -1320,6 +1362,9 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
             finish_errored: AtomicBool::new(false),
             transcribe_errored: AtomicBool::new(false),
             start_errored: AtomicBool::new(false),
+            finish_err: Mutex::new(String::new()),
+            transcribe_err: Mutex::new(String::new()),
+            start_err: Mutex::new(String::new()),
             mode: 2,
         });
         let ud = (&*cb_state as *const CbState) as *mut c_void;
@@ -1556,4 +1601,255 @@ fn model_quiet_speech_and_noise_rejection_matrix() {
         assert_eq!(t_se, "", "{label}: session must return empty text, got {t_se:?}");
         assert!(!heard_any.load(Ordering::Relaxed), "{label}: heard must remain false");
     }
+}
+
+fn char_edit_distance(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut curr = vec![0usize; bv.len() + 1];
+    for (i, &ca) in av.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bv.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bv.len()]
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_session_matches_transcribe_across_noise_music_singing_and_review_cases() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let cancel = AtomicBool::new(false);
+
+    let scale_rms = |v: Vec<f32>, target: f32| -> Vec<i16> {
+        let sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let cur = (sq / v.len().max(1) as f64).sqrt() as f32;
+        let g = if cur > 1e-9 { target / cur } else { 0.0 };
+        v.into_iter()
+            .map(|x| (x * g * 32767.0).clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let scale_pcm = |pcm: &[i16], factor: f32| -> Vec<i16> {
+        pcm.iter()
+            .map(|&s| ((s as f32 * factor).round()).clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let mix = |a: &[i16], b: &[i16]| -> Vec<i16> {
+        a.iter()
+            .enumerate()
+            .map(|(i, &x)| x.saturating_add(b[i % b.len()]))
+            .collect()
+    };
+    let make_white = |n: usize, rms: f32, mut seed: u32| -> Vec<i16> {
+        let v: Vec<f32> = (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / 16777216.0) * 2.0 - 1.0
+            })
+            .collect();
+        scale_rms(v, rms)
+    };
+    let make_music = |n: usize, rms: f32| -> Vec<i16> {
+        let chords: [[f32; 4]; 4] = [
+            [130.81, 261.63, 329.63, 392.00],
+            [110.00, 220.00, 261.63, 329.63],
+            [87.31, 174.61, 220.00, 261.63],
+            [98.00, 196.00, 246.94, 293.66],
+        ];
+        let v: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let ch = &chords[((t / 1.5) as usize) % 4];
+                let beat = 0.65 + 0.35 * (2.0 * std::f32::consts::PI * 2.0 * t).sin().abs();
+                let mut s = 0.0f32;
+                for &f in ch {
+                    let p = 2.0 * std::f32::consts::PI * f * t;
+                    s += p.sin() + 0.3 * (2.0 * p).sin() + 0.15 * (3.0 * p).sin();
+                }
+                let mel_f =
+                    ch[2] * if ((t * 4.0) as usize).is_multiple_of(2) { 2.0 } else { 1.5 };
+                s += 0.6 * (2.0 * std::f32::consts::PI * mel_f * t).sin();
+                s * beat
+            })
+            .collect();
+        scale_rms(v, rms)
+    };
+    let make_singing = |n: usize, rms: f32| -> Vec<i16> {
+        let notes = [293.66f32, 329.63, 392.00, 349.23, 329.63, 293.66];
+        let mut phase = 0.0f64;
+        let v: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let f0 = notes[((t / 0.6) as usize) % notes.len()];
+                let vib = 1.0 + 0.025 * (2.0 * std::f32::consts::PI * 5.5 * t).sin();
+                phase += 2.0 * std::f64::consts::PI * f64::from(f0 * vib) / SAMPLE_RATE as f64;
+                let p = phase as f32;
+                let env = 0.75 + 0.25 * (2.0 * std::f32::consts::PI * 1.2 * t).sin();
+                (p.sin() + 0.6 * (2.0 * p).sin() + 0.35 * (3.0 * p).sin() + 0.2 * (4.0 * p).sin())
+                    * env
+            })
+            .collect();
+        scale_rms(v, rms)
+    };
+    let make_applause = |n: usize, rms: f32| -> Vec<i16> {
+        let mut x = 0xDEAD_BEEFu32;
+        let mut buf = vec![0.0f32; n];
+        let mut env = 0.0f32;
+        let mut lp = 0.0f32;
+        let mut hp_prev = 0.0f32;
+        for slot in &mut buf {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            if (x >> 20) < 12 {
+                env = (env + 0.9).min(2.5);
+            }
+            env *= 0.994;
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let u = ((x >> 8) as f32 / 16777216.0) * 2.0 - 1.0;
+            lp = 0.55 * lp + 0.45 * u;
+            let bp = lp - 0.85 * hp_prev;
+            hp_prev = lp;
+            *slot = bp * (0.25 + env);
+        }
+        scale_rms(buf, rms)
+    };
+    let make_vowel = |n: usize, rms: f32| -> Vec<i16> {
+        let v: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let p = 2.0 * std::f32::consts::PI * 180.0 * t;
+                p.sin() + 0.7 * (2.0 * p).sin() + 0.5 * (3.0 * p).sin() + 0.3 * (4.0 * p).sin()
+            })
+            .collect();
+        scale_rms(v, rms)
+    };
+    let make_fan = |n: usize, rms: f32| -> Vec<i16> {
+        let mut x = 0x51A7_1234u32;
+        let mut y = 0.0f32;
+        let v: Vec<f32> = (0..n)
+            .map(|i| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((x >> 8) as f32 / 16777216.0) * 2.0 - 1.0;
+                y = 0.75 * y + 0.25 * u;
+                let t = i as f32 / SAMPLE_RATE as f32;
+                y + 0.15 * (2.0 * std::f32::consts::PI * 120.0 * t).sin()
+            })
+            .collect();
+        scale_rms(v, rms)
+    };
+
+    let mut rec_slot = Some(Recognizer::open(&model).expect("open"));
+    let samples = [
+        ("zh", make_wav_pcm16(&samples_dir.join("zh.wav"))),
+        ("en", make_wav_pcm16(&samples_dir.join("en.wav"))),
+        ("yue", make_wav_pcm16(&samples_dir.join("yue.wav"))),
+        ("ko", make_wav_pcm16(&samples_dir.join("ko.wav"))),
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut check_pair = |label: &str, pcm: &[i16], require_nonempty: bool| {
+        let mut rec = rec_slot.take().expect("recognizer");
+        let t_tr = rec.transcribe(pcm, &cancel).unwrap();
+        let mut sess = Session::new(rec);
+        for chunk in pcm.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let t_se = sess.finish().unwrap();
+        rec_slot = Some(sess.into_recognizer());
+        let dist = char_edit_distance(
+            &strip_punct_for_join_check(&t_tr),
+            &strip_punct_for_join_check(&t_se),
+        );
+        println!("TABLE | {label:24} | d={dist} | tr={t_tr} || se={t_se}");
+        if require_nonempty && (t_tr.is_empty() || t_se.is_empty()) {
+            failures.push(format!("{label}: empty (tr={t_tr:?}, se={t_se:?})"));
+        } else if dist > 1 {
+            failures.push(format!("{label}: d={dist} (tr={t_tr:?}, se={t_se:?})"));
+        }
+    };
+
+    for (name, pcm) in &samples {
+        for pct in [100usize, 20, 10, 5, 2] {
+            let sp = scale_pcm(pcm, pct as f32 / 100.0);
+            check_pair(&format!("{name} {pct}% clean"), &sp, true);
+        }
+        for pct in [5usize, 2] {
+            let sp = scale_pcm(pcm, pct as f32 / 100.0);
+            let rm = make_white(sp.len(), 0.001, 0x1357_2468);
+            check_pair(&format!("{name} {pct}% room-60dB"), &mix(&sp, &rm), true);
+        }
+        let sp_rms = keytao_speech::audio::rms_level(pcm);
+        let n15 = make_white(pcm.len(), sp_rms / 10.0f32.powf(15.0 / 20.0), 0x5555_1234);
+        check_pair(&format!("{name} 100% white+15dB"), &mix(pcm, &n15), true);
+
+        for pct in [100usize, 20, 5] {
+            let sp = scale_pcm(pcm, pct as f32 / 100.0);
+            for mrms in [0.005f32, 0.015, 0.030] {
+                let m = make_music(sp.len(), mrms);
+                check_pair(&format!("{name} {pct}% mus@{mrms:.3}"), &mix(&sp, &m), true);
+            }
+            let sg = make_singing(sp.len(), 0.02);
+            check_pair(&format!("{name} {pct}% sing@0.02"), &mix(&sp, &sg), true);
+            let appl_rms = if pct == 5 { 0.003 } else { 0.015 };
+            let ap = make_applause(sp.len(), appl_rms);
+            check_pair(&format!("{name} {pct}% appl@{appl_rms:.3}"), &mix(&sp, &ap), true);
+        }
+    }
+
+    // Review-specific cases: steady vowel before 10% zh, singing before 100% zh, zh@20%+fan@0.030.
+    let zh = &samples[0].1;
+    let mut v1_zh10 = make_vowel(SAMPLE_RATE, 0.05);
+    v1_zh10.extend_from_slice(&scale_pcm(zh, 0.10));
+    check_pair("zh 10% after 1s vowel", &v1_zh10, true);
+
+    let mut v25_zh10 = make_vowel(SAMPLE_RATE * 5 / 2, 0.15);
+    v25_zh10.extend_from_slice(&scale_pcm(zh, 0.10));
+    check_pair("zh 10% after 2.5s vowel", &v25_zh10, true);
+
+    let mut s25_zh = make_singing(SAMPLE_RATE * 5 / 2, 0.15);
+    s25_zh.extend_from_slice(zh);
+    check_pair("zh 100% after 2.5s sing", &s25_zh, true);
+
+    let zh20_fan = mix(&scale_pcm(zh, 0.20), &make_fan(zh.len(), 0.030));
+    check_pair("zh 20% fan@0.030", &zh20_fan, true);
+
+    let mut rec = rec_slot.take().expect("recognizer");
+    // Pure non-speech (music, singing, applause) must return "" in both transcribe and Session.
+    let n3 = SAMPLE_RATE * 3;
+    for (label, pcm) in [
+        ("pure mus@0.02", make_music(n3, 0.02)),
+        ("pure mus@0.06", make_music(n3, 0.06)),
+        ("pure mus@0.15", make_music(n3, 0.15)),
+        ("pure sing@0.05", make_singing(n3, 0.05)),
+        ("pure sing@0.15", make_singing(n3, 0.15)),
+        ("pure appl@0.025", make_applause(n3, 0.025)),
+        ("pure appl@0.050", make_applause(n3, 0.050)),
+    ] {
+        let t_tr = rec.transcribe(&pcm, &cancel).unwrap();
+        let heard_any = Arc::new(AtomicBool::new(false));
+        let hc = Arc::clone(&heard_any);
+        let mut sess = Session::with_callback(rec, move |u| {
+            if u.heard {
+                hc.store(true, Ordering::Relaxed);
+            }
+        });
+        for chunk in pcm.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let t_se = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        assert_eq!(t_tr, "", "{label}: transcribe must be empty, got {t_tr:?}");
+        assert_eq!(t_se, "", "{label}: session must be empty, got {t_se:?}");
+        assert!(!heard_any.load(Ordering::Relaxed), "{label}: heard must be false");
+    }
+    assert!(
+        failures.is_empty(),
+        "mismatched rows ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
