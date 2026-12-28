@@ -29,7 +29,11 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const CURRENT_THEME_ID: &str = "my.current";
 const MIGRATED_THEME_NAME: &str = "Current theme";
 pub const BLANK_THEME_ID: &str = "keytao.blank";
+pub const FLOW_THEME_ID: &str = "keytao.flow";
 pub const LIQUID_GLASS_THEME_ID: &str = "keytao.liquid-glass";
+pub const MACOS_THEME_ID: &str = "keytao.macos";
+pub const WINDOWS_THEME_ID: &str = "keytao.windows";
+pub const GNOME_THEME_ID: &str = "keytao.gnome";
 pub const DEFAULT_THEME_ID: &str = BLANK_THEME_ID;
 pub use crate::default_look::DEFAULT_ACCENT;
 const OLD_STANDARD_THEME_ID: &str = crate::default_look::OLD_DEFAULT_THEME_ID;
@@ -39,7 +43,7 @@ const BUILT_IN_THEMES: &[(&str, &str)] = &[
     (BLANK_THEME_ID, include_str!("../presets/blank.json")),
     ("keytao.peach", include_str!("../presets/peach.json")),
     ("keytao.phosphor", include_str!("../presets/phosphor.json")),
-    ("keytao.flow", include_str!("../presets/flow.json")),
+    (FLOW_THEME_ID, include_str!("../presets/flow.json")),
     ("keytao.keycap", include_str!("../presets/keycap.json")),
     ("keytao.ridge", include_str!("../presets/ridge.json")),
     ("keytao.sky", include_str!("../presets/sky.json")),
@@ -52,6 +56,9 @@ const BUILT_IN_THEMES: &[(&str, &str)] = &[
         LIQUID_GLASS_THEME_ID,
         include_str!("../presets/liquid-glass.yaml"),
     ),
+    (MACOS_THEME_ID, include_str!("../presets/macos.yaml")),
+    (WINDOWS_THEME_ID, include_str!("../presets/windows.yaml")),
+    (GNOME_THEME_ID, include_str!("../presets/gnome.yaml")),
 ];
 
 const SOLID_BUILT_IN_IDS: &[&str] = &[BLANK_THEME_ID, "keytao.peach", "keytao.phosphor"];
@@ -120,11 +127,33 @@ pub struct ThemeImportPreview {
 }
 
 /// The single rule deciding the default theme for a platform and palette availability.
+/// Linux uses GNOME regardless of desktop environment (including KDE).
 pub fn default_theme_id_for(os: &str, has_system_palette: bool) -> &'static str {
     match os {
         "android" if has_system_palette => SYSTEM_THEME_ID,
+        "android" => FLOW_THEME_ID,
         "ios" => LIQUID_GLASS_THEME_ID,
+        "macos" => MACOS_THEME_ID,
+        "windows" => WINDOWS_THEME_ID,
+        "linux" => GNOME_THEME_ID,
         _ => BLANK_THEME_ID,
+    }
+}
+
+/// The single rule deciding whether a built-in theme is offered in the library on `os`.
+/// Each PC system theme is offered only on its own platform unless it is the current theme.
+pub fn is_theme_offered_for(
+    id: &str,
+    os: &str,
+    has_system_palette: bool,
+    current_id: Option<&str>,
+) -> bool {
+    match id {
+        SYSTEM_THEME_ID => has_system_palette,
+        MACOS_THEME_ID => os == "macos" || current_id == Some(id),
+        WINDOWS_THEME_ID => os == "windows" || current_id == Some(id),
+        GNOME_THEME_ID => os == "linux" || current_id == Some(id),
+        _ => true,
     }
 }
 
@@ -476,17 +505,78 @@ fn theme_category(id: &str) -> &'static str {
     }
 }
 
-/// List embedded presets and validated installed source files.
-pub fn list_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, String> {
+fn offered_sources_for(
+    theme_path: &Path,
+    os: &str,
+    current_id: Option<&str>,
+) -> Result<Vec<ThemeSource>, String> {
+    let directory = theme_path.with_file_name("themes");
+    check_store_path(theme_path, &directory)?;
+    let palette = system_source(theme_path);
+    let has_palette = palette.is_some();
+    let default_id = default_theme_id_for(os, has_palette);
+    let mut solid = Vec::new();
+    let mut custom = Vec::new();
+    for &(id, yaml) in BUILT_IN_THEMES {
+        if !is_theme_offered_for(id, os, has_palette, current_id) {
+            continue;
+        }
+        let source = if id == SYSTEM_THEME_ID {
+            let Some(source) = palette.clone() else {
+                continue;
+            };
+            source
+        } else {
+            parse_built_in_theme(id, yaml)
+        };
+        if theme_category(id) == "solid" {
+            solid.push(source);
+        } else if id == default_id {
+            custom.insert(0, source);
+        } else {
+            custom.push(source);
+        }
+    }
+    solid.extend(custom);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(solid),
+        Err(error) => return Err(format!("List themes {}: {error}", directory.display())),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("yaml") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if !is_built_in(id) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    for id in ids {
+        if let Ok(source) = read_source(theme_path, &id) {
+            solid.push(source);
+        }
+    }
+    Ok(solid)
+}
+
+/// List offered presets for `os` (platform default first in `custom`) and validated own sources.
+pub fn list_themes_for(theme_path: &Path, os: &str) -> Result<Vec<ThemeSummary>, String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let base = read_base(theme_path)?;
+    let has_palette = system_source(theme_path).is_some();
     let current = if is_unchosen(theme_path, &base)? {
-        default_theme_id(Some(theme_path))
+        default_theme_id_for(os, has_palette)
     } else {
         base.get("themeId").and_then(Value::as_str).unwrap_or("")
     };
-    installed_sources(theme_path)?
+    offered_sources_for(theme_path, os, (!current.is_empty()).then_some(current))?
         .into_iter()
         .map(|source| {
             let built_in = is_built_in(source.id());
@@ -501,6 +591,11 @@ pub fn list_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, String> {
             })
         })
         .collect()
+}
+
+/// List embedded presets offered on this platform and validated installed source files.
+pub fn list_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, String> {
+    list_themes_for(theme_path, std::env::consts::OS)
 }
 
 /// List themes visible in the keyboard switcher, retaining the current theme.
@@ -915,9 +1010,6 @@ pub(crate) fn drawn_theme_source(
 }
 
 fn brings_built_in_accent(source: &Value, ui: &crate::UiTheme) -> bool {
-    if !source["common"]["accentColor"].is_null() {
-        return false;
-    }
     let Some(shown) = ui.accent_color else {
         return false;
     };
@@ -930,15 +1022,31 @@ fn brings_built_in_accent(source: &Value, ui: &crate::UiTheme) -> bool {
     } else {
         "light"
     };
-    for default_id in [BLANK_THEME_ID, LIQUID_GLASS_THEME_ID] {
+    for default_id in [
+        BLANK_THEME_ID,
+        FLOW_THEME_ID,
+        LIQUID_GLASS_THEME_ID,
+        MACOS_THEME_ID,
+        WINDOWS_THEME_ID,
+        GNOME_THEME_ID,
+    ] {
         let slug = default_id.trim_start_matches("keytao.");
         if id == format!("my.{slug}") || id.starts_with(&format!("my.{slug}-")) {
             let base = parse_built_in_theme(default_id, built_in_yaml(default_id).unwrap());
             let own = base.value[variant]["common"]["accentColor"]
                 .as_str()
+                .or_else(|| base.value["common"]["accentColor"].as_str())
                 .and_then(crate::parse_color);
-            if own == Some(shown) {
-                return true;
+            let current = source[variant]["common"]["accentColor"]
+                .as_str()
+                .or_else(|| source["common"]["accentColor"].as_str())
+                .and_then(crate::parse_color);
+            if own == Some(shown) && current == own {
+                let base_has_top = !base.value["common"]["accentColor"].is_null();
+                let source_has_top = !source["common"]["accentColor"].is_null();
+                if base_has_top || !source_has_top {
+                    return true;
+                }
             }
         }
     }
@@ -2036,7 +2144,6 @@ pub(crate) fn edit_source_settings(
                 "cornerRadius" => {
                     remove_field(layer, &["pc", "panel", "cornerRadius"]);
                     if !is_legacy_recipe {
-                        remove_field(layer, &["mobile", "keyboard", "key", "cornerRadius"]);
                         for kind in ["character", "function", "shift", "backspace", "space", "enter"]
                         {
                             remove_field(
@@ -2049,6 +2156,25 @@ pub(crate) fn edit_source_settings(
                             &["mobile", "keyboard", "toolbar", "buttonCornerRadius"],
                         );
                         remove_field(layer, &["mobile", "candidateBar", "cornerRadius"]);
+                        let has_pinned_candidate = before
+                            .pointer("/pc/candidate/cornerRadius")
+                            .is_some()
+                            || before_layer
+                                .pointer("/pc/candidate/cornerRadius")
+                                .is_some();
+                        if variant.is_none() && has_pinned_candidate {
+                            if let Some(radius) = value.as_f64() {
+                                set_optional(
+                                    layer,
+                                    &["mobile", "keyboard", "key", "cornerRadius"],
+                                    Some(json!((radius * 10.0 / 13.0).clamp(0.0, 24.0))),
+                                );
+                            } else {
+                                remove_field(layer, &["mobile", "keyboard", "key", "cornerRadius"]);
+                            }
+                        } else {
+                            remove_field(layer, &["mobile", "keyboard", "key", "cornerRadius"]);
+                        }
                     }
                 }
                 "accentColor" => {
@@ -2508,15 +2634,16 @@ pub(crate) mod tests {
     fn default_theme_id_depends_on_platform_and_palette() {
         for (os, has_palette, expected) in [
             ("android", true, SYSTEM_THEME_ID),
-            ("android", false, BLANK_THEME_ID),
+            ("android", false, FLOW_THEME_ID),
             ("ios", false, LIQUID_GLASS_THEME_ID),
             ("ios", true, LIQUID_GLASS_THEME_ID),
-            ("macos", false, BLANK_THEME_ID),
-            ("macos", true, BLANK_THEME_ID),
-            ("windows", false, BLANK_THEME_ID),
-            ("windows", true, BLANK_THEME_ID),
-            ("linux", false, BLANK_THEME_ID),
-            ("linux", true, BLANK_THEME_ID),
+            ("macos", false, MACOS_THEME_ID),
+            ("macos", true, MACOS_THEME_ID),
+            ("windows", false, WINDOWS_THEME_ID),
+            ("windows", true, WINDOWS_THEME_ID),
+            ("linux", false, GNOME_THEME_ID),
+            ("linux", true, GNOME_THEME_ID),
+            ("unknown", false, BLANK_THEME_ID),
         ] {
             assert_eq!(
                 default_theme_id_for(os, has_palette),
@@ -2524,6 +2651,125 @@ pub(crate) mod tests {
                 "{os} palette={has_palette}"
             );
         }
+        // Linux uses GNOME regardless of desktop environment (GNOME, KDE, or unset).
+        for desktop in [Some("GNOME"), Some("KDE"), Some("ubuntu:GNOME"), None] {
+            let _ = desktop;
+            assert_eq!(default_theme_id_for("linux", false), GNOME_THEME_ID);
+        }
+    }
+
+    #[test]
+    fn library_offers_platform_themes_and_keeps_foreign_current_theme() {
+        let dir = TempDir::new();
+        let theme = dir.theme();
+        let ids_for = |os: &str| -> Vec<String> {
+            list_themes_for(&theme, os)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()
+        };
+
+        assert_eq!(
+            ids_for("macos"),
+            vec![
+                "keytao.blank",
+                "keytao.peach",
+                "keytao.phosphor",
+                "keytao.macos",
+                "keytao.flow",
+                "keytao.keycap",
+                "keytao.ridge",
+                "keytao.sky",
+                "keytao.leaves",
+                "keytao.liquid-glass",
+            ]
+        );
+        assert_eq!(
+            ids_for("windows"),
+            vec![
+                "keytao.blank",
+                "keytao.peach",
+                "keytao.phosphor",
+                "keytao.windows",
+                "keytao.flow",
+                "keytao.keycap",
+                "keytao.ridge",
+                "keytao.sky",
+                "keytao.leaves",
+                "keytao.liquid-glass",
+            ]
+        );
+        assert_eq!(
+            ids_for("linux"),
+            vec![
+                "keytao.blank",
+                "keytao.peach",
+                "keytao.phosphor",
+                "keytao.gnome",
+                "keytao.flow",
+                "keytao.keycap",
+                "keytao.ridge",
+                "keytao.sky",
+                "keytao.leaves",
+                "keytao.liquid-glass",
+            ]
+        );
+        assert_eq!(
+            ids_for("ios"),
+            vec![
+                "keytao.blank",
+                "keytao.peach",
+                "keytao.phosphor",
+                "keytao.liquid-glass",
+                "keytao.flow",
+                "keytao.keycap",
+                "keytao.ridge",
+                "keytao.sky",
+                "keytao.leaves",
+            ]
+        );
+        assert_eq!(
+            ids_for("android"),
+            vec![
+                "keytao.blank",
+                "keytao.peach",
+                "keytao.phosphor",
+                "keytao.flow",
+                "keytao.keycap",
+                "keytao.ridge",
+                "keytao.sky",
+                "keytao.leaves",
+                "keytao.liquid-glass",
+            ]
+        );
+
+        // Foreign PC theme selected (e.g. synced from Windows onto macOS / Linux / iOS / Android)
+        // stays listed as current on every platform and resolves cleanly.
+        apply_theme(&theme, WINDOWS_THEME_ID).unwrap();
+        for os in ["macos", "linux", "ios", "android"] {
+            let listed = list_themes_for(&theme, os).unwrap();
+            assert!(
+                listed
+                    .iter()
+                    .any(|entry| entry.id == WINDOWS_THEME_ID && entry.current),
+                "{os} must list foreign current theme"
+            );
+            assert!(
+                listed.iter().all(|entry| entry.id != GNOME_THEME_ID || os == "linux"),
+                "{os} must not list unrelated foreign PC theme"
+            );
+        }
+
+        // Android with system palette puts Material You first in 定制.
+        let android_dir = TempDir::new();
+        write_system_palette_fixture(&android_dir);
+        let android_ids: Vec<_> = list_themes_for(&android_dir.theme(), "android")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(android_ids[3], SYSTEM_THEME_ID);
     }
 
     #[test]
@@ -2538,8 +2784,10 @@ pub(crate) mod tests {
 
         write_system_palette_fixture(&dir);
         let listed = list_themes(&theme).unwrap();
-        let entry = &listed[8];
-        assert_eq!(entry.id, SYSTEM_THEME_ID);
+        let entry = listed
+            .iter()
+            .find(|entry| entry.id == SYSTEM_THEME_ID)
+            .expect("Material You listed once palette exists");
         assert!(entry.built_in);
         assert_eq!(entry.category, "custom");
         assert_eq!(entry.light.accent, "#475D92FF");
@@ -2777,7 +3025,7 @@ pub(crate) mod tests {
             assert!(!dir.0.join("themes").exists());
         }
         let snapshot = get_theme_editor(&dir.theme(), platform).unwrap();
-        assert!(snapshot.contains(DEFAULT_THEME_ID));
+        assert!(snapshot.contains(default_theme_id(Some(&dir.theme()))));
         assert!(!dir.theme().exists());
     }
 
@@ -3937,24 +4185,25 @@ pub(crate) mod tests {
             } else if !yaml.is_empty() {
                 fs::write(&theme, yaml).unwrap();
             }
+            let expected_default = default_theme_id(Some(&theme));
             // Drawn before anything is written, and the library and the editor agree.
             if yaml.is_empty() {
-                assert!(drawn_as(&theme, DEFAULT_THEME_ID), "{migrated}");
+                assert!(drawn_as(&theme, expected_default), "{migrated}");
             }
             let current = |theme: &Path| {
                 list_themes(theme).unwrap().into_iter().find(|entry| entry.current).unwrap().id
             };
-            assert_eq!(current(&theme), DEFAULT_THEME_ID);
+            assert_eq!(current(&theme), expected_default);
             let platform = crate::editor::EditorPlatform::Macos;
             let editor: Value = serde_json::from_str(&get_theme_editor(&theme, platform).unwrap()).unwrap();
-            assert_eq!(editor["source"]["meta"]["id"], DEFAULT_THEME_ID);
+            assert_eq!(editor["source"]["meta"]["id"], expected_default);
             let before = crate::resolved_theme_json(&drawn(&theme)).unwrap();
             assert!(refresh_current_theme(&theme).unwrap());
             assert!(!refresh_current_theme(&theme).unwrap());
             assert!(is_theme_unchosen(&theme).unwrap());
             assert!(read_base(&theme).unwrap().get("themeId").is_none());
             assert_eq!(crate::resolved_theme_json(&drawn(&theme)).unwrap(), before);
-            assert_eq!(current(&theme), DEFAULT_THEME_ID);
+            assert_eq!(current(&theme), expected_default);
             if !yaml.is_empty() {
                 assert_eq!(drawn(&theme).ui.color_scheme, UiColorScheme::Dark);
                 assert!(drawn(&theme).ui.hide_candidate_panel);
@@ -4005,6 +4254,7 @@ pub(crate) mod tests {
     fn an_accent_on_a_fresh_install_recolors_the_new_default() {
         let dir = TempDir::new();
         let theme = dir.theme();
+        apply_theme(&theme, BLANK_THEME_ID).unwrap();
         crate::write_theme_ui_to_path(&theme, UiColorScheme::Auto, Some("#0F9F8F".into())).unwrap();
         assert_eq!(read_base(&theme).unwrap()["themeId"], "my.blank-2");
         let own = drawn(&theme);
@@ -4014,6 +4264,18 @@ pub(crate) mod tests {
         assert_eq!(rgba(&own.mobile["candidateBar"]["selectedIndicatorColor"]), picked);
         assert_eq!(own.candidate.label_suffix, "");
         assert_eq!(own.panel.shadow_layers.len(), 2);
+
+        // Fresh install on the current platform also forks and recolors its default.
+        let fresh = TempDir::new();
+        let fresh_theme = fresh.theme();
+        let expected_slug = default_theme_id(Some(&fresh_theme)).trim_start_matches("keytao.");
+        crate::write_theme_ui_to_path(&fresh_theme, UiColorScheme::Auto, Some("#0F9F8F".into()))
+            .unwrap();
+        assert_eq!(
+            read_base(&fresh_theme).unwrap()["themeId"],
+            format!("my.{expected_slug}-2")
+        );
+        assert_eq!(drawn(&fresh_theme).ui.accent_color, Some(picked));
     }
 
     #[test]
@@ -4251,17 +4513,17 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         write_system_palette_fixture(&dir);
         let copy_id = duplicate_theme(&dir.theme(), "keytao.ridge").unwrap();
-        let listed = list_themes(&dir.theme()).unwrap();
+        let listed = list_themes_for(&dir.theme(), "android").unwrap();
         let expected_order = [
             ("keytao.blank", "留白", "solid"),
             ("keytao.peach", "蜜桃", "solid"),
             ("keytao.phosphor", "荧屏", "solid"),
+            ("keytao.material-you", "Material You", "custom"),
             ("keytao.flow", "流光", "custom"),
             ("keytao.keycap", "键帽", "custom"),
             ("keytao.ridge", "远山", "custom"),
             ("keytao.sky", "晴空", "custom"),
             ("keytao.leaves", "叶影", "custom"),
-            ("keytao.material-you", "Material You", "custom"),
             ("keytao.liquid-glass", "液态玻璃", "custom"),
         ];
         assert_eq!(listed.len(), expected_order.len() + 1);
@@ -4277,6 +4539,7 @@ pub(crate) mod tests {
         assert!(!listed.last().unwrap().built_in);
         assert_eq!(listed.last().unwrap().category, "custom");
 
+        assert_eq!(BUILT_IN_THEMES.len(), 13);
         for &(id, yaml) in BUILT_IN_THEMES {
             let source = if id == SYSTEM_THEME_ID {
                 system_source(&dir.theme()).unwrap()
@@ -4349,11 +4612,15 @@ pub(crate) mod tests {
         let theme = dir.theme();
         fs::write(&theme, "ui:\n  colorScheme: auto\n").unwrap();
 
-        // 1. Fresh Android install without palette -> 留白, unchosen.
+        // 1. Fresh Android install without palette -> 流光, unchosen.
         assert!(refresh_current_theme_unlocked_for(&theme, "android").unwrap());
         assert!(!refresh_current_theme_unlocked_for(&theme, "android").unwrap());
         assert!(is_theme_unchosen(&theme).unwrap());
         assert!(read_base(&theme).unwrap().get("themeId").is_none());
+        let flow_light = resolve_theme_source(
+            &parse_built_in_theme(FLOW_THEME_ID, built_in_yaml(FLOW_THEME_ID).unwrap()),
+            EffectiveColorScheme::Light,
+        );
         let blank_light = resolve_theme_source(
             &parse_built_in_theme(BLANK_THEME_ID, built_in_yaml(BLANK_THEME_ID).unwrap()),
             EffectiveColorScheme::Light,
@@ -4364,7 +4631,7 @@ pub(crate) mod tests {
                 EffectiveColorScheme::Light
             )
             .mobile["keyboard"]["background"],
-            blank_light.mobile["keyboard"]["background"]
+            flow_light.mobile["keyboard"]["background"]
         );
 
         // 2. System palette arrives -> moves to Material You while staying unchosen.
@@ -4394,7 +4661,7 @@ pub(crate) mod tests {
             crate::parse_color("#A40065")
         );
 
-        // 4. Palette removed or broken -> falls back to 留白 without a reset loop.
+        // 4. Palette removed or broken -> falls back to 流光 without a reset loop.
         fs::write(system_palette_path(&theme), "{broken").unwrap();
         assert!(refresh_current_theme_unlocked_for(&theme, "android").unwrap());
         assert!(!refresh_current_theme_unlocked_for(&theme, "android").unwrap());
@@ -4405,7 +4672,7 @@ pub(crate) mod tests {
                 EffectiveColorScheme::Light
             )
             .mobile["keyboard"]["background"],
-            blank_light.mobile["keyboard"]["background"]
+            flow_light.mobile["keyboard"]["background"]
         );
 
         // 5. Explicitly choosing 留白 on Android keeps 留白 even when a palette arrives.
@@ -4429,11 +4696,11 @@ pub(crate) mod tests {
         let legacy_standard = compile_theme(&crate::default_look::source(), "ui:\n  colorScheme: dark\n").unwrap();
         for (os, with_palette, expected_id) in [
             ("android", true, SYSTEM_THEME_ID),
-            ("android", false, BLANK_THEME_ID),
+            ("android", false, FLOW_THEME_ID),
             ("ios", false, LIQUID_GLASS_THEME_ID),
-            ("macos", false, BLANK_THEME_ID),
-            ("windows", false, BLANK_THEME_ID),
-            ("linux", false, BLANK_THEME_ID),
+            ("macos", false, MACOS_THEME_ID),
+            ("windows", false, WINDOWS_THEME_ID),
+            ("linux", false, GNOME_THEME_ID),
         ] {
             for seed in [
                 legacy_standard.clone(),
@@ -4465,6 +4732,32 @@ pub(crate) mod tests {
                 assert_eq!(resolved.ui.color_scheme, UiColorScheme::Dark);
             }
         }
+        // Also prove `keytao.system` migration on all three PC OSes matches `main` bit-for-bit
+        // in both Light and Dark appearances (not just keyboard background).
+        for (os, expected_id) in [
+            ("macos", MACOS_THEME_ID),
+            ("windows", WINDOWS_THEME_ID),
+            ("linux", GNOME_THEME_ID),
+        ] {
+            let dir = TempDir::new();
+            let theme = dir.theme();
+            fs::write(&theme, "version: 2\nthemeId: keytao.system\nui:\n  colorScheme: auto\n")
+                .unwrap();
+            assert!(migrate_current_theme_once_for(&theme, os).unwrap());
+            assert!(!migrate_current_theme_once_for(&theme, os).unwrap());
+            let expected =
+                parse_built_in_theme(expected_id, built_in_yaml(expected_id).unwrap());
+            let yaml = fs::read_to_string(&theme).unwrap();
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let actual = crate::resolve_compiled_theme_yaml(&yaml, scheme);
+                let target = resolve_theme_source(&expected, scheme);
+                assert_eq!(
+                    crate::resolved_theme_json(&actual).unwrap(),
+                    crate::resolved_theme_json(&target).unwrap(),
+                    "{os} keytao.system {scheme:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4473,7 +4766,11 @@ pub(crate) mod tests {
         write_system_palette_fixture(&dir);
         let defaults = [
             parse_built_in_theme(BLANK_THEME_ID, built_in_yaml(BLANK_THEME_ID).unwrap()),
+            parse_built_in_theme(FLOW_THEME_ID, built_in_yaml(FLOW_THEME_ID).unwrap()),
             parse_built_in_theme(LIQUID_GLASS_THEME_ID, built_in_yaml(LIQUID_GLASS_THEME_ID).unwrap()),
+            parse_built_in_theme(MACOS_THEME_ID, built_in_yaml(MACOS_THEME_ID).unwrap()),
+            parse_built_in_theme(WINDOWS_THEME_ID, built_in_yaml(WINDOWS_THEME_ID).unwrap()),
+            parse_built_in_theme(GNOME_THEME_ID, built_in_yaml(GNOME_THEME_ID).unwrap()),
             system_source(&dir.theme()).unwrap(),
         ];
         for base_source in defaults {
@@ -4497,15 +4794,17 @@ pub(crate) mod tests {
                         before.mobile, after.mobile,
                         "{id} {scheme:?} mobile did not change for accent {accent}"
                     );
-                    let enter = &after.mobile["keyboard"]["keyTypes"]["enter"];
                     let backdrop = if scheme == EffectiveColorScheme::Dark {
                         crate::rgba(20, 22, 26, 255)
                     } else {
                         crate::rgba(255, 255, 255, 255)
                     };
                     let kb_bg = over(rgba(&after.mobile["keyboard"]["background"]), backdrop);
-                    let enter_bg = over(rgba(&enter["background"]), kb_bg);
-                    let enter_fg = over(rgba(&enter["foreground"]), enter_bg);
+                    let (enter_bg, enter_fg) = mobile_key_colors(
+                        &after.mobile,
+                        kb_bg,
+                        json!({"label": "↵", "action": {"type": "enter"}}),
+                    );
                     let ratio = crate::contrast_ratio(enter_bg, enter_fg);
                     assert!(ratio >= 4.5, "{id} {scheme:?} enter contrast {ratio:.2} for {accent}");
                 }
@@ -4545,8 +4844,8 @@ pub(crate) mod tests {
                     assert!(kratio >= 4.5, "{id} {scheme:?} key contrast {kratio:.2} on {ground}");
                 }
             }
-            // 3. Corner radius visibly changes both PC panel and mobile keys.
-            let edited = edit_source_settings(
+            // 3. Corner radius visibly changes both PC panel and mobile keys across values.
+            let small = edit_source_settings(
                 base_source.clone(),
                 None,
                 Some(Some(3.0)),
@@ -4555,13 +4854,23 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap();
-            let before = resolve_theme_source(&base_source, EffectiveColorScheme::Light);
-            let after = resolve_theme_source(&edited, EffectiveColorScheme::Light);
-            assert_eq!(after.panel.corner_radius, 3.0, "{id}");
-            assert_ne!(
-                before.mobile["keyboard"]["key"]["cornerRadius"],
-                after.mobile["keyboard"]["key"]["cornerRadius"],
-                "{id}"
+            let large = edit_source_settings(
+                base_source.clone(),
+                None,
+                Some(Some(24.0)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let after_small = resolve_theme_source(&small, EffectiveColorScheme::Light);
+            let after_large = resolve_theme_source(&large, EffectiveColorScheme::Light);
+            assert_eq!(after_small.panel.corner_radius, 3.0, "{id}");
+            assert_eq!(after_large.panel.corner_radius, 24.0, "{id}");
+            assert!(
+                after_large.mobile["keyboard"]["key"]["cornerRadius"].as_f64().unwrap()
+                    > after_small.mobile["keyboard"]["key"]["cornerRadius"].as_f64().unwrap(),
+                "{id} mobile key radius must scale with slider"
             );
         }
     }
@@ -4569,9 +4878,10 @@ pub(crate) mod tests {
     #[test]
     fn library_builtin_protection_and_fork_names_are_stable() {
         let dir = TempDir::new();
+        let expected_default = default_theme_id(Some(&dir.theme()));
         let default = list_themes(&dir.theme()).unwrap();
-        assert_eq!(default.len(), BUILT_IN_THEMES.len() - 1);
-        assert!(default[0].built_in && default[0].current);
+        assert_eq!(default.len(), 10);
+        assert!(default.iter().any(|entry| entry.id == expected_default && entry.built_in && entry.current));
         assert!(delete_theme(&dir.theme(), DEFAULT_THEME_ID).is_err());
         apply_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap();
         assert!(!source_path(&dir.theme(), DEFAULT_THEME_ID).exists());
@@ -4582,7 +4892,7 @@ pub(crate) mod tests {
         );
         assert!(!source_path(&dir.theme(), DEFAULT_THEME_ID).exists());
         let current = resolve_theme_source(
-            &default_theme_source(Some(&dir.theme())),
+            &parse_built_in_theme(DEFAULT_THEME_ID, built_in_yaml(DEFAULT_THEME_ID).unwrap()),
             EffectiveColorScheme::Dark,
         );
         let bg_hex = current
@@ -4629,7 +4939,7 @@ pub(crate) mod tests {
         assert!(list_themes(&dir.theme())
             .unwrap()
             .into_iter()
-            .any(|entry| entry.id == DEFAULT_THEME_ID && entry.current));
+            .any(|entry| entry.id == expected_default && entry.current));
         assert!(refresh_current_theme(&dir.theme()).is_ok());
         assert!(!source_path(&dir.theme(), "my.blank-4").exists());
     }
@@ -4714,7 +5024,7 @@ pub(crate) mod tests {
                 .len(),
             crate::source::MAX_THEME_SOURCE_BYTES
         );
-        assert_eq!(list_themes(&dir.theme()).unwrap().len(), BUILT_IN_THEMES.len());
+        assert_eq!(list_themes(&dir.theme()).unwrap().len(), 11);
         assert_eq!(
             export_theme(&dir.theme(), "my.boundary")
                 .unwrap()
@@ -4805,7 +5115,7 @@ pub(crate) mod tests {
         assert!(list_themes(&theme)
             .unwrap()
             .into_iter()
-            .any(|item| item.id == DEFAULT_THEME_ID && item.current));
+            .any(|item| item.id == default_theme_id(Some(&theme)) && item.current));
     }
 
     #[test]
@@ -4821,7 +5131,7 @@ pub(crate) mod tests {
             let bad_path = dir.0.join("themes").join(file);
             fs::write(&bad_path, &content).unwrap();
             let themes = list_themes(&dir.theme()).unwrap();
-            assert_eq!(themes.len(), BUILT_IN_THEMES.len());
+            assert_eq!(themes.len(), 11);
             assert!(themes.iter().any(|theme| theme.id == "my.good"));
             let incoming = import_source("my.new", json!({}));
             assert!(

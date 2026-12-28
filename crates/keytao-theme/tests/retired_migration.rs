@@ -61,7 +61,7 @@ fn every_retired_built_in_theme_migrates_losslessly_against_old_version_golden()
         "fixtures/retired-migration-golden.json"
     ))
     .unwrap();
-    assert_eq!(golden.len(), 41);
+    assert_eq!(golden.len(), 38);
 
     for entry in &golden {
         let id = entry["id"].as_str().unwrap();
@@ -178,6 +178,65 @@ fn edited_old_standard_and_retired_themes_preserve_user_settings() {
     assert!(after_light.ui.hide_candidate_panel);
     assert_eq!(stable_resolved_hash(&after_light), before_light_hash);
     assert_eq!(stable_resolved_hash(&after_dark), before_dark_hash);
+}
+
+/// PC system themes (`keytao.macos`, `keytao.windows`, `keytao.gnome`) stay built in
+/// without creating a copy on migration and match `main`'s resolved look bit-for-bit;
+/// an explicitly chosen `keytao.blank` on a PC stays chosen.
+#[test]
+fn pc_system_themes_stay_built_in_and_match_main_golden() {
+    let main_golden = [
+        (
+            "macos",
+            "keytao.macos",
+            "a836223b5aefc2d6d973d1221d32ee15084c80899f823c2e03f80b67bbe5c2c4",
+            "a2b24ce853ebbd236586fc772828897588a99e724ef262ddbe49a0e39a839689",
+        ),
+        (
+            "windows",
+            "keytao.windows",
+            "9319d466eb489de7aff05de774758291c70fb56754b971ede324cab270781b85",
+            "e852dba1a4e320280d0e51c32090379752fdc0fa26b4b04dd9875f8d1d7cfcff",
+        ),
+        (
+            "linux",
+            "keytao.gnome",
+            "32633c5b835680cb8d767928c9c6dc92c1148057f26c9001e0d648ca1c45af8a",
+            "27c38cf3dcf600688d3f0ed2bea4f0eefde811dd0b80d981acb46c29779812a4",
+        ),
+    ];
+
+    for (os, id, expected_light, expected_dark) in main_golden {
+        assert!(!is_retired_built_in_theme(id), "{id} must remain built in");
+
+        // 1. Existing user with `themeId: keytao.macos/windows/gnome` keeps the built-in theme.
+        let dir = TempDir::new(os);
+        let theme_path = dir.theme();
+        keytao_theme::theme_store::apply_theme(&theme_path, id).unwrap();
+        assert!(!refresh_current_theme(&theme_path).unwrap(), "{id} needs no copy");
+        assert!(!dir.0.join("themes").exists(), "{id} must not create a copy");
+        let light = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        let dark = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Dark,
+        );
+        assert_eq!(stable_resolved_hash(&light), expected_light, "{id} light vs main");
+        assert_eq!(stable_resolved_hash(&dark), expected_dark, "{id} dark vs main");
+
+        // 2. Explicitly chosen `keytao.blank` on a PC stays chosen after refresh.
+        let blank_dir = TempDir::new(os);
+        let blank_path = blank_dir.theme();
+        keytao_theme::theme_store::apply_theme(&blank_path, "keytao.blank").unwrap();
+        assert!(!refresh_current_theme(&blank_path).unwrap());
+        assert!(!is_theme_unchosen(&blank_path).unwrap());
+        let listed = keytao_theme::theme_store::list_themes_for(&blank_path, os).unwrap();
+        assert!(listed.iter().any(|t| t.id == "keytao.blank" && t.current));
+    }
 }
 
 /// If a file cannot be written during migration, the old state is left completely intact.

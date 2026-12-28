@@ -3342,10 +3342,14 @@ mod tests {
             let source = keytao_theme::theme_store::read_current_theme_source(&path)
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                source.value()["common"]["accentColor"].as_str(),
-                accent.as_ref().map(|value| format!("{value}FF")).as_deref()
-            );
+            if let Some(picked) = accent.as_ref() {
+                assert_eq!(
+                    source.value()["common"]["accentColor"].as_str(),
+                    Some(format!("{picked}FF")).as_deref()
+                );
+            } else {
+                assert_ne!(source.value()["common"]["accentColor"].as_str(), Some("#123456FF"));
+            }
         }
     }
 
@@ -3374,10 +3378,18 @@ mod tests {
             .unwrap();
         };
         assert_eq!(own(), None);
-        for id in ["keytao.peach", "keytao.liquid-glass", DEFAULT_THEME_ID] {
+        for id in [
+            "keytao.peach",
+            "keytao.flow",
+            "keytao.liquid-glass",
+            "keytao.macos",
+            "keytao.windows",
+            "keytao.gnome",
+            DEFAULT_THEME_ID,
+        ] {
             theme_store::apply_theme(&path, id).unwrap();
             assert_eq!(own(), None, "{id}");
-            if id == DEFAULT_THEME_ID || id == "keytao.liquid-glass" {
+            if id != "keytao.peach" {
                 pick(None, Some(4.0));
                 assert_eq!(own(), None, "{id} after radius");
             }

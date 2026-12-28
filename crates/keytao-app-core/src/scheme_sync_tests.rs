@@ -146,7 +146,8 @@ fn profile_strips_retired_built_in_themes_and_keeps_current_ones() {
         "keytao.system",
         "keytao.standard",
         "keytao.default",
-        "keytao.macos",
+        "keytao.kde",
+        "keytao.ios",
         "keytao.celadon",
         "keytao.art-ink",
     ] {
@@ -164,6 +165,9 @@ fn profile_strips_retired_built_in_themes_and_keeps_current_ones() {
         "keytao.ridge",
         "keytao.liquid-glass",
         "keytao.material-you",
+        "keytao.macos",
+        "keytao.windows",
+        "keytao.gnome",
     ] {
         assert_eq!(sanitize_profile_settings(&ui(current)), ui(current), "{current}");
     }

@@ -39,17 +39,39 @@ fn default_resolved_json_matches_renderer_contract_in_both_appearances() {
     }
 }
 
-/// What KeyTao looks like until somebody chooses a theme (on desktop: 留白).
+/// What KeyTao looks like until somebody chooses a theme (platform default), plus 留白 contract.
 #[test]
 fn the_look_without_a_theme_matches_its_contract_in_both_appearances() {
+    let blank = parse_theme_source_json(include_str!("../presets/blank.json")).unwrap();
     for (scheme, golden) in [
         (EffectiveColorScheme::Light, include_str!("fixtures/blank-light.json")),
         (EffectiveColorScheme::Dark, include_str!("fixtures/blank-dark.json")),
     ] {
+        let actual: Value = serde_json::from_str(
+            &resolved_renderer_theme_json(&resolve_theme_source(&blank, scheme)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual, serde_json::from_str::<Value>(golden).unwrap(), "{scheme:?}");
+    }
+    let default_id = keytao_theme::theme_store::default_theme_id(None);
+    let default_yaml = match default_id {
+        "keytao.macos" => include_str!("../presets/macos.yaml"),
+        "keytao.windows" => include_str!("../presets/windows.yaml"),
+        "keytao.gnome" => include_str!("../presets/gnome.yaml"),
+        "keytao.liquid-glass" => include_str!("../presets/liquid-glass.yaml"),
+        "keytao.flow" => include_str!("../presets/flow.json"),
+        _ => include_str!("../presets/blank.json"),
+    };
+    let expected_source = parse_theme_source_yaml(default_yaml).unwrap();
+    for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
         let theme = resolve_theme_from_paths_with_system_scheme(None, None, scheme);
         let actual: Value =
             serde_json::from_str(&resolved_renderer_theme_json(&theme).unwrap()).unwrap();
-        assert_eq!(actual, serde_json::from_str::<Value>(golden).unwrap(), "{scheme:?}");
+        let expected: Value = serde_json::from_str(
+            &resolved_renderer_theme_json(&resolve_theme_source(&expected_source, scheme)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual, expected, "{default_id} {scheme:?}");
     }
 }
 
