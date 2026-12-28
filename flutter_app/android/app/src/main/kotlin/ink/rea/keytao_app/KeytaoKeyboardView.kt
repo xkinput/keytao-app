@@ -110,6 +110,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val sticky: Boolean = false,
         val role: KeyVisualRole = KeyVisualRole.KEY,
         val isWideCell: Boolean = false,
+        val hitBox: KeyHitBox = KeyHitBox(
+            left = rect.left,
+            top = rect.top,
+            right = rect.right,
+            bottom = rect.bottom,
+            isRowSpan = spec.rowSpan.coerceIn(1, 8) > 1,
+        ),
     )
     private data class SearchStripItem(
         val text: String,
@@ -238,6 +245,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val signature: String,
         val rows: List<List<KeySpec>>,
         val keys: List<KeyRect>,
+        val hitBoxes: List<KeyHitBox>,
         val categorizedSymbols: Boolean,
         val barInset: Float,
         val pageVerticalMetrics: KeytaoPageVerticalMetrics? = null,
@@ -2675,7 +2683,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     }
                     return true
                 }
-                if (emojiSearchQuery != null && !searchStripViewport.isEmpty && searchStripViewport.contains(event.x, event.y)) {
+                if (emojiSearchQuery != null && !searchStripViewport.isEmpty &&
+                    event.y >= keyboardTop() && event.y < searchStripViewport.bottom
+                ) {
                     searchStripTouchActive = true
                     searchStripDragging = false
                     searchStripDownX = event.x
@@ -7092,11 +7102,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = if (swiping) touch.originKey else touch.key
         if (!isCharacterKey(key.spec)) return null
         if (!swiping) {
-            val retained = RectF(key.rect).apply {
-                val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
-                inset(-hysteresis, -hysteresis)
-            }
-            if (!retained.contains(touch.currentX, touch.currentY)) return null
+            val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+            if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
         } else if (
             (direction == SwipeDirection.UP || direction == SwipeDirection.DOWN) &&
             !key.rect.contains(touch.currentX, touch.currentY) &&
@@ -7829,6 +7836,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             signature = signature,
             rows = rows,
             keys = nextRects,
+            hitBoxes = nextRects.map { it.hitBox },
             categorizedSymbols = categorizedSymbols,
             barInset = resolvedBarInset,
             pageVerticalMetrics = pageVerticalMetrics,
@@ -9779,12 +9787,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             if (retargetKeyIfNeeded(pointerId, touch, x, y, event.eventTime)) {
                 continue
             }
-            val holdRect = RectF(touch.key.rect)
-            if (isBackspaceKey(touch.key.spec)) {
-                val tolerance = dp(KeytaoImeInteractionTuning.BACKSPACE_HOLD_TOLERANCE_DP)
-                holdRect.inset(-tolerance, -tolerance)
+            val holdTolerance = if (isBackspaceKey(touch.key.spec)) {
+                dp(KeytaoImeInteractionTuning.BACKSPACE_HOLD_TOLERANCE_DP)
+            } else {
+                0f
             }
-            if (!holdRect.contains(x, y)) {
+            if (!isInKeyTouchArea(touch.keyIndex, touch.key, x, y, holdTolerance)) {
                 stopLongPressAndRepeat(pointerId)
             }
         }
@@ -9800,8 +9808,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (touch.key.spec.stack.isNotEmpty()) {
             updateStackDrag(touch, x, y)
             val rect = touch.key.rect
-            if (!touch.stackDragged && rect.contains(x, y)) {
-                val index = stackViewport(touch.keyIndex, touch.key).indexAt(y - rect.top)
+            val capSlop = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+            if (!touch.stackDragged && isInKeyTouchArea(touch.keyIndex, touch.key, x, y, capSlop)) {
+                val clampedY = y.coerceIn(rect.top, (rect.bottom - 1f).coerceAtLeast(rect.top))
+                val index = stackViewport(touch.keyIndex, touch.key).indexAt(clampedY - rect.top)
                 if (index != null) dispatchKeyCommand(applyShift(actionForMode(touch.key.spec.stack[index])))
             }
             return true
@@ -10206,8 +10216,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun findKey(x: Float, y: Float): KeyRect? = findKeyIndex(x, y)?.let { keyHitLayout.items.getOrNull(it) }
 
+    private fun keySurfaceTop(): Float {
+        return if (emojiSearchQuery != null && !searchStripViewport.isEmpty) {
+            searchStripViewport.bottom
+        } else {
+            keyboardTop()
+        }
+    }
+
     private fun findSearchStripItem(x: Float, y: Float): SearchStripItem? {
-        if (searchStripItems.isEmpty() || !searchStripViewport.contains(x, y)) return null
+        if (searchStripItems.isEmpty() || searchStripViewport.isEmpty ||
+            y < keyboardTop() || y >= searchStripViewport.bottom
+        ) return null
         searchStripItems.firstOrNull { it.rect.contains(x, y) }?.let { return it }
         return searchStripItems.minByOrNull { item ->
             val dx = when {
@@ -10220,60 +10240,89 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun findKeyIndex(x: Float, y: Float): Int? {
-        val categorized = usesCategorizedSymbolKeyboard()
-        val tabsViewport = keyboardLayoutCache?.pageTabsViewport
-        val exact = keyHitLayout.firstIndexOrNull { key ->
-            if (categorized) {
-                when (key.role) {
-                    KeyVisualRole.TAB_ITEM -> tabsViewport?.contains(x, y) == true && key.rect.contains(x, y)
-                    KeyVisualRole.PAGE_CELL -> y >= keyboardScrollViewportTop && y < keyboardScrollViewportBottom && key.rect.contains(x, y)
-                    else -> key.rect.contains(x, y)
-                }
-            } else {
-                key.rect.contains(x, y)
-            }
-        }
-        if (exact != null) return exact
-        if (y < keyboardTop() || y >= keyboardBottom()) return null
         val items = keyHitLayout.items
-        val metrics = keyboardLayoutCache?.pageVerticalMetrics
-        var bestIndex = -1
-        var bestDistanceSq = Float.POSITIVE_INFINITY
+        if (items.isEmpty()) return null
+        val surfaceTop = keySurfaceTop()
+        val surfaceBottom = keyboardBottom()
+        if (y < surfaceTop || y >= surfaceBottom) return null
+        if (!usesCategorizedSymbolKeyboard()) {
+            val cache = keyboardLayoutCache
+            val boxes = if (cache != null && cache.keys === items) {
+                cache.hitBoxes
+            } else {
+                items.map { it.hitBox }
+            }
+            return KeytaoRowLayout.findNearestKeyIndex(x, y, boxes)
+        }
+        val tabsViewport = keyboardLayoutCache?.pageTabsViewport
+        val zoneIndices = ArrayList<Int>()
+        val zoneBoxes = ArrayList<KeyHitBox>()
         for (index in items.indices) {
             val key = items[index]
-            if (categorized && metrics != null) {
-                val top = keyboardTop()
-                val headerBottom = top + metrics.headerTop + metrics.headerHeight
-                val footerTop = top + metrics.footerTop
-                val matchesZone = when {
-                    y < keyboardScrollViewportTop -> key.role == KeyVisualRole.TAB_ACTION ||
-                        (key.role == KeyVisualRole.TAB_ITEM && tabsViewport != null &&
-                            key.rect.right > tabsViewport.left && key.rect.left < tabsViewport.right)
-                    y < keyboardScrollViewportBottom -> key.role == KeyVisualRole.PAGE_CELL &&
-                        key.rect.bottom > keyboardScrollViewportTop && key.rect.top < keyboardScrollViewportBottom
-                    y >= footerTop - keyboardVerticalGap() -> key.sticky && key.role != KeyVisualRole.TAB_ACTION && key.role != KeyVisualRole.TAB_ITEM
-                    else -> y <= headerBottom
-                }
-                if (!matchesZone) continue
-            }
             val rect = key.rect
-            val dx = when {
-                x < rect.left -> rect.left - x
-                x > rect.right -> x - rect.right
-                else -> 0f
+            val box = when {
+                y < keyboardScrollViewportTop -> when (key.role) {
+                    KeyVisualRole.TAB_ACTION -> key.hitBox
+                    KeyVisualRole.TAB_ITEM -> {
+                        if (tabsViewport == null || rect.right <= tabsViewport.left || rect.left >= tabsViewport.right) {
+                            null
+                        } else {
+                            KeyHitBox(
+                                left = max(rect.left, tabsViewport.left),
+                                top = rect.top,
+                                right = min(rect.right, tabsViewport.right),
+                                bottom = rect.bottom,
+                            )
+                        }
+                    }
+                    else -> null
+                }
+                y < keyboardScrollViewportBottom -> {
+                    if (key.role == KeyVisualRole.PAGE_CELL &&
+                        rect.bottom > keyboardScrollViewportTop &&
+                        rect.top < keyboardScrollViewportBottom
+                    ) {
+                        KeyHitBox(
+                            left = rect.left,
+                            top = max(rect.top, keyboardScrollViewportTop),
+                            right = rect.right,
+                            bottom = min(rect.bottom, keyboardScrollViewportBottom),
+                        )
+                    } else {
+                        null
+                    }
+                }
+                else -> {
+                    if (key.sticky && key.role != KeyVisualRole.TAB_ACTION && key.role != KeyVisualRole.TAB_ITEM) {
+                        key.hitBox
+                    } else {
+                        null
+                    }
+                }
             }
-            val dy = when {
-                y < rect.top -> rect.top - y
-                y > rect.bottom -> y - rect.bottom
-                else -> 0f
-            }
-            val distSq = dx * dx + dy * dy
-            if (distSq < bestDistanceSq) {
-                bestDistanceSq = distSq
-                bestIndex = index
+            if (box != null) {
+                zoneIndices.add(index)
+                zoneBoxes.add(box)
             }
         }
-        return bestIndex.takeIf { it >= 0 }
+        val localIndex = KeytaoRowLayout.findNearestKeyIndex(x, y, zoneBoxes) ?: return null
+        return zoneIndices[localIndex]
+    }
+
+    private fun isInKeyTouchArea(
+        keyIndex: Int,
+        key: KeyRect,
+        x: Float,
+        y: Float,
+        capSlopPx: Float = 0f,
+    ): Boolean {
+        val inCap = if (capSlopPx > 0f) {
+            key.hitBox.containsExpanded(x, y, capSlopPx)
+        } else {
+            key.hitBox.contains(x, y)
+        }
+        if (inCap) return true
+        return findKeyIndex(x, y) == keyIndex
     }
 
     private fun findCandidate(x: Float, y: Float): CandidateRect? {
@@ -10295,7 +10344,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun shouldAcceptKeyRelease(touch: KeyTouch, x: Float, y: Float): Boolean {
         val key = touch.key
         if (isSpaceKey(key.spec) && hasActiveComposition()) return true
-        if (key.rect.contains(x, y)) return true
+        val capSlop = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+        if (isInKeyTouchArea(touch.keyIndex, key, x, y, capSlop)) return true
         when (touchSwipeDirection(touch, x, y)) {
             SwipeDirection.LEFT, SwipeDirection.RIGHT -> return true
             SwipeDirection.TAP -> return false

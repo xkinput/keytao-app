@@ -129,6 +129,124 @@ class KeytaoRowLayoutTest {
     }
 
     @Test
+    fun `gapLeft blank belongs to nearest key of its row and space above row 0 belongs to row 0`() {
+        // Row 0: keys at x=0..40 and x=46..86, y=10..50 (startOffset=10 above row 0)
+        // Row 1: wide gapLeft=2 (x=0..80 blank), key at x=80..120, y=56..96
+        val boxes = listOf(
+            KeyHitBox(0f, 10f, 40f, 50f),
+            KeyHitBox(46f, 10f, 86f, 50f),
+            KeyHitBox(80f, 56f, 120f, 96f),
+        )
+        // Tap inside row 1's gapLeft blank directly below row 0's first key: must hit row 1's key (index 2).
+        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(20f, 76f, boxes))
+        // Tap above row 0 (y=4 < row0.top=10) directly above row 1's rightmost key: must hit row 0 (index 1).
+        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(110f, 4f, boxes))
+    }
+
+    @Test
+    fun `rowSpan key shares row band without stealing row gap between normal keys`() {
+        // Row 0: [7] (0..40, 0..40), [8] (46..86, 0..40), [Enter] spanning row 0..1 (92..132, 0..86)
+        // Row 1: [4] (0..40, 46..86), [5] (46..86, 46..86)
+        val boxes = listOf(
+            KeyHitBox(0f, 0f, 40f, 40f),
+            KeyHitBox(46f, 0f, 86f, 40f),
+            KeyHitBox(92f, 0f, 132f, 86f, isRowSpan = true),
+            KeyHitBox(0f, 46f, 40f, 86f),
+            KeyHitBox(46f, 46f, 86f, 86f),
+        )
+        // Row gap between [7] and [4] at x=20, y=42: must stay with [7] (not jump to spanning Enter).
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(20f, 42f, boxes))
+        assertEquals(3, KeytaoRowLayout.findNearestKeyIndex(20f, 44f, boxes))
+        // Column gap between [5] and spanning [Enter] splits evenly.
+        assertEquals(4, KeytaoRowLayout.findNearestKeyIndex(88f, 66f, boxes))
+        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(90f, 66f, boxes))
+    }
+
+    @Test
+    fun `release and hold stay accepted inside touch area and cap slop, and cancel when slid away`() {
+        // Surface y=50..200; row 0 y=60..100 (space above row 0 = 50..60); row 1 y=106..146
+        val boxes = listOf(
+            KeyHitBox(10f, 60f, 50f, 100f),   // 0: key '1'
+            KeyHitBox(56f, 60f, 96f, 100f),   // 1: key '2'
+            KeyHitBox(10f, 106f, 50f, 146f),  // 2: key '4'
+            KeyHitBox(56f, 106f, 96f, 146f),  // 3: key '5'
+        )
+        val surfaceTop = 50f
+        val surfaceBottom = 200f
+        val capSlop = 8f
+
+        // Tap in exact column gap between '1' and '2' (x=52, y=80) snaps to '1' and accepts release + hold.
+        val colGapKey = KeytaoRowLayout.findNearestKeyIndex(52f, 80f, boxes)!!
+        assertEquals(0, colGapKey)
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(colGapKey, 52.5f, 80f, boxes, surfaceTop, surfaceBottom, 0f))
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = colGapKey, x = 52f, y = 80f, downX = 52f, downY = 80f,
+                originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+            ),
+        )
+
+        // Tap in row gap between '1' and '4' (x=30, y=102) snaps to '1' and accepts release.
+        val rowGapKey = KeytaoRowLayout.findNearestKeyIndex(30f, 102f, boxes)!!
+        assertEquals(0, rowGapKey)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = rowGapKey, x = 30f, y = 102f, downX = 30f, downY = 102f,
+                originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+            ),
+        )
+
+        // Tap above row 0 (x=30, y=54) snaps to '1' and accepts release + hold.
+        val aboveRow0Key = KeytaoRowLayout.findNearestKeyIndex(30f, 54f, boxes)!!
+        assertEquals(0, aboveRow0Key)
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(aboveRow0Key, 30f, 55f, boxes, surfaceTop, surfaceBottom, 0f))
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = aboveRow0Key, x = 30f, y = 54f, downX = 30f, downY = 54f,
+                originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+            ),
+        )
+
+        // Tap on '1' and drift within cap slop (x=57, y=80: inside '2' by 1px, within 8px of '1') -> accepted.
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 57f, y = 80f, downX = 48f, downY = 80f,
+                originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+            ),
+        )
+
+        // Tap on '1' and slide far away onto '2' (x=80, y=80) without retargeting -> cancelled!
+        assertTrue(
+            !KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 80f, y = 80f, downX = 30f, downY = 80f,
+                originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+            ),
+        )
+        // Hold move onto '2' (x=80, y=80) cancels long press / repeat.
+        assertTrue(!KeytaoRowLayout.isInKeyTouchArea(0, 80f, 80f, boxes, surfaceTop, surfaceBottom, 0f))
+
+        // Slide above bar (y=40 < surfaceTop, > capSlop above row 0) -> cancelled!
+        assertTrue(
+            !KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 30f, y = 40f, downX = 30f, downY = 80f,
+                originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+            ),
+        )
+    }
+
+    @Test
     fun `language toggle uses alphabet icons, respects own custom labels, and keeps screen reader hints`() {
         val defaultModeKey = KeySpec(label = "中", value = "", action = KeyCommand(KeyCommandTypes.MODE))
         val blankModeKey = KeySpec(label = "", value = "", action = KeyCommand(KeyCommandTypes.MODE))

@@ -1,5 +1,6 @@
 package ink.rea.keytao_app
 
+import kotlin.math.abs
 import kotlin.math.min
 
 internal data class KeyRowStackMetrics(
@@ -19,7 +20,14 @@ internal data class KeyHitBox(
     val top: Float,
     val right: Float,
     val bottom: Float,
-)
+    val isRowSpan: Boolean = false,
+) {
+    fun contains(x: Float, y: Float): Boolean =
+        x >= left && x < right && y >= top && y < bottom
+
+    fun containsExpanded(x: Float, y: Float, slop: Float): Boolean =
+        x >= left - slop && x < right + slop && y >= top - slop && y < bottom + slop
+}
 
 internal object KeytaoRowLayout {
     const val MIN_BAR_INSET_DP = 4f
@@ -165,29 +173,141 @@ internal object KeytaoRowLayout {
         y: Float,
         boxes: List<KeyHitBox>,
     ): Int? {
-        var bestIndex = -1
-        var bestDistanceSq = Float.POSITIVE_INFINITY
+        if (boxes.isEmpty()) return null
+        for (index in boxes.indices) {
+            if (boxes[index].contains(x, y)) return index
+        }
+        // If y falls inside a non-spanning row band, blanks (column gaps, outer margins,
+        // gapLeft / gapRight) belong to the nearest key of that row (including row-spanning
+        // keys covering that row) rather than jumping vertically to an adjacent row.
+        var hasRowBand = false
+        var minTop = Float.POSITIVE_INFINITY
+        var maxBottom = Float.NEGATIVE_INFINITY
         for (index in boxes.indices) {
             val box = boxes[index]
-            if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) {
-                return index
+            if (box.top < minTop) minTop = box.top
+            if (box.bottom > maxBottom) maxBottom = box.bottom
+            if (!box.isRowSpan && y >= box.top && y < box.bottom) {
+                hasRowBand = true
             }
-            val dx = when {
-                x < box.left -> box.left - x
-                x > box.right -> x - box.right
-                else -> 0f
-            }
+        }
+        if (hasRowBand) {
+            return nearestHorizontally(x, boxes) { box -> y >= box.top && y < box.bottom }
+        }
+        // Space above row 0 belongs to row 0; space below the last row belongs to the last row.
+        if (y < minTop) {
+            return nearestHorizontally(x, boxes) { box -> box.top <= minTop + 0.5f }
+        }
+        if (y >= maxBottom) {
+            return nearestHorizontally(x, boxes) { box -> box.bottom >= maxBottom - 0.5f }
+        }
+        // In a row gap between rows, assign to the nearest key by Euclidean distance.
+        var bestIndex = -1
+        var bestDistanceSq = Float.POSITIVE_INFINITY
+        var bestCenterDy = Float.POSITIVE_INFINITY
+        var bestCenterDx = Float.POSITIVE_INFINITY
+        for (index in boxes.indices) {
+            val box = boxes[index]
+            val dx = horizontalDistance(x, box)
             val dy = when {
                 y < box.top -> box.top - y
                 y > box.bottom -> y - box.bottom
                 else -> 0f
             }
             val distSq = dx * dx + dy * dy
-            if (distSq < bestDistanceSq) {
+            val centerDy = abs(y - (box.top + box.bottom) * 0.5f)
+            val centerDx = abs(x - (box.left + box.right) * 0.5f)
+            if (
+                distSq < bestDistanceSq - 0.001f ||
+                (abs(distSq - bestDistanceSq) <= 0.001f && (
+                    centerDy < bestCenterDy - 0.001f ||
+                        (abs(centerDy - bestCenterDy) <= 0.001f && centerDx < bestCenterDx)
+                    ))
+            ) {
                 bestDistanceSq = distSq
+                bestCenterDy = centerDy
+                bestCenterDx = centerDx
                 bestIndex = index
             }
         }
         return bestIndex.takeIf { it >= 0 }
+    }
+
+    fun isInKeyTouchArea(
+        keyIndex: Int,
+        x: Float,
+        y: Float,
+        boxes: List<KeyHitBox>,
+        surfaceTop: Float,
+        surfaceBottom: Float,
+        capSlopPx: Float = 0f,
+    ): Boolean {
+        val box = boxes.getOrNull(keyIndex) ?: return false
+        if (capSlopPx > 0f) {
+            if (box.containsExpanded(x, y, capSlopPx)) return true
+        } else if (box.contains(x, y)) {
+            return true
+        }
+        if (y < surfaceTop || y >= surfaceBottom) return false
+        return findNearestKeyIndex(x, y, boxes) == keyIndex
+    }
+
+    fun shouldAcceptKeyRelease(
+        pressedKeyIndex: Int,
+        x: Float,
+        y: Float,
+        downX: Float,
+        downY: Float,
+        originKeyWidthPx: Float,
+        swipeDirection: SwipeDirection,
+        composingSpace: Boolean,
+        boxes: List<KeyHitBox>,
+        surfaceTop: Float,
+        surfaceBottom: Float,
+        capSlopPx: Float,
+        minVerticalSwipeHorizontalLimitPx: Float,
+    ): Boolean {
+        if (composingSpace) return true
+        if (isInKeyTouchArea(pressedKeyIndex, x, y, boxes, surfaceTop, surfaceBottom, capSlopPx)) {
+            return true
+        }
+        return when (swipeDirection) {
+            SwipeDirection.LEFT, SwipeDirection.RIGHT -> true
+            SwipeDirection.TAP -> false
+            SwipeDirection.UP, SwipeDirection.DOWN -> acceptsVerticalSwipeRelease(
+                dxPx = x - downX,
+                dyPx = y - downY,
+                keyWidthPx = originKeyWidthPx,
+                minHorizontalLimitPx = minVerticalSwipeHorizontalLimitPx,
+            )
+        }
+    }
+
+    private inline fun nearestHorizontally(
+        x: Float,
+        boxes: List<KeyHitBox>,
+        predicate: (KeyHitBox) -> Boolean,
+    ): Int? {
+        var bestIndex = -1
+        var bestDx = Float.POSITIVE_INFINITY
+        var bestCenterDx = Float.POSITIVE_INFINITY
+        for (index in boxes.indices) {
+            val box = boxes[index]
+            if (!predicate(box)) continue
+            val dx = horizontalDistance(x, box)
+            val centerDx = abs(x - (box.left + box.right) * 0.5f)
+            if (dx < bestDx - 0.001f || (abs(dx - bestDx) <= 0.001f && centerDx < bestCenterDx)) {
+                bestDx = dx
+                bestCenterDx = centerDx
+                bestIndex = index
+            }
+        }
+        return bestIndex.takeIf { it >= 0 }
+    }
+
+    private fun horizontalDistance(x: Float, box: KeyHitBox): Float = when {
+        x < box.left -> box.left - x
+        x > box.right -> x - box.right
+        else -> 0f
     }
 }
