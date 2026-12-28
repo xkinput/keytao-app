@@ -1,5 +1,7 @@
 import CoreText
+import Darwin
 import Foundation
+import ObjectiveC.runtime
 import UIKit
 
 /// Stands in for the Rust resolver and finds nothing, so the bundled theme has to do.
@@ -13,6 +15,43 @@ func resolveNoKeyboard(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?) -> Un
 
 @_cdecl("keytao_free_string")
 func freeString(_: UnsafeMutablePointer<CChar>?) {}
+
+private var directoryListingCount = 0
+
+extension FileManager {
+    @objc func keytaoIOSTest_contentsOfDirectory(atPath path: String) throws -> [String] {
+        directoryListingCount += 1
+        return try keytaoIOSTest_contentsOfDirectory(atPath: path)
+    }
+
+    @objc func keytaoIOSTest_contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions
+    ) throws -> [URL] {
+        directoryListingCount += 1
+        return try keytaoIOSTest_contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+    }
+}
+
+private func installDirectoryListingCounter() {
+    let pairs: [(Selector, Selector)] = [
+        (
+            #selector(FileManager.contentsOfDirectory(atPath:)),
+            #selector(FileManager.keytaoIOSTest_contentsOfDirectory(atPath:))
+        ),
+        (
+            #selector(FileManager.contentsOfDirectory(at:includingPropertiesForKeys:options:)),
+            #selector(FileManager.keytaoIOSTest_contentsOfDirectory(at:includingPropertiesForKeys:options:))
+        ),
+    ]
+    for (orig, swiz) in pairs {
+        if let m1 = class_getInstanceMethod(FileManager.self, orig),
+           let m2 = class_getInstanceMethod(FileManager.self, swiz) {
+            method_exchangeImplementations(m1, m2)
+        }
+    }
+}
 
 private func fail(_ message: String, file: StaticString = #file, line: UInt = #line) -> Never {
     fputs("FAIL (\(file):\(line)): \(message)\n", stderr)
@@ -73,6 +112,7 @@ private func writeU32(_ data: inout Data, at offset: Int, _ value: UInt32) {
 private func makeTestTTF(
     from source: Data,
     family: String,
+    localizedChineseFamily: String? = nil,
     subfamily: String = "Regular",
     postScript: String,
     weightClass: UInt16 = 400
@@ -83,12 +123,18 @@ private func makeTestTTF(
     }
 
     let fullName = subfamily == "Regular" ? family : "\(family) \(subfamily)"
-    let records: [(UInt16, String)] = [
-        (1, family),
-        (2, subfamily),
-        (4, fullName),
-        (6, postScript),
+    var records: [(UInt16, UInt16, String)] = [
+        (1033, 1, family),
+        (1033, 2, subfamily),
+        (1033, 4, fullName),
+        (1033, 6, postScript),
     ]
+    if let localizedChineseFamily {
+        records.append((2052, 1, localizedChineseFamily))
+        records.append((2052, 4, localizedChineseFamily))
+    }
+    records.sort { ($0.0, $0.1) < ($1.0, $1.1) }
+
     var nameTable = Data()
     let headerLen = 6 + records.count * 12
     nameTable.append(contentsOf: [
@@ -97,13 +143,13 @@ private func makeTestTTF(
         UInt8(headerLen >> 8), UInt8(headerLen & 0xff),
     ])
     var stringStorage = Data()
-    for (nameID, value) in records {
+    for (langID, nameID, value) in records {
         var utf16 = Data()
         for unit in value.utf16 {
             utf16.append(UInt8(unit >> 8))
             utf16.append(UInt8(unit & 0xff))
         }
-        let fields: [UInt16] = [3, 1, 1033, nameID, UInt16(utf16.count), UInt16(stringStorage.count)]
+        let fields: [UInt16] = [3, 1, langID, nameID, UInt16(utf16.count), UInt16(stringStorage.count)]
         for field in fields {
             nameTable.append(UInt8(field >> 8))
             nameTable.append(UInt8(field & 0xff))
@@ -191,6 +237,8 @@ private func makeTestTTC(faces: [Data]) -> Data {
     return out
 }
 
+installDirectoryListingCounter()
+
 // Every start of the keyboard reads this one. A field that it lacks ends the process here.
 precondition(KeyTaoImeTheme.fallback.mobile.keyboard.bubble != nil)
 expect(KeyTaoImeTheme.fallback.font.effectiveFile == nil, "Bundled fallback should not have effectiveFile")
@@ -234,11 +282,13 @@ let tempDir = FileManager.default.temporaryDirectory
 try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 defer {
     KeyTaoIOSImportedFontRegistry.shared.activate(file: nil)
+    _ = chmod(tempDir.appendingPathComponent("fonts").path, 0o755)
     try? FileManager.default.removeItem(at: tempDir)
 }
 
 let fontAURL = tempDir.appendingPathComponent("font-a.ttf").standardizedFileURL
 let fontBURL = tempDir.appendingPathComponent("font-b.ttf").standardizedFileURL
+let localizedURL = tempDir.appendingPathComponent("localized.ttf").standardizedFileURL
 let collidingArialURL = tempDir.appendingPathComponent("arial-imported.ttf").standardizedFileURL
 let collectionURL = tempDir.appendingPathComponent("collection.ttc").standardizedFileURL
 let brokenURL = tempDir.appendingPathComponent("broken.ttf").standardizedFileURL
@@ -246,6 +296,12 @@ let missingURL = tempDir.appendingPathComponent("missing.ttf").standardizedFileU
 
 let fontAData = makeTestTTF(from: sourceFontData, family: "KeyTaoTestA", postScript: "KeyTaoTestA")
 let fontBData = makeTestTTF(from: sourceFontData, family: "KeyTaoTestB", postScript: "KeyTaoTestB")
+let localizedData = makeTestTTF(
+    from: sourceFontData,
+    family: "KeyTaoLocEn",
+    localizedChineseFamily: "键道测试字体",
+    postScript: "KeyTaoLocEn"
+)
 let collidingArialData = makeTestTTF(from: sourceFontData, family: "Arial", postScript: "ArialMT")
 let colRegularData = makeTestTTF(from: sourceFontData, family: "KeyTaoTestCol", subfamily: "Regular", postScript: "KeyTaoTestCol-Regular", weightClass: 400)
 let colBoldData = makeTestTTF(from: sourceFontData, family: "KeyTaoTestCol", subfamily: "Bold", postScript: "KeyTaoTestCol-Bold", weightClass: 700)
@@ -253,14 +309,17 @@ let collectionData = makeTestTTC(faces: [colRegularData, colBoldData])
 
 try! fontAData.write(to: fontAURL)
 try! fontBData.write(to: fontBURL)
+try! localizedData.write(to: localizedURL)
 try! collidingArialData.write(to: collidingArialURL)
 try! collectionData.write(to: collectionURL)
 try! Data("not a valid font".utf8).write(to: brokenURL)
 
+let registry = KeyTaoIOSImportedFontRegistry.shared
+
 // 1. Registered from file is used for the family (and already-registered is success).
 expect(!isFamilyRegistered("KeyTaoTestA"), "KeyTaoTestA should not be registered initially")
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: fontAURL.path), "Activating fontA should succeed")
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: fontAURL.path), "Re-activating same fontA should succeed")
+expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0), "Activating fontA should succeed")
+expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0), "Re-activating same fontA should succeed")
 
 let byFamily = UIFont.keytaoThemeFont(family: "KeyTaoTestA", size: 18, weight: .regular)
 expect(fontURL(byFamily) == fontAURL, "Family lookup should resolve to fontA, got \(fontURL(byFamily)?.path ?? "nil")")
@@ -268,8 +327,13 @@ expect(fontURL(byFamily) == fontAURL, "Family lookup should resolve to fontA, go
 let byFile = UIFont.keytaoThemeFont(family: "KeyTaoTestA", file: fontAURL.path, index: 0, size: 18, weight: .bold)
 expect(fontURL(byFile) == fontAURL, "File lookup with bold on single-face font should keep fontA, got \(fontURL(byFile)?.path ?? "nil")")
 
+// Localized Chinese family name matches even on an English-locale OS.
+expect(registry.activate(family: "键道测试字体", file: localizedURL.path, index: 0), "Activating localized font should succeed")
+let localizedFont = UIFont.keytaoThemeFont(family: "键道测试字体", file: localizedURL.path, index: 0, size: 18, weight: .regular)
+expect(fontURL(localizedFont) == localizedURL, "Localized family name should resolve to localizedURL, got \(fontURL(localizedFont)?.path ?? "nil")")
+
 // 2. Family name that also exists in the system takes the imported file.
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: collidingArialURL.path), "Activating colliding Arial should succeed")
+expect(registry.activate(family: "Arial", file: collidingArialURL.path, index: 0), "Activating colliding Arial should succeed")
 let importedArial = UIFont.keytaoThemeFont(family: "Arial", file: collidingArialURL.path, index: 0, size: 18, weight: .regular)
 expect(
     fontURL(importedArial) == collidingArialURL,
@@ -287,42 +351,154 @@ expect(glyph(for: zhScalar, in: importedArial as CTFont) == 0, "Test font should
 let zhFallback = CTFontCreateForString(importedArial as CTFont, "中" as CFString, CFRange(location: 0, length: 1))
 expect(glyph(for: zhScalar, in: zhFallback) != 0, "Fallback font should provide a glyph for 中")
 
-// 4. Multi-face TTC uses effectiveIndex and selects matching weight within the collection.
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: collectionURL.path), "Activating TTC should succeed")
+// 4. Multi-face static TTC selects matching weight and falls back on out-of-range index when no name matches.
+expect(registry.activate(family: "KeyTaoTestCol", file: collectionURL.path, index: 0), "Activating TTC should succeed")
 let colRegular = UIFont.keytaoThemeFont(family: "KeyTaoTestCol", file: collectionURL.path, index: 0, size: 18, weight: .regular)
 let colBold = UIFont.keytaoThemeFont(family: "KeyTaoTestCol", file: collectionURL.path, index: 0, size: 18, weight: .bold)
 expect(colRegular.fontName == "KeyTaoTestCol-Regular", "TTC regular should pick regular face, got \(colRegular.fontName)")
 expect(colBold.fontName == "KeyTaoTestCol-Bold", "TTC bold should pick bold face, got \(colBold.fontName)")
-let colOutOfRange = UIFont.keytaoThemeFont(family: "KeyTaoTestCol", file: collectionURL.path, index: 99, size: 18, weight: .regular)
+let colOutOfRange = UIFont.keytaoThemeFont(family: nil, file: collectionURL.path, index: 99, size: 18, weight: .regular)
 expect(colOutOfRange.fontName == UIFont.systemFont(ofSize: 18, weight: .regular).fontName, "Out-of-range index should fall back to system font")
 
-// 5. Switching unregisters the first font.
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: fontAURL.path), "Activating fontA should succeed")
+// 5. Variable-font TTC with named instances picks the right family for face index 1 (and falls back on unknown family).
+let variableTTCCandidates = [
+    "/System/Library/Fonts/CJKSymbolsFallback.ttc",
+    "/System/Library/Fonts/ThonburiUI.ttc",
+]
+if let systemVTTC = variableTTCCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+    let vttcCopy = tempDir.appendingPathComponent("variable-collection.ttc").standardizedFileURL
+    try! FileManager.default.copyItem(at: URL(fileURLWithPath: systemVTTC), to: vttcCopy)
+    let rawDescriptors = (CTFontManagerCreateFontDescriptorsFromURL(vttcCopy as CFURL) as? [CTFontDescriptor]) ?? []
+    var orderedFamilies: [String] = []
+    for desc in rawDescriptors {
+        if let fam = CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute) as? String,
+           !orderedFamilies.contains(fam) {
+            orderedFamilies.append(fam)
+        }
+    }
+    expect(orderedFamilies.count >= 2, "System variable TTC should contain at least 2 families")
+    let face0Family = orderedFamilies[0]
+    let face1Family = orderedFamilies[1]
+    let desc1Family = CTFontDescriptorCopyAttribute(rawDescriptors[1], kCTFontFamilyNameAttribute) as? String
+    expect(desc1Family == face0Family, "Descriptor[1] should be a named instance of face 0 (\(face0Family)), got \(desc1Family ?? "nil")")
+
+    expect(registry.activate(family: face1Family, file: vttcCopy.path, index: 1), "Activating variable TTC face 1 should succeed")
+    let vttcFont = UIFont.keytaoThemeFont(family: face1Family, file: vttcCopy.path, index: 1, size: 18, weight: .bold)
+    let actualFamily = CTFontCopyFamilyName(vttcFont as CTFont) as String
+    expect(actualFamily == face1Family, "Variable TTC index 1 should pick \(face1Family), got \(actualFamily)")
+    expect(fontURL(vttcFont) == vttcCopy, "Variable TTC font should come from imported file, got \(fontURL(vttcFont)?.path ?? "nil")")
+
+    expect(!registry.activate(family: "NonExistentVTTCFamily", file: vttcCopy.path, index: 1), "Unmatched family on expanded TTC should fail")
+    let unmatchedFont = UIFont.keytaoThemeFont(family: "NonExistentVTTCFamily", file: vttcCopy.path, index: 1, size: 18, weight: .regular)
+    expect(
+        unmatchedFont.fontName == UIFont.systemFont(ofSize: 18, weight: .regular).fontName,
+        "Unmatched family on expanded TTC should fall back to system font, got \(unmatchedFont.fontName)"
+    )
+} else {
+    print("SKIP: no system variable-font TTC available for named-instance test")
+}
+
+// 6. Switching unregisters the first font.
+expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0), "Activating fontA should succeed")
 expect(isFamilyRegistered("KeyTaoTestA"), "KeyTaoTestA should be registered after activation")
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: fontBURL.path), "Switching to fontB should succeed")
+expect(registry.activate(family: "KeyTaoTestB", file: fontBURL.path, index: 0), "Switching to fontB should succeed")
 expect(isFamilyRegistered("KeyTaoTestB"), "KeyTaoTestB should be registered after switch")
 expect(!isFamilyRegistered("KeyTaoTestA"), "KeyTaoTestA should be unregistered after switching to fontB")
 
 // Already registered externally is still treated as success.
-KeyTaoIOSImportedFontRegistry.shared.activate(file: nil)
+registry.activate(file: nil)
 expect(!isFamilyRegistered("KeyTaoTestB"), "KeyTaoTestB should be unregistered after activating nil")
 expect(CTFontManagerRegisterFontsForURL(fontAURL as CFURL, .process, nil), "Pre-registering fontA should succeed")
-expect(KeyTaoIOSImportedFontRegistry.shared.activate(file: fontAURL.path), "Activating already-registered fontA should succeed")
-KeyTaoIOSImportedFontRegistry.shared.activate(file: nil)
+expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0), "Activating already-registered fontA should succeed")
+registry.activate(file: nil)
 expect(!isFamilyRegistered("KeyTaoTestA"), "Deactivating should unregister fontA")
 
-// 6. Missing or broken file falls back to normal system font without crash.
-expect(!KeyTaoIOSImportedFontRegistry.shared.activate(file: missingURL.path), "Activating missing file should return false")
-let missingFont = UIFont.keytaoThemeFont(family: "KeyTaoMissing", file: missingURL.path, index: 0, size: 18, weight: .semiBold)
+// 7. No directory listing and no second parse over 100 paints / checks.
+let fontsDir = tempDir.appendingPathComponent("fonts", isDirectory: true)
+try! FileManager.default.createDirectory(at: fontsDir, withIntermediateDirectories: true)
+let managedFontURL = fontsDir.appendingPathComponent("managed-a.ttf").standardizedFileURL
+try! fontAData.write(to: managedFontURL)
+expect(chmod(fontsDir.path, 0o311) == 0, "chmod 0311 on temp fonts dir should succeed")
+
+directoryListingCount = 0
+let regBefore100 = registry.registerAttemptCount
+let parseBefore100 = registry.descriptorLoadCount
+let stampBefore = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(at: fontsDir.path)
+expect(stampBefore != "missing", "Fonts dir stat should succeed even without read permission")
+expect(registry.activate(family: "KeyTaoTestA", file: managedFontURL.path, index: 0, directoryStamp: stampBefore), "Activating managed font should succeed")
+
+for _ in 0..<100 {
+    let stamp = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(at: fontsDir.path)
+    expect(stamp == stampBefore, "Unchanged fonts dir should keep same mtime stamp")
+    expect(registry.activate(family: "KeyTaoTestA", file: managedFontURL.path, index: 0, directoryStamp: stamp), "Re-activating same stamp should stay active")
+    let drawn = UIFont.keytaoThemeFont(family: "KeyTaoTestA", file: managedFontURL.path, index: 0, size: 18, weight: .regular)
+    expect(fontURL(drawn) == managedFontURL, "100-paint loop should draw managedFontURL")
+}
+expect(directoryListingCount == 0, "100 paints/checks must perform 0 directory listings, got \(directoryListingCount)")
+expect(registry.registerAttemptCount - regBefore100 == 1, "100 paints must register once, got \(registry.registerAttemptCount - regBefore100)")
+expect(registry.descriptorLoadCount - parseBefore100 == 1, "100 paints must parse descriptors once, got \(registry.descriptorLoadCount - parseBefore100)")
+
+// Adding a file to fonts/ updates mtime without any directory listing.
+usleep(10_000)
+try! fontBData.write(to: fontsDir.appendingPathComponent("managed-b.ttf"))
+let stampAfterAdd = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(at: fontsDir.path)
+expect(stampAfterAdd != stampBefore && stampAfterAdd != "missing", "Adding a file must change dir mtime stamp")
+expect(directoryListingCount == 0, "Checking updated dir mtime must perform 0 directory listings")
+
 expect(
-    missingFont.fontName == UIFont.systemFont(ofSize: 18, weight: .semibold).fontName,
-    "Missing file should fall back to system font, got \(missingFont.fontName)"
+    KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(at: tempDir.appendingPathComponent("no-such-fonts").path) == "missing",
+    "Absent fonts dir should return missing"
 )
-expect(!KeyTaoIOSImportedFontRegistry.shared.activate(file: brokenURL.path), "Activating broken file should return false")
-let brokenFont = UIFont.keytaoThemeFont(family: "Arial", file: brokenURL.path, index: 0, size: 18, weight: .bold)
-expect(
-    brokenFont.fontName == UIFont.systemFont(ofSize: 18, weight: .bold).fontName,
-    "Broken file should fall back to system font, got \(brokenFont.fontName)"
-)
+expect(directoryListingCount == 0, "Checking absent fonts dir must perform 0 directory listings")
+
+// 8. Broken or missing file is opened once across 100 paints, and unregistered font is never drawn.
+registry.activate(file: nil)
+let brokenRegBefore = registry.registerAttemptCount
+let brokenParseBefore = registry.descriptorLoadCount
+expect(!registry.activate(family: "Arial", file: brokenURL.path, index: 0, directoryStamp: "stamp-1"), "Activating broken file should fail")
+for _ in 0..<100 {
+    let brokenFont = UIFont.keytaoThemeFont(family: "Arial", file: brokenURL.path, index: 0, size: 18, weight: .bold)
+    expect(
+        brokenFont.fontName == UIFont.systemFont(ofSize: 18, weight: .bold).fontName,
+        "Broken file should fall back to system font, got \(brokenFont.fontName)"
+    )
+}
+expect(registry.registerAttemptCount - brokenRegBefore == 1, "Broken file should be attempted once, got \(registry.registerAttemptCount - brokenRegBefore)")
+expect(registry.descriptorLoadCount - brokenParseBefore == 0, "Broken file failing registration must never load descriptors")
+expect(!registry.activate(family: "Arial", file: brokenURL.path, index: 0, directoryStamp: "stamp-1"), "Unusable file stays cached for same stamp")
+expect(registry.registerAttemptCount - brokenRegBefore == 1, "Unusable file must not be re-opened before directoryStamp changes")
+
+let missingRegBefore = registry.registerAttemptCount
+let missingParseBefore = registry.descriptorLoadCount
+for _ in 0..<100 {
+    let missingFont = UIFont.keytaoThemeFont(family: "KeyTaoMissing", file: missingURL.path, index: 0, size: 18, weight: .semiBold)
+    expect(
+        missingFont.fontName == UIFont.systemFont(ofSize: 18, weight: .semibold).fontName,
+        "Missing file should fall back to system font, got \(missingFont.fontName)"
+    )
+}
+expect(registry.registerAttemptCount - missingRegBefore == 1, "Missing file should be attempted once")
+expect(registry.descriptorLoadCount - missingParseBefore == 0, "Missing file must not load descriptors")
+
+registry.activate(file: nil)
+let realRegister = registry.registerFontURL
+registry.registerFontURL = { _, _ in false }
+let failRegBefore = registry.registerAttemptCount
+let failParseBefore = registry.descriptorLoadCount
+expect(!registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0, directoryStamp: "stamp-fail"), "Forced registration failure should return false")
+for _ in 0..<100 {
+    let fallback = UIFont.keytaoThemeFont(family: "KeyTaoTestA", file: fontAURL.path, index: 0, size: 18, weight: .regular)
+    expect(fontURL(fallback) != fontAURL, "Must never draw a font whose registration failed")
+    expect(
+        fallback.fontName == UIFont.systemFont(ofSize: 18, weight: .regular).fontName,
+        "Registration failure should draw system font, got \(fallback.fontName)"
+    )
+}
+expect(registry.registerAttemptCount - failRegBefore == 1, "Failed registration should be attempted once")
+expect(registry.descriptorLoadCount - failParseBefore == 0, "Failed registration must never parse descriptors")
+registry.registerFontURL = realRegister
+expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0, directoryStamp: "stamp-ok"), "Directory stamp change should retry and succeed")
+let recovered = UIFont.keytaoThemeFont(family: "KeyTaoTestA", file: fontAURL.path, index: 0, size: 18, weight: .regular)
+expect(fontURL(recovered) == fontAURL, "Recovered font should draw from fontAURL")
 
 print("The keyboard reads its bundled theme and \(CommandLine.arguments.count - 1) resolved themes, and imported font tests passed")

@@ -649,8 +649,10 @@ final class KeyTaoIOSEngine {
     func resolveTheme(systemColorScheme: KeyTaoEffectiveColorScheme?) -> (theme: KeyTaoImeTheme, cacheKey: String?) {
         let userTheme = KeyTaoIOSPaths.themeFile(userRoot: userRoot)
         let themeSignature = fileSignature(userTheme)
-        let fontsSignature = fontsDirectorySignature(userRoot: userRoot)
-        let signature = "\(themeSignature)|\(fontsSignature)|\(systemColorScheme?.rawValue ?? "auto")"
+        let fontsStamp = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(
+            at: userRoot.appendingPathComponent("fonts", isDirectory: true).path
+        )
+        let signature = "\(themeSignature)|\(fontsStamp)|\(systemColorScheme?.rawValue ?? "auto")"
         if let lastTheme, lastThemeSignature == signature {
             return (lastTheme, signature)
         }
@@ -666,10 +668,20 @@ final class KeyTaoIOSEngine {
                 userThemePath: path,
                 systemColorScheme: systemColorScheme
             )
-            KeyTaoIOSImportedFontRegistry.shared.activate(file: fallback.font.effectiveFile)
+            KeyTaoIOSImportedFontRegistry.shared.activate(
+                family: fallback.font.effectiveFamily,
+                file: fallback.font.effectiveFile,
+                index: fallback.font.effectiveIndex,
+                directoryStamp: fontsStamp
+            )
             return (fallback, nil)
         }
-        KeyTaoIOSImportedFontRegistry.shared.activate(file: theme.font.effectiveFile)
+        KeyTaoIOSImportedFontRegistry.shared.activate(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            directoryStamp: fontsStamp
+        )
         lastTheme = theme
         lastThemeSignature = signature
         lastThemeColorScheme = systemColorScheme
@@ -711,18 +723,6 @@ final class KeyTaoIOSEngine {
             return "missing"
         }
         return "\(modified.timeIntervalSince1970):\(size.uint64Value)"
-    }
-
-    private func fontsDirectorySignature(userRoot: URL) -> String {
-        let dir = userRoot.appendingPathComponent("fonts", isDirectory: true)
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
-            return "missing"
-        }
-        return entries
-            .filter { !$0.hasPrefix(".") }
-            .sorted()
-            .map { name in "\(name):\(fileSignature(dir.appendingPathComponent(name)))" }
-            .joined(separator: ";")
     }
 
     private func sessionConfigurationSignature() -> [String] {
