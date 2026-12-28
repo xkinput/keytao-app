@@ -87,6 +87,11 @@
             android:process=":rime_deployer"
             android:stopWithTask="false" />
 
+        <service
+            android:name=".speech.KeytaoSpeechService"
+            android:exported="false"
+            android:process=":speech" />
+
         <provider
             android:name=".KeytaoClipboardFileProvider"
             android:authorities="${applicationId}.fileprovider"
