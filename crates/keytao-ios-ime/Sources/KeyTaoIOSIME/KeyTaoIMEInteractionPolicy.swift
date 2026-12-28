@@ -294,17 +294,46 @@ struct KeyTaoClipboardHistory {
 struct KeyTaoCharacterSearchEntry: Equatable {
     let text: String
     let keywords: [String]
+    let tabKeywords: [String]
+
+    init(text: String, keywords: [String], tabKeywords: [String] = []) {
+        self.text = text
+        self.keywords = keywords
+        self.tabKeywords = tabKeywords
+    }
 }
 
 /// Unified search index shared by both emoji and symbols (Contract E).
 struct KeyTaoCharacterSearchIndex {
     static let defaultLimit = 40
 
+    private struct IndexedWord {
+        let bytes: [UInt8]
+        let scalarLength: Int
+        let isName: Bool
+    }
+
     private struct IndexedEntry {
         let text: String
+        let loweredTextBytes: [UInt8]
+        let textScalarLength: Int
         let firstKeyword: String?
-        let words: [String]
+        let words: [IndexedWord]
+        let nameBytes: [[UInt8]]
+        let tabWords: [IndexedWord]
         let order: Int
+    }
+
+    private struct MatchKey: Comparable {
+        let rank: Int
+        let wordLength: Int
+        let startsOrder: Int
+
+        static func < (lhs: MatchKey, rhs: MatchKey) -> Bool {
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            if lhs.wordLength != rhs.wordLength { return lhs.wordLength < rhs.wordLength }
+            return lhs.startsOrder < rhs.startsOrder
+        }
     }
 
     private let entries: [IndexedEntry]
@@ -313,27 +342,28 @@ struct KeyTaoCharacterSearchIndex {
     init(entries: [KeyTaoCharacterSearchEntry]) {
         var seen = Set<String>()
         var built: [IndexedEntry] = []
+        built.reserveCapacity(entries.count)
         var firstByText: [String: String] = [:]
         for raw in entries {
             let text = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, seen.insert(text).inserted else { continue }
-            let cleanedKeywords = raw.keywords
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            let first = cleanedKeywords.first
-            if let first { firstByText[text] = first }
-            var wordSet = Set<String>()
-            var words: [String] = []
-            for word in [text] + cleanedKeywords {
-                let lowered = word.lowercased()
-                if wordSet.insert(lowered).inserted {
-                    words.append(lowered)
-                }
+            let entry = Self.buildEntry(
+                text: text,
+                keywords: raw.keywords,
+                tabKeywords: raw.tabKeywords,
+                order: built.count
+            )
+            if let first = entry.firstKeyword {
+                firstByText[text] = first
             }
-            built.append(IndexedEntry(text: text, firstKeyword: first, words: words, order: built.count))
+            built.append(entry)
         }
         self.entries = built
         self.firstKeywordByText = firstByText
+    }
+
+    init(orderedEntries: [(String, [String])]) {
+        self.init(entries: orderedEntries.map { KeyTaoCharacterSearchEntry(text: $0.0, keywords: $0.1) })
     }
 
     init(keywords: [String: [String]], orderedKeys: [String]? = nil) {
@@ -347,6 +377,121 @@ struct KeyTaoCharacterSearchIndex {
             entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
         }
         self.init(entries: entries)
+    }
+
+    private init(entries: [IndexedEntry], firstKeywordByText: [String: String]) {
+        self.entries = entries
+        self.firstKeywordByText = firstKeywordByText
+    }
+
+    /// Reuses prebuilt lowercased/named entries and attaches tab-label words (rank 5 at best)
+    /// plus any layout-only characters not present in the base keyword file.
+    func applyingTabKeywords(
+        _ tabKeywordsByText: [String: [String]],
+        extraEntries: [KeyTaoCharacterSearchEntry] = []
+    ) -> KeyTaoCharacterSearchIndex {
+        var seen = Set<String>()
+        seen.reserveCapacity(entries.count + extraEntries.count)
+        var next: [IndexedEntry] = []
+        next.reserveCapacity(entries.count + extraEntries.count)
+        var firstByText = firstKeywordByText
+        for entry in entries {
+            seen.insert(entry.text)
+            if let extraTab = tabKeywordsByText[entry.text], !extraTab.isEmpty {
+                let tabWords = Self.buildTabWords(extraTab)
+                next.append(IndexedEntry(
+                    text: entry.text,
+                    loweredTextBytes: entry.loweredTextBytes,
+                    textScalarLength: entry.textScalarLength,
+                    firstKeyword: entry.firstKeyword,
+                    words: entry.words,
+                    nameBytes: entry.nameBytes,
+                    tabWords: entry.tabWords + tabWords,
+                    order: next.count
+                ))
+            } else {
+                next.append(entry)
+            }
+        }
+        for raw in extraEntries {
+            let text = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(text).inserted else { continue }
+            let extraTabs = (tabKeywordsByText[text] ?? []) + raw.tabKeywords
+            let built = Self.buildEntry(
+                text: text,
+                keywords: raw.keywords,
+                tabKeywords: extraTabs,
+                order: next.count
+            )
+            if let first = built.firstKeyword, firstByText[text] == nil {
+                firstByText[text] = first
+            }
+            next.append(built)
+        }
+        return KeyTaoCharacterSearchIndex(entries: next, firstKeywordByText: firstByText)
+    }
+
+    private static func buildEntry(
+        text: String,
+        keywords: [String],
+        tabKeywords: [String],
+        order: Int
+    ) -> IndexedEntry {
+        var firstKeyword: String?
+        var loweredWords: [String] = []
+        var wordSet = Set<String>()
+        loweredWords.reserveCapacity(keywords.count)
+        for rawWord in keywords {
+            let trimmed = rawWord.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if firstKeyword == nil { firstKeyword = trimmed }
+            let lowered = trimmed.lowercased()
+            if wordSet.insert(lowered).inserted {
+                loweredWords.append(lowered)
+            }
+        }
+        let firstHan = loweredWords.first { containsHan($0) }
+        let firstLatin = loweredWords.first { word in
+            !containsHan(word) && hasTwoConsecutiveASCIILetters(Array(word.utf8))
+        }
+        var nameBytes: [[UInt8]] = []
+        if let firstHan { nameBytes.append(Array(firstHan.utf8)) }
+        if let firstLatin { nameBytes.append(Array(firstLatin.utf8)) }
+
+        let indexedWords: [IndexedWord] = loweredWords.map { word in
+            let isName = (word == firstHan) || (word == firstLatin)
+            return IndexedWord(
+                bytes: Array(word.utf8),
+                scalarLength: word.unicodeScalars.count,
+                isName: isName
+            )
+        }
+        let loweredText = text.lowercased()
+        return IndexedEntry(
+            text: text,
+            loweredTextBytes: Array(loweredText.utf8),
+            textScalarLength: loweredText.unicodeScalars.count,
+            firstKeyword: firstKeyword,
+            words: indexedWords,
+            nameBytes: nameBytes,
+            tabWords: buildTabWords(tabKeywords),
+            order: order
+        )
+    }
+
+    private static func buildTabWords(_ tabKeywords: [String]) -> [IndexedWord] {
+        var seen = Set<String>()
+        var result: [IndexedWord] = []
+        for raw in tabKeywords {
+            let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lowered.isEmpty, seen.insert(lowered).inserted else { continue }
+            result.append(IndexedWord(
+                bytes: Array(lowered.utf8),
+                scalarLength: lowered.unicodeScalars.count,
+                isName: false
+            ))
+        }
+        return result
     }
 
     func firstKeyword(for text: String) -> String? {
@@ -365,49 +510,315 @@ struct KeyTaoCharacterSearchIndex {
         guard !trimmed.isEmpty else {
             return Array(uniqueRecents.prefix(limit))
         }
-        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !tokens.isEmpty else {
+        let tokenStrings = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokenStrings.isEmpty else {
             return Array(uniqueRecents.prefix(limit))
         }
+        let wholeBytes = Array(trimmed.utf8)
+        let wholeInside = Self.containsHan(trimmed) || trimmed.unicodeScalars.count > 1
+        let preparedTokens: [(bytes: [UInt8], inside: Bool)] = tokenStrings.map { token in
+            (Array(token.utf8), Self.containsHan(token) || token.unicodeScalars.count > 1)
+        }
 
-        func tokenRank(_ token: String, in words: [String]) -> Int? {
-            if words.contains(token) { return 0 }
-            if words.contains(where: { $0.hasPrefix(token) }) { return 1 }
-            if token.count >= 2, words.contains(where: { $0.contains(token) }) { return 2 }
+        struct Candidate {
+            let text: String
+            let rank: Int
+            let recent: Int
+            let wordLength: Int
+            let startsOrder: Int
+            let order: Int
+        }
+
+        var matches: [Candidate] = []
+        let hasRecents = !recentRanks.isEmpty
+        for entry in entries {
+            let matchKey: MatchKey?
+            if preparedTokens.count == 1 {
+                matchKey = Self.matchToken(
+                    qBytes: preparedTokens[0].bytes,
+                    inside: preparedTokens[0].inside,
+                    in: entry
+                )
+            } else {
+                let wholeKey = Self.matchToken(qBytes: wholeBytes, inside: wholeInside, in: entry)
+                var worstTokenKey: MatchKey?
+                var allMatched = true
+                for token in preparedTokens {
+                    guard let tk = Self.matchToken(qBytes: token.bytes, inside: token.inside, in: entry) else {
+                        allMatched = false
+                        break
+                    }
+                    if let current = worstTokenKey {
+                        if current < tk { worstTokenKey = tk }
+                    } else {
+                        worstTokenKey = tk
+                    }
+                }
+                let combinedTokens = allMatched ? worstTokenKey : nil
+                switch (wholeKey, combinedTokens) {
+                case let (w?, t?): matchKey = min(w, t)
+                case let (w?, nil): matchKey = w
+                case let (nil, t?): matchKey = t
+                case (nil, nil): matchKey = nil
+                }
+            }
+            guard let key = matchKey else { continue }
+            let recent = hasRecents ? (recentRanks[entry.text] ?? Int.max) : Int.max
+            matches.append(Candidate(
+                text: entry.text,
+                rank: key.rank,
+                recent: recent,
+                wordLength: key.wordLength,
+                startsOrder: key.startsOrder,
+                order: entry.order
+            ))
+        }
+        matches.sort { a, b in
+            if a.rank != b.rank { return a.rank < b.rank }
+            if a.recent != b.recent { return a.recent < b.recent }
+            if a.wordLength != b.wordLength { return a.wordLength < b.wordLength }
+            if a.startsOrder != b.startsOrder { return a.startsOrder < b.startsOrder }
+            return a.order < b.order
+        }
+        return matches.prefix(limit).map(\.text)
+    }
+
+    private static func matchToken(qBytes: [UInt8], inside: Bool, in entry: IndexedEntry) -> MatchKey? {
+        var best: MatchKey?
+        var nameContainsChecked = false
+        var nameContainsQuery = false
+
+        for w in entry.words {
+            let starts = startsWithBytes(w.bytes, qBytes)
+            let has = starts || (inside && containsBytes(w.bytes, qBytes))
+            guard has else { continue }
+            let r: Int
+            if w.bytes.count == qBytes.count && starts {
+                if w.isName {
+                    r = 0
+                } else if inside {
+                    if !nameContainsChecked {
+                        nameContainsChecked = true
+                        nameContainsQuery = entry.nameBytes.contains { containsBytes($0, qBytes) }
+                    }
+                    r = nameContainsQuery ? 1 : 2
+                } else {
+                    r = 2
+                }
+            } else if w.isName {
+                r = 3
+            } else if starts {
+                r = 4
+            } else {
+                r = 5
+            }
+            let key = MatchKey(rank: r, wordLength: w.scalarLength, startsOrder: starts ? 0 : 1)
+            if best == nil || key < best! { best = key }
+        }
+
+        if !entry.tabWords.isEmpty {
+            for w in entry.tabWords {
+                let starts = startsWithBytes(w.bytes, qBytes)
+                let has = starts || (inside && containsBytes(w.bytes, qBytes))
+                guard has else { continue }
+                let key = MatchKey(rank: 5, wordLength: w.scalarLength, startsOrder: starts ? 0 : 1)
+                if best == nil || key < best! { best = key }
+            }
+        }
+
+        if entry.loweredTextBytes.count == qBytes.count && startsWithBytes(entry.loweredTextBytes, qBytes) {
+            let key = MatchKey(rank: 0, wordLength: entry.textScalarLength, startsOrder: 0)
+            if best == nil || key < best! { best = key }
+        }
+        return best
+    }
+
+    private static func containsHan(_ word: String) -> Bool {
+        word.unicodeScalars.contains { $0.value > 0x2E7F }
+    }
+
+    private static func hasTwoConsecutiveASCIILetters(_ bytes: [UInt8]) -> Bool {
+        var run = 0
+        for b in bytes {
+            if b >= 97 && b <= 122 {
+                run += 1
+                if run == 2 { return true }
+            } else {
+                run = 0
+            }
+        }
+        return false
+    }
+
+    private static func startsWithBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+        let n = needle.count
+        guard n <= haystack.count else { return false }
+        var i = 0
+        while i < n {
+            if haystack[i] != needle[i] { return false }
+            i += 1
+        }
+        return true
+    }
+
+    private static func containsBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+        let n = needle.count
+        guard n > 0 else { return true }
+        let limit = haystack.count - n
+        guard limit >= 0 else { return false }
+        let first = needle[0]
+        var i = 0
+        while i <= limit {
+            if haystack[i] == first {
+                var j = 1
+                while j < n && haystack[i + j] == needle[j] { j += 1 }
+                if j == n { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Parses a flat JSON object `{"entry": ["word1", "word2"], ...}` while preserving exact file key order.
+    static func parseOrderedKeywordJSON(_ data: Data) -> [(String, [String])] {
+        let bytes = Array(data)
+        let count = bytes.count
+        var i = 0
+
+        func skipWS() {
+            while i < count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        func hexValue(_ b: UInt8) -> UInt32? {
+            if b >= 48 && b <= 57 { return UInt32(b - 48) }
+            if b >= 65 && b <= 70 { return UInt32(b - 55) }
+            if b >= 97 && b <= 102 { return UInt32(b - 87) }
             return nil
         }
 
-        var matches: [(text: String, rank: Int, recent: Int, order: Int)] = []
-        for entry in entries {
-            let rank: Int?
-            if tokens.count == 1 {
-                rank = tokenRank(tokens[0], in: entry.words)
-            } else {
-                let wholeRank = tokenRank(trimmed, in: entry.words)
-                var tokenMax: Int? = 0
-                for token in tokens {
-                    guard let r = tokenRank(token, in: entry.words) else {
-                        tokenMax = nil
-                        break
+        func parseHex4() -> UInt32? {
+            guard i + 4 <= count,
+                  let a = hexValue(bytes[i]),
+                  let b = hexValue(bytes[i + 1]),
+                  let c = hexValue(bytes[i + 2]),
+                  let d = hexValue(bytes[i + 3]) else { return nil }
+            i += 4
+            return (a << 12) | (b << 8) | (c << 4) | d
+        }
+
+        func parseString() -> String? {
+            guard i < count && bytes[i] == 0x22 else { return nil }
+            i += 1
+            let start = i
+            var hasEscape = false
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    if !hasEscape {
+                        let str = String(decoding: bytes[start..<i], as: UTF8.self)
+                        i += 1
+                        return str
                     }
-                    tokenMax = max(tokenMax ?? 0, r)
-                }
-                switch (wholeRank, tokenMax) {
-                case let (w?, t?): rank = min(w, t)
-                case let (w?, nil): rank = w
-                case let (nil, t?): rank = t
-                case (nil, nil): rank = nil
+                    break
+                } else if b == 0x5C {
+                    hasEscape = true
+                    i += 2
+                } else {
+                    i += 1
                 }
             }
-            guard let rank else { continue }
-            matches.append((entry.text, rank, recentRanks[entry.text] ?? Int.max, entry.order))
+            guard hasEscape else { return nil }
+            i = start
+            var out: [UInt8] = []
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    i += 1
+                    return String(decoding: out, as: UTF8.self)
+                }
+                if b == 0x5C {
+                    i += 1
+                    guard i < count else { return nil }
+                    let esc = bytes[i]
+                    i += 1
+                    switch esc {
+                    case 0x22: out.append(0x22)
+                    case 0x5C: out.append(0x5C)
+                    case 0x2F: out.append(0x2F)
+                    case 0x62: out.append(0x08)
+                    case 0x66: out.append(0x0C)
+                    case 0x6E: out.append(0x0A)
+                    case 0x72: out.append(0x0D)
+                    case 0x74: out.append(0x09)
+                    case 0x75:
+                        guard let u1 = parseHex4() else { return nil }
+                        var scalarValue = u1
+                        if (0xD800...0xDBFF).contains(u1),
+                           i + 6 <= count, bytes[i] == 0x5C, bytes[i + 1] == 0x75 {
+                            let saved = i
+                            i += 2
+                            if let u2 = parseHex4(), (0xDC00...0xDFFF).contains(u2) {
+                                scalarValue = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            } else {
+                                i = saved
+                            }
+                        }
+                        if let scalar = UnicodeScalar(scalarValue) {
+                            out.append(contentsOf: String(scalar).utf8)
+                        }
+                    default:
+                        return nil
+                    }
+                } else {
+                    out.append(b)
+                    i += 1
+                }
+            }
+            return nil
         }
-        matches.sort {
-            if $0.rank != $1.rank { return $0.rank < $1.rank }
-            if $0.recent != $1.recent { return $0.recent < $1.recent }
-            return $0.order < $1.order
+
+        skipWS()
+        guard i < count && bytes[i] == 0x7B else { return [] }
+        i += 1
+        var result: [(String, [String])] = []
+        while i < count {
+            skipWS()
+            if i < count && bytes[i] == 0x7D { break }
+            guard let key = parseString() else { break }
+            skipWS()
+            guard i < count && bytes[i] == 0x3A else { break }
+            i += 1
+            skipWS()
+            guard i < count && bytes[i] == 0x5B else { break }
+            i += 1
+            var words: [String] = []
+            while i < count {
+                skipWS()
+                if i < count && bytes[i] == 0x5D {
+                    i += 1
+                    break
+                }
+                guard let word = parseString() else { return result }
+                words.append(word)
+                skipWS()
+                if i < count && bytes[i] == 0x2C {
+                    i += 1
+                }
+            }
+            result.append((key, words))
+            skipWS()
+            if i < count && bytes[i] == 0x2C {
+                i += 1
+            }
         }
-        return matches.prefix(limit).map(\.text)
+        return result
     }
 }
 

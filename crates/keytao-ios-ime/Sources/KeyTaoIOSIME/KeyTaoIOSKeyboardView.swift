@@ -77,12 +77,21 @@ private enum KeyTaoCandidateBarContent {
 final class KeyTaoIOSKeywordStore {
     static let shared = KeyTaoIOSKeywordStore()
 
+    struct Snapshot {
+        let emoji: [String: [String]]
+        let symbol: [String: [String]]
+        let baseEmojiIndex: KeyTaoCharacterSearchIndex
+        let baseSymbolIndex: KeyTaoCharacterSearchIndex
+    }
+
     private let queue = DispatchQueue(label: "ink.rea.keytao.keyboard.keywords", qos: .utility)
     private let lock = NSLock()
     private var loaded = false
     private var loading = false
     private var emojiKeywordsMap: [String: [String]] = [:]
     private var symbolKeywordsMap: [String: [String]] = [:]
+    private var baseEmojiIndex = KeyTaoCharacterSearchIndex(entries: [])
+    private var baseSymbolIndex = KeyTaoCharacterSearchIndex(entries: [])
     private var completionHandlers: [() -> Void] = []
 
     var isLoaded: Bool {
@@ -91,10 +100,15 @@ final class KeyTaoIOSKeywordStore {
         return loaded
     }
 
-    func snapshot() -> (emoji: [String: [String]], symbol: [String: [String]]) {
+    func snapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
-        return (emojiKeywordsMap, symbolKeywordsMap)
+        return Snapshot(
+            emoji: emojiKeywordsMap,
+            symbol: symbolKeywordsMap,
+            baseEmojiIndex: baseEmojiIndex,
+            baseSymbolIndex: baseSymbolIndex
+        )
     }
 
     func preload(completion: @escaping () -> Void) {
@@ -112,12 +126,13 @@ final class KeyTaoIOSKeywordStore {
         lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            let emoji = Self.loadMap(named: "emoji-keywords-zh")
-            let symbol = Self.loadMap(named: "symbol-keywords")
+            let built = Self.loadAllFromBundle()
             self.lock.lock()
             if !self.loaded {
-                self.emojiKeywordsMap = emoji
-                self.symbolKeywordsMap = symbol
+                self.emojiKeywordsMap = built.emoji
+                self.symbolKeywordsMap = built.symbol
+                self.baseEmojiIndex = built.baseEmojiIndex
+                self.baseSymbolIndex = built.baseSymbolIndex
                 self.loaded = true
             }
             self.loading = false
@@ -137,12 +152,13 @@ final class KeyTaoIOSKeywordStore {
             return
         }
         lock.unlock()
-        let emoji = Self.loadMap(named: "emoji-keywords-zh")
-        let symbol = Self.loadMap(named: "symbol-keywords")
+        let built = Self.loadAllFromBundle()
         lock.lock()
         if !loaded {
-            emojiKeywordsMap = emoji
-            symbolKeywordsMap = symbol
+            emojiKeywordsMap = built.emoji
+            symbolKeywordsMap = built.symbol
+            baseEmojiIndex = built.baseEmojiIndex
+            baseSymbolIndex = built.baseSymbolIndex
             loaded = true
             loading = false
         }
@@ -150,18 +166,37 @@ final class KeyTaoIOSKeywordStore {
     }
 
     func overrideForTesting(emoji: [String: [String]], symbol: [String: [String]]) {
+        let emojiOrdered = emoji.keys.sorted().map { ($0, emoji[$0] ?? []) }
+        let symbolOrdered = symbol.keys.sorted().map { ($0, symbol[$0] ?? []) }
         lock.lock()
         emojiKeywordsMap = emoji
         symbolKeywordsMap = symbol
+        baseEmojiIndex = KeyTaoCharacterSearchIndex(orderedEntries: emojiOrdered)
+        baseSymbolIndex = KeyTaoCharacterSearchIndex(orderedEntries: symbolOrdered)
         loaded = true
         loading = false
         lock.unlock()
     }
 
-    private static func loadMap(named name: String) -> [String: [String]] {
-        KeyTaoIOSBundle.url(forResource: name, withExtension: "json")
-            .flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
+    private static func loadAllFromBundle() -> Snapshot {
+        let emojiOrdered = loadOrdered(named: "emoji-keywords-zh")
+        let symbolOrdered = loadOrdered(named: "symbol-keywords")
+        let emojiMap = Dictionary(uniqueKeysWithValues: emojiOrdered)
+        let symbolMap = Dictionary(uniqueKeysWithValues: symbolOrdered)
+        return Snapshot(
+            emoji: emojiMap,
+            symbol: symbolMap,
+            baseEmojiIndex: KeyTaoCharacterSearchIndex(orderedEntries: emojiOrdered),
+            baseSymbolIndex: KeyTaoCharacterSearchIndex(orderedEntries: symbolOrdered)
+        )
+    }
+
+    private static func loadOrdered(named name: String) -> [(String, [String])] {
+        guard let url = KeyTaoIOSBundle.url(forResource: name, withExtension: "json"),
+              let data = try? Data(contentsOf: url) else {
+            return []
+        }
+        return KeyTaoCharacterSearchIndex.parseOrderedKeywordJSON(data)
     }
 }
 
@@ -777,20 +812,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             return (emoji, symbol)
         }
         let snapshot = KeyTaoIOSKeywordStore.shared.snapshot()
-        let emojiIndex = buildEmojiSearchIndex(keywords: snapshot.emoji)
-        let symbolIndex = buildSymbolSearchIndex(keywords: snapshot.symbol)
+        let emojiIndex = buildEmojiSearchIndex(base: snapshot.baseEmojiIndex)
+        let symbolIndex = buildSymbolSearchIndex(base: snapshot.baseSymbolIndex)
         cachedEmojiSearchIndex = emojiIndex
         cachedSymbolSearchIndex = symbolIndex
         cachedIndexKeywordsLoaded = storeLoaded
         return (emojiIndex, symbolIndex)
     }
 
-    private func buildEmojiSearchIndex(keywords: [String: [String]]) -> KeyTaoCharacterSearchIndex {
-        var entries: [KeyTaoCharacterSearchEntry] = []
-        var seen = Set<String>()
+    private func buildEmojiSearchIndex(base: KeyTaoCharacterSearchIndex) -> KeyTaoCharacterSearchIndex {
+        var tabKeywordsByText: [String: [String]] = [:]
+        var extraEntries: [KeyTaoCharacterSearchEntry] = []
         let tabLabels = browseTabLabelMap(emoji: true)
-        let emojiLayerIDs = orderedBrowseLayerIDs(emoji: true)
-        for layerID in emojiLayerIDs {
+        for layerID in orderedBrowseLayerIDs(emoji: true) {
             let rows = config.rows(for: KeyTaoKeyboardLayer(layerID), english: false)
             let bodyRows = hasCategoryTabs(rows) ? Array(rows.dropFirst().dropLast()) : rows
             let tabLabel = tabLabels[layerID]
@@ -798,25 +832,22 @@ final class KeyTaoIOSKeyboardView: UIView {
                 for key in row where key.isTextInputKey {
                     let emoji = (key.value?.isEmpty == false ? key.value! : key.label)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !emoji.isEmpty, seen.insert(emoji).inserted else { continue }
-                    var words = keywords[emoji] ?? []
-                    if let tabLabel, !tabLabel.isEmpty { words.append(tabLabel) }
-                    entries.append(KeyTaoCharacterSearchEntry(text: emoji, keywords: words))
+                    guard !emoji.isEmpty else { continue }
+                    if let tabLabel, !tabLabel.isEmpty {
+                        tabKeywordsByText[emoji, default: []].append(tabLabel)
+                    }
+                    extraEntries.append(KeyTaoCharacterSearchEntry(text: emoji, keywords: []))
                 }
             }
         }
-        for key in keywords.keys.sorted() where seen.insert(key).inserted {
-            entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
-        }
-        return KeyTaoCharacterSearchIndex(entries: entries)
+        return base.applyingTabKeywords(tabKeywordsByText, extraEntries: extraEntries)
     }
 
-    private func buildSymbolSearchIndex(keywords: [String: [String]]) -> KeyTaoCharacterSearchIndex {
-        var entries: [KeyTaoCharacterSearchEntry] = []
-        var seen = Set<String>()
+    private func buildSymbolSearchIndex(base: KeyTaoCharacterSearchIndex) -> KeyTaoCharacterSearchIndex {
+        var tabKeywordsByText: [String: [String]] = [:]
+        var extraEntries: [KeyTaoCharacterSearchEntry] = []
         let tabLabels = browseTabLabelMap(emoji: false)
-        let symbolLayerIDs = orderedBrowseLayerIDs(emoji: false)
-        for layerID in symbolLayerIDs {
+        for layerID in orderedBrowseLayerIDs(emoji: false) {
             let rows = config.rows(for: KeyTaoKeyboardLayer(layerID), english: false)
             let bodyRows = hasCategoryTabs(rows) ? Array(rows.dropFirst().dropLast()) : rows
             let tabLabel = tabLabels[layerID]
@@ -824,18 +855,16 @@ final class KeyTaoIOSKeyboardView: UIView {
                 for key in row where key.isTextInputKey {
                     let sym = (key.value?.isEmpty == false ? key.value! : key.label)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !sym.isEmpty, seen.insert(sym).inserted else { continue }
-                    var words = keywords[sym] ?? []
-                    if let tabLabel, !tabLabel.isEmpty { words.append(tabLabel) }
-                    if !key.label.isEmpty && key.label != sym { words.append(key.label) }
-                    entries.append(KeyTaoCharacterSearchEntry(text: sym, keywords: words))
+                    guard !sym.isEmpty else { continue }
+                    if let tabLabel, !tabLabel.isEmpty {
+                        tabKeywordsByText[sym, default: []].append(tabLabel)
+                    }
+                    let labelWords = (!key.label.isEmpty && key.label != sym) ? [key.label] : []
+                    extraEntries.append(KeyTaoCharacterSearchEntry(text: sym, keywords: labelWords))
                 }
             }
         }
-        for key in keywords.keys.sorted() where seen.insert(key).inserted {
-            entries.append(KeyTaoCharacterSearchEntry(text: key, keywords: keywords[key] ?? []))
-        }
-        return KeyTaoCharacterSearchIndex(entries: entries)
+        return base.applyingTabKeywords(tabKeywordsByText, extraEntries: extraEntries)
     }
 
     private func browseTabLabelMap(emoji: Bool) -> [String: String] {

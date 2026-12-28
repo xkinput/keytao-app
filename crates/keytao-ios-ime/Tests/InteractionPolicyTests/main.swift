@@ -709,7 +709,7 @@ for invalidData in ["not json", "{}", "[{}]", "[{\"key\":\"missing-timestamp\"}]
     }
 }
 
-// Unified character search index (emoji): exact > prefix > contains (>=2 chars), multi-word AND, recents, data order, cap 40
+// Unified character search index (emoji): 0..5 name-aware ranking, Han single-char contains, shorter word > starts > data order
 let emojiIndex = KeyTaoCharacterSearchIndex(entries: [
     KeyTaoCharacterSearchEntry(text: "😀", keywords: ["笑", "笑脸", "GRINNING FACE", "smile"]),
     KeyTaoCharacterSearchEntry(text: "😁", keywords: ["笑颜", "smile"]),
@@ -718,12 +718,11 @@ let emojiIndex = KeyTaoCharacterSearchIndex(entries: [
     KeyTaoCharacterSearchEntry(text: "😺", keywords: ["笑脸猫", "cat smile"]),
     KeyTaoCharacterSearchEntry(text: "🧑🏽‍💻", keywords: ["程序员", "Coder"]),
 ])
-// 1-char query: exact ("笑") before prefix ("笑颜","笑哭","笑脸猫"); contains ("哈哈大笑") excluded for 1-char query.
-expect(emojiIndex.search(query: "笑", recents: []), ["😀", "😁", "😂", "😺"], "1-char search ranks exact before prefix and skips contains")
-// 2+ char query: exact > prefix > contains ("大笑" is inside "哈哈大笑").
+// Single Han char matches contains in name too ("哈哈大笑" has rank 3, len 4 -> after shorter rank-3 names "笑颜","笑哭","笑脸猫")
+expect(emojiIndex.search(query: "笑", recents: []), ["😀", "😁", "😂", "😺", "😄"], "single Han query ranks name exact (0) before name contains (3) ordered by shorter word")
 expect(emojiIndex.search(query: "大笑", recents: []), ["😄"], "2+ char query matches contains")
-expect(emojiIndex.search(query: "笑", recents: ["😂", "😁"]), ["😀", "😂", "😁", "😺"], "recents boost results within their match rank")
-expect(emojiIndex.search(query: "笑", recents: ["😂", "😁", "😂"]), ["😀", "😂", "😁", "😺"], "duplicate recents preserve their first ranking")
+expect(emojiIndex.search(query: "笑", recents: ["😂", "😁"]), ["😀", "😂", "😁", "😺", "😄"], "recents boost results within their match rank")
+expect(emojiIndex.search(query: "笑", recents: ["😂", "😁", "😂"]), ["😀", "😂", "😁", "😺", "😄"], "duplicate recents preserve their first ranking")
 expect(emojiIndex.search(query: "  grinning FACE\n", recents: []), ["😀"], "search normalizes query and keyword case")
 expect(emojiIndex.search(query: "cat smile", recents: []), ["😺"], "multi-word query requires all space-separated words to match")
 expect(emojiIndex.search(query: "cat cry", recents: []), [], "multi-word query rejects partial word matches")
@@ -742,9 +741,66 @@ let orderedEmojiIndex = KeyTaoCharacterSearchIndex(entries: [
     KeyTaoCharacterSearchEntry(text: "😂", keywords: ["笑哭"]),
     KeyTaoCharacterSearchEntry(text: "😁", keywords: ["笑颜"]),
 ])
-expect(orderedEmojiIndex.search(query: "笑", recents: []), ["😺", "😂", "😁"], "equal-rank ordering follows data order")
+expect(orderedEmojiIndex.search(query: "笑", recents: []), ["😂", "😁", "😺"], "within same rank, shorter matching word precedes longer word, then data order")
+let singleLatinIndex = KeyTaoCharacterSearchIndex(entries: [
+    KeyTaoCharacterSearchEntry(text: "A", keywords: ["alpha"]),
+    KeyTaoCharacterSearchEntry(text: "B", keywords: ["cat"]),
+])
+expect(singleLatinIndex.search(query: "a"), ["A"], "single Latin letter matches word start only, not inside 'cat'")
+let tabRankIndex = KeyTaoCharacterSearchIndex(entries: [
+    KeyTaoCharacterSearchEntry(text: "T", keywords: ["其他"], tabKeywords: ["数学"]),
+    KeyTaoCharacterSearchEntry(text: "K", keywords: ["高等数学"]),
+])
+expect(tabRankIndex.search(query: "数学"), ["K", "T"], "tab label words rank 5 at best, below real keyword name match")
 let manyEntries = (0..<55).map { KeyTaoCharacterSearchEntry(text: "E\($0)", keywords: ["star"]) }
 expect(KeyTaoCharacterSearchIndex(entries: manyEntries).search(query: "star").count, 40, "default search limit caps at 40")
+
+// Reference search-order.json verification against real emoji-keywords-zh.json & symbol-keywords.json
+do {
+    let thisDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let repoRoot = thisDir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let expectedURL = thisDir.appendingPathComponent("search-order.json")
+    let emojiDataURL = repoRoot.appendingPathComponent("crates/keytao-theme/resources/emoji-keywords-zh.json")
+    let symbolDataURL = repoRoot.appendingPathComponent("crates/keytao-theme/resources/symbol-keywords.json")
+
+    let expectedData = try Data(contentsOf: expectedURL)
+    struct ExpectedSearchOrder: Decodable {
+        let emoji: [String]
+        let symbols: [String]
+    }
+    let expectedMap = try JSONDecoder().decode([String: ExpectedSearchOrder].self, from: expectedData)
+    let emojiOrdered = KeyTaoCharacterSearchIndex.parseOrderedKeywordJSON(try Data(contentsOf: emojiDataURL))
+    let symbolOrdered = KeyTaoCharacterSearchIndex.parseOrderedKeywordJSON(try Data(contentsOf: symbolDataURL))
+    expect(emojiOrdered.count > 1000, true, "loaded full emoji-keywords-zh.json in file order (\(emojiOrdered.count) entries)")
+    expect(symbolOrdered.count > 300, true, "loaded full symbol-keywords.json in file order (\(symbolOrdered.count) entries)")
+
+    let realEmojiIndex = KeyTaoCharacterSearchIndex(orderedEntries: emojiOrdered)
+    let realSymbolIndex = KeyTaoCharacterSearchIndex(orderedEntries: symbolOrdered)
+    let queries = expectedMap.keys.sorted()
+    for query in queries {
+        let exp = expectedMap[query]!
+        let actualEmoji = realEmojiIndex.search(query: query, recents: [], limit: 12)
+        let actualSymbols = realSymbolIndex.search(query: query, recents: [], limit: 12)
+        expect(actualEmoji, exp.emoji, "search-order emoji mismatch for '\(query)'")
+        expect(actualSymbols, exp.symbols, "search-order symbols mismatch for '\(query)'")
+    }
+
+    // Measure average time of one unified search (emoji + symbols) across all 27 queries
+    let iterations = 10
+    let start = ProcessInfo.processInfo.systemUptime
+    var totalHits = 0
+    for _ in 0..<iterations {
+        for query in queries {
+            totalHits += realEmojiIndex.search(query: query).count
+            totalHits += realSymbolIndex.search(query: query).count
+        }
+    }
+    let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+    let avgMs = elapsedMs / Double(iterations * queries.count)
+    print(String(format: "search-order benchmark: %d queries x %d runs, avg %.3f ms/search (hits=%d)", queries.count, iterations, avgMs, totalHits))
+} catch {
+    failures.append("search-order reference check failed: \(error)")
+}
 
 let profile = KeyTaoIMEInteractionTuning.backspaceProfile(for: .standard)
 let policy = KeyTaoBackspaceRepeatPolicy(profile: profile)
