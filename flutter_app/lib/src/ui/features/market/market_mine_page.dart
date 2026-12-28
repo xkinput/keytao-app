@@ -15,6 +15,7 @@ import '../../components/components.dart';
 import '../../components/status.dart' show LoadingPulse;
 import '../../shell_frame.dart' show openSubPage;
 import '../account/login.dart';
+import '../keyboard/keyboard_pictures.dart' show KeyboardThumb;
 import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
 import 'market_share_page.dart';
 import 'market_share_support.dart';
@@ -445,9 +446,12 @@ class _MineCard extends StatelessWidget {
       loaded: loaded,
       loading: loadingPreview,
     );
+    final thumbRatio = item.kind == MarketKindDto.theme
+        ? ThemeThumbnail.ratio
+        : KeyboardThumb.ratio;
     final thumb = Container(
       width: thumbWidth,
-      height: thumbWidth / ThemeThumbnail.ratio,
+      height: thumbWidth / thumbRatio,
       decoration: AppDecoration(
         color: palette.stageFill,
         border: palette.line,

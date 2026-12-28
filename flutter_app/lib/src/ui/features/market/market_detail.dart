@@ -464,7 +464,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               ? null
               : look == null
               ? SizedBox(
-                  width: 240,
+                  width: 120,
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
@@ -483,7 +483,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               ? null
               : look == null
               ? SizedBox(
-                  width: 240,
+                  width: 180,
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
@@ -542,7 +542,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               ? null
               : kb == null
               ? SizedBox(
-                  width: 240,
+                  width: 180,
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,

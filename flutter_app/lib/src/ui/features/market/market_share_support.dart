@@ -367,11 +367,14 @@ class MarketLoadedThumb extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final ratio = kind == MarketKindDto.theme
+        ? ThemeThumbnail.ratio
+        : KeyboardThumb.ratio;
     if (loading && loaded == null) {
       return ExcludeSemantics(
         child: LoadingPulse(
           child: AspectRatio(
-            aspectRatio: ThemeThumbnail.ratio,
+            aspectRatio: ratio,
             child: ColoredBox(color: palette.control),
           ),
         ),
@@ -390,7 +393,7 @@ class MarketLoadedThumb extends StatelessWidget {
       } else if (data.keyboardPreview case final preview?) {
         return ExcludeSemantics(
           child: AspectRatio(
-            aspectRatio: ThemeThumbnail.ratio,
+            aspectRatio: KeyboardThumb.ratio,
             child: FittedBox(
               child: KeyboardPicture(
                 controller: controller,
@@ -407,7 +410,7 @@ class MarketLoadedThumb extends StatelessWidget {
     }
     return ExcludeSemantics(
       child: AspectRatio(
-        aspectRatio: ThemeThumbnail.ratio,
+        aspectRatio: ratio,
         child: DecoratedBox(
           decoration: BoxDecoration(color: palette.stageFill),
           child: CustomPaint(

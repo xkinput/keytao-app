@@ -373,16 +373,18 @@ class _MarketThumbnail extends StatelessWidget {
                 fallbackReady != null
             ? fallbackReady!
             : rawEntry;
+        final isTheme = item.kind == MarketKindDto.theme;
+        final ratio = isTheme ? ThemeThumbnail.ratio : KeyboardThumb.ratio;
         if (entry.status == MarketPreviewStatus.loading) {
           return AspectRatio(
-            aspectRatio: ThemeThumbnail.ratio,
+            aspectRatio: ratio,
             child: LoadingPulse(child: ColoredBox(color: palette.control)),
           );
         }
-        if (item.kind == MarketKindDto.theme) {
+        if (isTheme) {
           // Both ready (resolved looks) and broken/needsUpdate/idle (null looks
-          // -> plain summary colors) share the exact same AspectRatio(160/104)
-          // and ThemeThumbnail painter so previews never jump.
+          // -> plain summary colors) share the exact same AspectRatio(360/400)
+          // and ThemeThumbnail layout so previews never jump.
           return ThemeThumbnail.resolved(
             controller: controller,
             looks: entry.status == MarketPreviewStatus.ready
@@ -395,13 +397,16 @@ class _MarketThumbnail extends StatelessWidget {
             : null;
         if (kb == null) {
           return AspectRatio(
-            aspectRatio: ThemeThumbnail.ratio,
+            aspectRatio: KeyboardThumb.ratio,
             child: ExcludeSemantics(
               child: CustomPaint(
                 painter: StageDots(palette.dots),
-                child: ThemeThumbnail.resolved(
-                  controller: controller,
-                  looks: null,
+                child: Center(
+                  child: Icon(
+                    AppIcons.keyboard,
+                    size: AppIconSize.large,
+                    color: palette.muted,
+                  ),
                 ),
               ),
             ),
@@ -410,7 +415,7 @@ class _MarketThumbnail extends StatelessWidget {
         final theme = keyboardPreviewTheme(context, controller);
         final schemeName = keyboardSchemeName(controller);
         return AspectRatio(
-          aspectRatio: ThemeThumbnail.ratio,
+          aspectRatio: KeyboardThumb.ratio,
           child: ExcludeSemantics(
             child: CustomPaint(
               painter: StageDots(palette.dots),
@@ -435,7 +440,9 @@ class _MarketThumbnail extends StatelessWidget {
 /// Skeleton card with the exact same geometry as [MarketCard] so arriving
 /// items never jump.
 class MarketCardSkeleton extends StatelessWidget {
-  const MarketCardSkeleton({super.key});
+  const MarketCardSkeleton({super.key, this.kind = MarketKindDto.theme});
+
+  final MarketKindDto kind;
 
   @override
   Widget build(BuildContext context) {
@@ -444,6 +451,9 @@ class MarketCardSkeleton extends StatelessWidget {
     final wide = MediaQuery.sizeOf(context).width >= 600;
     final side = wide ? AppSpace.s16 : AppSpace.s12;
     final innerCorner = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
+    final ratio = kind == MarketKindDto.theme
+        ? ThemeThumbnail.ratio
+        : KeyboardThumb.ratio;
 
     return ExcludeSemantics(
       child: Container(
@@ -465,7 +475,7 @@ class MarketCardSkeleton extends StatelessWidget {
                   border: Border(bottom: BorderSide(color: palette.line)),
                 ),
                 child: AspectRatio(
-                  aspectRatio: ThemeThumbnail.ratio,
+                  aspectRatio: ratio,
                   child: LoadingPulse(
                     child: ColoredBox(color: palette.control),
                   ),
