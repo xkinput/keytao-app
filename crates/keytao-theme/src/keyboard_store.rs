@@ -1734,4 +1734,84 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn symbol_keywords_cover_all_built_in_symbol_layers() {
+        let keywords: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../resources/symbol-keywords.json"))
+                .expect("symbol-keywords.json must be valid JSON object");
+
+        assert!(!keywords.is_empty());
+
+        for (symbol, words) in &keywords {
+            assert!(!symbol.is_empty(), "empty symbol key in symbol-keywords.json");
+            assert!(!words.is_empty(), "no keywords for symbol {symbol:?}");
+            let mut seen = BTreeSet::new();
+            let mut has_zh = false;
+            let mut has_en = false;
+            for word in words {
+                assert_eq!(word, word.trim(), "untrimmed keyword {word:?} for {symbol:?}");
+                assert!(!word.is_empty(), "empty keyword for {symbol:?}");
+                assert_eq!(
+                    *word,
+                    word.to_lowercase(),
+                    "non-lowercase keyword {word:?} for {symbol:?}"
+                );
+                assert!(
+                    seen.insert(word.as_str()),
+                    "duplicate keyword {word:?} for {symbol:?}"
+                );
+                if word.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+                    has_zh = true;
+                }
+                if word.chars().any(|c| c.is_ascii_lowercase()) {
+                    has_en = true;
+                }
+            }
+            assert!(has_zh, "missing Chinese keyword for {symbol:?}");
+            assert!(has_en, "missing English keyword for {symbol:?}");
+        }
+
+        let mut checked_symbols = BTreeSet::new();
+        for (id, raw_yaml) in BUILT_IN_KEYBOARDS {
+            let layout = resolve_mobile_layout_from_yaml(raw_yaml);
+
+            let mut symbol_row_groups: Vec<(&str, &[Vec<crate::mobile_layout::MobileKey>])> =
+                vec![("symbols", &layout.symbol_rows)];
+            for (name, rows) in &layout.layers {
+                if name.starts_with("symbols") && !name.starts_with("symbols_emoji") {
+                    symbol_row_groups.push((name.as_str(), rows.as_slice()));
+                }
+            }
+
+            for (layer_name, rows) in symbol_row_groups {
+                for row in rows {
+                    for key in row {
+                        if key.action.is_some() {
+                            continue;
+                        }
+                        let text = key
+                            .value
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or(key.label.as_str());
+                        if text.is_empty() {
+                            continue;
+                        }
+                        checked_symbols.insert(text.to_string());
+                        assert!(
+                            keywords.contains_key(text),
+                            "built-in symbol {text:?} from {id}/{layer_name} missing in symbol-keywords.json"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            checked_symbols.len() >= 600,
+            "expected all built-in symbol layers to be checked, got {}",
+            checked_symbols.len()
+        );
+    }
 }
