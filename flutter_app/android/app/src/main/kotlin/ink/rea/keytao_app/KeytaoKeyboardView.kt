@@ -87,19 +87,36 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun onClearClipboardHistory()
         fun onCommitClipboardMedia(key: String)
         fun onEmojiSearchRequested(active: Boolean)
+        fun onUnifiedSearchClearQuery()
+        fun onUnifiedSearchToggleLanguage()
         fun onEmojiSearchResult(emoji: String)
         fun onSettingPreview(key: String, value: String)
         fun onSettingChanged(key: String, value: String)
     }
 
-    private enum class KeyVisualRole { KEY, TAB_ITEM, TAB_ACTION }
-    private enum class InlineSearchMode { EMOJI, SYMBOL }
+    private enum class KeyVisualRole {
+        KEY,
+        TAB_ITEM,
+        TAB_ACTION,
+        PAGE_CELL,
+        PAGE_SEGMENT_EMOJI,
+        PAGE_SEGMENT_SYMBOL,
+    }
+    private enum class SearchBarPart { BACK, CLEAR, LANG }
     private enum class ContentTransitionMode { PANEL, TAB_BODY }
     private data class KeyRect(
         val spec: KeySpec,
         val rect: RectF,
         val sticky: Boolean = false,
         val role: KeyVisualRole = KeyVisualRole.KEY,
+        val isWideCell: Boolean = false,
+    )
+    private data class SearchStripItem(
+        val text: String,
+        val isEmoji: Boolean,
+        val isWide: Boolean,
+        val rect: RectF,
+        val drawingRect: RectF,
     )
     private data class ActiveRowSpan(val weight: Float, var remainingRows: Int)
     private data class KeyTouch(
@@ -223,6 +240,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val keys: List<KeyRect>,
         val categorizedSymbols: Boolean,
         val barInset: Float,
+        val pageVerticalMetrics: KeytaoPageVerticalMetrics? = null,
+        val pageBodyLayout: KeytaoPageBodyLayout? = null,
+        val pageTabsViewport: RectF? = null,
+        val pageTabsContentWidth: Float = 0f,
+        val pageSegmentTrackRect: RectF? = null,
+        val searchStripLayout: KeytaoSearchStripAndRowsLayout? = null,
     )
     private enum class ToolbarIcon(val glyph: String) {
         FUNCTION("\uedba"), SELECTION("\uee6d"), CLIPBOARD("\uea6f"), EMOJI("\ueaf7"),
@@ -278,6 +301,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         const val chipAccentLightValue = 0.60f
     }
     private enum class CandidateBarContent {
+        UNIFIED_SEARCH,
         CANDIDATE_MENU,
         STATUS_MESSAGE,
         FUNCTION_PANEL,
@@ -437,8 +461,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var englishSchemaId: String? = null
     private var editorForcesEnglish = false
     private val isEnglishMode: Boolean
-        get() = editorForcesEnglish || state.asciiMode || (englishSchemaId != null &&
-            englishSchemaId == (state.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId))
+        get() = if (emojiSearchQuery != null) {
+            unifiedSearchEnglishMode
+        } else {
+            editorForcesEnglish || state.asciiMode || (englishSchemaId != null &&
+                englishSchemaId == (state.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId))
+        }
     private var rimeOptionsLoading = false
     private var schemeOperationProgress: String? = null
     private var rimeSchemaSelection: Pair<KeyCommand, String>? = null
@@ -614,15 +642,41 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val emojiPreferences = context.getSharedPreferences(emojiPreferencesName, Context.MODE_PRIVATE)
-    private var recentEmojis: List<String> = loadRecentEmojis()
+    private var recentEmojis: List<String> = loadRecentEntries(recentEmojiPreferenceKey)
     private var visibleRecentEmojis: List<String> = recentEmojis
+    private var recentSymbols: List<String> = loadRecentEntries(recentSymbolPreferenceKey)
+    private var visibleRecentSymbols: List<String> = recentSymbols
     private var emojiHistoryLearningAllowed = true
-    private val emojiSearchFieldCommand = KeyCommand.panel("emojiSearchField")
-    private var inlineSearchMode = InlineSearchMode.EMOJI
-    private var cachedSymbolSearchEntries: List<Pair<String, List<String>>>? = null
+    private var cachedSymbolSearchSignature: String? = null
+    private var cachedSymbolSearchEntries: List<KeytaoSearchIndexEntry> = emptyList()
     private var emojiSearchQuery: String? = null
-    private var emojiSearchResults: List<String> = emptyList()
-    private var emojiSearchOrigin: KeyboardNavigationState? = null
+    private var unifiedSearchEnglishMode: Boolean = false
+    private var searchEmojiResults: List<String> = emptyList()
+    private var searchSymbolResults: List<String> = emptyList()
+    private var searchOrigin: KeytaoSearchOrigin? = null
+    private var searchMaxContentHeightDp: Float = 420f
+    private var emojiTabScrollX: Float = 0f
+    private var symbolTabScrollX: Float = 0f
+    private var pageTabTouchActive: Boolean = false
+    private var pageTabDragging: Boolean = false
+    private var pageTabDownX: Float = 0f
+    private var pageTabDownScrollX: Float = 0f
+    private var searchStripScrollX: Float = 0f
+    private var searchStripContentWidth: Float = 0f
+    private var searchStripViewport: RectF = RectF()
+    private var searchStripItems: List<SearchStripItem> = emptyList()
+    private var searchStripDividerX: Float? = null
+    private var searchStripTouchActive: Boolean = false
+    private var searchStripDragging: Boolean = false
+    private var searchStripDownX: Float = 0f
+    private var searchStripDownScrollX: Float = 0f
+    private var pressedSearchStripItem: SearchStripItem? = null
+    private var searchBackRect: RectF? = null
+    private var searchFieldRect: RectF? = null
+    private var searchClearRect: RectF? = null
+    private var searchLangRect: RectF? = null
+    private var searchBarPressedPart: SearchBarPart? = null
+    private var lastSearchAnnouncement: String? = null
     private val shiftDoubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong()
     private val logoBitmap: Bitmap? = runCatching {
         BitmapFactory.decodeResource(resources, R.drawable.ic_keytao_brand_logo)
@@ -676,13 +730,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (!next.clipboardSuggestionEnabled || config.clipboardSuggestionTimeoutSec != next.clipboardSuggestionTimeoutSec) {
             clearRecentClipboardSuggestion()
         }
+        val symbolsChanged = config.keyboardId != next.keyboardId || config.symbolRows != next.symbolRows
         if (!next.clipboardHistoryEnabled && pressedToolbar?.command == KeyCommand.panel("clipboard")) {
             longPressHandler.removeCallbacks(toolbarLongPressRunnable)
             pressedToolbar = null
             toolbarTouchActive = false
         }
         config = next
-        cachedSymbolSearchEntries = null
+        if (symbolsChanged) {
+            cachedSymbolSearchSignature = null
+            cachedSymbolSearchEntries = emptyList()
+            ensureKeywordAssetsLoadedAsync()
+        }
         customKeySoundPlayer.updateConfig(next)
         refreshFeedbackSystemStateAsync(force = true)
         candidateWidthCache.clear()
@@ -855,8 +914,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     fun updateEmojiHistoryLearningAllowed(allowed: Boolean) {
         if (emojiHistoryLearningAllowed == allowed) return
         emojiHistoryLearningAllowed = allowed
+        visibleRecentEmojis = KeytaoRecentEntriesPolicy.visible(recentEmojis, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        visibleRecentSymbols = KeytaoRecentEntriesPolicy.visible(recentSymbols, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        if (emojiSearchQuery != null) refreshUnifiedSearchResults()
         invalidateKeyboardLayoutCache()
         invalidate()
+    }
+
+    fun updateSearchMaxContentHeightDp(maxContentHeightDp: Float) {
+        if (abs(searchMaxContentHeightDp - maxContentHeightDp) < 0.5f) return
+        searchMaxContentHeightDp = maxContentHeightDp
+        if (emojiSearchQuery != null) {
+            invalidateKeyboardLayoutCache()
+            requestLayout()
+            invalidate()
+        }
     }
 
     internal fun hasTheme(candidate: KeytaoImeTheme): Boolean = theme === candidate
@@ -1194,6 +1266,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     fun setKeyboardLayer(value: String?, reset: Boolean = false) {
         if (emojiSearchQuery != null) {
+            if (!reset && (value == "numbers" || value == "letters")) {
+                val nextLayer = config.normalizedLayer(value)
+                navigate(layer = nextLayer, expanded = false, panel = null)
+                clearActiveKeyTouches()
+                invalidateKeyboardLayoutCache()
+                invalidate()
+                return
+            }
             listener?.onEmojiSearchRequested(false)
             if (value == "back" && !reset) return
         }
@@ -1209,7 +1289,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val sameSymbolTabs = previousLayer.isSymbolLayer() && !previousLayer.isEmojiLayer() &&
             nextLayer.isSymbolLayer() && !nextLayer.isEmojiLayer() && !panelWasOpen && !reset
         val isCategoryTabSwitch = changed && (sameEmojiTabs || sameSymbolTabs)
-        val previousTabRect = if (isCategoryTabSwitch) activeTabItemRect(keyRects) else null
         val previousTabIndex = if (isCategoryTabSwitch) activeTabItemIndex(keyRects) else -1
         navigate(layer = nextLayer, expanded = false, panel = null, reset = reset)
         rimeOptionsState = KeytaoRimeOptionsState.EMPTY
@@ -1222,21 +1301,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         settingsColorPickerOpen = false
         colorPickerEntryAccent = null
         cancelPendingAccentPreview()
-        invalidateExpandedCandidateItemsCache()
         clearActiveKeyTouches()
         pressedToolbar = null
         toolbarTouchActive = false
         resetExpandedCandidateScroll()
         resetKeyboardScroll()
         invalidateKeyboardLayoutCache()
+        if (usesFullHeightSymbolKeyboard()) {
+            ensureActivePageTabVisible()
+        }
         if (isCategoryTabSwitch) {
             val nextLayout = keyboardLayout()
-            val nextTabRect = activeTabItemRect(nextLayout)
             val nextTabIndex = activeTabItemIndex(nextLayout)
             tabTransitionDirection = if (nextTabIndex >= previousTabIndex) 1f else -1f
-            tabIndicatorFromRect = previousTabRect
-            tabIndicatorToRect = nextTabRect
-            tabIndicatorStartMs = if (previousTabRect != null && nextTabRect != null) SystemClock.uptimeMillis() else 0L
+            tabIndicatorStartMs = 0L
+            tabIndicatorFromRect = null
+            tabIndicatorToRect = null
             startContentTransition(ContentTransitionMode.TAB_BODY)
         } else if (changed) {
             tabIndicatorStartMs = 0L
@@ -1265,8 +1345,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (navigation.shouldCommitBeforeNavigation(nextLayer, nextPanel, reset)) {
             listener?.onBeforeDirectInsertPage()
         }
-        if (!keyboardLayer.isEmojiLayer() && nextLayer.isEmojiLayer()) {
-            visibleRecentEmojis = recentEmojis
+        if (nextLayer.isEmojiLayer()) {
+            visibleRecentEmojis = KeytaoRecentEntriesPolicy.visible(recentEmojis, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        } else if (nextLayer.isSymbolLayer()) {
+            visibleRecentSymbols = KeytaoRecentEntriesPolicy.visible(recentSymbols, emojiHistoryLearningAllowed, maxRecentEmojiCount)
         }
         val wasOnSymbols = keyboardLayer == "symbols"
         val wasShowingCandidateStrip = showCandidateStrip
@@ -1311,70 +1393,229 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         navigation.layerAfterDirectCommit(config.symbolAutoReturn)?.let { setKeyboardLayer(it) }
     }
 
-    fun updateEmojiSearch(query: String?) {
+    fun updateUnifiedSearch(query: String?, searchEnglish: Boolean) {
         val modeChanged = (query != null) != (emojiSearchQuery != null)
+        val queryChanged = query != emojiSearchQuery
+        val langChanged = unifiedSearchEnglishMode != searchEnglish
         if (query != null && emojiSearchQuery == null) {
-            emojiSearchOrigin = KeyboardNavigationState().also { it.restoreFrom(navigation) }
+            val savedNav = KeyboardNavigationState().also { it.restoreFrom(navigation) }
+            searchOrigin = KeytaoSearchOrigin(
+                navigation = savedNav,
+                bodyScrollY = keyboardScrollY,
+                tabScrollX = currentPageTabScrollX(),
+            )
             navigate(layer = "letters", expanded = false, panel = null)
             resetKeyboardScroll()
+            searchStripScrollX = 0f
+            lastSearchAnnouncement = null
+            ensureKeywordAssetsLoadedAsync()
         } else if (query == null && emojiSearchQuery != null) {
-            emojiSearchOrigin?.let { navigate(layer = it.layer, expanded = false, panel = null, restore = it) }
-            emojiSearchOrigin = null
+            val origin = searchOrigin
+            searchOrigin = null
+            searchStripScrollX = 0f
+            lastSearchAnnouncement = null
+            if (origin != null) {
+                navigate(layer = origin.navigation.layer, expanded = false, panel = null, restore = origin.navigation)
+                setCurrentPageTabScrollX(origin.tabScrollX)
+                keyboardScrollY = origin.bodyScrollY.coerceAtLeast(0f)
+                keyboardOverscrollY = 0f
+            }
         }
         emojiSearchQuery = query
-        emojiSearchResults = when {
-            query == null -> emptyList()
-            inlineSearchMode == InlineSearchMode.SYMBOL -> rankSymbolSearch(symbolSearchIndex(), query, limit = 10)
-            else -> rankEmojiSearch(
-                emojiSearchIndex(), query, if (emojiHistoryLearningAllowed) recentEmojis else emptyList(), limit = 8,
-            )
+        unifiedSearchEnglishMode = if (query != null) searchEnglish else false
+        if (queryChanged || modeChanged) {
+            searchStripScrollX = 0f
+        }
+        if (query != null) {
+            refreshUnifiedSearchResults()
+        } else {
+            searchEmojiResults = emptyList()
+            searchSymbolResults = emptyList()
         }
         invalidateKeyboardLayoutCache()
-        if (modeChanged) {
-            startContentTransition(ContentTransitionMode.PANEL)
+        if (modeChanged || langChanged) {
+            if (modeChanged) startContentTransition(ContentTransitionMode.PANEL)
             requestLayout()
         }
         invalidate()
     }
 
-    private fun symbolSearchIndex(): List<Pair<String, List<String>>> {
-        cachedSymbolSearchEntries?.let { return it }
-        val layers = listOf(
-            "symbols" to listOf("中文", "标点", "符号", "cn", "punctuation"),
-            "symbols_en" to listOf("英文", "标点", "符号", "en", "english"),
-            "symbols_math" to listOf("数学", "运算", "公式", "math"),
-            "symbols_marks" to listOf("符号", "特殊", "图形", "箭头", "星星", "symbol", "mark"),
-            "symbols_numbers" to listOf("序号", "数字", "罗马", "圆圈", "number", "roman"),
-            "symbols_pinyin" to listOf("拼音", "声调", "注音", "pinyin"),
-            "symbols_kaomoji" to listOf("颜文字", "颜文", "表情", "卖萌", "kaomoji"),
+    private fun effectiveSearchQuery(): String {
+        val base = emojiSearchQuery ?: return ""
+        if (unifiedSearchEnglishMode) return base
+        val composingPreview = state.candidatePanel.candidates.firstOrNull()?.text.orEmpty()
+        return base + composingPreview
+    }
+
+    private fun refreshUnifiedSearchResults() {
+        val query = emojiSearchQuery
+        if (query == null) {
+            searchEmojiResults = emptyList()
+            searchSymbolResults = emptyList()
+            return
+        }
+        val effective = effectiveSearchQuery()
+        val emojiRecents = KeytaoRecentEntriesPolicy.visible(recentEmojis, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        val symbolRecents = KeytaoRecentEntriesPolicy.visible(recentSymbols, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        searchEmojiResults = KeytaoUnifiedSearch.rank(
+            entries = cachedEmojiSearchEntries.orEmpty(),
+            query = effective,
+            recents = emojiRecents,
+            limit = KeytaoUnifiedSearch.DEFAULT_RESULT_LIMIT,
         )
-        val entries = mutableListOf<Pair<String, List<String>>>()
-        val seen = HashSet<String>()
-        for ((layerId, layerKeywords) in layers) {
-            val rows = config.rowsForLayer(layerId, false)
-            val bodyRows = if (rows.size >= 3) rows.drop(1).dropLast(1) else rows
-            for (row in bodyRows) {
-                for (key in row) {
-                    val text = key.value.ifBlank { key.label }.trim()
-                    if (text.isEmpty() || !seen.add(text)) continue
-                    val extra = defaultSymbolSearchKeywords[text].orEmpty()
-                    entries.add(text to (layerKeywords + extra))
+        searchSymbolResults = KeytaoUnifiedSearch.rank(
+            entries = currentSymbolSearchEntries(),
+            query = effective,
+            recents = symbolRecents,
+            limit = KeytaoUnifiedSearch.DEFAULT_RESULT_LIMIT,
+        )
+        announceSearchResultsIfNeeded(effective)
+    }
+
+    private fun announceSearchResultsIfNeeded(effectiveQuery: String) {
+        if (accessibilityManager?.isEnabled != true || emojiSearchQuery == null) return
+        val total = searchEmojiResults.size + searchSymbolResults.size
+        val message = when {
+            effectiveQuery.isBlank() -> null
+            total == 0 -> "没有找到"
+            else -> "找到 $total 个结果"
+        } ?: return
+        if (message != lastSearchAnnouncement) {
+            lastSearchAnnouncement = message
+            announceForAccessibility(message)
+        }
+    }
+
+    private fun ensureKeywordAssetsLoadedAsync() {
+        val appContext = context.applicationContext
+        val configSnapshot = config
+        if (cachedEmojiSearchEntries != null && cachedSymbolKeywordMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
+            return
+        }
+        keywordExecutor.execute {
+            if (cachedEmojiSearchEntries == null) {
+                val emojiMap = runCatching {
+                    appContext.assets.open("emoji-keywords-zh.json").bufferedReader().use { JSONObject(it.readText()) }
+                        .let { json ->
+                            LinkedHashMap<String, List<String>>().apply {
+                                val keys = json.keys()
+                                while (keys.hasNext()) {
+                                    val emoji = keys.next()
+                                    val keywords = json.optJSONArray(emoji) ?: continue
+                                    val list = ArrayList<String>(keywords.length())
+                                    for (i in 0 until keywords.length()) {
+                                        val word = keywords.optString(i)
+                                        if (word.isNotBlank()) list.add(word)
+                                    }
+                                    put(emoji, list)
+                                }
+                            }
+                        }
+                }.getOrDefault(emptyMap())
+                cachedEmojiKeywordIndex = emojiMap
+                cachedEmojiSearchEntries = emojiMap.entries.map { (k, v) -> KeytaoSearchIndexEntry(k, v) }
+            }
+            if (cachedSymbolKeywordMap == null) {
+                val symbolMap = runCatching {
+                    appContext.assets.open("symbol-keywords.json").bufferedReader().use { JSONObject(it.readText()) }
+                        .let { json ->
+                            LinkedHashMap<String, List<String>>().apply {
+                                val keys = json.keys()
+                                while (keys.hasNext()) {
+                                    val sym = keys.next()
+                                    val keywords = json.optJSONArray(sym) ?: continue
+                                    val list = ArrayList<String>(keywords.length())
+                                    for (i in 0 until keywords.length()) {
+                                        val word = keywords.optString(i)
+                                        if (word.isNotBlank()) list.add(word)
+                                    }
+                                    put(sym, list)
+                                }
+                            }
+                        }
+                }.getOrDefault(emptyMap())
+                cachedSymbolKeywordMap = symbolMap
+            }
+            val builtSymbols = buildSymbolSearchEntriesForConfig(configSnapshot, cachedSymbolKeywordMap.orEmpty())
+            post {
+                cachedSymbolSearchSignature = configSnapshot.keyboardId
+                cachedSymbolSearchEntries = builtSymbols
+                if (emojiSearchQuery != null) {
+                    refreshUnifiedSearchResults()
+                    invalidateKeyboardLayoutCache()
+                    invalidate()
                 }
             }
         }
-        cachedSymbolSearchEntries = entries
-        return entries
     }
 
-    private fun emojiSearchIndex(): Map<String, List<String>> {
-        return cachedEmojiKeywordIndex ?: synchronized(KeytaoKeyboardView::class.java) {
-            cachedEmojiKeywordIndex ?: runCatching {
-                val json = context.assets.open("emoji-keywords-zh.json").bufferedReader().use { JSONObject(it.readText()) }
-                json.keys().asSequence().associateWith { emoji ->
-                    val keywords = json.getJSONArray(emoji)
-                    (0 until keywords.length()).map { keywords.getString(it) }
-                }
-            }.getOrDefault(emptyMap()).also { cachedEmojiKeywordIndex = it }
+    private fun currentSymbolSearchEntries(): List<KeytaoSearchIndexEntry> {
+        if (cachedSymbolSearchSignature == config.keyboardId && cachedSymbolSearchEntries.isNotEmpty()) {
+            return cachedSymbolSearchEntries
+        }
+        val keywordMap = cachedSymbolKeywordMap ?: return cachedSymbolSearchEntries
+        return buildSymbolSearchEntriesForConfig(config, keywordMap).also {
+            cachedSymbolSearchSignature = config.keyboardId
+            cachedSymbolSearchEntries = it
+        }
+    }
+
+    private fun buildSymbolSearchEntriesForConfig(
+        targetConfig: KeytaoAndroidImeConfig,
+        keywordMap: Map<String, List<String>>,
+    ): List<KeytaoSearchIndexEntry> {
+        val tabs = ArrayList<Pair<String, List<String>>>()
+        val visitedLayers = LinkedHashSet<String>()
+        val symbolRootRows = targetConfig.rowsForLayer("symbols", false)
+        val headerTabs = KeytaoPageLayout.extractPageTabs(symbolRootRows, isEmojiPage = false)
+        if (headerTabs.isNotEmpty()) {
+            for (tab in headerTabs) {
+                if (!visitedLayers.add(tab.targetLayer)) continue
+                val rows = targetConfig.rowsForLayer(tab.targetLayer, false)
+                val entries = KeytaoPageLayout.extractTabEntries(rows).map(KeytaoPageLayout::entryText)
+                tabs.add(tab.label to entries)
+            }
+        } else if (symbolRootRows.isNotEmpty()) {
+            visitedLayers.add("symbols")
+            tabs.add("符号" to KeytaoPageLayout.extractTabEntries(symbolRootRows).map(KeytaoPageLayout::entryText))
+        }
+        for ((layerId, layerRows) in targetConfig.customRows) {
+            if (!KeytaoPageLayout.isSymbolFamilyLayer(layerId) || KeytaoPageLayout.isEmojiLayer(layerId)) continue
+            if (!visitedLayers.add(layerId)) continue
+            val entries = KeytaoPageLayout.extractTabEntries(layerRows).map(KeytaoPageLayout::entryText)
+            tabs.add("" to entries)
+        }
+        return KeytaoUnifiedSearch.buildSymbolSearchEntries(tabs, keywordMap)
+    }
+
+    private fun currentPageTabScrollX(): Float = if (keyboardLayer.isEmojiLayer()) emojiTabScrollX else symbolTabScrollX
+
+    private fun setCurrentPageTabScrollX(value: Float) {
+        if (keyboardLayer.isEmojiLayer()) emojiTabScrollX = value else symbolTabScrollX = value
+    }
+
+    private fun ensureActivePageTabVisible() {
+        val cache = keyboardLayoutCache ?: run {
+            keyboardLayout()
+            keyboardLayoutCache
+        } ?: return
+        val viewport = cache.pageTabsViewport ?: return
+        val activeTab = cache.keys.firstOrNull {
+            it.role == KeyVisualRole.TAB_ITEM && isActiveKey(actionForMode(it.spec))
+        } ?: return
+        val scrollX = currentPageTabScrollX()
+        val tabLeftInContent = activeTab.rect.left - viewport.left + scrollX
+        val tabRightInContent = activeTab.rect.right - viewport.left + scrollX
+        val nextScroll = KeytaoPageLayout.scrollTabIntoView(
+            currentScrollX = scrollX,
+            tabLeftInContent = tabLeftInContent,
+            tabRightInContent = tabRightInContent,
+            viewportWidth = viewport.width(),
+            contentWidth = cache.pageTabsContentWidth,
+        )
+        if (abs(nextScroll - scrollX) > 0.5f) {
+            setCurrentPageTabScrollX(nextScroll)
+            invalidateKeyboardLayoutCache()
         }
     }
 
@@ -1383,11 +1624,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         navigation.restoreFrom(previous.navigation)
         visibleRecentEmojis = previous.visibleRecentEmojis
         recentEmojis = previous.recentEmojis
+        visibleRecentSymbols = previous.visibleRecentSymbols
+        recentSymbols = previous.recentSymbols
         emojiSearchQuery = previous.emojiSearchQuery
-        inlineSearchMode = previous.inlineSearchMode
+        unifiedSearchEnglishMode = previous.unifiedSearchEnglishMode
         if (wasShowingCandidateStrip != showCandidateStrip) requestLayout()
-        emojiSearchResults = previous.emojiSearchResults
-        emojiSearchOrigin = previous.emojiSearchOrigin
+        searchEmojiResults = previous.searchEmojiResults
+        searchSymbolResults = previous.searchSymbolResults
+        searchOrigin = previous.searchOrigin
+        searchMaxContentHeightDp = previous.searchMaxContentHeightDp
+        emojiTabScrollX = previous.emojiTabScrollX
+        symbolTabScrollX = previous.symbolTabScrollX
+        keyboardScrollY = previous.keyboardScrollY
         selectionModeActive = previous.selectionModeActive
         toolbarScrollX = previous.toolbarScrollX
         expandedCandidates = previous.expandedCandidates
@@ -1433,7 +1681,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val width = MeasureSpec.getSize(widthMeasureSpec)
         val contentHeight = when {
             showCandidateStrip -> 0f
-            emojiSearchQuery != null -> config.emojiSearchHeightDp()
+            emojiSearchQuery != null -> config.emojiSearchHeightDp(searchMaxContentHeightDp)
             else -> config.effectiveKeyboardHeightDp
         }
         val desiredHeight = dp(contentHeight + config.candidateBarHeightDp + bottomInsetDp).toInt()
@@ -1547,10 +1795,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         backspacePreviewRect = null
         backspacePreviewDismissRect = null
         statusMessageDismissRect = null
+        searchBackRect = null
+        searchFieldRect = null
+        searchClearRect = null
+        searchLangRect = null
+        if (emojiSearchQuery == null) {
+            searchStripViewport.setEmpty()
+            searchStripItems = emptyList()
+            searchStripDividerX = null
+            searchStripContentWidth = 0f
+        }
         val barHeight = dp(config.candidateBarHeightDp)
         val gap = dp(panelGapDp)
         val leftPadding = gap * 1.5f
         when (candidateBarContent()) {
+            CandidateBarContent.UNIFIED_SEARCH -> {
+                rebuildUnifiedSearchBarLayout(barHeight)
+                rebuildSearchStripItems()
+            }
             CandidateBarContent.CANDIDATE_MENU -> {
                 resetCandidateScroll()
                 rebuildCandidateMenuLayout(barHeight, leftPadding)
@@ -1642,6 +1904,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val panelModel = state.candidatePanel
         val message = statusMessage?.takeIf(String::isNotBlank)
         return when {
+            emojiSearchQuery != null -> CandidateBarContent.UNIFIED_SEARCH
             rimePanelOpen -> CandidateBarContent.FUNCTION_PANEL
             visibleDeploymentHint != null -> CandidateBarContent.STATUS_MESSAGE
             candidateMenu != null -> CandidateBarContent.CANDIDATE_MENU
@@ -1653,6 +1916,147 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             recentClipboardSuggestion != null -> CandidateBarContent.CLIPBOARD_SUGGESTION
             else -> CandidateBarContent.TOOLBAR
         }
+    }
+
+    private fun isSearchComposingChinese(): Boolean {
+        return emojiSearchQuery != null &&
+            !unifiedSearchEnglishMode &&
+            (state.preedit.isNotEmpty() || state.candidatePanel.candidates.isNotEmpty())
+    }
+
+    private fun rebuildUnifiedSearchBarLayout(barHeight: Float) {
+        val inset = barVerticalInset(barHeight)
+        val controlHeight = (barHeight - 2f * inset).coerceAtLeast(dp(KeytaoPageLayout.MIN_HEADER_HEIGHT_DP))
+        val top = inset
+        val outer = keyboardOuterInset()
+        val backWidth = controlHeight
+        val langWidth = dp(46f)
+        searchBackRect = RectF(outer, top, outer + backWidth, top + controlHeight)
+        searchLangRect = RectF(width - outer - langWidth, top, width - outer, top + controlHeight)
+        val midLeft = outer + backWidth + dp(KeytaoPageLayout.HEADER_SIDE_GAP_DP)
+        val midRight = (width - outer - langWidth - dp(6f)).coerceAtLeast(midLeft + dp(24f))
+        val fieldRect = RectF(midLeft, top, midRight, top + controlHeight)
+        searchFieldRect = fieldRect
+        if (isSearchComposingChinese()) {
+            searchClearRect = null
+            candidateViewport.set(fieldRect)
+            candidateViewportWidth = fieldRect.width()
+            val preeditText = emojiSearchQuery.orEmpty() + state.preedit
+            textPaint.typeface = theme.typeface
+            textPaint.textSize = sp(13f)
+            val preeditWidth = if (preeditText.isNotEmpty()) {
+                dp(2f) + textPaint.measureText(preeditText) + dp(6f)
+            } else {
+                0f
+            }
+            val items = state.candidatePanel.candidates
+            val pillGap = dp(2f)
+            textPaint.typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+            textPaint.textSize = sp(18f)
+            val pillWidths = items.map { cand ->
+                (textPaint.measureText(cand.text) + dp(24f)).coerceAtLeast(dp(34f))
+            }
+            textPaint.typeface = theme.typeface
+            candidateContentWidth = preeditWidth + pillWidths.sum() + pillGap * (pillWidths.size - 1).coerceAtLeast(0)
+            coerceCandidateScroll()
+            var contentX = fieldRect.left + preeditWidth - candidateScrollX
+            candidateRects = items.mapIndexedNotNull { index, cand ->
+                val pillW = pillWidths[index]
+                val drawingRect = RectF(contentX, top, contentX + pillW, top + controlHeight)
+                contentX = drawingRect.right + pillGap
+                val hitRect = RectF(
+                    max(drawingRect.left, fieldRect.left),
+                    drawingRect.top,
+                    min(drawingRect.right, fieldRect.right),
+                    drawingRect.bottom,
+                )
+                if (hitRect.right <= hitRect.left) return@mapIndexedNotNull null
+                CandidateRect(
+                    index = cand.index,
+                    rect = hitRect,
+                    global = false,
+                    label = cand.text,
+                    pageIndex = index,
+                    drawingRect = drawingRect,
+                    selected = index == 0,
+                )
+            }
+        } else {
+            resetCandidateScroll()
+            val hasQuery = !emojiSearchQuery.isNullOrEmpty()
+            searchClearRect = if (hasQuery) {
+                val clearWidth = min(controlHeight, dp(34f))
+                RectF(fieldRect.right - clearWidth, fieldRect.top, fieldRect.right, fieldRect.bottom)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun rebuildSearchStripItems() {
+        val stripLayout = keyboardLayoutCache?.searchStripLayout ?: run {
+            keyboardLayout()
+            keyboardLayoutCache?.searchStripLayout
+        } ?: return
+        val outer = keyboardOuterInset()
+        val viewport = RectF(outer, stripLayout.stripTop, (width - outer).coerceAtLeast(outer + 1f), stripLayout.stripBottom)
+        searchStripViewport.set(viewport)
+        val density = resources.displayMetrics.density
+        val columns = KeytaoPageLayout.gridColumns(viewport.width(), wide = false, density = density)
+        val baseCellWidth = viewport.width() / columns
+        val hasBoth = searchEmojiResults.isNotEmpty() && searchSymbolResults.isNotEmpty()
+        val dividerSlotWidth = dp(13f)
+
+        val rawItems = ArrayList<Triple<String, Boolean, Float>>(searchEmojiResults.size + searchSymbolResults.size)
+        for (emoji in searchEmojiResults) {
+            rawItems.add(Triple(emoji, true, baseCellWidth))
+        }
+        var totalWidth = searchEmojiResults.size * baseCellWidth
+        val dividerContentX = if (hasBoth) {
+            val x = totalWidth + dividerSlotWidth * 0.5f
+            totalWidth += dividerSlotWidth
+            x
+        } else {
+            null
+        }
+        textPaint.typeface = theme.typeface
+        textPaint.textSize = sp(14f)
+        for (symbol in searchSymbolResults) {
+            val wide = KeytaoPageLayout.isLongEntry(symbol, isEmojiPage = false)
+            val w = if (wide) {
+                min(viewport.width() * 0.45f, max(baseCellWidth, textPaint.measureText(symbol) + dp(16f)))
+            } else {
+                baseCellWidth
+            }
+            rawItems.add(Triple(symbol, false, w))
+            totalWidth += w
+        }
+        searchStripContentWidth = totalWidth
+        val maxScroll = (searchStripContentWidth - viewport.width()).coerceAtLeast(0f)
+        searchStripScrollX = searchStripScrollX.coerceIn(0f, maxScroll)
+
+        searchStripDividerX = dividerContentX?.let { viewport.left + it - searchStripScrollX }
+        var x = viewport.left - searchStripScrollX
+        val nextItems = ArrayList<SearchStripItem>(rawItems.size)
+        var insertedDivider = false
+        for ((text, isEmoji, cellW) in rawItems) {
+            if (!isEmoji && hasBoth && !insertedDivider) {
+                x += dividerSlotWidth
+                insertedDivider = true
+            }
+            val drawingRect = RectF(x, viewport.top, x + cellW, viewport.bottom)
+            x = drawingRect.right
+            val hitRect = RectF(
+                max(drawingRect.left, viewport.left),
+                drawingRect.top,
+                min(drawingRect.right, viewport.right),
+                drawingRect.bottom,
+            )
+            if (hitRect.right <= hitRect.left) continue
+            val isWide = !isEmoji && KeytaoPageLayout.isLongEntry(text, isEmojiPage = false)
+            nextItems.add(SearchStripItem(text = text, isEmoji = isEmoji, isWide = isWide, rect = hitRect, drawingRect = drawingRect))
+        }
+        searchStripItems = nextItems
     }
 
     private fun barVerticalInset(barHeight: Float): Float {
@@ -1733,6 +2137,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val selected: Boolean = false,
         val checked: Boolean? = null,
         val hint: String? = null,
+        val className: String = Button::class.java.name,
         val scroll: ((Boolean) -> Boolean)? = null,
         val activate: () -> Unit,
     )
@@ -1780,7 +2185,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(toolbarRects.size).append('|')
             if (emojiSearchQuery != null) {
                 append(emojiSearchQuery).append('|')
+                append(unifiedSearchEnglishMode).append('|')
                 append(state.preedit).append('|')
+                append(searchEmojiResults.size).append(',').append(searchSymbolResults.size).append('|')
+                append(searchStripScrollX.roundToInt()).append('|')
             }
             append(candidateScrollX.roundToInt()).append('|')
             append(
@@ -1826,6 +2234,58 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         val targets = mutableListOf<AccessibilityTarget>()
+        if (emojiSearchQuery != null) {
+            searchBackRect?.let { rect ->
+                targets.add(
+                    AccessibilityTarget(accessibilitySearchBackNodeId, "返回", rect) {
+                        listener?.onEmojiSearchRequested(false)
+                    },
+                )
+            }
+            if (!isSearchComposingChinese()) {
+                searchFieldRect?.let { rect ->
+                    val query = emojiSearchQuery.orEmpty()
+                    val fieldLabel = if (query.isEmpty()) "搜索表情和符号" else "搜索表情和符号：$query"
+                    targets.add(
+                        AccessibilityTarget(
+                            accessibilitySearchFieldNodeId,
+                            fieldLabel,
+                            rect,
+                            className = android.widget.EditText::class.java.name,
+                        ) {},
+                    )
+                }
+                searchClearRect?.let { rect ->
+                    targets.add(
+                        AccessibilityTarget(accessibilitySearchClearNodeId, "清除搜索", rect) {
+                            listener?.onUnifiedSearchClearQuery()
+                        },
+                    )
+                }
+            }
+            searchLangRect?.let { rect ->
+                targets.add(
+                    AccessibilityTarget(
+                        accessibilitySearchLangNodeId,
+                        languageModeAccessibilityLabel(unifiedSearchEnglishMode),
+                        rect,
+                        hint = languageModeAccessibilityHint(unifiedSearchEnglishMode),
+                    ) {
+                        listener?.onUnifiedSearchToggleLanguage()
+                    },
+                )
+            }
+            searchStripItems.forEachIndexed { index, item ->
+                val map = if (item.isEmoji) cachedEmojiKeywordIndex.orEmpty() else cachedSymbolKeywordMap.orEmpty()
+                targets.add(
+                    AccessibilityTarget(
+                        accessibilitySearchResultNodeBase + index,
+                        KeytaoUnifiedSearch.characterAccessibilityName(item.text, map),
+                        item.rect,
+                    ) { activateSearchStripItem(item) },
+                )
+            }
+        }
         candidateExpandRect?.let { rect ->
             targets.add(
                 AccessibilityTarget(accessibilityExpandNodeId, if (candidatePanelExpanded) "收起候选" else "展开候选", rect) { toggleCandidatePanel() }
@@ -1904,22 +2364,38 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             val command = actionForMode(key.spec)
             if (command.isTextInputCommand() && command.value.isNullOrEmpty()) return@forEachIndexed
-            val label = when (command.type) {
-                KeyCommandTypes.BACKSPACE -> "退格"
-                KeyCommandTypes.ENTER -> enterLabelOverride ?: "回车"
-                KeyCommandTypes.SHIFT -> when {
-                    shiftState == KeyboardShiftState.LOCKED -> "大写锁定"
-                    shiftState == KeyboardShiftState.ONCE -> "大写，输入一次后关闭"
-                    isTemporaryEnglishActive() -> "临时英文输入中"
-                    else -> "切换大小写"
+            val label = when (key.role) {
+                KeyVisualRole.PAGE_CELL -> {
+                    val text = KeytaoPageLayout.entryText(key.spec)
+                    val map = if (keyboardLayer.isEmojiLayer()) cachedEmojiKeywordIndex.orEmpty() else cachedSymbolKeywordMap.orEmpty()
+                    KeytaoUnifiedSearch.characterAccessibilityName(text, map)
                 }
-                KeyCommandTypes.SPACE -> if (isVoiceInputOffered(key.spec)) "空格，长按语音输入" else "空格"
-                KeyCommandTypes.MODE -> if (modeKeyIconGlyph(key.spec, command, isEnglishMode) != null) {
-                    languageModeAccessibilityLabel(isEnglishMode)
-                } else {
-                    displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { languageModeAccessibilityLabel(isEnglishMode) }
+                KeyVisualRole.PAGE_SEGMENT_EMOJI -> "表情"
+                KeyVisualRole.PAGE_SEGMENT_SYMBOL -> "符号"
+                KeyVisualRole.TAB_ITEM -> displayLabel(key.spec).ifBlank { key.spec.label }
+                KeyVisualRole.TAB_ACTION -> if (command.type == KeyCommandTypes.KEYBOARD_MODE && command.value == "back") "返回" else "搜索表情和符号"
+                KeyVisualRole.KEY -> when (command.type) {
+                    KeyCommandTypes.BACKSPACE -> "退格"
+                    KeyCommandTypes.ENTER -> enterLabelOverride ?: "回车"
+                    KeyCommandTypes.SHIFT -> when {
+                        shiftState == KeyboardShiftState.LOCKED -> "大写锁定"
+                        shiftState == KeyboardShiftState.ONCE -> "大写，输入一次后关闭"
+                        isTemporaryEnglishActive() -> "临时英文输入中"
+                        else -> "切换大小写"
+                    }
+                    KeyCommandTypes.SPACE -> if (isVoiceInputOffered(key.spec)) "空格，长按语音输入" else "空格"
+                    KeyCommandTypes.MODE -> if (modeKeyIconGlyph(key.spec, command, isEnglishMode) != null) {
+                        languageModeAccessibilityLabel(isEnglishMode)
+                    } else {
+                        displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { languageModeAccessibilityLabel(isEnglishMode) }
+                    }
+                    else -> displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { "按键" }
                 }
-                else -> displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { "按键" }
+            }
+            val keySelected = when (key.role) {
+                KeyVisualRole.PAGE_SEGMENT_EMOJI -> keyboardLayer.isEmojiLayer()
+                KeyVisualRole.PAGE_SEGMENT_SYMBOL -> !keyboardLayer.isEmojiLayer()
+                else -> isActiveKey(command)
             }
             val keyHint = if (command.type == KeyCommandTypes.MODE && command.value !in setOf("chinese", "ascii")) {
                 languageModeAccessibilityHint(isEnglishMode)
@@ -1931,7 +2407,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     accessibilityKeyNodeBase + index,
                     label,
                     key.rect,
-                    selected = isActiveKey(command),
+                    selected = keySelected,
                     checked = if (command.type == KeyCommandTypes.SHIFT) shiftState == KeyboardShiftState.LOCKED else null,
                     hint = keyHint,
                 ) { activateKey(key) }
@@ -1986,7 +2462,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 node.setBoundsInParent(Rect(0, 0, 1, 1))
                 return
             }
-            node.className = Button::class.java.name
+            node.className = target.className
             node.contentDescription = target.label
             node.isEnabled = true
             node.isClickable = true
@@ -2043,6 +2519,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         super.onAttachedToWindow()
         customKeySoundPlayer.updateConfig(config)
         refreshFeedbackSystemStateAsync(force = true)
+        ensureKeywordAssetsLoadedAsync()
     }
 
     override fun onDetachedFromWindow() {
@@ -2183,22 +2660,64 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 candidateDownScrollX = candidateScrollX
                 expandedDownY = event.y
                 expandedDownScrollY = expandedCandidateScrollY
+                searchBarPressedPart = null
+                searchStripTouchActive = false
+                searchStripDragging = false
+                pressedSearchStripItem = null
+                pageTabTouchActive = false
+                pageTabDragging = false
+
+                if (emojiSearchQuery != null && isInCandidateBar(event.y)) {
+                    val part = when {
+                        searchBackRect?.contains(event.x, event.y) == true -> SearchBarPart.BACK
+                        searchLangRect?.contains(event.x, event.y) == true -> SearchBarPart.LANG
+                        !isSearchComposingChinese() && searchClearRect?.contains(event.x, event.y) == true -> SearchBarPart.CLEAR
+                        else -> null
+                    }
+                    if (part != null) {
+                        searchBarPressedPart = part
+                        panelGesturePointerId = pointerId
+                        invalidate()
+                        return true
+                    }
+                    if (isSearchComposingChinese() && candidateViewport.contains(event.x, event.y)) {
+                        candidateTouchActive = true
+                        candidateDragging = false
+                        pressedInlineCandidate = findCandidate(event.x, event.y)
+                        panelGesturePointerId = pointerId
+                        invalidate()
+                        return true
+                    }
+                    return true
+                }
+                if (emojiSearchQuery != null && !searchStripViewport.isEmpty && searchStripViewport.contains(event.x, event.y)) {
+                    searchStripTouchActive = true
+                    searchStripDragging = false
+                    searchStripDownX = event.x
+                    searchStripDownScrollX = searchStripScrollX
+                    pressedSearchStripItem = findSearchStripItem(event.x, event.y)
+                    panelGesturePointerId = pointerId
+                    invalidate()
+                    return true
+                }
+
                 val hasRimeCandidates = state.candidatePanel.candidates.isNotEmpty()
-                val hasCandidates = hasRimeCandidates
-                candidateExpandPressed = !functionPanelActive && hasRimeCandidates && isInCandidateBar(event.y) &&
+                val hasCandidates = hasRimeCandidates && emojiSearchQuery == null
+                candidateExpandPressed = !functionPanelActive && hasCandidates && isInCandidateBar(event.y) &&
                     candidateExpandRect?.contains(event.x, event.y) == true
-                val toolbar = if (isInCandidateBar(event.y)) {
+                val toolbar = if (isInCandidateBar(event.y) && emojiSearchQuery == null) {
                     findToolbar(event.x, event.y)
                 } else {
                     null
                 }
-                val inlineCandidate = if (isInCandidateBar(event.y)) {
+                val inlineCandidate = if (isInCandidateBar(event.y) && hasCandidates) {
                     findCandidate(event.x, event.y)
                 } else {
                     null
                 }
                 keyboardDismissTouchActive = keyboardLayoutMode != KeyboardLayoutMode.FLOATING &&
                     !functionPanelActive &&
+                    emojiSearchQuery == null &&
                     !usesFullHeightSymbolKeyboard() &&
                     isInCandidateBar(event.y) &&
                     toolbar == null &&
@@ -2210,6 +2729,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 toolbarTouchActive = toolbar != null || (
                     !functionPanelActive &&
                         !hasCandidates &&
+                        emojiSearchQuery == null &&
                         !usesFullHeightSymbolKeyboard() &&
                         isInCandidateBar(event.y)
                     )
@@ -2223,6 +2743,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 expandedTouchActive = !candidateTouchActive && !candidateExpandPressed && isInExpandedCandidatePanel(event.y)
                 candidateDragging = false
                 expandedDragging = false
+                val tabsViewport = keyboardLayoutCache?.pageTabsViewport
+                pageTabTouchActive = usesCategorizedSymbolKeyboard() &&
+                    tabsViewport != null &&
+                    tabsViewport.contains(event.x, event.y) &&
+                    (keyboardLayoutCache?.pageTabsContentWidth ?: 0f) > tabsViewport.width() + 1f
+                if (pageTabTouchActive) {
+                    pageTabDownX = event.x
+                    pageTabDownScrollX = currentPageTabScrollX()
+                }
                 keyboardDownY = event.y
                 keyboardDownScrollY = keyboardScrollY
                 keyboardDragging = false
@@ -2230,6 +2759,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     !toolbarTouchActive &&
                     !candidateExpandPressed &&
                     !expandedTouchActive &&
+                    !pageTabTouchActive &&
                     usesCategorizedSymbolKeyboard() &&
                     maxKeyboardScroll() > 0f && findKey(event.x, event.y)?.spec?.stack.isNullOrEmpty() &&
                     event.y >= keyboardScrollViewportTop &&
@@ -2264,7 +2794,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         )
                     }
                 }
-                if (candidateTouchActive || toolbarTouchActive || candidateExpandPressed || expandedTouchActive || keyboardScrollTouchActive || keyboardDismissTouchActive) {
+                if (candidateTouchActive || toolbarTouchActive || candidateExpandPressed || expandedTouchActive || keyboardScrollTouchActive || pageTabTouchActive || keyboardDismissTouchActive) {
                     panelGesturePointerId = pointerId
                 }
                 invalidate()
@@ -2466,6 +2996,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val centerY = barHeight / 2f
         val message = visibleDeploymentHint ?: statusMessage?.takeIf { it.isNotBlank() }
         when (content) {
+            CandidateBarContent.UNIFIED_SEARCH -> {
+                drawUnifiedSearchBar(canvas)
+                return
+            }
             CandidateBarContent.CANDIDATE_MENU -> {
                 candidateMenu?.let { drawCandidateMenu(canvas, it) }
                 return
@@ -4780,21 +5314,295 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.clipRect(viewport)
         toolbarRects.forEach { toolbar -> drawToolbarChip(canvas, toolbar.copy(rect = toolbar.drawingRect)) }
         canvas.restore()
-        if (emojiSearchQuery == null) drawKeytaoLogo(canvas, barHeight, leftPadding, toolbarLogoSize)
+        drawKeytaoLogo(canvas, barHeight, leftPadding, toolbarLogoSize)
+    }
+
+    private fun drawUnifiedSearchBar(canvas: Canvas) {
+        val effectiveBg = effectiveKeyboardBackgroundRgba()
+        val toolbarFg = KeytaoColorMath.readableForeground(
+            preferred = theme.toolbar.themeColor("foreground").toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.keyForeground.toRgba(), theme.candidateForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val pressedBg = theme.toolbar.themeColor("pressedBackground").toArgb()
+
+        // Left: back button (transparent idle, pressed radius 9dp)
+        searchBackRect?.let { backRect ->
+            if (searchBarPressedPart == SearchBarPart.BACK) {
+                paint.style = Paint.Style.FILL
+                paint.color = pressedBg
+                canvas.drawRoundRect(backRect, dp(9f), dp(9f), paint)
+            }
+            drawCompactBackChevron(canvas, backRect, toolbarFg)
+        }
+
+        // Right: language icon key (exact same chip style & icon as toolbar)
+        searchLangRect?.let { langRect ->
+            val langPressed = searchBarPressedPart == SearchBarPart.LANG
+            drawToolbarSurface(canvas, langRect, pressed = langPressed, active = true, selected = false)
+            val icon = if (unifiedSearchEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE
+            val iconColor = theme.toolbar.themeColor(if (langPressed) "selectedForeground" else "foreground").toArgb()
+            drawToolbarIcon(canvas, icon, langRect, iconColor)
+        }
+
+        // Middle: either Chinese composing preedit + candidates strip, or search field
+        val fieldRect = searchFieldRect ?: return
+        if (isSearchComposingChinese()) {
+            drawUnifiedSearchComposingStrip(canvas, fieldRect)
+            return
+        }
+
+        val radius = dp(9f)
+        paint.style = Paint.Style.FILL
+        paint.color = theme.keyBackground.toArgb()
+        canvas.drawRoundRect(fieldRect, radius, radius, paint)
+        val borderColor = theme.panelBorder.toArgb()
+        if (Color.alpha(borderColor) > 0) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = max(1f, dp(0.75f))
+            paint.color = Color.argb((Color.alpha(borderColor) * 0.55f).roundToInt(), Color.red(borderColor), Color.green(borderColor), Color.blue(borderColor))
+            canvas.drawRoundRect(fieldRect, radius, radius, paint)
+        }
+
+        val fieldBg = KeytaoColorMath.compositeOver(theme.keyBackground.toRgba(), effectiveBg)
+        val mutedColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = fieldBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 3.0,
+        ).toArgb()
+        val textColor = KeytaoColorMath.readableForeground(
+            preferred = theme.keyForeground.toRgba(),
+            over = fieldBg,
+            fallbacks = listOf(theme.candidateForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val iconSize = dp(17f)
+        val iconLeft = fieldRect.left + dp(9f)
+        val iconRect = RectF(iconLeft, fieldRect.centerY() - iconSize / 2f, iconLeft + iconSize, fieldRect.centerY() + iconSize / 2f)
+        drawSearchMagnifier(canvas, iconRect, mutedColor)
+
+        val clearRect = searchClearRect
+        if (clearRect != null) {
+            if (searchBarPressedPart == SearchBarPart.CLEAR) {
+                paint.style = Paint.Style.FILL
+                paint.color = pressedBg
+                canvas.drawRoundRect(
+                    RectF(clearRect.left + dp(3f), clearRect.top + dp(3f), clearRect.right - dp(3f), clearRect.bottom - dp(3f)),
+                    dp(7f),
+                    dp(7f),
+                    paint,
+                )
+            }
+            drawCompactCloseCross(canvas, clearRect, mutedColor)
+        }
+
+        val textLeft = iconRect.right + dp(7f)
+        val textRight = (clearRect?.left ?: (fieldRect.right - dp(9f))).coerceAtLeast(textLeft)
+        val caretW = dp(1.5f)
+        val caretH = dp(17f)
+        val caretColor = readableAccentArgb(fieldBg)
+        val query = emojiSearchQuery.orEmpty()
+
+        canvas.save()
+        canvas.clipRect(textLeft, fieldRect.top, textRight, fieldRect.bottom)
+        textPaint.typeface = theme.typeface
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = sp(15f)
+        val baselineY = fieldRect.centerY() + textBaselineOffset(textPaint)
+        val caretTop = fieldRect.centerY() - caretH / 2f
+
+        if (query.isEmpty()) {
+            paint.style = Paint.Style.FILL
+            paint.color = caretColor
+            canvas.drawRect(textLeft, caretTop, textLeft + caretW, caretTop + caretH, paint)
+            textPaint.color = mutedColor
+            canvas.drawText("搜索表情和符号", textLeft + caretW + dp(4f), baselineY, textPaint)
+        } else {
+            val measured = textPaint.measureText(query)
+            val available = (textRight - textLeft - caretW - dp(3f)).coerceAtLeast(0f)
+            val drawX = if (measured > available) textLeft - (measured - available) else textLeft
+            textPaint.color = textColor
+            canvas.drawText(query, drawX, baselineY, textPaint)
+            val caretX = drawX + measured + dp(1.5f)
+            paint.style = Paint.Style.FILL
+            paint.color = caretColor
+            canvas.drawRect(caretX, caretTop, caretX + caretW, caretTop + caretH, paint)
+        }
+        canvas.restore()
+    }
+
+    private fun drawUnifiedSearchComposingStrip(canvas: Canvas, fieldRect: RectF) {
+        val effectiveBg = effectiveKeyboardBackgroundRgba()
+        val mutedColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 3.0,
+        ).toArgb()
+        val primaryFg = KeytaoColorMath.readableForeground(
+            preferred = theme.candidateForeground.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val selBgRaw = theme.toolbar.themeColor("selectedBackground").toRgba()
+        val selPill = selBgRaw.copy(alpha = max(selBgRaw.alpha, 218))
+        val effectiveSelBg = KeytaoColorMath.compositeOver(selPill, effectiveBg)
+        val selFg = KeytaoColorMath.readableForeground(
+            preferred = theme.toolbar.themeColor("selectedForeground").toRgba(),
+            over = effectiveSelBg,
+            fallbacks = listOf(theme.candidateSelectedForeground.toRgba(), theme.keyForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+
+        canvas.save()
+        canvas.clipRect(fieldRect)
+        val preeditText = emojiSearchQuery.orEmpty() + state.preedit
+        if (preeditText.isNotEmpty()) {
+            textPaint.typeface = theme.typeface
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.textSize = sp(13f)
+            textPaint.color = mutedColor
+            canvas.drawText(
+                preeditText,
+                fieldRect.left + dp(2f) - candidateScrollX,
+                fieldRect.centerY() + textBaselineOffset(textPaint),
+                textPaint,
+            )
+        }
+        for (cand in candidateRects) {
+            val rect = cand.drawingRect
+            val pressed = pressedInlineCandidate?.pageIndex == cand.pageIndex
+            if (cand.selected || pressed) {
+                paint.style = Paint.Style.FILL
+                paint.color = if (cand.selected) selPill.toArgb() else theme.toolbar.themeColor("pressedBackground").toArgb()
+                canvas.drawRoundRect(rect, dp(9f), dp(9f), paint)
+            }
+            textPaint.typeface = if (cand.selected) Typeface.create(theme.typeface, Typeface.BOLD) else theme.typeface
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = sp(18f)
+            textPaint.color = if (cand.selected) selFg else primaryFg
+            canvas.drawText(cand.label, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
+        }
+        textPaint.typeface = theme.typeface
+        canvas.restore()
+    }
+
+    private fun drawSearchResultStrip(canvas: Canvas) {
+        val viewport = searchStripViewport
+        if (viewport.isEmpty) return
+        val effectiveBg = effectiveKeyboardBackgroundRgba()
+        val mutedColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 3.0,
+        ).toArgb()
+        val primaryFg = KeytaoColorMath.readableForeground(
+            preferred = theme.keyForeground.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.candidateForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val pressedBg = theme.toolbar.themeColor("pressedBackground").toArgb()
+
+        canvas.save()
+        canvas.clipRect(viewport)
+        if (searchStripItems.isEmpty()) {
+            if (effectiveSearchQuery().isNotBlank()) {
+                textPaint.typeface = theme.typeface
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.textSize = sp(14f)
+                textPaint.color = mutedColor
+                canvas.drawText("没有找到", viewport.centerX(), viewport.centerY() + textBaselineOffset(textPaint), textPaint)
+            }
+            canvas.restore()
+            return
+        }
+
+        searchStripDividerX?.let { divX ->
+            if (divX >= viewport.left && divX <= viewport.right) {
+                val lineHalfH = dp(11f)
+                val sep = theme.panelBorder.toArgb()
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = max(1f, dp(1f))
+                paint.color = Color.argb(max(Color.alpha(sep), 90), Color.red(sep), Color.green(sep), Color.blue(sep))
+                canvas.drawLine(divX, viewport.centerY() - lineHalfH, divX, viewport.centerY() + lineHalfH, paint)
+            }
+        }
+
+        textPaint.typeface = theme.typeface
+        textPaint.textAlign = Paint.Align.CENTER
+        for (item in searchStripItems) {
+            val rect = item.drawingRect
+            if (pressedSearchStripItem === item) {
+                paint.style = Paint.Style.FILL
+                paint.color = pressedBg
+                canvas.drawRoundRect(
+                    RectF(rect.left + dp(1f), rect.top + dp(1f), rect.right - dp(1f), rect.bottom - dp(1f)),
+                    dp(8f),
+                    dp(8f),
+                    paint,
+                )
+            }
+            textPaint.textSize = sp(when {
+                item.isEmoji -> 26f
+                item.isWide -> 14f
+                else -> 21f
+            })
+            textPaint.color = primaryFg
+            val text = if (item.isWide) {
+                TextUtils.ellipsize(item.text, textPaint, (rect.width() - dp(8f)).coerceAtLeast(dp(12f)), TextUtils.TruncateAt.END).toString()
+            } else {
+                item.text
+            }
+            canvas.drawText(text, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
+        }
+        canvas.restore()
+    }
+
+    private fun drawSearchMagnifier(canvas: Canvas, rect: RectF, color: Int) {
+        val size = min(rect.width(), rect.height())
+        val cx = rect.centerX() - size * 0.08f
+        val cy = rect.centerY() - size * 0.08f
+        val radius = size * 0.28f
+        val prevCap = paint.strokeCap
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(1.7f)
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.color = color
+        canvas.drawCircle(cx, cy, radius, paint)
+        canvas.drawLine(cx + radius * 0.72f, cy + radius * 0.72f, cx + radius * 1.45f, cy + radius * 1.45f, paint)
+        paint.strokeCap = prevCap
+    }
+
+    private fun drawCompactCloseCross(canvas: Canvas, rect: RectF, color: Int) {
+        val half = min(rect.width(), rect.height()) * 0.17f
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val prevCap = paint.strokeCap
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(1.8f)
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.color = color
+        canvas.drawLine(cx - half, cy - half, cx + half, cy + half, paint)
+        canvas.drawLine(cx + half, cy - half, cx - half, cy + half, paint)
+        paint.strokeCap = prevCap
     }
 
     private fun toolbarLayout(barHeight: Float, leftPadding: Float): List<ToolbarRect> {
         val actions = toolbarActions()
-        val searching = emojiSearchQuery != null
-        val preferredWidths = actions.map { if (it.command == emojiSearchFieldCommand) 0f else toolbarChipWidth(it) }
+        val preferredWidths = actions.map { toolbarChipWidth(it) }
         val availableWidth = (width - leftPadding * 2f).coerceAtLeast(0f)
         val gapCount = (actions.size - 1).coerceAtLeast(0)
         val preferredChips = preferredWidths.sum() + dp(6f) * gapCount
-        val preferredTotal = if (searching) preferredChips else preferredChips + dp(8f) + dp(30f)
+        val preferredTotal = preferredChips + dp(8f) + dp(30f)
         val compression = (availableWidth / preferredTotal).coerceIn(0.85f, 1f)
-        val logoSize = if (searching) 0f else max(dp(18f), dp(30f) * compression)
+        val logoSize = max(dp(18f), dp(30f) * compression)
         toolbarLogoSize = logoSize
-        val logoGap = if (searching) 0f else max(dp(2f), dp(8f) * compression)
+        val logoGap = max(dp(2f), dp(8f) * compression)
         val gap = max(dp(2f), dp(6f) * compression)
         val maxRight = (width - leftPadding - logoSize - logoGap).coerceAtLeast(leftPadding)
         val rects = mutableListOf<ToolbarRect>()
@@ -4802,14 +5610,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val chipHeight = (barHeight - 2f * inset).coerceAtLeast(0f)
         val chipWidths = preferredWidths.map { it * compression }
         toolbarViewportWidth = maxRight - leftPadding
-        toolbarContentWidth = if (searching) toolbarViewportWidth else chipWidths.sum() + gap * gapCount
+        toolbarContentWidth = chipWidths.sum() + gap * gapCount
         coerceToolbarScroll()
         var x = leftPadding - toolbarScrollX
         val top = inset
         val viewport = RectF(leftPadding, 0f, maxRight, barHeight)
 
         for ((index, action) in actions.withIndex()) {
-            val chipWidth = if (action.command == emojiSearchFieldCommand) (maxRight - x).coerceAtLeast(0f) else chipWidths[index]
+            val chipWidth = chipWidths[index]
             val rect = RectF(x, top, x + chipWidth, top + chipHeight)
             val toolbarRect = ToolbarRect(
                 label = action.label,
@@ -5003,13 +5811,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         } else {
             textPaint.textSize = sp(labelSizeSp)
             textPaint.color = color
-            val label = if (item.command == emojiSearchFieldCommand) {
-                val textWidth = (item.rect.width() - dp(16f)).coerceAtLeast(0f)
-                TextUtils.ellipsize(item.label, textPaint, textWidth, TextUtils.TruncateAt.END).toString()
-            } else {
-                item.label
-            }
-            canvas.drawText(label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+            canvas.drawText(item.label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
         }
     }
 
@@ -5052,8 +5854,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun isSoftAccentToolbar(item: ToolbarRect): Boolean =
-        item.command != emojiSearchFieldCommand
+    private fun isSoftAccentToolbar(item: ToolbarRect): Boolean = true
 
     private val iconPaint by lazy {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -5189,9 +5990,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val layout = keyRects
         val top = keyboardTop()
         val categorized = usesCategorizedSymbolKeyboard()
+        if (emojiSearchQuery != null) {
+            drawSearchResultStrip(canvas)
+        }
         if (categorized && contentTransitionMode == ContentTransitionMode.TAB_BODY) {
-            // Same-family tab switch: keep top tab bar & bottom footer rock-solid (zero flicker)
-            // while only the clipped body grid glides horizontally and crossfades.
             drawTabBodyLayer(canvas) {
                 drawCategorizedBodyKeys(canvas, layout, fx)
             }
@@ -5227,18 +6029,87 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawCategorizedBodyKeys(canvas: Canvas, layout: List<KeyRect>, fx: KeytaoPressFx?) {
-        if (fx != null) {
-            drawPressFxKeys(canvas, layout, fx, sticky = false)
-        } else {
-            for ((index, keyRect) in layout.withIndex()) {
-                if (keyRect.sticky) continue
+        val bodyLayout = keyboardLayoutCache?.pageBodyLayout
+        val scrollY = keyboardVisualScrollY()
+        val effectiveBg = effectiveKeyboardBackgroundRgba()
+        val mutedColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 3.0,
+        ).toArgb()
+        val primaryFg = KeytaoColorMath.readableForeground(
+            preferred = theme.keyForeground.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.candidateForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val pressedFill = theme.toolbar.themeColor("pressedBackground").toArgb()
+        val outer = keyboardOuterInset()
+
+        if (bodyLayout != null) {
+            bodyLayout.recentLabelTop?.let { labelTop ->
+                val screenTop = keyboardScrollViewportTop + labelTop - scrollY
+                textPaint.typeface = theme.typeface
+                textPaint.textAlign = Paint.Align.LEFT
+                textPaint.textSize = sp(12f)
+                textPaint.color = mutedColor
+                val labelBaseline = screenTop + dp(2f) - textPaint.ascent()
+                canvas.drawText("最近", outer + dp(4f), labelBaseline, textPaint)
+            }
+            bodyLayout.dividerY?.let { divY ->
+                val screenY = keyboardScrollViewportTop + divY - scrollY
+                val sep = theme.panelBorder.toArgb()
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = max(1f, dp(1f))
+                paint.color = Color.argb(max(Color.alpha(sep), 75), Color.red(sep), Color.green(sep), Color.blue(sep))
+                canvas.drawLine(outer + dp(4f), screenY, width - outer - dp(4f), screenY, paint)
+            }
+        }
+
+        val isEmojiPage = keyboardLayer.isEmojiLayer()
+        textPaint.typeface = theme.typeface
+        textPaint.textAlign = Paint.Align.CENTER
+        for ((index, keyRect) in layout.withIndex()) {
+            if (keyRect.sticky) continue
+            if (keyRect.rect.bottom <= keyboardScrollViewportTop || keyRect.rect.top >= keyboardScrollViewportBottom) continue
+            if (keyRect.role == KeyVisualRole.PAGE_CELL) {
                 val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-                drawKey(canvas, index, keyRect, keyPressProgress(index, pressed))
+                if (pressed) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = pressedFill
+                    canvas.drawRoundRect(
+                        RectF(keyRect.rect.left + dp(1f), keyRect.rect.top + dp(1f), keyRect.rect.right - dp(1f), keyRect.rect.bottom - dp(1f)),
+                        dp(8f),
+                        dp(8f),
+                        paint,
+                    )
+                }
+                val label = displayLabel(keyRect.spec)
+                textPaint.textSize = sp(when {
+                    isEmojiPage -> 26f
+                    keyRect.isWideCell -> 14f
+                    else -> 21f
+                })
+                textPaint.color = primaryFg
+                val fitted = if (keyRect.isWideCell) {
+                    TextUtils.ellipsize(label, textPaint, (keyRect.rect.width() - dp(8f)).coerceAtLeast(dp(12f)), TextUtils.TruncateAt.END).toString()
+                } else {
+                    label
+                }
+                canvas.drawText(fitted, keyRect.rect.centerX(), keyRect.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+            } else {
+                val pressed = activeKeyTouches.values.any { it.keyIndex == index }
+                drawKey(canvas, index, keyRect, keyPressProgress(index, pressed), fx)
             }
         }
     }
 
     private fun drawStickyFooterKeys(canvas: Canvas, layout: List<KeyRect>, fx: KeytaoPressFx?) {
+        val segmentTrack = keyboardLayoutCache?.pageSegmentTrackRect
+        if (segmentTrack != null) {
+            drawPageFooterSegment(canvas, segmentTrack, layout)
+        }
         if (fx != null) {
             drawPressFxKeys(canvas, layout, fx, sticky = true, roleFilter = KeyVisualRole.KEY)
         } else {
@@ -5248,6 +6119,69 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 drawKey(canvas, index, keyRect, keyPressProgress(index, pressed))
             }
         }
+    }
+
+    private fun drawPageFooterSegment(canvas: Canvas, trackRect: RectF, layout: List<KeyRect>) {
+        val effectiveKbBg = effectiveKeyboardBackgroundRgba()
+        val trackRgba = switchTrackRgba()
+        val effectiveTrackBg = KeytaoColorMath.compositeOver(trackRgba, effectiveKbBg)
+        paint.style = Paint.Style.FILL
+        paint.color = trackRgba.toArgb()
+        canvas.drawRoundRect(trackRect, dp(9f), dp(9f), paint)
+
+        val selectedPillRgba = if (theme.isDark) {
+            val sel = theme.toolbar.themeColor("selectedBackground").toRgba()
+            sel.copy(alpha = max(sel.alpha, 225))
+        } else {
+            theme.keyBackground.toRgba()
+        }
+        val effectiveSelBg = KeytaoColorMath.compositeOver(selectedPillRgba, effectiveTrackBg)
+        val activeTextColor = KeytaoColorMath.readableForeground(
+            preferred = if (theme.isDark) theme.toolbar.themeColor("selectedForeground").toRgba() else theme.keyForeground.toRgba(),
+            over = effectiveSelBg,
+            fallbacks = listOf(theme.keyForeground.toRgba(), theme.candidateSelectedForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val inactiveTextColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = effectiveTrackBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 3.0,
+        ).toArgb()
+        val pressedFill = theme.toolbar.themeColor("pressedBackground").toArgb()
+
+        for ((index, keyRect) in layout.withIndex()) {
+            if (keyRect.role != KeyVisualRole.PAGE_SEGMENT_EMOJI && keyRect.role != KeyVisualRole.PAGE_SEGMENT_SYMBOL) continue
+            val isEmojiBtn = keyRect.role == KeyVisualRole.PAGE_SEGMENT_EMOJI
+            val selected = if (isEmojiBtn) keyboardLayer.isEmojiLayer() else !keyboardLayer.isEmojiLayer()
+            val pressed = activeKeyTouches.values.any { it.keyIndex == index }
+            if (selected) {
+                if (!theme.isDark) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.argb(36, 40, 60, 110)
+                    canvas.drawRoundRect(
+                        RectF(keyRect.rect.left, keyRect.rect.top + dp(0.8f), keyRect.rect.right, keyRect.rect.bottom + dp(0.8f)),
+                        dp(7f),
+                        dp(7f),
+                        paint,
+                    )
+                }
+                paint.style = Paint.Style.FILL
+                paint.color = selectedPillRgba.toArgb()
+                canvas.drawRoundRect(keyRect.rect, dp(7f), dp(7f), paint)
+            } else if (pressed) {
+                paint.style = Paint.Style.FILL
+                paint.color = pressedFill
+                canvas.drawRoundRect(keyRect.rect, dp(7f), dp(7f), paint)
+            }
+            textPaint.typeface = if (selected) Typeface.create(theme.typeface, Typeface.BOLD) else theme.typeface
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = sp(13f)
+            textPaint.color = if (selected) activeTextColor else inactiveTextColor
+            val label = if (isEmojiBtn) "表情" else "符号"
+            canvas.drawText(label, keyRect.rect.centerX(), keyRect.rect.centerY() + textBaselineOffset(textPaint), textPaint)
+        }
+        textPaint.typeface = theme.typeface
     }
 
     private fun activeTabItemRect(layout: List<KeyRect>): RectF? {
@@ -5271,197 +6205,85 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             when (keyRect.role) {
                 KeyVisualRole.TAB_ITEM -> tabItems.add(index to keyRect)
                 KeyVisualRole.TAB_ACTION -> tabActions.add(index to keyRect)
-                KeyVisualRole.KEY -> Unit
+                else -> Unit
             }
         }
         if (tabItems.isEmpty() && tabActions.isEmpty()) return
 
-        val headerBottom = (tabItems.firstOrNull()?.second?.rect?.bottom
-            ?: tabActions.firstOrNull()?.second?.rect?.bottom ?: return)
-        val dividerY = headerBottom + keyboardVerticalGap() * 0.5f
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = max(1f, dp(0.75f))
-        val borderColor = theme.panelBorder.toArgb()
-        paint.color = Color.argb((Color.alpha(borderColor) * 0.65f).roundToInt(), Color.red(borderColor), Color.green(borderColor), Color.blue(borderColor))
-        canvas.drawLine(0f, dividerY, width.toFloat(), dividerY, paint)
-
-        // Subtle recessed track behind the tab group so it reads as a true Tab Bar rather than keys.
         val effectiveKbBg = effectiveKeyboardBackgroundRgba()
-        val keyBgRgba = theme.keyBackground.toRgba()
-        val trackFillRgba = keyBgRgba.copy(alpha = (keyBgRgba.alpha * 0.34f).roundToInt().coerceIn(0, 255))
-        val effectiveTrackBg = KeytaoColorMath.compositeOver(trackFillRgba, effectiveKbBg)
-
         val toolbarSelBgRaw = theme.toolbar.themeColor("selectedBackground").toRgba()
         val toolbarSelFgRaw = theme.toolbar.themeColor("selectedForeground").toRgba()
         val toolbarFgRaw = theme.toolbar.themeColor("foreground").toRgba()
-        val toolbarBtnBgRaw = theme.toolbar.themeColor("buttonBackground").toRgba()
         val toolbarPrsBgRaw = theme.toolbar.themeColor("pressedBackground").toRgba()
-        val toolbarActiveBorderRaw = theme.toolbar.themeColor("activeBorderColor").toRgba()
         val keyFgRaw = theme.keyForeground.toRgba()
 
-        val primaryPill = toolbarSelBgRaw.copy(alpha = max(toolbarSelBgRaw.alpha, 218))
-        val primaryPillEff = KeytaoColorMath.compositeOver(primaryPill, effectiveTrackBg)
-        val candidatePillRaw = theme.candidateSelectedBackground.toRgba()
-        val candidatePill = candidatePillRaw.copy(alpha = max(candidatePillRaw.alpha, 218))
-        val candidatePillEff = KeytaoColorMath.compositeOver(candidatePill, effectiveTrackBg)
-        val (activePillRgba, effectivePillBg) = if (
-            KeytaoColorMath.contrastRatio(primaryPillEff, effectiveTrackBg) < 1.18 &&
-            KeytaoColorMath.contrastRatio(candidatePillEff, effectiveTrackBg) >
-                KeytaoColorMath.contrastRatio(primaryPillEff, effectiveTrackBg)
-        ) {
-            candidatePill to candidatePillEff
-        } else {
-            primaryPill to primaryPillEff
-        }
-
-        val activeTextRgba = KeytaoColorMath.readableForeground(
+        val activePillRgba = toolbarSelBgRaw.copy(alpha = max(toolbarSelBgRaw.alpha, 218))
+        val effectivePillBg = KeytaoColorMath.compositeOver(activePillRgba, effectiveKbBg)
+        val activeColor = KeytaoColorMath.readableForeground(
             preferred = toolbarSelFgRaw,
             over = effectivePillBg,
             fallbacks = listOf(theme.candidateSelectedForeground.toRgba(), toolbarFgRaw, keyFgRaw),
             minRatio = 4.5,
-        )
-        val indicatorBarRgba = KeytaoColorMath.readableAccent(
-            candidates = listOf(theme.accentColor.toRgba(), toolbarActiveBorderRaw, activeTextRgba),
-            over = effectivePillBg,
-            fallbackForeground = activeTextRgba,
-            minRatio = 3.0,
-        )
-
-        if (tabItems.isNotEmpty()) {
-            val firstRect = tabItems.first().second.rect
-            val lastRect = tabItems.last().second.rect
-            val trackRect = RectF(firstRect.left - dp(2f), firstRect.top + dp(2f), lastRect.right + dp(2f), lastRect.bottom - dp(2f))
-            val trackRadius = dp(10f)
-            paint.style = Paint.Style.FILL
-            paint.color = trackFillRgba.toArgb()
-            canvas.drawRoundRect(trackRect, trackRadius, trackRadius, paint)
-
-            // Gliding active tab indicator pill + crisp contrasting bottom accent bar.
-            val activeItem = tabItems.firstOrNull { isActiveKey(actionForMode(it.second.spec)) }?.second
-            val indicatorRect = computeTabIndicatorRect(activeItem?.rect)
-            if (indicatorRect != null) {
-                val pillRect = RectF(
-                    indicatorRect.left + dp(1.5f),
-                    indicatorRect.top + dp(3.5f),
-                    indicatorRect.right - dp(1.5f),
-                    indicatorRect.bottom - dp(3.5f),
-                )
-                val pillRadius = dp(8.5f)
-                paint.style = Paint.Style.FILL
-                paint.color = activePillRgba.toArgb()
-                canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
-
-                val borderCandidate = KeytaoColorMath.compositeOver(toolbarActiveBorderRaw, effectiveTrackBg)
-                val pillBorderArgb = if (KeytaoColorMath.contrastRatio(borderCandidate, effectiveTrackBg) >= 1.35) {
-                    toolbarActiveBorderRaw.toArgb()
-                } else {
-                    activeTextRgba.copy(alpha = 62).toArgb()
-                }
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = max(1f, dp(0.85f))
-                paint.color = pillBorderArgb
-                canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
-
-                val barWidth = (pillRect.width() * 0.44f).coerceIn(dp(12f), max(dp(12f), pillRect.width() - dp(10f)))
-                val barHeight = dp(2.2f)
-                val barLeft = pillRect.centerX() - barWidth / 2f
-                val barBottom = pillRect.bottom - dp(1f)
-                paint.style = Paint.Style.FILL
-                paint.color = indicatorBarRgba.copy(alpha = 235).toArgb()
-                canvas.drawRoundRect(
-                    RectF(barLeft, barBottom - barHeight, barLeft + barWidth, barBottom),
-                    barHeight / 2f,
-                    barHeight / 2f,
-                    paint,
-                )
-            }
-        }
-
-        // Draw clean borderless tab items with guaranteed WCAG contrast.
-        val activeColor = activeTextRgba.toArgb()
-        val inactiveBaseRgba = KeytaoColorMath.readableForeground(
+        ).toArgb()
+        val mutedColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = effectiveKbBg,
+            fallbacks = listOf(toolbarFgRaw, keyFgRaw),
+            minRatio = 3.2,
+        ).toArgb()
+        val actionIconColor = KeytaoColorMath.readableForeground(
             preferred = toolbarFgRaw,
-            over = effectiveTrackBg,
+            over = effectiveKbBg,
             fallbacks = listOf(keyFgRaw, theme.candidateForeground.toRgba()),
             minRatio = 4.5,
-        )
-        val inactiveSoftRgba = inactiveBaseRgba.copy(alpha = (inactiveBaseRgba.alpha * 0.76f).roundToInt().coerceIn(0, 255))
-        val mutedColor = if (
-            KeytaoColorMath.contrastRatio(
-                KeytaoColorMath.compositeOver(inactiveSoftRgba, effectiveTrackBg),
-                effectiveTrackBg,
-            ) >= 4.5
-        ) {
-            inactiveSoftRgba.toArgb()
-        } else {
-            inactiveBaseRgba.toArgb()
-        }
-        for ((index, keyRect) in tabItems) {
-            val rect = keyRect.rect
-            val active = isActiveKey(actionForMode(keyRect.spec))
-            val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-            var tabTextColor = if (active) activeColor else mutedColor
-            if (pressed && !active) {
-                val pressFillRgba = toolbarPrsBgRaw.copy(
-                    alpha = max((toolbarPrsBgRaw.alpha * 0.65f).roundToInt(), 140).coerceIn(0, 255),
-                )
-                paint.style = Paint.Style.FILL
-                paint.color = pressFillRgba.toArgb()
-                canvas.drawRoundRect(
-                    RectF(rect.left + dp(1.5f), rect.top + dp(3.5f), rect.right - dp(1.5f), rect.bottom - dp(3.5f)),
-                    dp(8.5f),
-                    dp(8.5f),
-                    paint,
-                )
-                val effectivePressedBg = KeytaoColorMath.compositeOver(pressFillRgba, effectiveTrackBg)
-                tabTextColor = KeytaoColorMath.readableForeground(
-                    preferred = toolbarSelFgRaw,
-                    over = effectivePressedBg,
-                    fallbacks = listOf(toolbarFgRaw, keyFgRaw),
-                    minRatio = 4.5,
-                ).toArgb()
+        ).toArgb()
+
+        val tabsViewport = keyboardLayoutCache?.pageTabsViewport
+        if (tabItems.isNotEmpty()) {
+            if (tabsViewport != null) {
+                canvas.save()
+                canvas.clipRect(tabsViewport)
             }
-            val label = displayLabel(keyRect.spec)
-            textPaint.typeface = if (active) Typeface.create(theme.key.typeface, Typeface.BOLD) else theme.key.typeface
-            textPaint.textAlign = Paint.Align.CENTER
-            var size = sp(if (active) 13.5f else 12.5f)
-            textPaint.textSize = size
-            val maxW = (rect.width() - dp(4f)).coerceAtLeast(dp(12f))
-            while (size > sp(9.5f) && textPaint.measureText(label) > maxW) {
-                size -= dp(0.75f)
-                textPaint.textSize = size
+            for ((index, keyRect) in tabItems) {
+                val rect = keyRect.rect
+                if (tabsViewport != null && (rect.right <= tabsViewport.left || rect.left >= tabsViewport.right)) continue
+                val active = isActiveKey(actionForMode(keyRect.spec))
+                val pressed = activeKeyTouches.values.any { it.keyIndex == index }
+                if (active) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = activePillRgba.toArgb()
+                    canvas.drawRoundRect(rect, dp(9f), dp(9f), paint)
+                } else if (pressed) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = toolbarPrsBgRaw.toArgb()
+                    canvas.drawRoundRect(rect, dp(9f), dp(9f), paint)
+                }
+                val label = displayLabel(keyRect.spec)
+                textPaint.typeface = if (active) Typeface.create(theme.key.typeface, Typeface.BOLD) else theme.key.typeface
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.textSize = sp(14f)
+                textPaint.color = if (active) activeColor else mutedColor
+                canvas.drawText(label, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
             }
-            textPaint.color = tabTextColor
-            canvas.drawText(label, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint) - dp(0.5f), textPaint)
+            if (tabsViewport != null) {
+                canvas.restore()
+            }
         }
         textPaint.typeface = theme.key.typeface
 
-        // Draw compact left Back & right Search icon buttons.
         for ((index, keyRect) in tabActions) {
             val rect = keyRect.rect
             val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-            val btnRect = RectF(rect.left + dp(2f), rect.top + dp(3f), rect.right - dp(2f), rect.bottom - dp(3f))
-            val btnBgRgba = when {
-                pressed -> toolbarPrsBgRaw.copy(alpha = max(toolbarPrsBgRaw.alpha, 210))
-                toolbarBtnBgRaw.alpha >= 80 -> toolbarBtnBgRaw
-                else -> keyBgRgba.copy(alpha = max((keyBgRgba.alpha * 0.45f).roundToInt(), 96).coerceIn(0, 255))
+            if (pressed) {
+                paint.style = Paint.Style.FILL
+                paint.color = toolbarPrsBgRaw.toArgb()
+                canvas.drawRoundRect(rect, dp(9f), dp(9f), paint)
             }
-            paint.style = Paint.Style.FILL
-            paint.color = btnBgRgba.toArgb()
-            canvas.drawRoundRect(btnRect, dp(10f), dp(10f), paint)
-
-            val effectiveBtnBg = KeytaoColorMath.compositeOver(btnBgRgba, effectiveKbBg)
-            val iconColor = KeytaoColorMath.readableForeground(
-                preferred = if (pressed) toolbarSelFgRaw else toolbarFgRaw,
-                over = effectiveBtnBg,
-                fallbacks = listOf(toolbarFgRaw, keyFgRaw),
-                minRatio = 4.5,
-            ).toArgb()
             val command = actionForMode(keyRect.spec)
             if (command.type == KeyCommandTypes.KEYBOARD_MODE && command.value == "back") {
-                drawCompactBackChevron(canvas, btnRect, iconColor)
+                drawCompactBackChevron(canvas, rect, actionIconColor)
             } else {
-                drawCompactSearchIcon(canvas, btnRect, iconColor)
+                drawCompactSearchIcon(canvas, rect, actionIconColor)
             }
         }
     }
@@ -6585,38 +7407,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 listOf(rows.first().take(2) + actions + rows.first().drop(4)) + rows.drop(1)
             } else listOf(actions) + rows
         }
-        if (
-            emojiHistoryLearningAllowed &&
-            keyboardLayer == emojiRecentLayer &&
-            visibleRecentEmojis.isNotEmpty() &&
-            rows.size >= 3
-        ) {
-            val columns = rows.drop(1).dropLast(1).maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 10
-            val recentRows = visibleRecentEmojis.chunked(columns).map { emojis ->
-                List(columns) { index ->
-                    val emoji = emojis.getOrNull(index).orEmpty()
-                    KeySpec(label = emoji, value = emoji, action = KeyCommand.directInput(emoji))
-                }
-            }
-            rows = rows.take(1) + recentRows + rows.drop(1)
-        }
         if (keyboardLayer != "letters") {
             return rows
         }
         if (config.numberRowEnabled && config.supportsNumberRow(isEnglishMode) && rows.isNotEmpty()) {
             rows = listOf(persistentNumberRow()) + rows
         }
-        val query = emojiSearchQuery ?: return rows
-        val emptyLabel = if (query.isBlank()) {
-            "输入关键词"
-        } else if (inlineSearchMode == InlineSearchMode.SYMBOL) {
-            "无匹配符号"
-        } else {
-            "无匹配表情"
-        }
-        val results = emojiSearchResults.map { KeySpec(label = it, value = it, action = KeyCommand.panel("emojiSearchResult:$it")) }
-            .ifEmpty { listOf(KeySpec(label = emptyLabel, value = "", action = emojiSearchFieldCommand)) }
-        return listOf(results) + rows
+        return rows
     }
 
     private fun persistentNumberRow(): List<KeySpec> {
@@ -6657,7 +7454,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val availableHeight = (bottom - top).coerceAtLeast(0f)
         val nextRects = mutableListOf<KeyRect>()
         val maximumRowWidth = (width - keyboardOuterInset() * 2f).coerceAtLeast(1f)
-        val categorizedSymbols = usesFullHeightSymbolKeyboard() && rows.size >= 3
+        val categorizedSymbols = usesFullHeightSymbolKeyboard() && KeytaoPageLayout.isTabbedPageRows(rows)
         val referenceUnitWidth = KeytaoRowLayout.referenceUnitWidth(
             rows = rows,
             viewWidth = width.toFloat(),
@@ -6717,74 +7514,225 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return y
         }
 
+        val density = resources.displayMetrics.density
         val resolvedBarInset: Float
+        var pageVerticalMetrics: KeytaoPageVerticalMetrics? = null
+        var pageBodyLayout: KeytaoPageBodyLayout? = null
+        var pageTabsViewport: RectF? = null
+        var pageTabsContentWidth = 0f
+        var pageSegmentTrackRect: RectF? = null
+        var searchStripLayout: KeytaoSearchStripAndRowsLayout? = null
+
         if (categorizedSymbols) {
-            resolvedBarInset = KeytaoRowLayout.barInset(
+            val isEmojiPage = keyboardLayer.isEmojiLayer()
+            val verticalMetrics = KeytaoPageLayout.computeVerticalMetrics(
+                totalHeight = availableHeight,
                 barHeight = dp(config.candidateBarHeightDp),
                 verticalGap = verticalGapFloor,
-                minInset = dp(KeytaoRowLayout.MIN_BAR_INSET_DP),
-                minControlHeight = dp(KeytaoRowLayout.MIN_BAR_CONTROL_HEIGHT_DP),
+                density = density,
             )
-            val targetVisibleRows = min(5, rowCount)
-            val rowHeight = min(
-                ((availableHeight - verticalGapFloor * (targetVisibleRows + 1)) / targetVisibleRows)
-                    .coerceAtLeast(dp(40f)),
-                keyboardMaxKeyHeight(),
-            )
-            val verticalGap = verticalGapFloor
-            val tabRowHeight = min(dp(40f), rowHeight)
-            val headerTabs = rows.first()
-            val bodyRows = rows.drop(1).dropLast(1)
-            val footerRow = rows.takeLast(1)
-            val headerTop = top + verticalGap
-            val footerTop = bottom - verticalGap - rowHeight
-            keyboardScrollViewportTop = headerTop + tabRowHeight + verticalGap
-            keyboardScrollViewportBottom = (footerTop - verticalGap).coerceAtLeast(keyboardScrollViewportTop)
-            keyboardScrollViewportHeight = (keyboardScrollViewportBottom - keyboardScrollViewportTop).coerceAtLeast(0f)
-            keyboardScrollContentHeight = (bodyRows.size * rowHeight + (bodyRows.size - 1).coerceAtLeast(0) * verticalGap)
-                .coerceAtLeast(0f)
-            keyboardScrollY = keyboardScrollY.coerceIn(0f, maxKeyboardScroll())
-
-            // Unified top bar for BOTH Emoji and Symbol pages:
-            // [Compact Back ‹] | [True Tab Strip] | [Compact Search 🔍]
+            pageVerticalMetrics = verticalMetrics
+            resolvedBarInset = verticalMetrics.headerTop
             val outer = keyboardOuterInset()
-            val actionWidth = min(dp(38f), maximumRowWidth * 0.12f)
-            val actionGap = dp(4f)
-            val backRect = RectF(outer, headerTop, outer + actionWidth, headerTop + tabRowHeight)
-            val searchRect = RectF(width - outer - actionWidth, headerTop, width - outer, headerTop + tabRowHeight)
+            val actionSize = verticalMetrics.headerHeight
+            val headerTop = top + verticalMetrics.headerTop
+            val headerBottom = headerTop + verticalMetrics.headerHeight
+            val actionGap = dp(KeytaoPageLayout.HEADER_SIDE_GAP_DP)
+            val backRect = RectF(outer, headerTop, outer + actionSize, headerBottom)
+            val searchRect = RectF(width - outer - actionSize, headerTop, width - outer, headerBottom)
             nextRects.add(
                 KeyRect(
                     spec = KeySpec(label = "返回", value = "", action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "back")),
                     rect = backRect,
                     sticky = true,
                     role = KeyVisualRole.TAB_ACTION,
-                )
+                ),
             )
+
             val tabsLeft = backRect.right + actionGap
             val tabsRight = (searchRect.left - actionGap).coerceAtLeast(tabsLeft + dp(16f))
-            val tabCount = headerTabs.size.coerceAtLeast(1)
-            val tabWidth = (tabsRight - tabsLeft) / tabCount
-            headerTabs.forEachIndexed { tabIndex, tabSpec ->
-                val tabRect = RectF(
-                    tabsLeft + tabWidth * tabIndex,
-                    headerTop,
-                    tabsLeft + tabWidth * (tabIndex + 1),
-                    headerTop + tabRowHeight,
-                )
-                nextRects.add(KeyRect(tabSpec, tabRect, sticky = true, role = KeyVisualRole.TAB_ITEM))
+            val tabsVp = RectF(tabsLeft, headerTop, tabsRight, headerBottom)
+            pageTabsViewport = tabsVp
+
+            val pageTabs = KeytaoPageLayout.extractPageTabs(rows, isEmojiPage = isEmojiPage)
+            val tabGap = dp(KeytaoPageLayout.TAB_GAP_DP)
+            val tabPadX = dp(KeytaoPageLayout.TAB_HORIZONTAL_PADDING_DP)
+            textPaint.typeface = Typeface.create(theme.key.typeface, Typeface.BOLD)
+            textPaint.textSize = sp(14f)
+            val tabWidths = pageTabs.map { tab -> textPaint.measureText(tab.label) + tabPadX * 2f }
+            textPaint.typeface = theme.key.typeface
+            pageTabsContentWidth = tabWidths.sum() + tabGap * (pageTabs.size - 1).coerceAtLeast(0)
+            val maxTabScroll = (pageTabsContentWidth - tabsVp.width()).coerceAtLeast(0f)
+            val clampedTabScroll = currentPageTabScrollX().coerceIn(0f, maxTabScroll)
+            setCurrentPageTabScrollX(clampedTabScroll)
+            var tabX = tabsVp.left - clampedTabScroll
+            pageTabs.forEachIndexed { index, tab ->
+                val w = tabWidths[index]
+                val rect = RectF(tabX, headerTop, tabX + w, headerBottom)
+                nextRects.add(KeyRect(tab.spec, rect, sticky = true, role = KeyVisualRole.TAB_ITEM))
+                tabX = rect.right + tabGap
             }
-            val searchCommand = KeyCommand.panel(if (keyboardLayer.isEmojiLayer()) "emojiSearch" else "symbolSearch")
+
             nextRects.add(
                 KeyRect(
-                    spec = KeySpec(label = "搜索", value = "", action = searchCommand),
+                    spec = KeySpec(label = "搜索", value = "", action = KeyCommand.panel("emojiSearch")),
                     rect = searchRect,
                     sticky = true,
                     role = KeyVisualRole.TAB_ACTION,
-                )
+                ),
             )
 
-            appendRows(bodyRows, 1, keyboardScrollViewportTop - keyboardVisualScrollY(), rowHeight, verticalGap, sticky = false)
-            appendRows(footerRow, rows.lastIndex, footerTop, rowHeight, verticalGap, sticky = true)
+            val entries = KeytaoPageLayout.extractTabEntries(rows)
+            val activeRecents = if (isEmojiPage) visibleRecentEmojis else visibleRecentSymbols
+            val recentSpecs = if (emojiHistoryLearningAllowed && activeRecents.isNotEmpty()) {
+                val entryByText = entries.associateBy { KeytaoPageLayout.entryText(it) }
+                activeRecents.map { text ->
+                    entryByText[text] ?: KeySpec(label = text, value = text, action = KeyCommand.directInput(text))
+                }
+            } else {
+                emptyList()
+            }
+            val bodyLayout = KeytaoPageLayout.layoutBody(
+                bodyLeft = outer,
+                bodyWidth = maximumRowWidth,
+                isEmojiPage = isEmojiPage,
+                isKaomojiLayer = keyboardLayer == "symbols_kaomoji",
+                recents = recentSpecs,
+                entries = entries,
+                density = density,
+            )
+            pageBodyLayout = bodyLayout
+            keyboardScrollViewportTop = top + verticalMetrics.bodyTop
+            keyboardScrollViewportBottom = top + verticalMetrics.bodyBottom
+            keyboardScrollViewportHeight = (keyboardScrollViewportBottom - keyboardScrollViewportTop).coerceAtLeast(0f)
+            keyboardScrollContentHeight = bodyLayout.contentHeight.coerceAtLeast(0f)
+            keyboardScrollY = keyboardScrollY.coerceIn(0f, maxKeyboardScroll())
+            val visualScrollY = keyboardVisualScrollY()
+
+            for (cell in bodyLayout.allCells) {
+                val screenTop = keyboardScrollViewportTop + cell.top - visualScrollY
+                val screenBottom = keyboardScrollViewportTop + cell.bottom - visualScrollY
+                nextRects.add(
+                    KeyRect(
+                        spec = cell.spec,
+                        rect = RectF(cell.left, screenTop, cell.right, screenBottom),
+                        sticky = false,
+                        role = KeyVisualRole.PAGE_CELL,
+                        isWideCell = cell.isWide,
+                    ),
+                )
+            }
+
+            val footerTop = top + verticalMetrics.footerTop
+            val footerBottom = footerTop + verticalMetrics.footerHeight
+            val hasSegment = config.hasEmojiPage() && config.hasSymbolPage()
+            val footerItems = KeytaoPageLayout.layoutFooter(
+                viewWidth = width.toFloat(),
+                outerInset = outer,
+                horizontalGap = horizontalGap,
+                hasPageSegment = hasSegment,
+            )
+            for (item in footerItems) {
+                val rect = RectF(item.left, footerTop, item.right, footerBottom)
+                when (item.id) {
+                    "abc" -> nextRects.add(
+                        KeyRect(
+                            spec = KeySpec(label = "ABC", value = "", weight = item.weight, action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "letters")),
+                            rect = rect,
+                            sticky = true,
+                            role = KeyVisualRole.KEY,
+                        ),
+                    )
+                    "numbers" -> nextRects.add(
+                        KeyRect(
+                            spec = KeySpec(
+                                label = "123",
+                                value = "",
+                                weight = item.weight,
+                                action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers"),
+                                longPress = KeyCommand(KeyCommandTypes.NEXT_INPUT_METHOD),
+                            ),
+                            rect = rect,
+                            sticky = true,
+                            role = KeyVisualRole.KEY,
+                        ),
+                    )
+                    "segment" -> {
+                        pageSegmentTrackRect = rect
+                        val pad = dp(3f)
+                        val innerGap = dp(2f)
+                        val halfW = ((rect.width() - pad * 2f - innerGap) / 2f).coerceAtLeast(1f)
+                        val emojiRect = RectF(rect.left + pad, rect.top + pad, rect.left + pad + halfW, rect.bottom - pad)
+                        val symbolRect = RectF(emojiRect.right + innerGap, rect.top + pad, rect.right - pad, rect.bottom - pad)
+                        nextRects.add(
+                            KeyRect(
+                                spec = KeySpec(label = "表情", value = "", action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "emoji:last")),
+                                rect = emojiRect,
+                                sticky = true,
+                                role = KeyVisualRole.PAGE_SEGMENT_EMOJI,
+                            ),
+                        )
+                        nextRects.add(
+                            KeyRect(
+                                spec = KeySpec(label = "符号", value = "", action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last")),
+                                rect = symbolRect,
+                                sticky = true,
+                                role = KeyVisualRole.PAGE_SEGMENT_SYMBOL,
+                            ),
+                        )
+                    }
+                    "space" -> nextRects.add(
+                        KeyRect(
+                            spec = KeySpec(label = "空格", value = "", weight = item.weight, action = KeyCommand(KeyCommandTypes.SPACE)),
+                            rect = rect,
+                            sticky = true,
+                            role = KeyVisualRole.KEY,
+                        ),
+                    )
+                    "backspace" -> nextRects.add(
+                        KeyRect(
+                            spec = KeySpec(label = "⌫", value = "", weight = item.weight, action = KeyCommand(KeyCommandTypes.BACKSPACE)),
+                            rect = rect,
+                            sticky = true,
+                            role = KeyVisualRole.KEY,
+                        ),
+                    )
+                    "enter" -> nextRects.add(
+                        KeyRect(
+                            spec = KeySpec(
+                                label = "↵",
+                                value = "",
+                                weight = item.weight,
+                                style = "accent",
+                                action = KeyCommand(KeyCommandTypes.ENTER),
+                                alternates = listOf(
+                                    KeyAlternate(label = "↵", action = KeyCommand(KeyCommandTypes.ENTER)),
+                                    KeyAlternate(label = "悬浮", action = KeyCommand(KeyCommandTypes.FLOATING)),
+                                ),
+                            ),
+                            rect = rect,
+                            sticky = true,
+                            role = KeyVisualRole.KEY,
+                        ),
+                    )
+                }
+            }
+        } else if (emojiSearchQuery != null) {
+            val stripMetrics = KeytaoPageLayout.computeSearchStripAndRows(
+                barHeight = dp(config.candidateBarHeightDp),
+                keyboardBottom = bottom,
+                rowCount = rowCount,
+                verticalGap = verticalGapFloor,
+                density = density,
+            )
+            searchStripLayout = stripMetrics
+            resolvedBarInset = stripMetrics.barInset
+            keyboardScrollY = 0f
+            keyboardScrollContentHeight = availableHeight
+            keyboardScrollViewportHeight = availableHeight
+            keyboardScrollViewportTop = top
+            keyboardScrollViewportBottom = bottom
+            appendRows(rows, 0, stripMetrics.letterStartY, stripMetrics.letterRowHeight, stripMetrics.letterRowGap, sticky = false)
         } else {
             val metrics = KeytaoRowLayout.computeRowStack(
                 availableHeight = availableHeight,
@@ -6806,7 +7754,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             appendRows(rows, 0, startY, metrics.rowHeight, metrics.rowGap, sticky = false)
         }
 
-        keyboardLayoutCache = KeyboardLayoutCache(signature, rows, nextRects, categorizedSymbols, resolvedBarInset)
+        keyboardLayoutCache = KeyboardLayoutCache(
+            signature = signature,
+            rows = rows,
+            keys = nextRects,
+            categorizedSymbols = categorizedSymbols,
+            barInset = resolvedBarInset,
+            pageVerticalMetrics = pageVerticalMetrics,
+            pageBodyLayout = pageBodyLayout,
+            pageTabsViewport = pageTabsViewport,
+            pageTabsContentWidth = pageTabsContentWidth,
+            pageSegmentTrackRect = pageSegmentTrackRect,
+            searchStripLayout = searchStripLayout,
+        )
         return nextRects
     }
 
@@ -6822,6 +7782,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(functionPanelActive).append(':')
             append(isEnglishMode).append(':')
             append(emojiSearchQuery != null).append(':')
+            append(unifiedSearchEnglishMode).append(':')
+            append(emojiHistoryLearningAllowed).append(':')
+            append(visibleRecentEmojis.size).append(',').append(visibleRecentSymbols.size).append(':')
+            append(currentPageTabScrollX().roundToInt()).append(':')
             append(resources.displayMetrics.density).append('|')
             append(config.keyboardHeightDp)
             append(':')
@@ -6941,16 +7905,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun toolbarActions(): List<ToolbarAction> {
-        val query = emojiSearchQuery
-        if (query != null) {
-            val preedit = state.preedit.takeIf(String::isNotEmpty)?.let { " [$it]" }.orEmpty()
-            val prefix = if (inlineSearchMode == InlineSearchMode.SYMBOL) "搜索符号：" else "搜索表情："
-            return listOf(
-                ToolbarAction("返回", KeyCommand.panel("emojiSearchCancel")),
-                languageToggleAction(),
-                ToolbarAction("$prefix$query$preedit", emojiSearchFieldCommand),
-            )
-        }
         val base = baseToolbarActions()
         if (keyboardLayer != "symbols" && config.toolbarButtons.isNotEmpty()) {
             return buildCustomToolbarActions(base)
@@ -7223,31 +8177,46 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun usesFullHeightSymbolKeyboard(): Boolean {
-        return keyboardLayer.isSymbolLayer() && !candidatePanelExpanded && !functionPanelActive
+        return keyboardLayer.isSymbolLayer() &&
+            !candidatePanelExpanded &&
+            !functionPanelActive &&
+            emojiSearchQuery == null &&
+            KeytaoPageLayout.isTabbedPageRows(config.rowsForLayer(keyboardLayer, isEnglishMode))
     }
 
-    private fun String.isSymbolLayer(): Boolean {
-        return this == "symbols" || startsWith("symbols_")
-    }
+    private fun String.isSymbolLayer(): Boolean = KeytaoPageLayout.isSymbolFamilyLayer(this)
 
-    private fun String.isEmojiLayer(): Boolean = startsWith("symbols_emoji_")
+    private fun String.isEmojiLayer(): Boolean = KeytaoPageLayout.isEmojiLayer(this)
 
     private fun rememberRecentEmoji(command: KeyCommand) {
-        if (!emojiHistoryLearningAllowed || !keyboardLayer.isEmojiLayer() || !command.isTextInputCommand()) return
-        val emoji = command.value?.takeIf(String::isNotBlank) ?: return
-        storeRecentEmoji(emoji)
+        if (!emojiHistoryLearningAllowed || !command.isTextInputCommand()) return
+        val value = command.value?.takeIf(String::isNotBlank) ?: return
+        when {
+            keyboardLayer.isEmojiLayer() -> storeRecentEmoji(value)
+            keyboardLayer.isSymbolLayer() -> storeRecentSymbol(value)
+        }
     }
 
     private fun storeRecentEmoji(emoji: String) {
-        if (!emojiHistoryLearningAllowed || emoji.isBlank()) return
-        recentEmojis = (listOf(emoji) + recentEmojis.filterNot { it == emoji }).take(maxRecentEmojiCount)
+        val updated = KeytaoRecentEntriesPolicy.record(recentEmojis, emoji, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        if (updated == recentEmojis) return
+        recentEmojis = updated
         emojiPreferences.edit()
             .putString(recentEmojiPreferenceKey, JSONArray(recentEmojis).toString())
             .apply()
     }
 
-    private fun loadRecentEmojis(): List<String> {
-        val stored = emojiPreferences.getString(recentEmojiPreferenceKey, null) ?: return emptyList()
+    private fun storeRecentSymbol(symbol: String) {
+        val updated = KeytaoRecentEntriesPolicy.record(recentSymbols, symbol, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        if (updated == recentSymbols) return
+        recentSymbols = updated
+        emojiPreferences.edit()
+            .putString(recentSymbolPreferenceKey, JSONArray(recentSymbols).toString())
+            .apply()
+    }
+
+    private fun loadRecentEntries(preferenceKey: String): List<String> {
+        val stored = emojiPreferences.getString(preferenceKey, null) ?: return emptyList()
         return runCatching {
             val array = JSONArray(stored)
             buildList {
@@ -7256,6 +8225,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 }
             }.distinct().take(maxRecentEmojiCount)
         }.getOrDefault(emptyList())
+    }
+
+    private fun activateSearchStripItem(item: SearchStripItem) {
+        if (item.isEmoji) {
+            storeRecentEmoji(item.text)
+            visibleRecentEmojis = KeytaoRecentEntriesPolicy.visible(recentEmojis, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        } else {
+            storeRecentSymbol(item.text)
+            visibleRecentSymbols = KeytaoRecentEntriesPolicy.visible(recentSymbols, emojiHistoryLearningAllowed, maxRecentEmojiCount)
+        }
+        performConfiguredSelectionFeedback()
+        listener?.onEmojiSearchResult(item.text)
+        refreshUnifiedSearchResults()
+        rebuildInteractiveRects()
+        invalidate()
     }
 
     private fun usesCategorizedSymbolKeyboard(): Boolean {
@@ -7408,24 +8392,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (command.type == KeyCommandTypes.PANEL &&
             (command.value?.startsWith("emojiSearch") == true || command.value == "symbolSearch")
         ) {
-            when {
-                command.value == "emojiSearch" -> {
-                    inlineSearchMode = InlineSearchMode.EMOJI
-                    listener?.onEmojiSearchRequested(true)
-                }
-                command.value == "symbolSearch" -> {
-                    inlineSearchMode = InlineSearchMode.SYMBOL
-                    listener?.onEmojiSearchRequested(true)
-                }
-                command.value == "emojiSearchCancel" -> listener?.onEmojiSearchRequested(false)
-                command.value.startsWith("emojiSearchResult:") -> {
-                    val result = command.value.removePrefix("emojiSearchResult:")
-                    if (inlineSearchMode == InlineSearchMode.EMOJI) {
-                        storeRecentEmoji(result)
-                    }
-                    listener?.onEmojiSearchResult(result)
-                    updateEmojiSearch(emojiSearchQuery)
-                }
+            when (command.value) {
+                "emojiSearch", "symbolSearch" -> listener?.onEmojiSearchRequested(true)
+                "emojiSearchCancel" -> listener?.onEmojiSearchRequested(false)
             }
             return true
         }
@@ -8216,6 +9185,48 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             candidateTouchActive = true
         }
         when {
+            searchBarPressedPart != null -> {
+                val rect = when (searchBarPressedPart) {
+                    SearchBarPart.BACK -> searchBackRect
+                    SearchBarPart.CLEAR -> searchClearRect
+                    SearchBarPart.LANG -> searchLangRect
+                    null -> null
+                }
+                if (rect == null || !rect.contains(x, y)) {
+                    searchBarPressedPart = null
+                    invalidate()
+                }
+            }
+            searchStripTouchActive -> {
+                val deltaX = x - searchStripDownX
+                if (!searchStripDragging && abs(deltaX) > touchSlop) {
+                    searchStripDragging = true
+                    pressedSearchStripItem = null
+                }
+                if (searchStripDragging) {
+                    val maxScroll = (searchStripContentWidth - searchStripViewport.width()).coerceAtLeast(0f)
+                    searchStripScrollX = (searchStripDownScrollX - deltaX).coerceIn(0f, maxScroll)
+                    rebuildSearchStripItems()
+                    invalidate()
+                } else if (pressedSearchStripItem != null && pressedSearchStripItem?.rect?.contains(x, y) != true) {
+                    pressedSearchStripItem = null
+                    invalidate()
+                }
+            }
+            pageTabTouchActive -> {
+                val deltaX = x - pageTabDownX
+                if (!pageTabDragging && abs(deltaX) > touchSlop) {
+                    pageTabDragging = true
+                    cancelKeyTouch(panelGesturePointerId)
+                }
+                if (pageTabDragging) {
+                    val tabsViewport = keyboardLayoutCache?.pageTabsViewport
+                    val maxScroll = ((keyboardLayoutCache?.pageTabsContentWidth ?: 0f) - (tabsViewport?.width() ?: 0f)).coerceAtLeast(0f)
+                    setCurrentPageTabScrollX((pageTabDownScrollX - deltaX).coerceIn(0f, maxScroll))
+                    invalidateKeyboardLayoutCache()
+                    invalidate()
+                }
+            }
             backspacePreviewDismissPressed -> {
                 backspacePreviewDismissPressed = backspacePreviewDismissRect?.contains(x, y) == true
                 invalidate()
@@ -8354,6 +9365,52 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun finishPanelGesture(x: Float, y: Float): Boolean {
+        searchBarPressedPart?.let { part ->
+            searchBarPressedPart = null
+            val rect = when (part) {
+                SearchBarPart.BACK -> searchBackRect
+                SearchBarPart.CLEAR -> searchClearRect
+                SearchBarPart.LANG -> searchLangRect
+            }
+            if (rect?.contains(x, y) == true) {
+                performConfiguredSelectionFeedback()
+                when (part) {
+                    SearchBarPart.BACK -> listener?.onEmojiSearchRequested(false)
+                    SearchBarPart.CLEAR -> listener?.onUnifiedSearchClearQuery()
+                    SearchBarPart.LANG -> listener?.onUnifiedSearchToggleLanguage()
+                }
+            } else {
+                invalidate()
+            }
+            return true
+        }
+        if (searchStripTouchActive) {
+            val wasDragging = searchStripDragging
+            val pressed = pressedSearchStripItem
+            searchStripTouchActive = false
+            searchStripDragging = false
+            pressedSearchStripItem = null
+            if (!wasDragging) {
+                val target = pressed?.takeIf { it.rect.contains(x, y) } ?: findSearchStripItem(x, y)
+                if (target != null) {
+                    activateSearchStripItem(target)
+                } else {
+                    invalidate()
+                }
+            } else {
+                invalidate()
+            }
+            return true
+        }
+        if (pageTabTouchActive) {
+            val wasDragging = pageTabDragging
+            pageTabTouchActive = false
+            pageTabDragging = false
+            if (wasDragging) {
+                cancelKeyTouch(panelGesturePointerId)
+                return true
+            }
+        }
         if (backspacePreviewDismissPressed || backspacePreviewDismissRect?.contains(downX, downY) == true) {
             val activate = backspacePreviewDismissPressed && backspacePreviewDismissRect?.contains(x, y) == true
             backspacePreviewDismissPressed = false
@@ -9058,20 +10115,57 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun findKey(x: Float, y: Float): KeyRect? = findKeyIndex(x, y)?.let { keyHitLayout.items.getOrNull(it) }
 
+    private fun findSearchStripItem(x: Float, y: Float): SearchStripItem? {
+        if (searchStripItems.isEmpty() || !searchStripViewport.contains(x, y)) return null
+        searchStripItems.firstOrNull { it.rect.contains(x, y) }?.let { return it }
+        return searchStripItems.minByOrNull { item ->
+            val dx = when {
+                x < item.rect.left -> item.rect.left - x
+                x > item.rect.right -> x - item.rect.right
+                else -> 0f
+            }
+            dx * dx
+        }
+    }
+
     private fun findKeyIndex(x: Float, y: Float): Int? {
+        val categorized = usesCategorizedSymbolKeyboard()
+        val tabsViewport = keyboardLayoutCache?.pageTabsViewport
         val exact = keyHitLayout.firstIndexOrNull { key ->
-            val insideVisibleScrollArea = key.sticky ||
-                !usesCategorizedSymbolKeyboard() ||
-                (y >= keyboardScrollViewportTop && y < keyboardScrollViewportBottom)
-            insideVisibleScrollArea && key.rect.contains(x, y)
+            if (categorized) {
+                when (key.role) {
+                    KeyVisualRole.TAB_ITEM -> tabsViewport?.contains(x, y) == true && key.rect.contains(x, y)
+                    KeyVisualRole.PAGE_CELL -> y >= keyboardScrollViewportTop && y < keyboardScrollViewportBottom && key.rect.contains(x, y)
+                    else -> key.rect.contains(x, y)
+                }
+            } else {
+                key.rect.contains(x, y)
+            }
         }
         if (exact != null) return exact
-        if (usesCategorizedSymbolKeyboard() || y < keyboardTop() || y >= keyboardBottom()) return null
+        if (y < keyboardTop() || y >= keyboardBottom()) return null
         val items = keyHitLayout.items
+        val metrics = keyboardLayoutCache?.pageVerticalMetrics
         var bestIndex = -1
         var bestDistanceSq = Float.POSITIVE_INFINITY
         for (index in items.indices) {
-            val rect = items[index].rect
+            val key = items[index]
+            if (categorized && metrics != null) {
+                val top = keyboardTop()
+                val headerBottom = top + metrics.headerTop + metrics.headerHeight
+                val footerTop = top + metrics.footerTop
+                val matchesZone = when {
+                    y < keyboardScrollViewportTop -> key.role == KeyVisualRole.TAB_ACTION ||
+                        (key.role == KeyVisualRole.TAB_ITEM && tabsViewport != null &&
+                            key.rect.right > tabsViewport.left && key.rect.left < tabsViewport.right)
+                    y < keyboardScrollViewportBottom -> key.role == KeyVisualRole.PAGE_CELL &&
+                        key.rect.bottom > keyboardScrollViewportTop && key.rect.top < keyboardScrollViewportBottom
+                    y >= footerTop - keyboardVerticalGap() -> key.sticky && key.role != KeyVisualRole.TAB_ACTION && key.role != KeyVisualRole.TAB_ITEM
+                    else -> y <= headerBottom
+                }
+                if (!matchesZone) continue
+            }
+            val rect = key.rect
             val dx = when {
                 x < rect.left -> rect.left - x
                 x > rect.right -> x - rect.right
@@ -9471,6 +10565,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private val backgroundImageExecutor = Executors.newSingleThreadExecutor()
         private const val FEEDBACK_SYSTEM_CACHE_TTL_MS = 3_000L
         @Volatile private var cachedEmojiKeywordIndex: Map<String, List<String>>? = null
+        @Volatile private var cachedEmojiSearchEntries: List<KeytaoSearchIndexEntry>? = null
+        @Volatile private var cachedSymbolKeywordMap: Map<String, List<String>>? = null
+        private val keywordExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "keytao-keywords").apply { isDaemon = true }
+        }
         private const val fontSizeSp = 20f
         private const val labelSizeSp = 15f
         private const val commentSizeSp = 16f
@@ -9508,7 +10607,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private const val backspacePreviewDurationMs = 2_000L
         private const val emojiPreferencesName = "keytao_ime_emoji"
         private const val recentEmojiPreferenceKey = "recent_emoji"
-        private const val emojiRecentLayer = "symbols_emoji_face"
+        private const val recentSymbolPreferenceKey = "recent_symbols"
         private const val maxRecentEmojiCount = 32
         private val accentPresets = listOf("#3B73D9", "#0F9F8F", "#D87A32", "#8B5CF6")
         /** Sentinel occupying the last 主题色 swatch: opens the custom colour picker instead of applying a colour. */
@@ -9521,12 +10620,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private const val accessibilityVoiceCloseNodeId = 2
         private const val accessibilityPreviousPageNodeId = 3
         private const val accessibilityNextPageNodeId = 4
+        private const val accessibilitySearchBackNodeId = 5
+        private const val accessibilitySearchFieldNodeId = 6
+        private const val accessibilitySearchClearNodeId = 7
+        private const val accessibilitySearchLangNodeId = 8
         private const val accessibilityCandidateMenuBase = 10
         private const val accessibilityToolbarNodeBase = 1_000
         private const val accessibilityCandidateNodeBase = 2_000
         private const val accessibilityExpandedNodeBase = 3_000
         private const val accessibilityClipboardDeleteNodeBase = 4_000
         private const val accessibilityKeyNodeBase = 5_000
+        private const val accessibilitySearchResultNodeBase = 9_000
         private const val accessibilityStackNodeBase = 100_000
         private val whitespaceRegex = Regex("\\s+")
         private val repeatableEditVerbs = setOf(

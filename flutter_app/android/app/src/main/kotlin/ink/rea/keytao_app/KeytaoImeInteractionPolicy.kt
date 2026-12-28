@@ -738,7 +738,8 @@ internal class KeyboardNavigationState {
     fun resolveLayer(value: String?): String = when (value) {
         "back" -> returnLayer
         "symbols:last" -> lastSymbolCategory
-        "emoji:last" -> lastEmojiCategory
+        "emoji:last" -> KeytaoPageLayout.normalizePageLayer(lastEmojiCategory)
+        KeytaoPageLayout.LEGACY_EMOJI_RECENT_LAYER -> KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER
         else -> value?.takeIf(String::isNotBlank) ?: "letters"
     }
 
@@ -774,6 +775,7 @@ internal class KeyboardNavigationState {
         }
         this.panel = panel
         when {
+            layer == KeytaoPageLayout.LEGACY_EMOJI_RECENT_LAYER -> lastEmojiCategory = KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER
             layer.startsWith("symbols_emoji_") -> lastEmojiCategory = layer
             layer == "symbols" || layer.startsWith("symbols_") -> lastSymbolCategory = layer
         }
@@ -792,7 +794,7 @@ internal class KeyboardNavigationState {
         panel = previous.panel
         returnLayer = previous.returnLayer
         lastSymbolCategory = previous.lastSymbolCategory
-        lastEmojiCategory = previous.lastEmojiCategory
+        lastEmojiCategory = KeytaoPageLayout.normalizePageLayer(previous.lastEmojiCategory)
         shift = previous.shift
     }
 
@@ -926,31 +928,6 @@ internal class ClipboardHistoryState(historyLimit: Int = 50) {
     }
 }
 
-internal fun rankEmojiSearch(
-    index: Map<String, List<String>>,
-    query: String,
-    recents: List<String>,
-    limit: Int = 24,
-): List<String> {
-    val count = limit.coerceAtLeast(0)
-    val needle = query.trim().lowercase(Locale.ROOT)
-    if (needle.isEmpty()) return recents.distinct().take(count)
-    val recentOrder = recents.distinct().withIndex().associate { it.value to it.index }
-    return index.mapNotNull { (emoji, keywords) ->
-        val tier = keywords.minOfOrNull { keyword ->
-            val normalized = keyword.lowercase(Locale.ROOT)
-            when {
-                normalized == needle -> 0
-                normalized.startsWith(needle) -> 1
-                needle in normalized -> 2
-                else -> 3
-            }
-        } ?: 3
-        if (tier < 3) emoji to tier else null
-    }.sortedWith(compareBy<Pair<String, Int>> { it.second }.thenBy { recentOrder[it.first] ?: Int.MAX_VALUE })
-        .take(count).map { it.first }
-}
-
 internal fun selectionRangeAroundCursor(
     before: String,
     after: String,
@@ -1034,129 +1011,4 @@ internal object KeytaoMotion {
         val by = 3.0 * inv * inv * u * Y1 + 3.0 * inv * u * u * Y2 + u * u * u
         return by.toFloat().coerceIn(0f, 1f)
     }
-}
-
-internal val defaultSymbolSearchKeywords: Map<String, List<String>> = mapOf(
-    "【" to listOf("括号", "中括号", "方括号", "左括号", "bracket"),
-    "】" to listOf("括号", "中括号", "方括号", "右括号", "bracket"),
-    "《" to listOf("书名号", "左书名号", "括号", "book"),
-    "》" to listOf("书名号", "右书名号", "括号", "book"),
-    "「" to listOf("引号", "直角引号", "括号", "quote"),
-    "」" to listOf("引号", "直角引号", "括号", "quote"),
-    "（" to listOf("括号", "小括号", "圆括号", "左括号", "paren"),
-    "）" to listOf("括号", "小括号", "圆括号", "右括号", "paren"),
-    "(" to listOf("括号", "小括号", "英文括号", "paren"),
-    ")" to listOf("括号", "小括号", "英文括号", "paren"),
-    "[" to listOf("括号", "中括号", "方括号", "bracket"),
-    "]" to listOf("括号", "中括号", "方括号", "bracket"),
-    "{" to listOf("括号", "大括号", "花括号", "brace"),
-    "}" to listOf("括号", "大括号", "花括号", "brace"),
-    "、" to listOf("顿号", "标点", "中文"),
-    "：" to listOf("冒号", "标点", "colon"),
-    "；" to listOf("分号", "标点", "semicolon"),
-    "？" to listOf("问号", "疑问", "question"),
-    "！" to listOf("感叹号", "叹号", "exclamation"),
-    "…" to listOf("省略号", "点点点", "ellipsis"),
-    "……" to listOf("省略号", "点点点", "ellipsis"),
-    "—" to listOf("破折号", "横线", "dash"),
-    "——" to listOf("破折号", "长横线", "dash"),
-    "·" to listOf("间隔号", "中点", "点", "dot"),
-    "～" to listOf("波浪号", "波浪线", "tilde"),
-    "~" to listOf("波浪号", "波浪线", "tilde"),
-    "+" to listOf("加", "加号", "数学", "plus", "add"),
-    "-" to listOf("减", "减号", "横线", "数学", "minus"),
-    "×" to listOf("乘", "乘号", "叉", "数学", "multiply"),
-    "÷" to listOf("除", "除号", "数学", "divide"),
-    "=" to listOf("等于", "等号", "数学", "equal"),
-    "≠" to listOf("不等于", "数学", "neq"),
-    "≈" to listOf("约等于", "大约", "数学", "approx"),
-    "≤" to listOf("小于等于", "数学", "le"),
-    "≥" to listOf("大于等于", "数学", "ge"),
-    "±" to listOf("正负", "加减", "数学", "pm"),
-    "√" to listOf("根号", "开方", "对勾", "勾", "打勾", "数学", "sqrt", "check"),
-    "∞" to listOf("无穷", "无限", "无穷大", "数学", "infinity"),
-    "π" to listOf("圆周率", "派", "数学", "pi"),
-    "∑" to listOf("求和", "西格玛", "数学", "sum", "sigma"),
-    "∫" to listOf("积分", "数学", "integral"),
-    "°" to listOf("度", "度数", "角度", "温度", "degree"),
-    "℃" to listOf("摄氏度", "温度", "度", "celsius"),
-    "℉" to listOf("华氏度", "温度", "度", "fahrenheit"),
-    "‰" to listOf("千分号", "千分之", "数学", "permille"),
-    "%" to listOf("百分号", "百分比", "percent"),
-    "¥" to listOf("人民币", "元", "货币", "钱", "rmb", "cny", "yen"),
-    "￥" to listOf("人民币", "元", "货币", "钱", "rmb", "cny"),
-    "$" to listOf("美元", "美金", "货币", "钱", "dollar", "usd"),
-    "€" to listOf("欧元", "货币", "钱", "euro", "eur"),
-    "£" to listOf("英镑", "货币", "钱", "pound", "gbp"),
-    "→" to listOf("右箭头", "箭头", "向右", "arrow", "right"),
-    "←" to listOf("左箭头", "箭头", "向左", "arrow", "left"),
-    "↑" to listOf("上箭头", "箭头", "向上", "arrow", "up"),
-    "↓" to listOf("下箭头", "箭头", "向下", "arrow", "down"),
-    "↔" to listOf("双向箭头", "左右箭头", "箭头", "arrow"),
-    "↗" to listOf("右上箭头", "箭头", "arrow"),
-    "↘" to listOf("右下箭头", "箭头", "arrow"),
-    "★" to listOf("星星", "五角星", "实心星", "star"),
-    "☆" to listOf("星星", "五角星", "空心星", "star"),
-    "♥" to listOf("爱心", "心", "红心", "心形", "heart", "love"),
-    "♡" to listOf("爱心", "空心", "心形", "heart"),
-    "✓" to listOf("对勾", "打勾", "勾", "正确", "对", "check", "tick"),
-    "✔" to listOf("对勾", "打勾", "勾", "正确", "对", "check", "tick"),
-    "✕" to listOf("叉", "叉号", "错", "关闭", "cross", "x"),
-    "✖" to listOf("叉", "叉号", "错", "乘", "cross"),
-    "✗" to listOf("叉", "叉号", "错", "cross"),
-    "©" to listOf("版权", "copyright"),
-    "®" to listOf("注册商标", "商标", "registered"),
-    "™" to listOf("商标", "tm", "trademark"),
-    "§" to listOf("章节", "节号", "section"),
-    "※" to listOf("参考", "米号", "注意", "note"),
-    "♪" to listOf("音符", "音乐", "music", "note"),
-    "♫" to listOf("音符", "音乐", "music"),
-    "☀" to listOf("太阳", "晴天", "sun"),
-    "☁" to listOf("云", "多云", "cloud"),
-    "☂" to listOf("雨伞", "下雨", "umbrella"),
-    "❄" to listOf("雪花", "下雪", "snow"),
-    "✿" to listOf("花", "小花", "flower"),
-    "❀" to listOf("花", "小花", "flower"),
-    "①" to listOf("序号", "一", "圆圈", "数字", "1"),
-    "②" to listOf("序号", "二", "圆圈", "数字", "2"),
-    "③" to listOf("序号", "三", "圆圈", "数字", "3"),
-    "④" to listOf("序号", "四", "圆圈", "数字", "4"),
-    "⑤" to listOf("序号", "五", "圆圈", "数字", "5"),
-    "⑥" to listOf("序号", "六", "圆圈", "数字", "6"),
-    "⑦" to listOf("序号", "七", "圆圈", "数字", "7"),
-    "⑧" to listOf("序号", "八", "圆圈", "数字", "8"),
-    "⑨" to listOf("序号", "九", "圆圈", "数字", "9"),
-    "⑩" to listOf("序号", "十", "圆圈", "数字", "10"),
-    "Ⅰ" to listOf("罗马", "序号", "一", "roman", "1"),
-    "Ⅱ" to listOf("罗马", "序号", "二", "roman", "2"),
-    "Ⅲ" to listOf("罗马", "序号", "三", "roman", "3"),
-    "Ⅳ" to listOf("罗马", "序号", "四", "roman", "4"),
-    "Ⅴ" to listOf("罗马", "序号", "五", "roman", "5"),
-)
-
-internal fun rankSymbolSearch(
-    entries: List<Pair<String, List<String>>>,
-    query: String,
-    limit: Int = 12,
-): List<String> {
-    val count = limit.coerceAtLeast(0)
-    if (count == 0 || entries.isEmpty()) return emptyList()
-    val needle = query.trim().lowercase(Locale.ROOT)
-    if (needle.isEmpty()) {
-        return entries.asSequence().map { it.first }.distinct().take(count).toList()
-    }
-    return entries.mapIndexedNotNull { order, (symbol, keywords) ->
-        val normalizedSymbol = symbol.lowercase(Locale.ROOT)
-        val tier = when {
-            normalizedSymbol == needle -> 0
-            keywords.any { it.lowercase(Locale.ROOT) == needle } -> 1
-            normalizedSymbol.startsWith(needle) || keywords.any { it.lowercase(Locale.ROOT).startsWith(needle) } -> 2
-            needle in normalizedSymbol || keywords.any { needle in it.lowercase(Locale.ROOT) } -> 3
-            else -> 4
-        }
-        if (tier < 4) Triple(symbol, tier, order) else null
-    }.sortedWith(compareBy<Triple<String, Int, Int>> { it.second }.thenBy { it.third })
-        .map { it.first }
-        .distinct()
-        .take(count)
 }

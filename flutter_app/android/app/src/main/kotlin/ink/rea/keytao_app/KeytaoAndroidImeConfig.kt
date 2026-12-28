@@ -269,11 +269,29 @@ data class KeytaoAndroidImeConfig(
         return actionIds.filter { clipboardHistoryEnabled || it != "clipboard" }
     }
 
-    fun emojiSearchHeightDp(): Float {
-        val rowCount = rows.size + 1 + if (numberRowEnabled && numberRowMode != "hidden" && rows.isNotEmpty()) 1 else 0
-        val inset = KeytaoRowLayout.barInset(candidateBarHeightDp.toFloat(), verticalGapDp)
-        val start = (verticalGapDp - inset).coerceAtLeast(0f)
-        return maxOf(effectiveKeyboardHeightDp, rowCount * 36f + rowCount * verticalGapDp + start)
+    fun emojiSearchHeightDp(maxContentHeightDp: Float = 420f): Float {
+        val desired = effectiveKeyboardHeightDp + KeytaoPageLayout.SEARCH_STRIP_HEIGHT_DP + verticalGapDp
+        return minOf(desired, maxOf(effectiveKeyboardHeightDp, maxContentHeightDp))
+    }
+
+    fun hasEmojiPage(): Boolean {
+        return customRows.any { (id, layerRows) ->
+            KeytaoPageLayout.isEmojiLayer(id) && layerRows.isNotEmpty()
+        }
+    }
+
+    fun hasSymbolPage(): Boolean {
+        return symbolRows.isNotEmpty() || customRows.any { (id, layerRows) ->
+            KeytaoPageLayout.isSymbolFamilyLayer(id) && !KeytaoPageLayout.isEmojiLayer(id) && layerRows.isNotEmpty()
+        }
+    }
+
+    fun firstEmojiLayer(): String {
+        if (hasLayer(KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER)) {
+            return KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER
+        }
+        return customRows.keys.firstOrNull { KeytaoPageLayout.isEmojiLayer(it) }
+            ?: KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER
     }
 
     fun rowsForLayer(layer: String, english: Boolean = false): List<List<KeySpec>> {
@@ -292,7 +310,7 @@ data class KeytaoAndroidImeConfig(
     fun normalizedLayer(layer: String?): String {
         val value = when (layer) {
             "symbols:last" -> "symbols"
-            "emoji:last" -> "symbols_emoji_face"
+            "emoji:last", KeytaoPageLayout.LEGACY_EMOJI_RECENT_LAYER -> firstEmojiLayer()
             else -> layer?.takeIf { it.isNotBlank() } ?: "letters"
         }
         return if (hasLayer(value)) value else "letters"

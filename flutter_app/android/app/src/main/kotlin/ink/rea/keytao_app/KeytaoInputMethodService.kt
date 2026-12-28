@@ -194,6 +194,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var hasKnownCursor = false
     private var knownSelectionEnd = -1
     private var emojiSearchQuery: String? = null
+    private val searchLanguageSession = KeytaoSearchLanguageSession()
+    private var searchMutatedEngineMode = false
+    private var searchSavedEngineAsciiMode = false
+    private var searchSavedSchemaId: String? = null
+    private var searchMaxContentHeightDp = 420f
     private var quickAddPopup: KeytaoQuickAddPopup? = null
     private var pendingModifierTap: KeyEvent? = null
     private var inputAvailable = false
@@ -1046,6 +1051,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val safeBottomInset = resolveKeyboardBottomInsetDp(
             systemBottomInsetDp, navigationBottomInsetDp, config.keyboardBottomInsetDp, flushBottom,
         )
+        searchMaxContentHeightDp = when {
+            layoutMode == KeyboardLayoutMode.FLOATING -> presentedConfig.effectiveKeyboardHeightDp
+            compactLandscape -> (screen.screenHeightDp * 0.62f - presentedConfig.candidateBarHeightDp)
+                .coerceAtLeast(presentedConfig.effectiveKeyboardHeightDp)
+            else -> minOf(
+                420f,
+                (screen.screenHeightDp * 0.62f - presentedConfig.candidateBarHeightDp).coerceAtLeast(240f),
+            )
+        }
         keyboardHost?.updatePresentation(
             normalized.copy(mode = layoutMode),
             config.floating.marginDp,
@@ -1055,6 +1069,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             theme,
         )
         keyboardView?.candidateStripOnly = candidateStripOnly
+        keyboardView?.updateSearchMaxContentHeightDp(searchMaxContentHeightDp)
         keyboardView?.updateLayoutPresentation(
             mode = layoutMode,
             oneHandedSide = normalized.oneHandedSide,
@@ -1136,7 +1151,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun normalKeyboardHeightDp(config: KeytaoAndroidImeConfig): Float {
-        val contentHeight = if (emojiSearchQuery != null) config.emojiSearchHeightDp() else config.effectiveKeyboardHeightDp
+        val contentHeight = if (emojiSearchQuery != null) {
+            config.emojiSearchHeightDp(searchMaxContentHeightDp)
+        } else {
+            config.effectiveKeyboardHeightDp
+        }
         return contentHeight + config.candidateBarHeightDp
     }
 
@@ -1235,19 +1254,25 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     KeyEvent.KEYCODE_SPACE -> handleSpace()
                     KeyEvent.KEYCODE_ENTER -> handleEnter()
                     else -> if (!event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed) {
-                        val key = AndroidKeyMapper.fromAndroidKeyEvent(event)
-                        if (key != null && !bypassesComposition() && !engine.shouldBypassKey(key.keyCode, key.modifiers)) {
-                            if (deferDeploymentKey { onKeyDown(keyCode, deferredEvent) }) return true
-                            val result = engine.processKey(key.keyCode, key.modifiers)
-                            inputCounts.record(if (result.accepted) "hw_accepted" else "hw_rejected")
-                            hardwareChordKeys.recordPress(keyCode, key, result.accepted, currentState.chordComposer, currentState.asciiMode)
-                            applyState(result)
-                            if (!result.accepted && !result.hasComposition && event.unicodeChar > 0 &&
-                                Character.isValidCodePoint(event.unicodeChar)) {
+                        if (searchLanguageSession.searchEnglishMode) {
+                            if (event.unicodeChar > 0 && Character.isValidCodePoint(event.unicodeChar)) {
                                 commitDirect(String(Character.toChars(event.unicodeChar)))
                             }
-                        } else if (event.unicodeChar > 0 && Character.isValidCodePoint(event.unicodeChar)) {
-                            commitDirect(String(Character.toChars(event.unicodeChar)))
+                        } else {
+                            val key = AndroidKeyMapper.fromAndroidKeyEvent(event)
+                            if (key != null && !bypassesComposition() && !engine.shouldBypassKey(key.keyCode, key.modifiers)) {
+                                if (deferDeploymentKey { onKeyDown(keyCode, deferredEvent) }) return true
+                                val result = engine.processKey(key.keyCode, key.modifiers)
+                                inputCounts.record(if (result.accepted) "hw_accepted" else "hw_rejected")
+                                hardwareChordKeys.recordPress(keyCode, key, result.accepted, currentState.chordComposer, currentState.asciiMode)
+                                applyState(result)
+                                if (!result.accepted && !result.hasComposition && event.unicodeChar > 0 &&
+                                    Character.isValidCodePoint(event.unicodeChar)) {
+                                    commitDirect(String(Character.toChars(event.unicodeChar)))
+                                }
+                            } else if (event.unicodeChar > 0 && Character.isValidCodePoint(event.unicodeChar)) {
+                                commitDirect(String(Character.toChars(event.unicodeChar)))
+                            }
                         }
                     }
                 }
@@ -1625,17 +1650,70 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             cancelVoiceInput()
             selectionModeActive = false
             doubleSpacePeriodTracker.reset()
+            searchLanguageSession.enter(isEnglishMode())
+            searchMutatedEngineMode = false
+            searchSavedEngineAsciiMode = currentState.asciiMode
+            searchSavedSchemaId = currentState.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId
             emojiSearchQuery = ""
         } else {
+            val restoreEnglish = searchLanguageSession.exit()
             emojiSearchQuery = null
             currentState = if (!editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
                 engine.clearComposition().withoutTransientCommit()
             } else KeytaoImeState.empty(asciiMode = currentState.asciiMode)
             composing = false
+            if (searchMutatedEngineMode) {
+                searchMutatedEngineMode = false
+                if (!editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
+                    if (usesEnglishSchema() && searchSavedSchemaId == englishSchemaId && restoreEnglish) {
+                        applyModeChange("ascii")
+                    } else {
+                        currentState = engine.setAsciiMode(searchSavedEngineAsciiMode).withoutTransientCommit()
+                    }
+                }
+            }
         }
-        keyboardView?.updateEmojiSearch(emojiSearchQuery)
+        keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
         keyboardView?.updateState(currentState)
         baseKeyboardConfig?.let { applyKeyboardPresentation(it, keyboardLayoutState) }
+    }
+
+    override fun onUnifiedSearchClearQuery() {
+        if (emojiSearchQuery == null) return
+        if (currentState.hasComposition && !editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
+            currentState = engine.clearComposition().withoutTransientCommit()
+            composing = false
+        }
+        emojiSearchQuery = ""
+        keyboardView?.updateState(currentState)
+        keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
+    }
+
+    override fun onUnifiedSearchToggleLanguage() {
+        if (emojiSearchQuery == null || !searchLanguageSession.active) return
+        val toggle = searchLanguageSession.toggle(hasComposition = currentState.hasComposition || composing)
+        if (toggle.dropComposition && !editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
+            currentState = engine.clearComposition().withoutTransientCommit()
+            composing = false
+        }
+        if (!toggle.searchEnglishMode && !editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
+            val needSchemaSwitch = usesEnglishSchema() && englishSchemaId != null &&
+                (currentState.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId) == englishSchemaId
+            if (needSchemaSwitch || currentState.asciiMode) {
+                if (!searchMutatedEngineMode) {
+                    searchMutatedEngineMode = true
+                    searchSavedEngineAsciiMode = currentState.asciiMode
+                    searchSavedSchemaId = currentState.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId
+                }
+                if (needSchemaSwitch) {
+                    applyModeChange("chinese")
+                } else {
+                    currentState = engine.setAsciiMode(false).withoutTransientCommit()
+                }
+            }
+        }
+        keyboardView?.updateState(currentState)
+        keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
     }
 
     override fun onEmojiSearchResult(emoji: String) {
@@ -1968,6 +2046,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             quickAddPopup?.appendText(fallbackText)
             return
         }
+        if (emojiSearchQuery != null && searchLanguageSession.searchEnglishMode) {
+            commitDirect(fallbackText)
+            return
+        }
         if (bypassesComposition()) {
             commitDirect(fallbackText)
             return
@@ -1997,6 +2079,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun handleRimeInput(sequence: String, fallbackValue: String?) {
         if (sequence.isEmpty()) return
         val fallbackText = fallbackValue ?: sequence
+        if (emojiSearchQuery != null && searchLanguageSession.searchEnglishMode) {
+            commitDirect(fallbackText)
+            return
+        }
         // Same rule as handleTextInput: ascii_mode is not a bypass reason. Rime's
         // ascii_composer rejects the code in English mode and the driver below
         // falls back to the literal text.
@@ -2178,12 +2264,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         emojiSearchQuery?.let { query ->
-            if (currentState.hasComposition && !bypassesComposition()) {
+            if (!searchLanguageSession.searchEnglishMode && currentState.hasComposition && !bypassesComposition()) {
                 applyState(engine.processKey(AndroidKeyMapper.XK_BACK_SPACE, 0))
             } else {
                 val lastUnit = textUnits(query).lastOrNull().orEmpty()
                 emojiSearchQuery = query.dropLast(lastUnit.length)
-                keyboardView?.updateEmojiSearch(emojiSearchQuery)
+                keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
             }
             return
         }
@@ -2542,8 +2628,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (emojiSearchQuery != null) {
-            if (currentState.hasComposition && !bypassesComposition()) applyState(engine.processKey(AndroidKeyMapper.XK_SPACE, 0))
-            else commitDirect(" ")
+            if (!searchLanguageSession.searchEnglishMode && currentState.hasComposition && !bypassesComposition()) {
+                applyState(engine.processKey(AndroidKeyMapper.XK_SPACE, 0))
+            } else {
+                commitDirect(" ")
+            }
             return
         }
         if (currentState.hasComposition) {
@@ -2590,7 +2679,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (emojiSearchQuery != null) {
-            if (currentState.hasComposition && !bypassesComposition()) applyState(engine.processEnter())
+            if (!searchLanguageSession.searchEnglishMode && currentState.hasComposition && !bypassesComposition()) {
+                applyState(engine.processEnter())
+            }
             return
         }
         val behavior = keyboardView?.currentConfig()?.enterKeyBehavior ?: EnterKeyBehaviors.SYSTEM
@@ -2643,6 +2734,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun handleMode(value: String?, englishMode: String = configuredEnglishMode()) {
+        if (emojiSearchQuery != null) {
+            onUnifiedSearchToggleLanguage()
+            return
+        }
+        applyModeChange(value, englishMode)
+    }
+
+    private fun applyModeChange(value: String?, englishMode: String = configuredEnglishMode()) {
         val currentSchemaId = currentState.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId
         val decision = decideLanguageMode(
             englishMode = englishMode,
@@ -4174,7 +4273,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (editorConnection == null && emojiSearchQuery != null) {
             commitCompositionBeforeDirectInput()
             emojiSearchQuery = emojiSearchQuery.orEmpty() + text
-            keyboardView?.updateEmojiSearch(emojiSearchQuery)
+            keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
             return
         }
         val connection = editorConnection ?: currentInputConnection ?: return
@@ -4261,7 +4360,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 emojiSearchQuery = emojiSearchQuery.orEmpty() + state.committed
                 currentState = state.withoutTransientCommit()
                 keyboardView?.updateState(currentState)
-                keyboardView?.updateEmojiSearch(emojiSearchQuery)
+                keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
                 return
             }
             val connection = currentInputConnection
