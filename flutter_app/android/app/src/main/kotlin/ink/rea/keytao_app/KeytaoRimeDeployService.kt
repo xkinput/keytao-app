@@ -19,7 +19,6 @@ class KeytaoRimeDeployService : Service() {
         val receiver: ResultReceiver,
         val timeoutMs: Long,
         val testRoot: String?,
-        val hasPlan: Boolean,
     )
 
     private val deployments = KeytaoRimeDeploymentQueue<Request>()
@@ -39,9 +38,9 @@ class KeytaoRimeDeployService : Service() {
             receiver,
             intent.getLongExtra(KeytaoRimeDeployContract.keyTimeoutMs, 180_000L).coerceAtLeast(1_000L),
             intent.getStringExtra(KeytaoRimeDeployContract.extraTestRoot),
-            intent.getBooleanExtra(KeytaoRimeDeployContract.extraHasPlan, false),
         )
-        if (deployments.enqueue(request)) {
+        val hasPlan = intent.getBooleanExtra(KeytaoRimeDeployContract.extraHasPlan, false)
+        if (deployments.enqueue(request, hasPlan)) {
             startDeploymentForeground(tag)
             startBatch()
         } else {
@@ -54,15 +53,16 @@ class KeytaoRimeDeployService : Service() {
     private fun startBatch() {
         val requests = deployments.requests
         val timeoutMs = requests.maxOf { it.timeoutMs }
-        val hasPlan = requests.any { it.hasPlan }
-        deadlineMs = SystemClock.elapsedRealtime() + timeoutMs + resultGraceMs
+        val runBudgetMs = timeoutMs + resultGraceMs
+        deadlineMs = SystemClock.elapsedRealtime() + runBudgetMs
         requests.forEach { sendWaiting(it, timeoutMs) }
+        deployments.waiting.forEach { sendWaiting(it, runBudgetMs + it.timeoutMs) }
         try {
             requests.first().testRoot?.let {
                 KeytaoAndroidPaths.setUserRootForTests(this, File(it))
             }
             KeytaoRimeDeployClient.runDeployment(
-                applicationContext, timeoutMs, hasPlan, ::completeBatch,
+                applicationContext, timeoutMs, deployments.hasPlan, ::completeBatch,
             )
         } catch (error: Throwable) {
             completeBatch(KeytaoRimeDeployClient.Result(
@@ -73,22 +73,8 @@ class KeytaoRimeDeployService : Service() {
     }
 
     private fun completeBatch(result: KeytaoRimeDeployClient.Result) {
-        if (!result.success && result.error == busyDeployError) {
-            val completion = deployments.completeBusy()
-            deliverResult(completion.deliver, result)
-            if (deployments.running) {
-                val nextTimeoutMs = deployments.requests.maxOf { it.timeoutMs } + resultGraceMs
-                completion.waiting.forEach { request ->
-                    sendWaiting(request, nextTimeoutMs + request.timeoutMs)
-                }
-                startBatch()
-            } else {
-                stopDeploymentForeground()
-                stopSelfResult(lastStartId)
-            }
-            return
-        }
-        deliverResult(deployments.complete(), result)
+        val busy = !result.success && result.error == busyDeployError
+        deliverResult(deployments.complete(busy, SystemClock.elapsedRealtime()), result)
         if (deployments.running) {
             startBatch()
         } else {
