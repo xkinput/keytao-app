@@ -4,6 +4,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import 'speech_model_widgets.dart';
 
 export 'speech_model_widgets.dart'
@@ -18,7 +19,8 @@ export 'speech_model_widgets.dart'
         senseVoiceEngineId,
         senseVoiceEngineName,
         showSenseVoiceDownloadDialog,
-        showVoiceEngineChooser;
+        showVoiceEngineChooser,
+        speechModelViewFromStatus;
 
 /// How far the voice input is, as shown on this page and in the list of the
 /// settings.
@@ -38,44 +40,30 @@ class VoiceSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => controller.isIos
-      ? const SettingGroup(
-          title: AppStrings.voiceInput,
-          children: [
-            SettingTile(
-              icon: AppIcons.microphone,
-              label: '请点击系统键盘底部的听写按钮使用语音输入',
-              description: 'iOS 第三方输入法暂不支持直接调用系统听写',
-            ),
-          ],
+      ? const SearchMark(
+          targetId: 'voice-section',
+          radius: AppRadius.lg,
+          child: SettingGroup(
+            title: AppStrings.voiceInput,
+            children: [
+              SettingTile(
+                icon: AppIcons.microphone,
+                label: '请点击系统键盘底部的听写按钮使用语音输入',
+                description: 'iOS 第三方输入法暂不支持直接调用系统听写',
+              ),
+            ],
+          ),
         )
       : _android(context);
 
   SpeechModelView _modelView(Map<String, dynamic>? status) {
     final c = controller;
-    final dto = c.speechModel;
-    final installedFallback = status?['senseVoiceInstalled'] == true;
-    final SpeechModelPhase phase;
-    if (c.isDownloadingSpeechModel) {
-      phase = SpeechModelPhase.downloading;
-    } else if (dto != null) {
-      phase = switch (dto.kind) {
-        'downloading' => SpeechModelPhase.downloading,
-        'update' => SpeechModelPhase.update,
-        'ready' => SpeechModelPhase.ready,
-        _ => installedFallback ? SpeechModelPhase.ready : SpeechModelPhase.none,
-      };
-    } else if (installedFallback) {
-      phase = SpeechModelPhase.ready;
-    } else {
-      phase = SpeechModelPhase.none;
-    }
-    return SpeechModelView(
-      phase: phase,
+    return speechModelViewFromStatus(
+      isDownloading: c.isDownloadingSpeechModel,
       doneBytes: c.speechModelDoneBytes,
       totalBytes: c.speechModelTotalBytes,
-      installedSize: dto?.installedSize ?? (phase == SpeechModelPhase.ready ? dto?.size : null),
-      availableSize: dto?.availableSize ?? (phase == SpeechModelPhase.update ? dto?.size : null),
-      version: dto?.version ?? dto?.installedVersion,
+      dto: c.speechModel,
+      installedFallback: status?['senseVoiceInstalled'] == true,
     );
   }
 
@@ -127,7 +115,10 @@ class VoiceSection extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AppSpace.s24,
       children: [
-        PageSection(
+        SearchMark(
+          targetId: 'voice-section',
+          radius: AppRadius.lg,
+          child: PageSection(
           title: AppStrings.voiceInput,
           trailing: [
             StatusDot(state, tone: tone),
@@ -266,6 +257,7 @@ class VoiceSection extends StatelessWidget {
               ],
             ),
           ],
+        ),
         ),
         PageSection(
           title: '离线模型',
