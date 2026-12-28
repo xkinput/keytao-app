@@ -39,11 +39,13 @@ enum KeyTaoIOSKeyboardSizing {
 
     static func barGeometry(
         barHeight: CGFloat,
-        verticalGap: CGFloat
+        verticalGap: CGFloat,
+        keyInsetY: CGFloat = 0
     ) -> KeyTaoIOSBarGeometry {
         let height = max(0, barHeight)
+        let iy = max(0, keyInsetY)
         let maxInset = max(0, (height - 30) / 2)
-        let inset = min(maxInset, max(4, max(0, verticalGap)))
+        let inset = min(maxInset, max(4, max(0, verticalGap) + iy))
         return KeyTaoIOSBarGeometry(
             inset: inset,
             itemTop: inset,
@@ -57,13 +59,15 @@ enum KeyTaoIOSKeyboardSizing {
         verticalGap: CGFloat,
         barHeight: CGFloat,
         minimumRowHeight: CGFloat = minimumPortraitKeyHeight,
-        includeStartOffset: Bool = true
+        includeStartOffset: Bool = true,
+        keyInsetY: CGFloat = 0
     ) -> KeyTaoIOSRowLayout {
         let rows = CGFloat(max(1, rowCount))
         let height = max(0, availableHeight)
         let configuredGap = max(0, verticalGap)
-        let initialBar = barGeometry(barHeight: barHeight, verticalGap: configuredGap)
-        let initialStart = includeStartOffset ? max(0, configuredGap - initialBar.inset) : 0
+        let iy = max(0, keyInsetY)
+        let initialBar = barGeometry(barHeight: barHeight, verticalGap: configuredGap, keyInsetY: iy)
+        let initialStart = includeStartOffset ? max(0, configuredGap + iy - initialBar.inset) : 0
         let initialRowHeight = (height - initialStart - rows * configuredGap) / rows
         if initialRowHeight >= minimumRowHeight {
             return KeyTaoIOSRowLayout(
@@ -75,8 +79,8 @@ enum KeyTaoIOSKeyboardSizing {
         }
         let floorGap = min(configuredGap, 2)
         let fittedGap = min(configuredGap, max(floorGap, (height - rows * minimumRowHeight) / rows))
-        let fittedBar = barGeometry(barHeight: barHeight, verticalGap: fittedGap)
-        let fittedStart = includeStartOffset ? max(0, fittedGap - fittedBar.inset) : 0
+        let fittedBar = barGeometry(barHeight: barHeight, verticalGap: fittedGap, keyInsetY: iy)
+        let fittedStart = includeStartOffset ? max(0, fittedGap + iy - fittedBar.inset) : 0
         let fittedRowHeight = max(0, (height - fittedStart - rows * fittedGap) / rows)
         return KeyTaoIOSRowLayout(
             startOffset: fittedStart,

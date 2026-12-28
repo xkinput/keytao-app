@@ -113,11 +113,13 @@ do {
                 let keyFrames = elems
                     .filter { $0.accessibilityTraits.contains(.keyboardKey) }
                     .map(\.accessibilityFrameInContainerSpace)
+                let iy = min(max(theme.mobile.keyboard.keyInsetY ?? 0, 0), 4)
                 let expected = KeyTaoIOSKeyboardSizing.rowLayout(
                     availableHeight: h,
                     rowCount: rowCount,
                     verticalGap: gap,
-                    barHeight: 50
+                    barHeight: 50,
+                    keyInsetY: iy
                 )
                 let distinctYs = Array(Set(keyFrames.map { ($0.minY * 100).rounded() / 100 })).sorted()
                 expect(distinctYs.count == rowCount, "expected \(rowCount) rows for H=\(h) G=\(gap), got \(distinctYs.count)")
@@ -545,6 +547,39 @@ do {
         .compactMap { $0 as? UIAccessibilityElement }
         .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "英文" }
     expect(modeEnKey?.accessibilityHint == "点按切换到中文", "layout mode key reports 英文 and switch hint in English mode")
+
+    // Review check (b): unlabelled mode key with value "chinese" / "english" shows its own fixed value
+    // regardless of current state; only without a value follows the current state.
+    var fixedModeRows = KeyTaoIOSImeConfig.fallback.rows
+    fixedModeRows[3][0] = KeyTaoKeySpec(
+        label: "",
+        weight: 1.0,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "chinese", fallbackValue: nil)
+    )
+    fixedModeRows[3][1] = KeyTaoKeySpec(
+        label: "",
+        weight: 1.0,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "english", fallbackValue: nil)
+    )
+    var fixedModeCfg = cfg
+    fixedModeCfg.rows = fixedModeRows
+    fixedModeCfg.asciiRows = fixedModeRows
+    let fixedModeKb = KeyTaoIOSKeyboardView(engine: engine, config: fixedModeCfg, theme: theme, state: zhState)
+    fixedModeKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    fixedModeKb.layoutSubviews()
+    for stateInMode in [zhState, enState] {
+        fixedModeKb.update(state: stateInMode)
+        fixedModeKb.layoutSubviews()
+        let elems = (fixedModeKb.accessibilityElements ?? [])
+            .compactMap { $0 as? UIAccessibilityElement }
+            .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+        let zhFixed = elems.first { $0.accessibilityLabel == "中文" }
+        let enFixed = elems.first { $0.accessibilityLabel == "英文" }
+        expect(zhFixed != nil && zhFixed?.accessibilityHint == nil,
+               "fixed chinese mode key keeps 中文 label (no toggle hint) in asciiMode=\(stateInMode.asciiMode)")
+        expect(enFixed != nil && enFixed?.accessibilityHint == nil,
+               "fixed english mode key keeps 英文 label (no toggle hint) in asciiMode=\(stateInMode.asciiMode)")
+    }
 }
 
 // =========================================================================

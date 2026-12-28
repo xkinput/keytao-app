@@ -3739,13 +3739,23 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private var candidateBarContentWidth: CGFloat { max(0, bounds.width - 44) }
 
+    private static func fixedModeIsEnglish(_ value: String?) -> Bool? {
+        switch value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "ascii", "english", "en": return true
+        case "chinese", "zh", "cn": return false
+        default: return nil
+        }
+    }
+
     private func candidateBarItemMetrics() -> KeyTaoIOSBarGeometry {
         let gap = (!candidatePanelExpanded && !keyRectsCategorized)
             ? (activeRowVerticalGap ?? keyboardVerticalGap())
             : keyboardVerticalGap()
+        let iy = (!candidatePanelExpanded && !keyRectsCategorized) ? keyInset.height : 0
         return KeyTaoIOSKeyboardSizing.barGeometry(
             barHeight: config.candidateBarHeightDp,
-            verticalGap: gap
+            verticalGap: gap,
+            keyInsetY: iy
         )
     }
 
@@ -3936,11 +3946,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             } else {
                 element.accessibilityLabel = keyAccessibilityLabel(key.spec)
             }
-            if actionForMode(key.spec).type == KeyTaoCommandType.mode {
-                let modeValue = actionForMode(key.spec).value
-                if modeValue == nil || modeValue == "toggle" {
-                    element.accessibilityHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
-                }
+            if actionForMode(key.spec).type == KeyTaoCommandType.mode,
+               Self.fixedModeIsEnglish(actionForMode(key.spec).value) == nil {
+                element.accessibilityHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
             }
             element.activation = { [weak self] in
                 guard let self, !self.isUnsupportedEditKey(key.spec) else {
@@ -6758,11 +6766,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         case KeyTaoCommandType.mode where key.icon != "label"
             && (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-            switch actionForMode(key).value {
-            case "chinese": symbol = "\u{f8c5}"
-            case "ascii": symbol = "\u{f1e1}"
-            default: symbol = isEnglishMode ? "\u{f1e1}" : "\u{f8c5}"
-            }
+            let english = Self.fixedModeIsEnglish(actionForMode(key).value) ?? isEnglishMode
+            symbol = english ? "\u{f1e1}" : "\u{f8c5}"
         case KeyTaoCommandType.shift where key.icon != "label" || ["⇧", "⇪"].contains(label):
             let filled = key.icon == "filled" || isShiftKeyHighlighted
             if shiftState == .locked {
@@ -7959,7 +7964,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 verticalGap: verticalGapFloor,
                 barHeight: config.candidateBarHeightDp,
                 minimumRowHeight: minimumRowHeight,
-                includeStartOffset: !isEmojiSearching
+                includeStartOffset: !isEmojiSearching,
+                keyInsetY: keyInset.height
             )
             activeRowVerticalGap = layout.verticalGap
             let rowHeight = layout.rowHeight
@@ -9380,16 +9386,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             let a11yHint: String?
             var icon = parseToolbarIcon(spec.icon)
             if customAction.type == KeyTaoCommandType.mode {
-                switch customAction.value {
-                case "chinese":
-                    a11yLabel = "中文"
+                if let fixedEnglish = Self.fixedModeIsEnglish(customAction.value) {
+                    a11yLabel = fixedEnglish ? "英文" : "中文"
                     a11yHint = nil
-                    if icon == nil, spec.label.isEmpty { icon = .languageChinese }
-                case "ascii":
-                    a11yLabel = "英文"
-                    a11yHint = nil
-                    if icon == nil, spec.label.isEmpty { icon = .languageLatin }
-                default:
+                    if icon == nil, spec.label.isEmpty {
+                        icon = fixedEnglish ? .languageLatin : .languageChinese
+                    }
+                } else {
                     a11yLabel = isEnglishMode ? "英文" : "中文"
                     a11yHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
                     if icon == nil, spec.label.isEmpty {
@@ -9436,11 +9439,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             let target = config.normalizedLayer(navigation.resolve(command.value).id)
             return target == layerMode
         case KeyTaoCommandType.mode:
-            switch command.value {
-            case "chinese": return !isEnglishMode
-            case "ascii": return isEnglishMode
-            default: return false
-            }
+            return Self.fixedModeIsEnglish(command.value).map { $0 == isEnglishMode } ?? false
         case KeyTaoCommandType.floating:
             return layoutPresentation.isEnabled
         default:
@@ -9519,11 +9518,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             default: return command.value ?? "键盘"
             }
         case KeyTaoCommandType.mode:
-            switch command.value {
-            case "chinese": return "中"
-            case "ascii": return "英"
-            default: return isEnglishMode ? "英" : "中"
-            }
+            let english = Self.fixedModeIsEnglish(command.value) ?? isEnglishMode
+            return english ? "英" : "中"
         case KeyTaoCommandType.floating:
             return layoutPresentation.displayedMode == .split ? "分栏" : "单手"
         case KeyTaoCommandType.dismissKeyboard:
@@ -11344,7 +11340,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             let own = (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !own.isEmpty { return own }
-            return isEnglishMode ? theme.modeHint.englishText : theme.modeHint.chineseText
+            let english = Self.fixedModeIsEnglish(actionForMode(key).value) ?? isEnglishMode
+            return english ? theme.modeHint.englishText : theme.modeHint.chineseText
         }
         if key.action?.type == KeyTaoCommandType.keyboardMode,
            key.action?.value == "letters",
@@ -11370,11 +11367,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             return "上档"
         case KeyTaoCommandType.space: return "空格"
         case KeyTaoCommandType.mode:
-            switch actionForMode(key).value {
-            case "chinese": return "中文"
-            case "ascii": return "英文"
-            default: return isEnglishMode ? "英文" : "中文"
-            }
+            let english = Self.fixedModeIsEnglish(actionForMode(key).value) ?? isEnglishMode
+            return english ? "英文" : "中文"
         default: return displayLabel(key)
         }
     }

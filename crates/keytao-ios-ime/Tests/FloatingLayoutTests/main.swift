@@ -258,6 +258,38 @@ let zeroGap4 = KeyTaoIOSKeyboardSizing.rowLayout(availableHeight: 160, rowCount:
 expectScale(zeroGap4.verticalGap, 0, "configured gap 0 is never inflated to 2")
 expectScale(zeroGap4.rowHeight, 32, "160 with 5 rows and G=0 gives 32pt rows")
 
+// Contract A with vertical key inset iy: visible gap (bar -> row 0) vs (row -> row) differs by at most 1 dp
+// for iOS (2.5) and Android (1.5) themes, G 6 and 20, 4 and 5 rows, heights 160 / 238 / 340.
+for iy in [2.5, 1.5] as [CGFloat] {
+    for g in [6, 20] as [CGFloat] {
+        for rows in [4, 5] {
+            for h in [160, 238, 340] as [CGFloat] {
+                let layout = KeyTaoIOSKeyboardSizing.rowLayout(
+                    availableHeight: h,
+                    rowCount: rows,
+                    verticalGap: g,
+                    barHeight: 50,
+                    keyInsetY: iy
+                )
+                let bar = KeyTaoIOSKeyboardSizing.barGeometry(
+                    barHeight: 50,
+                    verticalGap: layout.verticalGap,
+                    keyInsetY: iy
+                )
+                let visibleBarToFirst = (50 + layout.startOffset + iy) - (bar.itemTop + bar.itemHeight)
+                let visibleRowToRow = layout.verticalGap + 2 * iy
+                let diff = abs(visibleBarToFirst - visibleRowToRow)
+                expect(
+                    diff <= 1.0 + 0.001,
+                    "visible gaps differ by \(diff) > 1 dp for iy=\(iy) G=\(g) rows=\(rows) H=\(h)"
+                )
+                let total = layout.startOffset + CGFloat(rows) * layout.rowHeight + CGFloat(rows) * layout.verticalGap
+                expectScale(total, h, "total fits height for iy=\(iy) G=\(g) rows=\(rows) H=\(h)")
+            }
+        }
+    }
+}
+
 // Contract C: sanitized key gaps and place width.
 expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(nil) == nil, "nil gap stays nil")
 expect(KeyTaoIOSKeyboardSizing.sanitizedKeyGap(0) == nil, "zero gap drops to nil")

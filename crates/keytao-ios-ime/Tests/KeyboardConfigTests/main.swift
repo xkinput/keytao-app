@@ -195,6 +195,28 @@ if let descriptor = descriptors.first {
     expect(CTFontGetGlyphsForCharacters(ctFont, &plainChar, &plainGlyph, 1), false, "keytao_icons.ttf does not map #")
 }
 
+// Contract C review check (a): text or bool in gapLeft / gapRight drops only that value, never the key or whole keyboard.
+do {
+    let json = #"""
+    {
+      "rows": [[
+        {"label": "a", "value": "a", "gapLeft": "wide", "gapRight": true},
+        {"label": "b", "value": "b", "gapLeft": false, "gapRight": "1.5"},
+        {"label": "c", "value": "c", "gapLeft": 0.5, "gapRight": 1.25}
+      ]]
+    }
+    """#
+    let decoded = try JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: Data(json.utf8))
+    expect(decoded.rows.count, 1, "keyboard with text/bool gapLeft/gapRight still decodes")
+    expect(decoded.rows[0].map(\.label), ["a", "b", "c"], "no key is dropped when gapLeft/gapRight has text or bool")
+    expect(decoded.rows[0][0].gapLeft, nil, "text gapLeft is dropped to nil")
+    expect(decoded.rows[0][0].gapRight, nil, "bool true gapRight is dropped to nil")
+    expect(decoded.rows[0][1].gapLeft, nil, "bool false gapLeft is dropped to nil")
+    expect(decoded.rows[0][1].gapRight, nil, "numeric string gapRight is dropped to nil")
+    expect(decoded.rows[0][2].gapLeft, 0.5, "valid numeric gapLeft survives alongside malformed keys")
+    expect(decoded.rows[0][2].gapRight, 1.25, "valid numeric gapRight survives alongside malformed keys")
+}
+
 // Section H: Guard against SF Symbols (`systemName:`) and system-font icon characters across iOS IME sources.
 do {
     let sourcesDir = URL(fileURLWithPath: #filePath)
