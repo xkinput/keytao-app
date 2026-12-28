@@ -605,12 +605,18 @@ void main() {
       api.lastSyncAt = '2026-12-04T08:00:00Z';
       api.cloudUpdateAt = '2026-12-04T09:30:00Z';
       api.profile['settings'] = {
-        'ime_ui': {'theme_id': 'keytao.default'},
+        'ime_ui': {
+          'theme_id': 'keytao.default',
+          'theme_adjustments': <String, dynamic>{},
+        },
       };
       api.cloudProfile = {
         ...api.profile,
         'settings': {
-          'ime_ui': {'theme_id': 'keytao.liquid_glass'},
+          'ime_ui': {
+            'theme_id': 'keytao.liquid_glass',
+            'theme_adjustments': <String, dynamic>{},
+          },
         },
       };
 

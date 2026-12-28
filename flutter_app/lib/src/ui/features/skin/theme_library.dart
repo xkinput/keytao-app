@@ -261,6 +261,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
                 rethrow;
               }
             }
+            await core.clearThemeAdjustments(id: theme.id);
           } else {
             await core.deleteTheme(id: theme.id);
             if (theme.current && _hiddenThemes.isNotEmpty) {

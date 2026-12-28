@@ -1463,6 +1463,7 @@ class AppController extends ChangeNotifier {
   final LinkedHashMap<
     String,
     ({
+      (bool, String?) themeTarget,
       Object? value,
       bool? hideCandidatePanel,
       List<Completer<bool>> waiters,
@@ -5857,10 +5858,12 @@ class AppController extends ChangeNotifier {
     };
   }
 
-  Future<void> _persistSchemeSettings({bool schedule = true}) {
+  Future<void> _persistSchemeSettings({bool schedule = true, bool? markDirty}) {
     if (_applyingCloudProfile || _disposed || _initializeBridge != null) {
       return Future.value();
     }
+    if (markDirty == true) _schemeProfileDirty = true;
+    final effectiveDirty = markDirty ?? (schedule ? null : _schemeProfileDirty);
     final snapshot = _schemeSettingsLoaded ? _schemeSettingsSnapshot() : null;
     final write = (_schemeSettingsWrite ?? Future<void>.value()).then((
       _,
@@ -5872,9 +5875,14 @@ class AppController extends ChangeNotifier {
             return;
           }
         }
+        final base = snapshot ?? _schemeSettingsSnapshot();
+        final payload = <String, dynamic>{
+          ...base,
+          '_sync_dirty': ?effectiveDirty,
+        };
         _readSchemeSyncState(
           await core.setSchemeSyncPreferences(
-            settingsJson: jsonEncode(snapshot ?? _schemeSettingsSnapshot()),
+            settingsJson: jsonEncode(payload),
           ),
         );
         if (schedule) scheduleSchemeProfileSync();
@@ -5943,7 +5951,10 @@ class AppController extends ChangeNotifier {
   bool _isKnownThemeId(String id) =>
       _knownThemeIds.isEmpty || _knownThemeIds.contains(id);
 
-  bool _cloudProfileDiffers(Map cloud, Map local) {
+  (Map<String, dynamic>, Map<String, dynamic>) _normalizedProfilePair(
+    Map cloud,
+    Map local,
+  ) {
     final cloudCopy = jsonDecode(jsonEncode(cloud)) as Map<String, dynamic>;
     final localCopy = jsonDecode(jsonEncode(local)) as Map<String, dynamic>;
 
@@ -5987,6 +5998,37 @@ class AppController extends ChangeNotifier {
 
     normalizeSettings(cloudCopy, localCopy);
     normalizeSettings(localCopy, cloudCopy);
+    return (cloudCopy, localCopy);
+  }
+
+  /// Exact profile equality (including look: `theme_id` and `theme_adjustments`),
+  /// without ignoring old writers, unknown themes, or unchosen cloud profiles.
+  bool _cloudProfileRawDiffers(Map cloud, Map local) {
+    final (cloudCopy, localCopy) = _normalizedProfilePair(cloud, local);
+    final cloudSettings = cloudCopy['settings'];
+    final localSettings = localCopy['settings'];
+    if (cloudSettings is Map<String, dynamic> &&
+        localSettings is Map<String, dynamic>) {
+      final cloudUi = cloudSettings['ime_ui'];
+      final localUi = localSettings['ime_ui'];
+      if (cloudUi is Map<String, dynamic> && localUi is Map<String, dynamic>) {
+        if ((cloudUi['theme_id'] as String?)?.isEmpty ?? false) {
+          cloudUi.remove('theme_id');
+        }
+        if ((localUi['theme_id'] as String?)?.isEmpty ?? false) {
+          localUi.remove('theme_id');
+        }
+        if (cloudUi['theme_adjustments'] is Map &&
+            localUi['theme_adjustments'] is! Map) {
+          localUi['theme_adjustments'] = <String, dynamic>{};
+        }
+      }
+    }
+    return _comparableProfile(cloudCopy) != _comparableProfile(localCopy);
+  }
+
+  bool _cloudProfileDiffers(Map cloud, Map local) {
+    final (cloudCopy, localCopy) = _normalizedProfilePair(cloud, local);
 
     final cloudSettings = cloudCopy['settings'];
     final localSettings = localCopy['settings'];
@@ -6003,12 +6045,14 @@ class AppController extends ChangeNotifier {
         final cloudThemeKnown = !hasCloudTheme || _isKnownThemeId(cloudThemeId);
 
         if (!cloudHasAdj) {
-          // Profile written by an older version without theme_adjustments:
-          // receiving keeps local adjustments, and keeps local theme unless a
-          // known theme_id is present.
+          // A profile written by an older version (no `theme_adjustments`) says
+          // nothing about the look: ignore both `theme_id` and record, except
+          // when this device has no chosen theme and cloud names a known theme.
           cloudUi.remove('theme_adjustments');
           localUi.remove('theme_adjustments');
-          if (!hasCloudTheme || !cloudThemeKnown) {
+          final takeThemeOnFreshInstall =
+              !hasLocalTheme && hasCloudTheme && cloudThemeKnown;
+          if (!takeThemeOnFreshInstall) {
             cloudUi.remove('theme_id');
             localUi.remove('theme_id');
           }
@@ -6016,7 +6060,7 @@ class AppController extends ChangeNotifier {
             (!hasCloudTheme && hasLocalTheme)) {
           // Unknown theme_id or unchosen cloud against a chosen local theme:
           // applySyncedTheme is a no-op, so neither theme_id nor adjustments
-          // should trigger repeated prompts or uploads.
+          // should trigger prompts or uploads unless local is dirty.
           cloudUi.remove('theme_id');
           localUi.remove('theme_id');
           cloudUi.remove('theme_adjustments');
@@ -6072,20 +6116,37 @@ class AppController extends ChangeNotifier {
     _checkingSchemeSyncAccount = account;
     _schemeSyncDebounce?.cancel();
     final knownSyncAt = lastSchemeSyncAt;
+    final wasDirty = _schemeProfileDirty;
     try {
       if (followAccountSync) {
         final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
         final profile = envelope['profile'];
         final cloudUpdateAt = envelope['updateAt'] as String?;
         await _refreshKnownThemeIds();
-        await _persistSchemeSettings(schedule: false);
+        await _persistSchemeSettings(schedule: false, markDirty: wasDirty);
         final local = jsonDecode(await core.exportSchemeProfile());
         if (accountUser?.id != account || _disposed) return;
         _readySchemeSyncAccount = account;
         _checkedSchemeSyncAccounts.add(account);
         if (profile is Map && local is Map) {
           final differs = _cloudProfileDiffers(profile, local);
-          if (!differs) {
+          final rawDiffers = _cloudProfileRawDiffers(profile, local);
+          if (!differs && !rawDiffers) {
+            _schemeProfileDirty = false;
+            pendingCloudProfile = null;
+            _pendingCloudProfileUpdateAt = null;
+            if (cloudUpdateAt != null && cloudUpdateAt.isNotEmpty) {
+              lastSchemeSyncAt = cloudUpdateAt;
+              await _persistSyncMeta(ackSyncAt: cloudUpdateAt, dirty: false);
+            }
+          } else if (!differs && wasDirty) {
+            // Dirty and only an ignored look part differs (cloud unchosen,
+            // unknown theme, or old writer): keep dirty and upload.
+            pendingCloudProfile = null;
+            _pendingCloudProfileUpdateAt = null;
+            _schemeProfileDirty = true;
+          } else if (!differs) {
+            // Not dirty and only an ignored look part differs: do nothing.
             _schemeProfileDirty = false;
             pendingCloudProfile = null;
             _pendingCloudProfileUpdateAt = null;
@@ -6310,8 +6371,10 @@ class AppController extends ChangeNotifier {
       final adjustmentsJson = hasAdjustments
           ? jsonEncode(ui['theme_adjustments'])
           : null;
+      final applyOldThemeToUnchosen =
+          !hasAdjustments && !_hasExplicitThemeChoice && hasIncomingTheme;
       var appliedTheme = false;
-      if (hasIncomingTheme || hasAdjustments) {
+      if (hasAdjustments || applyOldThemeToUnchosen) {
         try {
           appliedTheme = await core.applySyncedTheme(
             themeId: hasIncomingTheme ? incomingThemeId : null,
@@ -6393,14 +6456,21 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
-  Future<bool> applyCloudProfile() {
+  Future<bool> applyCloudProfile() async {
     final profile = pendingCloudProfile;
     final cloudUpdateAt = _pendingCloudProfileUpdateAt;
-    if (profile == null || savingTheme) return Future.value(false);
-    return _schemeCloudAction(() async {
-      _applyingCloudProfile = true;
-      _schemeSyncDebounce?.cancel();
-      try {
+    if (profile == null ||
+        savingTheme ||
+        schemeSyncBusy ||
+        _applyingCloudProfile) {
+      return false;
+    }
+    _applyingCloudProfile = true;
+    _schemeSyncDebounce?.cancel();
+    _changed();
+    try {
+      return await _schemeCloudAction(() async {
+        await _drainingThemeAdjustments;
         _schemeSettings = Map<String, dynamic>.from(
           profile['settings'] as Map? ?? const {},
         );
@@ -6428,10 +6498,11 @@ class AppController extends ChangeNotifier {
         }
         _pendingCloudPackageUploads.clear();
         _schemeProfileDirty = false;
-      } finally {
-        _applyingCloudProfile = false;
-      }
-    });
+      });
+    } finally {
+      _applyingCloudProfile = false;
+      _changed();
+    }
   }
 
   Future<bool> refreshCloudPackages() => _schemeCloudAction(() async {
@@ -7845,7 +7916,7 @@ class AppController extends ChangeNotifier {
       }
       if (refresh || libraryChanged) themeLibraryRevision++;
       if (refresh && syncSchemeSettings) {
-        await _persistSchemeSettings();
+        await _persistSchemeSettings(markDirty: true);
       }
       return result;
     } finally {
@@ -8214,20 +8285,32 @@ class AppController extends ChangeNotifier {
         return Future.value(false);
     }
 
+    final targetTheme = _currentAdjustmentTarget;
     final waiter = Completer<bool>();
     final existing = _queuedThemeAdjustments.remove(key);
-    final waiters = [
-      ...?existing?.waiters,
-      waiter,
-    ];
+    final List<Completer<bool>> waiters;
+    bool? effectiveHide = hideCandidatePanel;
+    if (existing != null && existing.themeTarget != targetTheme) {
+      for (final oldWaiter in existing.waiters) {
+        if (!oldWaiter.isCompleted) oldWaiter.complete(false);
+      }
+      waiters = [waiter];
+    } else {
+      effectiveHide ??= existing?.hideCandidatePanel;
+      waiters = [...?existing?.waiters, waiter];
+    }
     _queuedThemeAdjustments[key] = (
+      themeTarget: targetTheme,
       value: normalized,
-      hideCandidatePanel: hideCandidatePanel ?? existing?.hideCandidatePanel,
+      hideCandidatePanel: effectiveHide,
       waiters: waiters,
     );
     _drainingThemeAdjustments ??= _drainThemeAdjustments();
     return waiter.future;
   }
+
+  (bool, String?) get _currentAdjustmentTarget =>
+      (_hasExplicitThemeChoice, activeThemeId);
 
   Future<void> _drainThemeAdjustments() async {
     var anySucceeded = false;
@@ -8237,7 +8320,7 @@ class AppController extends ChangeNotifier {
         final entry = _queuedThemeAdjustments.remove(key)!;
         var ok = false;
         try {
-          if (_disposed) {
+          if (_disposed || entry.themeTarget != _currentAdjustmentTarget) {
             for (final waiter in entry.waiters) {
               if (!waiter.isCompleted) waiter.complete(false);
             }
@@ -8268,7 +8351,7 @@ class AppController extends ChangeNotifier {
           skinRevision++;
           themeLibraryRevision++;
           _changed();
-          await _persistSchemeSettings();
+          await _persistSchemeSettings(markDirty: true);
           anySucceeded = false;
         }
         for (final waiter in entry.waiters) {

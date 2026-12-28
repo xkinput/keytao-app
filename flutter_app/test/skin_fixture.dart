@@ -366,6 +366,11 @@ class SkinCore extends ShotCore {
         );
       case #crateApiCoreGetThemeAdjustments:
         return Future.value(activeAdjustment);
+      case #crateApiCoreClearThemeAdjustments:
+        final id = text(#id);
+        return _call('clearAdjust $id', () {
+          adjustments.remove(id);
+        });
       case #crateApiCoreSetThemeAdjustment:
         final key = text(#key);
         final valueJson = args[#valueJson] as String?;

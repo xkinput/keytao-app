@@ -746,6 +746,500 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Finding 2 (A/B/C) & Finding 3 (1/2): dirty changes are never dropped and old-writer profiles never disturb new devices across 2 and 3 devices and 4 rounds',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-sync-repair1-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      Future<void> changeBeforeDebounce(
+        _NewDevice dev, {
+        String? switchTheme,
+        String? adjKey,
+        Object? adjValue,
+      }) async {
+        final c = await dev._boot();
+        try {
+          if (switchTheme != null) {
+            await c.themeLibraryAction(
+              () async {
+                dev.setLocalTheme(switchTheme);
+              },
+              refresh: true,
+              appliedThemeId: switchTheme,
+            );
+          }
+          if (adjKey != null) {
+            expect(await c.setThemeAdjustment(adjKey, adjValue), isTrue);
+          }
+          // Persisted dirty flag MUST be true immediately, BEFORE the 800 ms debounce fires.
+          expect(
+            dev.api.profileDirty,
+            isTrue,
+            reason: 'persisted dirty flag must be set before 800 ms wait',
+          );
+          // Exit before the 800 ms timer fires (simulate offline/quick quit).
+        } finally {
+          c.dispose();
+          RustLib.dispose();
+        }
+      }
+
+      // ---- Finding 2, Scenarios A, B, C (2 devices and 3 devices, 4 rounds each) ----
+      for (final deviceCount in const [2, 3]) {
+        for (final scenario in const ['A-unchosen', 'B-old-writer', 'C-unknown-theme']) {
+          final cloud = _SharedCloud();
+          final new1 = _NewDevice(
+            name: 'f2-$scenario-$deviceCount-new1',
+            dir: dir,
+            cloud: cloud,
+            initialTheme: scenario == 'B-old-writer' ? 'keytao.macos' : 'keytao.blank',
+          );
+          final new2 = _NewDevice(
+            name: 'f2-$scenario-$deviceCount-new2',
+            dir: dir,
+            cloud: cloud,
+            initialTheme: 'keytao.macos',
+          );
+          final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+
+          if (scenario == 'A-unchosen') {
+            final t1 = cloud.put({
+              'version': 1,
+              'active_scheme': 'keytao',
+              'packages': <dynamic>[],
+              'settings': {
+                'selected_scheme': 'keytao',
+                'desktop_english_switch_key': 'shift',
+                'desktop_switcher_hotkey': 'F4',
+                'ime_ui': {
+                  'color_scheme': 'auto',
+                  'theme_adjustments': <String, dynamic>{},
+                  'embedded_composition': false,
+                  'hide_candidate_panel': false,
+                },
+              },
+            });
+            new1.api.lastSyncAt = t1;
+          } else if (scenario == 'B-old-writer') {
+            final t1 = cloud.put(old._exportLocal());
+            new1.api.lastSyncAt = t1;
+          } else {
+            final t1 = cloud.put({
+              'version': 1,
+              'active_scheme': 'keytao',
+              'packages': <dynamic>[],
+              'settings': {
+                'selected_scheme': 'keytao',
+                'desktop_english_switch_key': 'shift',
+                'desktop_switcher_hotkey': 'F4',
+                'ime_ui': {
+                  'theme_id': 'my.other-device',
+                  'color_scheme': 'auto',
+                  'theme_adjustments': <String, dynamic>{},
+                  'embedded_composition': false,
+                  'hide_candidate_panel': false,
+                },
+              },
+            });
+            new1.api.lastSyncAt = t1;
+          }
+
+          // Local user changes theme/record and exits BEFORE the 800 ms wait.
+          await changeBeforeDebounce(
+            new1,
+            switchTheme: scenario == 'B-old-writer' ? null : 'keytao.peach',
+            adjKey: 'accentColor',
+            adjValue: '#D87A32',
+          );
+          expect(new1.api.uploads, 0);
+
+          // Round 1: New1 restarts -> MUST upload its dirty look once!
+          expect(
+            await new1.start(tester),
+            isFalse,
+            reason: '$scenario ($deviceCount dev): dirty local change uploads without nagging',
+          );
+          expect(new1.api.uploads, 1, reason: '$scenario ($deviceCount dev): New1 uploads once');
+          expect(new1.api.profileDirty, isFalse);
+          final expectedTheme =
+              scenario == 'B-old-writer' ? 'keytao.macos' : 'keytao.peach';
+          expect(
+            (cloud.profile!['settings']['ime_ui'] as Map)['theme_id'],
+            expectedTheme,
+          );
+          expect(
+            ((cloud.profile!['settings']['ime_ui'] as Map)['theme_adjustments']
+                as Map)['accentColor'],
+            '#D87A32',
+          );
+
+          // Peer starts.
+          if (scenario == 'B-old-writer' && deviceCount == 2) {
+            old.start();
+          } else {
+            await new2.start(tester);
+            expect(new2.api.activeTheme, expectedTheme);
+            expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+            if (deviceCount == 3) old.start();
+          }
+
+          // 4 rounds of starting: every new device keeps its look; new devices do 0 extra uploads.
+          for (var round = 0; round < 4; round++) {
+            expect(await new1.start(tester), isFalse);
+            if (!(scenario == 'B-old-writer' && deviceCount == 2)) {
+              expect(await new2.start(tester), isFalse);
+            }
+            if (scenario == 'B-old-writer' || deviceCount == 3) {
+              old.start();
+            }
+          }
+          expect(new1.api.activeTheme, expectedTheme);
+          expect(new1.api.activeAdjustment.accentColor, '#D87A32');
+          expect(new1.api.uploads, 1, reason: '$scenario ($deviceCount dev): New1 <= 1 upload');
+          expect(new2.api.uploads, 0, reason: '$scenario ($deviceCount dev): New2 0 uploads');
+          if (!(scenario == 'B-old-writer' && deviceCount == 2)) {
+            expect(new2.api.activeTheme, expectedTheme);
+            expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+          }
+        }
+      }
+
+      // ---- Finding 3, Scenarios 1 & 2 (2 devices and 3 devices, 4 rounds each) ----
+      for (final deviceCount in const [2, 3]) {
+        // Scenario 3-1: New1 on keytao.blank + #D87A32, Old on shared keytao.macos (+ New2).
+        {
+          final cloud = _SharedCloud();
+          final new1 = _NewDevice(
+            name: 'f3-1-$deviceCount-new1',
+            dir: dir,
+            cloud: cloud,
+            initialTheme: 'keytao.blank',
+          );
+          final new2 = _NewDevice(
+            name: 'f3-1-$deviceCount-new2',
+            dir: dir,
+            cloud: cloud,
+            initialTheme: 'keytao.blank',
+          );
+          final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+
+          await new1.setAdjustment(tester, 'accentColor', '#D87A32');
+          expect(new1.api.uploads, 1);
+          if (deviceCount == 3) {
+            expect(await new2.start(tester), isTrue);
+            expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+          }
+
+          var oldUploads = 0;
+          for (var round = 0; round < 4; round++) {
+            final beforeOld = cloud.uploads;
+            old.start();
+            oldUploads += cloud.uploads - beforeOld;
+            expect(
+              await new1.start(tester),
+              isFalse,
+              reason: 'F3-1 ($deviceCount dev) round $round: New1 must ignore Old upload',
+            );
+            if (deviceCount == 3) {
+              expect(
+                await new2.start(tester),
+                isFalse,
+                reason: 'F3-1 ($deviceCount dev) round $round: New2 must ignore Old upload',
+              );
+            }
+          }
+          expect(new1.api.activeTheme, 'keytao.blank');
+          expect(new1.api.activeAdjustment.accentColor, '#D87A32');
+          expect(new1.api.uploads, 1);
+          expect(new2.api.uploads, 0);
+          expect(oldUploads, 1, reason: 'Old uploads exactly once after accepting T1');
+          if (deviceCount == 3) {
+            expect(new2.api.activeTheme, 'keytao.blank');
+            expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+          }
+
+          // Next own change on New1 returns the look to cloud (1 upload for 1 change).
+          await new1.setAdjustment(tester, 'cornerRadius', 20.0);
+          expect(new1.api.uploads, 2);
+          expect((cloud.profile!['settings']['ime_ui'] as Map)['theme_id'], 'keytao.blank');
+          expect(
+            ((cloud.profile!['settings']['ime_ui'] as Map)['theme_adjustments']
+                as Map)['cornerRadius'],
+            20.0,
+          );
+        }
+
+        // Scenario 3-2: Shared keytao.macos; Old starts twice before New2 starts.
+        {
+          final cloud = _SharedCloud();
+          final new1 = _NewDevice(
+            name: 'f3-2-$deviceCount-new1',
+            dir: dir,
+            cloud: cloud,
+            initialTheme: 'keytao.macos',
+          );
+          final new2 = _NewDevice(
+            name: 'f3-2-$deviceCount-new2',
+            dir: dir,
+            cloud: cloud,
+            initialTheme: 'keytao.macos',
+          );
+          final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+
+          await new1.setAdjustment(tester, 'accentColor', '#D87A32');
+          expect(new1.api.uploads, 1);
+
+          // Old starts twice BEFORE New2 starts: start #1 accepts T1, start #2 uploads T2
+          // (without theme_adjustments).
+          var oldUploads = 0;
+          final beforeOldInitial = cloud.uploads;
+          old.start();
+          old.start();
+          oldUploads += cloud.uploads - beforeOldInitial;
+          expect(oldUploads, 1);
+
+          for (var round = 0; round < 4; round++) {
+            final beforeOld = cloud.uploads;
+            old.start();
+            oldUploads += cloud.uploads - beforeOld;
+            expect(await new1.start(tester), isFalse);
+            if (deviceCount == 3) {
+              expect(await new2.start(tester), isFalse);
+            }
+          }
+          expect(new1.api.activeTheme, 'keytao.macos');
+          expect(new1.api.activeAdjustment.accentColor, '#D87A32');
+          expect(new1.api.uploads, 1);
+          expect(new2.api.uploads, 0);
+          expect(oldUploads, 1);
+
+          // Next change on New1 restores look to cloud and New2 receives it cleanly.
+          await new1.setAdjustment(tester, 'cornerRadius', 12.0);
+          expect(new1.api.uploads, 2);
+          if (deviceCount == 3) {
+            expect(await new2.start(tester), isTrue);
+            expect(new2.api.activeTheme, 'keytao.macos');
+            expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+            expect(new2.api.activeAdjustment.cornerRadius, 12.0);
+            expect(new2.api.uploads, 0);
+          }
+        }
+      }
+
+      // Fresh-install exception: unchosen New device takes known theme_id from Old profile,
+      // while a chosen New device ignores Old's theme_id even when accepting color_scheme.
+      {
+        final cloud = _SharedCloud();
+        final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+        old.changeColorScheme('dark');
+
+        final fresh = _NewDevice(
+          name: 'fresh-install',
+          dir: dir,
+          cloud: cloud,
+          initialTheme: 'keytao.blank',
+        );
+        fresh.api.unchosen = true;
+        fresh.themeFile.writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+        expect(await fresh.start(tester), isTrue);
+        expect(fresh.api.unchosen, isFalse);
+        expect(fresh.api.activeTheme, 'keytao.macos');
+        expect(fresh.api.colorScheme, UiColorSchemeDto.dark);
+        for (var r = 0; r < 4; r++) {
+          expect(await fresh.start(tester), isFalse);
+        }
+        expect(fresh.api.uploads, 0);
+
+        // Chosen device keeps its own theme & record when accepting Old's color_scheme change.
+        final chosen = _NewDevice(
+          name: 'chosen-vs-old',
+          dir: dir,
+          cloud: cloud,
+          initialTheme: 'keytao.blank',
+        );
+        chosen.api.adjustments['keytao.blank'] = const ThemeAdjustmentsDto(
+          accentColor: '#D87A32',
+        );
+        expect(await chosen.start(tester), isTrue);
+        expect(chosen.api.colorScheme, UiColorSchemeDto.dark);
+        expect(chosen.api.activeTheme, 'keytao.blank');
+        expect(chosen.api.activeAdjustment.accentColor, '#D87A32');
+        expect(chosen.api.uploads, 0);
+      }
+    },
+  );
+
+  testWidgets(
+    'Finding 4 & D6: applyCloudProfile and themeLibraryAction wait for draining adjustments and never leak queued entries across themes',
+    (tester) async {
+      // 1. Finding 4: applyCloudProfile awaits _drainingThemeAdjustments, rejects new queues meanwhile,
+      //    and queued entries remember their target theme.
+      final core = _CloudRaceSkinCore()..current = 'keytao.blank';
+      final hold = Completer<void>();
+      core.hold = hold;
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final app = SkinController(BridgePlatform.macOs, core)
+        ..followAccountSync = true;
+      addTearDown(app.dispose);
+      app.pendingCloudProfile = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'auto',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
+
+      final firstWrite = app.setThemeAdjustment('accentColor', '#D87A32');
+      final secondWrite = app.setThemeAdjustment('cornerRadius', 20.0);
+      await tester.pump();
+      expect(core.calls, ['adjust accentColor "#D87A32"']);
+
+      final cloudApply = app.applyCloudProfile();
+      await tester.pump();
+      // Nothing new can be queued while cloud profile is applying.
+      expect(await app.setThemeAdjustment('fontWeight', 'bold'), isFalse);
+      // syncTheme must NOT have started while firstWrite is still draining!
+      expect(core.calls.any((c) => c.startsWith('syncTheme')), isFalse);
+
+      // Release hold: blank's queued adjustments finish on blank, THEN syncTheme switches to peach.
+      core.hold = null;
+      hold.complete();
+      expect(await firstWrite, isTrue);
+      expect(await secondWrite, isTrue);
+      expect(await cloudApply, isTrue);
+
+      final syncIdx = core.calls.indexWhere((c) => c.startsWith('syncTheme'));
+      final radiusIdx = core.calls.indexWhere(
+        (c) => c.startsWith('adjust cornerRadius'),
+      );
+      expect(radiusIdx, greaterThanOrEqualTo(0));
+      expect(syncIdx, greaterThan(radiusIdx));
+      expect(core.current, 'keytao.peach');
+      expect(core.adjustments['keytao.peach'], isNull);
+      expect(core.adjustments['keytao.blank']?.accentColor, '#D87A32');
+      expect(core.adjustments['keytao.blank']?.cornerRadius, 20.0);
+
+      // 2. Per-entry themeId guard: if activeThemeId changes before queued entry pops, entry is dropped.
+      final hold2 = Completer<void>();
+      core.hold = hold2;
+      final a = app.setThemeAdjustment('accentColor', '#16A34A');
+      final b = app.setThemeAdjustment('cornerRadius', 8.0);
+      await tester.pump();
+      app.activeThemeId = 'keytao.blank'; // active theme changed mid-drain
+      core.hold = null;
+      hold2.complete();
+      expect(await a, isTrue);
+      expect(await b, isFalse, reason: 'stale queued entry for peach must be dropped');
+      expect(core.adjustments['keytao.peach']?.cornerRadius, isNull);
+
+      // 3. D6: themeLibraryAction must await _drainingThemeAdjustments before running action.
+      core.calls.clear();
+      core.adjustments.clear();
+      app.activeThemeId = 'keytao.blank';
+      core.current = 'keytao.blank';
+      final hold3 = Completer<void>();
+      core.hold = hold3;
+      final adj3 = app.setThemeAdjustment('accentColor', '#0F9F8F');
+      await tester.pump();
+      expect(core.calls, ['adjust accentColor "#0F9F8F"']);
+
+      var actionStarted = false;
+      final switchAction = app.themeLibraryAction(
+        () async {
+          actionStarted = true;
+          core.current = 'keytao.peach';
+        },
+        refresh: true,
+        appliedThemeId: 'keytao.peach',
+      );
+      await tester.pump();
+      expect(
+        actionStarted,
+        isFalse,
+        reason: 'themeLibraryAction must wait for _drainingThemeAdjustments before running',
+      );
+      core.hold = null;
+      hold3.complete();
+      expect(await adj3, isTrue);
+      await switchAction;
+      expect(actionStarted, isTrue);
+      expect(core.adjustments['keytao.peach'], isNull);
+    },
+  );
+
+  testWidgets(
+    'hiding a built-in theme clears its adjustment record so restoring starts clean',
+    (tester) async {
+      final tmpRoot = Directory.systemTemp.createTempSync('keytao-hide-adj-');
+      addTearDown(() => tmpRoot.deleteSync(recursive: true));
+      final core = SkinCore()..current = 'keytao.peach';
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final app = SkinController(
+        BridgePlatform.macOs,
+        core,
+        userRoot: tmpRoot.path,
+      )..activePage = AppPage.skin;
+      addTearDown(app.dispose);
+      final baseUi = core.currentUiSettings();
+      app.uiSettings = core.settings = ImeUiSettingsDto(
+        colorScheme: baseUi.colorScheme,
+        effectiveColorScheme: baseUi.effectiveColorScheme,
+        orientation: baseUi.orientation,
+        embeddedComposition: baseUi.embeddedComposition,
+        hideCandidatePanel: baseUi.hideCandidatePanel,
+        showTrayModeIndicator: baseUi.showTrayModeIndicator,
+        effectiveEmbeddedComposition: baseUi.effectiveEmbeddedComposition,
+        accentColor: baseUi.accentColor,
+        accentColorOverride: baseUi.accentColorOverride,
+        fontSize: baseUi.fontSize,
+        cornerRadius: baseUi.cornerRadius,
+        backgroundColor: baseUi.backgroundColor,
+        candidatePanelMaxWidth: baseUi.candidatePanelMaxWidth,
+        themeExists: true,
+        themePath: '${tmpRoot.path}/theme.yaml',
+        message: baseUi.message,
+      );
+      expect(await app.setThemeAdjustment('accentColor', '#D87A32'), isTrue);
+      expect(core.adjustments['keytao.peach']?.accentColor, '#D87A32');
+
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1280, 1000);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          scheme: UiColorSchemeDto.light,
+          home: AppShell(controller: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open the theme menu for 蜜桃 (keytao.peach) and click 移出主题库.
+      await tester.tap(find.bySemanticsLabel('蜜桃 主题操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移出主题库').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(AppButton, '移出主题库'));
+      await tester.pumpAndSettle();
+
+      expect(core.calls, contains('clearAdjust keytao.peach'));
+      expect(core.adjustments['keytao.peach'], isNull);
+      expect(app.hiddenThemePresets(), contains('keytao.peach'));
+    },
+  );
+
   final shotsOut = Platform.environment['ADJUST_SHOTS_DIR'];
   setUpAll(() async {
     if (shotsOut != null && shotsOut.isNotEmpty) {
@@ -937,6 +1431,27 @@ void main() {
           );
         },
       );
+    }
+  }
+}
+
+class _CloudRaceSkinCore extends SkinCore {
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    switch (invocation.memberName) {
+      case #crateApiCoreApplySchemeProfile:
+        return Future.value(
+          jsonEncode({
+            'active_scheme': 'keytao',
+            'settings': <String, dynamic>{},
+          }),
+        );
+      case #crateApiCoreListInstalledPackages:
+        return Future.value(const <InstalledPackageDto>[]);
+      case #crateApiCoreAccountSession:
+        return Future.value(const AccountUserDto(id: 1, name: 'User'));
+      default:
+        return super.noSuchMethod(invocation);
     }
   }
 }
@@ -1200,9 +1715,9 @@ class _AdjustmentSyncApi implements RustLibApi {
   bool profileDirty = false;
   int uploads = 0;
   _SharedCloud? cloud;
-  final Set<String> knownThemes = {'keytao.blank', 'keytao.peach'};
+  final Set<String> knownThemes = {'keytao.blank', 'keytao.peach', 'keytao.macos'};
 
-  static const _retiredBuiltIns = {'keytao.standard', 'keytao.macos'};
+  static const _retiredBuiltIns = {'keytao.standard'};
 
   Map<String, dynamic> _sanitizeNewProfile(Map<String, dynamic> raw) {
     final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
@@ -1267,6 +1782,11 @@ class _AdjustmentSyncApi implements RustLibApi {
     if (method.contains('GetImeUiSettings')) return Future.value(ui);
     if (method.contains('GetThemeAdjustments')) {
       return Future.value(activeAdjustment);
+    }
+    if (method.contains('ClearThemeAdjustments')) {
+      final id = invocation.namedArguments[#id] as String;
+      adjustments.remove(id);
+      return Future<void>.value();
     }
     if (method.contains('GetThemeLibrary')) {
       const p = ThemePreviewColorsDto(
@@ -1364,10 +1884,21 @@ class _AdjustmentSyncApi implements RustLibApi {
         final ack = decoded.remove('_ack_sync_at') as String?;
         final dirty = decoded.remove('_sync_dirty') as bool?;
         if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
-        if (dirty != null) profileDirty = dirty;
-        if (!metaOnly) {
+        if (metaOnly) {
+          if (dirty != null) profileDirty = dirty;
+        } else {
+          final prevSynced = jsonEncode(
+            _sanitizeNewProfile({...profile, 'settings': savedSettings ?? <String, dynamic>{}}),
+          );
           savedSettings = decoded;
-          if (dirty == null) profileDirty = true;
+          final nextSynced = jsonEncode(
+            _sanitizeNewProfile({...profile, 'settings': decoded}),
+          );
+          if (dirty != null) {
+            profileDirty = dirty;
+          } else if (nextSynced != prevSynced) {
+            profileDirty = true;
+          }
         }
       }
       return Future.value(
