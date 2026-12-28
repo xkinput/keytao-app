@@ -41,6 +41,7 @@ export function resolveR2Config(env = process.env) {
 export function inferContentType(filename) {
   const lower = filename.toLowerCase()
   if (lower.endsWith(".json")) return "application/json; charset=utf-8"
+  if (lower.endsWith(".md")) return "text/markdown; charset=utf-8"
   if (lower.endsWith(".zip")) return "application/zip"
   if (lower.endsWith(".dmg")) return "application/x-apple-diskimage"
   if (lower.endsWith(".exe")) return "application/vnd.microsoft.portable-executable"
