@@ -1,14 +1,15 @@
-//! The look of a KeyTao that nobody has themed: glass keys on a tinted ground.
+//! The look of the retired `keytao.standard` default: glass keys on a tinted ground.
 //!
-//! The colors are a function of the accent, the ground and the radius, so those three
-//! controls recolor the gradients too. Everything else in the theme is an ordinary field.
+//! Kept so own copies of the old default continue to follow accent, ground and radius controls
+//! through `follow_controls` and `brings_accent`, and so edited `keytao.standard` installs
+//! migrate faithfully.
 
 use serde_json::{json, Value};
 
 use crate::source::{parse_theme_source_json, ThemeSource, THEME_SOURCE_VERSION};
 use crate::{mobile_theme::relative_luminance, parse_color, EffectiveColorScheme, RgbaColor, UiTheme};
 
-pub const DEFAULT_THEME_ID: &str = "keytao.standard";
+pub(crate) const OLD_DEFAULT_THEME_ID: &str = "keytao.standard";
 pub const DEFAULT_ACCENT: &str = "#3B73D9";
 
 type Rgb = [f64; 3];
@@ -323,7 +324,7 @@ fn source_value(controls: [Controls; 2]) -> Value {
     let [light, dark] = controls;
     json!({
         "version": THEME_SOURCE_VERSION,
-        "meta": {"id": DEFAULT_THEME_ID, "name": "KeyTao 默认", "appearance": "both"},
+        "meta": {"id": OLD_DEFAULT_THEME_ID, "name": "KeyTao 默认", "appearance": "both"},
         "common": {"font": {"weight": "medium"}},
         "pc": {
             "font": {"size": 17, "labelSize": 12, "commentSize": 13, "preeditSize": 13},
@@ -406,6 +407,11 @@ fn recipe_for(source: &Value) -> Value {
 fn is_recipe(source: &Value, recipe: &Value, variant: &str) -> bool {
     let bubble = |value: &Value| value[variant]["mobile"]["keyboard"]["bubble"].clone();
     bubble(source) == bubble(recipe)
+}
+
+pub(crate) fn is_any_recipe(source: &Value) -> bool {
+    let recipe = recipe_for(source);
+    VARIANTS.iter().any(|variant| is_recipe(source, &recipe, variant))
 }
 
 /// Whether the shown accent is the one that this recipe brings. A picked one also stands

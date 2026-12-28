@@ -21,82 +21,43 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The first v2 migration always uses this editable source identity.
 pub const CURRENT_THEME_ID: &str = "my.current";
 const MIGRATED_THEME_NAME: &str = "Current theme";
-pub use crate::default_look::{DEFAULT_ACCENT, DEFAULT_THEME_ID};
-/// The default until 3.0. Whoever chose it or changed it keeps it.
-const LEGACY_DEFAULT_THEME_ID: &str = "keytao.default";
-/// 系统默认: stored as this id, resolved to the preset of the running system.
-pub const SYSTEM_DEFAULT_THEME_ID: &str = "keytao.system";
+pub const BLANK_THEME_ID: &str = "keytao.blank";
+pub const LIQUID_GLASS_THEME_ID: &str = "keytao.liquid-glass";
+pub const DEFAULT_THEME_ID: &str = BLANK_THEME_ID;
+pub use crate::default_look::DEFAULT_ACCENT;
+const OLD_STANDARD_THEME_ID: &str = crate::default_look::OLD_DEFAULT_THEME_ID;
+const OLD_SYSTEM_DEFAULT_THEME_ID: &str = "keytao.system";
+
 const BUILT_IN_THEMES: &[(&str, &str)] = &[
-    // `parse_built_in_theme` fills in the empty ones.
-    (DEFAULT_THEME_ID, ""),
-    (SYSTEM_THEME_ID, r#"{"version":3,"meta":{"id":"keytao.material-you","name":"Material You","appearance":"both"}}"#),
-    (SYSTEM_DEFAULT_THEME_ID, ""),
-    ("keytao.ios", include_str!("../presets/ios.yaml")),
-    ("keytao.macos", include_str!("../presets/macos.yaml")),
-    ("keytao.android", include_str!("../presets/android.yaml")),
-    ("keytao.windows", include_str!("../presets/windows.yaml")),
-    ("keytao.gnome", include_str!("../presets/gnome.yaml")),
-    ("keytao.kde", include_str!("../presets/kde.yaml")),
-    (LEGACY_DEFAULT_THEME_ID, r#"{"version":3,"meta":{"id":"keytao.default","name":"默认（旧版）","appearance":"both"}}"#),
-    ("keytao.windows11", include_str!("../presets/windows11.yaml")),
-    ("keytao.calm", include_str!("../presets/calm.yaml")),
-    ("keytao.minimal", include_str!("../presets/minimal.yaml")),
-    ("keytao.celadon", include_str!("../presets/celadon.yaml")),
-    ("keytao.letterpress", include_str!("../presets/letterpress.yaml")),
-    ("keytao.aurora", include_str!("../presets/aurora.yaml")),
-    ("keytao.paper-ink", include_str!("../presets/paper-ink.yaml")),
-    ("keytao.night-watch", include_str!("../presets/night-watch.yaml")),
-    ("keytao.sea-salt", include_str!("../presets/sea-salt.yaml")),
-    ("keytao.frosted-glass", include_str!("../presets/frosted-glass.yaml")),
-    ("keytao.liquid-glass", include_str!("../presets/liquid-glass.yaml")),
-    ("keytao.cinnabar", include_str!("../presets/cinnabar.yaml")),
-    ("keytao.qinghua", include_str!("../presets/qinghua.yaml")),
-    ("keytao.mojin", include_str!("../presets/mojin.yaml")),
-    ("keytao.sakura-plum", include_str!("../presets/sakura-plum.yaml")),
-    ("keytao.handheld", include_str!("../presets/handheld.yaml")),
-    ("keytao.terminal", include_str!("../presets/terminal.yaml")),
-    ("keytao.high-contrast", include_str!("../presets/high-contrast.yaml")),
-    ("keytao.neon", include_str!("../presets/neon.yaml")),
-    ("keytao.sunset", include_str!("../presets/sunset.yaml")),
-    ("keytao.dunhuang", include_str!("../presets/dunhuang.yaml")),
-    ("keytao.nebula", include_str!("../presets/nebula.yaml")),
-    ("keytao.keycap-latte", include_str!("../presets/keycap-latte.yaml")),
-    ("keytao.candy-pill", include_str!("../presets/candy-pill.yaml")),
-    ("keytao.eink", include_str!("../presets/eink.yaml")),
-    ("keytao.softui", include_str!("../presets/softui.yaml")),
-    ("keytao.art-ink", include_str!("../../../docs/themes/recipes/ink.json")),
-    ("keytao.art-tide", include_str!("../../../docs/themes/recipes/tide.json")),
-    ("keytao.art-dune", include_str!("../../../docs/themes/recipes/dune.json")),
-    ("keytao.art-moss", include_str!("../../../docs/themes/recipes/moss.json")),
-    ("keytao.art-pearl", include_str!("../../../docs/themes/recipes/pearl.json")),
-    ("keytao.art-amethyst", include_str!("../../../docs/themes/recipes/amethyst.json")),
-    ("keytao.art-cyanotype", include_str!("../../../docs/themes/recipes/cyanotype.json")),
+    (BLANK_THEME_ID, include_str!("../presets/blank.json")),
+    ("keytao.peach", include_str!("../presets/peach.json")),
+    ("keytao.phosphor", include_str!("../presets/phosphor.json")),
+    ("keytao.flow", include_str!("../presets/flow.json")),
+    ("keytao.keycap", include_str!("../presets/keycap.json")),
+    ("keytao.ridge", include_str!("../presets/ridge.json")),
+    ("keytao.sky", include_str!("../presets/sky.json")),
+    ("keytao.leaves", include_str!("../presets/leaves.json")),
+    (
+        SYSTEM_THEME_ID,
+        r#"{"version":3,"meta":{"id":"keytao.material-you","name":"Material You","appearance":"both"}}"#,
+    ),
+    (
+        LIQUID_GLASS_THEME_ID,
+        include_str!("../presets/liquid-glass.yaml"),
+    ),
 ];
 
-// These designer built-ins are listed under the DIY tab.
-const DIY_BUILT_IN_IDS: &[&str] = &[
-    "keytao.qinghua",
-    "keytao.mojin",
-    "keytao.sakura-plum",
-    "keytao.handheld",
-    "keytao.terminal",
-    "keytao.high-contrast",
-    "keytao.neon",
-    "keytao.sunset",
-    "keytao.dunhuang",
-    "keytao.nebula",
-    "keytao.keycap-latte",
-    "keytao.candy-pill",
-    "keytao.eink",
-    "keytao.softui",
-];
+const SOLID_BUILT_IN_IDS: &[&str] = &[BLANK_THEME_ID, "keytao.peach", "keytao.phosphor"];
+
+/// Retired built-in theme sources kept solely to migrate existing installs losslessly.
+const RETIRED_THEMES_JSON: &str = include_str!("../presets/retired.json");
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -158,8 +119,55 @@ pub struct ThemeImportPreview {
     pub conflict: bool,
 }
 
-fn built_in_theme() -> ThemeSource {
-    parse_built_in_theme(DEFAULT_THEME_ID, BUILT_IN_THEMES[0].1)
+/// The single rule deciding the default theme for a platform and palette availability.
+pub fn default_theme_id_for(os: &str, has_system_palette: bool) -> &'static str {
+    match os {
+        "android" if has_system_palette => SYSTEM_THEME_ID,
+        "ios" => LIQUID_GLASS_THEME_ID,
+        _ => BLANK_THEME_ID,
+    }
+}
+
+/// The default theme for the current platform at `theme_path`.
+pub fn default_theme_id(theme_path: Option<&Path>) -> &'static str {
+    let has_palette = theme_path.is_some_and(|path| system_source(path).is_some());
+    default_theme_id_for(std::env::consts::OS, has_palette)
+}
+
+fn default_theme_source_for(theme_path: Option<&Path>, os: &str) -> ThemeSource {
+    let palette = theme_path.and_then(system_source);
+    match default_theme_id_for(os, palette.is_some()) {
+        SYSTEM_THEME_ID => palette.expect("system palette checked"),
+        id => parse_built_in_theme(id, built_in_yaml(id).expect("default theme is built in")),
+    }
+}
+
+fn default_theme_source(theme_path: Option<&Path>) -> ThemeSource {
+    default_theme_source_for(theme_path, std::env::consts::OS)
+}
+
+fn retired_sources_map() -> &'static Map<String, Value> {
+    static MAP: OnceLock<Map<String, Value>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let value: Value =
+            serde_json::from_str(RETIRED_THEMES_JSON).expect("retired themes JSON is valid");
+        value
+            .as_object()
+            .cloned()
+            .expect("retired themes JSON is an object")
+    })
+}
+
+fn retired_theme_source(id: &str) -> Option<ThemeSource> {
+    let value = retired_sources_map().get(id)?.clone();
+    parse_source_value(value).ok()
+}
+
+/// Whether `id` is a retired built-in theme id removed in the ten-theme set.
+pub fn is_retired_built_in_theme(id: &str) -> bool {
+    id == OLD_STANDARD_THEME_ID
+        || id == OLD_SYSTEM_DEFAULT_THEME_ID
+        || retired_sources_map().contains_key(id)
 }
 
 /// What a theme draws in both appearances, without the local settings.
@@ -170,16 +178,33 @@ fn look(source: &ThemeSource) -> [Value; 2] {
     })
 }
 
-/// Whether nobody chose a theme yet: there is no theme id, or only the source that the first
-/// start of an earlier version wrote by itself, and it still looks like the default of then.
-/// An own accent, radius, font or color is a choice, and so is picking that default.
+fn has_compiled_manual_edits(base: &Value) -> Result<bool, String> {
+    if ["accentColor", "cornerRadius", "backgroundColor"]
+        .iter()
+        .any(|key| base["ui"].get(*key).is_some())
+    {
+        return Ok(true);
+    }
+    if let Some(hash) = base.get("compiledHash").and_then(Value::as_str) {
+        return Ok(hash != crate::source::compiled_appearance_hash(base)?);
+    }
+    Ok(false)
+}
+
+/// Whether nobody chose a theme yet: there is no theme id (and either an untouched compiled
+/// default or an untouched legacy default), or only the untouched `my.current` source that an
+/// earlier version wrote on first start.
 fn is_unchosen(theme_path: &Path, base: &Value) -> Result<bool, String> {
     if base.as_object().is_some_and(Map::is_empty) {
         return Ok(true);
     }
     let yaml = value_yaml(base)?;
     match base.get("themeId").and_then(Value::as_str) {
-        None => (),
+        None => {
+            if base.get("compiledHash").is_some() {
+                return Ok(!has_compiled_manual_edits(base)?);
+            }
+        }
         Some(CURRENT_THEME_ID) => {
             if let Ok(source) = read_source(theme_path, CURRENT_THEME_ID) {
                 return Ok(looks_untouched(&source) && !compiled_theme_has_manual_edits(&source, &yaml)?);
@@ -188,6 +213,14 @@ fn is_unchosen(theme_path: &Path, base: &Value) -> Result<bool, String> {
         Some(_) => return Ok(false),
     }
     Ok(draws_old_default(|scheme| crate::resolve_compiled_theme_yaml(&yaml, scheme)))
+}
+
+/// Public check for whether `theme_path` is in the unchosen platform-default state.
+pub fn is_theme_unchosen(theme_path: &Path) -> Result<bool, String> {
+    let _lock = lock_store();
+    check_store_path(theme_path, theme_path)?;
+    let base = read_base(theme_path)?;
+    is_unchosen(theme_path, &base)
 }
 
 fn looks_untouched(source: &ThemeSource) -> bool {
@@ -218,7 +251,8 @@ pub(crate) fn unchosen_theme(
         return None;
     }
     let local = crate::resolve_legacy_theme_yaml(&value_yaml(base).ok()?, system_scheme).ui;
-    let mut theme = resolve_theme_source(&built_in_theme(), local.effective_color_scheme);
+    let mut theme =
+        resolve_theme_source(&default_theme_source(theme_path), local.effective_color_scheme);
     if let Some(path) = theme_path {
         theme
             .font
@@ -229,39 +263,7 @@ pub(crate) fn unchosen_theme(
     Some(theme)
 }
 
-fn system_preset_for(os: &str, desktop: &str) -> &'static str {
-    match os {
-        "android" => "keytao.android",
-        "ios" => "keytao.ios",
-        "macos" => "keytao.macos",
-        "windows" => "keytao.windows",
-        // A colon-separated list, for example "ubuntu:GNOME".
-        _ if desktop.split(':').any(|name| name.eq_ignore_ascii_case("kde")) => "keytao.kde",
-        _ => "keytao.gnome",
-    }
-}
-
-/// The preset behind `keytao.system` on this device; every other id is its own.
-fn concrete_id(id: &str) -> &str {
-    if id != SYSTEM_DEFAULT_THEME_ID {
-        return id;
-    }
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    system_preset_for(std::env::consts::OS, &desktop)
-}
-
 fn parse_built_in_theme(id: &str, yaml: &str) -> ThemeSource {
-    if id == DEFAULT_THEME_ID {
-        return crate::default_look::source();
-    }
-    if id == SYSTEM_DEFAULT_THEME_ID {
-        let preset = concrete_id(id);
-        let yaml = built_in_yaml(preset).expect("system preset is built in");
-        let mut value = parse_built_in_theme(preset, yaml).value;
-        value["meta"]["id"] = json!(id);
-        value["meta"]["name"] = json!("系统默认");
-        return parse_source_value(value).expect("built-in theme source is valid");
-    }
     let source = parse_theme_source_yaml(yaml).expect("built-in theme source is valid");
     assert_eq!(source.id(), id);
     source
@@ -466,26 +468,12 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
     }
 }
 
-fn theme_category(source: &ThemeSource, built_in: bool) -> &'static str {
-    if !built_in || DIY_BUILT_IN_IDS.contains(&source.id()) {
-        return "diy";
+fn theme_category(id: &str) -> &'static str {
+    if SOLID_BUILT_IN_IDS.contains(&id) {
+        "solid"
+    } else {
+        "custom"
     }
-    let has_image = [EffectiveColorScheme::Light, EffectiveColorScheme::Dark]
-        .into_iter()
-        .any(|scheme| {
-            let resolved = resolve_theme_source(source, scheme);
-            resolved
-                .panel
-                .background_image
-                .as_deref()
-                .is_some_and(|id| !id.is_empty())
-                || resolved
-                    .mobile
-                    .pointer("/keyboard/backgroundImage")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.is_empty())
-        });
-    if has_image { "image" } else { "solid" }
 }
 
 /// List embedded presets and validated installed source files.
@@ -494,9 +482,9 @@ pub fn list_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, String> {
     check_store_path(theme_path, theme_path)?;
     let base = read_base(theme_path)?;
     let current = if is_unchosen(theme_path, &base)? {
-        DEFAULT_THEME_ID
+        default_theme_id(Some(theme_path))
     } else {
-        base.get("themeId").and_then(Value::as_str).unwrap_or(LEGACY_DEFAULT_THEME_ID)
+        base.get("themeId").and_then(Value::as_str).unwrap_or("")
     };
     installed_sources(theme_path)?
         .into_iter()
@@ -506,7 +494,7 @@ pub fn list_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, String> {
                 id: source.id().into(),
                 name: source.name().into(),
                 built_in,
-                category: theme_category(&source, built_in).into(),
+                category: theme_category(source.id()).into(),
                 current: source.id() == current,
                 light: preview_colors(&source, EffectiveColorScheme::Light),
                 dark: preview_colors(&source, EffectiveColorScheme::Dark),
@@ -529,6 +517,46 @@ pub fn list_switcher_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, Stri
     Ok(themes)
 }
 
+fn compile_unchosen(source: &ThemeSource, base: &Value) -> Result<serde_yaml::Value, String> {
+    let compiled = compile_theme(source, &value_yaml(base)?)?;
+    let mut compiled: serde_yaml::Value =
+        serde_yaml::from_str(&compiled).map_err(|error| error.to_string())?;
+    if let Some(map) = compiled.as_mapping_mut() {
+        map.remove(serde_yaml::Value::String("themeId".into()));
+    }
+    Ok(compiled)
+}
+
+fn write_compiled_unchosen(
+    theme_path: &Path,
+    source: &ThemeSource,
+    base: &Value,
+) -> Result<(), String> {
+    check_store_path(theme_path, theme_path)?;
+    let compiled = compile_unchosen(source, base)?;
+    if let Some(parent) = theme_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    crate::write_theme_yaml_atomic(theme_path, &compiled)
+}
+
+fn write_compiled_unchosen_if_changed(
+    theme_path: &Path,
+    source: &ThemeSource,
+    base: &Value,
+) -> Result<bool, String> {
+    check_store_path(theme_path, theme_path)?;
+    let compiled = compile_unchosen(source, base)?;
+    if serde_yaml::to_value(base).map_err(|error| error.to_string())? == compiled {
+        return Ok(false);
+    }
+    if let Some(parent) = theme_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    crate::write_theme_yaml_atomic(theme_path, &compiled)?;
+    Ok(true)
+}
+
 fn write_compiled(theme_path: &Path, source: &ThemeSource, base: &Value) -> Result<(), String> {
     check_store_path(theme_path, theme_path)?;
     let compiled = compile_theme(source, &value_yaml(base)?)?;
@@ -544,11 +572,7 @@ fn write_compiled(theme_path: &Path, source: &ThemeSource, base: &Value) -> Resu
 pub fn apply_theme(theme_path: &Path, id: &str) -> Result<(), String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
-    let mut source = read_source(theme_path, id)?;
-    // Picking the untouched look of an earlier version is a choice; its own id would not say so.
-    if id == CURRENT_THEME_ID && looks_untouched(&source) {
-        source = read_source(theme_path, LEGACY_DEFAULT_THEME_ID)?;
-    }
+    let source = read_source(theme_path, id)?;
     resolve_manual_theme_edits_unlocked(theme_path)?;
     write_compiled(theme_path, &source, &read_base(theme_path)?)
 }
@@ -594,7 +618,6 @@ fn write_store_file_atomic(path: &Path, content: &str) -> Result<(), String> {
 /// Duplicate into the editable namespace without changing the active theme.
 pub fn duplicate_theme(theme_path: &Path, id: &str) -> Result<String, String> {
     let _lock = lock_store();
-    let id = concrete_id(id);
     let mut source = read_source(theme_path, id)?;
     let base = format!(
         "my.{}",
@@ -665,14 +688,17 @@ pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
         } else {
             backup_manual_theme(theme_path)?;
         }
-        write_compiled(theme_path, &built_in_theme(), &read_base(theme_path)?)?;
+        write_compiled_unchosen(
+            theme_path,
+            &default_theme_source(Some(theme_path)),
+            &read_base(theme_path)?,
+        )?;
     }
     fs::remove_file(path).map_err(|error| error.to_string())
 }
 
 pub fn export_theme(theme_path: &Path, id: &str) -> Result<ThemeExport, String> {
     let _lock = lock_store();
-    let id = concrete_id(id);
     let source = read_source(theme_path, id)?;
     let json = export_theme_source_json(&source)?;
     let share_string = encode_theme_share(&source)?;
@@ -880,22 +906,59 @@ pub(crate) fn drawn_theme_source(
     theme_path: Option<&Path>,
 ) -> Result<Option<ThemeSource>, String> {
     let Some(theme_path) = theme_path else {
-        return Ok(Some(built_in_theme()));
+        return Ok(Some(default_theme_source(None)));
     };
     if is_unchosen(theme_path, &read_base(theme_path)?)? {
-        return Ok(Some(built_in_theme()));
+        return Ok(Some(default_theme_source(Some(theme_path))));
     }
     read_current_theme_source(theme_path)
 }
 
-/// Whether nobody picked the shown accent: the system themes take it from the device, and the
-/// default look brings its own. A synced profile must not carry it to another theme.
+fn brings_built_in_accent(source: &Value, ui: &crate::UiTheme) -> bool {
+    if !source["common"]["accentColor"].is_null() {
+        return false;
+    }
+    let Some(shown) = ui.accent_color else {
+        return false;
+    };
+    let id = source["meta"]["id"].as_str().unwrap_or("");
+    if is_built_in(id) {
+        return true;
+    }
+    let variant = if ui.effective_color_scheme == EffectiveColorScheme::Dark {
+        "dark"
+    } else {
+        "light"
+    };
+    for default_id in [BLANK_THEME_ID, LIQUID_GLASS_THEME_ID] {
+        let slug = default_id.trim_start_matches("keytao.");
+        if id == format!("my.{slug}") || id.starts_with(&format!("my.{slug}-")) {
+            let base = parse_built_in_theme(default_id, built_in_yaml(default_id).unwrap());
+            let own = base.value[variant]["common"]["accentColor"]
+                .as_str()
+                .and_then(crate::parse_color);
+            if own == Some(shown) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether nobody picked the shown accent: the system palette, built-in themes without an
+/// explicit top-level accent override, and copies of a default whose own accent is untouched.
+/// A synced profile must not carry it to another theme.
 pub fn accent_comes_with_theme(theme_path: &Path, ui: &crate::UiTheme) -> bool {
-    let id = read_base(theme_path).map(|base| base["themeId"].clone()).unwrap_or_default();
+    let id = read_base(theme_path)
+        .map(|base| base["themeId"].clone())
+        .unwrap_or_default();
     id == SYSTEM_THEME_ID
-        || id == SYSTEM_DEFAULT_THEME_ID
-        || drawn_theme_source(Some(theme_path))
-            .is_ok_and(|source| source.is_some_and(|source| crate::default_look::brings_accent(&source.value, ui)))
+        || drawn_theme_source(Some(theme_path)).is_ok_and(|source| {
+            source.is_some_and(|source| {
+                brings_built_in_accent(&source.value, ui)
+                    || crate::default_look::brings_accent(&source.value, ui)
+            })
+        })
 }
 
 /// Read the active v3 source without performing a migration or any writes.
@@ -923,7 +986,7 @@ fn editor_snapshot_unlocked(
     let stored_source = read_current_theme_source(theme_path)?;
     let has_stored_source = stored_source.is_some() && !unchosen;
     let mut source = match stored_source {
-        _ if unchosen => built_in_theme(),
+        _ if unchosen => default_theme_source(Some(theme_path)),
         Some(source) => source,
         None => migrate_v2_theme(&yaml, CURRENT_THEME_ID, MIGRATED_THEME_NAME)?,
     };
@@ -974,10 +1037,15 @@ pub fn update_theme_editor(
     value: Option<Value>,
 ) -> Result<String, String> {
     // Validate before any migration, backup, or fork can write to the store.
-    crate::editor::edit_theme_source_field(&built_in_theme(), target, path, value.clone())?;
+    crate::editor::edit_theme_source_field(
+        &default_theme_source(Some(theme_path)),
+        target,
+        path,
+        value.clone(),
+    )?;
     let _lock = lock_store();
     resolve_manual_theme_edits_unlocked(theme_path)?;
-    let source = read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
+    let source = drawn_theme_source(Some(theme_path))?.ok_or("Missing current theme source")?;
     let mut next = crate::editor::edit_theme_source_field(&source, target, path, value)?;
     let changed = canonical_source_json(&source)? != canonical_source_json(&next)?;
     if changed && is_built_in(source.id()) {
@@ -1028,26 +1096,91 @@ pub fn set_theme_editor_color_scheme(
 /// Also move a legacy keyboard block only when `keyboard.yaml` does not exist.
 #[cfg(test)]
 fn migrate_current_theme_once(theme_path: &Path) -> Result<bool, String> {
+    migrate_current_theme_once_for(theme_path, std::env::consts::OS)
+}
+
+#[cfg(test)]
+fn migrate_current_theme_once_for(theme_path: &Path, os: &str) -> Result<bool, String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let (base, _) = read_base_for_update(theme_path)?;
-    migrate_theme_from_base(theme_path, &base)
+    migrate_theme_from_base_for(theme_path, &base, os)
+}
+
+fn migrate_retired_to_own_copy(
+    theme_path: &Path,
+    base: &Value,
+    retired: ThemeSource,
+    old_id: &str,
+) -> Result<bool, String> {
+    let old_name = retired.name().to_owned();
+    let slug = old_id.trim_start_matches("keytao.");
+    let copy_id = unused_copy_id(theme_path, &format!("my.{slug}"))?;
+    let yaml = value_yaml(base)?;
+    let mut migrated = if compiled_theme_has_manual_edits(&retired, &yaml)? {
+        preserve_manual_changes(retired, base, &copy_id)
+            .or_else(|_| migrate_v2_theme(&yaml, &copy_id, &old_name))?
+    } else {
+        retired
+    };
+    migrated.value["meta"]["id"] = json!(copy_id);
+    migrated.value["meta"]["name"] = json!(old_name);
+    let migrated = parse_source_value(migrated.value)?;
+    save_source_and_compile(theme_path, &migrated, base)?;
+    Ok(true)
 }
 
 fn migrate_theme_from_base(theme_path: &Path, base: &Value) -> Result<bool, String> {
+    migrate_theme_from_base_for(theme_path, base, std::env::consts::OS)
+}
+
+fn migrate_theme_from_base_for(theme_path: &Path, base: &Value, os: &str) -> Result<bool, String> {
     let theme_id = base.get("themeId").and_then(Value::as_str);
     if theme_id.and_then(built_in_yaml).is_some() {
         return Ok(false);
     }
     if is_unchosen(theme_path, base)? {
         extract_legacy_keyboard(theme_path, base)?;
-        write_compiled(theme_path, &built_in_theme(), base)?;
-        return Ok(true);
+        return write_compiled_unchosen_if_changed(
+            theme_path,
+            &default_theme_source_for(Some(theme_path), os),
+            base,
+        );
     }
-    // Every selectable keytao.* theme must be in BUILT_IN_THEMES or it resets here.
-    if theme_id.is_some_and(is_built_in) {
-        write_compiled(theme_path, &built_in_theme(), base)?;
-        return Ok(true);
+    if let Some(id) = theme_id.filter(|id| is_built_in(id)) {
+        if id == OLD_SYSTEM_DEFAULT_THEME_ID {
+            if has_compiled_manual_edits(base)? {
+                let copy_id = unused_copy_id(theme_path, "my.system")?;
+                let source = migrate_v2_theme(&value_yaml(base)?, &copy_id, "系统默认")?;
+                save_source_and_compile(theme_path, &source, base)?;
+                return Ok(true);
+            }
+            return write_compiled_unchosen_if_changed(
+                theme_path,
+                &default_theme_source_for(Some(theme_path), os),
+                base,
+            );
+        }
+        if id == OLD_STANDARD_THEME_ID {
+            let standard = crate::default_look::source();
+            if compiled_theme_has_manual_edits(&standard, &value_yaml(base)?)? {
+                return migrate_retired_to_own_copy(theme_path, base, standard, id);
+            }
+            return write_compiled_unchosen_if_changed(
+                theme_path,
+                &default_theme_source_for(Some(theme_path), os),
+                base,
+            );
+        }
+        if let Some(retired) = retired_theme_source(id) {
+            return migrate_retired_to_own_copy(theme_path, base, retired, id);
+        }
+        // Unknown keytao.* id that no version ever knew falls back to the platform default.
+        return write_compiled_unchosen_if_changed(
+            theme_path,
+            &default_theme_source_for(Some(theme_path), os),
+            base,
+        );
     }
     if let Some(path) = source_path_from_base(theme_path, base)? {
         if path
@@ -1076,22 +1209,28 @@ fn migrate_theme_from_base(theme_path: &Path, base: &Value) -> Result<bool, Stri
 /// A conflicting compiled file is left intact for `resolve_manual_theme_edits_unlocked`.
 pub fn refresh_current_theme(theme_path: &Path) -> Result<bool, String> {
     let _lock = lock_store();
-    refresh_current_theme_unlocked(theme_path)
+    refresh_current_theme_unlocked_for(theme_path, std::env::consts::OS)
 }
 
-fn refresh_current_theme_unlocked(theme_path: &Path) -> Result<bool, String> {
+fn refresh_current_theme_unlocked_for(theme_path: &Path, os: &str) -> Result<bool, String> {
     check_store_path(theme_path, theme_path)?;
     if read_base_document(theme_path)?.1 {
         return Ok(false);
     }
     let (base, _) = read_base_for_update(theme_path)?;
-    if migrate_theme_from_base(theme_path, &base)? {
+    if migrate_theme_from_base_for(theme_path, &base, os)? {
         return Ok(true);
+    }
+    if is_unchosen(theme_path, &base)? {
+        return Ok(false);
     }
     let source = if base.get("themeId").and_then(Value::as_str) == Some(SYSTEM_THEME_ID) {
         let Some(source) = system_source(theme_path) else {
-            write_compiled(theme_path, &built_in_theme(), &base)?;
-            return Ok(true);
+            return write_compiled_unchosen_if_changed(
+                theme_path,
+                &default_theme_source_for(Some(theme_path), os),
+                &base,
+            );
         };
         source
     } else {
@@ -1111,8 +1250,16 @@ fn refresh_current_theme_unlocked(theme_path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Store the Android system palette and refresh the compiled theme when selected.
+/// Store the Android system palette and refresh the compiled theme when selected or unchosen.
 pub fn set_system_palette(theme_path: &Path, palette: Option<&str>) -> Result<bool, String> {
+    set_system_palette_for(theme_path, palette, std::env::consts::OS)
+}
+
+fn set_system_palette_for(
+    theme_path: &Path,
+    palette: Option<&str>,
+    os: &str,
+) -> Result<bool, String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let path = system_palette_path(theme_path);
@@ -1128,7 +1275,9 @@ pub fn set_system_palette(theme_path: &Path, palette: Option<&str>) -> Result<bo
     {
         return Ok(false);
     }
-    let active = read_base(theme_path)?.get("themeId").and_then(Value::as_str) == Some(SYSTEM_THEME_ID);
+    let base = read_base(theme_path)?;
+    let active = base.get("themeId").and_then(Value::as_str) == Some(SYSTEM_THEME_ID)
+        || (os == "android" && is_unchosen(theme_path, &base)?);
     if let Some(canonical) = canonical {
         write_store_file_atomic(&path, &canonical)?;
     } else {
@@ -1139,7 +1288,7 @@ pub fn set_system_palette(theme_path: &Path, palette: Option<&str>) -> Result<bo
         }
     }
     if active {
-        refresh_current_theme_unlocked(theme_path)?;
+        refresh_current_theme_unlocked_for(theme_path, os)?;
     }
     Ok(true)
 }
@@ -1204,11 +1353,22 @@ fn resolve_manual_theme_edits_unlocked(theme_path: &Path) -> Result<PathBuf, Str
     if migrate_theme_from_base(theme_path, &base)? {
         base = read_base(theme_path)?;
     }
+    if is_unchosen(theme_path, &base)? {
+        let source = default_theme_source(Some(theme_path));
+        if backup.is_some() {
+            write_compiled_unchosen(theme_path, &source, &base)?;
+        }
+        return Ok(source_path(theme_path, source.id()));
+    }
     let source = read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
     let yaml = value_yaml(&base)?;
     if !compiled_theme_has_manual_edits(&source, &yaml)? {
         if backup.is_some() {
-            save_source_and_compile(theme_path, &source, &base)?;
+            if is_built_in(source.id()) {
+                write_compiled(theme_path, &source, &base)?;
+            } else {
+                save_source_and_compile(theme_path, &source, &base)?;
+            }
         }
         return Ok(source_path(theme_path, source.id()));
     }
@@ -1396,8 +1556,8 @@ pub(crate) fn write_source_settings(
 ) -> Result<(), String> {
     let _lock = lock_store();
     resolve_manual_theme_edits_unlocked(theme_path)?;
-    let mut source =
-        read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
+    let was_unchosen = is_unchosen(theme_path, &read_base(theme_path)?)?;
+    let mut source = drawn_theme_source(Some(theme_path))?.ok_or("Missing current theme source")?;
     let built_in = is_built_in(source.id()).then(|| source.clone());
     source = if let Some(fields) = changed_fields {
         edit_source_settings(
@@ -1436,7 +1596,11 @@ pub(crate) fn write_source_settings(
     }
     base["ui"]["colorScheme"] = serde_json::to_value(color_scheme).map_err(|e| e.to_string())?;
     if is_built_in(source.id()) {
-        write_compiled(theme_path, &source, &base)
+        if was_unchosen {
+            write_compiled_unchosen(theme_path, &source, &base)
+        } else {
+            write_compiled(theme_path, &source, &base)
+        }
     } else {
         save_source_and_compile(theme_path, &source, &base)
     }
@@ -1444,6 +1608,349 @@ pub(crate) fn write_source_settings(
 
 pub(crate) fn matches_shortcut_color(color: Option<crate::RgbaColor>, hex: &str) -> bool {
     color.map(crate::opaque) == crate::parse_color(hex).map(crate::opaque)
+}
+
+fn readable_ink_hex(bg: crate::RgbaColor, existing: Option<crate::RgbaColor>) -> Option<String> {
+    if let Some(text) = existing {
+        if crate::contrast_ratio(bg, composite_over(text, bg)) >= 4.5 {
+            return None;
+        }
+    }
+    let white = crate::rgba(255, 255, 255, 255);
+    let dark = crate::rgba(20, 22, 26, 255);
+    let ink = if crate::contrast_ratio(bg, white) >= crate::contrast_ratio(bg, dark) {
+        white
+    } else {
+        dark
+    };
+    Some(crate::source::color_hex(ink))
+}
+
+fn ensure_readable_fields(obj: &mut Value, bg: crate::RgbaColor, fields: &[&str]) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    for &field in fields {
+        let existing = map
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color);
+        if let Some(ink) = readable_ink_hex(bg, existing) {
+            if map.contains_key(field) || existing.is_none() {
+                map.insert(field.into(), json!(ink));
+            }
+        }
+    }
+}
+
+fn apply_accent_to_matching_surfaces(
+    before_layer: &Value,
+    layer: &mut Value,
+    old_accent: crate::RgbaColor,
+    new_accent_hex: &str,
+    new_accent: crate::RgbaColor,
+    backdrop: crate::RgbaColor,
+) -> bool {
+    let matches_old = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color)
+            .is_some_and(|color| color == old_accent)
+    };
+    let kb_bg = layer
+        .pointer("/mobile/keyboard/background")
+        .or_else(|| before_layer.pointer("/mobile/keyboard/background"))
+        .and_then(Value::as_str)
+        .and_then(crate::parse_color)
+        .map(|color| composite_over(color, backdrop))
+        .unwrap_or(backdrop);
+
+    let mut replaced_pc_selected_bg = false;
+    let mut replaced_mobile = false;
+
+    // 1. Surface backgrounds matching old_accent -> replace with new_accent and keep text >= 4.5.
+    struct AccentSurfaceRule<'a> {
+        parent: &'a [&'a str],
+        bg: &'a str,
+        grad: Option<&'a str>,
+        text: &'a [&'a str],
+        mobile: bool,
+    }
+    let surface_rules: &[AccentSurfaceRule<'_>] = &[
+        AccentSurfaceRule {
+            parent: &["pc", "candidate"],
+            bg: "selectedBackground",
+            grad: Some("selectedBackgroundGradient"),
+            text: &["selectedForeground", "selectedLabelColor", "selectedCommentColor"],
+            mobile: false,
+        },
+        AccentSurfaceRule {
+            parent: &["pc", "candidate"],
+            bg: "pressedBackground",
+            grad: None,
+            text: &["pressedForeground"],
+            mobile: false,
+        },
+        AccentSurfaceRule {
+            parent: &["pc", "modeHint"],
+            bg: "background",
+            grad: None,
+            text: &["foreground"],
+            mobile: false,
+        },
+        AccentSurfaceRule {
+            parent: &["mobile", "keyboard", "bubble"],
+            bg: "background",
+            grad: Some("backgroundGradient"),
+            text: &["foreground"],
+            mobile: true,
+        },
+        AccentSurfaceRule {
+            parent: &["mobile", "keyboard", "key"],
+            bg: "pressedBackground",
+            grad: None,
+            text: &["pressedForeground"],
+            mobile: true,
+        },
+        AccentSurfaceRule {
+            parent: &["mobile", "keyboard", "toolbar"],
+            bg: "selectedBackground",
+            grad: None,
+            text: &["selectedForeground"],
+            mobile: true,
+        },
+        AccentSurfaceRule {
+            parent: &["mobile", "candidateBar"],
+            bg: "selectedBackground",
+            grad: Some("selectedBackgroundGradient"),
+            text: &["selectedForeground", "selectedLabelColor", "selectedCommentColor"],
+            mobile: true,
+        },
+    ];
+    for rule in surface_rules {
+        let mut ptr = String::new();
+        for seg in rule.parent {
+            ptr.push('/');
+            ptr.push_str(seg);
+        }
+        let field_ptr = format!("{ptr}/{}", rule.bg);
+        if matches_old(before_layer.pointer(&field_ptr)) {
+            if let Some(obj) = layer.pointer_mut(&ptr) {
+                obj[rule.bg] = json!(new_accent_hex);
+                if let Some(grad) = rule.grad {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.remove(grad);
+                    }
+                }
+                ensure_readable_fields(obj, new_accent, rule.text);
+                if rule.parent == ["pc", "candidate"] && rule.bg == "selectedBackground" {
+                    replaced_pc_selected_bg = true;
+                }
+                if rule.mobile {
+                    replaced_mobile = true;
+                }
+            }
+        }
+    }
+
+    for (group, names) in [
+        (
+            "keyTypes",
+            &["character", "function", "shift", "backspace", "space", "enter"][..],
+        ),
+        ("keyClasses", &["accent"][..]),
+        ("keyStates", &["selected", "shiftOn"][..]),
+    ] {
+        for &name in names {
+            let ptr = format!("/mobile/keyboard/{group}/{name}");
+            if matches_old(before_layer.pointer(&format!("{ptr}/background"))) {
+                if let Some(obj) = layer.pointer_mut(&ptr) {
+                    obj["background"] = json!(new_accent_hex);
+                    if let Some(map) = obj.as_object_mut() {
+                        map.remove("backgroundGradient");
+                    }
+                    ensure_readable_fields(obj, new_accent, &["foreground", "hintForeground"]);
+                    replaced_mobile = true;
+                }
+            }
+            if group != "keyStates"
+                && matches_old(before_layer.pointer(&format!("{ptr}/pressedBackground")))
+            {
+                if let Some(obj) = layer.pointer_mut(&ptr) {
+                    obj["pressedBackground"] = json!(new_accent_hex);
+                    ensure_readable_fields(obj, new_accent, &["pressedForeground"]);
+                    replaced_mobile = true;
+                }
+            }
+        }
+    }
+
+    // 2. Non-surface accent marks (indicators, borders, pressEffectColor) matching old_accent.
+    let mark_paths: &[(&[&str], bool)] = &[
+        (&["pc", "panel", "borderColor"], false),
+        (&["pc", "candidate", "selectedIndicatorColor"], false),
+        (&["pc", "candidate", "selectedBorderColor"], false),
+        (&["pc", "modeHint", "borderColor"], false),
+        (&["mobile", "keyboard", "bubble", "borderColor"], true),
+        (&["mobile", "keyboard", "key", "borderColor"], true),
+        (&["mobile", "keyboard", "key", "pressEffectColor"], true),
+        (&["mobile", "keyboard", "toolbar", "activeBorderColor"], true),
+        (&["mobile", "candidateBar", "selectedIndicatorColor"], true),
+        (&["mobile", "candidateBar", "selectedBorderColor"], true),
+    ];
+    for &(path, is_mobile) in mark_paths {
+        let ptr = format!("/{}", path.join("/"));
+        if matches_old(before_layer.pointer(&ptr)) {
+            set_optional(layer, path, Some(json!(new_accent_hex)));
+            if is_mobile {
+                replaced_mobile = true;
+            }
+        }
+    }
+    for (group, names) in [
+        (
+            "keyTypes",
+            &["character", "function", "shift", "backspace", "space", "enter"][..],
+        ),
+        ("keyClasses", &["accent"][..]),
+        ("keyStates", &["selected", "shiftOn"][..]),
+    ] {
+        for &name in names {
+            for field in ["borderColor", "pressEffectColor"] {
+                let ptr = format!("/mobile/keyboard/{group}/{name}/{field}");
+                if matches_old(before_layer.pointer(&ptr)) {
+                    set_optional(
+                        layer,
+                        &["mobile", "keyboard", group, name, field],
+                        Some(json!(new_accent_hex)),
+                    );
+                    replaced_mobile = true;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback for themes whose mobile keys never reuse common.accentColor verbatim
+    // (for example translucent glass or gradient themes): tint the authored enter key so
+    // choosing an accent still has a visible mobile effect.
+    if !replaced_mobile {
+        if let Some(previous) = before_layer
+            .pointer("/mobile/keyboard/keyTypes/enter/background")
+            .cloned()
+        {
+            if let Some(enter) = layer.pointer_mut("/mobile/keyboard/keyTypes/enter") {
+                let next = replace_background_rgb(&previous, &json!(new_accent_hex));
+                if let Some(parsed) = next.as_str().and_then(crate::parse_color) {
+                    enter["background"] = next;
+                    if let Some(map) = enter.as_object_mut() {
+                        map.remove("backgroundGradient");
+                    }
+                    let effective = composite_over(parsed, kb_bg);
+                    ensure_readable_fields(enter, effective, &["foreground", "hintForeground"]);
+                }
+            }
+        }
+    }
+
+    replaced_pc_selected_bg
+}
+
+fn ensure_ground_readability(layer: &mut Value, ground: crate::RgbaColor, backdrop: crate::RgbaColor) {
+    let effective_panel = layer
+        .pointer("/pc/panel/background")
+        .and_then(Value::as_str)
+        .and_then(crate::parse_color)
+        .map(|color| composite_over(color, backdrop))
+        .unwrap_or(ground);
+    if let Some(candidate) = layer.pointer_mut("/pc/candidate") {
+        let sel_transparent = candidate
+            .get("selectedBackground")
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color)
+            .is_some_and(|color| color.alpha < 40);
+        let mut fields = vec!["foreground", "labelColor", "commentColor"];
+        if sel_transparent {
+            fields.extend(["selectedForeground", "selectedLabelColor", "selectedCommentColor"]);
+        }
+        ensure_readable_fields(candidate, effective_panel, &fields);
+    }
+    if let Some(nav) = layer.pointer_mut("/pc/navigation") {
+        ensure_readable_fields(nav, effective_panel, &["foreground"]);
+    }
+
+    let effective_kb = layer
+        .pointer("/mobile/keyboard/background")
+        .and_then(Value::as_str)
+        .and_then(crate::parse_color)
+        .map(|color| composite_over(color, backdrop))
+        .unwrap_or(ground);
+    if let Some(bar) = layer.pointer_mut("/mobile/candidateBar") {
+        let bar_bg = bar
+            .get("background")
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color)
+            .map(|color| composite_over(color, effective_kb))
+            .unwrap_or(effective_kb);
+        let sel_transparent = bar
+            .get("selectedBackground")
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color)
+            .is_some_and(|color| color.alpha < 40);
+        let mut fields = vec!["foreground", "labelColor", "commentColor", "preeditForeground"];
+        if sel_transparent {
+            fields.extend(["selectedForeground", "selectedLabelColor", "selectedCommentColor"]);
+        }
+        ensure_readable_fields(bar, bar_bg, &fields);
+    }
+    if let Some(toolbar) = layer.pointer_mut("/mobile/keyboard/toolbar") {
+        let btn_bg = toolbar
+            .get("buttonBackground")
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color)
+            .map(|color| composite_over(color, effective_kb))
+            .unwrap_or(effective_kb);
+        ensure_readable_fields(toolbar, btn_bg, &["foreground"]);
+    }
+    if let Some(key) = layer.pointer_mut("/mobile/keyboard/key") {
+        if let Some(bg) = key
+            .get("background")
+            .and_then(Value::as_str)
+            .and_then(crate::parse_color)
+        {
+            if bg.alpha < 220 {
+                ensure_readable_fields(
+                    key,
+                    composite_over(bg, effective_kb),
+                    &["foreground", "hintForeground"],
+                );
+            }
+        }
+    }
+    for (group, names) in [
+        (
+            "keyTypes",
+            &["character", "function", "shift", "backspace", "space", "enter"][..],
+        ),
+        ("keyClasses", &["accent"][..]),
+    ] {
+        for &name in names {
+            if let Some(key) = layer.pointer_mut(&format!("/mobile/keyboard/{group}/{name}")) {
+                if let Some(bg) = key
+                    .get("background")
+                    .and_then(Value::as_str)
+                    .and_then(crate::parse_color)
+                {
+                    if bg.alpha < 220 {
+                        ensure_readable_fields(
+                            key,
+                            composite_over(bg, effective_kb),
+                            &["foreground", "hintForeground"],
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Apply changed global controls to the base and any explicit overrides of those controls.
@@ -1459,6 +1966,7 @@ pub(crate) fn edit_source_settings(
     let radius = corner_radius.map(|r| r.map_or(Value::Null, Value::from));
     let background = background_color.map(|s| if s.is_empty() { Value::Null } else { s.into() });
     let before = source.value.clone();
+    let is_legacy_recipe = crate::default_look::is_any_recipe(&before);
     for (key, value) in [
         ("accentColor", accent),
         ("cornerRadius", radius),
@@ -1467,12 +1975,24 @@ pub(crate) fn edit_source_settings(
         let Some(value) = value else { continue };
         release_matching_derivations(&mut source, key)?;
         for variant in [None, Some("light"), Some("dark")] {
+            let before_layer = match variant {
+                Some(variant) => match before.get(variant) {
+                    Some(layer) => layer,
+                    None => continue,
+                },
+                None => &before,
+            };
             let layer = match variant {
                 Some(variant) => match source.value.get_mut(variant) {
                     Some(layer) => layer,
                     None => continue,
                 },
                 None => &mut source.value,
+            };
+            let backdrop = if variant == Some("dark") {
+                crate::rgba(20, 22, 26, 255)
+            } else {
+                crate::rgba(255, 255, 255, 255)
             };
             let previous = &layer["common"][key];
             if variant.is_none() || !previous.is_null() {
@@ -1485,17 +2005,78 @@ pub(crate) fn edit_source_settings(
             }
             match key {
                 "backgroundColor" => {
-                    if let Some(previous) = layer.pointer("/pc/panel/background") {
-                        let next = replace_background_rgb(previous, &value);
+                    if let Some(previous) = layer.pointer("/pc/panel/background").cloned() {
+                        let next = replace_background_rgb(&previous, &value);
                         set_optional(layer, &["pc", "panel", "background"], Some(next));
                     }
                     remove_field(layer, &["pc", "panel", "backgroundGradient"]);
-                }
-                "cornerRadius" => remove_field(layer, &["pc", "panel", "cornerRadius"]),
-                "accentColor" => {
-                    for field in ["selectedLabelColor", "selectedBorderColor"] {
-                        remove_field(layer, &["pc", "candidate", field]);
+                    if !is_legacy_recipe {
+                        if let Some(previous) = layer.pointer("/mobile/keyboard/background").cloned()
+                        {
+                            let next = replace_background_rgb(&previous, &value);
+                            set_optional(layer, &["mobile", "keyboard", "background"], Some(next));
+                        }
+                        remove_field(layer, &["mobile", "keyboard", "backgroundGradient"]);
+                        if let Some(previous) = layer
+                            .pointer("/mobile/candidateBar/expandedBackground")
+                            .cloned()
+                        {
+                            let next = replace_background_rgb(&previous, &value);
+                            set_optional(
+                                layer,
+                                &["mobile", "candidateBar", "expandedBackground"],
+                                Some(next),
+                            );
+                        }
+                        if let Some(ground) = value.as_str().and_then(crate::parse_color) {
+                            ensure_ground_readability(layer, ground, backdrop);
+                        }
                     }
+                }
+                "cornerRadius" => {
+                    remove_field(layer, &["pc", "panel", "cornerRadius"]);
+                    if !is_legacy_recipe {
+                        remove_field(layer, &["mobile", "keyboard", "key", "cornerRadius"]);
+                        for kind in ["character", "function", "shift", "backspace", "space", "enter"]
+                        {
+                            remove_field(
+                                layer,
+                                &["mobile", "keyboard", "keyTypes", kind, "cornerRadius"],
+                            );
+                        }
+                        remove_field(
+                            layer,
+                            &["mobile", "keyboard", "toolbar", "buttonCornerRadius"],
+                        );
+                        remove_field(layer, &["mobile", "candidateBar", "cornerRadius"]);
+                    }
+                }
+                "accentColor" => {
+                    let mut keep_selected_label = false;
+                    if !is_legacy_recipe {
+                        if let Some(new_hex) = value.as_str() {
+                            if let Some(new_accent) = crate::parse_color(new_hex) {
+                                let old_accent = before_layer["common"]["accentColor"]
+                                    .as_str()
+                                    .or_else(|| before["common"]["accentColor"].as_str())
+                                    .and_then(crate::parse_color);
+                                if let Some(old_accent) = old_accent {
+                                    keep_selected_label = apply_accent_to_matching_surfaces(
+                                        before_layer,
+                                        layer,
+                                        old_accent,
+                                        new_hex,
+                                        new_accent,
+                                        backdrop,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !keep_selected_label {
+                        remove_field(layer, &["pc", "candidate", "selectedLabelColor"]);
+                    }
+                    remove_field(layer, &["pc", "candidate", "selectedBorderColor"]);
                 }
                 _ => unreachable!(),
             }
@@ -1672,7 +2253,7 @@ fn unused_copy_name(theme_path: &Path, original_name: &str) -> Result<String, St
 
 /// The id and name an edited built-in continues under.
 fn fork_identity(theme_path: &Path, built_in: &ThemeSource) -> Result<(String, String), String> {
-    let source = read_source(theme_path, concrete_id(built_in.id()))?;
+    let source = read_source(theme_path, built_in.id())?;
     let id = unused_copy_id(theme_path, &format!("my.{}", &source.id()[7..]))?;
     Ok((id, unused_copy_name(theme_path, source.name())?))
 }
@@ -1746,10 +2327,18 @@ fn save_source_and_compile(
 ) -> Result<(), String> {
     let compiled = compile_theme(source, &value_yaml(base)?)?;
     check_store_path(theme_path, theme_path)?;
+    let source_file = source_path(theme_path, source.id());
+    let created = !source_file.exists();
     save_library_source(theme_path, source)?;
-    extract_legacy_keyboard(theme_path, base)?;
-    let compiled_yaml = serde_yaml::from_str(&compiled).map_err(|e| e.to_string())?;
-    crate::write_theme_yaml_atomic(theme_path, &compiled_yaml)
+    let result = (|| {
+        extract_legacy_keyboard(theme_path, base)?;
+        let compiled_yaml = serde_yaml::from_str(&compiled).map_err(|e| e.to_string())?;
+        crate::write_theme_yaml_atomic(theme_path, &compiled_yaml)
+    })();
+    if result.is_err() && created {
+        let _ = fs::remove_file(&source_file);
+    }
+    result
 }
 
 fn extract_legacy_keyboard(theme_path: &Path, base: &Value) -> Result<(), String> {
@@ -1897,86 +2486,44 @@ pub(crate) mod tests {
     fn switcher_hides_presets_unless_current() {
         let dir = TempDir::new();
         let theme = dir.theme();
-        let marker = dir.0.join("themes/.hidden-presets/keytao.calm");
+        let marker = dir.0.join("themes/.hidden-presets/keytao.peach");
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(&marker, "").unwrap();
+        // Removed preset markers in .hidden-presets do no harm and do not hide new themes.
+        fs::write(dir.0.join("themes/.hidden-presets/keytao.calm"), "").unwrap();
+        fs::write(dir.0.join("themes/.hidden-presets/keytao.standard"), "").unwrap();
 
-        assert!(!list_switcher_themes(&theme)
-            .unwrap()
-            .iter()
-            .any(|entry| entry.id == "keytao.calm"));
+        let visible = list_switcher_themes(&theme).unwrap();
+        assert!(!visible.iter().any(|entry| entry.id == "keytao.peach"));
+        assert!(visible.iter().any(|entry| entry.id == BLANK_THEME_ID));
 
-        apply_theme(&theme, "keytao.calm").unwrap();
+        apply_theme(&theme, "keytao.peach").unwrap();
         assert!(list_switcher_themes(&theme)
             .unwrap()
             .iter()
-            .any(|entry| entry.id == "keytao.calm" && entry.current));
+            .any(|entry| entry.id == "keytao.peach" && entry.current));
     }
 
     #[test]
-    fn system_default_follows_the_system_and_the_desktop() {
-        for (os, desktop, id) in [
-            ("android", "", "keytao.android"),
-            ("ios", "", "keytao.ios"),
-            ("macos", "KDE", "keytao.macos"),
-            ("windows", "", "keytao.windows"),
-            ("linux", "KDE", "keytao.kde"),
-            ("linux", "plasma:kde", "keytao.kde"),
-            ("linux", "ubuntu:GNOME", "keytao.gnome"),
-            ("linux", "sway", "keytao.gnome"),
-            ("linux", "", "keytao.gnome"),
+    fn default_theme_id_depends_on_platform_and_palette() {
+        for (os, has_palette, expected) in [
+            ("android", true, SYSTEM_THEME_ID),
+            ("android", false, BLANK_THEME_ID),
+            ("ios", false, LIQUID_GLASS_THEME_ID),
+            ("ios", true, LIQUID_GLASS_THEME_ID),
+            ("macos", false, BLANK_THEME_ID),
+            ("macos", true, BLANK_THEME_ID),
+            ("windows", false, BLANK_THEME_ID),
+            ("windows", true, BLANK_THEME_ID),
+            ("linux", false, BLANK_THEME_ID),
+            ("linux", true, BLANK_THEME_ID),
         ] {
-            assert_eq!(system_preset_for(os, desktop), id, "{os} {desktop}");
+            assert_eq!(
+                default_theme_id_for(os, has_palette),
+                expected,
+                "{os} palette={has_palette}"
+            );
         }
-    }
-
-    #[test]
-    fn system_default_keeps_its_id_until_it_is_copied_or_edited() {
-        let dir = TempDir::new();
-        let theme = dir.theme();
-        let preset = concrete_id(SYSTEM_DEFAULT_THEME_ID);
-        let system = preset.strip_prefix("keytao.").unwrap();
-        let name = parse_built_in_theme(preset, built_in_yaml(preset).unwrap()).name().to_owned();
-        let renderer = |theme: &Path| {
-            let scheme = EffectiveColorScheme::Dark;
-            crate::resolved_renderer_theme_json(
-                &crate::resolve_theme_from_paths_with_system_scheme(None, Some(theme), scheme),
-            )
-            .unwrap()
-        };
-
-        apply_theme(&theme, preset).unwrap();
-        let expected = renderer(&theme);
-        apply_theme(&theme, SYSTEM_DEFAULT_THEME_ID).unwrap();
-        assert_eq!(renderer(&theme), expected);
-        assert!(!refresh_current_theme(&theme).unwrap());
-        let listed = list_themes(&theme).unwrap();
-        let entry = listed.iter().find(|entry| entry.id == SYSTEM_DEFAULT_THEME_ID).unwrap();
-        assert_eq!((entry.name.as_str(), entry.category.as_str()), ("系统默认", "solid"));
-        assert!(entry.built_in && entry.current);
-
-        // The preset of another system, as left behind by a synced file or the last desktop.
-        let other = if system == "kde" { "keytao.gnome" } else { "keytao.kde" };
-        let mut stale = parse_built_in_theme(other, built_in_yaml(other).unwrap()).value;
-        stale["meta"]["id"] = json!(SYSTEM_DEFAULT_THEME_ID);
-        let base = read_base(&theme).unwrap();
-        write_compiled(&theme, &parse_source_value(stale).unwrap(), &base).unwrap();
-        assert_ne!(renderer(&theme), expected);
-        assert!(refresh_current_theme(&theme).unwrap());
-        assert_eq!(renderer(&theme), expected);
-        assert_eq!(read_base(&theme).unwrap()["themeId"], SYSTEM_DEFAULT_THEME_ID);
-
-        let exported: Value =
-            serde_json::from_str(&export_theme(&theme, SYSTEM_DEFAULT_THEME_ID).unwrap().json).unwrap();
-        assert_eq!(exported["meta"]["id"], preset);
-        assert_eq!(exported["meta"]["name"], name);
-        let copy = duplicate_theme(&theme, SYSTEM_DEFAULT_THEME_ID).unwrap();
-        assert!(copy.starts_with(&format!("my.{system}")), "{copy}");
-
-        crate::write_theme_ui_to_path(&theme, UiColorScheme::Auto, Some("#8B5CF6".into())).unwrap();
-        let edited = read_current_theme_source(&theme).unwrap().unwrap();
-        assert!(edited.id().starts_with(&format!("my.{system}")), "{}", edited.id());
-        assert!(edited.name().starts_with(&name), "{}", edited.name());
     }
 
     #[test]
@@ -1991,10 +2538,10 @@ pub(crate) mod tests {
 
         write_system_palette_fixture(&dir);
         let listed = list_themes(&theme).unwrap();
-        let entry = &listed[1];
+        let entry = &listed[8];
         assert_eq!(entry.id, SYSTEM_THEME_ID);
         assert!(entry.built_in);
-        assert_eq!(entry.category, "solid");
+        assert_eq!(entry.category, "custom");
         assert_eq!(entry.light.accent, "#475D92FF");
     }
 
@@ -2012,7 +2559,8 @@ pub(crate) mod tests {
         fs::remove_file(&sidecar).unwrap();
         assert!(refresh_current_theme(&theme).unwrap());
         let stored = read_base(&theme).unwrap();
-        assert_eq!(stored["themeId"], DEFAULT_THEME_ID);
+        assert!(stored.get("themeId").is_none());
+        assert!(is_theme_unchosen(&theme).unwrap());
         assert_eq!(stored["ui"]["colorScheme"], "dark");
     }
 
@@ -2057,7 +2605,8 @@ pub(crate) mod tests {
 
         assert!(set_system_palette(&theme, None).unwrap());
         assert!(!sidecar.exists());
-        assert_eq!(read_base(&theme).unwrap()["themeId"], DEFAULT_THEME_ID);
+        assert!(read_base(&theme).unwrap().get("themeId").is_none());
+        assert!(is_theme_unchosen(&theme).unwrap());
         assert!(!set_system_palette(&theme, None).unwrap());
     }
 
@@ -2077,7 +2626,8 @@ pub(crate) mod tests {
         assert!(duplicate_theme(&theme, SYSTEM_THEME_ID).is_err());
         assert!(get_theme_editor(&theme, crate::editor::EditorPlatform::Android).is_err());
         assert!(refresh_current_theme(&theme).unwrap());
-        assert_eq!(read_base(&theme).unwrap()["themeId"], DEFAULT_THEME_ID);
+        assert!(read_base(&theme).unwrap().get("themeId").is_none());
+        assert!(is_theme_unchosen(&theme).unwrap());
     }
 
     #[test]
@@ -2092,7 +2642,7 @@ pub(crate) mod tests {
         let listed = list_themes(&theme).unwrap();
         let copy = listed.iter().find(|entry| entry.id == copy_id).unwrap();
         assert!(!copy.built_in);
-        assert_eq!(copy.category, "diy");
+        assert_eq!(copy.category, "custom");
         assert_eq!(copy.light.accent, "#475D92FF");
         assert_eq!(copy.dark.accent, "#B0C6FFFF");
     }
@@ -2100,7 +2650,7 @@ pub(crate) mod tests {
     #[test]
     fn editor_store_roundtrips_each_section_and_keeps_variants_separate() {
         let dir = TempDir::new();
-        apply_theme(&dir.theme(), LEGACY_DEFAULT_THEME_ID).unwrap();
+        apply_theme(&dir.theme(), BLANK_THEME_ID).unwrap();
         let initial_count = installed_sources(&dir.theme()).unwrap().len();
         let platform = crate::editor::EditorPlatform::Macos;
         let fields = [
@@ -2119,7 +2669,7 @@ pub(crate) mod tests {
                         .unwrap();
                 let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
                 let id = snapshot["source"]["meta"]["id"].as_str().unwrap();
-                assert_eq!(id, "my.default-2");
+                assert_eq!(id, "my.blank-2");
                 let source = read_source(&dir.theme(), id).unwrap();
                 let pointer = format!("/{target}/{}", path.replace('.', "/"));
                 assert_eq!(
@@ -2177,8 +2727,11 @@ pub(crate) mod tests {
         assert_eq!(after["panel"]["paddingX"], 17);
         assert_eq!(installed_sources(&dir.theme()).unwrap().len(), initial_count);
         assert!(
-            compiled_theme_has_manual_edits(&built_in_theme(), &value_yaml(&after).unwrap())
-                .unwrap()
+            compiled_theme_has_manual_edits(
+                &default_theme_source(Some(&dir.theme())),
+                &value_yaml(&after).unwrap()
+            )
+            .unwrap()
         );
         let snapshot = update_theme_editor(
             &dir.theme(),
@@ -2823,7 +3376,7 @@ pub(crate) mod tests {
                         read_base(&dir.theme()).unwrap()["ui"]["colorScheme"],
                         "dark"
                     );
-                    assert!(read_current_theme_source(&dir.theme()).unwrap().is_some());
+                    assert!(drawn_theme_source(Some(&dir.theme())).unwrap().is_some());
                     assert_manual_backup(&dir, original);
                 }
             }
@@ -2876,7 +3429,12 @@ pub(crate) mod tests {
         assert!(refresh_current_theme(&theme).unwrap());
         let compiled = fs::read_to_string(&theme).unwrap();
         let resolved = yaml_object(&compiled).unwrap();
-        assert_eq!(resolved["themeId"], DEFAULT_THEME_ID);
+        assert!(resolved.get("themeId").is_none());
+        assert!(is_theme_unchosen(&theme).unwrap());
+        assert!(list_themes(&theme)
+            .unwrap()
+            .into_iter()
+            .any(|entry| entry.id == default_theme_id(Some(&theme)) && entry.current));
         assert!(!compiled.contains("keySurface"));
         assert!(!compiled.contains(&image));
         assert_eq!(resolved["ui"]["colorScheme"], "dark");
@@ -2887,7 +3445,7 @@ pub(crate) mod tests {
     #[test]
     fn startup_refresh_updates_old_compilation_without_confusing_manual_edits() {
         let dir = TempDir::new();
-        migrate_current_theme_once(&dir.theme()).unwrap();
+        apply_theme(&dir.theme(), BLANK_THEME_ID).unwrap();
         let source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
         let mut older = read_base(&dir.theme()).unwrap();
         older["font"]["labelSize"] = json!(17);
@@ -2944,7 +3502,7 @@ pub(crate) mod tests {
             ("backgroundColor", json!("#203040")),
         ] {
             let dir = TempDir::new();
-            migrate_current_theme_once(&dir.theme()).unwrap();
+            apply_theme(&dir.theme(), BLANK_THEME_ID).unwrap();
             let source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
             let mut base = read_base(&dir.theme()).unwrap();
             base["ui"][key] = value;
@@ -3062,11 +3620,11 @@ pub(crate) mod tests {
     fn built_in_edits_fork_and_document_ids_cannot_escape_themes_directory() {
         let dir = TempDir::new();
         let source = parse_source_value(
-            json!({"version":3,"meta":{"id":"keytao.default","name":"Default"}}),
+            json!({"version":3,"meta":{"id":"keytao.peach","name":"Peach"}}),
         )
         .unwrap();
         save_source_and_compile(&dir.theme(), &source, &json!({})).unwrap();
-        let built_in_path = dir.0.join("themes/keytao.default.yaml");
+        let built_in_path = dir.0.join("themes/keytao.peach.yaml");
         let original = fs::read_to_string(&built_in_path).unwrap();
         crate::write_theme_ui_to_path(&dir.theme(), UiColorScheme::Auto, Some("#123456".into()))
             .unwrap();
@@ -3076,14 +3634,14 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap()
                 .id(),
-            "my.default-2"
+            "my.peach-2"
         );
         assert_eq!(
             read_current_theme_source(&dir.theme())
                 .unwrap()
                 .unwrap()
                 .name(),
-            "默认（旧版） 2"
+            "蜜桃 2"
         );
         for id in ["../escape", "con.theme", "my.nul"] {
             fs::write(
@@ -3113,7 +3671,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(first["source"]["meta"]["id"], "my.liquid-glass-2");
-        assert_eq!(first["source"]["meta"]["name"], "系统液态玻璃 2");
+        assert_eq!(first["source"]["meta"]["name"], "液态玻璃 2");
         let base = read_base(&dir.theme()).unwrap();
         assert_eq!(base["themeId"], "my.liquid-glass-2");
         assert_eq!(base["candidate"]["paddingY"], 9.0);
@@ -3132,7 +3690,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(second["source"]["meta"]["id"], "my.liquid-glass-3");
-        assert_eq!(second["source"]["meta"]["name"], "系统液态玻璃 3");
+        assert_eq!(second["source"]["meta"]["name"], "液态玻璃 3");
         let base = read_base(&dir.theme()).unwrap();
         assert_eq!(base["themeId"], "my.liquid-glass-3");
         assert_eq!(base["candidate"]["paddingY"], 11.0);
@@ -3383,7 +3941,6 @@ pub(crate) mod tests {
             if yaml.is_empty() {
                 assert!(drawn_as(&theme, DEFAULT_THEME_ID), "{migrated}");
             }
-            assert!(!drawn_as(&theme, LEGACY_DEFAULT_THEME_ID));
             let current = |theme: &Path| {
                 list_themes(theme).unwrap().into_iter().find(|entry| entry.current).unwrap().id
             };
@@ -3394,6 +3951,8 @@ pub(crate) mod tests {
             let before = crate::resolved_theme_json(&drawn(&theme)).unwrap();
             assert!(refresh_current_theme(&theme).unwrap());
             assert!(!refresh_current_theme(&theme).unwrap());
+            assert!(is_theme_unchosen(&theme).unwrap());
+            assert!(read_base(&theme).unwrap().get("themeId").is_none());
             assert_eq!(crate::resolved_theme_json(&drawn(&theme)).unwrap(), before);
             assert_eq!(current(&theme), DEFAULT_THEME_ID);
             if !yaml.is_empty() {
@@ -3443,30 +4002,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_old_default_stays_when_it_was_picked() {
-        let dir = TempDir::new();
-        let theme = dir.theme();
-        apply_theme(&theme, LEGACY_DEFAULT_THEME_ID).unwrap();
-        refresh_current_theme(&theme).unwrap();
-        assert!(drawn_as(&theme, LEGACY_DEFAULT_THEME_ID));
-        // The untouched entry of an earlier version looks like it and is stored under its id.
-        migrated_by_earlier_version(&dir, "");
-        apply_theme(&theme, DEFAULT_THEME_ID).unwrap();
-        apply_theme(&theme, CURRENT_THEME_ID).unwrap();
-        refresh_current_theme(&theme).unwrap();
-        assert_eq!(read_base(&theme).unwrap()["themeId"], LEGACY_DEFAULT_THEME_ID);
-        assert!(drawn_as(&theme, LEGACY_DEFAULT_THEME_ID));
-    }
-
-    #[test]
     fn an_accent_on_a_fresh_install_recolors_the_new_default() {
         let dir = TempDir::new();
         let theme = dir.theme();
         crate::write_theme_ui_to_path(&theme, UiColorScheme::Auto, Some("#0F9F8F".into())).unwrap();
-        assert_eq!(read_base(&theme).unwrap()["themeId"], "my.standard-2");
+        assert_eq!(read_base(&theme).unwrap()["themeId"], "my.blank-2");
         let own = drawn(&theme);
-        let enter = &own.mobile["keyboard"]["keyTypes"]["enter"]["backgroundGradient"][0];
-        assert_eq!(rgba(enter), crate::parse_color("#0F9F8F").unwrap());
+        let picked = crate::parse_color("#0F9F8F").unwrap();
+        assert_eq!(own.candidate.selected_indicator_color, Some(picked));
+        assert_eq!(rgba(&own.mobile["keyboard"]["keyTypes"]["enter"]["background"]), picked);
+        assert_eq!(rgba(&own.mobile["candidateBar"]["selectedIndicatorColor"]), picked);
         assert_eq!(own.candidate.label_suffix, "");
         assert_eq!(own.panel.shadow_layers.len(), 2);
     }
@@ -3474,23 +4019,33 @@ pub(crate) mod tests {
     #[test]
     fn embedded_presets_apply_and_keep_their_ids_on_restart() {
         let dir = TempDir::new();
-        for &(id, yaml) in &BUILT_IN_THEMES[1..] {
-            if id == SYSTEM_THEME_ID {
-                continue;
-            }
-            let preset = parse_built_in_theme(id, yaml);
-            assert!(preset.report.dropped.is_empty(), "{id}");
-            assert!(preset.report.clamped.is_empty(), "{id}");
-            assert!(preset.report.unknown.is_empty(), "{id}");
+        write_system_palette_fixture(&dir);
+        for &(id, yaml) in BUILT_IN_THEMES {
+            let preset = if id == SYSTEM_THEME_ID {
+                system_source(&dir.theme()).unwrap()
+            } else {
+                parse_built_in_theme(id, yaml)
+            };
+            assert!(preset.report.dropped.is_empty(), "{id}: {:?}", preset.report.dropped);
+            assert!(preset.report.clamped.is_empty(), "{id}: {:?}", preset.report.clamped);
+            assert!(preset.report.unknown.is_empty(), "{id}: {:?}", preset.report.unknown);
             for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
                 let theme = resolve_theme_source(&preset, scheme);
-                for (background, foreground) in [
-                    (theme.panel.background, theme.candidate.foreground),
-                    (theme.panel.background, theme.candidate.comment_color),
-                    (theme.candidate.selected_background, theme.candidate.selected_foreground),
-                    (theme.candidate.selected_background, theme.candidate.selected_comment_color),
+                let backdrop = if scheme == EffectiveColorScheme::Dark {
+                    crate::rgba(20, 22, 26, 255)
+                } else {
+                    crate::rgba(255, 255, 255, 255)
+                };
+                let panel_bg = over(theme.panel.background, backdrop);
+                let sel_bg = over(theme.candidate.selected_background, panel_bg);
+                for (name, background, foreground) in [
+                    ("candidate.fg", panel_bg, theme.candidate.foreground),
+                    ("candidate.comment", panel_bg, theme.candidate.comment_color),
+                    ("candidate.sel_fg", sel_bg, theme.candidate.selected_foreground),
+                    ("candidate.sel_comment", sel_bg, theme.candidate.selected_comment_color),
                 ] {
-                    assert!(crate::contrast_ratio(background, foreground) >= 4.5, "{id} {scheme:?}");
+                    let ratio = crate::contrast_ratio(background, over(foreground, background));
+                    assert!(ratio >= 4.5, "{id} {scheme:?} {name}: {ratio:.2}");
                 }
             }
             apply_theme(&dir.theme(), id).unwrap();
@@ -3503,8 +4058,8 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn assert_solid_theme(source: &ThemeSource) {
-        assert_eq!(theme_category(source, true), "solid");
+    pub(crate) fn assert_custom_theme(source: &ThemeSource) {
+        assert_eq!(theme_category(source.id()), "custom");
     }
 
     fn rgba(value: &Value) -> crate::RgbaColor {
@@ -3572,6 +4127,7 @@ pub(crate) mod tests {
         let tb_prs = over(rgba(&tb["pressedBackground"]), tb_bg);
         let tb_fg = over(rgba(&tb["foreground"]), tb_btn);
         let tb_sfg = over(rgba(&tb["selectedForeground"]), tb_sel);
+        let tb_fg_prs = over(rgba(&tb["foreground"]), tb_prs);
         let cb_bg = over(rgba(&cb["background"]), kb_bg);
         let cb_item = over(rgba(&cb["itemBackground"]), cb_bg);
         let cb_sel = over(rgba(&cb["selectedBackground"]), cb_bg);
@@ -3599,7 +4155,17 @@ pub(crate) mod tests {
             ("toolbar.fg/btn", vec![(tb_btn, tb_fg)]),
             ("toolbar.fg/act", vec![(tb_act, tb_fg)]),
             ("toolbar.sfg/sel", vec![(tb_sel, tb_sfg)]),
-            ("toolbar.sfg/prs", vec![(tb_prs, tb_sfg)]),
+            (
+                "toolbar.prs",
+                vec![(
+                    tb_prs,
+                    if tb["pressedBackground"] == tb["selectedBackground"] {
+                        tb_sfg
+                    } else {
+                        tb_fg_prs
+                    },
+                )],
+            ),
             ("candidate.fg/item", vec![(cb_item, cb_fg)]),
             ("candidate.sfg/sel", vec![(cb_sel, cb_sfg)]),
             ("candidate.fg/exp", vec![(cb_exp, cb_fg)]),
@@ -3650,8 +4216,8 @@ pub(crate) mod tests {
     #[test]
     #[should_panic(expected = "keyTypes.space contrast 1.00 < 4.5")]
     fn mobile_contrast_rejects_white_space_with_inherited_function_foreground() {
-        let yaml = built_in_yaml("keytao.qinghua").unwrap();
-        let mut source = parse_built_in_theme("keytao.qinghua", yaml).value;
+        let yaml = built_in_yaml("keytao.peach").unwrap();
+        let mut source = parse_built_in_theme("keytao.peach", yaml).value;
         let id = "test.inherited-space";
         source["meta"]["id"] = json!(id);
         let key_types = &mut source["light"]["mobile"]["keyboard"]["keyTypes"];
@@ -3667,12 +4233,13 @@ pub(crate) mod tests {
     #[test]
     #[should_panic(expected = "key.fg/bg stop 1 contrast 1.00 < 4.5")]
     fn mobile_contrast_checks_every_key_gradient_stop() {
-        let yaml = built_in_yaml("keytao.qinghua").unwrap();
-        let mut source = parse_built_in_theme("keytao.qinghua", yaml).value;
+        let yaml = built_in_yaml("keytao.peach").unwrap();
+        let mut source = parse_built_in_theme("keytao.peach", yaml).value;
         let id = "test.low-contrast-stop";
         source["meta"]["id"] = json!(id);
         source["light"]["mobile"]["keyboard"]["key"]["backgroundGradient"] =
             json!(["#FFFFFF", "#163A7A"]);
+        source["light"]["mobile"]["keyboard"]["key"]["foreground"] = json!("#163A7A");
         let scheme = EffectiveColorScheme::Light;
         let theme = resolve_theme_source(&parse_source_value(source).unwrap(), scheme);
 
@@ -3682,43 +4249,40 @@ pub(crate) mod tests {
     #[test]
     fn library_categories_and_mobile_contrast_cover_all_built_in_themes() {
         let dir = TempDir::new();
-        let copy_id = duplicate_theme(&dir.theme(), "keytao.art-ink").unwrap();
+        write_system_palette_fixture(&dir);
+        let copy_id = duplicate_theme(&dir.theme(), "keytao.ridge").unwrap();
         let listed = list_themes(&dir.theme()).unwrap();
-        let solid_count = listed.iter().filter(|t| t.category == "solid").count();
-        let image_count = listed.iter().filter(|t| t.category == "image").count();
-        let diy_count = listed.iter().filter(|t| t.category == "diy").count();
-        assert_eq!(solid_count, 21);
-        assert_eq!(image_count, 7);
-        assert_eq!(diy_count, 15);
-        assert_eq!(
-            listed.iter().find(|t| t.id == "keytao.art-ink").unwrap().category,
-            "image"
-        );
-        assert_eq!(
-            listed.iter().find(|t| t.id == "keytao.default").unwrap().category,
-            "solid"
-        );
-        for (id, category) in [
-            ("keytao.neon", "diy"),
-            ("keytao.nebula", "diy"),
-            ("keytao.celadon", "solid"),
-        ] {
+        let expected_order = [
+            ("keytao.blank", "留白", "solid"),
+            ("keytao.peach", "蜜桃", "solid"),
+            ("keytao.phosphor", "荧屏", "solid"),
+            ("keytao.flow", "流光", "custom"),
+            ("keytao.keycap", "键帽", "custom"),
+            ("keytao.ridge", "远山", "custom"),
+            ("keytao.sky", "晴空", "custom"),
+            ("keytao.leaves", "叶影", "custom"),
+            ("keytao.material-you", "Material You", "custom"),
+            ("keytao.liquid-glass", "液态玻璃", "custom"),
+        ];
+        assert_eq!(listed.len(), expected_order.len() + 1);
+        for (index, (id, name, category)) in expected_order.into_iter().enumerate() {
             assert_eq!(
-                listed.iter().find(|t| t.id == id).unwrap().category,
-                category,
-                "{id}"
+                (listed[index].id.as_str(), listed[index].name.as_str(), listed[index].category.as_str()),
+                (id, name, category),
+                "index {index}"
             );
+            assert!(listed[index].built_in, "{id}");
         }
-        assert_eq!(
-            listed.iter().find(|t| t.id == copy_id).unwrap().category,
-            "diy"
-        );
+        assert_eq!(listed.last().unwrap().id, copy_id);
+        assert!(!listed.last().unwrap().built_in);
+        assert_eq!(listed.last().unwrap().category, "custom");
 
         for &(id, yaml) in BUILT_IN_THEMES {
-            if id == SYSTEM_THEME_ID {
-                continue;
-            }
-            let source = parse_built_in_theme(id, yaml);
+            let source = if id == SYSTEM_THEME_ID {
+                system_source(&dir.theme()).unwrap()
+            } else {
+                parse_built_in_theme(id, yaml)
+            };
             for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
                 let theme = resolve_theme_source(&source, scheme);
                 assert_mobile_contrast(id, scheme, &theme.mobile);
@@ -3778,137 +4342,228 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every text of the system presets on every surface it is drawn on.
+    /// Android unchosen default follows system palette arrival, wallpaper changes, and fallback.
     #[test]
-    fn system_presets_are_readable_on_every_surface() {
-        const TEXT: f64 = 4.5;
-        const LARGE: f64 = 3.0; // key letters and icons
-        let color = |value: &Value| rgba(value);
-        let mut failures = Vec::new();
-        for id in ["ios", "macos", "android", "windows", "gnome", "kde"] {
-            let id = format!("keytao.{id}");
-            let source = parse_built_in_theme(&id, built_in_yaml(&id).unwrap());
-            for (scheme, variant) in
-                [(EffectiveColorScheme::Light, "light"), (EffectiveColorScheme::Dark, "dark")]
-            {
-                let theme = resolve_theme_source(&source, scheme);
-                let mut pairs = Vec::new();
+    fn android_unchosen_follows_palette_and_keeps_explicit_choice() {
+        let dir = TempDir::new();
+        let theme = dir.theme();
+        fs::write(&theme, "ui:\n  colorScheme: auto\n").unwrap();
 
-                let c = &theme.candidate;
-                for (surface, background) in
-                    [("panel", theme.panel.background), ("hover", c.hover_background)]
-                {
-                    pairs.extend([
-                        (format!("{surface} candidate"), TEXT, background, c.foreground),
-                        (format!("{surface} label"), TEXT, background, c.label_color),
-                        (format!("{surface} comment"), TEXT, background, c.comment_color),
-                    ]);
-                }
-                let (nav, hint) = (&theme.navigation, &theme.mode_hint);
-                pairs.extend([
-                    ("selected candidate".into(), TEXT, c.selected_background, c.selected_foreground),
-                    ("selected label".into(), TEXT, c.selected_background, c.selected_label_color),
-                    ("selected comment".into(), TEXT, c.selected_background, c.selected_comment_color),
-                    ("pressed candidate".into(), TEXT, c.pressed_background, c.pressed_foreground),
-                    ("pressed label".into(), TEXT, c.pressed_background, c.label_color),
-                    ("pressed comment".into(), TEXT, c.pressed_background, c.comment_color),
-                    ("navigation".into(), LARGE, theme.panel.background, nav.foreground),
-                    ("navigation hover".into(), LARGE, nav.hover_background, nav.foreground),
-                    ("mode hint".into(), TEXT, hint.background, hint.foreground),
-                ]);
-                // A pressed candidate keeps the label colours it had. White ones on an accent and grey
-                // ones on a light panel share no fill, so here the candidate that is not selected wins.
-                if !matches!((id.as_str(), variant), ("keytao.macos" | "keytao.gnome", "light")) {
-                    pairs.extend([
-                        ("pressed selected label".into(), TEXT, c.pressed_background, c.selected_label_color),
-                        ("pressed selected comment".into(), TEXT, c.pressed_background, c.selected_comment_color),
-                    ]);
-                }
+        // 1. Fresh Android install without palette -> 留白, unchosen.
+        assert!(refresh_current_theme_unlocked_for(&theme, "android").unwrap());
+        assert!(!refresh_current_theme_unlocked_for(&theme, "android").unwrap());
+        assert!(is_theme_unchosen(&theme).unwrap());
+        assert!(read_base(&theme).unwrap().get("themeId").is_none());
+        let blank_light = resolve_theme_source(
+            &parse_built_in_theme(BLANK_THEME_ID, built_in_yaml(BLANK_THEME_ID).unwrap()),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(
+            crate::resolve_compiled_theme_yaml(
+                &fs::read_to_string(&theme).unwrap(),
+                EffectiveColorScheme::Light
+            )
+            .mobile["keyboard"]["background"],
+            blank_light.mobile["keyboard"]["background"]
+        );
 
-                // iOS derives unset fields in its own way, so the presets leave none to it.
-                let mut overrides = source.value["mobile"].clone();
-                merge(&mut overrides, &source.value[variant]["mobile"]);
-                let mobile = &theme.mobile;
-                for ios in [false, true] {
-                    let dark = scheme == EffectiveColorScheme::Dark;
-                    let resolved = crate::mobile_theme::resolve_mobile_theme_for_platform(
-                        &theme, &overrides, dark, ios,
-                    );
-                    assert!(&resolved == mobile, "{id} {variant} ios={ios}");
-                }
+        // 2. System palette arrives -> moves to Material You while staying unchosen.
+        assert!(set_system_palette_for(&theme, Some(SDK_PALETTE), "android").unwrap());
+        assert!(is_theme_unchosen(&theme).unwrap());
+        assert!(read_base(&theme).unwrap().get("themeId").is_none());
+        let mat_accent = crate::resolve_compiled_theme_yaml(
+            &fs::read_to_string(&theme).unwrap(),
+            EffectiveColorScheme::Light,
+        )
+        .ui
+        .accent_color;
+        assert_eq!(mat_accent, crate::parse_color("#475D92"));
+        assert!(!refresh_current_theme_unlocked_for(&theme, "android").unwrap());
 
-                let ground = color(&mobile["keyboard"]["background"]);
-                for (key, large, spec) in [
-                    ("letter", true, json!({"label": "a"})),
-                    ("accent", false, json!({"label": "a", "style": "accent"})),
-                    ("mode", false, json!({"label": "m", "action": {"type": "mode"}})),
-                    ("space", false, json!({"label": "s", "action": {"type": "space"}})),
-                    ("enter", false, json!({"label": "e", "action": {"type": "enter"}})),
-                    ("backspace", true, json!({"label": "b", "action": {"type": "backspace"}})),
-                    ("shift", true, json!({"label": "s", "action": {"type": "shift"}})),
-                ] {
-                    let spec = serde_json::from_value(spec).unwrap();
-                    let min = if large { LARGE } else { TEXT };
-                    for (state, selected, shift_on) in
-                        [("", false, false), (" selected", true, false), (" on", false, true)]
-                    {
-                        let style = crate::mobile_theme::resolve_mobile_key_style_at(
-                            mobile, &spec, None, false, selected, shift_on,
-                        );
-                        let up = over(color(&style["background"]), ground);
-                        let down = over(color(&style["pressedBackground"]), ground);
-                        let hint = color(&style["hintForeground"]);
-                        pairs.extend([
-                            (format!("{key}{state}"), min, up, color(&style["foreground"])),
-                            (format!("{key}{state} hint"), TEXT, up, hint),
-                            (format!("{key}{state} pressed"), min, down, color(&style["pressedForeground"])),
-                            (format!("{key}{state} pressed hint"), TEXT, down, hint),
-                        ]);
-                    }
-                }
+        // 3. Wallpaper changes -> follows the new palette.
+        let updated_palette = SDK_PALETTE.replace("#475D92", "#A40065");
+        assert!(set_system_palette_for(&theme, Some(&updated_palette), "android").unwrap());
+        assert!(is_theme_unchosen(&theme).unwrap());
+        assert_eq!(
+            crate::resolve_compiled_theme_yaml(
+                &fs::read_to_string(&theme).unwrap(),
+                EffectiveColorScheme::Light
+            )
+            .ui
+            .accent_color,
+            crate::parse_color("#A40065")
+        );
 
-                let tools = &mobile["keyboard"]["toolbar"];
-                let bar = &mobile["candidateBar"];
-                let strip = over(color(&bar["background"]), ground);
-                for (text, surface, under, fields) in [
-                    (tools, "background", ground, &["foreground"][..]),
-                    (tools, "buttonBackground", ground, &["foreground"]),
-                    (tools, "activeBackground", ground, &["foreground"]),
-                    (tools, "selectedBackground", ground, &["selectedForeground"]),
-                    (tools, "pressedBackground", ground, &["selectedForeground"]),
-                    (bar, "background", ground, &["preeditForeground"]),
-                    (bar, "itemBackground", strip, &["foreground", "labelColor", "commentColor"]),
-                    (bar, "expandedBackground", ground, &["foreground", "labelColor", "commentColor"]),
-                    (
-                        bar,
-                        "selectedBackground",
-                        strip,
-                        &["selectedForeground", "selectedLabelColor", "selectedCommentColor"],
-                    ),
-                ] {
-                    for field in fields {
-                        let background = over(color(&text[surface]), under);
-                        pairs.push((format!("{surface} {field}"), TEXT, background, color(&text[*field])));
-                    }
-                }
+        // 4. Palette removed or broken -> falls back to 留白 without a reset loop.
+        fs::write(system_palette_path(&theme), "{broken").unwrap();
+        assert!(refresh_current_theme_unlocked_for(&theme, "android").unwrap());
+        assert!(!refresh_current_theme_unlocked_for(&theme, "android").unwrap());
+        assert!(is_theme_unchosen(&theme).unwrap());
+        assert_eq!(
+            crate::resolve_compiled_theme_yaml(
+                &fs::read_to_string(&theme).unwrap(),
+                EffectiveColorScheme::Light
+            )
+            .mobile["keyboard"]["background"],
+            blank_light.mobile["keyboard"]["background"]
+        );
 
-                // Each end of the bubble, and its solid colour for readers without gradients.
-                let bubble = &mobile["keyboard"]["bubble"];
-                let ends = bubble["backgroundGradient"].as_array().into_iter().flatten();
-                for fill in ends.chain([&bubble["background"]]) {
-                    pairs.push(("bubble".into(), TEXT, color(fill), color(&bubble["foreground"])));
-                }
+        // 5. Explicitly choosing 留白 on Android keeps 留白 even when a palette arrives.
+        apply_theme(&theme, BLANK_THEME_ID).unwrap();
+        assert!(!is_theme_unchosen(&theme).unwrap());
+        assert_eq!(read_base(&theme).unwrap()["themeId"], BLANK_THEME_ID);
+        assert!(set_system_palette_for(&theme, Some(SDK_PALETTE), "android").unwrap());
+        assert_eq!(read_base(&theme).unwrap()["themeId"], BLANK_THEME_ID);
+        assert_eq!(
+            crate::resolve_compiled_theme_yaml(
+                &fs::read_to_string(&theme).unwrap(),
+                EffectiveColorScheme::Light
+            )
+            .mobile["keyboard"]["background"],
+            blank_light.mobile["keyboard"]["background"]
+        );
+    }
 
-                for (name, min, background, foreground) in pairs {
-                    assert_eq!(background.alpha, 255, "{id} {variant} {name}");
-                    let ratio = f64::from(crate::contrast_ratio(background, foreground));
-                    if ratio < min {
-                        failures.push(format!("{id} {variant} {name}: {ratio:.2} < {min}"));
-                    }
+    #[test]
+    fn migration_selects_platform_default_for_android_ios_and_desktop() {
+        let legacy_standard = compile_theme(&crate::default_look::source(), "ui:\n  colorScheme: dark\n").unwrap();
+        for (os, with_palette, expected_id) in [
+            ("android", true, SYSTEM_THEME_ID),
+            ("android", false, BLANK_THEME_ID),
+            ("ios", false, LIQUID_GLASS_THEME_ID),
+            ("macos", false, BLANK_THEME_ID),
+            ("windows", false, BLANK_THEME_ID),
+            ("linux", false, BLANK_THEME_ID),
+        ] {
+            for seed in [
+                legacy_standard.clone(),
+                "version: 2\nthemeId: keytao.system\nui:\n  colorScheme: dark\n".to_owned(),
+                "version: 2\nthemeId: keytao.never-existed\nui:\n  colorScheme: dark\n".to_owned(),
+                "version: 2\nui:\n  colorScheme: dark\n".to_owned(),
+            ] {
+                let dir = TempDir::new();
+                let theme = dir.theme();
+                if with_palette {
+                    write_system_palette_fixture(&dir);
                 }
+                fs::write(&theme, &seed).unwrap();
+                assert!(migrate_current_theme_once_for(&theme, os).unwrap(), "{os} {with_palette}");
+                assert!(!migrate_current_theme_once_for(&theme, os).unwrap(), "{os} {with_palette}");
+                assert!(is_theme_unchosen(&theme).unwrap(), "{os} {with_palette}");
+                assert!(read_base(&theme).unwrap().get("themeId").is_none());
+                let expected = if expected_id == SYSTEM_THEME_ID {
+                    system_source(&theme).unwrap()
+                } else {
+                    parse_built_in_theme(expected_id, built_in_yaml(expected_id).unwrap())
+                };
+                let resolved = crate::resolve_compiled_theme_yaml(
+                    &fs::read_to_string(&theme).unwrap(),
+                    EffectiveColorScheme::Dark,
+                );
+                let target = resolve_theme_source(&expected, EffectiveColorScheme::Dark);
+                assert_eq!(resolved.mobile["keyboard"]["background"], target.mobile["keyboard"]["background"], "{os} {expected_id}");
+                assert_eq!(resolved.ui.color_scheme, UiColorScheme::Dark);
             }
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn quick_controls_visibly_change_and_stay_readable_on_all_three_defaults() {
+        let dir = TempDir::new();
+        write_system_palette_fixture(&dir);
+        let defaults = [
+            parse_built_in_theme(BLANK_THEME_ID, built_in_yaml(BLANK_THEME_ID).unwrap()),
+            parse_built_in_theme(LIQUID_GLASS_THEME_ID, built_in_yaml(LIQUID_GLASS_THEME_ID).unwrap()),
+            system_source(&dir.theme()).unwrap(),
+        ];
+        for base_source in defaults {
+            let id = base_source.id().to_owned();
+            // 1. Accent visibly changes both PC and mobile and keeps text readable (>= 4.5).
+            for accent in ["#16A34A", "#FFD400", "#101010", "#D87A32"] {
+                let edited = edit_source_settings(
+                    base_source.clone(),
+                    Some(accent.into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_ne!(look(&base_source), look(&edited), "{id} accent {accent}");
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let before = resolve_theme_source(&base_source, scheme);
+                    let after = resolve_theme_source(&edited, scheme);
+                    assert_ne!(
+                        before.mobile, after.mobile,
+                        "{id} {scheme:?} mobile did not change for accent {accent}"
+                    );
+                    let enter = &after.mobile["keyboard"]["keyTypes"]["enter"];
+                    let backdrop = if scheme == EffectiveColorScheme::Dark {
+                        crate::rgba(20, 22, 26, 255)
+                    } else {
+                        crate::rgba(255, 255, 255, 255)
+                    };
+                    let kb_bg = over(rgba(&after.mobile["keyboard"]["background"]), backdrop);
+                    let enter_bg = over(rgba(&enter["background"]), kb_bg);
+                    let enter_fg = over(rgba(&enter["foreground"]), enter_bg);
+                    let ratio = crate::contrast_ratio(enter_bg, enter_fg);
+                    assert!(ratio >= 4.5, "{id} {scheme:?} enter contrast {ratio:.2} for {accent}");
+                }
+            }
+            // 2. Ground visibly changes both PC and mobile and keeps text readable (>= 4.5).
+            for ground in ["#1C1D21", "#F2E9D8"] {
+                let edited = edit_source_settings(
+                    base_source.clone(),
+                    None,
+                    None,
+                    Some(ground.into()),
+                    None,
+                    None,
+                )
+                .unwrap();
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let before = resolve_theme_source(&base_source, scheme);
+                    let after = resolve_theme_source(&edited, scheme);
+                    assert_ne!(before.panel.background, after.panel.background, "{id} {scheme:?}");
+                    assert_ne!(
+                        before.mobile["keyboard"]["background"],
+                        after.mobile["keyboard"]["background"],
+                        "{id} {scheme:?}"
+                    );
+                    let backdrop = if scheme == EffectiveColorScheme::Dark {
+                        crate::rgba(20, 22, 26, 255)
+                    } else {
+                        crate::rgba(255, 255, 255, 255)
+                    };
+                    let panel_bg = over(after.panel.background, backdrop);
+                    let ratio = crate::contrast_ratio(panel_bg, over(after.candidate.foreground, panel_bg));
+                    assert!(ratio >= 4.5, "{id} {scheme:?} panel contrast {ratio:.2} on {ground}");
+                    let kb_bg = over(rgba(&after.mobile["keyboard"]["background"]), backdrop);
+                    let key_bg = over(rgba(&after.mobile["keyboard"]["key"]["background"]), kb_bg);
+                    let key_fg = over(rgba(&after.mobile["keyboard"]["key"]["foreground"]), key_bg);
+                    let kratio = crate::contrast_ratio(key_bg, key_fg);
+                    assert!(kratio >= 4.5, "{id} {scheme:?} key contrast {kratio:.2} on {ground}");
+                }
+            }
+            // 3. Corner radius visibly changes both PC panel and mobile keys.
+            let edited = edit_source_settings(
+                base_source.clone(),
+                None,
+                Some(Some(3.0)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let before = resolve_theme_source(&base_source, EffectiveColorScheme::Light);
+            let after = resolve_theme_source(&edited, EffectiveColorScheme::Light);
+            assert_eq!(after.panel.corner_radius, 3.0, "{id}");
+            assert_ne!(
+                before.mobile["keyboard"]["key"]["cornerRadius"],
+                after.mobile["keyboard"]["key"]["cornerRadius"],
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -3926,15 +4581,23 @@ pub(crate) mod tests {
             DEFAULT_THEME_ID
         );
         assert!(!source_path(&dir.theme(), DEFAULT_THEME_ID).exists());
-        let current = resolve_theme_source(&built_in_theme(), EffectiveColorScheme::Light);
+        let current = resolve_theme_source(
+            &default_theme_source(Some(&dir.theme())),
+            EffectiveColorScheme::Dark,
+        );
+        let bg_hex = current
+            .ui
+            .background_color
+            .map(|c| format!("#{:02X}{:02X}{:02X}", c.red, c.green, c.blue))
+            .unwrap_or_default();
         crate::write_ime_ui_settings_to_path(
             &dir.theme(),
-            UiColorScheme::Light,
+            UiColorScheme::Dark,
             current.panel.orientation,
             None,
             current.font.size,
             current.ui.corner_radius,
-            String::new(),
+            bg_hex,
         )
         .unwrap();
         assert_eq!(
@@ -3942,32 +4605,33 @@ pub(crate) mod tests {
             DEFAULT_THEME_ID
         );
         assert!(!source_path(&dir.theme(), DEFAULT_THEME_ID).exists());
-        assert!(!source_path(&dir.theme(), "my.standard-2").exists());
+        assert!(!source_path(&dir.theme(), "my.blank-2").exists());
         assert_eq!(
             duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap(),
-            "my.standard-2"
+            "my.blank-2"
         );
         assert_eq!(
             duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap(),
-            "my.standard-3"
+            "my.blank-3"
         );
         crate::write_theme_ui_to_path(&dir.theme(), UiColorScheme::Auto, Some("#123456".into()))
             .unwrap();
-        assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], "my.standard-4");
+        assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], "my.blank-4");
         let builtin = import_source(DEFAULT_THEME_ID, json!({"common":{"accentColor":"#F00"}}));
         let preview = preview_theme_import(&dir.theme(), &builtin).unwrap();
         assert!(preview.conflict && !preview.can_overwrite);
         let result = import_theme(&dir.theme(), &builtin, true).unwrap();
         assert_eq!(result.disposition, "copied");
-        assert_eq!(result.id, "my.standard-5");
+        assert_eq!(result.id, "my.blank-5");
         assert!(delete_theme(&dir.theme(), "keytao.other").is_err());
-        delete_theme(&dir.theme(), "my.standard-4").unwrap();
-        assert_eq!(
-            read_base(&dir.theme()).unwrap()["themeId"],
-            DEFAULT_THEME_ID
-        );
+        delete_theme(&dir.theme(), "my.blank-4").unwrap();
+        assert!(is_theme_unchosen(&dir.theme()).unwrap());
+        assert!(list_themes(&dir.theme())
+            .unwrap()
+            .into_iter()
+            .any(|entry| entry.id == DEFAULT_THEME_ID && entry.current));
         assert!(refresh_current_theme(&dir.theme()).is_ok());
-        assert!(!source_path(&dir.theme(), "my.standard-4").exists());
+        assert!(!source_path(&dir.theme(), "my.blank-4").exists());
     }
 
     #[test]
@@ -4091,7 +4755,10 @@ pub(crate) mod tests {
     #[test]
     fn a_share_from_before_a_built_in_was_renamed_is_not_a_new_theme() {
         let dir = TempDir::new();
-        let mut old = json!({"version":3,"meta":{"id":"keytao.default","name":"默认","appearance":"both"}});
+        let mut old =
+            parse_built_in_theme(LIQUID_GLASS_THEME_ID, built_in_yaml(LIQUID_GLASS_THEME_ID).unwrap())
+                .value;
+        old["meta"]["name"] = json!("系统液态玻璃");
         let imported = import_theme(&dir.theme(), &old.to_string(), false).unwrap();
         assert_eq!(imported.disposition, "alreadyInstalled");
         old["common"]["accentColor"] = json!("#123456");
@@ -4134,7 +4801,11 @@ pub(crate) mod tests {
         export_theme(&theme, "my.linked").unwrap();
         duplicate_theme(&theme, "my.linked").unwrap();
         delete_theme(&theme, "my.linked").unwrap();
-        assert_eq!(read_base(&theme).unwrap()["themeId"], DEFAULT_THEME_ID);
+        assert!(is_theme_unchosen(&theme).unwrap());
+        assert!(list_themes(&theme)
+            .unwrap()
+            .into_iter()
+            .any(|item| item.id == DEFAULT_THEME_ID && item.current));
     }
 
     #[test]
@@ -4243,10 +4914,8 @@ pub(crate) mod tests {
                 delete_theme(&dir.theme(), "my.broken").unwrap();
                 assert!(!path.exists());
                 if active {
-                    assert_eq!(
-                        read_base(&dir.theme()).unwrap()["themeId"],
-                        DEFAULT_THEME_ID
-                    );
+                    assert!(read_base(&dir.theme()).unwrap().get("themeId").is_none());
+                    assert!(is_theme_unchosen(&dir.theme()).unwrap());
                     assert!(fs::read_dir(&dir.0).unwrap().any(|entry| {
                         let path = entry.unwrap().path();
                         path.extension().and_then(|extension| extension.to_str()) == Some("bak")
