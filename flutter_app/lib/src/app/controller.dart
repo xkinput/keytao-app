@@ -2839,8 +2839,14 @@ class AppController extends ChangeNotifier {
     _watchCurrentSchema();
     await _readSchemas();
     await _readSchemaSwitches();
+    await _readActiveSchemaLogo();
+  }
+
+  Future<void> _readActiveSchemaLogo() async {
     final logoPath = await core.activeSchemaLogoPath();
+    if (_disposed) return;
     if (logoPath != null) await _readSchemaLogoVersion(logoPath);
+    if (_disposed) return;
     activeSchemaLogoPath = logoPath;
   }
 
@@ -2948,6 +2954,7 @@ class AppController extends ChangeNotifier {
       final previous = _activePreviewTarget;
       await _readSchemas(refreshKeyboardOnChange: true);
       await _readSchemaSwitches();
+      await _readActiveSchemaLogo();
       if (previous != _activePreviewTarget) {
         unawaited(refreshCandidatePreview());
       }
@@ -3000,6 +3007,7 @@ class AppController extends ChangeNotifier {
       await refreshIsolatedPackages(notify: false);
       await _readSchemas(refreshKeyboardOnChange: true);
       await _readSchemaSwitches();
+      await _readActiveSchemaLogo();
       if (previous != _activePreviewTarget ||
           previousEngineEnabled != inputEngineEnabled) {
         unawaited(refreshCandidatePreview());
