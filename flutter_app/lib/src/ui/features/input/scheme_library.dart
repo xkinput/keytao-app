@@ -9,6 +9,7 @@ import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../library/cloud_transfer.dart';
+import '../search/search_reveal.dart' show SearchReveal;
 import 'add_scheme.dart';
 import 'addon_view.dart';
 import 'model_shelf.dart';
@@ -32,6 +33,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
   late bool _storageReady;
   String? _adding;
   String? _addError;
+  late SearchReveal _reveal = SearchReveal.of(_c);
 
   AppController get _c => widget.controller;
 
@@ -60,6 +62,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     super.initState();
     _resetBundled();
     _c.addListener(_onControllerChanged);
+    _reveal.addListener(_onRevealChanged);
     _onControllerChanged();
   }
 
@@ -69,15 +72,23 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     if (oldWidget.controller != _c) {
       _resetBundled();
       oldWidget.controller.removeListener(_onControllerChanged);
+      _reveal.removeListener(_onRevealChanged);
+      _reveal = SearchReveal.of(_c);
       _c.addListener(_onControllerChanged);
+      _reveal.addListener(_onRevealChanged);
       _onControllerChanged();
     }
   }
 
   @override
   void dispose() {
+    _reveal.removeListener(_onRevealChanged);
     _c.removeListener(_onControllerChanged);
     super.dispose();
+  }
+
+  void _onRevealChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onControllerChanged() {
@@ -199,7 +210,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         SchemeFilters(
           controller: c,
           order: tagOrder,
-          onChanged: () => setState(() {}),
+          onChanged: () {
+            _reveal.clearRevealedScheme();
+            setState(() {});
+          },
         ),
         if (errors.isNotEmpty || downloading)
           Column(
@@ -370,11 +384,13 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     final groupRank = {
       for (final (index, tag) in tagOrder.indexed) tag: index,
     };
+    final revealedScheme = _reveal.revealedSchemeKey;
     final ordered = _libraryOrder(
       keys.where(
         (key) =>
             !c.isSchemeHidden(key) &&
-            c.schemeLibraryTags.contains(_tagOf(c, key)),
+            (c.schemeLibraryTags.contains(_tagOf(c, key)) ||
+                key == revealedScheme),
       ),
       inUse: (key) => key == activeKey && downloaded.contains(key),
       downloaded: downloaded.contains,

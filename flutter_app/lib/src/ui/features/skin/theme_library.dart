@@ -9,6 +9,7 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchReveal;
 import 'storage_missing.dart';
 import 'theme_actions.dart';
 import 'theme_cards.dart';
@@ -45,6 +46,9 @@ enum _Group {
       ? image
       : builtIn;
 }
+
+/// Group name shown in search breadcrumbs (`皮肤与键盘 › <category>`).
+String themeGroupLabel(ThemeSummaryDto theme) => _Group.of(theme).label;
 
 /// 输入主题: every theme of the input method and the current one.
 class ThemeLibrarySection extends StatefulWidget {
@@ -95,6 +99,8 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   ThemeSummaryDto? get _current =>
       _themes.where((theme) => theme.current).firstOrNull;
 
+  late final SearchReveal _reveal = SearchReveal.of(_controller);
+
   @override
   void initState() {
     super.initState();
@@ -104,13 +110,28 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     _savingTheme = _controller.savingTheme;
     _canSaveTheme = _controller.canSaveTheme;
     _controller.addListener(_controllerChanged);
+    _reveal.addListener(_revealChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
   @override
   void dispose() {
+    _reveal.removeListener(_revealChanged);
     _controller.removeListener(_controllerChanged);
     super.dispose();
+  }
+
+  void _revealChanged() {
+    final targetId = _reveal.revealedThemeId;
+    if (targetId == null || !mounted || !_loaded) return;
+    final found = _themes.where((theme) => theme.id == targetId).firstOrNull;
+    if (found == null) return;
+    final group = _Group.of(found);
+    if (_group != group) {
+      setState(() => _group = group);
+    } else {
+      setState(() {});
+    }
   }
 
   void _controllerChanged() {
@@ -172,6 +193,13 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         if (_group == null ||
             (current != null && current.id != _lastCurrentId && !isFreshFork)) {
           _group = current == null ? _Group.system : _Group.of(current);
+        }
+        final revealId = _reveal.revealedThemeId;
+        if (revealId != null) {
+          final target = visible
+              .where((theme) => theme.id == revealId)
+              .firstOrNull;
+          if (target != null) _group = _Group.of(target);
         }
         _lastCurrentId = current?.id;
         _loaded = true;
@@ -548,6 +576,10 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         if (_Group.of(theme) == group) theme,
     ];
     final themes = themesOf(group);
+    final revealId = _reveal.revealedThemeId;
+    final revealIndex = revealId == null
+        ? -1
+        : themes.indexWhere((theme) => theme.id == revealId);
     return [
       Segmented<_Group>(
         key: const ValueKey('theme-groups'),
@@ -558,7 +590,10 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
             group: '${group.label} ${themesOf(group).length}',
         },
         value: group,
-        onChanged: (group) => setState(() => _group = group),
+        onChanged: (group) {
+          _reveal.clearRevealedTheme();
+          setState(() => _group = group);
+        },
       ),
       if (themes.isEmpty)
         _empty(group)
@@ -579,6 +614,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
                   : null,
             ),
             current: themes.indexWhere((theme) => theme.current),
+            revealIndex: revealIndex,
           ),
         ),
     ];
@@ -588,6 +624,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     int count,
     IndexedWidgetBuilder card, {
     int current = -1,
+    int revealIndex = -1,
     double? height,
   }) =>
       widget.quickSwitch &&
@@ -596,12 +633,14 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
       ? ThemeStrip(
           count: count,
           current: current,
+          revealIndex: revealIndex,
           height: height,
           card: card,
         )
       : ThemeGrid(
           count: count,
           current: current,
+          revealIndex: revealIndex,
           whole: !widget.quickSwitch,
           card: card,
         );

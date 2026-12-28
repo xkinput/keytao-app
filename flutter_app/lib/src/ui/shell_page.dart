@@ -6,6 +6,7 @@ import '../app/options.dart';
 import 'app_icons.dart';
 import 'components/components.dart';
 import 'features/account/login.dart';
+import 'features/search/app_search.dart' show showAppSearch;
 import 'notices.dart';
 import 'shell_frame.dart';
 
@@ -47,7 +48,13 @@ class ShellPage extends StatelessWidget {
           ? const []
           : [
               _star(context),
-              if (WidthClass.of(context) == WidthClass.compact)
+              if (WidthClass.of(context) == WidthClass.compact) ...[
+                AppIconButton(
+                  AppIcons.search,
+                  key: const ValueKey('phone-search-button'),
+                  label: '搜索',
+                  onPress: () => showAppSearch(context, controller),
+                ),
                 AppIconButton(
                   AppIcons.user,
                   label: accountLabel(controller),
@@ -56,6 +63,7 @@ class ShellPage extends StatelessWidget {
                       : null,
                   onPress: () => showAccountDialog(context, controller),
                 ),
+              ],
             ],
       banner: notices == null
           ? null

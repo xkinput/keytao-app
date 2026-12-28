@@ -5,6 +5,7 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 
 /// The system input method of a desktop, with the engine switch in it.
 class DesktopImeCard extends StatelessWidget {
@@ -268,35 +269,39 @@ class _EngineRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final palette = AppPalette.of(context);
-    return Container(
-      padding: const EdgeInsets.only(top: 9, bottom: 2),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: palette.line)),
-      ),
-      child: Row(
-        spacing: AppSpace.s12,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  AppStrings.algorithmEngine,
-                  style: AppDensity.of(context).labelStyle,
-                ),
-                Text(
-                  engineHint(c),
-                  style: AppType.caption.copyWith(color: palette.muted),
-                ),
-              ],
+    return SearchMark(
+      label: AppStrings.algorithmEngine,
+      radius: AppRadius.md,
+      child: Container(
+        padding: const EdgeInsets.only(top: 9, bottom: 2),
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: palette.line)),
+        ),
+        child: Row(
+          spacing: AppSpace.s12,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    AppStrings.algorithmEngine,
+                    style: AppDensity.of(context).labelStyle,
+                  ),
+                  Text(
+                    engineHint(c),
+                    style: AppType.caption.copyWith(color: palette.muted),
+                  ),
+                ],
+              ),
             ),
-          ),
-          AppSwitch(
-            label: AppStrings.algorithmEngine,
-            value: c.inputEngineEnabled,
-            onChanged: c.busy ? null : c.setInputEngineEnabled,
-          ),
-        ],
+            AppSwitch(
+              label: AppStrings.algorithmEngine,
+              value: c.inputEngineEnabled,
+              onChanged: c.busy ? null : c.setInputEngineEnabled,
+            ),
+          ],
+        ),
       ),
     );
   }
