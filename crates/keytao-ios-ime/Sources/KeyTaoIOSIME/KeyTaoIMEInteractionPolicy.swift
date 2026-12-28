@@ -2719,6 +2719,69 @@ public enum KeyTaoColorMath {
         }
         return readableForeground(preferred: fallbackForeground, over: opaqueBg, minRatio: 4.5)
     }
+
+    public static func deepened(_ color: KeyTaoRgba, factor: Double) -> KeyTaoRgba {
+        let scale = max(0, min(1, 1 - factor))
+        return KeyTaoRgba(
+            red: Int((Double(color.red) * scale).rounded()),
+            green: Int((Double(color.green) * scale).rounded()),
+            blue: Int((Double(color.blue) * scale).rounded()),
+            alpha: color.alpha
+        )
+    }
+
+    public static func toolbarButtonForeground(
+        foreground: KeyTaoRgba,
+        selectedForeground: KeyTaoRgba,
+        buttonBackground: KeyTaoRgba,
+        activeBackground: KeyTaoRgba,
+        selectedBackground: KeyTaoRgba,
+        pressedBackground: KeyTaoRgba,
+        barBackground: KeyTaoRgba,
+        pressed: Bool,
+        active: Bool = true,
+        selected: Bool = false,
+        glass: Bool = false
+    ) -> KeyTaoRgba {
+        if selected && !pressed {
+            let surface = glass
+                ? compositeOver(KeyTaoRgba(red: 0, green: 0, blue: 0, alpha: 26), background: barBackground)
+                : compositeOver(deepened(selectedBackground, factor: 0.11), background: barBackground)
+            return readableForeground(
+                preferred: selectedForeground,
+                over: surface,
+                fallbacks: [foreground],
+                minRatio: 4.5
+            )
+        }
+        if !pressed { return foreground }
+        let idleBackground = active ? activeBackground : buttonBackground
+        if pressedBackground == idleBackground && !selected {
+            return foreground
+        }
+        let surface: KeyTaoRgba
+        if glass {
+            let tint = pressedBackground.withAlpha(Int((Double(pressedBackground.alpha) * 0.32).rounded()))
+            let tinted = compositeOver(tint, background: barBackground)
+            surface = compositeOver(KeyTaoRgba(red: 0, green: 0, blue: 0, alpha: 46), background: tinted)
+        } else {
+            surface = compositeOver(deepened(pressedBackground, factor: 0.14), background: barBackground)
+        }
+        let prefersSelected = selected || pressedBackground == selectedBackground
+        let preferred = prefersSelected ? selectedForeground : foreground
+        let fallback = prefersSelected ? foreground : selectedForeground
+        return readableForeground(
+            preferred: preferred,
+            over: surface,
+            fallbacks: [fallback],
+            minRatio: 4.5
+        )
+    }
+}
+
+public func keyTaoKeyHintInset(cornerRadius: CGFloat, keyWidth: CGFloat) -> CGPoint {
+    let extra = max(0, min(cornerRadius, keyWidth / 2) - 8)
+    return CGPoint(x: 5 + extra * 0.45, y: 3 + extra * 0.18)
 }
 
 public struct KeyTaoRgba: Equatable {

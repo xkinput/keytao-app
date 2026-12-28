@@ -1912,4 +1912,204 @@ do {
     }
 }
 
+// =========================================================================
+// Theme list categories: 纯色 + 定制, legacy image/diy/missing land in 定制.
+// =========================================================================
+do {
+    let rawThemesJson = """
+    [
+      {"id":"keytao.blank","name":"留白","category":"solid","current":false,"builtIn":true},
+      {"id":"keytao.peach","name":"蜜桃","category":"solid","current":false,"builtIn":true},
+      {"id":"keytao.liquid-glass","name":"液态玻璃","category":"custom","current":true,"builtIn":true},
+      {"id":"keytao.flow","name":"流光","category":"custom","current":false,"builtIn":true},
+      {"id":"old.img","name":"旧图","category":"image","current":false,"builtIn":true},
+      {"id":"old.diy","name":"旧自制","category":"diy","current":false,"builtIn":false},
+      {"id":"old.none","name":"旧无类","current":false,"builtIn":true}
+    ]
+    """.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode([KeyTaoThemeOption].self, from: rawThemesJson)
+    expect(decoded.map(\.category) == ["solid", "solid", "custom", "custom", "custom", "custom", "custom"],
+           "non-solid and legacy categories must normalize to custom, got \(decoded.map(\.category))")
+
+    let view = KeyTaoIOSKeyboardView(engine: engine, config: config, theme: theme, state: .empty)
+    view.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+    view.layoutSubviews()
+    let initialElems = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let rimeBtn = initialElems.first(where: { ($0.accessibilityIdentifier ?? "").contains("rime") || $0.accessibilityLabel == "Rime" }) else {
+        fail("could not locate rime toolbar button for theme list test")
+    }
+    expect(rimeBtn.accessibilityActivate(), "activate rime panel for theme list test")
+    let optionsWithThemes = KeyTaoRimeOptionsState(
+        schemas: [KeyTaoRimeSchema(id: "keytao", name: "键道6")],
+        currentSchema: KeyTaoRimeSchema(id: "keytao", name: "键道6"),
+        englishSchemaID: nil,
+        switches: [],
+        options: [:],
+        packages: [],
+        keyboards: [],
+        themes: decoded
+    )
+    view.update(rimeOptions: optionsWithThemes)
+    view.layoutSubviews()
+    let elems = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let labels = elems.compactMap(\.accessibilityLabel)
+    let expectedOrder = ["留白", "蜜桃", "液态玻璃", "流光", "旧图", "旧自制", "旧无类"]
+    let presentOrder = labels.filter { expectedOrder.contains($0) }
+    expect(presentOrder == expectedOrder, "theme items must keep section & delivered order, got \(presentOrder)")
+    func frameOf(_ name: String) -> CGRect {
+        elems.first { $0.accessibilityLabel == name }!.accessibilityFrameInContainerSpace
+    }
+    let fBlank = frameOf("留白")
+    let fPeach = frameOf("蜜桃")
+    let fGlass = frameOf("液态玻璃")
+    let fFlow = frameOf("流光")
+    let fOldImg = frameOf("旧图")
+    let fOldDiy = frameOf("旧自制")
+    let fOldNone = frameOf("旧无类")
+    expect(abs(fBlank.minY - fPeach.minY) < 1, "纯色 themes share the first section row")
+    expect(fGlass.minY - fPeach.maxY > 25, "定制 section header separates 纯色 and 定制")
+    expect(abs(fGlass.minY - fFlow.minY) < 1, "custom built-ins share the first 定制 row")
+    expect(fOldImg.minY - fGlass.maxY < 15 && abs(fOldImg.minY - fOldDiy.minY) < 1,
+           "legacy image/diy themes stay directly inside 定制 with no extra section header")
+    expect(fOldNone.minY - fOldImg.maxY < 15, "legacy missing-category theme stays directly inside 定制")
+}
+
+// =========================================================================
+// Missing wallpaper fallback, round-corner hint inset (spec 407), and
+// pressed toolbar button contrast (ridge light).
+// =========================================================================
+do {
+    func renderPixels(_ view: KeyTaoIOSKeyboardView) -> (width: Int, height: Int, bytes: [UInt8]) {
+        let width = Int(view.bounds.width.rounded())
+        let height = Int(view.bounds.height.rounded())
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = CGContext(
+            data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: space, bitmapInfo: bitmapInfo
+        )!
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(ctx)
+        view.draw(view.bounds)
+        UIGraphicsPopContext()
+        return (width, height, bytes)
+    }
+
+    func pixel(_ img: (width: Int, height: Int, bytes: [UInt8]), x: Int, y: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+        let i = (y * img.width + x) * 4
+        return (Int(img.bytes[i]), Int(img.bytes[i + 1]), Int(img.bytes[i + 2]), Int(img.bytes[i + 3]))
+    }
+
+    // Item 2: missing picture file falls back to theme's plain background, never empty/black.
+    var missingBgTheme = theme
+    missingBgTheme.mobile.candidateBar.material = nil
+    missingBgTheme.mobile.keyboard.backgroundImage = "ridge-day"
+    missingBgTheme.mobile.keyboard.backgroundGradient = nil
+    missingBgTheme.mobile.keyboard.background = KeyTaoThemeColor(red: 0xEF, green: 0xE9, blue: 0xDB, alpha: 0xFF)
+    let missingView = KeyTaoIOSKeyboardView(engine: engine, config: config, theme: missingBgTheme, state: .empty)
+    missingView.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    missingView.layoutSubviews()
+    let missingImg = renderPixels(missingView)
+    let bgPx = pixel(missingImg, x: 2, y: 285)
+    expect(abs(bgPx.r - 0xEF) <= 2 && abs(bgPx.g - 0xE9) <= 2 && abs(bgPx.b - 0xDB) <= 2 && bgPx.a == 255,
+           "missing wallpaper must draw plain background #EFE9DB, got rgba(\(bgPx.r),\(bgPx.g),\(bgPx.b),\(bgPx.a))")
+
+    // Item 5: round-corner hint inset x = 5 + e*0.45, y = 3 + e*0.18 with e = max(0, min(r, w/2) - 8).
+    var capsuleTheme = theme
+    capsuleTheme.mobile.candidateBar.material = nil
+    capsuleTheme.mobile.keyboard.backgroundImage = nil
+    capsuleTheme.mobile.keyboard.backgroundGradient = nil
+    capsuleTheme.mobile.keyboard.background = KeyTaoThemeColor(red: 0xFF, green: 0xFF, blue: 0xFF, alpha: 0xFF)
+    capsuleTheme.mobile.keyboard.key.cornerRadius = 24
+    capsuleTheme.mobile.keyboard.key.background = KeyTaoThemeColor(red: 0xFF, green: 0xFF, blue: 0xFF, alpha: 0xFF)
+    capsuleTheme.mobile.keyboard.key.foreground = KeyTaoThemeColor(red: 0xFF, green: 0xFF, blue: 0xFF, alpha: 0xFF)
+    capsuleTheme.mobile.keyboard.key.borderWidth = 0
+    capsuleTheme.mobile.keyboard.key.shadowColor = KeyTaoThemeColor(red: 0, green: 0, blue: 0, alpha: 0)
+    capsuleTheme.mobile.keyboard.key.hintForeground = KeyTaoThemeColor(red: 0xFF, green: 0x00, blue: 0x00, alpha: 0xFF)
+    capsuleTheme.mobile.keyboard.key.swipeHintForeground = KeyTaoThemeColor(red: 0xFF, green: 0x00, blue: 0x00, alpha: 0xFF)
+    capsuleTheme.mobile.keyboard.keyTypes["character"] = nil
+    capsuleTheme.mobile.keyboard.keyInsetX = 0
+    capsuleTheme.mobile.keyboard.keyInsetY = 0
+    var hintCfg = config
+    hintCfg.keyHintVisible = true
+    hintCfg.hintAlign = "left"
+    hintCfg.bottomHintAlign = "right"
+    hintCfg.rows = [[KeyTaoKeySpec(label: "a", value: "a", hint: "■", bottomHint: "■")]] + Array(KeyTaoIOSImeConfig.fallback.rows.dropFirst())
+    // Make row 0 have 10 equal keys so keyWidth ~ 35pt -> e = min(24, 17.5) - 8 = 9.5 -> hintX ~ 9.275, hintY ~ 4.71
+    hintCfg.rows[0] = (0..<10).map { i in KeyTaoKeySpec(label: "a", value: "a\(i)", hint: "■", bottomHint: "■") }
+    let hintView = KeyTaoIOSKeyboardView(engine: engine, config: hintCfg, theme: capsuleTheme, state: .empty)
+    hintView.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    hintView.layoutSubviews()
+    let hintElems = (hintView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let firstKeyFrame = hintElems.first { $0.accessibilityTraits.contains(.keyboardKey) }!.accessibilityFrameInContainerSpace
+    let hintImg = renderPixels(hintView)
+    var minRedDx = Int.max
+    var minRedDy = Int.max
+    var maxRedDx = -1
+    let kx0 = Int(firstKeyFrame.minX.rounded())
+    let ky0 = Int(firstKeyFrame.minY.rounded())
+    let kw = Int(firstKeyFrame.width.rounded())
+    let kh = Int(firstKeyFrame.height.rounded())
+    for dy in 0..<(kh / 2) {
+        for dx in 0..<(kw / 2) {
+            let p = pixel(hintImg, x: kx0 + dx, y: ky0 + dy)
+            if p.r > 200 && p.g < 100 && p.b < 100 {
+                minRedDx = min(minRedDx, dx)
+                minRedDy = min(minRedDy, dy)
+            }
+        }
+    }
+    for dy in (kh / 2)..<kh {
+        for dx in (kw / 2)..<kw {
+            let p = pixel(hintImg, x: kx0 + dx, y: ky0 + dy)
+            if p.r > 200 && p.g < 100 && p.b < 100 {
+                maxRedDx = max(maxRedDx, dx)
+            }
+        }
+    }
+    let expectedExtra = max(0, min(24, firstKeyFrame.width / 2) - 8)
+    let expectedX = 5 + expectedExtra * 0.45
+    let expectedY = 3 + expectedExtra * 0.18
+    expect(minRedDx != Int.max && CGFloat(minRedDx) >= expectedX - 1.5,
+           "capsule top-left hint must start around x=\(expectedX), got minRedDx=\(minRedDx)")
+    expect(minRedDy != Int.max && CGFloat(minRedDy) >= expectedY - 1.5,
+           "capsule top-left hint must start around y=\(expectedY), got minRedDy=\(minRedDy)")
+    let rightMargin = firstKeyFrame.width - CGFloat(maxRedDx + 1)
+    expect(maxRedDx >= 0 && rightMargin >= expectedX - 2.0,
+           "capsule bottom-right hint must mirror right inset ~\(expectedX), got rightMargin=\(rightMargin)")
+
+    // Item 6: pressed toolbar button keeps readable foreground on ridge light pressedBackground.
+    var ridgeToolbarTheme = theme
+    ridgeToolbarTheme.mobile.candidateBar.material = nil
+    ridgeToolbarTheme.mobile.keyboard.backgroundImage = nil
+    ridgeToolbarTheme.mobile.keyboard.backgroundGradient = nil
+    ridgeToolbarTheme.mobile.keyboard.background = KeyTaoThemeColor(red: 0xEF, green: 0xE9, blue: 0xDB, alpha: 0xFF)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.background = KeyTaoThemeColor(red: 0, green: 0, blue: 0, alpha: 0)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.foreground = KeyTaoThemeColor(red: 0x2F, green: 0x2A, blue: 0x25, alpha: 0xFF)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.selectedForeground = KeyTaoThemeColor(red: 0xFB, green: 0xF4, blue: 0xE6, alpha: 0xFF)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.buttonBackground = KeyTaoThemeColor(red: 0xFB, green: 0xF7, blue: 0xEC, alpha: 0x59)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.activeBackground = KeyTaoThemeColor(red: 0xFB, green: 0xF7, blue: 0xEC, alpha: 0x59)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.selectedBackground = KeyTaoThemeColor(red: 0xA9, green: 0x2C, blue: 0x1D, alpha: 0xFF)
+    ridgeToolbarTheme.mobile.keyboard.toolbar.pressedBackground = KeyTaoThemeColor(red: 0xFB, green: 0xF7, blue: 0xEC, alpha: 0xCC)
+    let tbView = KeyTaoIOSKeyboardView(engine: engine, config: config, theme: ridgeToolbarTheme, state: .empty)
+    tbView.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    tbView.layoutSubviews()
+    let tbElems = (tbView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let rimeToolbarBtn = tbElems.first { $0.accessibilityLabel == "Rime" }!
+    let btnFrame = rimeToolbarBtn.accessibilityFrameInContainerSpace
+    expect(tbView.beginAuxiliaryTouch(at: CGPoint(x: btnFrame.midX, y: btnFrame.midY)), "press Rime toolbar button")
+    let tbImg = renderPixels(tbView)
+    var darkSignPixels = 0
+    for y in Int(btnFrame.minY + 4)..<Int(btnFrame.maxY - 4) {
+        for x in Int(btnFrame.minX + 4)..<Int(btnFrame.maxX - 4) {
+            let p = pixel(tbImg, x: x, y: y)
+            if p.r < 110 && p.g < 110 && p.b < 110 { darkSignPixels += 1 }
+        }
+    }
+    expect(darkSignPixels > 10,
+           "pressed toolbar button on ridge light must draw dark readable sign (#2F2A25), got darkSignPixels=\(darkSignPixels)")
+}
+
 print("PASS: RimeSwitchPanelTests")

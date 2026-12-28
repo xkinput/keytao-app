@@ -240,7 +240,8 @@ private func makeTestTTC(faces: [Data]) -> Data {
 installDirectoryListingCounter()
 
 // Every start of the keyboard reads this one. A field that it lacks ends the process here.
-precondition(KeyTaoImeTheme.fallback.mobile.keyboard.bubble != nil)
+precondition(KeyTaoImeTheme.fallback.mobile.candidateBar.material == "liquid")
+expect(!KeyTaoImeTheme.fallback.mobile.isDark, "Bundled iOS fallback must be liquid-glass light")
 expect(KeyTaoImeTheme.fallback.font.effectiveFile == nil, "Bundled fallback should not have effectiveFile")
 expect(KeyTaoImeTheme.fallback.font.effectiveIndex == nil, "Bundled fallback should not have effectiveIndex")
 
@@ -547,5 +548,28 @@ registry.registerFontURL = realRegister
 expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0, directoryStamp: "stamp-ok"), "Directory stamp change should retry and succeed")
 let recovered = UIFont.keytaoThemeFont(family: "KeyTaoTestA", file: fontAURL.path, index: 0, size: 18, weight: .regular)
 expect(fontURL(recovered) == fontAURL, "Recovered font should draw from fontAURL")
+
+// 9. Bundled picture IDs: 12 new built-ins, 3 retired built-ins, and custom-<64 hex>.
+do {
+    let root = tempDir
+    let validBuiltins = [
+        "ridge-day", "ridge-day-panel", "ridge-night", "ridge-night-panel",
+        "sky-day", "sky-day-panel", "sky-night", "sky-night-panel",
+        "leaves-day", "leaves-day-panel", "leaves-night", "leaves-night-panel",
+        "ink-mist", "tidal-blue", "dune-light",
+    ]
+    for id in validBuiltins {
+        let url = KeyboardBackgroundImage.file(root: root, id: id)
+        expect(url?.lastPathComponent == "\(id).png", "bundled background id '\(id)' must be accepted")
+    }
+    let customId = "custom-" + String(repeating: "a1b2c3d4", count: 8)
+    expect(
+        KeyboardBackgroundImage.file(root: root, id: customId)?.lastPathComponent == "\(customId).png",
+        "custom 64-hex background id must be accepted"
+    )
+    for bad in ["", "ridge", "ridge-day-extra", "../ridge-day", "custom-1234", "custom-" + String(repeating: "A", count: 64)] {
+        expect(KeyboardBackgroundImage.file(root: root, id: bad) == nil, "invalid background id '\(bad)' must be rejected")
+    }
+}
 
 print("The keyboard reads its bundled theme and \(CommandLine.arguments.count - 1) resolved themes, and imported font tests passed")

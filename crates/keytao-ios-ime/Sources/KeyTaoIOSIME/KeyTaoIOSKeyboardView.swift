@@ -4468,7 +4468,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     let plain = !candidate.selected && !pressed
                     if let separator, plain, let end = plainEnd {
                         separator.setFill()
-                        UIRectFill(CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - 11, width: 1, height: 22))
+                        UIRectFillUsingBlendMode(CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - 11, width: 1, height: 22), .normal)
                     }
                     plainEnd = plain ? option.maxX : nil
                     drawCandidateOption(candidate, rect: option, pressed: pressed, stacked: stacked)
@@ -4620,7 +4620,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func drawBannerBackButton(_ rect: CGRect, pressed: Bool) {
         drawToolbarSurface(rect, pressed: pressed, active: false, selected: false)
-        let color = (pressed ? theme.mobile.keyboard.toolbar.selectedForeground : theme.mobile.keyboard.toolbar.foreground).uiColor
+        let color = toolbarForegroundColor(pressed: pressed, active: false, selected: false)
         drawToolbarIcon(.back, in: rect, color: color)
     }
 
@@ -4818,16 +4818,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                     toolbar.pressedBackground.uiColor.setFill()
                     UIBezierPath(roundedRect: rect, cornerRadius: min(9, toolbar.buttonCornerRadius)).fill()
                 }
-                let iconColor = KeyTaoColorMath.readableForeground(
-                    preferred: (pressed ? toolbar.selectedForeground : toolbar.foreground).rgba,
-                    over: effectiveKbBg,
-                    fallbacks: [keyStyle.foreground.rgba, theme.mobile.candidateBar.foreground.rgba],
-                    minRatio: 4.5
-                ).uiColor
+                let iconColor = toolbarForegroundColor(pressed: pressed, active: false, selected: false)
                 drawChevronBackIcon(in: rect, color: iconColor, size: 20)
             } else {
                 drawToolbarSurface(rect, pressed: pressed, active: true, selected: false)
-                let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
+                let color = toolbarForegroundColor(pressed: pressed, active: true, selected: false)
                 if let icon = item.action.icon {
                     drawToolbarIcon(icon, in: rect, color: color)
                 }
@@ -5175,7 +5170,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 context.saveGState()
                 browseSeparatorColor().setFill()
                 let inset = bodyX + 4
-                UIRectFill(CGRect(x: inset, y: y, width: max(0, bounds.width - inset * 2), height: max(0.5, pixel)))
+                UIRectFillUsingBlendMode(CGRect(x: inset, y: y, width: max(0, bounds.width - inset * 2), height: max(0.5, pixel)), .normal)
                 context.restoreGState()
             }
         }
@@ -5355,7 +5350,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         if let divX = searchResultDividerX, divX >= viewport.minX && divX <= viewport.maxX {
             browseSeparatorColor().setFill()
-            UIRectFill(CGRect(x: divX, y: viewport.midY - 11, width: max(1, pixel), height: 22))
+            UIRectFillUsingBlendMode(CGRect(x: divX, y: viewport.midY - 11, width: max(1, pixel), height: 22), .normal)
         }
         context.restoreGState()
     }
@@ -5558,7 +5553,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         drawIcon(
             candidatePanelExpanded ? "\u{ea62}" : "\u{ea5f}",
             in: rect,
-            color: pressed ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
+            color: toolbarForegroundColor(pressed: pressed, active: false, selected: false),
             size: fontSize,
             fallback: candidatePanelExpanded ? "⌃" : "⌄"
         )
@@ -6684,8 +6679,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let pressed = pressedToolbar?.action.command == item.action.command && pressedToolbar?.action.label == item.action.label
         let rect = item.drawingRect ?? item.rect
         drawToolbarSurface(rect, pressed: pressed, active: true, selected: false)
-        let toolbar = theme.mobile.keyboard.toolbar
-        let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
+        let color = toolbarForegroundColor(pressed: pressed, active: true, selected: false)
         let padding: CGFloat = 13
         let inlineGap: CGFloat = 8
         let labelFont = themedFont(size: labelSize, weight: theme.font.weight)
@@ -6708,12 +6702,11 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func drawToolbarChip(_ item: ToolbarRect) {
         let pressed = pressedToolbar?.action.command == item.action.command && pressedToolbar?.action.label == item.action.label
-        let selected = pressed || item.action.selected
-        let toolbar = theme.mobile.keyboard.toolbar
         let rect = item.drawingRect ?? item.rect
         let aiActive = item.action.icon == .ai && isAiWorking
-        drawToolbarSurface(rect, pressed: pressed, active: isAccentToolbar(item.action) || aiActive, selected: item.action.selected)
-        let color = (selected ? toolbar.selectedForeground : toolbar.foreground).uiColor
+        let active = isAccentToolbar(item.action) || aiActive
+        drawToolbarSurface(rect, pressed: pressed, active: active, selected: item.action.selected)
+        let color = toolbarForegroundColor(pressed: pressed, active: active, selected: item.action.selected)
         if let icon = item.action.icon {
             drawToolbarIcon(icon, in: rect, color: color)
         } else {
@@ -6725,6 +6718,25 @@ final class KeyTaoIOSKeyboardView: UIView {
                 alignment: .center
             )
         }
+    }
+
+    private func toolbarForegroundColor(pressed: Bool, active: Bool, selected: Bool) -> UIColor {
+        let toolbar = theme.mobile.keyboard.toolbar
+        let barBg = KeyTaoColorMath.compositeOver(toolbar.background.rgba, background: effectiveKeyboardBackgroundRgba())
+        let glass = keyGlassGroup?.isHidden == false
+        return KeyTaoColorMath.toolbarButtonForeground(
+            foreground: toolbar.foreground.rgba,
+            selectedForeground: toolbar.selectedForeground.rgba,
+            buttonBackground: toolbar.buttonBackground.rgba,
+            activeBackground: toolbar.activeBackground.rgba,
+            selectedBackground: toolbar.selectedBackground.rgba,
+            pressedBackground: toolbar.pressedBackground.rgba,
+            barBackground: barBg,
+            pressed: pressed,
+            active: active,
+            selected: selected,
+            glass: glass
+        ).uiColor
     }
 
     private func toolbarButtonBackground(active: Bool, selected: Bool) -> KeyTaoThemeColor {
@@ -6964,7 +6976,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let command = actionForMode(key).type
         var keyRect = insetKey(rect)
         if let fx {
-            keyRect.origin.y += fx.offsetY
+            keyRect.origin.y += fx.offsetY(shadowBlur: style.shadowBlur, shadowOffsetY: style.shadowOffsetY)
             let x = min(fx.scale(horizontal: true), 1 + 12 / max(1, keyRect.width))
             let y = min(fx.scale(horizontal: false), 1 + 12 / max(1, keyRect.height))
             if x != 1 || y != 1 {
@@ -6973,9 +6985,9 @@ final class KeyTaoIOSKeyboardView: UIView {
                 context?.translateBy(x: -keyRect.midX, y: -keyRect.midY)
             }
         } else if !motionless, pressProgress > 0, keyGlassGroup?.isHidden != false {
-            keyRect.origin.y += pressProgress
+            keyRect.origin.y += KeyTaoIOSPressFx.sinkDepth(shadowBlur: style.shadowBlur, shadowOffsetY: style.shadowOffsetY) * pressProgress
         }
-        drawKeySurface(keyRect, style: style, pressProgress: pressProgress, fx: fx)
+        drawKeySurface(keyRect, style: style, pressProgress: pressProgress, fx: fx, motionless: motionless)
         drawShiftStateDecoration(key, rect: keyRect, style: style)
         if let fx, fx.fx.body == .labelPop {
             let k = fx.labelEnvelope
@@ -7122,13 +7134,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             .foregroundColor: (hint.count == 1 ? style.swipeHintForeground : style.hintForeground).uiColor,
         ]
         let size = resolved.text.size(withAttributes: attributes)
+        let inset = keyTaoKeyHintInset(cornerRadius: style.cornerRadius, keyWidth: rect.width)
         let x: CGFloat
         switch align {
         case "center": x = rect.midX - size.width / 2
-        case "right": x = rect.maxX - size.width - 4
-        default: x = rect.minX + 4
+        case "right": x = rect.maxX - size.width - inset.x
+        default: x = rect.minX + inset.x
         }
-        let y: CGFloat = top ? rect.minY + 1.5 : rect.maxY - size.height - 1.5
+        let y: CGFloat = top ? rect.minY + inset.y : rect.maxY - size.height - inset.y
         resolved.text.draw(at: CGPoint(x: x, y: y), withAttributes: attributes)
     }
 
@@ -7263,7 +7276,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             var itemRect = insetKey(layout.rect(for: index, viewport: rect, offset: offset))
             guard itemRect.intersects(rect) else { continue }
             if itemPressProgress > 0, keyGlassGroup?.isHidden != false {
-                itemRect.origin.y += itemPressProgress
+                itemRect.origin.y += KeyTaoIOSPressFx.sinkDepth(shadowBlur: style.shadowBlur, shadowOffsetY: style.shadowOffsetY) * itemPressProgress
             }
             drawKeySurface(itemRect, style: style, pressProgress: itemPressProgress)
 
@@ -7276,7 +7289,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func drawKeySurface(_ rect: CGRect, style: KeyTaoImeTheme.KeyStyle, pressProgress: CGFloat, fx: KeyTaoIOSPressFrame? = nil) {
+    private func drawKeySurface(
+        _ rect: CGRect,
+        style: KeyTaoImeTheme.KeyStyle,
+        pressProgress: CGFloat,
+        fx: KeyTaoIOSPressFrame? = nil,
+        motionless: Bool = false
+    ) {
         let path = UIBezierPath(roundedRect: rect, cornerRadius: style.cornerRadius)
         if let fx {
             drawPressFxSurface(rect, path: path, style: style, fx: fx)
@@ -7290,7 +7309,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             return
         }
-        drawSurfaceShadow(rect, pressed: pressProgress > 0, style: style)
+        drawSurfaceShadow(rect, pressed: pressProgress > 0, style: style, sinkAmount: motionless ? 0 : pressProgress)
         fillKeyFace(path, rect: rect, style: style, pressProgress: pressProgress)
         drawKeyOutline(style, rect: rect)
     }
@@ -7329,7 +7348,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             if fx.fx.body == .lift || fx.fx.body == .glow {
                 layers = keyShadowLayers(style: style, pressAmount: fx.progress, fx: fx.fx, highlight: fx.showsHighlight)
             } else {
-                layers = keyShadowLayers(style: style, pressAmount: fillProgress, highlight: fx.showsHighlight)
+                layers = keyShadowLayers(
+                    style: style,
+                    pressAmount: fillProgress,
+                    highlight: fx.showsHighlight,
+                    sinkAmount: fx.sinkAmount
+                )
             }
             drawShadowLayers(rect, radius: style.cornerRadius, layers: layers)
         }
@@ -7681,10 +7705,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         _ rect: CGRect,
         pressed: Bool,
         cornerRadius: CGFloat? = nil,
-        style: KeyTaoImeTheme.KeyStyle? = nil
+        style: KeyTaoImeTheme.KeyStyle? = nil,
+        sinkAmount: CGFloat = 0
     ) {
         let style = style ?? theme.mobile.keyboard.key
-        let layers = keyShadowLayers(style: style, pressAmount: pressed ? 1 : 0, highlight: !pressed)
+        let layers = keyShadowLayers(style: style, pressAmount: pressed ? 1 : 0, highlight: !pressed, sinkAmount: sinkAmount)
         drawShadowLayers(rect, radius: cornerRadius ?? style.cornerRadius, layers: layers)
     }
 
@@ -7695,12 +7720,22 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func keyShadowLayers(
-        style: KeyTaoImeTheme.KeyStyle, pressAmount: CGFloat, fx: KeyTaoIOSPressFx? = nil, highlight: Bool
+        style: KeyTaoImeTheme.KeyStyle, pressAmount: CGFloat, fx: KeyTaoIOSPressFx? = nil, highlight: Bool,
+        sinkAmount: CGFloat = 0
     ) -> [ShadowLayer] {
         let pressed = fx == nil && pressAmount > 0
         let color = pressed ? style.pressedShadowColor ?? style.shadowColor : style.shadowColor
         let dx = Self.clamped(style.shadowOffsetX, -4...4)
-        var layers = [ShadowLayer(color: color, offsetX: dx, offsetY: style.shadowOffsetY, blur: style.shadowBlur ?? 0)]
+        let blur = style.shadowBlur ?? 0
+        let hard = KeyTaoIOSPressFx.hardShadowSink(
+            offsetX: dx,
+            offsetY: style.shadowOffsetY,
+            blur: blur,
+            sinkAmount: sinkAmount
+        )
+        var layers: [ShadowLayer] = hard.visible
+            ? [ShadowLayer(color: color, offsetX: hard.offsetX, offsetY: hard.offsetY, blur: blur)]
+            : []
         if highlight, let lit = style.highlightColor {
             // Below the shadow, as in the preview.
             let x = Self.clamped(style.highlightOffsetX, -4...4)
@@ -9233,9 +9268,9 @@ final class KeyTaoIOSKeyboardView: UIView {
                 ))
                 return items
             }
-            let themeSections = [("solid", "纯色"), ("image", "图片"), ("diy", "DIY")]
+            let themeSections = [("solid", "纯色"), ("custom", "定制")]
             for (category, title) in themeSections {
-                let themes = rimeOptionsState.themes.filter { $0.category == category }
+                let themes = rimeOptionsState.themes.filter { ($0.category == "solid" ? "solid" : "custom") == category }
                 guard !themes.isEmpty else { continue }
                 let sectionIndex = Int.min + items.count
                 items.append(CandidateDrawItem(

@@ -262,4 +262,27 @@ for effect in ["lift", "glow", "bounce", "jelly", "flash", "ripple", "outline", 
 expect(pressFrame("lift").progress > 0 && pressFrame("glow").progress > 0,
        "lift and glow keep the highlight while their progress is above zero")
 
+// Hard-shadow sink (spec 373): shadowBlur == 0 && shadowOffsetY > 0 -> sink by max(1, shadowOffsetY) and hide shadow.
+expect(close(KeyTaoIOSPressFx.sinkDepth(shadowBlur: 0, shadowOffsetY: 4), 4), "hard shadow sinks by shadowOffsetY")
+expect(close(KeyTaoIOSPressFx.sinkDepth(shadowBlur: 0, shadowOffsetY: 0.5), 1), "small hard shadow sinks by at least 1")
+expect(close(KeyTaoIOSPressFx.sinkDepth(shadowBlur: 4, shadowOffsetY: 4), 1), "blurred shadow keeps 1 pt sink")
+expect(close(KeyTaoIOSPressFx.sinkDepth(shadowBlur: 0, shadowOffsetY: 0), 1), "zero shadow keeps 1 pt sink")
+
+let midHard = KeyTaoIOSPressFx.hardShadowSink(offsetX: 2, offsetY: 4, blur: 0, sinkAmount: 0.5)
+expect(midHard.visible && close(midHard.offsetX, 1) && close(midHard.offsetY, 2), "halfway hard sink halves shadow offset")
+let fullHard = KeyTaoIOSPressFx.hardShadowSink(offsetX: 2, offsetY: 4, blur: 0, sinkAmount: 1.0)
+expect(!fullHard.visible && close(fullHard.offsetX, 0) && close(fullHard.offsetY, 0), "full hard sink hides shadow")
+let softSink = KeyTaoIOSPressFx.hardShadowSink(offsetX: 0, offsetY: 4, blur: 6, sinkAmount: 1.0)
+expect(softSink.visible && close(softSink.offsetY, 4), "blurred shadow stays intact during sink")
+
+let sinkState = pressFrame("sink")
+expect(close(sinkState.offsetY(shadowBlur: 0, shadowOffsetY: 4), 4 * sinkState.progress),
+       "sink frame moves down by 4 * progress for hard shadow")
+expect(close(sinkState.offsetY(shadowBlur: 6, shadowOffsetY: 4), sinkState.progress),
+       "sink frame moves down by 1 * progress for blurred shadow")
+let hardSinkPad = keyShadowPadding(styles: [
+    KeyShadowGeometry(shadowOffsetY: 4, shadowBlur: 0, highlightOffsetY: 3, highlightBlur: 0, body: .sink),
+])
+expect(hardSinkPad.height == 8, "hard sink padding covers sunken key plus downward release highlight (got \(hardSinkPad))")
+
 print("Press FX parsing, body and overlay caps, neighbor timing and clamps, shake replacement, snapshot budget, shadow padding and highlight rule passed")
