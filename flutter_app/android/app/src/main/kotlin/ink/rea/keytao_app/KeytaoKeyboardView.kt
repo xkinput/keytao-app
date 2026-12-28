@@ -765,6 +765,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         resetCandidateScroll()
         toolbarScrollX = 0f
         resetKeyboardScroll()
+        invalidateKeyboardLayoutCache()
         requestLayout()
         invalidate()
     }
@@ -1412,6 +1413,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val modeChanged = (query != null) != (emojiSearchQuery != null)
         val queryChanged = query != emojiSearchQuery
         val langChanged = unifiedSearchEnglishMode != searchEnglish
+        if (!modeChanged && !queryChanged && !langChanged) return
         if (query != null && emojiSearchQuery == null) {
             val savedNav = KeyboardNavigationState().also { it.restoreFrom(navigation) }
             searchOrigin = KeytaoSearchOrigin(

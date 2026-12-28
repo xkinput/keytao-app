@@ -239,6 +239,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var configuredHardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_UNDEFINED
     private var navigationResetOnShow = true
     private var configurationChanging = false
+    private var creatingInputView = false
+    private var windowHiddenDuringConfigChange = false
     private var panelBackDownConsumed = false
     private var serviceDestroyed = false
     private var deploymentInputGeneration = 0L
@@ -400,7 +402,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardHost = host
         keyboardView = view
         applyFullHeightImeWindow(host)
-        applyKeyboardPresentation(loadPresentationConfig())
+        creatingInputView = true
+        try {
+            applyKeyboardPresentation(loadPresentationConfig())
+        } finally {
+            creatingInputView = false
+        }
+        applySearchLifecycleAction(
+            KeytaoUnifiedSearchLifecycle.onCreateInputView(emojiSearchQuery != null),
+            targetView = view,
+        )
         view.updateInputMethodSwitching(canOfferNextInputMethod())
         applyAvailability()
         refreshVoiceRecognitionAvailability()
@@ -549,12 +560,19 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         applyFullHeightImeWindow()
         onEvaluateInputViewShown()
         inputViewShown = true
+        windowHiddenDuringConfigChange = false
         readinessRetryCount = 0
         readinessRetryDelayMs = 500L
         mainHandler.removeCallbacks(readinessRetry)
         keyboardView?.beginRenderSession()
         applyEditorInfo(info, reloadIfNeeded = true)
         val resetNavigationForShow = !configurationChanging && (navigationResetOnShow || !restarting)
+        applySearchLifecycleAction(
+            KeytaoUnifiedSearchLifecycle.onStartInputView(
+                searchActive = emojiSearchQuery != null,
+                resetNavigationForShow = resetNavigationForShow,
+            ),
+        )
         if (resetNavigationForShow) {
             keyboardView?.resetNavigation()
             selectionModeActive = false
@@ -591,7 +609,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         discardPendingHostBackspace(resetOutstanding = true)
         inputViewShown = false
         keyboardHost?.cloudBar?.updateState(KeytaoImeState.empty())
-        if (!configurationChanging) onEmojiSearchRequested(false)
+        applySearchLifecycleAction(
+            KeytaoUnifiedSearchLifecycle.onFinishInputView(
+                searchActive = emojiSearchQuery != null,
+                configurationChanging = configurationChanging,
+            ),
+        )
         if (!configurationChanging) dismissQuickAddPopup()
         if (!configurationChanging) navigationResetOnShow = true
         cancelVoiceInput()
@@ -615,6 +638,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onWindowShown() {
         val started = System.nanoTime()
         super.onWindowShown()
+        windowHiddenDuringConfigChange = false
         applyFullHeightImeWindow()
         applyNavigationBarAppearance(resolvePresentationTheme())
         val mode = presentedKeyboardLayoutMode().name.lowercase(Locale.ROOT)
@@ -646,6 +670,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.clearActiveKeyTouches()
         keyboardView?.onKeyboardHidden()
         cancelVoiceInput()
+        if (configurationChanging) {
+            windowHiddenDuringConfigChange = true
+        }
+        applySearchLifecycleAction(
+            KeytaoUnifiedSearchLifecycle.onWindowHidden(
+                searchActive = emojiSearchQuery != null,
+                configurationChanging = configurationChanging,
+            ),
+        )
         if (!configurationChanging) navigationResetOnShow = true
         panelBackDownConsumed = false
         val started = System.nanoTime()
@@ -959,7 +992,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             }
         }
         val previousView = keyboardView
+        val wasStripOnly = candidateStripOnly
         val resetOnShow = navigationResetOnShow
+        windowHiddenDuringConfigChange = false
         configurationChanging = true
         try {
             super.onConfigurationChanged(newConfig)
@@ -967,11 +1002,21 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (previousView != null && keyboardView !== previousView) {
                 keyboardView?.restoreNavigationFrom(previousView)
             }
+            onEvaluateInputViewShown()
         } finally {
             configurationChanging = false
             navigationResetOnShow = resetOnShow
         }
-        onEvaluateInputViewShown()
+        applySearchLifecycleAction(
+            KeytaoUnifiedSearchLifecycle.onConfigurationChangedFinished(
+                searchActive = emojiSearchQuery != null,
+                inputViewShown = inputViewShown,
+                hasInputView = keyboardView != null,
+                windowHiddenDuringConfigChange = windowHiddenDuringConfigChange,
+                enteredCandidateStripOnly = !wasStripOnly && candidateStripOnly,
+            ),
+        )
+        windowHiddenDuringConfigChange = false
         val theme = resolvePresentationTheme()
         keyboardView?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
@@ -1001,6 +1046,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.updateTheme(theme)
         keyboardHost?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
+        if (!configurationChanging && !creatingInputView) {
+            applySearchLifecycleAction(
+                KeytaoUnifiedSearchLifecycle.onPresentationReload(
+                    searchActive = emojiSearchQuery != null,
+                    inputViewShown = inputViewShown,
+                    hasInputView = keyboardView != null,
+                ),
+            )
+        }
     }
 
     private fun applyNavigationBarAppearance(theme: KeytaoImeTheme) {
@@ -1111,6 +1165,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (inputViewShown && clipboardHistoryVisible) registerClipboardListener()
         else unregisterClipboardListener()
         keyboardView?.refreshClipboardItems(clipboardEntries())
+        if (!configurationChanging && !creatingInputView) {
+            applySearchLifecycleAction(
+                KeytaoUnifiedSearchLifecycle.onPresentationReload(
+                    searchActive = emojiSearchQuery != null,
+                    inputViewShown = inputViewShown,
+                    hasInputView = keyboardView != null,
+                ),
+            )
+        }
     }
 
     private fun handleKeyboardLayoutStateChanged(next: KeyboardLayoutState, finished: Boolean) {
@@ -1185,7 +1248,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.clearActiveKeyTouches()
         resetDeploymentInput()
         cancelVoiceInput()
-        onEmojiSearchRequested(false)
+        applySearchLifecycleAction(KeytaoUnifiedSearchLifecycle.onFinishInput(emojiSearchQuery != null))
         val started = System.nanoTime()
         discardPendingHostBackspace(resetOutstanding = true)
         editorUpdateGeneration++
@@ -1215,11 +1278,37 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onEvaluateInputViewShown(): Boolean {
+        val wasStripOnly = candidateStripOnly
         val softKeys = super.onEvaluateInputViewShown()
         val config = resources.configuration
         val decision = decideInputView(softKeys, config.keyboard, config.hardKeyboardHidden)
         candidateStripOnly = decision.stripOnly
+        if (wasStripOnly != candidateStripOnly) {
+            keyboardView?.candidateStripOnly = candidateStripOnly
+        }
+        if (!configurationChanging) {
+            applySearchLifecycleAction(
+                KeytaoUnifiedSearchLifecycle.onEvaluateInputViewShown(
+                    searchActive = emojiSearchQuery != null,
+                    wasCandidateStripOnly = wasStripOnly,
+                    isCandidateStripOnly = candidateStripOnly,
+                ),
+            )
+        }
         return decision.show
+    }
+
+    private fun applySearchLifecycleAction(
+        action: KeytaoSearchLifecycleAction,
+        targetView: KeytaoKeyboardView? = keyboardView,
+    ) {
+        when (action) {
+            KeytaoSearchLifecycleAction.CLOSE -> onEmojiSearchRequested(false)
+            KeytaoSearchLifecycleAction.KEEP_AND_SYNC -> {
+                targetView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
+            }
+            KeytaoSearchLifecycleAction.NO_OP -> Unit
+        }
     }
 
     override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean =
@@ -1695,6 +1784,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             searchSavedSchemaId = currentState.schemaId.takeIf(String::isNotBlank) ?: currentRimeSchemaId
             emojiSearchQuery = ""
         } else {
+            if (searchLanguageSession.active && !searchLanguageSession.searchEnglishMode) {
+                releasingPreviousInput = true
+                try {
+                    keyboardView?.releaseChordTouches()
+                    releaseHardwareChordKeys()
+                } finally {
+                    releasingPreviousInput = false
+                }
+            }
             val restoreEnglish = searchLanguageSession.exit()
             emojiSearchQuery = null
             currentState = if (!editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
@@ -1731,10 +1829,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onUnifiedSearchToggleLanguage() {
         if (emojiSearchQuery == null || !searchLanguageSession.active) return
-        val toggle = searchLanguageSession.toggle(hasComposition = currentState.hasComposition || composing)
-        if (toggle.searchEnglishMode) {
-            keyboardView?.releaseChordTouches()
-            hardwareChordKeys.releaseAll()
+        val toggle = searchLanguageSession.toggleWithChordRelease(
+            hasComposition = currentState.hasComposition || composing,
+        ) {
+            releasingPreviousInput = true
+            try {
+                keyboardView?.releaseChordTouches()
+                releaseHardwareChordKeys()
+            } finally {
+                releasingPreviousInput = false
+            }
         }
         if (toggle.dropComposition && !editorUpdatePending && ::engine.isInitialized && engine.nativeReady) {
             currentState = engine.clearComposition().withoutTransientCommit()

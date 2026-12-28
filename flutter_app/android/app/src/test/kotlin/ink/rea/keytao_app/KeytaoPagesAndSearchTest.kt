@@ -964,4 +964,263 @@ class KeytaoPagesAndSearchTest {
         assertNull(KeytaoPageLayout.findBoundedCellIndex(301f, 70f, contiguous, 6f, 394f, surface))
         assertNull(KeytaoPageLayout.findBoundedCellIndex(70f, 135f, contiguous, 6f, 394f, surface))
     }
+
+    private fun fakeHostConnection(committed: MutableList<String>): InputConnection {
+        return Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java),
+        ) { _, method, args ->
+            if (method.name == "commitText" && args != null && args.isNotEmpty()) {
+                committed.add(args[0].toString())
+            }
+            when (method.returnType) {
+                java.lang.Boolean.TYPE -> true
+                java.lang.Integer.TYPE -> 0
+                else -> null
+            }
+        } as InputConnection
+    }
+
+    private inner class SimulatedSearchHost {
+        var serviceSearchQuery: String? = "星"
+        var viewSearchQuery: String? = "星"
+        var inputViewShown: Boolean = true
+        var hasInputView: Boolean = true
+        var candidateStripOnly: Boolean = false
+        val hostCommitted = mutableListOf<String>()
+        val connection: InputConnection = fakeHostConnection(hostCommitted)
+        val gate = KeytaoHostInputGate(
+            isSearchActive = { serviceSearchQuery != null },
+            onSearchAppend = { text ->
+                serviceSearchQuery = serviceSearchQuery.orEmpty() + text
+                if (hasInputView) viewSearchQuery = serviceSearchQuery
+            },
+        )
+
+        val viewShowsCandidateStripOnly: Boolean
+            get() = candidateStripOnly && viewSearchQuery == null
+
+        fun applyAction(action: KeytaoSearchLifecycleAction) {
+            when (action) {
+                KeytaoSearchLifecycleAction.CLOSE -> {
+                    serviceSearchQuery = null
+                    if (hasInputView) viewSearchQuery = null
+                }
+                KeytaoSearchLifecycleAction.KEEP_AND_SYNC -> {
+                    if (hasInputView) viewSearchQuery = serviceSearchQuery
+                }
+                KeytaoSearchLifecycleAction.NO_OP -> Unit
+            }
+        }
+
+        fun assertVisibleOrHostReceivesText() {
+            assertTrue(
+                "either search must be visible or host input gate must be open",
+                KeytaoUnifiedSearchLifecycle.isSearchVisibleOrHostOpen(
+                    serviceSearchActive = serviceSearchQuery != null,
+                    viewSearchActive = viewSearchQuery != null,
+                    inputViewShown = inputViewShown,
+                    hasInputView = hasInputView,
+                    viewShowsCandidateStripOnly = viewShowsCandidateStripOnly,
+                ),
+            )
+            if (serviceSearchQuery == null) {
+                val before = hostCommitted.size
+                assertTrue(gate.commitText(connection, "ok"))
+                assertEquals(before + 1, hostCommitted.size)
+                assertEquals("ok", hostCommitted.last())
+            }
+        }
+    }
+
+    @Test
+    fun `search lifecycle onCreateInputView hands active search state to the new view`() {
+        val sim = SimulatedSearchHost()
+        // New view replaces old view outside onConfigurationChanged; starts with null search query.
+        sim.viewSearchQuery = null
+        sim.applyAction(KeytaoUnifiedSearchLifecycle.onCreateInputView(searchActive = sim.serviceSearchQuery != null))
+        assertEquals("星", sim.viewSearchQuery)
+        sim.assertVisibleOrHostReceivesText()
+    }
+
+    @Test
+    fun `search lifecycle onConfigurationChanged closes search when keyboard is not shown and keeps synced when shown`() {
+        // Keyboard hidden after configuration change -> search closes so text reaches the program.
+        val hiddenSim = SimulatedSearchHost()
+        hiddenSim.inputViewShown = false
+        hiddenSim.applyAction(
+            KeytaoUnifiedSearchLifecycle.onConfigurationChangedFinished(
+                searchActive = hiddenSim.serviceSearchQuery != null,
+                inputViewShown = false,
+                hasInputView = true,
+                windowHiddenDuringConfigChange = false,
+                enteredCandidateStripOnly = false,
+            ),
+        )
+        assertNull(hiddenSim.serviceSearchQuery)
+        hiddenSim.assertVisibleOrHostReceivesText()
+
+        // Keyboard stays shown after rotation -> search stays open and synced to the new view.
+        val shownSim = SimulatedSearchHost()
+        shownSim.viewSearchQuery = null
+        shownSim.applyAction(
+            KeytaoUnifiedSearchLifecycle.onConfigurationChangedFinished(
+                searchActive = shownSim.serviceSearchQuery != null,
+                inputViewShown = true,
+                hasInputView = true,
+                windowHiddenDuringConfigChange = false,
+                enteredCandidateStripOnly = false,
+            ),
+        )
+        assertEquals("星", shownSim.serviceSearchQuery)
+        assertEquals("星", shownSim.viewSearchQuery)
+        shownSim.assertVisibleOrHostReceivesText()
+    }
+
+    @Test
+    fun `search lifecycle window hidden closes search outside config change and after hidden config change`() {
+        // Direct onWindowHidden -> search closes and text reaches program.
+        val sim = SimulatedSearchHost()
+        sim.inputViewShown = false
+        sim.applyAction(KeytaoUnifiedSearchLifecycle.onWindowHidden(searchActive = true, configurationChanging = false))
+        assertNull(sim.serviceSearchQuery)
+        sim.assertVisibleOrHostReceivesText()
+
+        // onWindowHidden during configuration change followed by window staying hidden -> search closes.
+        val cfgSim = SimulatedSearchHost()
+        cfgSim.applyAction(KeytaoUnifiedSearchLifecycle.onWindowHidden(searchActive = true, configurationChanging = true))
+        assertEquals("星", cfgSim.serviceSearchQuery)
+        cfgSim.inputViewShown = false
+        cfgSim.applyAction(
+            KeytaoUnifiedSearchLifecycle.onConfigurationChangedFinished(
+                searchActive = cfgSim.serviceSearchQuery != null,
+                inputViewShown = true,
+                hasInputView = true,
+                windowHiddenDuringConfigChange = true,
+                enteredCandidateStripOnly = false,
+            ),
+        )
+        assertNull(cfgSim.serviceSearchQuery)
+        cfgSim.assertVisibleOrHostReceivesText()
+    }
+
+    @Test
+    fun `search lifecycle input finished and finish input view close search so text reaches next program`() {
+        val finishInputSim = SimulatedSearchHost()
+        finishInputSim.inputViewShown = false
+        finishInputSim.applyAction(KeytaoUnifiedSearchLifecycle.onFinishInput(searchActive = true))
+        assertNull(finishInputSim.serviceSearchQuery)
+        finishInputSim.assertVisibleOrHostReceivesText()
+
+        val finishViewSim = SimulatedSearchHost()
+        finishViewSim.inputViewShown = false
+        finishViewSim.applyAction(KeytaoUnifiedSearchLifecycle.onFinishInputView(searchActive = true, configurationChanging = false))
+        assertNull(finishViewSim.serviceSearchQuery)
+        finishViewSim.assertVisibleOrHostReceivesText()
+
+        // Fresh onStartInputView that resets navigation closes any leftover search.
+        val startResetSim = SimulatedSearchHost()
+        startResetSim.applyAction(KeytaoUnifiedSearchLifecycle.onStartInputView(searchActive = true, resetNavigationForShow = true))
+        assertNull(startResetSim.serviceSearchQuery)
+        startResetSim.assertVisibleOrHostReceivesText()
+    }
+
+    @Test
+    fun `search lifecycle theme or layout reload keeps search visible when shown and closes when hidden`() {
+        val visibleReload = SimulatedSearchHost()
+        visibleReload.viewSearchQuery = null
+        visibleReload.applyAction(
+            KeytaoUnifiedSearchLifecycle.onPresentationReload(
+                searchActive = true,
+                inputViewShown = true,
+                hasInputView = true,
+            ),
+        )
+        assertEquals("星", visibleReload.viewSearchQuery)
+        visibleReload.assertVisibleOrHostReceivesText()
+
+        val hiddenReload = SimulatedSearchHost()
+        hiddenReload.inputViewShown = false
+        hiddenReload.applyAction(
+            KeytaoUnifiedSearchLifecycle.onPresentationReload(
+                searchActive = true,
+                inputViewShown = false,
+                hasInputView = true,
+            ),
+        )
+        assertNull(hiddenReload.serviceSearchQuery)
+        hiddenReload.assertVisibleOrHostReceivesText()
+    }
+
+    @Test
+    fun `search lifecycle hardware keyboard candidate-strip-only mode closes search so typing reaches program`() {
+        // Transitioning into candidate-strip-only mode (e.g. show_ime_with_hard_keyboard=0) closes search.
+        val evalSim = SimulatedSearchHost()
+        evalSim.candidateStripOnly = true
+        evalSim.applyAction(
+            KeytaoUnifiedSearchLifecycle.onEvaluateInputViewShown(
+                searchActive = true,
+                wasCandidateStripOnly = false,
+                isCandidateStripOnly = true,
+            ),
+        )
+        assertNull(evalSim.serviceSearchQuery)
+        evalSim.assertVisibleOrHostReceivesText()
+
+        // Same transition via onConfigurationChanged closes search.
+        val cfgStripSim = SimulatedSearchHost()
+        cfgStripSim.candidateStripOnly = true
+        cfgStripSim.applyAction(
+            KeytaoUnifiedSearchLifecycle.onConfigurationChangedFinished(
+                searchActive = true,
+                inputViewShown = true,
+                hasInputView = true,
+                windowHiddenDuringConfigChange = false,
+                enteredCandidateStripOnly = true,
+            ),
+        )
+        assertNull(cfgStripSim.serviceSearchQuery)
+        cfgStripSim.assertVisibleOrHostReceivesText()
+
+        // User already in candidate-strip-only mode who opens search and has the view recreated
+        // keeps search visibly open (viewShowsCandidateStripOnly is false while viewSearchQuery != null).
+        val stayStripSim = SimulatedSearchHost()
+        stayStripSim.candidateStripOnly = true
+        stayStripSim.viewSearchQuery = null
+        stayStripSim.applyAction(
+            KeytaoUnifiedSearchLifecycle.onEvaluateInputViewShown(
+                searchActive = true,
+                wasCandidateStripOnly = true,
+                isCandidateStripOnly = true,
+            ),
+        )
+        stayStripSim.applyAction(KeytaoUnifiedSearchLifecycle.onCreateInputView(searchActive = stayStripSim.serviceSearchQuery != null))
+        assertEquals("星", stayStripSim.viewSearchQuery)
+        assertFalse(stayStripSim.viewShowsCandidateStripOnly)
+        stayStripSim.assertVisibleOrHostReceivesText()
+    }
+
+    @Test
+    fun `toggling search language to English releases chord touches before English mode takes effect`() {
+        val session = KeytaoSearchLanguageSession()
+        session.enter(keyboardEnglishMode = false)
+        var englishDuringChordRelease: Boolean? = null
+        var chordReleaseCount = 0
+        val toggle = session.toggleWithChordRelease(hasComposition = true) {
+            chordReleaseCount++
+            englishDuringChordRelease = KeytaoKeyPressLanguagePolicy.isKeyPressEnglish(
+                searchActive = true,
+                searchEnglishMode = session.searchEnglishMode,
+                keyboardEnglishMode = false,
+            )
+        }
+        assertEquals(1, chordReleaseCount)
+        assertEquals(
+            "chord touches must be released while search is still in Chinese so Rime receives key release",
+            false,
+            englishDuringChordRelease,
+        )
+        assertTrue(toggle.searchEnglishMode)
+        assertTrue(session.searchEnglishMode)
+    }
 }

@@ -169,11 +169,106 @@ internal class KeytaoSearchLanguageSession {
         )
     }
 
+    fun toggleWithChordRelease(
+        hasComposition: Boolean,
+        releaseChords: () -> Unit,
+    ): KeytaoSearchLanguageToggle {
+        if (active && !searchEnglishMode) {
+            releaseChords()
+        }
+        return toggle(hasComposition)
+    }
+
     fun exit(): Boolean {
         val restore = savedKeyboardEnglishMode
         active = false
         searchEnglishMode = restore
         return restore
+    }
+}
+
+internal enum class KeytaoSearchLifecycleAction {
+    KEEP_AND_SYNC,
+    CLOSE,
+    NO_OP,
+}
+
+internal object KeytaoUnifiedSearchLifecycle {
+    fun onCreateInputView(searchActive: Boolean): KeytaoSearchLifecycleAction =
+        if (searchActive) KeytaoSearchLifecycleAction.KEEP_AND_SYNC else KeytaoSearchLifecycleAction.NO_OP
+
+    fun onConfigurationChangedFinished(
+        searchActive: Boolean,
+        inputViewShown: Boolean,
+        hasInputView: Boolean,
+        windowHiddenDuringConfigChange: Boolean,
+        enteredCandidateStripOnly: Boolean,
+    ): KeytaoSearchLifecycleAction {
+        if (!searchActive) return KeytaoSearchLifecycleAction.NO_OP
+        if (!inputViewShown || !hasInputView || windowHiddenDuringConfigChange || enteredCandidateStripOnly) {
+            return KeytaoSearchLifecycleAction.CLOSE
+        }
+        return KeytaoSearchLifecycleAction.KEEP_AND_SYNC
+    }
+
+    fun onEvaluateInputViewShown(
+        searchActive: Boolean,
+        wasCandidateStripOnly: Boolean,
+        isCandidateStripOnly: Boolean,
+    ): KeytaoSearchLifecycleAction {
+        if (!searchActive) return KeytaoSearchLifecycleAction.NO_OP
+        return if (!wasCandidateStripOnly && isCandidateStripOnly) {
+            KeytaoSearchLifecycleAction.CLOSE
+        } else {
+            KeytaoSearchLifecycleAction.NO_OP
+        }
+    }
+
+    fun onWindowHidden(
+        searchActive: Boolean,
+        configurationChanging: Boolean,
+    ): KeytaoSearchLifecycleAction =
+        if (searchActive && !configurationChanging) KeytaoSearchLifecycleAction.CLOSE else KeytaoSearchLifecycleAction.NO_OP
+
+    fun onFinishInputView(
+        searchActive: Boolean,
+        configurationChanging: Boolean,
+    ): KeytaoSearchLifecycleAction =
+        if (searchActive && !configurationChanging) KeytaoSearchLifecycleAction.CLOSE else KeytaoSearchLifecycleAction.NO_OP
+
+    fun onFinishInput(searchActive: Boolean): KeytaoSearchLifecycleAction =
+        if (searchActive) KeytaoSearchLifecycleAction.CLOSE else KeytaoSearchLifecycleAction.NO_OP
+
+    fun onStartInputView(
+        searchActive: Boolean,
+        resetNavigationForShow: Boolean,
+    ): KeytaoSearchLifecycleAction {
+        if (!searchActive) return KeytaoSearchLifecycleAction.NO_OP
+        return if (resetNavigationForShow) KeytaoSearchLifecycleAction.CLOSE else KeytaoSearchLifecycleAction.KEEP_AND_SYNC
+    }
+
+    fun onPresentationReload(
+        searchActive: Boolean,
+        inputViewShown: Boolean,
+        hasInputView: Boolean,
+    ): KeytaoSearchLifecycleAction {
+        if (!searchActive) return KeytaoSearchLifecycleAction.NO_OP
+        return if (inputViewShown && hasInputView) {
+            KeytaoSearchLifecycleAction.KEEP_AND_SYNC
+        } else {
+            KeytaoSearchLifecycleAction.CLOSE
+        }
+    }
+
+    fun isSearchVisibleOrHostOpen(
+        serviceSearchActive: Boolean,
+        viewSearchActive: Boolean,
+        inputViewShown: Boolean,
+        hasInputView: Boolean,
+        viewShowsCandidateStripOnly: Boolean,
+    ): Boolean {
+        if (!serviceSearchActive) return true
+        return inputViewShown && hasInputView && viewSearchActive && !viewShowsCandidateStripOnly
     }
 }
 
