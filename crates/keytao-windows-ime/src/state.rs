@@ -788,7 +788,11 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
         .spawn(move || {
             let result = TsfState::build_engine(private);
             with_current_theme(|theme| {
-                let _ = crate::panel::load_font(theme.font.effective_family.as_deref());
+                let _ = crate::panel::load_font(
+                    theme.font.effective_family.as_deref(),
+                    theme.font.effective_file.as_deref(),
+                    theme.font.effective_index,
+                );
             });
             match &result {
                 Ok(_) => {
@@ -845,6 +849,10 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
     }
 
     hide_ime_windows(shared_state);
+    let _ = with_detached_windows(shared_state, true, |candidate_win, mode_hint_win| {
+        candidate_win.drop_renderer();
+        mode_hint_win.drop_renderer();
+    });
 
     let (mailbox, private) = {
         let st = shared_state.borrow();
@@ -861,7 +869,11 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
         .spawn(move || {
             let bundle = TsfState::build_engine(private);
             with_current_theme(|theme| {
-                let _ = crate::panel::load_font(theme.font.effective_family.as_deref());
+                let _ = crate::panel::load_font(
+                    theme.font.effective_family.as_deref(),
+                    theme.font.effective_file.as_deref(),
+                    theme.font.effective_index,
+                );
             });
             match &bundle {
                 Ok(_) => {
@@ -1976,6 +1988,13 @@ pub(crate) fn update_ime_windows(
     );
     let weak_state = Rc::downgrade(shared_state);
     with_detached_windows(shared_state, false, |candidate_win, mode_hint_win| {
+        with_current_theme(|theme| {
+            let family = theme.font.effective_family.as_deref();
+            let file = theme.font.effective_file.as_deref();
+            let index = theme.font.effective_index;
+            candidate_win.drop_renderer_if_stale(family, file, index);
+            mode_hint_win.drop_renderer_if_stale(family, file, index);
+        });
         let show = deployment_hint.is_some()
             || !ime_state.candidates.is_empty()
             || !ime_state.preedit.is_empty()

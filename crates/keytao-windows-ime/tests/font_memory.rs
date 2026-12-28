@@ -27,7 +27,7 @@ fn private_bytes() -> usize {
 #[test]
 fn candidate_fonts_stay_out_of_private_memory() {
     let before = private_bytes();
-    let fonts = keytao_windows_ime::load_font(None).expect("load Windows candidate fonts");
+    let fonts = keytao_windows_ime::load_font(None, None, 0).expect("load Windows candidate fonts");
     let loaded = private_bytes().saturating_sub(before);
     let glyphs: Vec<_> = ('\u{4e00}'..='\u{4e63}')
         .map(|ch| fonts.rasterize(ch, 24.0).expect("visible CJK glyph"))

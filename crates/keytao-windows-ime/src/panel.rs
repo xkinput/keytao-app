@@ -14,10 +14,12 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use tiny_skia::*;
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 #[path = "../../keytao-theme/src/ai_sparkle.rs"]
 mod ai_sparkle;
@@ -78,9 +80,33 @@ use crate::{
 // ── Font loader ───────────────────────────────────────────────────────────────
 
 const FONT_PROBE_SIZE: f32 = 24.0;
+const MAX_IMPORTED_FONT_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FontCacheKey {
+    family: String,
+    file: Option<String>,
+    index: u32,
+}
+
+impl FontCacheKey {
+    fn new(family: Option<&str>, file: Option<&str>, index: u32) -> Self {
+        let family = family.unwrap_or("").trim().to_owned();
+        let file = file
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        let index = if file.is_some() { index } else { 0 };
+        Self {
+            family,
+            file,
+            index,
+        }
+    }
+}
 
 pub struct FontSet {
-    family: String,
+    key: FontCacheKey,
     fonts: Vec<Arc<OutlineFont>>,
 }
 
@@ -88,25 +114,73 @@ impl FontSet {
     /// First visible glyph in fallback order.
     pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
         self.fonts.iter().find_map(|font| {
-            if !font.has_glyph(ch) {
-                return None;
-            }
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            (ch.is_whitespace()
-                || (metrics.width > 0
-                    && metrics.height > 0
-                    && bitmap.iter().any(|alpha| *alpha != 0)))
-            .then_some((metrics, bitmap))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !font.has_glyph(ch) {
+                    return None;
+                }
+                let (metrics, bitmap) = font.rasterize(ch, size);
+                (ch.is_whitespace()
+                    || (metrics.width > 0
+                        && metrics.height > 0
+                        && bitmap.iter().any(|alpha| *alpha != 0)))
+                .then_some((metrics, bitmap))
+            }))
+            .ok()
+            .flatten()
         })
     }
 }
 
+fn open_shared_read(path: &Path) -> Option<std::fs::File> {
+    let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(path)
+        .ok()
+}
+
 /// Mapped pages are shared with GDI and other hosts instead of private memory.
 fn map_font(path: &Path) -> Option<FontData> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_shared_read(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
     // SAFETY: callers pass system fonts only, and Windows refuses to truncate a mapped file.
     let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     Some(Arc::new(data))
+}
+
+/// Map an imported font file instead of copying it into private memory.
+fn map_imported_font(path: &Path) -> Option<FontData> {
+    let file = open_shared_read(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMPORTED_FONT_BYTES {
+        return None;
+    }
+    // SAFETY: Windows refuses to truncate a mapped file, FILE_SHARE_DELETE allows the App
+    // to rename an in-use file to `.trash-*`, and KeyTao imported filenames embed the
+    // content hash and are written atomically so a given path has immutable bytes.
+    let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(Arc::new(data))
+}
+
+fn load_imported_font(path: &Path, index: u32) -> Option<OutlineFont> {
+    let data = map_imported_font(path)?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let face = ttf_parser::Face::parse((*data).as_ref(), index).ok()?;
+        if face.units_per_em() == 0 || face.number_of_glyphs() == 0 {
+            return None;
+        }
+        let font = OutlineFont::new(Arc::clone(&data), index)?;
+        font.horizontal_line_metrics(FONT_PROBE_SIZE)
+            .new_line_size
+            .is_finite()
+            .then_some(font)
+    }))
+    .ok()
+    .flatten()
 }
 
 /// A mapping would block uninstalling or replacing a font that the user installed.
@@ -153,15 +227,7 @@ fn font_database() -> &'static fontdb::Database {
     keytao_theme::font_resolution::system_font_database()
 }
 
-/// Share the active theme's faces and the default CJK/emoji fallbacks process-wide.
-pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
-    static DEFAULT_FONTS: OnceLock<FontSet> = OnceLock::new();
-    static FONTS: Mutex<Option<Arc<FontSet>>> = Mutex::new(None);
-    let family = family.unwrap_or("").trim();
-    let mut cached = FONTS.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(fonts) = cached.as_ref().filter(|fonts| fonts.family == family) {
-        return Some(Arc::clone(fonts));
-    }
+fn load_family_fonts(family: &str) -> Vec<Arc<OutlineFont>> {
     let mut fonts = Vec::new();
     for name in family
         .split(',')
@@ -187,6 +253,37 @@ pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
             fonts.push(Arc::new(font));
         }
     }
+    fonts
+}
+
+/// Share the active theme's faces and the default CJK/emoji fallbacks process-wide.
+pub fn load_font(
+    family: Option<&str>,
+    file: Option<&str>,
+    index: u32,
+) -> Option<Arc<FontSet>> {
+    static DEFAULT_FONTS: OnceLock<FontSet> = OnceLock::new();
+    static FONTS: Mutex<Option<Arc<FontSet>>> = Mutex::new(None);
+    let key = FontCacheKey::new(family, file, index);
+    let mut cached = FONTS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(fonts) = cached.as_ref().filter(|fonts| fonts.key == key) {
+        return Some(Arc::clone(fonts));
+    }
+    // Release the previous mapping before opening the next one.
+    *cached = None;
+    let mut fonts = if let Some(path) = key.file.as_deref() {
+        if let Some(font) = load_imported_font(Path::new(path), key.index) {
+            vec![Arc::new(font)]
+        } else {
+            tracing::warn!(
+                "failed to load imported font {path} (index {}); falling back",
+                key.index
+            );
+            load_family_fonts(&key.family)
+        }
+    } else {
+        load_family_fonts(&key.family)
+    };
     if DEFAULT_FONTS.get().is_none() {
         if let Some(defaults) = load_font_set() {
             let _ = DEFAULT_FONTS.set(defaults);
@@ -198,10 +295,7 @@ pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
     if fonts.is_empty() {
         return None;
     }
-    let fonts = Arc::new(FontSet {
-        family: family.to_owned(),
-        fonts,
-    });
+    let fonts = Arc::new(FontSet { key, fonts });
     *cached = Some(Arc::clone(&fonts));
     Some(fonts)
 }
@@ -245,7 +339,7 @@ fn load_font_set() -> Option<FontSet> {
     }
 
     Some(FontSet {
-        family: String::new(),
+        key: FontCacheKey::default(),
         fonts,
     })
 }
@@ -315,8 +409,13 @@ impl PanelRenderer {
         }
     }
 
-    pub fn font_family(&self) -> &str {
-        &self.fonts.family
+    pub(crate) fn matches_font(&self, family: Option<&str>, file: Option<&str>, index: u32) -> bool {
+        self.fonts.key == FontCacheKey::new(family, file, index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fonts(&self) -> &Arc<FontSet> {
+        &self.fonts
     }
 
     /// Render panel to a premultiplied BGRA byte buffer plus the hit areas the
@@ -1205,7 +1304,10 @@ impl PanelRenderer {
         self.fonts
             .fonts
             .iter()
-            .map(|font| font.horizontal_line_metrics(size).new_line_size)
+            .filter_map(|font| {
+                let line = font.horizontal_line_metrics(size).new_line_size;
+                line.is_finite().then_some(line)
+            })
             .fold(size * 1.25, f32::max)
     }
 
@@ -1662,7 +1764,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        is_zero_width_emoji_component, load_font, state_to_panel_input, FontSet, PanelRenderer,
+        is_zero_width_emoji_component, load_font, state_to_panel_input, FontCacheKey, FontSet,
+        PanelRenderer,
     };
     use keytao_core::ImeState;
     use keytao_theme::{
@@ -1673,7 +1776,7 @@ mod tests {
     #[test]
     fn selected_indicator_paints_only_in_the_selected_gutter() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -1727,7 +1830,7 @@ mod tests {
     #[test]
     fn below_comments_use_their_own_line_and_fit_the_candidate_hit_area() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1788,7 +1891,8 @@ mod tests {
     #[test]
     fn multiline_candidate_text_and_comments_preserve_lines_and_hit_areas() {
         let renderer = PanelRenderer::new(
-            load_font(Some("Consolas, Menlo, DejaVu Sans Mono")).expect("load a test font"),
+            load_font(Some("Consolas, Menlo, DejaVu Sans Mono"), None, 0)
+                .expect("load a test font"),
         );
         let report = "AA\r\n\r\n  BB\nCC";
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1879,7 +1983,7 @@ mod tests {
     #[test]
     fn long_candidates_and_comments_respect_panel_and_screen_widths() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1934,7 +2038,7 @@ mod tests {
         use keytao_theme::panel_hit::PanelClick;
 
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -1984,7 +2088,7 @@ mod tests {
     #[test]
     fn candidate_hit_areas_scale_with_font_size_and_dpi_in_both_orientations() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         let default_theme = ResolvedImeTheme::default();
@@ -2061,7 +2165,7 @@ mod tests {
             Some(keytao_theme::EffectiveColorScheme::Light),
         );
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         let render = || {
@@ -2114,7 +2218,7 @@ mod tests {
     #[test]
     fn mode_hint_uses_resolved_font_and_box_fields() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
-            family: String::new(),
+            key: FontCacheKey::default(),
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -2193,7 +2297,8 @@ mod tests {
 
     #[test]
     fn preedit_caret_mutes_only_its_glyph_without_moving_letters() {
-        let renderer = PanelRenderer::new(load_font(None).expect("load Windows candidate fonts"));
+        let renderer =
+            PanelRenderer::new(load_font(None, None, 0).expect("load Windows candidate fonts"));
         for (background, foreground) in [
             ([248, 250, 255, 255], [74, 141, 246, 255]),
             ([23, 26, 32, 255], [182, 227, 255, 255]),
@@ -2277,7 +2382,7 @@ mod tests {
 
     #[test]
     fn windows_system_fonts_cover_common_emoji_and_symbols() {
-        let fonts = load_font(None).expect("load Windows candidate fonts");
+        let fonts = load_font(None, None, 0).expect("load Windows candidate fonts");
         let renderer = PanelRenderer::new(fonts);
 
         for ch in ['🚫', '😀', '⚠', '♥'] {
@@ -2291,7 +2396,7 @@ mod tests {
 
     #[test]
     fn theme_family_selects_its_collection_face_and_shares_default_fallbacks() {
-        let defaults = load_font(None).expect("load Windows candidate fonts");
+        let defaults = load_font(None, None, 0).expect("load Windows candidate fonts");
         let database = super::font_database();
         let mut checked = 0;
         for family in ["SimSun", "宋体", "NSimSun", "新宋体", "SimHei", "黑体"] {
@@ -2311,8 +2416,8 @@ mod tests {
                 .expect("load selected Windows face");
             assert!(super::has_visible_sample(&expected, &['中', '候']));
             let requested = format!("Missing KeyTao Font, {family}");
-            let selected = load_font(Some(&requested)).expect("load theme font family");
-            assert_eq!(selected.family, requested);
+            let selected = load_font(Some(&requested), None, 0).expect("load theme font family");
+            assert_eq!(selected.key.family, requested);
             assert_eq!(selected.fonts.len(), defaults.fonts.len() + 1);
             assert_eq!(
                 selected.fonts[0].rasterize('中', 24.0),
@@ -2324,7 +2429,8 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no Windows CJK test family installed");
-        let missing = load_font(Some("Missing KeyTao Font")).expect("fallback to default fonts");
+        let missing =
+            load_font(Some("Missing KeyTao Font"), None, 0).expect("fallback to default fonts");
         assert_eq!(missing.fonts.len(), defaults.fonts.len());
         for (missing, default) in missing.fonts.iter().zip(&defaults.fonts) {
             assert!(Arc::ptr_eq(missing, default));
@@ -2346,5 +2452,441 @@ mod tests {
             assert!(is_zero_width_emoji_component(ch));
         }
         assert!(!is_zero_width_emoji_component('👍'));
+    }
+
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        data.chunks(4).fold(0u32, |sum, chunk| {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum.wrapping_add(u32::from_be_bytes(word))
+        })
+    }
+
+    fn build_test_name_table(family: &str) -> Vec<u8> {
+        let ps_name: String = family
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+            .collect();
+        let records = [
+            (1u16, family),
+            (2u16, "Regular"),
+            (4u16, family),
+            (6u16, ps_name.as_str()),
+        ];
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for (name_id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((name_id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (name_id, len, offset) in entries {
+            table.extend_from_slice(&3u16.to_be_bytes());
+            table.extend_from_slice(&1u16.to_be_bytes());
+            table.extend_from_slice(&0x0409u16.to_be_bytes());
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
+
+    fn build_test_ttf_tables(
+        family: &str,
+        advance: u16,
+        x_min: i16,
+        x_max: i16,
+    ) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0031u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0x0062u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        // Map '1', 'A', 'T', 'a', 'b' -> glyph 1 (deliberately omitting CJK).
+        let chars: &[u16] = &[0x0031, 0x0041, 0x0054, 0x0061, 0x0062];
+        let seg_count = (chars.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let entry_selector = (seg_count as u32).ilog2() as u16;
+        let search_range = 2 * (1u16 << entry_selector);
+        let range_shift = seg_count_x2 - search_range;
+        let sub_len = 16 + seg_count_x2 * 4;
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &code in chars {
+            let delta = 1i16.wrapping_sub(code as i16);
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        // Solid clockwise rectangle (x_min, 0) -> (x_min, 700) -> (x_max, 700) -> (x_max, 0).
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes());
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&x_max.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&3u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(x_max - x_min).to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(-700i16).to_be_bytes());
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&x_min.to_be_bytes());
+        head[38..40].copy_from_slice(&0i16.to_be_bytes());
+        head[40..42].copy_from_slice(&x_max.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+        head[50..52].copy_from_slice(&0i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance.max(500).to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&advance.to_be_bytes());
+        hmtx.extend_from_slice(&x_min.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", build_test_name_table(family)),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        tables
+    }
+
+    fn write_sfnt_directory(
+        out: &mut Vec<u8>,
+        tables: &[([u8; 4], Vec<u8>)],
+        table_offsets: &[u32],
+    ) {
+        let num_tables = tables.len() as u16;
+        let entry_selector = (num_tables as u32).ilog2() as u16;
+        let search_range = 16 * (1u16 << entry_selector);
+        let range_shift = num_tables * 16 - search_range;
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        for ((tag, data), &offset) in tables.iter().zip(table_offsets) {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&sfnt_checksum(data).to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+    }
+
+    fn build_test_ttf(family: &str, advance: u16, x_min: i16, x_max: i16) -> Vec<u8> {
+        let tables = build_test_ttf_tables(family, advance, x_min, x_max);
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut out = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut out, &tables, &offsets);
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    fn build_test_ttc(faces: &[(&str, u16, i16, i16)]) -> Vec<u8> {
+        let table_sets: Vec<_> = faces
+            .iter()
+            .map(|&(family, advance, x_min, x_max)| {
+                build_test_ttf_tables(family, advance, x_min, x_max)
+            })
+            .collect();
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_table_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_table_offsets.push(offsets);
+        }
+        let mut out = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &dir_offset in &dir_offsets {
+            out.extend_from_slice(&dir_offset.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_table_offsets) {
+            write_sfnt_directory(&mut out, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn imported_font_draws_unregistered_family_and_falls_back_for_missing_glyphs() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let narrow_path = dir.path().join("narrow.ttf");
+        let wide_path = dir.path().join("wide.ttf");
+        let ttc_path = dir.path().join("pair.ttc");
+        std::fs::write(
+            &narrow_path,
+            build_test_ttf("KeyTaoUnregisteredTestFont", 360, 40, 220),
+        )
+        .expect("write narrow font");
+        std::fs::write(
+            &wide_path,
+            build_test_ttf("KeyTaoUnregisteredTestFont", 920, 20, 880),
+        )
+        .expect("write wide font");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc(&[
+                ("KeyTaoUnregisteredTestFont", 360, 40, 220),
+                ("KeyTaoUnregisteredTestFont", 920, 20, 880),
+            ]),
+        )
+        .expect("write ttc font");
+
+        let defaults = load_font(None, None, 0).expect("load default Windows fonts");
+        let narrow = load_font(
+            Some("KeyTaoUnregisteredTestFont"),
+            narrow_path.to_str(),
+            0,
+        )
+        .expect("load narrow imported font");
+        let wide = load_font(Some("KeyTaoUnregisteredTestFont"), wide_path.to_str(), 0)
+            .expect("load wide imported font");
+
+        // Unregistered family is drawn from the imported file, and changing only
+        // the file changes the drawn glyph.
+        let narrow_a = narrow.rasterize('A', 24.0).expect("narrow A");
+        let wide_a = wide.rasterize('A', 24.0).expect("wide A");
+        let default_a = defaults.rasterize('A', 24.0).expect("default A");
+        assert_ne!(narrow_a, wide_a);
+        assert_ne!(narrow_a, default_a);
+        assert!(wide_a.0.advance_width > narrow_a.0.advance_width);
+
+        // Missing CJK glyphs still come from the default fallback faces.
+        assert_eq!(narrow.rasterize('中', 24.0), defaults.rasterize('中', 24.0));
+
+        // Collection index is part of the cache key and selects the right face.
+        let ttc_0 = load_font(Some("KeyTaoUnregisteredTestFont"), ttc_path.to_str(), 0)
+            .expect("load ttc index 0");
+        let ttc_1 = load_font(Some("KeyTaoUnregisteredTestFont"), ttc_path.to_str(), 1)
+            .expect("load ttc index 1");
+        assert_eq!(ttc_0.rasterize('A', 24.0), Some(narrow_a.clone()));
+        assert_eq!(ttc_1.rasterize('A', 24.0), Some(wide_a.clone()));
+
+        // Digits, preedit, comments, cloud bar (replace + Tab), and mode hint
+        // all reflect the active imported font.
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        theme.mode_hint.english_text = "A".into();
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.cloud_start = Some(0);
+        state.candidates = vec![keytao_core::Candidate {
+            text: "A中".into(),
+            comment: None,
+            replace: Some("a".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        let model = super::candidate_panel_model(&state, false, &theme);
+        let narrow_renderer = PanelRenderer::new(narrow);
+        let wide_renderer = PanelRenderer::new(wide);
+        let narrow_panel = narrow_renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+        let wide_panel = wide_renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+        assert_ne!(narrow_panel.pixels, wide_panel.pixels);
+        assert!(wide_panel.width > narrow_panel.width);
+
+        let narrow_hint = narrow_renderer.render_mode_hint(true, 1.0, theme.clone(), None);
+        let wide_hint = wide_renderer.render_mode_hint(true, 1.0, theme, None);
+        assert_ne!(narrow_hint.pixels, wide_hint.pixels);
+
+        let _ = load_font(None, None, 0);
+    }
+
+    #[test]
+    fn imported_font_mapping_allows_rename_while_in_use_and_drops_on_switch() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let path = dir.path().join("in-use.ttf");
+        let renamed = dir.path().join(".trash-in-use.ttf");
+        std::fs::write(
+            &path,
+            build_test_ttf("KeyTaoRenameableFont", 480, 40, 400),
+        )
+        .expect("write font");
+
+        let loaded = load_font(Some("KeyTaoRenameableFont"), path.to_str(), 0)
+            .expect("load mapped imported font");
+        // FILE_SHARE_DELETE allows the App to rename a mapped font to .trash-*.
+        std::fs::rename(&path, &renamed).expect("rename mapped imported font");
+
+        // Leaving the imported font drops both the cache entry and the mapping.
+        let _ = load_font(None, None, 0).expect("switch back to default fonts");
+        drop(loaded);
+        std::fs::remove_file(&renamed).expect("delete unmapped font after leaving it");
+    }
+
+    #[test]
+    fn missing_and_broken_imported_files_fall_back_without_retry_or_panic() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        let missing = dir.path().join("missing.ttf");
+        let empty = dir.path().join("empty.ttf");
+        let garbage = dir.path().join("garbage.ttf");
+        let truncated = dir.path().join("truncated.ttf");
+        let valid = dir.path().join("valid.ttf");
+        let valid_bytes = build_test_ttf("KeyTaoValidForBadIndex", 500, 40, 420);
+        std::fs::write(&empty, b"").expect("write empty");
+        std::fs::write(&garbage, b"not a valid sfnt font file").expect("write garbage");
+        std::fs::write(&truncated, &valid_bytes[..64]).expect("write truncated");
+        std::fs::write(&valid, &valid_bytes).expect("write valid");
+
+        let defaults = load_font(None, None, 0).expect("load default Windows fonts");
+        let default_renderer = PanelRenderer::new(Arc::clone(&defaults));
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.candidates = vec![keytao_core::Candidate {
+            text: "A中".into(),
+            comment: Some("ab".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        let model = super::candidate_panel_model(&state, false, &theme);
+        let baseline = default_renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+
+        for (path, index) in [
+            (&missing, 0),
+            (&empty, 0),
+            (&garbage, 0),
+            (&truncated, 0),
+            (&valid, 99),
+        ] {
+            let fallback = load_font(Some("KeyTaoUnregisteredTestFont"), path.to_str(), index)
+                .expect("fall back to default fonts");
+            let renderer = PanelRenderer::new(Arc::clone(&fallback));
+            assert!(renderer.matches_font(
+                Some("KeyTaoUnregisteredTestFont"),
+                path.to_str(),
+                index
+            ));
+            let rendered = renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+            assert_eq!(rendered.pixels, baseline.pixels);
+        }
+
+        // Repeated calls for a refused/missing path reuse the cached fallback without retrying.
+        let first = load_font(Some("KeyTaoUnregisteredTestFont"), missing.to_str(), 0)
+            .expect("first fallback");
+        let second = load_font(Some("KeyTaoUnregisteredTestFont"), missing.to_str(), 0)
+            .expect("second fallback");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Without an imported file, pixels stay identical to the baseline.
+        let plain = load_font(None, None, 0).expect("plain default fonts");
+        let plain_rendered =
+            PanelRenderer::new(plain).render(&model, 1.0, theme, 1920.0, None);
+        assert_eq!(plain_rendered.pixels, baseline.pixels);
     }
 }
