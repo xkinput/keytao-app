@@ -24,19 +24,37 @@ class _PanelController extends ViewController {
   @override
   Future<bool> saveUi({
     UiColorSchemeDto? colorScheme,
-    PanelOrientationDto? orientation,
     bool? hideCandidatePanel,
-    String? accentColor,
-    double? cornerRadius,
-    bool resetCornerRadius = false,
-    String? backgroundColor,
-    double? fontSize,
   }) async {
-    if (orientation != null) savedOrientations.add(orientation);
     _updateSettings(
       hide: hideCandidatePanel ?? uiSettings!.hideCandidatePanel,
-      orientation: orientation,
     );
+    return true;
+  }
+
+  @override
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
+    bool? hideCandidatePanel,
+  }) async {
+    if (key == 'orientation' && value is String) {
+      final next = PanelOrientationDto.values.byName(value);
+      savedOrientations.add(next);
+      themeAdjustments = ThemeAdjustmentsDto(
+        accentColor: themeAdjustments.accentColor,
+        backgroundColor: themeAdjustments.backgroundColor,
+        cornerRadius: themeAdjustments.cornerRadius,
+        fontFamily: themeAdjustments.fontFamily,
+        fontWeight: themeAdjustments.fontWeight,
+        fontSize: themeAdjustments.fontSize,
+        orientation: value,
+      );
+      _updateSettings(
+        hide: hideCandidatePanel ?? uiSettings!.hideCandidatePanel,
+        orientation: next,
+      );
+    }
     return true;
   }
 

@@ -196,6 +196,12 @@ void main() {
       tester,
       size: const Size(1200, 1600),
       setUp: (app) {
+        app.core.adjustments['keytao.blank'] = const ThemeAdjustmentsDto(
+          fontSize: 22,
+          cornerRadius: 20,
+          backgroundColor: '#EDF1F6',
+          orientation: 'vertical',
+        );
         app.selectTheme('keytao.blank');
         final current = app.uiSettings!;
         app.uiSettings = app.core.settings = ImeUiSettingsDto(
@@ -225,7 +231,7 @@ void main() {
       isNull,
     );
     await _tap(tester, byLabel('草绿 #16A34A'));
-    expect(app.uiSettings!.accentColorOverride, '#16A34A');
+    expect(app.themeAdjustments.accentColor, '#16A34A');
     expect(
       tester
           .widget<Pressable>(byLabel('主题色：恢复默认'))
@@ -234,23 +240,23 @@ void main() {
     );
     app.core.calls.clear();
     await _tap(tester, byLabel('主题色：恢复默认'));
-    expect(app.core.calls, [
-      'update light common.accentColor null',
-      'update dark common.accentColor null',
-    ]);
+    expect(app.core.calls, ['adjust accentColor null']);
     final after = app.uiSettings!;
+    expect(app.themeAdjustments.accentColor, isNull);
     expect(after.accentColorOverride, isNull);
     expect(after.colorScheme, UiColorSchemeDto.dark);
     expect(after.orientation, PanelOrientationDto.vertical);
     expect(after.embeddedComposition, isFalse);
     expect(after.hideCandidatePanel, isFalse);
     expect(after.fontSize, 22);
-    expect(after.cornerRadius, 12);
+    expect(after.cornerRadius, 20);
     expect(after.backgroundColor, '#EDF1F6');
     expect(after.candidatePanelMaxWidth, 720);
   });
 
-  testWidgets('a new font keeps the weight of each appearance', (tester) async {
+  testWidgets('a new font writes only fontFamily and leaves the theme weights intact', (
+    tester,
+  ) async {
     final app = await _open(
       tester,
       size: const Size(1200, 1600),
@@ -266,17 +272,16 @@ void main() {
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 60));
     }
-    expect(app.core.calls, [
-      'update light common.font {"family":"Kaiti SC","weight":"regular"}',
-      'update dark common.font {"family":"Kaiti SC","weight":"bold"}',
-    ]);
+    expect(app.core.calls, ['adjust fontFamily "Kaiti SC"']);
+    expect(app.themeAdjustments.fontFamily, 'Kaiti SC');
+    expect(app.themeAdjustments.fontWeight, isNull);
   });
 
   for (final (platform, size) in const [
     (BridgePlatform.windows, Size(1200, 1600)),
     (BridgePlatform.ios, Size(390, 1980)),
   ]) {
-    testWidgets('字重 row sits below 字体, saves both appearances, updates previews, and resets on $platform', (
+    testWidgets('字重 row sits below 字体, writes via setThemeAdjustment, updates previews, and resets on $platform', (
       tester,
     ) async {
       final app = await _open(tester, platform: platform, size: size);
@@ -297,10 +302,7 @@ void main() {
 
       await _tap(tester, byLabel('字重：常规'));
       await _tap(tester, find.text('粗').last);
-      expect(app.core.calls, [
-        'update light common.font.weight "bold"',
-        'update dark common.font.weight "bold"',
-      ]);
+      expect(app.core.calls, ['adjust fontWeight "bold"']);
       expect(select().value, 'bold');
       expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNotNull);
       for (final preview in tester.widgetList<CandidatePanelPreview>(
@@ -315,10 +317,7 @@ void main() {
 
       app.core.calls.clear();
       await _tap(tester, byLabel('字重：恢复默认'));
-      expect(app.core.calls, [
-        'update light common.font.weight null',
-        'update dark common.font.weight null',
-      ]);
+      expect(app.core.calls, ['adjust fontWeight null']);
       expect(select().value, 'regular');
       expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNull);
       for (final preview in tester.widgetList<CandidatePanelPreview>(
@@ -345,7 +344,7 @@ void main() {
   }
 
   testWidgets(
-    'changedControls drives reset arrows and marked colour: weight-only edit keeps accent, background and radius unmarked and un-resettable',
+    'adjustment record drives reset arrows and marked colour: weight-only edit keeps accent, background and radius unmarked and un-resettable',
     (tester) async {
       await _open(
         tester,
@@ -424,7 +423,7 @@ void main() {
 
   testWidgets('a value that cannot be saved is taken back', (tester) async {
     final app = await _open(tester, size: const Size(1440, 1200));
-    app.core.failing = 'settings';
+    app.core.failing = 'adjust';
     double shown() => tester
         .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview).first)
         .theme['panel']['cornerRadius'];
@@ -439,7 +438,7 @@ void main() {
     expect(shown(), isNot(start));
     await drag.up();
     await tester.pumpAndSettle();
-    expect(app.core.calls, ['settings']);
+    expect(app.core.calls.single, startsWith('adjust cornerRadius '));
     expect(shown(), start);
     expect(valueOf(tester, '圆角'), value);
     await tester.pump(const Duration(seconds: 10));

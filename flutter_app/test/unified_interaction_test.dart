@@ -24,17 +24,14 @@ class _EditingController extends ViewController {
   String? savedAccent;
   final keyboardPatches = <Map<String, Object>>[];
   @override
-  Future<bool> saveUi({
-    UiColorSchemeDto? colorScheme,
-    PanelOrientationDto? orientation,
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
     bool? hideCandidatePanel,
-    String? accentColor,
-    double? cornerRadius,
-    bool resetCornerRadius = false,
-    String? backgroundColor,
-    double? fontSize,
   }) async {
-    savedAccent = accentColor;
+    if (key == 'accentColor') {
+      savedAccent = value as String?;
+    }
     return true;
   }
 

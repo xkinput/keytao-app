@@ -91,8 +91,8 @@ class _HideFallbackApi extends _CategoryApi {
       );
 
   @override
-  Future<String> crateApiCoreGetThemeEditor() async =>
-      '{"changedControls":{}}';
+  Future<ThemeAdjustmentsDto> crateApiCoreGetThemeAdjustments() async =>
+      const ThemeAdjustmentsDto();
 }
 
 void main() {

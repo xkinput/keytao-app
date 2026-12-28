@@ -61,25 +61,56 @@ class _PreviewController extends ViewController {
   @override
   Future<bool> saveUi({
     UiColorSchemeDto? colorScheme,
-    PanelOrientationDto? orientation,
     bool? hideCandidatePanel,
-    String? accentColor,
-    double? cornerRadius,
-    bool resetCornerRadius = false,
-    String? backgroundColor,
-    double? fontSize,
   }) async {
-    if (fontSize != null) savedFonts.add(fontSize);
     if (saveGate != null) await saveGate!.future;
-    updateSettings(
-      colorScheme: colorScheme,
-      orientation: orientation,
-      accentColor: accentColor,
-      cornerRadius: cornerRadius,
-      resetCornerRadius: resetCornerRadius,
-      backgroundColor: backgroundColor,
-      fontSize: fontSize,
+    updateSettings(colorScheme: colorScheme);
+    return true;
+  }
+
+  @override
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
+    bool? hideCandidatePanel,
+  }) async {
+    if (key == 'fontSize' && value is num) savedFonts.add(value.toDouble());
+    if (saveGate != null) await saveGate!.future;
+    final cur = themeAdjustments;
+    themeAdjustments = ThemeAdjustmentsDto(
+      accentColor: key == 'accentColor' ? value as String? : cur.accentColor,
+      backgroundColor: key == 'backgroundColor'
+          ? value as String?
+          : cur.backgroundColor,
+      cornerRadius: key == 'cornerRadius'
+          ? (value as num?)?.toDouble()
+          : cur.cornerRadius,
+      fontFamily: key == 'fontFamily' ? value as String? : cur.fontFamily,
+      fontWeight: key == 'fontWeight' ? value as String? : cur.fontWeight,
+      fontSize: key == 'fontSize' ? (value as num?)?.toDouble() : cur.fontSize,
+      orientation: key == 'orientation' ? value as String? : cur.orientation,
     );
+    switch (key) {
+      case 'accentColor':
+        updateSettings(accentColor: value as String? ?? '#3B73D9');
+      case 'backgroundColor':
+        updateSettings(backgroundColor: value as String? ?? '');
+      case 'cornerRadius':
+        updateSettings(
+          cornerRadius: (value as num?)?.toDouble(),
+          resetCornerRadius: value == null,
+        );
+      case 'fontSize':
+        updateSettings(fontSize: (value as num?)?.toDouble() ?? 20);
+      case 'orientation':
+        updateSettings(
+          orientation: value == null
+              ? PanelOrientationDto.horizontal
+              : PanelOrientationDto.values.byName(value as String),
+        );
+      default:
+        notifyListeners();
+    }
     return true;
   }
 
