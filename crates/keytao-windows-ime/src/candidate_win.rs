@@ -919,19 +919,40 @@ impl CandidateWindow {
         self.input_pane_rect
     }
 
-    fn ensure_renderer(&mut self, family: Option<&str>) -> bool {
+    fn ensure_renderer(&mut self, family: Option<&str>, file: Option<&str>, index: u32) -> bool {
         if self
             .renderer
             .as_ref()
-            .is_some_and(|renderer| renderer.font_family() == family.unwrap_or("").trim())
+            .is_some_and(|renderer| renderer.matches_font(family, file, index))
         {
             return true;
         }
-        self.renderer = crate::panel::load_font(family).map(PanelRenderer::new);
+        // Drop the previous renderer first so an unused imported font mapping is released.
+        self.renderer = None;
+        self.renderer = crate::panel::load_font(family, file, index).map(PanelRenderer::new);
         if self.renderer.is_none() {
             tracing::warn!("candidate window: no CJK font found");
         }
         self.renderer.is_some()
+    }
+
+    pub(crate) fn drop_renderer_if_stale(
+        &mut self,
+        family: Option<&str>,
+        file: Option<&str>,
+        index: u32,
+    ) {
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| !renderer.matches_font(family, file, index))
+        {
+            self.renderer = None;
+        }
+    }
+
+    pub(crate) fn drop_renderer(&mut self) {
+        self.renderer = None;
     }
 
     unsafe fn create_window(owner_hwnd: HWND, click_through: bool) -> Result<HWND> {
@@ -1112,7 +1133,11 @@ impl CandidateWindow {
         }
         let (theme, theme_signature) = current_theme();
         if !self.ensure_window(owner_hwnd, state)
-            || !self.ensure_renderer(theme.font.effective_family.as_deref())
+            || !self.ensure_renderer(
+                theme.font.effective_family.as_deref(),
+                theme.font.effective_file.as_deref(),
+                theme.font.effective_index,
+            )
         {
             return false;
         }
@@ -1347,7 +1372,11 @@ impl CandidateWindow {
     ) {
         let theme = with_current_theme(Clone::clone);
         if !self.ensure_window(owner_hwnd, state)
-            || !self.ensure_renderer(theme.font.effective_family.as_deref())
+            || !self.ensure_renderer(
+                theme.font.effective_family.as_deref(),
+                theme.font.effective_file.as_deref(),
+                theme.font.effective_index,
+            )
         {
             return;
         }
@@ -1917,5 +1946,30 @@ mod tests {
         );
         assert_eq!(hit_areas.click_at(125.0, 10.0), Some(PanelClick::NextPage));
         assert_eq!(hit_areas.click_at(300.0, 10.0), None);
+    }
+
+    #[test]
+    fn ensure_renderer_tracks_file_and_index_and_drops_stale_renderer() {
+        let mut window = super::CandidateWindow::new();
+        assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\a.ttf"), 0));
+        let first_fonts = std::sync::Arc::clone(window.renderer.as_ref().unwrap().fonts());
+        // Same family + file + index hits the cache without retrying.
+        assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\a.ttf"), 0));
+        assert!(std::sync::Arc::ptr_eq(
+            &first_fonts,
+            window.renderer.as_ref().unwrap().fonts()
+        ));
+        // Changing only the file or index invalidates the renderer.
+        assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\b.ttf"), 0));
+        let second_fonts = std::sync::Arc::clone(window.renderer.as_ref().unwrap().fonts());
+        assert!(!std::sync::Arc::ptr_eq(&first_fonts, &second_fonts));
+        assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\b.ttf"), 1));
+        assert!(!std::sync::Arc::ptr_eq(
+            &second_fonts,
+            window.renderer.as_ref().unwrap().fonts()
+        ));
+        // Leaving the imported font drops a stale renderer immediately.
+        window.drop_renderer_if_stale(None, None, 0);
+        assert!(window.renderer.is_none());
     }
 }

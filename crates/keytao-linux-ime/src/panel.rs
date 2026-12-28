@@ -48,6 +48,7 @@ const COLOR_GLYPH_HEIGHT_FACTOR: f32 = 1.05;
 const COLOR_GLYPH_WIDTH_FACTOR: f32 = 1.35;
 const MAX_COLLECTION_FACES: isize = 32;
 const MAX_CACHED_GLYPHS: usize = 512;
+const MAX_IMPORTED_FONT_BYTES: u64 = 100 * 1024 * 1024;
 const TEXT_FONT_ENV: &str = "KEYTAO_IME_FONT";
 const SYMBOL_FONT_ENV: &str = "KEYTAO_IME_SYMBOL_FONT";
 const TEXT_FALLBACK_PATTERNS: &[&str] = &[
@@ -95,6 +96,22 @@ fn font_has_any(face: &Face, samples: &[char]) -> bool {
     samples
         .iter()
         .any(|sample| face.get_char_index(*sample as usize).unwrap_or_default() != 0)
+}
+
+fn load_imported_face(library: &Library, path: &str, index: u32) -> Option<Face> {
+    let face_index = isize::try_from(index).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMPORTED_FONT_BYTES {
+        tracing::warn!("rejected imported font file: {path}");
+        return None;
+    }
+    match library.new_face(path, face_index) {
+        Ok(face) => Some(face),
+        Err(error) => {
+            tracing::warn!("failed to load imported font {path} (index {index}): {error}");
+            None
+        }
+    }
 }
 
 fn load_font_source_with_samples(
@@ -362,6 +379,8 @@ pub struct PanelRenderer {
     theme_face: Option<Face>,
     glyph_cache: RefCell<HashMap<(char, u32), Option<GlyphLayout>>>,
     font_family: String,
+    font_file: Option<String>,
+    font_index: u32,
     _library: Library,
     scale: f32,
     theme_resolver: ThemeResolver,
@@ -1022,6 +1041,8 @@ impl PanelRenderer {
             theme_face: None,
             glyph_cache: RefCell::default(),
             font_family: String::new(),
+            font_file: None,
+            font_index: 0,
             _library: library,
             scale: clamp_panel_scale(scale),
             theme_resolver: ThemeResolver::from_default_locations(),
@@ -1158,7 +1179,11 @@ impl PanelRenderer {
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
         let theme = scaled_candidate_panel(theme);
-        self.update_theme_font(theme.font.effective_family.as_deref());
+        self.update_theme_font(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+        );
         let mut input = state_to_panel_input(state);
         if !include_preedit {
             input.preedit.clear();
@@ -1748,7 +1773,11 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32) {
-        self.update_theme_font(theme.font.effective_family.as_deref());
+        self.update_theme_font(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+        );
         let hint_size = self.s(theme.mode_hint.font_size);
         let padding = hint_size / 6.0;
         let (left, top, right, bottom) = self.text_bounds(&label, hint_size);
@@ -2079,18 +2108,28 @@ impl PanelRenderer {
         value * self.scale
     }
 
-    fn update_theme_font(&mut self, family: Option<&str>) {
+    fn update_theme_font(&mut self, family: Option<&str>, file: Option<&str>, index: u32) {
         let family = family.unwrap_or("").trim();
-        if self.font_family == family {
+        let file = file.map(str::trim).filter(|path| !path.is_empty());
+        let index = if file.is_some() { index } else { 0 };
+        if self.font_family == family
+            && self.font_file.as_deref() == file
+            && self.font_index == index
+        {
             return;
         }
-        self.theme_face = if family.is_empty() {
+        self.theme_face = None;
+        self.theme_face = if let Some(path) = file {
+            load_imported_face(&self._library, path, index)
+        } else if family.is_empty() {
             None
         } else {
             fc_match(&fontconfig_pattern(family, Some("zh")))
                 .and_then(|(path, index)| self._library.new_face(path, index.unwrap_or(0)).ok())
         };
         self.font_family = family.to_owned();
+        self.font_file = file.map(str::to_owned);
+        self.font_index = index;
         self.glyph_cache.get_mut().clear();
     }
 
@@ -2111,6 +2150,22 @@ impl PanelRenderer {
 
     fn rasterize_glyph(&self, ch: char, size: f32) -> Option<GlyphLayout> {
         let face = self.face_for_char(ch)?;
+        if let Some(layout) = Self::rasterize_from_face(face, ch, size) {
+            return Some(layout);
+        }
+        if self
+            .theme_face
+            .as_ref()
+            .is_some_and(|theme| std::ptr::eq(face, theme))
+        {
+            if let Some(fallback) = self.fallback_face_for_char(ch) {
+                return Self::rasterize_from_face(fallback, ch, size);
+            }
+        }
+        None
+    }
+
+    fn rasterize_from_face(face: &Face, ch: char, size: f32) -> Option<GlyphLayout> {
         let color_face = face.has_color();
         let load_flags = if color_face {
             LoadFlag::RENDER | LoadFlag::COLOR
@@ -2313,6 +2368,22 @@ impl PanelRenderer {
         self.theme_face
             .iter()
             .chain(self.faces.iter())
+            .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    }
+
+    fn fallback_face_for_char(&self, ch: char) -> Option<&Face> {
+        let prefer_color = is_default_emoji_presentation(ch);
+        if prefer_color {
+            if let Some(face) = self
+                .faces
+                .iter()
+                .find(|face| face.has_color() && face.get_char_index(ch as usize).unwrap_or_default() != 0)
+            {
+                return Some(face);
+            }
+        }
+        self.faces
+            .iter()
             .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
     }
 }
@@ -3138,5 +3209,445 @@ mod tests {
         let wayland_pill = renderer.render_wayland(Some(&loading), false, 1.0, 1920.0, None, &theme);
         assert_eq!(wayland_pill.width + 48, pill_shadow_w);
         assert_eq!(wayland_pill.height + 48, pill_shadow_h);
+    }
+
+    fn test_temp_dir(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-linux-panel-font-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        data.chunks(4).fold(0u32, |sum, chunk| {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum.wrapping_add(u32::from_be_bytes(word))
+        })
+    }
+
+    fn build_test_name_table(family: &str) -> Vec<u8> {
+        let ps_name: String = family
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+            .collect();
+        let records = [
+            (1u16, family),
+            (2u16, "Regular"),
+            (4u16, family),
+            (6u16, ps_name.as_str()),
+        ];
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for (name_id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((name_id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (name_id, len, offset) in entries {
+            table.extend_from_slice(&3u16.to_be_bytes());
+            table.extend_from_slice(&1u16.to_be_bytes());
+            table.extend_from_slice(&0x0409u16.to_be_bytes());
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
+
+    fn build_test_ttf_tables(
+        family: &str,
+        advance: u16,
+        x_min: i16,
+        x_max: i16,
+    ) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0031u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0x0062u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        // Map '1', 'A', 'T', 'a', 'b' -> glyph 1 (deliberately omitting CJK).
+        let chars: &[u16] = &[0x0031, 0x0041, 0x0054, 0x0061, 0x0062];
+        let seg_count = (chars.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let entry_selector = (seg_count as u32).ilog2() as u16;
+        let search_range = 2 * (1u16 << entry_selector);
+        let range_shift = seg_count_x2 - search_range;
+        let sub_len = 16 + seg_count_x2 * 4;
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &code in chars {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &code in chars {
+            let delta = 1i16.wrapping_sub(code as i16);
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes());
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&x_max.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&3u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        glyf.extend_from_slice(&x_min.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(x_max - x_min).to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&700i16.to_be_bytes());
+        glyf.extend_from_slice(&0i16.to_be_bytes());
+        glyf.extend_from_slice(&(-700i16).to_be_bytes());
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&0u16.to_be_bytes());
+        loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&x_min.to_be_bytes());
+        head[40..42].copy_from_slice(&x_max.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance.max(500).to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&advance.to_be_bytes());
+        hmtx.extend_from_slice(&x_min.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", build_test_name_table(family)),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        tables
+    }
+
+    fn write_sfnt_directory(
+        out: &mut Vec<u8>,
+        tables: &[([u8; 4], Vec<u8>)],
+        table_offsets: &[u32],
+    ) {
+        let num_tables = tables.len() as u16;
+        let entry_selector = (num_tables as u32).ilog2() as u16;
+        let search_range = 16 * (1u16 << entry_selector);
+        let range_shift = num_tables * 16 - search_range;
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        for ((tag, data), &offset) in tables.iter().zip(table_offsets) {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&sfnt_checksum(data).to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+    }
+
+    fn build_test_ttf(family: &str, advance: u16, x_min: i16, x_max: i16) -> Vec<u8> {
+        let tables = build_test_ttf_tables(family, advance, x_min, x_max);
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut out = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut out, &tables, &offsets);
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    fn build_test_ttc(faces: &[(&str, u16, i16, i16)]) -> Vec<u8> {
+        let table_sets: Vec<_> = faces
+            .iter()
+            .map(|&(family, advance, x_min, x_max)| {
+                build_test_ttf_tables(family, advance, x_min, x_max)
+            })
+            .collect();
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_table_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_table_offsets.push(offsets);
+        }
+        let mut out = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &dir_offset in &dir_offsets {
+            out.extend_from_slice(&dir_offset.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_table_offsets) {
+            write_sfnt_directory(&mut out, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn imported_font_draws_without_fontconfig_falls_back_and_updates_on_file_or_index_change() {
+        let dir = test_temp_dir("imported");
+        let narrow_path = dir.join("narrow.ttf");
+        let wide_path = dir.join("wide.ttf");
+        let ttc_path = dir.join("pair.ttc");
+        let missing_path = dir.join("missing.ttf");
+        let broken_path = dir.join("broken.ttf");
+        let empty_path = dir.join("empty.ttf");
+        let truncated_path = dir.join("truncated.ttf");
+        let narrow_bytes = build_test_ttf("KeyTaoUnregisteredTestFont", 360, 40, 220);
+        std::fs::write(&narrow_path, &narrow_bytes).expect("write narrow");
+        std::fs::write(
+            &wide_path,
+            build_test_ttf("KeyTaoUnregisteredTestFont", 920, 20, 880),
+        )
+        .expect("write wide");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc(&[
+                ("KeyTaoUnregisteredTestFont", 360, 40, 220),
+                ("KeyTaoUnregisteredTestFont", 920, 20, 880),
+            ]),
+        )
+        .expect("write ttc");
+        std::fs::write(&broken_path, b"not a valid sfnt font").expect("write broken");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        std::fs::write(&truncated_path, &narrow_bytes[..64]).expect("write truncated");
+
+        // Always build the fallback source from a real system font if present,
+        // or the narrow test font as a minimal base so the test never silently skips.
+        let base_source = load_font().unwrap_or(FontSource {
+            path: narrow_path.to_string_lossy().into_owned(),
+            index: 0,
+        });
+        let mut renderer = PanelRenderer::with_scale(base_source, 1.0).expect("build renderer");
+
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        theme.mode_hint.english_text = "A".into();
+
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.cloud_start = Some(0);
+        state.candidates = vec![Candidate {
+            text: "A中".into(),
+            comment: None,
+            replace: Some("a".into()),
+            ..Candidate::default()
+        }];
+
+        // Baseline without an imported file.
+        let (baseline_px, baseline_w, baseline_h, _) =
+            renderer.render_themed(&state, 1920.0, &theme, true);
+        let (baseline_hint_px, _, _) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+
+        // 1) Imported file is used even though fontconfig does not know the family.
+        theme.font.effective_family = Some("KeyTaoUnregisteredTestFont".into());
+        theme.font.effective_file = Some(narrow_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let (narrow_px, narrow_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        let (narrow_hint_px, _, _) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert!(renderer.theme_face.is_some());
+
+        // Missing glyph ('中') falls back to the base face when a CJK font is installed.
+        if load_font().is_some() {
+            let fallback_face = renderer.face_for_char('中').expect("fallback CJK face");
+            assert!(!std::ptr::eq(
+                fallback_face,
+                renderer.theme_face.as_ref().unwrap()
+            ));
+        }
+
+        // 2) Changing ONLY effective_file (same family) changes the drawn glyph and pixels.
+        theme.font.effective_file = Some(wide_path.to_string_lossy().into_owned());
+        let (wide_px, wide_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        let (wide_hint_px, _, _) = renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert_ne!(narrow_px, wide_px);
+        assert!(wide_w > narrow_w);
+        assert_ne!(narrow_hint_px, wide_hint_px);
+
+        // 3) Changing ONLY effective_index inside a TTC changes the drawn glyph.
+        theme.font.effective_file = Some(ttc_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let (ttc0_px, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        theme.font.effective_index = 1;
+        let (ttc1_px, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        assert_eq!(ttc0_px, narrow_px);
+        assert_eq!(ttc1_px, wide_px);
+
+        // 4) Missing, empty, broken, truncated, and bad-index files fall back cleanly.
+        for (path, index) in [
+            (&missing_path, 0),
+            (&empty_path, 0),
+            (&broken_path, 0),
+            (&truncated_path, 0),
+            (&narrow_path, 99),
+        ] {
+            theme.font.effective_file = Some(path.to_string_lossy().into_owned());
+            theme.font.effective_index = index;
+            let (fallback_px, fallback_w, fallback_h, _) =
+                renderer.render_themed(&state, 1920.0, &theme, true);
+            assert!(renderer.theme_face.is_none());
+            assert_eq!((fallback_w, fallback_h), (baseline_w, baseline_h));
+            assert_eq!(fallback_px, baseline_px);
+        }
+
+        // 5) Leaving the imported font restores byte-identical baseline pixels.
+        theme.font.effective_family = None;
+        theme.font.effective_file = None;
+        theme.font.effective_index = 0;
+        let (restored_px, _, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        let (restored_hint_px, _, _) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert_eq!(restored_px, baseline_px);
+        assert_eq!(restored_hint_px, baseline_hint_px);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_theme_font_compares_family_file_and_index() {
+        let dir = test_temp_dir("cache-key");
+        let a = dir.join("a.ttf");
+        let b = dir.join("b.ttf");
+        std::fs::write(&a, build_test_ttf("SameFamily", 360, 40, 220)).expect("write a");
+        std::fs::write(&b, build_test_ttf("SameFamily", 920, 20, 880)).expect("write b");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: a.to_string_lossy().into_owned(),
+                index: 0,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+
+        renderer.update_theme_font(Some("SameFamily"), a.to_str(), 0);
+        let a_width = renderer.text_width("A", 24.0);
+        // Same (family, file, index) keeps cached glyphs.
+        let cached_before = renderer.glyph_cache.borrow().len();
+        assert!(cached_before > 0);
+        renderer.update_theme_font(Some("SameFamily"), a.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), cached_before);
+
+        // Changing only file clears the cache and loads the new face.
+        renderer.update_theme_font(Some("SameFamily"), b.to_str(), 0);
+        assert_eq!(renderer.glyph_cache.borrow().len(), 0);
+        let b_width = renderer.text_width("A", 24.0);
+        assert!(b_width > a_width);
+
+        // Changing only index clears the cache (invalid index -> fallback).
+        renderer.update_theme_font(Some("SameFamily"), b.to_str(), 1);
+        assert_eq!(renderer.glyph_cache.borrow().len(), 0);
+        assert!(renderer.theme_face.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
