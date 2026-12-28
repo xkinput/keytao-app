@@ -224,7 +224,6 @@ impl ImeRuntimeSession {
         engine: &dyn ImeBackend,
         mode: &mut english_mode::EnglishModeController,
         ime_host: bool,
-        raw_switches: &[SchemaSwitch],
         applied: &[(String, bool)],
     ) -> ImeState {
         let mut state = None;
@@ -238,17 +237,9 @@ impl ImeRuntimeSession {
         mode.update_chinese_snapshot_options(applied.iter().map(|(k, v)| (k.as_str(), *v)));
         if ime_host && !PROCESS_RIME.using_libjd() {
             engine.persist_switch_options(applied);
-            let active_names: std::collections::HashSet<&str> = raw_switches
-                .iter()
-                .flat_map(|switch| switch.name.iter().chain(switch.options.iter()))
-                .filter(|name| !name.is_empty())
-                .map(String::as_str)
-                .collect();
             let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
             if matches!(
-                schema_switch_request::record_panel_options(&schema_root, applied, |name| {
-                    active_names.contains(name).then(|| engine.get_option(name))
-                }),
+                schema_switch_request::record_panel_options(&schema_root, applied),
                 Ok(true)
             ) {
                 let live = global_input::InputState::read(engine);
@@ -284,13 +275,7 @@ impl ImeRuntimeSession {
                     let updates =
                         switch_option_updates(&raw_switches[*raw_index], setting, next_value)
                             .ok()?;
-                    Some(self.apply_switch_updates_locked(
-                        engine,
-                        mode,
-                        ime_host,
-                        &raw_switches,
-                        &updates,
-                    ))
+                    Some(self.apply_switch_updates_locked(engine, mode, ime_host, &updates))
                 })
                 .flatten()
             },
@@ -317,13 +302,7 @@ impl ImeRuntimeSession {
                     if applied.is_empty() {
                         return None;
                     }
-                    Some(self.apply_switch_updates_locked(
-                        engine,
-                        mode,
-                        ime_host,
-                        &raw_switches,
-                        &applied,
-                    ))
+                    Some(self.apply_switch_updates_locked(engine, mode, ime_host, &applied))
                 })
                 .flatten()
             },

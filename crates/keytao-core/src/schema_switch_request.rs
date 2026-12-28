@@ -207,42 +207,21 @@ fn filter_panel_updates(updates: &[(String, bool)]) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn read_panel_carry_forward(
-    before: &SchemaSwitchRequest,
-    applied: u64,
-    mut read_option: impl FnMut(&str) -> Option<bool>,
-) -> Option<Vec<(String, bool)>> {
-    (before.generation <= applied).then(|| {
-        before
-            .options
-            .iter()
-            .filter(|(name, _)| !name.is_empty() && name.as_str() != "ascii_mode")
-            .map(|(name, &previous)| (name.clone(), read_option(name).unwrap_or(previous)))
-            .collect()
-    })
-}
-
-/// Record options toggled from a mobile switch panel or F4 menu.
+/// Record options toggled from a mobile switch panel or package F4 menu.
 ///
-/// Leaves `ascii_mode` out of both tapped and carried options, reads only active
-/// scheme options from the engine while preserving other schemas' entries as-is,
-/// preserves any pending request (including one written concurrently by another
-/// process), and acknowledges only a generation known to contain exclusively
-/// this engine's applied state.
+/// Writes only the chosen non-`ascii_mode` options into the request file and
+/// leaves every other entry untouched, preserves any pending request (with its
+/// `schema_id`), and acknowledges its own generation only when nothing was
+/// pending and the file still matches what was written.
 pub(crate) fn record_panel_options(
     root: &Path,
     updates: &[(String, bool)],
-    read_option: impl FnMut(&str) -> Option<bool>,
 ) -> Result<bool, String> {
     let updates = filter_panel_updates(updates);
     if updates.is_empty() {
         return Ok(false);
     }
-    let applied = crate::lock_ignore_poison(&PROCESS_SWITCH_STATE).applied(root)?;
-    let before = read_at(root)?;
-    let carry_forward = read_panel_carry_forward(&before, applied, read_option);
-    crate::lock_ignore_poison(&PROCESS_SWITCH_STATE)
-        .commit_panel_options(root, &before, carry_forward, updates)
+    crate::lock_ignore_poison(&PROCESS_SWITCH_STATE).record_panel_options(root, &updates)
 }
 
 impl ProcessSwitchState {
@@ -309,49 +288,30 @@ impl ProcessSwitchState {
         Ok(())
     }
 
-    fn commit_panel_options(
-        &mut self,
-        root: &Path,
-        before: &SchemaSwitchRequest,
-        carry_forward: Option<Vec<(String, bool)>>,
-        updates: Vec<(String, bool)>,
-    ) -> Result<bool, String> {
-        let applied = self.applied(root)?;
-        let mut current = read_at(root)?;
-        if let Some(carry_forward) =
-            carry_forward.filter(|_| current.generation <= applied && &current == before)
-        {
-            current.schema_id = None;
-            current.options = carry_forward.into_iter().chain(updates).collect();
-            save_request(root, &mut current)?;
-            self.request = None;
-            if read_at(root).ok().as_ref() == Some(&current) {
-                self.acknowledge(root, current.generation)?;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        current.options.extend(updates);
-        save_request(root, &mut current)?;
-        self.request = None;
-        Ok(false)
-    }
-
-    #[cfg(test)]
     fn record_panel_options(
         &mut self,
         root: &Path,
         updates: &[(String, bool)],
-        read_option: impl FnMut(&str) -> Option<bool>,
     ) -> Result<bool, String> {
         let updates = filter_panel_updates(updates);
         if updates.is_empty() {
             return Ok(false);
         }
         let applied = self.applied(root)?;
-        let before = read_at(root)?;
-        let carry_forward = read_panel_carry_forward(&before, applied, read_option);
-        self.commit_panel_options(root, &before, carry_forward, updates)
+        let mut current = read_at(root)?;
+        let pending = current.generation > applied;
+        if !pending {
+            current.schema_id = None;
+            current.options.remove("ascii_mode");
+        }
+        current.options.extend(updates);
+        save_request(root, &mut current)?;
+        self.request = None;
+        if !pending && read_at(root).ok().as_ref() == Some(&current) {
+            self.acknowledge(root, current.generation)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -658,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_switch_race_between_read_and_save_keeps_app_request_unacknowledged() {
+    fn panel_switch_with_pending_app_request_keeps_schema_and_options_unacknowledged() {
         let root = std::env::temp_dir().join(format!("keytao-panel-race-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -670,24 +630,20 @@ mod tests {
         process.acknowledge(&root, 1).unwrap();
         assert!(process.pending(&root).unwrap().is_none());
 
-        // Simulate another process (iOS App) writing a new schema + option request
-        // between the panel reading the current request and saving its update.
+        // Another process (e.g. iOS App) writes a newer schema + option request (gen 2).
+        std::fs::write(
+            root.join(SCHEMA_SWITCH_REQUEST_FILE),
+            br#"{"generation":2,"options":{"mars":false},"schema_id":"second"}"#,
+        )
+        .unwrap();
         let acknowledged = process
-            .record_panel_options(&root, &[("s2t".into(), true)], |name| {
-                assert_eq!(name, "mars");
-                std::fs::write(
-                    root.join(SCHEMA_SWITCH_REQUEST_FILE),
-                    br#"{"generation":2,"options":{"mars":false},"schema_id":"second"}"#,
-                )
-                .unwrap();
-                Some(true)
-            })
+            .record_panel_options(&root, &[("s2t".into(), true)])
             .unwrap();
         assert!(!acknowledged);
         let pending = process
             .pending(&root)
             .unwrap()
-            .expect("concurrent App request must remain pending");
+            .expect("pending App request must remain pending");
         assert_eq!(pending.generation, 3);
         assert_eq!(pending.schema_id.as_deref(), Some("second"));
         assert_eq!(pending.options.get("mars"), Some(&false));
@@ -696,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_switch_omits_ascii_mode_and_preserves_pending_even_if_another_host_acked() {
+    fn panel_switch_omits_ascii_mode_preserves_untouched_entries_and_pending_requests() {
         let root = std::env::temp_dir().join(format!("keytao-panel-ascii-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -709,30 +665,22 @@ mod tests {
 
         // Pure ascii_mode tap leaves the request file untouched.
         let acknowledged = process
-            .record_panel_options(&root, &[("ascii_mode".into(), false)], |_| unreachable!())
+            .record_panel_options(&root, &[("ascii_mode".into(), false)])
             .unwrap();
         assert!(!acknowledged);
         assert_eq!(read_at(&root).unwrap().generation, 1);
 
-        // Non-pending tap drops ascii_mode from carried + tapped options, preserves
-        // options belonging to other schemas when read_option returns None, clears
-        // applied schema_id, and acknowledges its own generation.
+        // Non-pending tap writes only chosen non-ascii_mode options, leaves all other
+        // entries as they are, removes stale ascii_mode, clears applied schema_id, and
+        // acknowledges its own generation.
         let acknowledged = process
-            .record_panel_options(
-                &root,
-                &[("ascii_mode".into(), true), ("s2t".into(), true)],
-                |name| match name {
-                    "mars" => Some(false),
-                    "other_schema_opt" => None,
-                    other => panic!("unexpected option {other}"),
-                },
-            )
+            .record_panel_options(&root, &[("ascii_mode".into(), true), ("s2t".into(), true)])
             .unwrap();
         assert!(acknowledged);
         let saved = read_at(&root).unwrap();
         assert_eq!(saved.generation, 2);
         assert_eq!(saved.schema_id, None);
-        assert_eq!(saved.options.get("mars"), Some(&false));
+        assert_eq!(saved.options.get("mars"), Some(&true));
         assert_eq!(saved.options.get("other_schema_opt"), Some(&true));
         assert_eq!(saved.options.get("s2t"), Some(&true));
         assert!(!saved.options.contains_key("ascii_mode"));
@@ -746,9 +694,7 @@ mod tests {
         .unwrap();
         ProcessSwitchState::default().acknowledge(&root, 3).unwrap();
         let acknowledged = process
-            .record_panel_options(&root, &[("s2hk".into(), true)], |_| {
-                panic!("pending request must not carry forward old engine values")
-            })
+            .record_panel_options(&root, &[("s2hk".into(), true)])
             .unwrap();
         assert!(!acknowledged);
         let pending = process
@@ -771,9 +717,9 @@ mod tests {
         assert!(proc_a.pending(&root).unwrap().is_none());
         assert!(proc_b.pending(&root).unwrap().is_none());
 
-        // Process A records an F4 toggle -> acknowledged in A, delivered once to B.
+        // Process A records a switch -> acknowledged in A, delivered once to B.
         assert!(proc_a
-            .record_panel_options(&root, &[("tone_display".into(), true)], |_| None)
+            .record_panel_options(&root, &[("tone_display".into(), true)])
             .unwrap());
         assert!(proc_a.pending(&root).unwrap().is_none());
         let seen_by_b = proc_b.pending(&root).unwrap().unwrap();
@@ -786,16 +732,14 @@ mod tests {
         assert_eq!(read_at(&root).unwrap().generation, 1);
 
         // App writes a pending schema+option request (gen 2); before A applies it,
-        // A records an F4 toggle -> gen 3 keeps schema_id and stays pending in A & B.
+        // A records a switch -> gen 3 keeps schema_id and stays pending in A & B.
         std::fs::write(
             root.join(SCHEMA_SWITCH_REQUEST_FILE),
             br#"{"generation":2,"options":{"mars":false},"schema_id":"other"}"#,
         )
         .unwrap();
         assert!(!proc_a
-            .record_panel_options(&root, &[("s2t".into(), true)], |_| {
-                panic!("must not overwrite pending App request")
-            })
+            .record_panel_options(&root, &[("s2t".into(), true)])
             .unwrap());
         let pending_a = proc_a.pending(&root).unwrap().unwrap();
         let pending_b = proc_b.pending(&root).unwrap().unwrap();
