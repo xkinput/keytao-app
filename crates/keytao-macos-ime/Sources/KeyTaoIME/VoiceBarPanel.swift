@@ -2,8 +2,22 @@ import Cocoa
 import CoreText
 import QuartzCore
 
+/// Presentation seam for the floating voice dictation bar so coordinator tests
+/// can verify visibility, marked-text hiding, and post-fade panel release.
+protocol VoiceBarPresenting: AnyObject {
+    var onButtonAction: ((VoiceBarButtonAction) -> Void)? { get set }
+    func update(
+        view: VoiceView,
+        theme: ImeTheme,
+        windowLevel: NSWindow.Level,
+        near cursorRect: NSRect?,
+        reduceMotion: Bool
+    )
+    func hide(animated: Bool, completion: (() -> Void)?)
+}
+
 /// Non-activating floating voice dictation bar styled identically to `CandidatePanel`.
-final class VoiceBarPanel: NSPanel {
+final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
     var onButtonAction: ((VoiceBarButtonAction) -> Void)?
 
     private let rootView = NSView()
@@ -21,7 +35,6 @@ final class VoiceBarPanel: NSPanel {
     private var visibilityToken: UInt64 = 0
     private var currentButtonAction: VoiceBarButtonAction?
     private var isShowingLogical = false
-    private var lastThemeID: String = ""
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -137,7 +150,7 @@ final class VoiceBarPanel: NSPanel {
         }
     }
 
-    func hide(animated: Bool) {
+    func hide(animated: Bool, completion: (() -> Void)? = nil) {
         let wasVisible = isShowingLogical || isVisible
         isShowingLogical = false
         currentButtonAction = nil
@@ -146,6 +159,7 @@ final class VoiceBarPanel: NSPanel {
 
         guard wasVisible else {
             orderOut(nil)
+            completion?()
             return
         }
 
@@ -157,6 +171,7 @@ final class VoiceBarPanel: NSPanel {
             rootView.layer?.opacity = 1
             rootView.layer?.transform = CATransform3DIdentity
             orderOut(nil)
+            completion?()
             return
         }
 
@@ -167,6 +182,7 @@ final class VoiceBarPanel: NSPanel {
             self.rootView.layer?.opacity = 1
             self.rootView.layer?.transform = CATransform3DIdentity
             self.orderOut(nil)
+            completion?()
         }
         animateVisibility(showing: false)
         CATransaction.commit()

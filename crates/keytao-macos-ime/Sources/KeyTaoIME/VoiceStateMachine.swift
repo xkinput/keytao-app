@@ -105,21 +105,26 @@ protocol VoiceRecognitionBackend: AnyObject {
     func view(now: TimeInterval) -> VoiceView
     func takeText() -> String?
     func handleDeviceChange(hasInputDevice: Bool, now: TimeInterval)
+    func handleRecorderError(hasInputDevice: Bool, now: TimeInterval)
     func shutdown()
 }
 
 /// Pure, clock-driven state machine for macOS `SFSpeechRecognizer` (`system` engine).
 ///
-/// End rules (per `pc-voice-contract.md` and `pc-voice-mac.md`):
+/// End rules (per `pc-voice-contract.md`, `pc-voice-mac.md`, and `pc-voice-amend-1.md`):
 /// - 2 s after the last change of partial text -> `endAudio`, enter `converting`
 /// - 6 s without any text -> `endAudio`, enter `converting` (empty end if no text arrives)
+/// - 55 s when NOT running on-device -> `endAudio`, enter `converting` (Apple server limit)
 /// - `toggle` during `listening` -> `endAudio`, enter `converting`
 /// - `toggle` during `converting` -> no-op
 /// - At most 3 s in `converting` waiting for the final text, else fall back to last partial text
+/// - Any error with text already recognized delivers that text instead of showing error phase
+/// - Unconsumed `completedText` survives a quick new `toggle` until fetched by `takeText()`
 /// - Error phases auto-hide after 4 s or on the next key
 struct SystemVoiceStateMachine {
     static let pauseAfterTextSeconds: TimeInterval = 2.0
     static let silenceWithoutTextSeconds: TimeInterval = 6.0
+    static let serverRequestLimitSeconds: TimeInterval = 55.0
     static let finalWaitTimeoutSeconds: TimeInterval = 3.0
     static let errorHideSeconds: TimeInterval = 4.0
 
@@ -131,7 +136,7 @@ struct SystemVoiceStateMachine {
 
     private enum Stage: Equatable {
         case idle
-        case listening(id: UInt64, startedAt: TimeInterval, lastTextChangeAt: TimeInterval?)
+        case listening(id: UInt64, startedAt: TimeInterval, lastTextChangeAt: TimeInterval?, onDevice: Bool)
         case converting(id: UInt64, since: TimeInterval, fromSilenceTimeout: Bool)
         case error(since: TimeInterval)
     }
@@ -167,20 +172,24 @@ struct SystemVoiceStateMachine {
         return (snapshot, actions)
     }
 
-    mutating func toggle(recognizerAvailable: Bool, now: TimeInterval) -> [Action] {
+    mutating func toggle(
+        recognizerAvailable: Bool,
+        onDevice: Bool = true,
+        now: TimeInterval
+    ) -> [Action] {
         var actions = tick(now: now)
         switch stage {
         case .converting:
             // Contract: toggle during Converting does nothing.
             return actions
-        case let .listening(id, _, _):
+        case let .listening(id, _, _, _):
             level = 0
             stage = .converting(id: id, since: now, fromSilenceTimeout: text.isEmpty)
             setPhase(.converting)
             actions.append(.endAudio(id: id))
             return actions
         case .idle, .error:
-            completedText = nil
+            // Rule 6: preserve any unconsumed `completedText` until fetched by `takeText()`.
             dictation &+= 1
             let id = dictation
             guard recognizerAvailable else {
@@ -189,7 +198,7 @@ struct SystemVoiceStateMachine {
             }
             text = ""
             level = 0
-            stage = .listening(id: id, startedAt: now, lastTextChangeAt: nil)
+            stage = .listening(id: id, startedAt: now, lastTextChangeAt: nil, onDevice: onDevice)
             phase = .listening
             epoch &+= 1
             actions.append(.startRecognition(id: id))
@@ -205,7 +214,7 @@ struct SystemVoiceStateMachine {
     ) -> [Action] {
         guard id == dictation else { return [] }
         switch stage {
-        case let .listening(lid, startedAt, lastTextChangeAt) where lid == id:
+        case let .listening(lid, startedAt, lastTextChangeAt, onDevice) where lid == id:
             var updatedLastChange = lastTextChangeAt
             if !nextText.isEmpty && nextText != text {
                 text = nextText
@@ -219,7 +228,12 @@ struct SystemVoiceStateMachine {
                 setHiddenIdle()
                 return []
             }
-            stage = .listening(id: lid, startedAt: startedAt, lastTextChangeAt: updatedLastChange)
+            stage = .listening(
+                id: lid,
+                startedAt: startedAt,
+                lastTextChangeAt: updatedLastChange,
+                onDevice: onDevice
+            )
             return []
 
         case let .converting(cid, _, _) where cid == id:
@@ -241,7 +255,7 @@ struct SystemVoiceStateMachine {
     }
 
     mutating func onAudioLevel(id: UInt64, level nextLevel: Float) {
-        guard case let .listening(lid, _, _) = stage, lid == id else { return }
+        guard case let .listening(lid, _, _, _) = stage, lid == id else { return }
         level = nextLevel.isFinite ? min(max(nextLevel, 0), 1) : 0
     }
 
@@ -254,6 +268,7 @@ struct SystemVoiceStateMachine {
         switch stage {
         case let .converting(cid, _, fromSilenceTimeout) where cid == id:
             if !text.isEmpty {
+                // Rule 9: deliver already-recognized text instead of showing an error.
                 completedText = text
                 setHiddenIdle()
             } else if fromSilenceTimeout || isNoSpeechOrCancel {
@@ -263,11 +278,12 @@ struct SystemVoiceStateMachine {
             }
             return []
 
-        case let .listening(lid, _, _) where lid == id:
-            if isNoSpeechOrCancel {
-                if !text.isEmpty {
-                    completedText = text
-                }
+        case let .listening(lid, _, _, _) where lid == id:
+            if !text.isEmpty {
+                // Rule 9: deliver already-recognized text instead of showing an error.
+                completedText = text
+                setHiddenIdle()
+            } else if isNoSpeechOrCancel {
                 setHiddenIdle()
             } else {
                 setError(.failed, now: now)
@@ -280,28 +296,39 @@ struct SystemVoiceStateMachine {
     }
 
     mutating func onDeviceChange(hasInputDevice: Bool, now: TimeInterval) -> [Action] {
-        guard case let .listening(id, _, _) = stage else { return [] }
+        guard case let .listening(id, _, _, _) = stage else { return [] }
         if !hasInputDevice && text.isEmpty {
             setError(.noMicrophone, now: now)
             return [.cancelRecognition(id: id)]
         }
-        // End like a pause when the audio device changes and cannot seamlessly resume.
+        // End as if the pause had come; never restart.
         level = 0
         stage = .converting(id: id, since: now, fromSilenceTimeout: text.isEmpty)
         setPhase(.converting)
         return [.endAudio(id: id)]
     }
 
+    mutating func onRecorderError(hasInputDevice: Bool, now: TimeInterval) -> [Action] {
+        guard case let .listening(id, _, _, _) = stage else { return [] }
+        if !text.isEmpty {
+            // Rule 9 + 10: an error with recognized text delivers that text.
+            completedText = text
+            setHiddenIdle()
+            return [.cancelRecognition(id: id)]
+        }
+        setError(hasInputDevice ? .failed : .noMicrophone, now: now)
+        return [.cancelRecognition(id: id)]
+    }
+
     @discardableResult
     mutating func setError(_ errorPhase: VoicePhase, now: TimeInterval) -> [Action] {
         var actions: [Action] = []
         switch stage {
-        case let .listening(id, _, _), let .converting(id, _, _):
+        case let .listening(id, _, _, _), let .converting(id, _, _):
             actions.append(.cancelRecognition(id: id))
         case .idle, .error:
             break
         }
-        completedText = nil
         text = ""
         level = 0
         stage = .error(since: now)
@@ -313,7 +340,15 @@ struct SystemVoiceStateMachine {
         switch stage {
         case .idle:
             return []
-        case let .listening(id, startedAt, lastTextChangeAt):
+        case let .listening(id, startedAt, lastTextChangeAt, onDevice):
+            // Server-backed SFSpeechRecognizer has an ~1-minute per-request limit;
+            // end cleanly at 55 s like a pause. On-device recognition has no such cap.
+            if !onDevice && now - startedAt >= Self.serverRequestLimitSeconds {
+                level = 0
+                stage = .converting(id: id, since: now, fromSilenceTimeout: text.isEmpty)
+                setPhase(.converting)
+                return [.endAudio(id: id)]
+            }
             if let lastTextChangeAt, now - lastTextChangeAt >= Self.pauseAfterTextSeconds {
                 level = 0
                 stage = .converting(id: id, since: now, fromSilenceTimeout: false)
@@ -348,7 +383,7 @@ struct SystemVoiceStateMachine {
         completedText = nil
         var actions: [Action] = []
         switch stage {
-        case let .listening(id, _, _), let .converting(id, _, _):
+        case let .listening(id, _, _, _), let .converting(id, _, _):
             actions.append(.cancelRecognition(id: id))
         case .idle, .error:
             break
@@ -387,15 +422,26 @@ struct SystemVoiceStateMachine {
     }
 }
 
-/// Pure session-level policy governing shortcut/Esc swallowing, password fields,
-/// client/focus ownership, composition coexistence, and 10 s commit retry.
+/// Pure, value-returning session policy governing shortcut/Esc swallowing,
+/// password fields, strong client ownership + 300 ms unknown-field timeout,
+/// two-step composition coexistence, and 10 s refusal retry.
+///
+/// Never invokes external closures while mutating so reentrant IMKit callbacks
+/// cannot trigger Swift Law-of-Exclusivity violations.
 struct VoiceSessionPolicy {
     static let pendingCommitTimeoutSeconds: TimeInterval = 10.0
+    static let unknownFieldTimeoutSeconds: TimeInterval = 0.3
     static let errorHideSeconds: TimeInterval = 4.0
 
+    /// Strongly retains the owning IMKit client object while the dictation lives
+    /// so its memory address can never be reused by a new client (preventing ABA reuse).
     struct Owner: Equatable {
-        let clientID: ObjectIdentifier
+        let client: AnyObject
         let hostPID: Int32
+
+        static func == (lhs: Owner, rhs: Owner) -> Bool {
+            lhs.client === rhs.client && lhs.hostPID == rhs.hostPID
+        }
     }
 
     struct LocalError: Equatable {
@@ -409,6 +455,8 @@ struct VoiceSessionPolicy {
         let text: String
         let readySince: TimeInterval
         let owner: Owner
+        var compositionCommitRequested: Bool = false
+        var writeFirstAttemptAt: TimeInterval? = nil
     }
 
     enum KeyDecision: Equatable {
@@ -418,20 +466,41 @@ struct VoiceSessionPolicy {
         case cancelVoice
     }
 
+    enum ContextDecision: Equatable {
+        case valid
+        case unknownFieldWait
+        case cancel
+    }
+
+    enum PendingCommitAction: Equatable {
+        case none
+        case commitComposition
+        case writeText(String)
+    }
+
     private(set) var owner: Owner?
     private(set) var localError: LocalError?
     private(set) var pendingCommit: PendingCommit?
+    private(set) var unknownFieldSince: TimeInterval?
     private var localEpoch: UInt64 = 1_000_000
     private var swallowedKeyCodes: Set<UInt16> = []
 
     var hasPendingCommit: Bool { pendingCommit != nil }
+    var hasSwallowedKeys: Bool { !swallowedKeyCodes.isEmpty }
 
     var permissionKindForSettings: VoicePermissionKind {
         localError?.permissionKind ?? .microphone
     }
 
+    func isKeySwallowed(_ keyCode: UInt16) -> Bool {
+        swallowedKeyCodes.contains(keyCode)
+    }
+
     mutating func setOwner(_ owner: Owner?) {
         self.owner = owner
+        if owner == nil {
+            unknownFieldSince = nil
+        }
     }
 
     mutating func setLocalError(
@@ -461,11 +530,13 @@ struct VoiceSessionPolicy {
         swallowedKeyCodes.removeAll()
     }
 
+    /// Resets dictation session state without clearing `swallowedKeyCodes` (Rule 5:
+    /// swallowed shortcut/Esc keys stay in their own set until keyUp or focus loss).
     mutating func resetSession() {
         owner = nil
         localError = nil
         pendingCommit = nil
-        swallowedKeyCodes.removeAll()
+        unknownFieldSince = nil
     }
 
     /// Evaluates a keyDown event against active dictation / error / secure input state.
@@ -478,6 +549,12 @@ struct VoiceSessionPolicy {
         voiceAvailable: Bool,
         activePhase: VoicePhase
     ) -> KeyDecision {
+        // Auto-repeats of a key already swallowed in this field (e.g. held Esc after cancel)
+        // stay swallowed until key-up or focus loss (Rule 5).
+        if isRepeat && swallowedKeyCodes.contains(keyCode) {
+            return .swallow
+        }
+
         if isSecureInput {
             // Password/PIN field: shortcut does nothing; active dictation must cancel.
             if activePhase != .hidden || pendingCommit != nil {
@@ -515,23 +592,51 @@ struct VoiceSessionPolicy {
     }
 
     /// Returns whether the floating bar should be visible right now.
-    /// Hidden whenever a composition is open (candidate panel owns the caret).
+    /// Hidden whenever a composition or marked text is open.
     static func shouldShowBar(phase: VoicePhase, hasComposition: Bool) -> Bool {
         phase != .hidden && !hasComposition
     }
 
-    /// Returns true if the current focus/client/security state invalidates the owning session.
-    func shouldCancelForContextChange(
+    /// Evaluates current focus/client/security state against the owning session (Rules 3 & 4).
+    /// - Client changed, deactivated, host changed, or secure input -> `.cancel` immediately.
+    /// - Client temporarily unknown (`nil`) -> `.unknownFieldWait` (no writes), then `.cancel`
+    ///   once unknown for >= 300 ms.
+    mutating func evaluateContext(
+        now: TimeInterval,
         isActive: Bool,
-        currentClientID: ObjectIdentifier?,
+        currentClient: AnyObject?,
         currentHostPID: Int32?,
         isSecureInput: Bool
-    ) -> Bool {
-        guard let owner else { return false }
-        if !isActive || isSecureInput { return true }
-        if currentClientID != owner.clientID { return true }
-        if let currentHostPID, currentHostPID != owner.hostPID { return true }
-        return false
+    ) -> ContextDecision {
+        guard let owner else {
+            unknownFieldSince = nil
+            return .valid
+        }
+        if !isActive || isSecureInput {
+            unknownFieldSince = nil
+            return .cancel
+        }
+        if let currentHostPID, currentHostPID != owner.hostPID {
+            unknownFieldSince = nil
+            return .cancel
+        }
+        guard let currentClient else {
+            if let since = unknownFieldSince {
+                if now - since + 1e-9 >= Self.unknownFieldTimeoutSeconds {
+                    unknownFieldSince = nil
+                    return .cancel
+                }
+            } else {
+                unknownFieldSince = now
+            }
+            return .unknownFieldWait
+        }
+        if currentClient !== owner.client {
+            unknownFieldSince = nil
+            return .cancel
+        }
+        unknownFieldSince = nil
+        return .valid
     }
 
     /// Advances the local error auto-hide timer.
@@ -541,32 +646,49 @@ struct VoiceSessionPolicy {
         }
     }
 
-    /// Attempts to deliver any pending finished dictation text.
-    /// - While a composition is open: waits until it closes, or forces `commitComposition()`
-    ///   after 10 s and then writes the text.
-    /// - If the host refuses `insertText`, keeps retrying until 10 s have elapsed, then drops it.
-    /// - Returns the committed text if written on this tick.
-    @discardableResult
-    mutating func processPendingCommit(
+    /// Decides what pending-commit action (if any) the coordinator should execute next (Rule 1).
+    /// - Step (a): While a composition is open, waits up to 10 s, then returns `.commitComposition`
+    ///   alone without touching the voice text.
+    /// - Step (b): When no composition is open and the field is valid, returns `.writeText` and
+    ///   starts the 10 s refusal-retry clock on the FIRST attempt of this step.
+    mutating func nextPendingCommitAction(
         now: TimeInterval,
         hasComposition: Bool,
-        commitComposition: () -> Void,
-        insertText: (String) -> Bool
-    ) -> String? {
-        guard let pending = pendingCommit else { return nil }
-        let elapsed = now - pending.readySince
+        canWriteField: Bool
+    ) -> PendingCommitAction {
+        guard var pending = pendingCommit else { return .none }
+        guard canWriteField else { return .none }
+
         if hasComposition {
-            guard elapsed >= Self.pendingCommitTimeoutSeconds else { return nil }
-            commitComposition()
+            if !pending.compositionCommitRequested
+                && now - pending.readySince >= Self.pendingCommitTimeoutSeconds {
+                pending.compositionCommitRequested = true
+                pendingCommit = pending
+                return .commitComposition
+            }
+            return .none
         }
-        if insertText(pending.text) {
+
+        if pending.writeFirstAttemptAt == nil {
+            pending.writeFirstAttemptAt = now
+            pendingCommit = pending
+        }
+        return .writeText(pending.text)
+    }
+
+    /// Records the outcome of a `.writeText` step (Rules 1b & 2).
+    /// If written, clears `pendingCommit`. If refused, keeps retrying until 10 s have elapsed
+    /// since the FIRST write attempt of step (b), then drops only the voice text.
+    mutating func recordWriteOutcome(written: Bool, now: TimeInterval) {
+        guard let pending = pendingCommit else { return }
+        if written {
             pendingCommit = nil
-            return pending.text
+            return
         }
-        if elapsed >= Self.pendingCommitTimeoutSeconds {
+        let firstAttempt = pending.writeFirstAttemptAt ?? now
+        if now - firstAttempt >= Self.pendingCommitTimeoutSeconds {
             pendingCommit = nil
         }
-        return nil
     }
 
     /// Computes effective view combining local error overlay and backend view.
