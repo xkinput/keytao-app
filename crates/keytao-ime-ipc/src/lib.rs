@@ -74,8 +74,43 @@ pub enum Request {
         keysym: u32,
         mask: u32,
     },
+    VoiceToggle,
+    VoiceCancel,
+    VoicePoll {
+        ack: u64,
+    },
     /// Forward-compatibility placeholder for a request variant not known to this build.
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicePhase {
+    Listening,
+    Converting,
+    NoPermission,
+    NoMicrophone,
+    NoModel,
+    Failed,
+    #[default]
+    #[serde(other)]
+    Hidden,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoiceView {
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub dictation: u64,
+    #[serde(default)]
+    pub phase: VoicePhase,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub level: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +149,7 @@ pub enum Response {
     Generation(u64),
     DeployProgress(DeployProgress),
     Deployed(Result<(), String>),
+    Voice(VoiceView),
     Err(EngineError),
     /// Forward-compatibility placeholder for a response variant not known to this build.
     Unknown,
@@ -135,6 +171,15 @@ impl Response {
             Self::State(state) => Ok(state),
             Self::Err(error) => error.into_optional(),
             _ => Err("expected a state response".into()),
+        }
+    }
+
+    /// Preserve the backend's busy/not-ready/unsupported `None` semantics for voice calls.
+    pub fn into_voice(self) -> Result<Option<VoiceView>, String> {
+        match self {
+            Self::Voice(view) => Ok(Some(view)),
+            Self::Err(error) => error.into_optional(),
+            _ => Err("expected a voice response".into()),
         }
     }
 }
