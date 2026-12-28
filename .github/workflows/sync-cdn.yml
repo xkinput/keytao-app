@@ -46,6 +46,7 @@ jobs:
             scripts/sync-release-cdn.mjs
             scripts/sync-schemes-cdn.mjs
             scripts/lib/r2-storage.mjs
+            scripts/lib/sensevoice-gguf.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
