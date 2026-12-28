@@ -28,10 +28,18 @@ def main() -> None:
     assert '#![cfg_attr(windows, windows_subsystem = "windows")]' in helper_main
 
     # 2. Built for x64 and ARM64 through cargo with static CRT, without cmake.
+    #    ARM64 voice helper uses clang-cl.exe directly (beside LIBCLANG_PATH, no .cmd wrapper),
+    #    and ggml version strings come from a force-included header in OUT_DIR.
+    speech_build = read(REPO / "crates/keytao-speech/build.rs")
     assert '"keytao-voice-helper"' in build_ime
+    assert 'clang-cl.exe' in build_ime
     assert 'keytao-voice.exe' in build_ime
     assert '+crt-static' in build_ime
     assert 'keytao-voice.exe' in build_arm64x
+    assert 'ggml_version_defines.h' in speech_build
+    assert '/clang:-march=armv8.2-a+dotprod' in speech_build
+    assert 'is_like_clang_cl' in speech_build
+    assert '.define("GGML_VERSION"' not in speech_build
 
     # 3. Ended before files are replaced or removed in all four NSIS scripts.
     assert '!define KEYTAO_VOICE_EXE "keytao-voice.exe"' in nsi

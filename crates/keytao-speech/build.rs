@@ -1,7 +1,14 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-fn configure_common(build: &mut cc::Build, ggml_inc: &Path, ggml_src: &Path, ggml_cpu: &Path, sv_dir: &Path) {
+fn configure_common(
+    build: &mut cc::Build,
+    ggml_inc: &Path,
+    ggml_src: &Path,
+    ggml_cpu: &Path,
+    sv_dir: &Path,
+    version_header: &Path,
+) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -16,11 +23,16 @@ fn configure_common(build: &mut cc::Build, ggml_inc: &Path, ggml_src: &Path, ggm
         .include(ggml_src)
         .include(ggml_cpu)
         .include(sv_dir)
-        .define("GGML_VERSION", "\"0.9.5\"")
-        .define("GGML_COMMIT", "\"8086439a\"")
         .define("GGML_USE_CPU", None)
         .define("GGML_SCHED_MAX_COPIES", "4")
         .warnings(false);
+    // Pass GGML_VERSION / GGML_COMMIT via a force-included header in OUT_DIR
+    // instead of quoted -D defines so no compiler wrapper or shell can mangle them.
+    if is_msvc {
+        build.flag("/FI").flag(version_header);
+    } else {
+        build.flag("-include").flag(version_header);
+    }
     if use_llamafile {
         build.define("GGML_USE_LLAMAFILE", "1");
     }
@@ -65,6 +77,15 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let is_msvc = target_env == "msvc";
+    let is_win_arm64_msvc = target_arch == "aarch64" && target_os == "windows" && is_msvc;
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let version_header = out_dir.join("ggml_version_defines.h");
+    std::fs::write(
+        &version_header,
+        "#ifndef GGML_VERSION\n#define GGML_VERSION \"0.9.5\"\n#endif\n#ifndef GGML_COMMIT\n#define GGML_COMMIT \"8086439a\"\n#endif\n",
+    )
+    .expect("write ggml_version_defines.h");
 
     println!("cargo:rerun-if-changed={}", sv_dir.display());
     println!("cargo:rerun-if-changed={}", ggml_inc.display());
@@ -82,8 +103,23 @@ fn main() {
 
     // 1. C core files (baseline ISA flags so no unguarded instructions are emitted)
     let mut c_build = cc::Build::new();
-    configure_common(&mut c_build, &ggml_inc, &ggml_src, &ggml_cpu, &sv_dir);
-    if !is_msvc {
+    configure_common(
+        &mut c_build,
+        &ggml_inc,
+        &ggml_src,
+        &ggml_cpu,
+        &sv_dir,
+        &version_header,
+    );
+    if is_win_arm64_msvc {
+        let compiler = c_build.get_compiler();
+        assert!(
+            compiler.is_like_clang_cl(),
+            "Windows ARM64 ggml requires clang-cl.exe (upstream ggml does not support cl.exe for ARM64); got {}",
+            compiler.path().display()
+        );
+        c_build.flag("/std:c11").flag("/clang:-march=armv8-a");
+    } else if !is_msvc {
         c_build.flag("-std=c11");
     }
     if target_arch == "aarch64" {
@@ -113,9 +149,19 @@ fn main() {
     // 2. C++ core files + SenseVoice engine wrapper (baseline ISA flags)
     let mut cpp_build = cc::Build::new();
     cpp_build.cpp(true);
-    configure_common(&mut cpp_build, &ggml_inc, &ggml_src, &ggml_cpu, &sv_dir);
+    configure_common(
+        &mut cpp_build,
+        &ggml_inc,
+        &ggml_src,
+        &ggml_cpu,
+        &sv_dir,
+        &version_header,
+    );
     if is_msvc {
         cpp_build.flag("/std:c++17");
+        if is_win_arm64_msvc {
+            cpp_build.flag("/clang:-march=armv8-a");
+        }
     } else {
         cpp_build.flag("-std=c++17");
     }
@@ -155,8 +201,17 @@ fn main() {
     if dispatch_arm64_dotprod {
         let mut base = cc::Build::new();
         base.cpp(true);
-        configure_common(&mut base, &ggml_inc, &ggml_src, &ggml_cpu, &sv_dir);
-        if is_msvc {
+        configure_common(
+            &mut base,
+            &ggml_inc,
+            &ggml_src,
+            &ggml_cpu,
+            &sv_dir,
+            &version_header,
+        );
+        if is_win_arm64_msvc {
+            base.flag("/std:c++17").flag("/clang:-march=armv8-a");
+        } else if is_msvc {
             base.flag("/std:c++17");
         } else {
             base.flag("-std=c++17").flag("-march=armv8-a");
@@ -166,8 +221,18 @@ fn main() {
 
         let mut dot = cc::Build::new();
         dot.cpp(true);
-        configure_common(&mut dot, &ggml_inc, &ggml_src, &ggml_cpu, &sv_dir);
-        if is_msvc {
+        configure_common(
+            &mut dot,
+            &ggml_inc,
+            &ggml_src,
+            &ggml_cpu,
+            &sv_dir,
+            &version_header,
+        );
+        if is_win_arm64_msvc {
+            dot.flag("/std:c++17")
+                .flag("/clang:-march=armv8.2-a+dotprod");
+        } else if is_msvc {
             dot.flag("/std:c++17").flag("/arch:armv8.2");
         } else {
             dot.flag("-std=c++17").flag("-march=armv8.2-a+dotprod");
@@ -177,7 +242,14 @@ fn main() {
     } else if dispatch_x86_avx2 {
         let mut base = cc::Build::new();
         base.cpp(true);
-        configure_common(&mut base, &ggml_inc, &ggml_src, &ggml_cpu, &sv_dir);
+        configure_common(
+            &mut base,
+            &ggml_inc,
+            &ggml_src,
+            &ggml_cpu,
+            &sv_dir,
+            &version_header,
+        );
         if is_msvc {
             base.flag("/std:c++17");
         } else {
@@ -188,7 +260,14 @@ fn main() {
 
         let mut avx2 = cc::Build::new();
         avx2.cpp(true);
-        configure_common(&mut avx2, &ggml_inc, &ggml_src, &ggml_cpu, &sv_dir);
+        configure_common(
+            &mut avx2,
+            &ggml_inc,
+            &ggml_src,
+            &ggml_cpu,
+            &sv_dir,
+            &version_header,
+        );
         if is_msvc {
             avx2.flag("/std:c++17").flag("/arch:AVX2");
         } else {
