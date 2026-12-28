@@ -145,6 +145,161 @@ fn helper_exits_on_huge_client_frame_and_stdin_eof() {
     assert!(status.success());
 }
 
+#[cfg(unix)]
+fn write_minimal_valid_gguf(path: &Path) {
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+        push_str(buf, v);
+    }
+    fn push_tensor(buf: &mut Vec<u8>, name: &str, dims: &[u64]) {
+        push_str(buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // rel_offset = 0
+    }
+
+    let tensors: &[(&str, &[u64])] = &[
+        ("encoder.encoders0.0.norm1.weight", &[560]),
+        ("encoder.encoders0.0.norm1.bias", &[560]),
+        ("encoder.encoders0.0.self_attn.linear_q_k_v.weight", &[560, 12]),
+        ("encoder.encoders0.0.self_attn.linear_q_k_v.bias", &[12]),
+        ("encoder.encoders0.0.self_attn.fsmn_block.weight", &[4, 1]),
+        ("encoder.encoders0.0.self_attn.linear_out.weight", &[4, 4]),
+        ("encoder.encoders0.0.self_attn.linear_out.bias", &[4]),
+        ("encoder.encoders0.0.norm2.weight", &[4]),
+        ("encoder.encoders0.0.norm2.bias", &[4]),
+        ("encoder.encoders0.0.feed_forward.w_1.weight", &[4, 16]),
+        ("encoder.encoders0.0.feed_forward.w_1.bias", &[16]),
+        ("encoder.encoders0.0.feed_forward.w_2.weight", &[16, 4]),
+        ("encoder.encoders0.0.feed_forward.w_2.bias", &[4]),
+        ("encoder.after_norm.weight", &[4]),
+        ("encoder.after_norm.bias", &[4]),
+        ("encoder.tp_norm.weight", &[4]),
+        ("encoder.tp_norm.bias", &[4]),
+        ("ctc.ctc_lo.weight", &[4, 2]),
+        ("ctc.ctc_lo.bias", &[2]),
+        ("embed.weight", &[560, 1]),
+    ];
+
+    let mut buf = Vec::with_capacity(32 * 1024);
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&11u64.to_le_bytes()); // n_kv
+
+    push_kv_str(&mut buf, "general.architecture", "sensevoice-small");
+    push_kv_u32(&mut buf, "sv.input_size", 560);
+    push_kv_u32(&mut buf, "sv.output_size", 4);
+    push_kv_u32(&mut buf, "sv.attention_heads", 1);
+    push_kv_u32(&mut buf, "sv.num_blocks", 1);
+    push_kv_u32(&mut buf, "sv.tp_blocks", 0);
+    push_kv_u32(&mut buf, "sv.kernel_size", 1);
+    push_kv_u32(&mut buf, "sv.vocab_size", 2);
+    push_kv_u32(&mut buf, "sv.blank_id", 0);
+    // sv.query_tokens = [0i32]
+    push_str(&mut buf, "sv.query_tokens");
+    buf.extend_from_slice(&9u32.to_le_bytes()); // GGUF_TYPE_ARRAY
+    buf.extend_from_slice(&5u32.to_le_bytes()); // GGUF_TYPE_INT32
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+    // sv.vocab = ["", "a"]
+    push_str(&mut buf, "sv.vocab");
+    buf.extend_from_slice(&9u32.to_le_bytes()); // GGUF_TYPE_ARRAY
+    buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+    buf.extend_from_slice(&2u64.to_le_bytes());
+    push_str(&mut buf, "");
+    push_str(&mut buf, "a");
+
+    for &(name, dims) in tensors {
+        push_tensor(&mut buf, name, dims);
+    }
+
+    while !buf.len().is_multiple_of(32) {
+        buf.push(0);
+    }
+    // Largest tensor is [560, 12] F32 = 26_880 bytes (already 32-byte aligned).
+    buf.resize(buf.len() + 560 * 12 * 4, 0);
+    fs::write(path, buf).expect("write minimal gguf");
+}
+
+#[cfg(unix)]
+#[test]
+fn helper_exits_promptly_on_stdin_eof_while_capture_hung() {
+    let model = std::env::temp_dir().join(format!(
+        "keytao-voice-min-{}.gguf",
+        std::process::id()
+    ));
+    write_minimal_valid_gguf(&model);
+    let (c_path, lib_path) = build_e2e_fake_pulse("eof_ordinary");
+
+    let mut child = Command::new(helper_bin())
+        .env("KEYTAO_VOICE_TEST", "1")
+        .env("KEYTAO_PULSE_SIMPLE", &lib_path)
+        .env("KEYTAO_FAKE_PULSE_MODE", "hang_read")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn helper");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    keytao_voice::write_client_frame(
+        &mut stdin,
+        &keytao_voice::ClientMessage::Start {
+            id: 1,
+            model: model.to_string_lossy().into_owned(),
+            mic: true,
+        },
+    )
+    .expect("send start");
+    let ready = keytao_voice::read_helper_frame(&mut stdout).expect("read ready");
+    assert!(matches!(
+        ready,
+        Some(keytao_voice::HelperMessage::Ready { id: 1 })
+    ));
+
+    // Closing stdin must make spawn_stdin_reader terminate the helper after STDIN_EOF_GRACE (~60 ms)
+    // instead of waiting the full 500 ms CLOSE_TIMEOUT on the hung capture thread.
+    let t_eof = Instant::now();
+    drop(stdin);
+    let exited = wait_until(Duration::from_secs(2), || {
+        matches!(child.try_wait(), Ok(Some(_)))
+    });
+    let elapsed = t_eof.elapsed();
+    let status = if exited {
+        child.wait().ok()
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    };
+
+    let _ = fs::remove_file(&model);
+    let _ = fs::remove_file(&c_path);
+    let _ = fs::remove_file(&lib_path);
+
+    assert!(exited, "helper did not exit on stdin EOF while capture hung");
+    assert!(status.is_some_and(|s| s.success()), "expected clean exit status 0, got {status:?}");
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "stdin reader must exit helper after STDIN_EOF_GRACE (~60 ms), not wait CLOSE_TIMEOUT (500 ms); took {elapsed:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires KEYTAO_SPEECH_MODEL and sample zh.wav"]
 fn real_model_zh_wav_and_push_audio_proof() {

@@ -21,6 +21,7 @@ const MAX_PRE_BUFFER_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s
 const SILENCE_AFTER_SPEECH_MS: u32 = 2_000;
 const SILENCE_NO_SPEECH_MS: u32 = 6_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(350);
+const CONVERTING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const LOOP_POLL_STEP: Duration = Duration::from_millis(20);
 const STDIN_EOF_GRACE: Duration = Duration::from_millis(60);
 
@@ -39,6 +40,7 @@ struct DictationLimits {
     finish_drain_timeout: Duration,
     no_audio_timeout: Duration,
     model_load_timeout: Duration,
+    converting_heartbeat: Duration,
     max_dictation_samples: u64,
     max_dictation_duration: Duration,
 }
@@ -51,6 +53,7 @@ impl Default for DictationLimits {
             finish_drain_timeout: FINISH_DRAIN_TIMEOUT,
             no_audio_timeout: NO_AUDIO_TIMEOUT,
             model_load_timeout: MODEL_LOAD_TIMEOUT,
+            converting_heartbeat: CONVERTING_HEARTBEAT_INTERVAL,
             max_dictation_samples: MAX_DICTATION_SAMPLES,
             max_dictation_duration: Duration::from_secs(MAX_DICTATION_SECS),
         }
@@ -799,15 +802,17 @@ fn run_dictation<W: Write>(
         out,
         &HelperMessage::Converting {
             id,
-            text: preview,
+            text: preview.clone(),
         },
     ) {
         let deadline = Instant::now() + limits.close_timeout;
         let _ = close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline);
         return DictationOutcome::ExitNow;
     }
+    let mut last_converting_sent = Instant::now();
 
-    // If the model was still loading when finish arrived, wait while watching cancel/EOF/20 s cap.
+    // If the model was still loading when finish arrived, wait while watching cancel/EOF/20 s cap
+    // and repeating `converting` so the client knows the helper is still alive.
     while session.is_none() {
         match poll_model_slot(model_slot, &model_path, &mut pre_buffer) {
             Ok(Some(s)) => {
@@ -844,6 +849,21 @@ fn run_dictation<W: Write>(
                 }
                 return DictationOutcome::Idle;
             }
+        }
+
+        if last_converting_sent.elapsed() >= limits.converting_heartbeat {
+            if !send_frame(
+                out,
+                &HelperMessage::Converting {
+                    id,
+                    text: preview.clone(),
+                },
+            ) {
+                let deadline = Instant::now() + limits.close_timeout;
+                let _ = close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline);
+                return DictationOutcome::ExitNow;
+            }
+            last_converting_sent = Instant::now();
         }
 
         match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
@@ -888,33 +908,104 @@ fn run_dictation<W: Write>(
         return DictationOutcome::Idle;
     };
 
-    // Run `sess.finish()` on a worker thread so stdin Cancel / NextStart / EOF is observed
-    // immediately without blocking the main loop.
-    let (finish_tx, finish_rx) = mpsc::sync_channel(1);
-    let _ = thread::Builder::new()
-        .name("keytao-voice-finish".into())
-        .spawn(move || {
-            let res = sess.finish();
-            let rec = sess.into_recognizer();
-            let _ = finish_tx.send((res, rec));
-        });
+    // Run `sess.finish()` on a worker thread so stdin Cancel / NextStart / EOF and
+    // periodic `converting` heartbeats are handled without blocking the main loop.
+    drive_finish_wait(
+        id,
+        &preview,
+        no_mic_if_empty,
+        audio_stream,
+        stdin_rx,
+        out,
+        &model_path,
+        model_slot,
+        limits,
+        &mut last_converting_sent,
+        move || {
+            let (finish_tx, finish_rx) = mpsc::sync_channel(1);
+            thread::Builder::new()
+                .name("keytao-voice-finish".into())
+                .spawn(move || {
+                    let res = sess.finish();
+                    let rec = sess.into_recognizer();
+                    let _ = finish_tx.send((res, Some(rec)));
+                })?;
+            Ok(finish_rx)
+        },
+    )
+}
 
-    let finish_hard_deadline = Instant::now() + Duration::from_secs(30);
+type FinishWorkerResult = (Result<String, SpeechError>, Option<Recognizer>);
+
+#[allow(clippy::too_many_arguments)]
+fn drive_finish_wait<W: Write, F>(
+    id: u64,
+    preview: &str,
+    no_mic_if_empty: bool,
+    mut audio_stream: Option<AudioStream>,
+    stdin_rx: &Receiver<StdinEvent>,
+    out: &mut W,
+    model_path: &Path,
+    model_slot: &mut ModelSlot,
+    limits: DictationLimits,
+    last_converting_sent: &mut Instant,
+    spawn_finish: F,
+) -> DictationOutcome
+where
+    F: FnOnce() -> io::Result<Receiver<FinishWorkerResult>>,
+{
+    let finish_rx = match spawn_finish() {
+        Ok(rx) => rx,
+        Err(_) => {
+            let send_ok = send_frame(
+                out,
+                &HelperMessage::Error {
+                    id,
+                    code: ErrorCode::Failed,
+                },
+            );
+            if !send_ok {
+                return DictationOutcome::ExitNow;
+            }
+            if let Some(stream) = audio_stream.take()
+                && !stream.close(limits.close_timeout)
+            {
+                return DictationOutcome::ExitNow;
+            }
+            return DictationOutcome::Idle;
+        }
+    };
+
+    // No hard deadline inside the helper: the client owns timeout policy (15 s since last
+    // `converting` heartbeat, 60 s total awake time) and closes stdin or kills on expiry.
     let finish_res = loop {
         match finish_rx.try_recv() {
             Ok((res, recognizer)) => {
-                *model_slot = ModelSlot::Ready(CachedModel {
-                    path: model_path.clone(),
-                    recognizer,
-                });
+                if let Some(rec) = recognizer {
+                    *model_slot = ModelSlot::Ready(CachedModel {
+                        path: model_path.to_path_buf(),
+                        recognizer: rec,
+                    });
+                }
                 break Some(res);
             }
             Err(TryRecvError::Disconnected) => break None,
             Err(TryRecvError::Empty) => {}
         }
 
-        if Instant::now() >= finish_hard_deadline {
-            return DictationOutcome::ExitNow;
+        if last_converting_sent.elapsed() >= limits.converting_heartbeat {
+            if !send_frame(
+                out,
+                &HelperMessage::Converting {
+                    id,
+                    text: preview.to_string(),
+                },
+            ) {
+                let deadline = Instant::now() + limits.close_timeout;
+                let _ = close_resources_bounded(audio_stream, None, model_path, model_slot, deadline);
+                return DictationOutcome::ExitNow;
+            }
+            *last_converting_sent = Instant::now();
         }
 
         match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
@@ -922,7 +1013,7 @@ fn run_dictation<W: Write>(
                 return finish_cancelled_converting(
                     audio_stream,
                     finish_rx,
-                    &model_path,
+                    model_path,
                     model_slot,
                     limits.close_timeout,
                     DictationOutcome::Idle,
@@ -936,7 +1027,7 @@ fn run_dictation<W: Write>(
                 return finish_cancelled_converting(
                     audio_stream,
                     finish_rx,
-                    &model_path,
+                    model_path,
                     model_slot,
                     limits.close_timeout,
                     DictationOutcome::NextStart {
@@ -960,7 +1051,7 @@ fn run_dictation<W: Write>(
             StdinEvent::Eof | StdinEvent::ProtocolError => return DictationOutcome::ExitNow,
             StdinEvent::Message(ClientMessage::Cancel { id: cid }) if cid == id => {
                 let deadline = Instant::now() + limits.close_timeout;
-                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                if !close_resources_bounded(audio_stream, None, model_path, model_slot, deadline) {
                     return DictationOutcome::ExitNow;
                 }
                 return DictationOutcome::Idle;
@@ -971,7 +1062,7 @@ fn run_dictation<W: Write>(
                 mic: nmic,
             }) if nid > id => {
                 let deadline = Instant::now() + limits.close_timeout;
-                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                if !close_resources_bounded(audio_stream, None, model_path, model_slot, deadline) {
                     return DictationOutcome::ExitNow;
                 }
                 return DictationOutcome::NextStart {
@@ -1023,7 +1114,7 @@ fn run_dictation<W: Write>(
 
 fn finish_cancelled_converting(
     mut audio_stream: Option<AudioStream>,
-    finish_rx: Receiver<(Result<String, SpeechError>, Recognizer)>,
+    finish_rx: Receiver<FinishWorkerResult>,
     model_path: &Path,
     model_slot: &mut ModelSlot,
     close_timeout: Duration,
@@ -1043,13 +1134,14 @@ fn finish_cancelled_converting(
         return DictationOutcome::ExitNow;
     };
     match finish_rx.recv_timeout(rem) {
-        Ok((_, recognizer)) => {
+        Ok((_, Some(recognizer))) => {
             *model_slot = ModelSlot::Ready(CachedModel {
                 path: model_path.to_path_buf(),
                 recognizer,
             });
             on_clean
         }
+        Ok((_, None)) => on_clean,
         Err(_) => DictationOutcome::ExitNow,
     }
 }
@@ -1341,6 +1433,178 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f, HelperMessage::Converting { id: 3, .. })),
             "hitting max_dictation_samples must enter Converting like after a pause, got {frames:?}"
+        );
+    }
+
+    #[test]
+    fn converting_repeats_frame_about_once_per_second() {
+        let model_path = PathBuf::from("/fake/slow-converting.gguf");
+        let (model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: model_path.clone(),
+            rx: model_rx,
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        stdin_tx
+            .send(StdinEvent::Message(ClientMessage::Finish { id: 4 }))
+            .unwrap();
+        let feeder = thread::spawn(move || {
+            // Stay in Converting for ~2.3 s so at least 2 repeated Converting frames must be sent.
+            thread::sleep(Duration::from_millis(2300));
+            drop(model_tx);
+        });
+
+        let mut out = Vec::new();
+        let outcome = run_dictation(
+            4,
+            model_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            DictationLimits::default(),
+        );
+        drop(stdin_tx);
+        let _ = feeder.join();
+
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        let frames = decode_all_frames(&out);
+        let converting_count = frames
+            .iter()
+            .filter(|f| matches!(f, HelperMessage::Converting { id: 4, .. }))
+            .count();
+        assert!(
+            converting_count >= 3,
+            "expected initial Converting + ~1/s repeats (>=3 frames in 2.3s), got {converting_count}: {frames:?}"
+        );
+        assert!(matches!(
+            frames.last(),
+            Some(HelperMessage::Error {
+                id: 4,
+                code: ErrorCode::Failed
+            })
+        ));
+    }
+
+    #[test]
+    fn finish_wait_repeats_converting_and_delivers_done() {
+        let model_path = PathBuf::from("/fake/finish-hb.gguf");
+        let mut model_slot = ModelSlot::Empty;
+        let (_stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        let mut out = Vec::new();
+        let mut last_sent = Instant::now();
+        let limits = DictationLimits {
+            converting_heartbeat: Duration::from_millis(35),
+            ..DictationLimits::default()
+        };
+
+        let outcome = drive_finish_wait(
+            5,
+            "partial",
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &model_path,
+            &mut model_slot,
+            limits,
+            &mut last_sent,
+            || {
+                let (tx, rx) = mpsc::sync_channel(1);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(160));
+                    let _ = tx.send((Ok("final text".to_string()), None));
+                });
+                Ok(rx)
+            },
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        let frames = decode_all_frames(&out);
+        let repeats = frames
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f,
+                    HelperMessage::Converting { id: 5, text } if text == "partial"
+                )
+            })
+            .count();
+        assert!(
+            repeats >= 3,
+            "expected >=3 Converting heartbeats while finish runs, got {repeats}: {frames:?}"
+        );
+        assert_eq!(
+            frames.last(),
+            Some(&HelperMessage::Done {
+                id: 5,
+                text: "final text".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn finish_thread_spawn_error_and_panic_emit_error_failed() {
+        let model_path = PathBuf::from("/fake/finish-err.gguf");
+        let mut model_slot = ModelSlot::Empty;
+        let (_stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+
+        // 1. Thread cannot be started -> Error::Failed, never silent end.
+        let mut out_spawn = Vec::new();
+        let mut last_sent = Instant::now();
+        let outcome1 = drive_finish_wait(
+            6,
+            "preview",
+            false,
+            None,
+            &stdin_rx,
+            &mut out_spawn,
+            &model_path,
+            &mut model_slot,
+            DictationLimits::default(),
+            &mut last_sent,
+            || Err(io::Error::other("simulated spawn failure")),
+        );
+        assert!(matches!(outcome1, DictationOutcome::Idle));
+        assert_eq!(
+            decode_all_frames(&out_spawn),
+            vec![HelperMessage::Error {
+                id: 6,
+                code: ErrorCode::Failed,
+            }]
+        );
+
+        // 2. Finish worker thread panics / dies -> Error::Failed, never silent end.
+        let mut out_panic = Vec::new();
+        let mut last_sent2 = Instant::now();
+        let outcome2 = drive_finish_wait(
+            7,
+            "preview",
+            false,
+            None,
+            &stdin_rx,
+            &mut out_panic,
+            &model_path,
+            &mut model_slot,
+            DictationLimits::default(),
+            &mut last_sent2,
+            || {
+                let (tx, rx) = mpsc::sync_channel::<FinishWorkerResult>(1);
+                thread::spawn(move || {
+                    let _keep = tx;
+                    panic!("simulated worker crash");
+                });
+                Ok(rx)
+            },
+        );
+        assert!(matches!(outcome2, DictationOutcome::Idle));
+        assert_eq!(
+            decode_all_frames(&out_panic),
+            vec![HelperMessage::Error {
+                id: 7,
+                code: ErrorCode::Failed,
+            }]
         );
     }
 }
