@@ -46,7 +46,6 @@ import android.view.accessibility.AccessibilityManager
 import android.widget.Button
 import android.widget.OverScroller
 import androidx.core.view.ViewCompat
-import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.customview.widget.ExploreByTouchHelper
 import org.json.JSONArray
@@ -3122,6 +3121,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawIcon(
                 canvas, glyph, rect.centerX(), rect.centerY(),
                 minOf(dp(20f), rect.width(), rect.height()), color.toArgb(),
+                fallback = KeytaoTablerIcons.candidateMenuFallback(action),
             )
         }
     }
@@ -3225,7 +3225,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawBannerBackButton(canvas: Canvas, rect: RectF, pressed: Boolean) {
         drawToolbarSurface(canvas, rect, pressed)
         val color = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
-        drawToolbarIcon(canvas, ToolbarIcon.BACK, rect, color)
+        drawToolbarIcon(canvas, ToolbarIcon.BACK, rect, color, fallbackLabel = KeytaoTablerIcons.FALLBACK_CHEVRON_LEFT)
     }
 
     private fun fittedBackspacePreviewText(deleted: String, availableWidth: Float): String {
@@ -3254,8 +3254,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawCandidateExpandButton(canvas: Canvas, rect: RectF) {
         drawToolbarSurface(canvas, rect, candidateExpandPressed)
         val color = theme.toolbar.themeColor(if (candidateExpandPressed) "selectedForeground" else "foreground").toArgb()
-        val glyph = if (candidatePanelExpanded) "\uea62" else "\uea5f"
-        drawIcon(canvas, glyph, rect.centerX(), rect.centerY(), minOf(dp(20f), rect.width(), rect.height()), color)
+        val glyph = if (candidatePanelExpanded) KeytaoTablerIcons.CHEVRON_UP else KeytaoTablerIcons.CHEVRON_DOWN
+        val fallback = if (candidatePanelExpanded) KeytaoTablerIcons.FALLBACK_CHEVRON_UP else KeytaoTablerIcons.FALLBACK_CHEVRON_DOWN
+        drawIcon(canvas, glyph, rect.centerX(), rect.centerY(), minOf(dp(20f), rect.width(), rect.height()), color, fallback)
     }
 
     private fun drawExpandedCandidatePanel(canvas: Canvas) {
@@ -5357,7 +5358,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawToolbarSurface(canvas, langRect, pressed = langPressed, active = true, selected = false)
             val icon = if (unifiedSearchEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE
             val iconColor = theme.toolbar.themeColor(if (langPressed) "selectedForeground" else "foreground").toArgb()
-            drawToolbarIcon(canvas, icon, langRect, iconColor)
+            drawToolbarIcon(canvas, icon, langRect, iconColor, fallbackLabel = languageModeLabel(unifiedSearchEnglishMode))
         }
 
         // Middle: either Chinese composing preedit + candidates strip, or search field
@@ -5829,9 +5830,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
         textPaint.textAlign = Paint.Align.CENTER
         val color = theme.toolbar.themeColor(if (pressed || item.selected) "selectedForeground" else "foreground").toArgb()
-        if (item.icon != null) {
-            drawToolbarIcon(canvas, item.icon, item.rect, color)
+        if (item.icon != null && (item.icon == ToolbarIcon.AI || iconPaint.typeface != null)) {
+            drawToolbarIcon(canvas, item.icon, item.rect, color, fallbackLabel = item.label)
         } else {
+            textPaint.typeface = theme.typeface
             textPaint.textSize = sp(labelSizeSp)
             textPaint.color = color
             canvas.drawText(item.label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
@@ -5881,16 +5883,35 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private val iconPaint by lazy {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = ResourcesCompat.getFont(context, R.font.keytao_icons)
+            typeface = KeytaoTablerIcons.typeface(context)
             textAlign = Paint.Align.CENTER
         }
     }
 
-    private fun drawIcon(canvas: Canvas, glyph: String, x: Float, y: Float, size: Float, color: Int) {
-        iconPaint.color = color
-        iconPaint.textSize = size
-        val baseline = y - (iconPaint.ascent() + iconPaint.descent()) / 2f
-        canvas.drawText(glyph, x, baseline, iconPaint)
+    private fun drawIcon(
+        canvas: Canvas,
+        glyph: String,
+        x: Float,
+        y: Float,
+        size: Float,
+        color: Int,
+        fallback: String? = null,
+    ) {
+        if (iconPaint.typeface != null) {
+            iconPaint.color = color
+            iconPaint.textSize = size
+            val baseline = y - (iconPaint.ascent() + iconPaint.descent()) / 2f
+            canvas.drawText(glyph, x, baseline, iconPaint)
+        } else {
+            val text = fallback ?: KeytaoTablerIcons.fallbackForGlyph(glyph) ?: return
+            val prevAlign = textPaint.textAlign
+            textPaint.typeface = theme.typeface
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = minOf(size * 0.78f, sp(labelSizeSp))
+            textPaint.color = color
+            canvas.drawText(text, x, y + textBaselineOffset(textPaint), textPaint)
+            textPaint.textAlign = prevAlign
+        }
     }
 
     private fun aiSparkleAccentColor(): Int {
@@ -5978,14 +5999,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         drawStar(18.0f, 18.0f, 2.7f, 0.30f, sub2Scale, sub2Alpha)
     }
 
-    private fun drawToolbarIcon(canvas: Canvas, icon: ToolbarIcon, rect: RectF, color: Int) {
+    private fun drawToolbarIcon(
+        canvas: Canvas,
+        icon: ToolbarIcon,
+        rect: RectF,
+        color: Int,
+        fallbackLabel: String? = null,
+    ) {
         val size = minOf(dp(21f), rect.width() - dp(16f), rect.height() - dp(11f)).coerceAtLeast(dp(14f))
         if (icon == ToolbarIcon.AI) {
             val activeColor = if (aiWorkingActive) aiSparkleAccentColor() else color
             val phase = if (aiWorkingActive) aiSparklePhase else null
             drawAiSparkle(canvas, rect.centerX(), rect.centerY(), size, activeColor, phase)
         } else {
-            drawIcon(canvas, icon.glyph, rect.centerX(), rect.centerY(), size, color)
+            drawIcon(canvas, icon.glyph, rect.centerX(), rect.centerY(), size, color, fallback = fallbackLabel)
         }
     }
 
@@ -6574,6 +6601,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawVoiceHintIcon(canvas: Canvas, keyRect: RectF, style: KeytaoKeyStyle) {
+        if (iconPaint.typeface == null) return
         val size = min(dp(13f) * style.hintFontScale.coerceIn(0.8f, 1.35f), keyRect.height() * 0.34f)
         drawIcon(canvas, "\ueaf0", keyRect.right - dp(10.5f), keyRect.centerY(), size, style.hintForeground.toArgb())
     }
@@ -7069,7 +7097,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         paint.style = Paint.Style.FILL
         paint.color = theme.candidateBar.themeColor("background").toArgb()
         canvas.drawRect(bar, paint)
-        drawIcon(canvas, "\ueb55", close.centerX(), close.centerY(), minOf(dp(20f), close.width(), close.height()), theme.keyForeground.toArgb())
+        drawIcon(
+            canvas,
+            KeytaoTablerIcons.X,
+            close.centerX(),
+            close.centerY(),
+            minOf(dp(20f), close.width(), close.height()),
+            theme.keyForeground.toArgb(),
+            fallback = KeytaoTablerIcons.FALLBACK_X,
+        )
 
         paint.color = theme.accentColor.toArgb()
         val centerX = (bar.left + close.left) / 2f

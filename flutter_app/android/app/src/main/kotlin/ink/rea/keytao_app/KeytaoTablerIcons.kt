@@ -31,6 +31,7 @@ internal object KeytaoTablerIcons {
     const val FALLBACK_CHEVRON_LEFT = "‹"
     const val FALLBACK_CHEVRON_RIGHT = "›"
     const val FALLBACK_CHEVRON_DOWN = "▾"
+    const val FALLBACK_CHEVRON_UP = "⌃"
     const val FALLBACK_REFRESH = "↻"
     const val FALLBACK_ARROW_RIGHT = "→"
     const val FALLBACK_CAPS_LOCK = "⇪"
@@ -70,11 +71,76 @@ internal object KeytaoTablerIcons {
 
     @Volatile
     private var cachedTypeface: Typeface? = null
+    @Volatile
+    private var typefaceLoaded: Boolean = false
 
     fun typeface(context: Context): Typeface? {
-        return cachedTypeface ?: runCatching {
+        if (typefaceLoaded) return cachedTypeface
+        val loaded = runCatching {
             ResourcesCompat.getFont(context.applicationContext, R.font.keytao_icons)
-        }.getOrNull()?.also { cachedTypeface = it }
+        }.getOrNull()
+        cachedTypeface = loaded
+        typefaceLoaded = true
+        return loaded
+    }
+
+    fun isPrivateUseGlyph(text: String): Boolean {
+        if (text.isEmpty()) return false
+        var index = 0
+        while (index < text.length) {
+            val cp = Character.codePointAt(text, index)
+            if (cp in 0xE000..0xF8FF || cp in 0xF0000..0xFFFFD || cp in 0x100000..0x10FFFD) {
+                return true
+            }
+            index += Character.charCount(cp)
+        }
+        return false
+    }
+
+    fun candidateMenuFallback(action: String): String = when (action) {
+        "pin_candidate" -> "顶"
+        "hide_candidate" -> "隐"
+        "delete" -> "删"
+        "edit_code_order" -> "编"
+        "insert_code_word" -> "加"
+        else -> FALLBACK_X
+    }
+
+    fun fallbackForGlyph(glyph: String): String? = when (glyph) {
+        X -> FALLBACK_X
+        CHEVRON_LEFT, "\uea19" -> FALLBACK_CHEVRON_LEFT
+        CHEVRON_RIGHT -> FALLBACK_CHEVRON_RIGHT
+        CHEVRON_DOWN -> FALLBACK_CHEVRON_DOWN
+        CHEVRON_UP -> FALLBACK_CHEVRON_UP
+        REFRESH -> FALLBACK_REFRESH
+        ARROW_RIGHT -> FALLBACK_ARROW_RIGHT
+        WORLD -> "🌐"
+        SEARCH -> "搜"
+        BACKSPACE, BACKSPACE_FILLED -> "⌫"
+        CORNER_DOWN_LEFT -> "↵"
+        ARROW_BIG_UP, ARROW_BIG_UP_FILLED -> "⇧"
+        ARROW_BIG_UP_LINES, ARROW_BIG_UP_LINES_FILLED -> FALLBACK_CAPS_LOCK
+        "\uf8c5" -> "中"
+        "\uf1e1" -> "En"
+        "\uedba" -> "选项"
+        "\uee6d" -> "选择"
+        "\uea6f" -> "剪贴"
+        "\ueaf7" -> "表情"
+        "\ueada" -> "单手"
+        "\ued35" -> "悬浮"
+        "\ueb04" -> "编"
+        "\ueb20" -> "设置"
+        "\uec9c" -> "顶"
+        "\uecf0" -> "隐"
+        "\ueb41" -> "删"
+        "\ueed0" -> "加"
+        KeytaoEditIcons.GLYPH_SELECT_ALL -> "全选"
+        KeytaoEditIcons.GLYPH_COPY -> "复制"
+        KeytaoEditIcons.GLYPH_CUT -> "剪切"
+        KeytaoEditIcons.GLYPH_PASTE_HINT, KeytaoEditIcons.GLYPH_PASTE_TOOLBAR -> "粘贴"
+        KeytaoEditIcons.GLYPH_UNDO -> "撤销"
+        KeytaoEditIcons.GLYPH_REDO -> "重做"
+        else -> glyph.takeUnless(::isPrivateUseGlyph)
     }
 
     fun iconTextOrFallback(context: Context, glyph: String, fallback: String): String {

@@ -772,6 +772,9 @@ internal class KeytaoPressFx(private val view: View) {
             val burst = bursts[index]
             val age = fxNow - burst.started
             if (age >= 0L) {
+                if (burst.useIconFont && iconTypeface == null && burst.glyph?.let(KeytaoTablerIcons::isPrivateUseGlyph) == true) {
+                    continue
+                }
                 fxTextPaint.typeface = if (burst.useIconFont && iconTypeface != null) iconTypeface else baseTypeface
                 drawBurst(canvas, burst, age, density)
             }
