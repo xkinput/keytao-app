@@ -106,32 +106,69 @@ fn persist_new_file_under_lock(temp: tempfile::NamedTempFile, path: &Path) -> io
 }
 
 pub(crate) fn file_lease(path: &Path, wait: bool) -> io::Result<fs::File> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !is_link(&meta) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-        _ => return Err(io::Error::other("Invalid file lease")),
+    let max_reopens = if wait { 64 } else { 8 };
+    for _ in 0..max_reopens {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            _ => return Err(io::Error::other("Invalid file lease")),
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            // Omit FILE_SHARE_DELETE so Windows refuses renaming or unlinking the lock file
+            // (and refuses moving its parent directory) while any process holds a lease handle.
+            options
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        let lease = options.open(path)?;
+        let metadata = lease.metadata()?;
+        if !metadata.is_file() || is_link(&metadata) {
+            return Err(io::Error::other("Invalid file lease"));
+        }
+        keytao_core::lock_file(&lease, wait)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match fs::symlink_metadata(path) {
+                Ok(path_meta)
+                    if path_meta.is_file()
+                        && !is_link(&path_meta)
+                        && path_meta.dev() == metadata.dev()
+                        && path_meta.ino() == metadata.ino() =>
+                {
+                    return Ok(lease);
+                }
+                Ok(path_meta) if !path_meta.is_file() || is_link(&path_meta) => {
+                    return Err(io::Error::other("Invalid file lease"));
+                }
+                Ok(_) | Err(_) => {
+                    // Path was unlinked, renamed, or replaced while opening/waiting; re-open.
+                    drop(lease);
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        return Ok(lease);
     }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    if wait {
+        Err(io::Error::other("Lock file changed repeatedly"))
+    } else {
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    }
-    let lease = options.open(path)?;
-    let metadata = lease.metadata()?;
-    if !metadata.is_file() || is_link(&metadata) {
-        return Err(io::Error::other("Invalid file lease"));
-    }
-    keytao_core::lock_file(&lease, wait)?;
-    Ok(lease)
 }
 
 pub(crate) fn clear_readonly(path: &Path) -> io::Result<()> {
@@ -336,5 +373,39 @@ mod tests {
         remove_dir_all(&owned).unwrap();
         assert!(fs::metadata(&target).unwrap().permissions().readonly());
         clear_readonly(&target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_lease_reopens_when_lock_file_is_renamed_while_waiting() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".keytao-user-words.lock");
+        let moved_path = dir.path().join(".keytao-user-words.lock.moved");
+
+        let held = file_lease(&lock_path, false).unwrap();
+        let old_ino = held.metadata().unwrap().ino();
+        let lock_path_clone = lock_path.clone();
+        let waiter = std::thread::spawn(move || file_lease(&lock_path_clone, true).unwrap());
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::rename(&lock_path, &moved_path).unwrap();
+        drop(held);
+
+        let acquired = waiter.join().unwrap();
+        let fd_meta = acquired.metadata().unwrap();
+        let live_meta = fs::symlink_metadata(&lock_path)
+            .expect("lock path must exist and be locked by the waiter");
+        assert_eq!(
+            (fd_meta.dev(), fd_meta.ino()),
+            (live_meta.dev(), live_meta.ino()),
+            "file_lease returned a stale moved inode instead of re-opening the live path"
+        );
+        assert_ne!(fd_meta.ino(), old_ino);
+        // A second non-blocking lease on the live path must now see WouldBlock.
+        assert_eq!(
+            file_lease(&lock_path, false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }

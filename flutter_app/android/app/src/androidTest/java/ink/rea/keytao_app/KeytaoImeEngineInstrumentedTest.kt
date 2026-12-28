@@ -277,7 +277,7 @@ class KeytaoImeEngineInstrumentedTest {
     private fun deployInRemoteProcess(context: Context): KeytaoRimeDeployClient.Result {
         val latch = CountDownLatch(1)
         val result = AtomicReference<KeytaoRimeDeployClient.Result>()
-        KeytaoRimeDeployClient.deploy(context, timeoutMs = 120_000L) {
+        KeytaoRimeDeployClient.deploy(context, timeoutMs = 120_000L, hasPlan = true) {
             result.set(it)
             latch.countDown()
         }

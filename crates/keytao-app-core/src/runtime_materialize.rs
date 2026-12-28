@@ -614,6 +614,7 @@ fn prepare_targets(
                     overlay_for(&key)?,
                     stage,
                     core.env().platform == crate::Platform::Windows,
+                    core.env().platform == crate::Platform::Android,
                 )?;
                 Ok(prepared.map(|prepared| {
                     let name = prepared
@@ -938,6 +939,110 @@ pub(crate) fn lock_runtime(runtime: &Path, wait: bool) -> Result<fs::File, CoreE
     Ok(crate::package_fs::file_lease(&runtime.join(".keytao-materialize.lock"), wait)?)
 }
 
+fn backup_runtime_file(
+    root: &Path,
+    key: &str,
+    backup: &mut Option<PathBuf>,
+    path: &Path,
+    relative: &str,
+) -> Result<String, CoreError> {
+    let backup = match backup {
+        Some(backup) => backup,
+        None => backup.insert(
+            crate::packages::unique_migration_dir(root, &format!("removed-{key}"))
+                .map_err(CoreError::Other)?,
+        ),
+    };
+    let destination = safe(backup, relative)?;
+    fs::create_dir_all(destination.parent().unwrap())?;
+    let mut copy = fs::File::create_new(&destination)?;
+    io::copy(&mut fs::File::open(path)?, &mut copy)?;
+    copy.sync_all()?;
+    let digest = sha256_reader(fs::File::open(&destination)?)?;
+    keytao_core::rt_log!(
+        keytao_core::runtime_log::Level::Info,
+        "app",
+        "runtime_source_override_backed_up",
+        package = key,
+        path = relative,
+        backup = destination.display().to_string()
+    );
+    Ok(digest)
+}
+
+fn sync_backup_dir(root: &Path, backup: Option<PathBuf>) -> Result<(), CoreError> {
+    if let Some(backup) = backup {
+        crate::package_store::sync_package_directories(&backup)?;
+        crate::package_store::sync_directory(backup.parent().unwrap())?;
+        crate::package_store::sync_directory(root)?;
+    }
+    Ok(())
+}
+
+/// On Android, the two account files (`keytao.user.dict.yaml` and `keytao.user.remove.txt`)
+/// always follow the control root. For devices already in a detached v3.0.4 state where the
+/// runtime copy diverged or was recorded as a runtime override, merge runtime-only entries
+/// into the control root under `UserWordsLock`, back up the old runtime file, and mark it for
+/// reset so the control root copy replaces it cleanly.
+fn heal_runtime_account_overrides(
+    control_root: &Path,
+    runtime: &Path,
+    key: &str,
+    previous: &Manifest,
+    resets: &mut BTreeMap<String, String>,
+) -> Result<(), CoreError> {
+    let mut backup = None;
+    for relative in [
+        crate::account::USER_DICTIONARY,
+        crate::account::USER_WORD_REMOVALS,
+    ] {
+        let path = safe(runtime, relative)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if crate::package_fs::is_link(&metadata) {
+            continue;
+        }
+        let runtime_bytes = fs::read(&path)?;
+        let digest = sha256_reader(runtime_bytes.as_slice())?;
+        let has_record = previous.manually_edited(relative)
+            || previous.user_owned.contains_key(relative)
+            || previous.fingerprint(relative).is_some();
+        let diverged = !has_record
+            || previous.manually_edited(relative)
+            || previous.user_owned.contains_key(relative)
+            || previous.fingerprint(relative) != Some(&digest);
+        if !diverged {
+            continue;
+        }
+        let root_path = safe(control_root, relative)?;
+        let root_bytes = read_optional(&root_path)?;
+        if root_bytes.as_deref() != Some(runtime_bytes.as_slice()) {
+            if has_record {
+                if relative == crate::account::USER_DICTIONARY {
+                    crate::user_words::merge_runtime_user_dictionary_into_root(
+                        control_root,
+                        &runtime_bytes,
+                    )?;
+                } else {
+                    crate::user_words::merge_runtime_removals_into_root(
+                        control_root,
+                        &runtime_bytes,
+                    )?;
+                }
+            }
+            let backed_digest = backup_runtime_file(control_root, key, &mut backup, &path, relative)?;
+            resets.insert(relative.to_owned(), backed_digest);
+        } else {
+            resets.insert(relative.to_owned(), digest);
+        }
+    }
+    sync_backup_dir(control_root, backup)
+}
+
 pub(crate) fn backup_source_overrides<'a>(
     root: &Path,
     runtime: &Path,
@@ -982,34 +1087,10 @@ pub(crate) fn backup_source_overrides<'a>(
         if !previous.manually_edited(relative) && previous.fingerprint(relative) == Some(&digest) {
             continue;
         }
-        let backup = match &backup {
-            Some(backup) => backup,
-            None => backup.insert(
-                crate::packages::unique_migration_dir(root, &format!("removed-{key}"))
-                    .map_err(CoreError::Other)?,
-            ),
-        };
-        let destination = safe(backup, relative)?;
-        fs::create_dir_all(destination.parent().unwrap())?;
-        let mut copy = fs::File::create_new(&destination)?;
-        io::copy(&mut fs::File::open(path)?, &mut copy)?;
-        copy.sync_all()?;
-        let digest = sha256_reader(fs::File::open(&destination)?)?;
-        keytao_core::rt_log!(
-            keytao_core::runtime_log::Level::Info,
-            "app",
-            "runtime_source_override_backed_up",
-            package = key,
-            path = relative.as_str(),
-            backup = destination.display().to_string()
-        );
+        let digest = backup_runtime_file(root, key, &mut backup, &path, relative)?;
         resets.insert(relative.clone(), digest);
     }
-    if let Some(backup) = backup {
-        crate::package_store::sync_package_directories(&backup)?;
-        crate::package_store::sync_directory(backup.parent().unwrap())?;
-        crate::package_store::sync_directory(root)?;
-    }
+    sync_backup_dir(root, backup)?;
     Ok(resets)
 }
 
@@ -1067,6 +1148,7 @@ pub(crate) fn commit_converted_source<'a>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_runtime(
     control_root: &Path,
     bundled: &Path,
@@ -1077,6 +1159,7 @@ fn prepare_runtime(
     overlay: Option<&RuntimeFiles>,
     stage: bool,
     windows_lua: bool,
+    account_files_follow_control_root: bool,
 ) -> Result<Option<tempfile::TempDir>, CoreError> {
     let runtime = RuntimeDirs::isolated_user_data_dir(control_root, key)
         .ok_or_else(|| CoreError::Other("Invalid runtime package key".into()))?;
@@ -1089,7 +1172,7 @@ fn prepare_runtime(
         Err(error) => return Err(error.into()),
     }
     let previous = current_manifest(&runtime, key)?;
-    let resets = backup_source_overrides(
+    let mut resets = backup_source_overrides(
         control_root,
         &runtime,
         key,
@@ -1097,6 +1180,9 @@ fn prepare_runtime(
         source_generation.as_deref(),
         &previous,
     )?;
+    if account_files_follow_control_root {
+        heal_runtime_account_overrides(control_root, &runtime, key, &previous, &mut resets)?;
+    }
 
     let mut selected = selected_schemas(key, &sources, selection)?;
     let mut choices = choices_for(control_root, key, &selected)?;
@@ -1165,6 +1251,7 @@ fn prepare_runtime(
             bundled,
             None,
             None,
+            None,
             &owned,
             &Files::new(),
             &generated,
@@ -1174,6 +1261,10 @@ fn prepare_runtime(
 
     let mut user = Files::new();
     let mut runtime_overrides = previous.runtime_overrides.clone();
+    if account_files_follow_control_root {
+        runtime_overrides.remove(crate::account::USER_DICTIONARY);
+        runtime_overrides.remove(crate::account::USER_WORD_REMOVALS);
+    }
     let mut disk_hashes = BTreeMap::new();
     walk_files(&runtime, "", private_path, &mut |path, relative| {
         if resets.contains_key(relative) {
@@ -1300,6 +1391,7 @@ fn prepare_runtime(
             bundled,
             Some(&runtime),
             Some(&disk_hashes),
+            Some(&resets),
             &owned,
             &user,
             &generated,
@@ -1627,11 +1719,16 @@ fn add_bundled_dependencies(
     bundled: &Path,
     runtime: Option<&Path>,
     disk_hashes: Option<&BTreeMap<String, String>>,
+    resets: Option<&BTreeMap<String, String>>,
     owned: &RuntimeFiles,
     user: &Files,
     generated: &Files,
     bundled_files: &mut RuntimeFiles,
 ) -> Result<(), CoreError> {
+    let skip_runtime_disk = |path: &str| {
+        disk_hashes.is_some_and(|hashes| hashes.contains_key(path))
+            || resets.is_some_and(|entries| entries.contains_key(path))
+    };
     if bundled.as_os_str().is_empty() || !bundled.is_dir() {
         return Ok(());
     }
@@ -1657,7 +1754,7 @@ fn add_bundled_dependencies(
                 source.read()?
             }
         } else if let Some(runtime_dir) = runtime
-            && !disk_hashes.is_some_and(|hashes| hashes.contains_key(&path))
+            && !skip_runtime_disk(&path)
             && let Ok(on_disk) = safe(runtime_dir, &path)
             && fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file())
         {
@@ -1684,7 +1781,7 @@ fn add_bundled_dependencies(
                     || generated.contains_key(candidate)
                     || bundled_files.contains_key(candidate)
                     || runtime.is_some_and(|runtime_dir| {
-                        !disk_hashes.is_some_and(|hashes| hashes.contains_key(candidate))
+                        !skip_runtime_disk(candidate)
                             && safe(runtime_dir, candidate)
                                 .is_ok_and(|p| fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()))
                     })
@@ -2534,6 +2631,18 @@ mod tests {
         selection: Option<&[String]>,
         overlay: Option<&Files>,
     ) -> Result<(), CoreError> {
+        materialize_with_account_policy(control_root, bundled, key, sources, selection, overlay, false)
+    }
+
+    fn materialize_with_account_policy(
+        control_root: &Path,
+        bundled: &Path,
+        key: &str,
+        sources: Files,
+        selection: Option<&[String]>,
+        overlay: Option<&Files>,
+        account_files_follow_control_root: bool,
+    ) -> Result<(), CoreError> {
         let overlay = overlay.cloned().map(runtime_files);
         prepare_runtime(
             control_root,
@@ -2545,6 +2654,7 @@ mod tests {
             overlay.as_ref(),
             false,
             cfg!(windows),
+            account_files_follow_control_root,
         )
         .map(|_| ())
     }
@@ -2742,6 +2852,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             false,
         )
         .unwrap()
@@ -3403,6 +3514,7 @@ mod tests {
             None,
             true,
             false,
+            false,
         )
         .unwrap();
         drop(stage);
@@ -3901,5 +4013,218 @@ speller:
         assert!(runtime.join("build/keytao-yjl.schema.yaml").is_file());
         assert!(runtime.join("build/keytao-luna.prism.bin").is_file());
         assert!(runtime.join("build/luna_pinyin.table.bin").is_file());
+    }
+
+    #[test]
+    fn android_heals_detached_account_files_with_words_on_both_sides_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bundled = root.join("bundled");
+        fs::create_dir_all(&bundled).unwrap();
+
+        let sources = || {
+            let mut m = Files::new();
+            m.insert(
+                "keytao.schema.yaml".into(),
+                b"schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n"
+                    .to_vec(),
+            );
+            m.insert(
+                "keytao.extended.dict.yaml".into(),
+                b"---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n".to_vec(),
+            );
+            m
+        };
+        let initial_root_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n根词\tgc\n共有词\tgyc\t50\n";
+        let initial_root_rem = "根删\tgs\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), initial_root_dict).unwrap();
+        fs::write(root.join(crate::account::USER_WORD_REMOVALS), initial_root_rem).unwrap();
+
+        // 1. Initial materialize, then simulate a broken v3.0.4 Android device whose runtime files
+        // diverged and became runtime_overrides / user_owned.
+        materialize_with_account_policy(root, &bundled, "keytao", sources(), None, None, false)
+            .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(root, "keytao").unwrap();
+        let detached_rt_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n共有词\tgyc\t99\n仅运行词\tjyc\t10\n";
+        let detached_rt_rem = "根删\tgs\n仅运行删\tjys\n";
+        fs::write(runtime.join(crate::account::USER_DICTIONARY), detached_rt_dict).unwrap();
+        fs::write(runtime.join(crate::account::USER_WORD_REMOVALS), detached_rt_rem).unwrap();
+        // Desktop policy marks both files as runtime_overrides (the exact v3.0.4 stuck state).
+        materialize_with_account_policy(root, &bundled, "keytao", sources(), None, None, false)
+            .unwrap();
+        let stuck = current_manifest(&runtime, "keytao").unwrap();
+        assert!(stuck.manually_edited(crate::account::USER_DICTIONARY));
+        assert!(stuck.manually_edited(crate::account::USER_WORD_REMOVALS));
+
+        // Meanwhile App adds a new word to control root.
+        let updated_root_dict = format!("{initial_root_dict}新App词\txac\n");
+        fs::write(root.join(crate::account::USER_DICTIONARY), &updated_root_dict).unwrap();
+
+        // 2. First Android materialize heals both files: merges runtime-only lines into root
+        // (without changing existing root lines), backs up old runtime files, copies root to runtime.
+        materialize_with_account_policy(root, &bundled, "keytao", sources(), None, None, true)
+            .unwrap();
+
+        let healed_root_dict =
+            fs::read_to_string(root.join(crate::account::USER_DICTIONARY)).unwrap();
+        assert!(healed_root_dict.contains("根词\tgc"));
+        assert!(
+            healed_root_dict.contains("共有词\tgyc\t50"),
+            "existing root line must not change:\n{healed_root_dict}"
+        );
+        assert!(!healed_root_dict.contains("共有词\tgyc\t99"));
+        assert!(healed_root_dict.contains("新App词\txac"));
+        assert!(healed_root_dict.contains("仅运行词\tjyc\t10"));
+
+        let healed_root_rem =
+            fs::read_to_string(root.join(crate::account::USER_WORD_REMOVALS)).unwrap();
+        assert!(healed_root_rem.contains("根删\tgs"));
+        assert!(healed_root_rem.contains("仅运行删\tjys"));
+
+        assert_eq!(
+            fs::read_to_string(runtime.join(crate::account::USER_DICTIONARY)).unwrap(),
+            healed_root_dict
+        );
+        assert_eq!(
+            fs::read_to_string(runtime.join(crate::account::USER_WORD_REMOVALS)).unwrap(),
+            healed_root_rem
+        );
+
+        let migrations_dir = root.join("migrations");
+        let backups: Vec<_> = fs::read_dir(&migrations_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one backup directory");
+        assert_eq!(
+            fs::read_to_string(backups[0].path().join(crate::account::USER_DICTIONARY)).unwrap(),
+            detached_rt_dict
+        );
+        assert_eq!(
+            fs::read_to_string(backups[0].path().join(crate::account::USER_WORD_REMOVALS)).unwrap(),
+            detached_rt_rem
+        );
+
+        let manifest_after_first = fs::read(runtime.join(MANIFEST)).unwrap();
+        let healed_manifest = current_manifest(&runtime, "keytao").unwrap();
+        assert!(!healed_manifest.manually_edited(crate::account::USER_DICTIONARY));
+        assert!(!healed_manifest.manually_edited(crate::account::USER_WORD_REMOVALS));
+        assert!(!healed_manifest.user_owned.contains_key(crate::account::USER_DICTIONARY));
+        assert!(!healed_manifest.user_owned.contains_key(crate::account::USER_WORD_REMOVALS));
+
+        // 3. Second Android materialize changes nothing and creates no new backup.
+        materialize_with_account_policy(root, &bundled, "keytao", sources(), None, None, true)
+            .unwrap();
+        assert_eq!(fs::read_dir(&migrations_dir).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(root.join(crate::account::USER_DICTIONARY)).unwrap(),
+            healed_root_dict
+        );
+        assert_eq!(
+            fs::read_to_string(runtime.join(crate::account::USER_DICTIONARY)).unwrap(),
+            healed_root_dict
+        );
+        assert_eq!(fs::read(runtime.join(MANIFEST)).unwrap(), manifest_after_first);
+
+        // 4. rev_probe_2a: even corrupt runtime files on Android are backed up and replaced cleanly.
+        fs::write(runtime.join(crate::account::USER_DICTIONARY), b"\xff\xfeinvalid").unwrap();
+        fs::write(runtime.join(crate::account::USER_WORD_REMOVALS), b"\xff\xfeinvalid").unwrap();
+        materialize_with_account_policy(root, &bundled, "keytao", sources(), None, None, true)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(runtime.join(crate::account::USER_DICTIONARY)).unwrap(),
+            healed_root_dict
+        );
+        assert_eq!(
+            fs::read_to_string(runtime.join(crate::account::USER_WORD_REMOVALS)).unwrap(),
+            healed_root_rem
+        );
+    }
+
+    #[test]
+    fn android_adopted_flat_account_files_do_not_resurrect_deleted_word_before_first_deploy() {
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("root");
+        let bundled = dir.path().join("bundled");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+
+        let core = crate::Core::new(
+            crate::AppEnv {
+                data_dir: data_dir.clone(),
+                cache_dir: data_dir.join("cache"),
+                resource_dir: bundled.clone(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                platform: crate::Platform::Android,
+            },
+            std::sync::Arc::new(NoopSink),
+        )
+        .unwrap();
+
+        // Pre-isolation flat root with keytao package files and two words in keytao.user.dict.yaml.
+        let schema = b"schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n";
+        let extended = b"---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n";
+        fs::write(root.join("keytao.schema.yaml"), schema).unwrap();
+        fs::write(root.join("keytao.extended.dict.yaml"), extended).unwrap();
+        let initial_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n保留词\tblc\n已删词\tysc\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), initial_dict).unwrap();
+
+        // Store the cloud/installed keytao package so migration adopts keytao.user.dict.yaml into runtime/keytao/.
+        let archive = crate::packages::archive_from_files(&[
+            ("keytao.schema.yaml".into(), schema.to_vec()),
+            ("keytao.extended.dict.yaml".into(), extended.to_vec()),
+        ])
+        .unwrap();
+        crate::packages::store_cloud_archive(
+            &core,
+            "keytao",
+            Some("v1"),
+            "official",
+            None,
+            &archive,
+            &root,
+        )
+        .unwrap();
+        core.update_state(|state| {
+            state.active_scheme = Some("keytao".into());
+        })
+        .unwrap();
+
+        assert!(crate::package_migration::migrate_if_needed(&core, &root, &bundled).unwrap());
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, "keytao").unwrap();
+        assert!(runtime.join(crate::account::USER_DICTIONARY).is_file());
+        assert!(!runtime.join(MANIFEST).exists());
+
+        // Before the first deployment, user deletes 已删词 in the App from control root.
+        let after_delete = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n保留词\tblc\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), after_delete).unwrap();
+
+        // First Android deployment: control root wins (no merge), deleted word is in neither file.
+        let mut sources = Files::new();
+        sources.insert("keytao.schema.yaml".into(), schema.to_vec());
+        sources.insert("keytao.extended.dict.yaml".into(), extended.to_vec());
+        materialize_with_account_policy(&root, &bundled, "keytao", sources, None, None, true)
+            .unwrap();
+
+        let root_after = fs::read_to_string(root.join(crate::account::USER_DICTIONARY)).unwrap();
+        let runtime_after =
+            fs::read_to_string(runtime.join(crate::account::USER_DICTIONARY)).unwrap();
+        assert!(root_after.contains("保留词\tblc"));
+        assert!(
+            !root_after.contains("已删词"),
+            "deleted word must not return to control root:\n{root_after}"
+        );
+        assert!(runtime_after.contains("保留词\tblc"));
+        assert!(
+            !runtime_after.contains("已删词"),
+            "deleted word must not remain in runtime:\n{runtime_after}"
+        );
     }
 }

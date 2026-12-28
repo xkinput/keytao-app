@@ -451,7 +451,7 @@ object KeytaoNativeBridge {
 
     private external fun nativeSuspendEngine(userDir: String): Boolean
 
-    external fun nativeDeployPackages(userDir: String): String?
+    external fun nativeDeployPackages(userDir: String, hasPlan: Boolean): String?
 
     external fun nativeHasDeployedSchema(userDir: String): Boolean
 

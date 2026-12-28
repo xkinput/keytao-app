@@ -21,6 +21,7 @@ object KeytaoRimeDeployClient {
     fun deploy(
         context: Context,
         timeoutMs: Long = defaultTimeoutMs,
+        hasPlan: Boolean = false,
         callback: (Result) -> Unit,
     ) {
         val handler = Handler(Looper.getMainLooper())
@@ -60,6 +61,7 @@ object KeytaoRimeDeployClient {
                 val intent = Intent(context, KeytaoRimeDeployService::class.java).apply {
                     putExtra(KeytaoRimeDeployContract.extraReceiver, receiver)
                     putExtra(KeytaoRimeDeployContract.keyTimeoutMs, budget)
+                    putExtra(KeytaoRimeDeployContract.extraHasPlan, hasPlan)
                     KeytaoAndroidPaths.testRootOverride?.let {
                         putExtra(KeytaoRimeDeployContract.extraTestRoot, it.absolutePath)
                     }
@@ -76,7 +78,12 @@ object KeytaoRimeDeployClient {
         }
     }
 
-    internal fun runDeployment(context: Context, timeoutMs: Long, callback: (Result) -> Unit) {
+    internal fun runDeployment(
+        context: Context,
+        timeoutMs: Long,
+        hasPlan: Boolean,
+        callback: (Result) -> Unit,
+    ) {
         val handler = Handler(Looper.getMainLooper())
         val finished = AtomicBoolean(false)
         val started = System.nanoTime()
@@ -109,6 +116,7 @@ object KeytaoRimeDeployClient {
         try {
             val intent = Intent(context, KeytaoRimeDeployWorkerService::class.java).apply {
                 putExtra(KeytaoRimeDeployContract.extraReceiver, receiver)
+                putExtra(KeytaoRimeDeployContract.extraHasPlan, hasPlan)
                 KeytaoAndroidPaths.testRootOverride?.let {
                     putExtra(KeytaoRimeDeployContract.extraTestRoot, it.absolutePath)
                 }
@@ -132,6 +140,7 @@ internal object KeytaoRimeDeployContract {
     const val notificationId = 1002
     const val extraTestRoot = "ink.rea.keytao_app.extra.TEST_ROOT"
     const val extraReceiver = "ink.rea.keytao_app.extra.RIME_DEPLOY_RECEIVER"
+    const val extraHasPlan = "ink.rea.keytao_app.extra.HAS_PLAN"
     const val keyError = "error"
     const val keyPath = "path"
     const val keySchemaName = "schemaName"

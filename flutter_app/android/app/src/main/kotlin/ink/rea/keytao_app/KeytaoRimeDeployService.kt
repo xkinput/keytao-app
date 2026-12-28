@@ -19,6 +19,7 @@ class KeytaoRimeDeployService : Service() {
         val receiver: ResultReceiver,
         val timeoutMs: Long,
         val testRoot: String?,
+        val hasPlan: Boolean,
     )
 
     private val deployments = KeytaoRimeDeploymentQueue<Request>()
@@ -38,6 +39,7 @@ class KeytaoRimeDeployService : Service() {
             receiver,
             intent.getLongExtra(KeytaoRimeDeployContract.keyTimeoutMs, 180_000L).coerceAtLeast(1_000L),
             intent.getStringExtra(KeytaoRimeDeployContract.extraTestRoot),
+            intent.getBooleanExtra(KeytaoRimeDeployContract.extraHasPlan, false),
         )
         if (deployments.enqueue(request)) {
             startDeploymentForeground(tag)
@@ -52,6 +54,7 @@ class KeytaoRimeDeployService : Service() {
     private fun startBatch() {
         val requests = deployments.requests
         val timeoutMs = requests.maxOf { it.timeoutMs }
+        val hasPlan = requests.any { it.hasPlan }
         deadlineMs = SystemClock.elapsedRealtime() + timeoutMs + resultGraceMs
         requests.forEach { sendWaiting(it, timeoutMs) }
         try {
@@ -59,7 +62,7 @@ class KeytaoRimeDeployService : Service() {
                 KeytaoAndroidPaths.setUserRootForTests(this, File(it))
             }
             KeytaoRimeDeployClient.runDeployment(
-                applicationContext, timeoutMs, ::completeBatch,
+                applicationContext, timeoutMs, hasPlan, ::completeBatch,
             )
         } catch (error: Throwable) {
             completeBatch(KeytaoRimeDeployClient.Result(
@@ -70,8 +73,32 @@ class KeytaoRimeDeployService : Service() {
     }
 
     private fun completeBatch(result: KeytaoRimeDeployClient.Result) {
-        val completed = deployments.complete()
-        completed.forEach { request ->
+        if (!result.success && result.error == busyDeployError) {
+            val completion = deployments.completeBusy()
+            deliverResult(completion.deliver, result)
+            if (deployments.running) {
+                val nextTimeoutMs = deployments.requests.maxOf { it.timeoutMs } + resultGraceMs
+                completion.waiting.forEach { request ->
+                    sendWaiting(request, nextTimeoutMs + request.timeoutMs)
+                }
+                startBatch()
+            } else {
+                stopDeploymentForeground()
+                stopSelfResult(lastStartId)
+            }
+            return
+        }
+        deliverResult(deployments.complete(), result)
+        if (deployments.running) {
+            startBatch()
+        } else {
+            stopDeploymentForeground()
+            stopSelfResult(lastStartId)
+        }
+    }
+
+    private fun deliverResult(requests: List<Request>, result: KeytaoRimeDeployClient.Result) {
+        requests.forEach { request ->
             val data = Bundle().apply {
                 putString(KeytaoRimeDeployContract.keyPath, result.path)
                 putString(KeytaoRimeDeployContract.keySchemaName, result.schemaName)
@@ -84,12 +111,6 @@ class KeytaoRimeDeployService : Service() {
                 if (result.success) KeytaoRimeDeployContract.resultOk else KeytaoRimeDeployContract.resultError,
                 data,
             )
-        }
-        if (deployments.running) {
-            startBatch()
-        } else {
-            stopDeploymentForeground()
-            stopSelfResult(lastStartId)
         }
     }
 
@@ -113,6 +134,9 @@ class KeytaoRimeDeployService : Service() {
         }
 
     companion object {
+        // Must stay identical to `ANDROID_DEPLOY_BUSY_ERROR` in
+        // `crates/keytao-app-core/src/deploy.rs`.
+        internal const val busyDeployError = "应用正在部署，请稍后重试"
         private const val tag = "KeytaoRimeDeploy"
         private const val resultGraceMs = 1_000L
     }

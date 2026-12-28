@@ -45,6 +45,7 @@ class KeytaoRimeDeployWorkerService : Service() {
             return START_NOT_STICKY
         }
 
+        val hasPlan = intent.getBooleanExtra(KeytaoRimeDeployContract.extraHasPlan, false)
         try {
             // A dictionary compile must survive the app moving to the background.
             startDeploymentForeground(tag)
@@ -52,7 +53,7 @@ class KeytaoRimeDeployWorkerService : Service() {
                 {
                     try {
                         val result = try {
-                            runDeployment()
+                            runDeployment(hasPlan)
                         } catch (error: Throwable) {
                             failureResult(error)
                         }
@@ -90,7 +91,7 @@ class KeytaoRimeDeployWorkerService : Service() {
         return DeploymentResult(error = error.message ?: "Android RIME 部署失败")
     }
 
-    private fun runDeployment(): DeploymentResult {
+    private fun runDeployment(hasPlan: Boolean): DeploymentResult {
         val root = KeytaoAndroidPaths.userRoot(applicationContext).absolutePath
         val handler = Handler(Looper.getMainLooper())
         val notificationManager = getSystemService(NotificationManager::class.java)
@@ -114,8 +115,9 @@ class KeytaoRimeDeployWorkerService : Service() {
         handler.post(refresh)
         try {
             check(KeytaoNativeBridge.loaded) { "KeyTao native bridge is unavailable" }
+            KeytaoNativeBridge.configureLibjd(applicationContext.dataDir.absolutePath)
             val error = checkNotNull(
-                KeytaoNativeBridge.nativeDeployPackages(root),
+                KeytaoNativeBridge.nativeDeployPackages(root, hasPlan),
             ) {
                 "Android RIME 部署失败"
             }

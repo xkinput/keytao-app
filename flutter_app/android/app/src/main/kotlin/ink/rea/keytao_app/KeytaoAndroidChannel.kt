@@ -1086,7 +1086,7 @@ class KeytaoAndroidChannel(
             try {
                 val root = KeytaoAndroidPaths.requireRoot(activity)
                 KeytaoImeEngine.prepareBundledSharedData(activity, root)
-                KeytaoRimeDeployClient.deploy(activity) { result ->
+                KeytaoRimeDeployClient.deploy(activity, hasPlan = true) { result ->
                     try {
                         if (result.success) {
                             reply.success(mutableMapOf<String, Any?>().apply {

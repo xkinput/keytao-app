@@ -166,6 +166,11 @@ pub fn set_android_libjd_data_root(data: PathBuf) {
 }
 
 #[cfg(target_os = "android")]
+pub fn android_libjd_data_root() -> Option<&'static Path> {
+    ANDROID_DATA_ROOT.get().map(PathBuf::as_path)
+}
+
+#[cfg(target_os = "android")]
 pub fn android_libjd_enabled() -> bool {
     ANDROID_DATA_ROOT.get().is_some()
 }

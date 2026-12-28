@@ -1133,9 +1133,9 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDeployP
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,
     user_dir: JString<'_>,
+    has_plan: jboolean,
 ) -> jstring {
     android_jni_guard("nativeDeployPackages", std::ptr::null_mut(), || {
-        use crate::deploy::{ANDROID_DEPLOY_PLAN_FILE, ANDROID_DEPLOY_PROGRESS_FILE};
         use keytao_core::isolated_deploy::{deploy_packages, PackageDeployTarget};
         use std::io::Write;
 
@@ -1144,61 +1144,69 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDeployP
             if keytao_core::RuntimeDirs::needs_migration(&root) {
                 return Err("scheme directory migration is required before deployment".to_string());
             }
-            let plan = root.join(ANDROID_DEPLOY_PLAN_FILE);
-            let journal = root.join(ANDROID_DEPLOY_PROGRESS_FILE);
-            for path in [&plan, &journal] {
-                if !std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()) {
-                    return Err(format!("invalid Android deployment file: {}", path.display()));
-                }
-            }
-            let claimed = plan.with_extension("running");
-            std::fs::rename(&plan, &claimed)
-                .map_err(|error| format!("claim Android deployment plan: {error}"))?;
-            let bytes = std::fs::read(&claimed);
-            let _ = std::fs::remove_file(claimed);
-            let bytes = bytes.map_err(|error| format!("read Android deployment plan: {error}"))?;
-            let targets: Vec<PackageDeployTarget> = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("decode Android deployment plan: {error}"))?;
-            let mut journal = std::fs::OpenOptions::new()
-                .append(true)
-                .open(journal)
-                .map_err(|error| format!("open Android deployment progress: {error}"))?;
-            let mut journal_error = None;
-            let mut stamp_error = None;
-            let result = deploy_packages(
+            crate::deploy::run_android_deploy_request(
                 &root,
-                &root.join("rime-data"),
-                None,
-                &targets,
-                |progress| {
-                    if progress.step == keytao_core::DeployStep::Done
-                        && keytao_core::RuntimeDirs::active_package_key(&root).as_deref()
-                            == Some(progress.package_key.as_str())
-                    {
-                        stamp_error =
-                            keytao_core::ReloadStamp::write_package(&root, &progress.package_key)
+                has_plan != 0,
+                |plan, journal| {
+                    let claimed = plan.with_extension("running");
+                    std::fs::rename(plan, &claimed)
+                        .map_err(|error| format!("claim Android deployment plan: {error}"))?;
+                    let bytes = std::fs::read(&claimed);
+                    let _ = std::fs::remove_file(claimed);
+                    let bytes =
+                        bytes.map_err(|error| format!("read Android deployment plan: {error}"))?;
+                    let targets: Vec<PackageDeployTarget> = serde_json::from_slice(&bytes)
+                        .map_err(|error| format!("decode Android deployment plan: {error}"))?;
+                    let mut journal = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(journal)
+                        .map_err(|error| format!("open Android deployment progress: {error}"))?;
+                    let mut journal_error = None;
+                    let mut stamp_error = None;
+                    let result = deploy_packages(
+                        &root,
+                        &root.join("rime-data"),
+                        None,
+                        &targets,
+                        |progress| {
+                            if progress.step == keytao_core::DeployStep::Done
+                                && keytao_core::RuntimeDirs::active_package_key(&root).as_deref()
+                                    == Some(progress.package_key.as_str())
+                            {
+                                stamp_error = keytao_core::ReloadStamp::write_package(
+                                    &root,
+                                    &progress.package_key,
+                                )
                                 .err()
                                 .map(|error| format!("系统输入法重载通知失败：{error}"));
-                    }
-                    if journal_error.is_none() {
-                        journal_error = (|| -> std::io::Result<()> {
-                            let mut line = serde_json::to_vec(&progress)?;
-                            line.push(b'\n');
-                            journal.write_all(&line)
-                        })()
-                        .err();
-                    }
+                            }
+                            if journal_error.is_none() {
+                                journal_error = (|| -> std::io::Result<()> {
+                                    let mut line = serde_json::to_vec(&progress)?;
+                                    line.push(b'\n');
+                                    journal.write_all(&line)
+                                })()
+                                .err();
+                            }
+                        },
+                    );
+                    Ok([
+                        result.err(),
+                        stamp_error,
+                        journal_error
+                            .map(|error| format!("write Android deployment progress: {error}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n"))
                 },
-            );
-            Ok([
-                result.err(),
-                stamp_error,
-                journal_error.map(|error| format!("write Android deployment progress: {error}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n"))
+                || {
+                    let data_dir = keytao_core::android_libjd_data_root()
+                        .ok_or("missing Android app data directory")?;
+                    crate::deploy::deploy_active_package_standalone(data_dir, &root)
+                },
+            )
         })();
         jni_string(&mut env, &result.unwrap_or_else(|error| error))
     })

@@ -544,41 +544,47 @@ fn load_base(
     })
 }
 
-fn save_base(
+fn ensure_dictionary_instance(
     root: &Path,
-    account: i64,
-    entries: &BTreeSet<(String, String, bool)>,
-) -> Result<(), CoreError> {
+    _lock: &crate::user_words::UserWordsLock,
+) -> Result<String, CoreError> {
     let dictionary = root.join("keytao.user.dict.yaml");
     let content = std::fs::read_to_string(&dictionary)?;
-    let instance = if let Some(instance) = dictionary_instance(&content) {
-        instance.to_owned()
-    } else {
-        // A comment survives normal atomic edits but is absent from a recreated dictionary.
-        let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-        let instance = format!(
-            "{}-{}",
-            temporary.path().file_name().unwrap().to_string_lossy(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let mut content: String = content
-            .split_inclusive('\n')
-            .filter(|line| !line.starts_with(INSTANCE_PREFIX))
-            .collect();
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        temporary.write_all(content.as_bytes())?;
-        writeln!(temporary, "{INSTANCE_PREFIX}{instance}")?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(dictionary)
-            .map_err(|error| CoreError::Io(error.error))?;
-        instance
-    };
+    if let Some(instance) = dictionary_instance(&content) {
+        return Ok(instance.to_owned());
+    }
+    // A comment survives normal atomic edits but is absent from a recreated dictionary.
+    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+    let instance = format!(
+        "{}-{}",
+        temporary.path().file_name().unwrap().to_string_lossy(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let mut content: String = content
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with(INSTANCE_PREFIX))
+        .collect();
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    temporary.write_all(content.as_bytes())?;
+    writeln!(temporary, "{INSTANCE_PREFIX}{instance}")?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(dictionary)
+        .map_err(|error| CoreError::Io(error.error))?;
+    Ok(instance)
+}
+
+fn write_base_file(
+    root: &Path,
+    account: i64,
+    instance: String,
+    entries: &BTreeSet<(String, String, bool)>,
+) -> Result<(), CoreError> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     temporary.write_all(&serde_json::to_vec(&DictionaryBase {
         instance,
@@ -589,6 +595,16 @@ fn save_base(
         .persist(base_path(root, account))
         .map_err(|error| CoreError::Io(error.error))?;
     Ok(())
+}
+
+fn save_base(
+    root: &Path,
+    account: i64,
+    entries: &BTreeSet<(String, String, bool)>,
+    lock: &crate::user_words::UserWordsLock,
+) -> Result<(), CoreError> {
+    let instance = ensure_dictionary_instance(root, lock)?;
+    write_base_file(root, account, instance, entries)
 }
 
 pub(crate) fn invalidate_dictionary_bases(core: &Core, root: &Path) -> Result<(), CoreError> {
@@ -1257,6 +1273,7 @@ async fn sync_user_dictionary_at(
             .user_words
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let lock = crate::user_words::lock_user_words(&root)?;
         if std::fs::read(&dictionary)? != snapshot
             || crate::user_words::read_user_word_removals(&root)? != marker_snapshot
         {
@@ -1265,7 +1282,7 @@ async fn sync_user_dictionary_at(
             ));
         }
         // Establish an instance before uploads so an interrupted first sync can advance its base.
-        save_base(&root, account, &base)?;
+        save_base(&root, account, &base, &lock)?;
         snapshot = std::fs::read(&dictionary)?;
     }
     let mut completed_base = base.clone();
@@ -1357,7 +1374,8 @@ async fn sync_user_dictionary_at(
                 .user_words
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            // Hold the edit lock from the content check through dictionary and base writes.
+            let lock = crate::user_words::lock_user_words(&root)?;
+            // Hold both process mutex and file lock from the content check through dictionary and base writes.
             let current = std::fs::read(&dictionary)?;
             let markers = crate::user_words::read_user_word_removals(&root)?;
             if current != snapshot || markers != marker_snapshot {
@@ -1389,6 +1407,7 @@ async fn sync_user_dictionary_at(
                 core,
                 &mut state,
                 &root,
+                &lock,
                 &current,
                 markers,
                 deletes.into_iter(),
@@ -1411,7 +1430,7 @@ async fn sync_user_dictionary_at(
                 next_base.retain(|key| !key.2);
                 next_base.extend(base.iter().filter(|key| key.2).cloned());
             }
-            save_base(&root, account, &next_base)?;
+            save_base(&root, account, &next_base, &lock)?;
             (import_table_patched, reload_stamp_path)
         };
         Ok((resulting, import_table_patched, reload_stamp_path))
@@ -1420,28 +1439,38 @@ async fn sync_user_dictionary_at(
     let (resulting, import_table_patched, reload_stamp_path) = match result {
         Ok(result) => result,
         Err(error) => {
-            let _guard = core
-                .user_words
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let current = std::fs::read(&dictionary)
-                .inspect_err(|read_error| {
-                    tracing::warn!(%read_error, "Failed to read user dictionary after sync failure");
-                })
-                .ok();
-            let instance = std::str::from_utf8(&snapshot)
+            if let Some(instance) = std::str::from_utf8(&snapshot)
                 .ok()
-                .and_then(dictionary_instance);
-            if instance.is_some()
-                && instance
-                    == current
-                        .as_deref()
-                        .and_then(|content| std::str::from_utf8(content).ok())
-                        .and_then(dictionary_instance)
+                .and_then(dictionary_instance)
             {
-                // Preserve acknowledged server changes without overwriting newer local edits.
-                if let Err(save_error) = save_base(&root, account, &completed_base) {
-                    tracing::warn!(%save_error, "Failed to persist user dictionary sync base");
+                let _guard = core
+                    .user_words
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let current = std::fs::read(&dictionary)
+                    .inspect_err(|read_error| {
+                        tracing::warn!(
+                            %read_error,
+                            "Failed to read user dictionary after sync failure"
+                        );
+                    })
+                    .ok();
+                if current
+                    .as_deref()
+                    .and_then(|content| std::str::from_utf8(content).ok())
+                    .and_then(dictionary_instance)
+                    == Some(instance)
+                {
+                    // Base file belongs solely to sync (serialized by sync_lock), so write it
+                    // without waiting on UserWordsLock.
+                    if let Err(save_error) =
+                        write_base_file(&root, account, instance.to_owned(), &completed_base)
+                    {
+                        tracing::warn!(
+                            %save_error,
+                            "Failed to persist user dictionary sync base"
+                        );
+                    }
                 }
             }
             return Err(error);
