@@ -99,4 +99,19 @@ class KeytaoColorMathTest {
         assertTrue(primaryLarge > primaryDefault && primaryLarge <= 16.0f)
         assertTrue(primaryExtreme <= 16.0f)
     }
+
+    @Test
+    fun `navigation bar requests dark icons on light keyboard backgrounds and light icons on dark`() {
+        val lightBlue = KeytaoRgba(0xC9, 0xD4, 0xEE)
+        val darkPanel = KeytaoRgba(0x1C, 0x1C, 0x21)
+        val translucentLight = KeytaoRgba(0xFF, 0xFF, 0xFF, 0x94)
+        val translucentDark = KeytaoRgba(0x1C, 0x22, 0x2A, 0x61)
+
+        assertTrue(KeytaoColorMath.isLightNavigationBarBackground(lightBlue, null, isDark = false))
+        assertTrue(KeytaoColorMath.isLightNavigationBarBackground(darkPanel, lightBlue, isDark = false))
+        assertTrue(KeytaoColorMath.isLightNavigationBarBackground(translucentLight, null, isDark = false))
+        assertEquals(false, KeytaoColorMath.isLightNavigationBarBackground(darkPanel, null, isDark = true))
+        assertEquals(false, KeytaoColorMath.isLightNavigationBarBackground(lightBlue, darkPanel, isDark = true))
+        assertEquals(false, KeytaoColorMath.isLightNavigationBarBackground(translucentDark, null, isDark = true))
+    }
 }
