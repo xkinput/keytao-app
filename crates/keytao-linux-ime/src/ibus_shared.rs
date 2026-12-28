@@ -78,6 +78,13 @@ impl IbusSurroundingText {
         }
     }
 
+    pub fn apply_commit(&self, deleted_before: &str, inserted: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply_commit(deleted_before, inserted);
+    }
+
     pub fn invalidate(&self) {
         self.state
             .lock()
@@ -100,14 +107,12 @@ impl IbusSurroundingText {
         crate::surrounding::retain_verified_corrections(session, &guard)
     }
 
-    pub fn strip_and_prune(&self, session: &ImeSession, ime_state: &mut ImeState) -> bool {
+    pub fn strip_unverified(&self, ime_state: &mut ImeState) -> bool {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stripped = crate::surrounding::strip_unverified_corrections(ime_state, &guard);
-        let pruned = crate::surrounding::retain_verified_corrections(session, &guard);
-        stripped || pruned
+        crate::surrounding::strip_unverified_corrections(ime_state, &guard)
     }
 }
 
@@ -281,6 +286,14 @@ impl IbusDeploymentHint {
 
     pub fn has_overlay(&self) -> bool {
         self.overlay.is_some()
+    }
+
+    pub fn showing_prediction(&self) -> bool {
+        self.normal_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|state| state.visible && state.state.prediction)
     }
 
     pub async fn apply_state(&self, state: &ImeState, visible: bool, auxiliary_preedit: bool) {
@@ -543,6 +556,16 @@ impl KeyOutcome {
     }
 }
 
+/// Normalize IBus key-event modifier flags into Rime's modifier mask.
+pub fn normalize_ibus_mods(state: u32) -> u32 {
+    (state & !keytao_core::RIME_REPEAT_MASK)
+        | if state & (1 << 6) != 0 {
+            keytao_core::RIME_MOD_SUPER
+        } else {
+            0
+        }
+}
+
 /// Run one IBus `ProcessKeyEvent` against `session`.
 pub fn process_key_event(
     session: &ImeSession,
@@ -555,12 +578,7 @@ pub fn process_key_event(
 ) -> KeyOutcome {
     // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
     // Mask off our private repeat bit defensively from untrusted client masks.
-    let state = (state & !keytao_core::RIME_REPEAT_MASK)
-        | if state & (1 << 6) != 0 {
-            keytao_core::RIME_MOD_SUPER
-        } else {
-            0
-        };
+    let state = normalize_ibus_mods(state);
     let physical_key = crate::ai_actions::LinuxPhysicalKey::new(keycode, keyval);
     match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
