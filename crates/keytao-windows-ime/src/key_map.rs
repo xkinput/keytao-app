@@ -523,21 +523,29 @@ pub fn is_altgr_chord(mods: u32, lmenu_down: bool, rmenu_down: bool) -> bool {
         && (rmenu_down || !lmenu_down)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchedAiShortcut {
+    pub keysym: u32,
+    pub mods: u32,
+    pub action: Option<keytao_core::ai_shortcuts::AiShortcutAction>,
+}
+
 /// Match an active desktop AI shortcut from the cached `ImeState` snapshot on
 /// the TSF key callbacks, filtering out AltGr and system-reserved chords.
-pub fn ai_shortcut_key(
+pub fn ai_shortcut_binding(
     vk: u16,
     lparam: isize,
     mods: u32,
     state: &keytao_core::ImeState,
-) -> Option<(u32, u32)> {
+) -> Option<MatchedAiShortcut> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_RMENU};
 
     let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
     let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
-    ai_shortcut_key_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
 }
 
+#[cfg(test)]
 pub fn ai_shortcut_key_with_alt_state(
     vk: u16,
     lparam: isize,
@@ -546,9 +554,21 @@ pub fn ai_shortcut_key_with_alt_state(
     rmenu_down: bool,
     state: &keytao_core::ImeState,
 ) -> Option<(u32, u32)> {
+    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+        .map(|hit| (hit.keysym, hit.mods))
+}
+
+pub fn ai_shortcut_binding_with_alt_state(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    lmenu_down: bool,
+    rmenu_down: bool,
+    state: &keytao_core::ImeState,
+) -> Option<MatchedAiShortcut> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-    if state.ai_shortcuts.is_empty()
+    if (state.ai_bindings.is_empty() && state.ai_shortcuts.is_empty())
         || key_policy::is_system_reserved_modifier(mods)
         || is_shift_vk(vk)
         || is_caps_lock_vk(vk)
@@ -583,12 +603,27 @@ pub fn ai_shortcut_key_with_alt_state(
         .then(|| fallback_printable_keysym(key, 0))
         .flatten();
     for symbol in [Some(keysym), unshifted].into_iter().flatten() {
+        if let Some(binding) = state
+            .ai_bindings
+            .iter()
+            .find(|binding| binding.shortcut.matches_ai_key(symbol, mods))
+        {
+            return Some(MatchedAiShortcut {
+                keysym: binding.shortcut.key,
+                mods: binding.shortcut.modifiers,
+                action: Some(binding.action),
+            });
+        }
         if let Some(shortcut) = state
             .ai_shortcuts
             .iter()
             .find(|shortcut| shortcut.matches_ai_key(symbol, mods))
         {
-            return Some((shortcut.key, shortcut.modifiers));
+            return Some(MatchedAiShortcut {
+                keysym: shortcut.key,
+                mods: shortcut.modifiers,
+                action: None,
+            });
         }
     }
     None

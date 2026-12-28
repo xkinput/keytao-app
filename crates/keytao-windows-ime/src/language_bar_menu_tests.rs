@@ -74,6 +74,27 @@ fn native_menu_reflects_custom_and_disabled_ai_shortcuts() {
                 expected
             );
         }
+
+        // Blocked switcher/English shortcuts and hand-edited duplicates drop from the menu.
+        let blocked = [
+            keytao_core::switcher_model::SwitcherHotkey::parse("Control+Alt+a")
+                .unwrap()
+                .effective_hotkeys(&[])[0],
+        ];
+        let defaults = AiShortcuts::for_platform(AiShortcutPlatform::Windows);
+        let menu = super::create_context_menu_with_shortcuts_and_blocked(&defaults, &blocked).unwrap();
+        for (position, expected) in [
+            (0, "AI 润色与翻译"),
+            (1, "边输边译 (Ctrl+Alt+T)"),
+            (2, "边输边润色 (Ctrl+Alt+P)"),
+        ] {
+            let mut label = [0u16; 128];
+            let count = GetMenuStringW(menu.0, position as u32, Some(&mut label), MF_BYPOSITION);
+            assert_eq!(
+                String::from_utf16(&label[..count as usize]).unwrap(),
+                expected
+            );
+        }
     }
 }
 

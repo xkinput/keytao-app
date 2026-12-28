@@ -25,6 +25,8 @@ pub(crate) struct DeferredKey {
     pub mods: u32,
     pub enter: bool,
     pub modifier_tap: bool,
+    pub claimed_ai_action: Option<u8>,
+    pub is_repeat: bool,
 }
 
 #[derive(Default)]
@@ -93,6 +95,8 @@ mod tests {
             mods: 0,
             enter: false,
             modifier_tap: false,
+            claimed_ai_action: None,
+            is_repeat: false,
         }
     }
 

@@ -129,9 +129,12 @@ impl Drop for OwnedMenu {
     }
 }
 
-fn read_ai_shortcuts_for_menu() -> keytao_core::ai_shortcuts::AiShortcuts {
+fn read_ai_shortcuts_for_menu() -> (
+    keytao_core::ai_shortcuts::AiShortcuts,
+    Vec<keytao_core::SchemaShortcut>,
+) {
     use keytao_core::ai_shortcuts::{
-        read_ai_shortcuts_for_platform, AiShortcutPlatform, AiShortcuts,
+        blocked_shortcuts_for_root, read_ai_shortcuts_for_platform, AiShortcutPlatform, AiShortcuts,
     };
     let root = if crate::appcontainer::is_appcontainer().unwrap_or(false) {
         crate::appcontainer::public_schema_root().ok()
@@ -139,23 +142,38 @@ fn read_ai_shortcuts_for_menu() -> keytao_core::ai_shortcuts::AiShortcuts {
         keytao_core::default_user_data_dir()
     };
     match root {
-        Some(root) => read_ai_shortcuts_for_platform(&root, AiShortcutPlatform::Windows),
-        None => AiShortcuts::for_platform(AiShortcutPlatform::Windows),
+        Some(root) => (
+            read_ai_shortcuts_for_platform(&root, AiShortcutPlatform::Windows),
+            blocked_shortcuts_for_root(&root),
+        ),
+        None => (
+            AiShortcuts::for_platform(AiShortcutPlatform::Windows),
+            Vec::new(),
+        ),
     }
 }
 
 fn create_context_menu() -> Result<OwnedMenu> {
-    create_context_menu_with_shortcuts(&read_ai_shortcuts_for_menu())
+    let (shortcuts, blocked) = read_ai_shortcuts_for_menu();
+    create_context_menu_with_shortcuts_and_blocked(&shortcuts, &blocked)
 }
 
+#[cfg(test)]
 fn create_context_menu_with_shortcuts(
     shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
+) -> Result<OwnedMenu> {
+    create_context_menu_with_shortcuts_and_blocked(shortcuts, &[])
+}
+
+fn create_context_menu_with_shortcuts_and_blocked(
+    shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
+    blocked: &[keytao_core::SchemaShortcut],
 ) -> Result<OwnedMenu> {
     let menu = OwnedMenu(unsafe { CreatePopupMenu()? });
     for entry in MODE_MENU_ITEMS {
         match entry {
             ContextMenuEntry::AiItem(id, action) => {
-                let label = shortcuts.menu_label(action);
+                let label = shortcuts.menu_label_with_blocked(action, blocked);
                 let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };
             }
