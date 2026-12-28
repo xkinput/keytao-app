@@ -26,7 +26,7 @@ use windows::{
             BOOL, E_FAIL, E_INVALIDARG, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, S_FALSE, WPARAM,
         },
         Graphics::Gdi::{
-            ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+            ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
             MONITOR_DEFAULTTONEAREST,
         },
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
@@ -64,8 +64,13 @@ use crate::{
         modifier_tap_keysym, rime_mod_mask_for_vk, schema_shortcut_key,
         should_bypass_empty_composition, should_eat_key, vk_to_keysym, RIME_RELEASE_MASK,
     },
+    candidate_win::client_area_animations_enabled,
     panel_anchor::{start_panel_anchor, PanelAnchor},
-    panel_placement::{correction_tail_matches, estimated_text_advance},
+    panel_placement::{
+        clamp_utf16_fetched, clamped_estimated_anchor_x, classify_tail_shift,
+        correction_tail_matches, estimated_text_advance, word_rect_precedes_caret,
+        TailShiftStatus,
+    },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
         append_diagnostic, apply_pending_session_reset, clear_host_ascii_override,
@@ -1227,6 +1232,23 @@ enum CorrectionRangeProbe {
     Unavailable,
 }
 
+fn caret_monitor_rect(owner_hwnd: HWND, x: i32, y: i32) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let monitor = if monitor.0.is_null() && !owner_hwnd.0.is_null() {
+            MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            monitor
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        (!monitor.0.is_null() && GetMonitorInfoW(monitor, &mut info).as_bool())
+            .then_some(info.rcMonitor)
+    }
+}
+
 /// Verify that the text immediately before `caret` still matches `replace_tail`
 /// and ask `ITfContextView::GetTextExt` for the screen rectangle of `wrong`.
 unsafe fn probe_correction_word_rect(
@@ -1245,54 +1267,85 @@ unsafe fn probe_correction_word_rect(
         if tail_utf16 > 0 && tail_utf16 <= MAX_TAIL_UTF16 {
             if let Ok(tail_range) = caret.Clone() {
                 let mut shifted = 0i32;
-                let shift_ok = tail_range
+                if tail_range
                     .ShiftStart(ec, -(tail_utf16 as i32), &mut shifted, std::ptr::null())
                     .is_ok()
-                    && shifted == -(tail_utf16 as i32);
-                if shift_ok {
-                    let mut buf = [0u16; MAX_TAIL_UTF16];
-                    let mut fetched = 0u32;
-                    if tail_range.GetText(ec, 0, &mut buf, &mut fetched).is_ok() && fetched > 0 {
-                        let live_tail = String::from_utf16_lossy(&buf[..fetched as usize]);
-                        if !correction_tail_matches(Some(&live_tail), tail) {
-                            return CorrectionRangeProbe::Stale;
-                        }
-                        if wrong_utf16 > 0 && wrong_utf16 <= tail_utf16 {
-                            if let Ok(word_range) = tail_range.Clone() {
-                                if word_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
-                                    let mut word_shifted = 0i32;
-                                    if word_range
-                                        .ShiftEnd(
-                                            ec,
-                                            wrong_utf16 as i32,
-                                            &mut word_shifted,
-                                            std::ptr::null(),
-                                        )
-                                        .is_ok()
-                                        && word_shifted == wrong_utf16 as i32
-                                    {
-                                        let mut rect = RECT::default();
-                                        let mut clipped = BOOL::default();
-                                        if view
-                                            .GetTextExt(ec, &word_range, &mut rect, &mut clipped)
-                                            .is_ok()
-                                            && caret_probe_extent_is_usable(
-                                                &rect,
-                                                clipped.as_bool(),
-                                            )
-                                            && caret_is_inside_owner_monitor(
-                                                owner_hwnd,
-                                                rect.left,
-                                                rect.bottom,
-                                            )
-                                            && caret_pos
-                                                .map_or(true, |(cx, _, _)| rect.left < cx - 2)
-                                        {
-                                            return CorrectionRangeProbe::WordRect(
-                                                rect.left,
-                                                rect.top,
-                                                rect.bottom,
-                                            );
+                {
+                    let has_following = if shifted == 0 {
+                        tail_range.Clone().ok().is_some_and(|fwd_range| {
+                            let mut fwd = 0i32;
+                            fwd_range
+                                .ShiftEnd(ec, 1, &mut fwd, std::ptr::null())
+                                .is_ok()
+                                && fwd > 0
+                        })
+                    } else {
+                        false
+                    };
+                    match classify_tail_shift(tail_utf16, shifted, has_following) {
+                        TailShiftStatus::Shorter => return CorrectionRangeProbe::Stale,
+                        TailShiftStatus::Empty => {}
+                        TailShiftStatus::Full => {
+                            let mut buf = [0u16; MAX_TAIL_UTF16];
+                            let mut fetched = 0u32;
+                            if tail_range.GetText(ec, 0, &mut buf, &mut fetched).is_ok()
+                                && fetched > 0
+                            {
+                                let Some(len) = clamp_utf16_fetched(fetched, buf.len()) else {
+                                    // Corrupt host count (> buffer length): ignore and leave
+                                    // the plain caret position instead of panicking.
+                                    return CorrectionRangeProbe::Unavailable;
+                                };
+                                let live_tail = String::from_utf16_lossy(&buf[..len]);
+                                if !correction_tail_matches(Some(&live_tail), tail) {
+                                    return CorrectionRangeProbe::Stale;
+                                }
+                                if wrong_utf16 > 0 && wrong_utf16 <= tail_utf16 {
+                                    if let Ok(word_range) = tail_range.Clone() {
+                                        if word_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                                            let mut word_shifted = 0i32;
+                                            if word_range
+                                                .ShiftEnd(
+                                                    ec,
+                                                    wrong_utf16 as i32,
+                                                    &mut word_shifted,
+                                                    std::ptr::null(),
+                                                )
+                                                .is_ok()
+                                                && word_shifted == wrong_utf16 as i32
+                                            {
+                                                let mut rect = RECT::default();
+                                                let mut clipped = BOOL::default();
+                                                if view
+                                                    .GetTextExt(
+                                                        ec,
+                                                        &word_range,
+                                                        &mut rect,
+                                                        &mut clipped,
+                                                    )
+                                                    .is_ok()
+                                                    && caret_probe_extent_is_usable(
+                                                        &rect,
+                                                        clipped.as_bool(),
+                                                    )
+                                                    && caret_is_inside_owner_monitor(
+                                                        owner_hwnd,
+                                                        rect.left,
+                                                        rect.bottom,
+                                                    )
+                                                    && caret_pos.map_or(true, |(cx, ctop, _)| {
+                                                        word_rect_precedes_caret(
+                                                            rect.left, rect.top, cx, ctop,
+                                                        )
+                                                    })
+                                                {
+                                                    return CorrectionRangeProbe::WordRect(
+                                                        rect.left,
+                                                        rect.top,
+                                                        rect.bottom,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1303,11 +1356,16 @@ unsafe fn probe_correction_word_rect(
             }
         }
         // Fallback when the host cannot report character geometry for earlier
-        // ranges (e.g. Chromium/Electron): estimate horizontal shift from the caret.
+        // ranges (e.g. Chromium/Electron): estimate horizontal shift from the caret,
+        // clamped to the caret's monitor so it never crosses onto another display.
         if let Some((cx, ctop, cbot)) = caret_pos {
             let line_height = (cbot - ctop).max(16) as f32;
             let shift = estimated_text_advance(tail, line_height).round() as i32;
-            return CorrectionRangeProbe::WordRect(cx - shift, ctop, cbot);
+            let anchor_x = match caret_monitor_rect(owner_hwnd, cx, cbot) {
+                Some(mon) => clamped_estimated_anchor_x(cx, shift, mon.left, mon.right),
+                None => cx - shift,
+            };
+            return CorrectionRangeProbe::WordRect(anchor_x, ctop, cbot);
         }
     }
     CorrectionRangeProbe::Unavailable
@@ -2985,9 +3043,11 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
                 st.prediction_poll_ticks =
                     st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
             }
-            let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
-                win.refresh_pointer();
-            });
+            if client_area_animations_enabled() {
+                let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+                    win.refresh_pointer();
+                });
+            }
         }
     }
     let keep_alive = shared_state

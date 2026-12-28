@@ -402,10 +402,24 @@ impl OutlineFont {
             advance_width,
         };
         if self.embolden_strength > 0.0 && metrics.width > 0 && metrics.height > 0 {
-            embolden_coverage(metrics, coverage, px, self.embolden_strength)
+            let strength = effective_embolden_strength(ch, self.embolden_strength);
+            embolden_coverage(metrics, coverage, px, strength)
         } else {
             (metrics, coverage)
         }
+    }
+}
+
+/// ASCII digits in static CJK fonts like Microsoft YaHei have noticeably thinner
+/// stems at small label sizes than macOS SF Pro Medium, where the optical-size
+/// axis thickens 10-12 pt digits. Boost gentle Medium thickening linearly on
+/// ASCII digits so candidate numbers match macOS ink mass without affecting CJK
+/// text or full bold simulation.
+pub fn effective_embolden_strength(ch: char, base_strength: f32) -> f32 {
+    if ch.is_ascii_digit() && base_strength > 0.0 && base_strength < 0.99 {
+        (base_strength * 2.2).min(1.0)
+    } else {
+        base_strength
     }
 }
 
@@ -787,6 +801,14 @@ mod tests {
         // Already heavier face is never thickened.
         assert!(!needs_synthetic_bold(600, 800));
         assert!(!needs_synthetic_bold(600, 900));
+
+        // Digits receive stronger Medium thickening to match macOS optical-size stems,
+        // while CJK/Latin letters keep 0.45 and full bold / zero stay unchanged.
+        assert!((effective_embolden_strength('5', 0.45) - 0.99).abs() < 1e-5);
+        assert!((effective_embolden_strength('T', 0.45) - 0.45).abs() < 1e-5);
+        assert!((effective_embolden_strength('好', 0.45) - 0.45).abs() < 1e-5);
+        assert_eq!(effective_embolden_strength('5', 0.0), 0.0);
+        assert_eq!(effective_embolden_strength('5', 1.0), 1.0);
     }
 
     #[test]

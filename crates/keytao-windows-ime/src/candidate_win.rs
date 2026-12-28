@@ -76,7 +76,8 @@ use crate::{
     panel::{ai_focus_from_state, candidate_panel_model, PanelRenderer},
     panel_placement::{
         can_skip_panel_upload as placement_can_skip_upload, point_in_boxes, popup_position,
-        should_start_card_entrance, PanelUploadSignature, ScreenRect, UploadGeometry,
+        should_animate_loading_sparkle, should_start_card_entrance, PanelUploadSignature,
+        ScreenRect, UploadGeometry,
     },
     state::{append_diagnostic, current_theme, diagnostics_enabled, with_current_theme, WeakState},
 };
@@ -364,7 +365,7 @@ struct CachedPanel {
     ai_focus: AiFocus,
 }
 
-fn client_area_animations_enabled() -> bool {
+pub(crate) fn client_area_animations_enabled() -> bool {
     let mut enabled = BOOL::from(true);
     let ok = unsafe {
         SystemParametersInfoW(
@@ -538,8 +539,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             tick_card_entrance(hwnd);
             return LRESULT(0);
         }
-        // Let clicks pass through transparent areas (gap, shadow halo, and empty
-        // space beside the narrower box) while keeping both panel boxes clickable.
+        // Let clicks pass through transparent areas (gap, shadow halo, card header,
+        // loading-only pill, and empty space beside the narrower box) while keeping
+        // clickable candidate options and page buttons responsive.
         WM_NCHITTEST => {
             if let Some(target) = click_target(hwnd) {
                 let mut pt = POINT {
@@ -548,7 +550,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 };
                 if ScreenToClient(hwnd, &mut pt).as_bool() {
                     let rects = target.interactive_rects.borrow();
-                    if !rects.is_empty() && !point_in_boxes(&rects, pt.x as f64, pt.y as f64) {
+                    if !point_in_boxes(&rects, pt.x as f64, pt.y as f64) {
                         return LRESULT(HTTRANSPARENT as isize);
                     }
                     return LRESULT(HTCLIENT as isize);
@@ -1275,7 +1277,7 @@ impl CandidateWindow {
             };
             (
                 cached.position,
-                renderer.render_with_pointer(
+                renderer.render_with_pointer_and_motion(
                     &cached.model,
                     cached.scale,
                     &cached.theme,
@@ -1286,6 +1288,7 @@ impl CandidateWindow {
                     target.pressed.get(),
                     cached.ai_focus,
                     entrance,
+                    client_area_animations_enabled(),
                 ),
             )
         };
@@ -1418,6 +1421,7 @@ impl CandidateWindow {
             self.last_had_card = false;
             self.stop_card_entrance();
         }
+        let animations_enabled = client_area_animations_enabled();
         let had_visible_card = self.visible && self.last_had_card;
         if !parts_preview.shows_card || !parts_preview.shows_native {
             self.stop_card_entrance();
@@ -1425,7 +1429,7 @@ impl CandidateWindow {
             parts_preview.shows_card,
             parts_preview.shows_native,
             had_visible_card,
-            client_area_animations_enabled(),
+            animations_enabled,
         ) {
             self.card_entrance_started = Some(Instant::now());
             unsafe {
@@ -1438,7 +1442,9 @@ impl CandidateWindow {
             }
         }
         let card_entrance = self.current_card_entrance(scale);
-        let animating = loading_only || card_entrance.is_some();
+        let animating =
+            should_animate_loading_sparkle(loading_only, animations_enabled)
+                || card_entrance.is_some();
         let gap = (4.0 * scale).round() as i32;
         if !animating {
             if let Some(previous) = self.last_upload {
@@ -1474,7 +1480,7 @@ impl CandidateWindow {
         let Some(renderer) = &self.renderer else {
             return false;
         };
-        let rendered = renderer.render_with_pointer(
+        let rendered = renderer.render_with_pointer_and_motion(
             &model,
             scale,
             &theme,
@@ -1485,10 +1491,14 @@ impl CandidateWindow {
             pressed,
             ai_focus,
             card_entrance,
+            animations_enabled,
         );
         let (w, h) = (rendered.width, rendered.height);
         if w == 0 || h == 0 {
             self.stop_card_entrance();
+            if self.visible {
+                self.hide();
+            }
             return false;
         }
         let inset = rendered.shadow_inset;
@@ -1625,7 +1635,7 @@ impl CandidateWindow {
             };
             (
                 cached.position,
-                renderer.render_with_pointer(
+                renderer.render_with_pointer_and_motion(
                     &cached.model,
                     cached.scale,
                     &cached.theme,
@@ -1636,6 +1646,7 @@ impl CandidateWindow {
                     target.pressed.get(),
                     cached.ai_focus,
                     card_entrance,
+                    client_area_animations_enabled(),
                 ),
             )
         };

@@ -105,6 +105,69 @@ pub fn should_start_card_entrance(
     shows_card && shows_native && !had_visible_card && animations_enabled
 }
 
+/// Rule 11 / reduced motion: loading sparkle only twinkles when animations are enabled.
+pub fn should_animate_loading_sparkle(loading_only: bool, animations_enabled: bool) -> bool {
+    loading_only && animations_enabled
+}
+
+/// Clamp `ITfRange::GetText` count against the stack buffer length.
+/// Returns `None` when a buggy host reports more UTF-16 units than fit in the
+/// buffer so callers ignore the corrupt read without panicking.
+pub fn clamp_utf16_fetched(fetched: u32, buf_len: usize) -> Option<usize> {
+    let count = fetched as usize;
+    (count <= buf_len).then_some(count)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailShiftStatus {
+    Full,
+    Shorter,
+    Empty,
+}
+
+/// Classify the result of `ITfRange::ShiftStart(ec, -requested_utf16, &mut shifted)`
+/// when verifying an inline correction tail before the caret.
+pub fn classify_tail_shift(
+    requested_utf16: usize,
+    shifted: i32,
+    has_following_text: bool,
+) -> TailShiftStatus {
+    let want = -(requested_utf16 as i32);
+    if shifted == want {
+        TailShiftStatus::Full
+    } else if shifted < 0 && shifted > want {
+        TailShiftStatus::Shorter
+    } else if shifted == 0 && has_following_text {
+        TailShiftStatus::Shorter
+    } else {
+        TailShiftStatus::Empty
+    }
+}
+
+/// True when `GetTextExt` of a wrong word precedes the caret either on the same
+/// line (`rect_left < caret_x - 2`) or on an earlier wrapped line
+/// (`rect_top < caret_top - 2`).
+pub fn word_rect_precedes_caret(
+    rect_left: i32,
+    rect_top: i32,
+    caret_x: i32,
+    caret_top: i32,
+) -> bool {
+    rect_top < caret_top - 2 || rect_left < caret_x - 2
+}
+
+/// Keep the estimated left-shifted correction anchor on the caret's own monitor
+/// so `MonitorFromPoint` never resolves an adjacent monitor to the left.
+pub fn clamped_estimated_anchor_x(
+    caret_x: i32,
+    shift: i32,
+    monitor_left: i32,
+    monitor_right: i32,
+) -> i32 {
+    let max_x = monitor_right.saturating_sub(1).max(monitor_left);
+    caret_x.saturating_sub(shift).clamp(monitor_left, max_x)
+}
+
 /// Estimated horizontal advance of `text` at `line_height` when the host cannot
 /// report an exact character rectangle (mirrors macOS `InlineCorrection.estimatedAdvance`).
 pub fn estimated_text_advance(text: &str, line_height: f32) -> f32 {
@@ -217,13 +280,15 @@ mod tests {
 
     #[test]
     fn empty_area_and_gap_are_outside_interactive_boxes() {
-        // Card (width 300, height 36) at (24, 24); native (width 180, height 48) at (144, 64).
-        let boxes = [(24.0, 24.0, 300.0, 36.0), (144.0, 64.0, 180.0, 48.0)];
-        assert!(point_in_boxes(&boxes, 40.0, 40.0)); // inside card
-        assert!(point_in_boxes(&boxes, 200.0, 80.0)); // inside native
+        // Card options (only clickable items, not card header) + native options.
+        let boxes = [(110.0, 24.0, 214.0, 36.0), (144.0, 64.0, 180.0, 48.0)];
+        assert!(point_in_boxes(&boxes, 140.0, 40.0)); // inside card option
+        assert!(point_in_boxes(&boxes, 200.0, 80.0)); // inside native option
+        assert!(!point_in_boxes(&boxes, 40.0, 40.0)); // card header (sparkle/Tab/divider) passes through
         assert!(!point_in_boxes(&boxes, 200.0, 62.0)); // 4px gap between card & native
         assert!(!point_in_boxes(&boxes, 40.0, 80.0)); // empty area left of narrower native panel
         assert!(!point_in_boxes(&boxes, 10.0, 40.0)); // shadow halo
+        assert!(!point_in_boxes(&[], 40.0, 40.0)); // loading-only pill has zero interactive rects
     }
 
     #[test]

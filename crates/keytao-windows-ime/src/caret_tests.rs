@@ -654,6 +654,8 @@ struct DocStore {
     line_top: i32,
     line_bottom: i32,
     fail_word_extent: bool,
+    bogus_fetched: Option<u32>,
+    override_word_rect: Option<RECT>,
 }
 
 #[implement(ITfRange)]
@@ -738,7 +740,7 @@ impl ITfRange_Impl for DocRange_Impl {
         let n = slice.len().min(max as usize);
         unsafe {
             std::ptr::copy_nonoverlapping(slice.as_ptr(), text.0, n);
-            *count = n as u32;
+            *count = self.store.bogus_fetched.unwrap_or(n as u32);
         }
         Ok(())
     }
@@ -777,7 +779,17 @@ impl ITfContextView_Impl for DocView_Impl {
         clipped: *mut BOOL,
     ) -> Result<()> {
         let range = range.unwrap();
-        let (start, end) = if unsafe { range.IsEmpty(ec)?.as_bool() } {
+        let is_empty = unsafe { range.IsEmpty(ec)?.as_bool() };
+        if !is_empty {
+            if let Some(custom) = self.store.override_word_rect {
+                unsafe {
+                    *rect = custom;
+                    *clipped = BOOL::from(false);
+                }
+                return Ok(());
+            }
+        }
+        let (start, end) = if is_empty {
             (self.store.cursor, self.store.cursor)
         } else {
             let mut buf = [0u16; 256];
@@ -855,6 +867,8 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         line_top: 200,
         line_bottom: 224,
         fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: None,
     });
     let probed = super::probe_caret(0, &doc_context(&store), None, &correction_state, false);
     assert!(!probed.stale_correction);
@@ -871,6 +885,8 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         line_top: 200,
         line_bottom: 224,
         fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: None,
     });
     let stale = super::probe_caret(0, &doc_context(&stale_store), None, &correction_state, false);
     assert!(stale.stale_correction);
@@ -886,6 +902,8 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
         line_top: 200,
         line_bottom: 224,
         fail_word_extent: true,
+        bogus_fetched: None,
+        override_word_rect: None,
     });
     let fallback =
         super::probe_caret(0, &doc_context(&fallback_store), None, &correction_state, false);
@@ -893,4 +911,63 @@ fn correction_probe_verifies_tail_reads_word_rect_and_suppresses_stale_text() {
     let (fx, ftop, fbot) = fallback.correction_anchor.expect("estimated fallback anchor");
     assert_eq!((ftop, fbot), (200, 224));
     assert!(fx < fallback.position.unwrap().0);
+
+    // 4) F4: fewer chars before caret than `replace_tail` marks stale_correction.
+    let short_text: Vec<u16> = "格式".encode_utf16().collect();
+    let short_store = Rc::new(DocStore {
+        cursor: short_text.len(),
+        utf16: short_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: None,
+    });
+    let short_probe =
+        super::probe_caret(0, &doc_context(&short_store), None, &correction_state, false);
+    assert!(short_probe.stale_correction);
+    assert_eq!(short_probe.correction_anchor, None);
+
+    // 5) F2: buggy host reporting fetched > 256 does not panic and leaves plain caret.
+    let bogus_text: Vec<u16> = "前缀格试文本".encode_utf16().collect();
+    let bogus_store = Rc::new(DocStore {
+        cursor: bogus_text.len(),
+        utf16: bogus_text,
+        char_width: 20,
+        origin_x: 100,
+        line_top: 200,
+        line_bottom: 224,
+        fail_word_extent: false,
+        bogus_fetched: Some(300),
+        override_word_rect: None,
+    });
+    let bogus_probe =
+        super::probe_caret(0, &doc_context(&bogus_store), None, &correction_state, false);
+    assert!(!bogus_probe.stale_correction);
+    assert_eq!(bogus_probe.correction_anchor, None);
+
+    // 6) F5: wrong word on previous wrapped line (rect.left > caret_x, rect.top < caret_top) is accepted.
+    let wrapped_text: Vec<u16> = "前缀格试文本".encode_utf16().collect();
+    let wrapped_store = Rc::new(DocStore {
+        cursor: wrapped_text.len(),
+        utf16: wrapped_text,
+        char_width: 10,
+        origin_x: 80,
+        line_top: 228,
+        line_bottom: 252,
+        fail_word_extent: false,
+        bogus_fetched: None,
+        override_word_rect: Some(RECT {
+            left: 700,
+            top: 200,
+            right: 740,
+            bottom: 224,
+        }),
+    });
+    let wrapped_probe =
+        super::probe_caret(0, &doc_context(&wrapped_store), None, &correction_state, false);
+    assert!(!wrapped_probe.stale_correction);
+    assert_eq!(wrapped_probe.correction_anchor, Some((700, 200, 224)));
 }
