@@ -368,14 +368,16 @@ void main() {
   });
 
   testWidgets(
-    'AI shortcut rows show on Windows and Linux, stay absent on macOS, and refuse duplicate keys',
+    'AI shortcut rows show on macOS, Windows and Linux with platform names, reset, disable and conflict checks',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 1100);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
 
-      // macOS must NOT render the three AI shortcut rows.
-      final mac = _SwitchKeyController(BridgePlatform.macOs);
+      // macOS renders the three AI shortcut rows using Option naming, recorder, reset, disable, and conflict text.
+      final mac = _SwitchKeyController(BridgePlatform.macOs)
+        ..desktopSwitcherHotkey = 'F8'
+        ..desktopEnglishSwitchKey = 'Control+Alt+e';
       addTearDown(mac.dispose);
       await tester.pumpWidget(
         KeyTaoTheme(
@@ -389,9 +391,58 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('AI 润色与翻译'), findsNothing);
-      expect(find.text('边输边译'), findsNothing);
-      expect(find.text('边输边润色'), findsNothing);
+      expect(find.text('AI 润色与翻译'), findsOneWidget);
+      expect(find.text('边输边译'), findsOneWidget);
+      expect(find.text('边输边润色'), findsOneWidget);
+      expect(find.text('Ctrl + Option + A'), findsOneWidget);
+      expect(find.text('Ctrl + Option + T'), findsOneWidget);
+      expect(find.text('Ctrl + Option + P'), findsOneWidget);
+
+      final macRecord = find.byKey(
+        const ValueKey('ai-assistant-hotkey-record-button'),
+      );
+      await tester.ensureVisible(macRecord);
+      await tester.pump();
+      await tester.tap(macRecord);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Ctrl+Option+A'), findsOneWidget);
+
+      // Conflict with another AI action (Control+Option+T = 边输边译).
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(find.text('已用于「边输边译」'), findsOneWidget);
+
+      // Conflict with switcher hotkey (F8).
+      await tester.sendKeyEvent(LogicalKeyboardKey.f8);
+      await tester.pump();
+      expect(find.text('已用于「方案选单快捷键」'), findsOneWidget);
+
+      // Conflict with English switch key (Control+Option+E).
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyE);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(find.text('已用于「切换中英键」'), findsOneWidget);
+
+      // Disable assistant shortcut via recorder button.
+      await tester.tap(find.text('禁用'));
+      await tester.pumpAndSettle();
+      expect(mac.desktopAiAssistantHotkey, 'disabled');
+      expect(mac.savedAiShortcuts, [('assistant', 'disabled')]);
+
+      // Reset back to default via recorder button.
+      await tester.tap(macRecord);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('恢复默认'));
+      await tester.pumpAndSettle();
+      expect(mac.desktopAiAssistantHotkey, 'Control+Alt+a');
+      expect(mac.savedAiShortcuts.last, ('assistant', 'Control+Alt+a'));
 
       // Linux defaults: Ctrl+Alt+A, Ctrl+Alt+Y, Ctrl+Alt+P.
       final linux = _SwitchKeyController(BridgePlatform.linux);

@@ -52,8 +52,12 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
 
   bool _initialized = false;
 
-  List<ShowcaseFeatureSpec> get _features =>
-      showcaseFeaturesFor(widget.controller.info.platform);
+  List<ShowcaseFeatureSpec> get _features => showcaseFeaturesFor(
+    widget.controller.info.platform,
+    aiAssistantHotkey: widget.controller.desktopAiAssistantHotkey,
+    aiLiveTranslateHotkey: widget.controller.desktopAiLiveTranslateHotkey,
+    aiLivePolishHotkey: widget.controller.desktopAiLivePolishHotkey,
+  );
 
   ShowcaseFeatureSpec get _activeFeature {
     final list = _features;

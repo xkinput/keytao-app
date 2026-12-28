@@ -5,8 +5,10 @@ import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../settings/switch_keys.dart';
 
 /// Inline macOS accessibility step state rendered directly inside step 3 of
 /// [AiSetupGuide].
@@ -300,48 +302,70 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
         ),
     ];
 
+    final assistantKey = c.isMobile
+        ? null
+        : aiShortcutCompactLabel(
+            c.desktopAiAssistantHotkey,
+            isMacOs: c.info.platform == BridgePlatform.macOs,
+          );
+    WidgetSpan keyBadge(String label) => WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: SizedBox(
+        height: MediaQuery.textScalerOf(context).scale(16.5),
+        child: DecoratedBox(
+          decoration: AppDecoration(
+            color: palette.control,
+            radius: AppRadius.xs,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.s4),
+            child: OverflowBox(
+              minHeight: 0,
+              maxHeight: double.infinity,
+              fit: OverflowBoxFit.deferToChild,
+              child: Text(label, style: AppType.body),
+            ),
+          ),
+        ),
+      ),
+    );
+
     final tryStep = _Step(
       stepNo,
       title: '体验 AI 润色与翻译',
       descriptionWidget: _hasAccessibility
+          ? assistantKey != null
+                ? Text.rich(
+                    TextSpan(
+                      text: '在下方或任意编辑器选中文字，按 ',
+                      children: [
+                        keyBadge(assistantKey),
+                        const TextSpan(text: ' 呼出 AI 润色与翻译。'),
+                      ],
+                    ),
+                    style: muted,
+                  )
+                : Text(
+                    '在下方或任意编辑器选中文字，在菜单栏输入法菜单选择「AI 润色与翻译」。',
+                    style: muted,
+                  )
+          : c.isMobile
+          ? Text(
+              '在下方或任意应用切换到 KeyTao 键盘，点击工具栏的 AI 按钮体验润色、翻译、边输边译与边输边润色。',
+              style: muted,
+            )
+          : assistantKey != null
           ? Text.rich(
               TextSpan(
-                text: '在下方或任意编辑器选中文字，按 ',
+                text: '在下方输入一句话，按 ',
                 children: [
-                  WidgetSpan(
-                    alignment: PlaceholderAlignment.middle,
-                    child: SizedBox(
-                      height: MediaQuery.textScalerOf(context).scale(16.5),
-                      child: DecoratedBox(
-                        decoration: AppDecoration(
-                          color: palette.control,
-                          radius: AppRadius.xs,
-                        ),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: AppSpace.s4,
-                          ),
-                          child: OverflowBox(
-                            minHeight: 0,
-                            maxHeight: double.infinity,
-                            fit: OverflowBoxFit.deferToChild,
-                            child: Text('⌃⌥A', style: AppType.body),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const TextSpan(text: ' 呼出 AI 润色与翻译。'),
+                  keyBadge(assistantKey),
+                  const TextSpan(text: ' 或右键状态栏输入法图标，选择「AI 润色与翻译」。'),
                 ],
               ),
               style: muted,
             )
-          : Text(
-              c.isMobile
-                  ? '在下方或任意应用切换到 KeyTao 键盘，点击工具栏的 AI 按钮体验润色、翻译、边输边译与边输边润色。'
-                  : '在下方输入一句话，右键状态栏输入法图标，选择「AI 润色与翻译」。',
-              style: muted,
-            ),
+          : Text('在下方输入一句话，右键状态栏输入法图标，选择「AI 润色与翻译」。', style: muted),
       below: AppTextField(
         label: '练习输入',
         hideLabel: true,

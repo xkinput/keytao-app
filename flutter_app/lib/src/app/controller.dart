@@ -3035,14 +3035,12 @@ class AppController extends ChangeNotifier {
           desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
         }
       } catch (_) {}
-      if (isWindows || isLinux) {
-        try {
-          final aiShortcuts = await core.getDesktopAiShortcuts();
-          if (!_disposed && request == _schemaSwitchesRequest) {
-            _applyDesktopAiShortcuts(aiShortcuts);
-          }
-        } catch (_) {}
-      }
+      try {
+        final aiShortcuts = await core.getDesktopAiShortcuts();
+        if (!_disposed && request == _schemaSwitchesRequest) {
+          _applyDesktopAiShortcuts(aiShortcuts);
+        }
+      } catch (_) {}
     }
   }
 
@@ -3209,10 +3207,9 @@ class AppController extends ChangeNotifier {
           desktopSwitcherHotkey = switcherHotkey.key;
           desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
         }),
-        if (isWindows || isLinux)
-          read(() async {
-            _applyDesktopAiShortcuts(await core.getDesktopAiShortcuts());
-          }),
+        read(() async {
+          _applyDesktopAiShortcuts(await core.getDesktopAiShortcuts());
+        }),
       ],
     ]);
     if (!isAndroid || storageReady) {
