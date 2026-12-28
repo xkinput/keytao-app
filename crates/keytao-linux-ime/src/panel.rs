@@ -4154,4 +4154,148 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn panel_pictures() {
+        let Ok(out_dir) = std::env::var("KEYTAO_PANEL_SHOTS") else {
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out_dir.trim());
+        if out_dir.as_os_str().is_empty() {
+            return;
+        }
+        std::fs::create_dir_all(&out_dir).expect("create KEYTAO_PANEL_SHOTS directory");
+
+        let source = load_font().expect("CJK font required for panel_pictures");
+        let scale = 2.0_f32;
+        let mut renderer = PanelRenderer::with_scale(source, scale).expect("build PanelRenderer");
+
+        let cand = |text: &str| Candidate {
+            text: text.into(),
+            ..Candidate::default()
+        };
+        let mut composing_ai = ImeState::empty();
+        composing_ai.preedit = "nihk".into();
+        composing_ai.cursor = 4;
+        composing_ai.cloud_start = Some(4);
+        composing_ai.is_last_page = false;
+        composing_ai.candidates = vec![
+            cand("你好"),
+            cand("您好"),
+            cand("你"),
+            cand("尼"),
+            cand("你好世界"),
+            cand("你好朋友"),
+        ];
+
+        let mut composing_ai_focused = composing_ai.clone();
+        composing_ai_focused.cloud_focused = true;
+        composing_ai_focused.highlighted_candidate_index = 4;
+
+        let mut composing_loading = ImeState::empty();
+        composing_loading.preedit = "nihk".into();
+        composing_loading.cursor = 4;
+        composing_loading.prediction_loading = true;
+        composing_loading.is_last_page = false;
+        composing_loading.candidates = vec![cand("你好"), cand("您好"), cand("你"), cand("尼")];
+
+        let mut loading_alone = ImeState::empty();
+        loading_alone.prediction_loading = true;
+
+        let mut suggestions = ImeState::empty();
+        suggestions.prediction = true;
+        suggestions.candidates = vec![cand("你好世界"), cand("你好朋友"), cand("最近怎么样")];
+
+        let mut correction_diff = ImeState::empty();
+        correction_diff.prediction = true;
+        correction_diff.candidates = vec![Candidate {
+            text: "我们明天去吃饭".into(),
+            replace: Some("我门明天去吃反".into()),
+            ..Candidate::default()
+        }];
+
+        let mut correction_word = ImeState::empty();
+        correction_word.prediction = true;
+        correction_word.candidates = vec![Candidate {
+            text: "Document".into(),
+            replace: Some("Documetn".into()),
+            ..Candidate::default()
+        }];
+
+        let mut correction_tail = ImeState::empty();
+        correction_tail.prediction = true;
+        correction_tail.candidates = vec![Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            replace_tail: Some("格试调整".into()),
+            ..Candidate::default()
+        }];
+
+        let mut ai_wrap = ImeState::empty();
+        ai_wrap.preedit = "nihk".into();
+        ai_wrap.cursor = 4;
+        ai_wrap.cloud_start = Some(2);
+        ai_wrap.candidates = vec![
+            cand("你好"),
+            cand("您好"),
+            cand("你好世界欢迎使用"),
+            cand("你好朋友很高兴认识你"),
+            cand("今天天气真不错啊"),
+            cand("我们一起去吃晚饭吧"),
+            cand("这个方案看起来很合理"),
+        ];
+
+        let mut plain = ImeState::empty();
+        plain.preedit = "nihk".into();
+        plain.cursor = 4;
+        plain.is_last_page = false;
+        plain.candidates = vec![cand("你好"), cand("您好"), cand("你"), cand("尼")];
+
+        let scenes: [(&str, ImeState); 10] = [
+            ("composing-ai", composing_ai),
+            ("composing-ai-focused", composing_ai_focused),
+            ("composing-loading", composing_loading),
+            ("loading-alone", loading_alone),
+            ("suggestions", suggestions),
+            ("correction-diff", correction_diff),
+            ("correction-word", correction_word),
+            ("correction-tail", correction_tail),
+            ("ai-wrap", ai_wrap),
+            ("plain", plain),
+        ];
+
+        for (scheme, scheme_name) in [
+            (keytao_theme::EffectiveColorScheme::Light, "light"),
+            (keytao_theme::EffectiveColorScheme::Dark, "dark"),
+        ] {
+            let mut base_theme =
+                keytao_theme::resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            base_theme.ui.embedded_composition = false;
+            for (orientation, orient_name) in [
+                (PanelOrientation::Horizontal, "horizontal"),
+                (PanelOrientation::Vertical, "vertical"),
+            ] {
+                let mut theme = base_theme.clone();
+                theme.panel.orientation = orientation;
+                for (scene_name, state) in &scenes {
+                    let (mut pixels, width, height, _) =
+                        renderer.render_themed(state, 1920.0 * scale, &theme, true);
+                    assert!(
+                        width > 0 && height > 0 && !pixels.is_empty(),
+                        "empty render for {scene_name}-{orient_name}-{scheme_name}"
+                    );
+                    for px in pixels.chunks_exact_mut(4) {
+                        px.swap(0, 2); // BGRA -> RGBA for tiny-skia Pixmap
+                    }
+                    let pixmap = Pixmap::from_vec(
+                        pixels,
+                        IntSize::from_wh(width, height).expect("valid pixmap size"),
+                    )
+                    .expect("wrap rendered buffer");
+                    let path = out_dir.join(format!("{scene_name}-{orient_name}-{scheme_name}.png"));
+                    pixmap.save_png(&path).expect("save panel picture PNG");
+                }
+            }
+        }
+    }
 }
