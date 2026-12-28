@@ -144,18 +144,20 @@ void main() {
     });
     Map<String, dynamic> editCmd(String verb) => {'type': 'edit', 'value': verb};
 
-    // Case 1: Pre-existing file edit sign must NOT become auto-owned when swipeUp is set and cleared.
+    // Case 1: Pre-existing file edit sign owned by longPress: selectAll stays intact when swipeUp changes.
     draft.setSwipe('swipeUp', editCmd('selectAll'));
     expect(draft.key!['hint'], '\u2611');
     draft.setSwipe('swipeUp', null);
     expect(draft.key!['hint'], '\u2611');
-    // Even if swipeUp updates the file edit sign to another edit sign, clearing swipeUp keeps it.
     draft.setSwipe('swipeUp', editCmd('copy'));
-    expect(draft.key!['hint'], '\u2750');
+    expect(draft.key!['hint'], '\u2611');
     draft.setSwipe('swipeUp', null);
+    expect(draft.key!['hint'], '\u2611');
+    // Changing longPress itself away from selectAll allows updating the file edit sign.
+    draft.setValue('longPress', editCmd('copy'));
     expect(draft.key!['hint'], '\u2750');
 
-    // Case 2: Manual setKey('hint', ...) transfers ownership to the user even if typed back to an edit sign.
+    // Case 2: Manual setKey('hint', ...) transfers ownership to the user and blocks automatic overwrites.
     draft.select(0, 1);
     draft.setSwipe('swipeUp', editCmd('copy'));
     expect(draft.key!['hint'], '\u2750');
@@ -163,10 +165,28 @@ void main() {
     draft.setKey('hint', '\u2750');
     draft.setSwipe('swipeUp', null);
     expect(draft.key!['hint'], '\u2750');
+    draft.setSwipe('swipeUp', editCmd('cut'));
+    expect(draft.key!['hint'], '\u2750');
+    draft.setValue('longPress', editCmd('paste'));
+    expect(draft.key!['hint'], '\u2750');
+    // Switching keys and returning still protects the user-typed hint.
+    draft.select(0, 0);
+    draft.select(0, 1);
+    draft.setSwipe('swipeUp', editCmd('selectAll'));
+    expect(draft.key!['hint'], '\u2750');
+    // User-typed bottomHint is also protected.
+    draft.setKey('bottomHint', '\u25A3');
+    draft.setSwipe('swipeDown', editCmd('cut'));
+    expect(draft.key!['bottomHint'], '\u25A3');
 
-    // Case 3: Pure auto-filled sign IS undone cleanly when cleared on the same key.
+    // Case 3: Pure auto-filled sign IS undone cleanly when cleared on the same key,
+    // and setting longPress does not overwrite a sign still owned by swipeUp.
     draft.select(0, 2);
     draft.setSwipe('swipeUp', editCmd('cut'));
+    expect(draft.key!['hint'], '\u2702');
+    draft.setValue('longPress', editCmd('copy'));
+    expect(draft.key!['hint'], '\u2702');
+    draft.setValue('longPress', null);
     expect(draft.key!['hint'], '\u2702');
     draft.setSwipe('swipeUp', null);
     expect(draft.key!.containsKey('hint'), isFalse);

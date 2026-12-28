@@ -46,6 +46,11 @@ class KeyboardDraft {
   // Hints the editor filled from a swipe, by field, for the key it filled.
   final Map<String, String> _autoHints = {};
   Object? _autoHintOwner;
+  // Hint fields explicitly typed by the user in this session.
+  final Set<Object> _userHints = {};
+
+  Object _userHintSlot(String field) =>
+      (id, _layer, _ownEnglishLayer ? english : false, _selected, field);
 
   // ---------------------------------------------------------------- reading
 
@@ -348,6 +353,12 @@ class KeyboardDraft {
   void setKey(String field, Object? value) => editKey((key) {
     if (field == 'hint' || field == 'bottomHint') {
       _autoHints.remove(field);
+      final slot = _userHintSlot(field);
+      if (value == null || value == '') {
+        _userHints.remove(slot);
+      } else {
+        _userHints.add(slot);
+      }
     }
     if (value == null || value == '') {
       key.remove(field);
@@ -382,30 +393,77 @@ class KeyboardDraft {
         _autoHints.clear();
         _autoHintOwner = owner;
       }
-      final current = (key['hint'] as String?) ?? '';
-      if (value is Map) {
-        final sign = _editSignForCommand(value);
-        if (sign != null) {
-          if (current.isEmpty || current == _autoHints['hint']) {
-            key['hint'] = sign;
-            _autoHints['hint'] = sign;
-          } else if (editIconGlyphFor(current) != null) {
-            key['hint'] = sign;
-            _autoHints.remove('hint');
-          }
-        }
-      } else if (isEmpty &&
-          current.isNotEmpty &&
-          current == _autoHints['hint']) {
-        key.remove('hint');
-        _autoHints.remove('hint');
-      }
+      _syncEditHint(
+        key,
+        editedField: target,
+        hintField: 'hint',
+        sign: value is Map ? _editSignForCommand(value) : null,
+        cleared: isEmpty,
+      );
     }
   });
 
   static String? _editSignForCommand(Map? command) {
     if (command == null || command['type'] != 'edit') return null;
     return editActionHintSigns[command['value']];
+  }
+
+  static bool _otherCommandHasEditSign(
+    Map<String, dynamic> key,
+    String editedField,
+    String glyph,
+  ) {
+    for (final field in const [
+      'action',
+      'asciiAction',
+      'longPress',
+      'asciiLongPress',
+      'swipeUp',
+      'swipeDown',
+      'swipeLeft',
+      'swipeRight',
+    ]) {
+      if (field == editedField) continue;
+      if (_editSignForCommand(key[field] as Map?) == glyph) return true;
+    }
+    return false;
+  }
+
+  void _syncEditHint(
+    Map<String, dynamic> key, {
+    required String editedField,
+    required String hintField,
+    required String? sign,
+    required bool cleared,
+  }) {
+    final current = (key[hintField] as String?) ?? '';
+    final currentGlyph = editIconGlyphFor(current);
+    final ownedByOther =
+        currentGlyph != null &&
+        _otherCommandHasEditSign(key, editedField, currentGlyph);
+    if (sign != null) {
+      if (current.isEmpty) {
+        key[hintField] = sign;
+        _autoHints[hintField] = sign;
+      } else if (_userHints.contains(_userHintSlot(hintField)) ||
+          ownedByOther) {
+        return;
+      } else if (current == _autoHints[hintField]) {
+        key[hintField] = sign;
+        _autoHints[hintField] = sign;
+      } else if (currentGlyph != null) {
+        key[hintField] = sign;
+        _autoHints.remove(hintField);
+      }
+      return;
+    }
+    if (cleared &&
+        current.isNotEmpty &&
+        current == _autoHints[hintField] &&
+        !ownedByOther) {
+      key.remove(hintField);
+      _autoHints.remove(hintField);
+    }
   }
 
   /// Sets a swipe and keeps the matching hint filled with its text.
@@ -427,21 +485,27 @@ class KeyboardDraft {
         _ => null,
       };
       if (hintField == null) return;
-      final current = (key[hintField] as String?) ?? '';
       final editSign = _editSignForCommand(command);
       if (editSign != null) {
-        if (current.isEmpty || current == _autoHints[hintField]) {
-          key[hintField] = editSign;
-          _autoHints[hintField] = editSign;
-        } else if (editIconGlyphFor(current) != null) {
-          // A pre-existing or user-typed edit sign stays owned by the user.
-          key[hintField] = editSign;
-          _autoHints.remove(hintField);
-        }
+        _syncEditHint(
+          key,
+          editedField: field,
+          hintField: hintField,
+          sign: editSign,
+          cleared: false,
+        );
         return;
       }
-      // Never touch a hint the user typed or the file brought.
-      if (current.isNotEmpty && current != _autoHints[hintField]) return;
+      final current = (key[hintField] as String?) ?? '';
+      final currentGlyph = editIconGlyphFor(current);
+      // Never touch a hint the user typed, the file brought, or another command owns.
+      if (current.isNotEmpty &&
+          (current != _autoHints[hintField] ||
+              _userHints.contains(_userHintSlot(hintField)) ||
+              (currentGlyph != null &&
+                  _otherCommandHasEditSign(key, field, currentGlyph)))) {
+        return;
+      }
       // The text-producing commands, as the effect test treats them.
       final text =
           const {'input', 'directInput', 'rimeInput'}.contains(command?['type'])
@@ -513,6 +577,7 @@ class KeyboardDraft {
   void replaceLayout(Map<String, dynamic> next) => _edit(() {
     layout = _copy(next);
     _autoHints.clear();
+    _userHints.clear();
     openLayer('letters');
   });
 
@@ -585,6 +650,7 @@ class KeyboardDraft {
       final footerRow = tabbedFooterRowIndex(_layer, rows);
       if (footerRow != null && at.$1 == footerRow) return;
       change(rows, at.$1, at.$2);
+      _userHints.clear();
       _write(_layer, rows);
     });
   }
