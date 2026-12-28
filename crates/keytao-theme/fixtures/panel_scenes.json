@@ -1,0 +1,327 @@
+[
+  {
+    "name": "composing-ai",
+    "state": {
+      "preedit": "nihk",
+      "commit_preview": "你好",
+      "cursor": 4,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        { "text": "你好", "comment": null },
+        { "text": "您好", "comment": null },
+        { "text": "你", "comment": null },
+        { "text": "尼", "comment": null },
+        { "text": "你好世界", "comment": null },
+        { "text": "你好朋友", "comment": null }
+      ],
+      "prediction": false,
+      "prediction_loading": false,
+      "cloud_start": 4,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": false,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "composing-ai-focused",
+    "state": {
+      "preedit": "nihk",
+      "commit_preview": "你好",
+      "cursor": 4,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        { "text": "你好", "comment": null },
+        { "text": "您好", "comment": null },
+        { "text": "你", "comment": null },
+        { "text": "尼", "comment": null },
+        { "text": "你好世界", "comment": null },
+        { "text": "你好朋友", "comment": null }
+      ],
+      "prediction": false,
+      "prediction_loading": false,
+      "cloud_start": 4,
+      "cloud_focused": true,
+      "highlighted_candidate_index": 4,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": false,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "composing-loading",
+    "state": {
+      "preedit": "nihk",
+      "commit_preview": "你好",
+      "cursor": 4,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        { "text": "你好", "comment": null },
+        { "text": "您好", "comment": null },
+        { "text": "你", "comment": null },
+        { "text": "尼", "comment": null }
+      ],
+      "prediction": false,
+      "prediction_loading": true,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": false,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "loading-alone",
+    "state": {
+      "preedit": "",
+      "commit_preview": "",
+      "cursor": 0,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [],
+      "prediction": true,
+      "prediction_loading": true,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": true,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "suggestions",
+    "state": {
+      "preedit": "",
+      "commit_preview": "",
+      "cursor": 0,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        { "text": "明天见", "comment": null },
+        { "text": "早上好", "comment": null },
+        { "text": "辛苦了", "comment": null },
+        { "text": "好的没问题", "comment": null }
+      ],
+      "prediction": true,
+      "prediction_loading": false,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": true,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "correction-diff",
+    "state": {
+      "preedit": "",
+      "commit_preview": "",
+      "cursor": 0,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        {
+          "text": "我们明天去吃饭",
+          "comment": null,
+          "replace": "我门明天去吃反",
+          "delete_chars": 7,
+          "replace_tail": "我门明天去吃反"
+        }
+      ],
+      "prediction": true,
+      "prediction_loading": false,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": true,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "correction-word",
+    "state": {
+      "preedit": "",
+      "commit_preview": "",
+      "cursor": 0,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        {
+          "text": "Document",
+          "comment": null,
+          "replace": "Documetn",
+          "delete_chars": 8,
+          "replace_tail": "Documetn"
+        }
+      ],
+      "prediction": true,
+      "prediction_loading": false,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": true,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "correction-tail",
+    "state": {
+      "preedit": "",
+      "commit_preview": "",
+      "cursor": 0,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        {
+          "text": "格式",
+          "comment": null,
+          "replace": "格试",
+          "delete_chars": 2,
+          "replace_tail": "格试文本"
+        }
+      ],
+      "prediction": true,
+      "prediction_loading": false,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": true,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "ai-wrapped",
+    "state": {
+      "preedit": "nihk",
+      "commit_preview": "你好",
+      "cursor": 4,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        { "text": "你好", "comment": null },
+        { "text": "您好", "comment": null },
+        { "text": "你", "comment": null },
+        { "text": "尼", "comment": null },
+        { "text": "你好世界欢迎来到键道", "comment": null },
+        { "text": "你好朋友今天过得怎么样", "comment": null },
+        { "text": "你好请问有什么可以帮您", "comment": null },
+        { "text": "你好很高兴再次见到你", "comment": null },
+        { "text": "你好这是一段较长的建议", "comment": null },
+        { "text": "你好期待与你的下一次交流", "comment": null }
+      ],
+      "prediction": false,
+      "prediction_loading": false,
+      "cloud_start": 4,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 0,
+      "is_last_page": false,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  },
+  {
+    "name": "no-ai",
+    "state": {
+      "preedit": "nihk",
+      "commit_preview": "你好",
+      "cursor": 4,
+      "sel_start": 0,
+      "sel_end": 0,
+      "candidates": [
+        { "text": "你好", "comment": null },
+        { "text": "您好", "comment": null },
+        { "text": "你", "comment": null },
+        { "text": "尼", "comment": null },
+        { "text": "拟", "comment": null }
+      ],
+      "prediction": false,
+      "prediction_loading": false,
+      "cloud_start": null,
+      "cloud_focused": false,
+      "highlighted_candidate_index": 0,
+      "page_size": 5,
+      "page": 1,
+      "is_last_page": false,
+      "committed": null,
+      "delete_before": 0,
+      "select_keys": "1234567890",
+      "ascii_mode": false,
+      "chord_composer": false,
+      "schema_id": "keytao",
+      "schema_name": "键道"
+    }
+  }
+]

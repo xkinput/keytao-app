@@ -8,6 +8,7 @@
 //! Mobile layout and geometry live in [`mobile_layout`], resolved separately
 //! from `keyboard.yaml`; v3 theme sources compile to backward-compatible v2.
 
+pub mod ai_card;
 mod default_look;
 pub mod editor;
 pub mod font_resolution;
