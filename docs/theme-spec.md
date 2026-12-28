@@ -181,8 +181,11 @@ Lk 列全部为 —，表中省略。
 | 文件 | 内容 | 写入方 | 是否分享 |
 |---|---|---|---|
 | `themes/<id>.yaml`（用户数据目录下新增） | 主题源：`version: 3`、`meta`、`common`、`pc`、`mobile`、`light`、`dark` | App 编辑器、导入 | 是 |
+| `themes/.theme-adjustments.json` | 每个主题 ID 的快捷调整记录（`accentColor`、`backgroundColor`、`cornerRadius`、`fontFamily`、`fontWeight`、`fontSize`、`orientation`；未选主题使用键 `default`） | 快捷控件、同步 | 仅当前主题记录随账号同步 |
 | `theme.yaml`（现有路径，`lib.rs:651-675`） | 编译产物：v2 扁平结构 + 可选 `mobile:` 块 + 顶层 `themeId`、`themeHash`；`ui:` 只保留 A.5 的本机设置 | 只由编译器写 | 否 |
 | `keyboard.yaml` | 布局与几何 | 现有 | 否（v1） |
+
+**快捷调整与绘制源**：实际绘制与编译的源始终由纯函数 `adjusted(source, record)` 从未改动主题源与 `themes/.theme-adjustments.json` 实时算出，与设置顺序无关；重置仅移除对应键，不复制主题也不写入主题源文件。写盘顺序为先写 `.theme-adjustments.json` 再原子写 `theme.yaml`，中途崩溃后启动自动修复。进入完整主题编辑器首次编辑、复制、导出或分享到市场时，当前调整会烘焙进源中，产物不再携带独立记录；删除或覆盖导入主题时一并清除其记录。
 
 **编译（应用主题）**：Rust 新增 `compile_theme(source, base_theme_yaml) -> theme.yaml`：
 1. 对 light、dark 各解析一次 v3 源，得到两份 `ResolvedImeTheme`。
@@ -247,8 +250,8 @@ dark:
 
 | 函数 | 现在写什么 | 改为 |
 |---|---|---|
-| `write_ime_ui_settings_to_path`（`lib.rs:46-92`） | `ui`、`panel.orientation`、`font.size` | `colorScheme` 等本机设置写 theme.yaml `ui:`；accent、圆角、方向、字号写当前源文件，然后重新编译 |
-| `write_theme_appearance_to_path`（`lib.rs:106`） | `ui` 外观项 | accent、圆角、背景写源文件，`colorScheme` 写 theme.yaml，然后重新编译 |
+| `write_ime_ui_settings_to_path`（`lib.rs:46-92`） | `ui`、`panel.orientation`、`font.size` | `colorScheme` 等本机设置写 theme.yaml `ui:`；accent、圆角、背景、方向、字号写入 `themes/.theme-adjustments.json`，再由 `adjusted(source, record)` 重新编译 |
+| `write_theme_appearance_to_path`（`lib.rs:106`） | `ui` 外观项 | accent、圆角、背景写入 `themes/.theme-adjustments.json`，`colorScheme` 写 theme.yaml，然后重新编译 |
 | IME 内的调用方：Android `KeytaoNativeBridge.writeThemeUi/writeThemeAppearance`（`flutter_app/android/app/src/main/kotlin/ink/rea/keytao_app/KeytaoNativeBridge.kt:48-60`），iOS `keytao_write_theme_ui/appearance`（`crates/keytao-ios-ime/Sources/KeyTaoIOSIME/KeyTaoIOSEngine.swift:719-727`） | 直接改 theme.yaml | 签名不变，行为随上面两个 Rust 函数改变；源文件目录与 theme.yaml 同目录，扩展可写 |
 
 **resolved JSON 冻结**：`resolved_theme_json`（`lib.rs:893`）的现有结构不变——`version`、`ui`（含 `colorScheme`、`effectiveColorScheme` 等，macOS 用 `try decode` 读取，`ImeTheme.swift:273-276`）、`panel.maxWidth` 和 `candidate.maxWidth`（macOS 非可选，`ImeTheme.swift:108,132`）、`font.family` 为字符串（`ImeTheme.swift:89`）。**只允许追加** `mobile` 子对象。
@@ -938,7 +941,7 @@ Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板�
 
 已显式选过 `keytao.macos`、`keytao.windows` 或 `keytao.gnome` 的用户直接保留该内置主题（不生成副本）。其他已退役内置主题（含 `keytao.default` 与改动过的 `keytao.standard`）会自动保留为同名用户副本并保持选中，日夜外观与个人设置不变。
 
-在主题上通过快捷控件改强调色、底色或圆角时，凡与原主题 `accentColor` 相同的强调表面/指示器会一并换色并确保文字对比度 ≥ 4.5:1，结果保存为自己的主题。
+在主题上通过快捷控件改强调色、底色、圆角、字体、字重、字号或横竖排时，改动记在 `themes/.theme-adjustments.json`（不改原主题文件也不生成副本），编译时从原主题源叠加计算：凡与原主题 `accentColor` 相同的强调表面/指示器一并换色，`selectedForeground` 与 `selectedBackground` 协同变化，确保明暗模式下文字对比度 ≥ 4.5:1。
 
 ### 主题库分类与展示规则
 
