@@ -635,6 +635,20 @@ do {
     let darkTop = ThemeColor(red: 32, green: 41, blue: 65, alpha: 255)
     let darkBottom = ThemeColor(red: 27, green: 33, blue: 54, alpha: 255)
 
+    // Color spaces must stay explicitly sRGB (reverting to calibrated/device RGB must fail).
+    expect(
+        darkTop.cgColor.colorSpace?.name == CGColorSpace.sRGB,
+        "cgColor must use CGColorSpace.sRGB, got \(String(describing: darkTop.cgColor.colorSpace?.name))"
+    )
+    expect(
+        darkBottom.cgColor.colorSpace?.name == CGColorSpace.sRGB,
+        "gradient stop cgColor must use CGColorSpace.sRGB, got \(String(describing: darkBottom.cgColor.colorSpace?.name))"
+    )
+    expect(
+        darkTop.nsColor.colorSpace == .sRGB,
+        "nsColor must use NSColorSpace.sRGB, got \(darkTop.nsColor.colorSpace)"
+    )
+
     // Solid panel fill via both cgColor and nsColor.
     let solidCg = renderBitmap(8, 8) { ctx in
         ctx.setFillColor(darkTop.cgColor)
