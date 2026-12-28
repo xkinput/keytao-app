@@ -147,30 +147,28 @@ impl Core {
         runtime: AppRuntime,
         download_cancel: tokio::sync::watch::Sender<u64>,
     ) -> Result<Arc<Core>, CoreError> {
-        let loaded = {
-            let _operation = AppOperation::start("app_state_load");
-            AppState::load(&env.data_dir)
-        };
+        let loaded = AppOperation::run("app_state_load", || AppState::load(&env.data_dir));
         let state = match loaded {
             Ok(state) => state,
             Err(CoreError::Parse(_)) => {
-                let _operation = AppOperation::start("app_state_quarantine");
-                let mut millis = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|error| CoreError::Other(error.to_string()))?
-                    .as_millis();
-                let mut quarantine = env
-                    .data_dir
-                    .join(format!("app-state.json.corrupt-{millis}"));
-                // Preserve earlier quarantines if recovery repeats in one millisecond.
-                while quarantine.try_exists()? {
-                    millis += 1;
-                    quarantine = env
+                AppOperation::run("app_state_quarantine", || -> Result<_, CoreError> {
+                    let mut millis = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|error| CoreError::Other(error.to_string()))?
+                        .as_millis();
+                    let mut quarantine = env
                         .data_dir
                         .join(format!("app-state.json.corrupt-{millis}"));
-                }
-                fs::rename(env.data_dir.join("app-state.json"), &quarantine)?;
-                AppState::default()
+                    // Preserve earlier quarantines if recovery repeats in one millisecond.
+                    while quarantine.try_exists()? {
+                        millis += 1;
+                        quarantine = env
+                            .data_dir
+                            .join(format!("app-state.json.corrupt-{millis}"));
+                    }
+                    fs::rename(env.data_dir.join("app-state.json"), &quarantine)?;
+                    Ok(AppState::default())
+                })?
             }
             Err(error) => return Err(error),
         };
@@ -187,25 +185,21 @@ impl Core {
             user_words: Mutex::new(user_words::UserWordsState::default()),
             package_word_support: Mutex::default(),
         });
-        {
-            let _operation = AppOperation::start("package_activation_recover");
-            package_activation::recover(&core)?;
+        AppOperation::run("package_activation_recover", || {
+            package_activation::recover(&core)
+        })?;
+        *core.lock_state() = AppOperation::run("app_state_reload", || {
+            AppState::load(&core.env.data_dir)
+        })?;
+        if let Err(error) = AppOperation::run("package_store_migrate", || {
+            package_store::PackageStore::new(&core).migrate()
+        }) {
+            tracing::warn!(%error, "Package store migration will retry at next startup");
         }
-        {
-            let _operation = AppOperation::start("app_state_reload");
-            *core.lock_state() = AppState::load(&core.env.data_dir)?;
-        }
-        {
-            let _operation = AppOperation::start("package_store_migrate");
-            if let Err(error) = package_store::PackageStore::new(&core).migrate() {
-                tracing::warn!(%error, "Package store migration will retry at next startup");
-            }
-        }
-        {
-            let _operation = AppOperation::start("snow_package_migrate");
-            if let Err(error) = addon_store::migrate_snow_package(&core) {
-                tracing::warn!(%error, "Snow package migration will retry at next startup");
-            }
+        if let Err(error) = AppOperation::run("snow_package_migrate", || {
+            addon_store::migrate_snow_package(&core)
+        }) {
+            tracing::warn!(%error, "Snow package migration will retry at next startup");
         }
         update::prune_app_update_cache(&core);
         download::prune_stale_download_scratch(&core);
@@ -254,21 +248,22 @@ impl Core {
         let Some(local_schema_dir) = local_schema_dir else {
             return Ok(());
         };
-        let _operation = AppOperation::start("initialize_onboarding");
-        let installed = self.env.platform != Platform::Android
-            && scheme::check_local_schema(self, Some(local_schema_dir))?.installed;
-        let mut state = self.lock_state();
-        if state.onboarding_initialized {
-            return Ok(());
-        }
-        let mut next = state.clone();
-        next.onboarding_completed |= state::should_complete_onboarding(true, installed);
-        next.onboarding_initialized = true;
-        // Persist even a fresh user's false value so later installs do not turn
-        // a subsequent startup into an old-user migration.
-        next.save(&self.env.data_dir)?;
-        *state = next;
-        Ok(())
+        AppOperation::run("initialize_onboarding", || {
+            let installed = self.env.platform != Platform::Android
+                && scheme::check_local_schema(self, Some(local_schema_dir))?.installed;
+            let mut state = self.lock_state();
+            if state.onboarding_initialized {
+                return Ok(());
+            }
+            let mut next = state.clone();
+            next.onboarding_completed |= state::should_complete_onboarding(true, installed);
+            next.onboarding_initialized = true;
+            // Persist even a fresh user's false value so later installs do not turn
+            // a subsequent startup into an old-user migration.
+            next.save(&self.env.data_dir)?;
+            *state = next;
+            Ok(())
+        })
     }
 
     pub fn onboarding(&self) -> state::OnboardingState {
@@ -369,3 +364,6 @@ mod scheme_tests;
 
 #[cfg(test)]
 mod install_tests;
+
+#[cfg(test)]
+mod package_files_tests;
