@@ -280,14 +280,41 @@ codesign --verify --deep --strict --verbose=2 "$MAIN_APP"
 codesign --verify --deep --strict --verbose=2 "$IME_APP"
 codesign --verify --strict --verbose=2 "$VOICE_HELPER"
 
-IME_ENTITLEMENTS="$(codesign -d --entitlements :- "$IME_APP" 2>/dev/null || true)"
-if ! grep -Fq '<key>com.apple.security.device.audio-input</key>' <<<"$IME_ENTITLEMENTS"; then
-    echo "ERROR: IME app is missing com.apple.security.device.audio-input entitlement" >&2
+HELPER_SIGN_INFO="$(codesign -dv "$VOICE_HELPER" 2>&1 || true)"
+if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*\bruntime\b' <<<"$HELPER_SIGN_INFO"; then
+    echo "ERROR: keytao-voice helper must be signed with hardened runtime (--options runtime)" >&2
     exit 1
 fi
+
+IME_ENTITLEMENTS="$(codesign -d --entitlements :- "$IME_APP" 2>/dev/null || true)"
+if ! python3 -c '
+import plistlib, sys
+raw = sys.stdin.buffer.read().strip()
+if not raw:
+    sys.exit(1)
+try:
+    ent = plistlib.loads(raw)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(ent, dict) and ent.get("com.apple.security.device.audio-input") is True else 1)
+' <<<"$IME_ENTITLEMENTS"; then
+    echo "ERROR: IME app must carry com.apple.security.device.audio-input = true entitlement" >&2
+    exit 1
+fi
+
 HELPER_ENTITLEMENTS="$(codesign -d --entitlements :- "$VOICE_HELPER" 2>/dev/null || true)"
-if grep -Eq 'com\.apple\.security\.(device\.audio-input|cs\.disable-library-validation)' <<<"$HELPER_ENTITLEMENTS"; then
-    echo "ERROR: keytao-voice helper must not carry IME entitlements" >&2
+if ! python3 -c '
+import plistlib, sys
+raw = sys.stdin.buffer.read().strip()
+if not raw:
+    sys.exit(0)
+try:
+    ent = plistlib.loads(raw)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(ent, dict) and len(ent) == 0 else 1)
+' <<<"$HELPER_ENTITLEMENTS"; then
+    echo "ERROR: keytao-voice helper must not carry any entitlements" >&2
     exit 1
 fi
 

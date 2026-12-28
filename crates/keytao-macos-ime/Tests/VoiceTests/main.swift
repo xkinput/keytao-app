@@ -1,4 +1,5 @@
 import AppKit
+import AudioToolbox
 import Carbon
 import CoreText
 import Darwin
@@ -20,6 +21,27 @@ func stubSetThemePaths(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?) {}
 
 @_cdecl("keytao_set_system_color_scheme")
 func stubSetSystemColorScheme(_: UnsafePointer<CChar>?) {}
+
+@_cdecl("keytao_voice_new")
+func stubVoiceNew(_: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? { nil }
+
+@_cdecl("keytao_voice_free")
+func stubVoiceFree(_: UnsafeMutableRawPointer?) {}
+
+@_cdecl("keytao_voice_toggle")
+func stubVoiceToggle(_: UnsafeMutableRawPointer?) {}
+
+@_cdecl("keytao_voice_push")
+func stubVoicePush(_: UnsafeMutableRawPointer?, _: UnsafePointer<Int16>?, _: UInt) {}
+
+@_cdecl("keytao_voice_cancel")
+func stubVoiceCancel(_: UnsafeMutableRawPointer?) {}
+
+@_cdecl("keytao_voice_view_json")
+func stubVoiceViewJSON(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? { nil }
+
+@_cdecl("keytao_voice_take_text")
+func stubVoiceTakeText(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? { nil }
 
 // MARK: - Helpers
 
@@ -296,15 +318,66 @@ func testSystemStateMachine() {
     check(sm.view(now: 60.2).0.phase == .noMicrophone)
     sm.dismissError()
     check(sm.view(now: 60.3).0.phase == .hidden)
+
+    // Server-backed recognizer (onDevice == false) ends like a pause at 55 s.
+    _ = sm.toggle(recognizerAvailable: true, onDevice: false, now: 100.0)
+    let id7 = sm.currentDictationID
+    _ = sm.onPartialResult(id: id7, text: "持续说话", isFinal: false, now: 154.0)
+    check(sm.view(now: 154.9).0.phase == .listening)
+    let (vLimit, limitActions) = sm.view(now: 155.0)
+    check(vLimit.phase == .converting)
+    check(limitActions == [.endAudio(id: id7)])
+    _ = sm.onPartialResult(id: id7, text: "持续说话到55秒", isFinal: true, now: 155.2)
+    check(sm.takeText() == "持续说话到55秒")
+
+    // On-device recognizer does NOT stop at 55 s while speech continues.
+    _ = sm.toggle(recognizerAvailable: true, onDevice: true, now: 200.0)
+    let id8 = sm.currentDictationID
+    _ = sm.onPartialResult(id: id8, text: "本地一直说", isFinal: false, now: 254.5)
+    check(sm.view(now: 255.5).0.phase == .listening)
+    _ = sm.cancel()
+
+    // Rule 9: mid-listening error with partial text delivers that text instead of Failed.
+    _ = sm.toggle(recognizerAvailable: true, onDevice: false, now: 300.0)
+    let id9 = sm.currentDictationID
+    _ = sm.onPartialResult(id: id9, text: "第58秒的话", isFinal: false, now: 310.0)
+    _ = sm.onRecognitionError(id: id9, isNoSpeechOrCancel: false, now: 311.0)
+    check(sm.view(now: 311.0).0.phase == .hidden)
+    check(sm.takeText() == "第58秒的话")
+
+    // Rule 9 + 10: recorder error delivers partial text, or shows error when empty.
+    _ = sm.toggle(recognizerAvailable: true, now: 400.0)
+    let id10 = sm.currentDictationID
+    _ = sm.onPartialResult(id: id10, text: "已有半句", isFinal: false, now: 401.0)
+    let recErrWithText = sm.onRecorderError(hasInputDevice: true, now: 401.5)
+    check(recErrWithText == [.cancelRecognition(id: id10)])
+    check(sm.view(now: 401.5).0.phase == .hidden)
+    check(sm.takeText() == "已有半句")
+
+    _ = sm.toggle(recognizerAvailable: true, now: 410.0)
+    let id11 = sm.currentDictationID
+    let recErrEmpty = sm.onRecorderError(hasInputDevice: true, now: 411.0)
+    check(recErrEmpty == [.cancelRecognition(id: id11)])
+    check(sm.view(now: 411.0).0.phase == .failed)
+    check(sm.takeText() == nil)
+    sm.dismissError()
+
+    // Rule 6: unconsumed completedText survives a quick new toggle().
+    _ = sm.toggle(recognizerAvailable: true, now: 500.0)
+    let id12 = sm.currentDictationID
+    _ = sm.onPartialResult(id: id12, text: "第一段话", isFinal: true, now: 501.0)
+    _ = sm.toggle(recognizerAvailable: true, now: 501.02)
+    check(sm.takeText() == "第一段话", "quick re-toggle must not wipe unconsumed completedText")
+    _ = sm.cancel()
 }
 
-// MARK: - 5. VoiceSessionPolicy (Esc, password, focus, composition, helper missing, commit retry)
+// MARK: - 5. VoiceSessionPolicy (Rules 1-5: pure value API, strong owner, 300 ms unknown, swallowed keys)
 
 func testSessionPolicy() {
     var policy = VoiceSessionPolicy()
     let clientA = NSObject()
     let clientB = NSObject()
-    let ownerA = VoiceSessionPolicy.Owner(clientID: ObjectIdentifier(clientA), hostPID: 100)
+    let ownerA = VoiceSessionPolicy.Owner(client: clientA, hostPID: 100)
 
     // Missing helper -> voice does not exist -> shortcut passes through!
     check(policy.handleKeyDown(
@@ -337,11 +410,16 @@ func testSessionPolicy() {
     check(policy.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)), "voice shortcut keyUp must be swallowed")
     check(!policy.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)), "subsequent unrelated keyUp not swallowed")
 
-    // Esc during Listening/Converting cancels and swallows both press and release.
+    // Rule 5: Esc cancel + resetSession() MUST keep Esc in swallowedKeyCodes for repeats & keyUp.
     check(policy.handleKeyDown(
         keyCode: UInt16(kVK_Escape), isRepeat: false, isVoiceShortcut: false,
         isEscape: true, isSecureInput: false, voiceAvailable: true, activePhase: .listening
     ) == .cancelVoice)
+    policy.resetSession()
+    check(policy.handleKeyDown(
+        keyCode: UInt16(kVK_Escape), isRepeat: true, isVoiceShortcut: false,
+        isEscape: true, isSecureInput: false, voiceAvailable: true, activePhase: .hidden
+    ) == .swallow, "held Esc repeat after cancel must be swallowed")
     check(policy.handleKeyUp(keyCode: UInt16(kVK_Escape)), "Esc keyUp after cancel must be swallowed")
 
     // Esc when hidden is untouched.
@@ -360,71 +438,60 @@ func testSessionPolicy() {
     ) == .passThrough)
     check(policy.localError == nil)
 
-    // Focus / client / PID change cancels session.
+    // Rule 3: focus / client / PID / secure input change cancels immediately; nil client waits 300 ms.
     policy.setOwner(ownerA)
-    check(!policy.shouldCancelForContextChange(
-        isActive: true, currentClientID: ObjectIdentifier(clientA), currentHostPID: 100, isSecureInput: false
-    ))
-    check(policy.shouldCancelForContextChange(
-        isActive: false, currentClientID: ObjectIdentifier(clientA), currentHostPID: 100, isSecureInput: false
-    ))
-    check(policy.shouldCancelForContextChange(
-        isActive: true, currentClientID: ObjectIdentifier(clientB), currentHostPID: 100, isSecureInput: false
-    ))
-    check(policy.shouldCancelForContextChange(
-        isActive: true, currentClientID: ObjectIdentifier(clientA), currentHostPID: 200, isSecureInput: false
-    ))
-    check(policy.shouldCancelForContextChange(
-        isActive: true, currentClientID: ObjectIdentifier(clientA), currentHostPID: 100, isSecureInput: true
-    ))
+    check(policy.evaluateContext(
+        now: 1.0, isActive: true, currentClient: clientA, currentHostPID: 100, isSecureInput: false
+    ) == .valid)
+    check(policy.evaluateContext(
+        now: 1.1, isActive: false, currentClient: clientA, currentHostPID: 100, isSecureInput: false
+    ) == .cancel)
+    check(policy.evaluateContext(
+        now: 1.2, isActive: true, currentClient: clientB, currentHostPID: 100, isSecureInput: false
+    ) == .cancel)
+    check(policy.evaluateContext(
+        now: 1.3, isActive: true, currentClient: clientA, currentHostPID: 200, isSecureInput: false
+    ) == .cancel)
+    check(policy.evaluateContext(
+        now: 1.4, isActive: true, currentClient: clientA, currentHostPID: 100, isSecureInput: true
+    ) == .cancel)
 
-    // Composition hides bar; finished text waits until composition closes.
+    // Temporarily unknown client waits up to 300 ms, then cancels.
+    check(policy.evaluateContext(
+        now: 2.0, isActive: true, currentClient: nil, currentHostPID: 100, isSecureInput: false
+    ) == .unknownFieldWait)
+    check(policy.evaluateContext(
+        now: 2.25, isActive: true, currentClient: nil, currentHostPID: 100, isSecureInput: false
+    ) == .unknownFieldWait)
+    check(policy.evaluateContext(
+        now: 2.30, isActive: true, currentClient: nil, currentHostPID: 100, isSecureInput: false
+    ) == .cancel)
+
+    // Composition hides bar; finished text uses two-step pure actions (Rule 1).
     check(!VoiceSessionPolicy.shouldShowBar(phase: .listening, hasComposition: true))
     check(VoiceSessionPolicy.shouldShowBar(phase: .listening, hasComposition: false))
 
     policy.enqueuePendingCommit(text: "语音文本", now: 100.0)
-    var committedComp = false
-    var inserted: [String] = []
-    _ = policy.processPendingCommit(
-        now: 105.0,
-        hasComposition: true,
-        commitComposition: { committedComp = true },
-        insertText: { inserted.append($0); return true }
-    )
-    check(!committedComp && inserted.isEmpty && policy.hasPendingCommit)
+    check(policy.nextPendingCommitAction(now: 105.0, hasComposition: true, canWriteField: true) == .none)
+    check(policy.nextPendingCommitAction(now: 106.0, hasComposition: false, canWriteField: true) == .writeText("语音文本"))
+    policy.recordWriteOutcome(written: true, now: 106.0)
+    check(!policy.hasPendingCommit)
 
-    // Composition closes at 106 s -> text written once immediately!
-    let written = policy.processPendingCommit(
-        now: 106.0,
-        hasComposition: false,
-        commitComposition: { committedComp = true },
-        insertText: { inserted.append($0); return true }
-    )
-    check(written == "语音文本" && inserted == ["语音文本"] && !policy.hasPendingCommit)
-
-    // Composition open > 10 s -> commits composition and writes text!
-    policy.enqueuePendingCommit(text: "超时写入", now: 200.0)
-    inserted.removeAll()
-    committedComp = false
-    _ = policy.processPendingCommit(
-        now: 210.0,
-        hasComposition: true,
-        commitComposition: { committedComp = true },
-        insertText: { inserted.append($0); return true }
-    )
-    check(committedComp && inserted == ["超时写入"] && !policy.hasPendingCommit)
-
-    // Host refuses text -> retries up to 10 s, then drops.
-    policy.enqueuePendingCommit(text: "重试文本", now: 300.0)
-    var attempts = 0
-    _ = policy.processPendingCommit(now: 302.0, hasComposition: false, commitComposition: {}, insertText: { _ in attempts += 1; return false })
-    check(attempts == 1 && policy.hasPendingCommit)
-    _ = policy.processPendingCommit(now: 305.0, hasComposition: false, commitComposition: {}, insertText: { _ in attempts += 1; return true })
-    check(attempts == 2 && !policy.hasPendingCommit)
-
-    policy.enqueuePendingCommit(text: "放弃文本", now: 400.0)
-    _ = policy.processPendingCommit(now: 410.0, hasComposition: false, commitComposition: {}, insertText: { _ in false })
-    check(!policy.hasPendingCommit, "refused text must be dropped after 10 s")
+    // Rule 1a + 1b: composition open 10 s -> commits composition alone; 10 s refusal retry starts at FIRST write try!
+    policy.enqueuePendingCommit(text: "超时后重试", now: 200.0)
+    check(policy.nextPendingCommitAction(now: 209.9, hasComposition: true, canWriteField: true) == .none)
+    check(policy.nextPendingCommitAction(now: 210.0, hasComposition: true, canWriteField: true) == .commitComposition)
+    check(policy.hasPendingCommit, "step (a) must not clear voice text")
+    // Composition closed at 210.1 -> first write attempt starts 10 s refusal clock at 210.1!
+    check(policy.nextPendingCommitAction(now: 210.1, hasComposition: false, canWriteField: true) == .writeText("超时后重试"))
+    policy.recordWriteOutcome(written: false, now: 210.1)
+    check(policy.hasPendingCommit, "first refusal after 10 s composition wait must NOT drop immediately")
+    check(policy.nextPendingCommitAction(now: 219.9, hasComposition: false, canWriteField: true) == .writeText("超时后重试"))
+    policy.recordWriteOutcome(written: false, now: 219.9)
+    check(policy.hasPendingCommit)
+    check(policy.nextPendingCommitAction(now: 220.1, hasComposition: false, canWriteField: true) == .writeText("超时后重试"))
+    policy.recordWriteOutcome(written: false, now: 220.1)
+    check(!policy.hasPendingCommit, "refused voice text must be dropped 10 s after FIRST write try")
 }
 
 // MARK: - 6. Layout, placement, contrast, ink centering, and real rendering
@@ -723,6 +790,983 @@ func renderContactSheet(panel: VoiceBarPanel, outputDir: String, states: [VoiceV
     print("Wrote contact sheet: \(outFile.path) (\(pixelW)x\(pixelH))")
 }
 
+// MARK: - 7. VoiceAudioRecorder (AudioQueue) tests with FakeAudioQueueDriver
+
+final class FakeAudioQueueSession: AudioQueueSessionHandle {
+    var startStatus: OSStatus = noErr
+    var startCalls = 0
+    var disposeCalls = 0
+    var onDispose: (() -> Void)?
+
+    let onBuffer: (UnsafeBufferPointer<Int16>) -> Void
+    let onEnqueueError: (OSStatus) -> Void
+    let onQueueStopped: () -> Void
+    let onDefaultDeviceChanged: () -> Void
+
+    init(
+        startStatus: OSStatus = noErr,
+        onBuffer: @escaping (UnsafeBufferPointer<Int16>) -> Void,
+        onEnqueueError: @escaping (OSStatus) -> Void,
+        onQueueStopped: @escaping () -> Void,
+        onDefaultDeviceChanged: @escaping () -> Void
+    ) {
+        self.startStatus = startStatus
+        self.onBuffer = onBuffer
+        self.onEnqueueError = onEnqueueError
+        self.onQueueStopped = onQueueStopped
+        self.onDefaultDeviceChanged = onDefaultDeviceChanged
+    }
+
+    func start() -> OSStatus {
+        startCalls += 1
+        return startStatus
+    }
+
+    func stopAndDispose() {
+        disposeCalls += 1
+        onDispose?()
+    }
+
+    func emit(_ samples: [Int16]) {
+        samples.withUnsafeBufferPointer { onBuffer($0) }
+    }
+}
+
+final class FakeAudioQueueDriver: AudioQueueDriver {
+    var hasDevice = true
+    var createStatus: OSStatus = noErr
+    var nextStartStatus: OSStatus = noErr
+    var createdSessions: [FakeAudioQueueSession] = []
+    var lastFormat: AudioStreamBasicDescription?
+    var lastBufferByteSize: UInt32 = 0
+    var lastBufferCount: Int = 0
+
+    func hasDefaultInputDevice() -> Bool { hasDevice }
+
+    func createInputQueue(
+        format: AudioStreamBasicDescription,
+        bufferByteSize: UInt32,
+        bufferCount: Int,
+        onBuffer: @escaping (UnsafeBufferPointer<Int16>) -> Void,
+        onEnqueueError: @escaping (OSStatus) -> Void,
+        onQueueStopped: @escaping () -> Void,
+        onDefaultDeviceChanged: @escaping () -> Void
+    ) -> (handle: AudioQueueSessionHandle?, status: OSStatus) {
+        lastFormat = format
+        lastBufferByteSize = bufferByteSize
+        lastBufferCount = bufferCount
+        guard createStatus == noErr else {
+            return (nil, createStatus)
+        }
+        let session = FakeAudioQueueSession(
+            startStatus: nextStartStatus,
+            onBuffer: onBuffer,
+            onEnqueueError: onEnqueueError,
+            onQueueStopped: onQueueStopped,
+            onDefaultDeviceChanged: onDefaultDeviceChanged
+        )
+        createdSessions.append(session)
+        return (session, noErr)
+    }
+}
+
+func testVoiceAudioRecorder() {
+    var now: TimeInterval = 100.0
+    let driver = FakeAudioQueueDriver()
+    let audioQueue = DispatchQueue(label: "test.voice.audio.recorder")
+    let recorder = VoiceAudioRecorder(
+        driver: driver,
+        clock: { now },
+        dispatchCallback: { $0() },
+        queue: audioQueue
+    )
+
+    // 1. Non-zero AudioQueueNewInput status -> .failed when device exists, .noMicrophone when absent.
+    driver.createStatus = -50
+    var startResult: VoiceAudioRecorder.StartResult?
+    recorder.start(token: 1, now: now, onAudio: { _, _, _ in }, onEnded: { _, _ in }) { _, res in
+        startResult = res
+    }
+    audioQueue.sync {}
+    check(startResult == .failed, "non-zero create status must report .failed")
+
+    driver.hasDevice = false
+    startResult = nil
+    recorder.start(token: 2, now: now, onAudio: { _, _, _ in }, onEnded: { _, _ in }) { _, res in
+        startResult = res
+    }
+    audioQueue.sync {}
+    check(startResult == .noMicrophone, "missing default input device must report .noMicrophone")
+
+    // 2. Non-zero AudioQueueStart status disposes session cleanly and reports .failed.
+    driver.hasDevice = true
+    driver.createStatus = noErr
+    driver.nextStartStatus = -66681
+    startResult = nil
+    recorder.start(token: 3, now: now, onAudio: { _, _, _ in }, onEnded: { _, _ in }) { _, res in
+        startResult = res
+    }
+    audioQueue.sync {}
+    check(startResult == .failed, "non-zero AudioQueueStart status must report .failed")
+    check(driver.createdSessions.last?.disposeCalls == 1, "failed start must dispose AudioQueue")
+
+    // 3. Normal 50 ms 16 kHz mono 16-bit buffer delivery, then enqueue error -> ends recording.
+    driver.nextStartStatus = noErr
+    var receivedSamples: [Int16] = []
+    var receivedToken: UInt64 = 0
+    var endedEvents: [(UInt64, VoiceRecorderEndReason)] = []
+    recorder.start(
+        token: 4,
+        now: now,
+        onAudio: { tok, buf, _ in
+            receivedToken = tok
+            receivedSamples.append(contentsOf: buf)
+        },
+        onEnded: { tok, reason in
+            endedEvents.append((tok, reason))
+        },
+        completion: { _, res in
+            startResult = res
+        }
+    )
+    audioQueue.sync {}
+    check(startResult == .started)
+    check(driver.lastFormat?.mSampleRate == 16_000)
+    check(driver.lastFormat?.mChannelsPerFrame == 1)
+    check(driver.lastFormat?.mBitsPerChannel == 16)
+    check(driver.lastBufferByteSize == 1600, "50 ms @ 16 kHz 16-bit mono = 1600 bytes")
+    check(driver.lastBufferCount == 4)
+
+    let session4 = driver.createdSessions.last!
+    session4.emit([100, -200, 300])
+    check(receivedToken == 4 && receivedSamples == [100, -200, 300])
+    session4.onEnqueueError(-66632)
+    audioQueue.sync {}
+    check(session4.disposeCalls == 1, "enqueue error must dispose queue")
+    check(endedEvents.count == 1 && endedEvents[0].0 == 4 && endedEvents[0].1 == .error(hasInputDevice: true))
+
+    // 4. Stopped queue (kAudioQueueProperty_IsRunning == 0) ends recording with error.
+    endedEvents.removeAll()
+    recorder.start(token: 5, now: now, onAudio: { _, _, _ in }, onEnded: { tok, reason in
+        endedEvents.append((tok, reason))
+    }, completion: { _, _ in })
+    audioQueue.sync {}
+    let session5 = driver.createdSessions.last!
+    session5.onQueueStopped()
+    audioQueue.sync {}
+    check(session5.disposeCalls == 1)
+    check(endedEvents.count == 1 && endedEvents[0].0 == 5 && endedEvents[0].1 == .error(hasInputDevice: true))
+
+    // 5. No buffer for 1 s ends recording with noDataTimeout (Rule 10).
+    endedEvents.removeAll()
+    now = 200.0
+    recorder.start(token: 6, now: now, onAudio: { _, _, _ in }, onEnded: { tok, reason in
+        endedEvents.append((tok, reason))
+    }, completion: { _, _ in })
+    audioQueue.sync {}
+    let session6 = driver.createdSessions.last!
+    now = 200.9
+    recorder.tick(now: now)
+    audioQueue.sync {}
+    check(endedEvents.isEmpty, "must not time out before 1.0 s")
+    now = 201.0
+    recorder.tick(now: now)
+    audioQueue.sync {}
+    check(session6.disposeCalls == 1)
+    check(endedEvents.count == 1 && endedEvents[0].0 == 6 && endedEvents[0].1 == .noDataTimeout(hasInputDevice: true))
+
+    // 6. Default device change ends recording as deviceChanged with NO restart.
+    endedEvents.removeAll()
+    let sessionsBefore = driver.createdSessions.count
+    recorder.start(token: 7, now: now, onAudio: { _, _, _ in }, onEnded: { tok, reason in
+        endedEvents.append((tok, reason))
+    }, completion: { _, _ in })
+    audioQueue.sync {}
+    check(driver.createdSessions.count == sessionsBefore + 1)
+    let session7 = driver.createdSessions.last!
+    session7.onDefaultDeviceChanged()
+    audioQueue.sync {}
+    check(session7.disposeCalls == 1)
+    check(driver.createdSessions.count == sessionsBefore + 1, "device change must NOT restart queue")
+    check(endedEvents.count == 1 && endedEvents[0].0 == 7 && endedEvents[0].1 == .deviceChanged(hasInputDevice: true))
+
+    // 7. Stop is synchronous for "no more samples arrive" AND retains recorder strongly until disposed on audio queue!
+    let dropDriver = FakeAudioQueueDriver()
+    let dropQueueKey = DispatchSpecificKey<UInt8>()
+    let dropQueue = DispatchQueue(label: "test.voice.audio.drop")
+    dropQueue.setSpecific(key: dropQueueKey, value: 1)
+    var ephemeral: VoiceAudioRecorder? = VoiceAudioRecorder(
+        driver: dropDriver,
+        clock: { now },
+        dispatchCallback: { $0() },
+        queue: dropQueue
+    )
+    weak let weakEphemeral = ephemeral
+    var samplesAfterStop = 0
+    ephemeral!.start(
+        token: 8,
+        now: now,
+        onAudio: { _, _, _ in samplesAfterStop += 1 },
+        onEnded: { _, _ in },
+        completion: { _, _ in }
+    )
+    dropQueue.sync {}
+    let session8 = dropDriver.createdSessions.last!
+    let gate = DispatchSemaphore(value: 0)
+    let disposedSem = DispatchSemaphore(value: 0)
+    var disposedOnAudioQueue = false
+    session8.onDispose = {
+        disposedOnAudioQueue = (DispatchQueue.getSpecific(key: dropQueueKey) == 1)
+        disposedSem.signal()
+    }
+    // Block dropQueue briefly so we can verify `ephemeral` stays retained until disposal finishes.
+    dropQueue.async { _ = gate.wait(timeout: .now() + 2.0) }
+    ephemeral!.stop(waitUntilDisposed: false)
+    ephemeral = nil // Drop caller's strong reference immediately (Finding 6)!
+    session8.emit([500, 600])
+    check(samplesAfterStop == 0, "stop() must synchronously prevent any further samples from arriving")
+    check(weakEphemeral != nil, "stop() must retain recorder strongly until AudioQueue disposal completes")
+    gate.signal()
+    check(disposedSem.wait(timeout: .now() + 2.0) == .success, "stop() must dispose AudioQueue")
+    check(disposedOnAudioQueue, "AudioQueue disposal must happen on audio queue, not synchronously in deinit")
+    check(session8.disposeCalls == 1)
+}
+
+// MARK: - 8. Engines & VoiceHelperLocator tests
+
+final class FakeSpeechTaskHandle: SpeechRecognitionTaskHandle {
+    let id: UInt64
+    var appendedSamples: [Int16] = []
+    var endAudioCalls = 0
+    var cancelCalls = 0
+    let onResult: (UInt64, String, Bool) -> Void
+    let onError: (UInt64, Bool) -> Void
+
+    init(
+        id: UInt64,
+        onResult: @escaping (UInt64, String, Bool) -> Void,
+        onError: @escaping (UInt64, Bool) -> Void
+    ) {
+        self.id = id
+        self.onResult = onResult
+        self.onError = onError
+    }
+
+    func append(samples: UnsafeBufferPointer<Int16>) {
+        appendedSamples.append(contentsOf: samples)
+    }
+
+    func endAudio() { endAudioCalls += 1 }
+    func cancel() { cancelCalls += 1 }
+}
+
+final class FakeSpeechRecognizerDriver: SpeechRecognizerDriver {
+    var isAvailable = true
+    var supportsOnDeviceRecognition = true
+    var tasks: [FakeSpeechTaskHandle] = []
+
+    func startTask(
+        id: UInt64,
+        onResult: @escaping (UInt64, String, Bool) -> Void,
+        onError: @escaping (UInt64, Bool) -> Void
+    ) -> SpeechRecognitionTaskHandle? {
+        guard isAvailable else { return nil }
+        let handle = FakeSpeechTaskHandle(id: id, onResult: onResult, onError: onError)
+        tasks.append(handle)
+        return handle
+    }
+}
+
+final class FakeSenseVoiceFFI: SenseVoiceFFI {
+    var nextHandleRaw: Int = 1
+    var createdPaths: [String] = []
+    var freedCount = 0
+    var toggleCount = 0
+    var cancelCount = 0
+    var pushedSamples: [Int16] = []
+    var currentView: VoiceView = .hidden
+    var pendingText: String?
+
+    func create(helperPath: String) -> UnsafeMutableRawPointer? {
+        createdPaths.append(helperPath)
+        let raw = UnsafeMutableRawPointer(bitPattern: nextHandleRaw)
+        nextHandleRaw += 1
+        return raw
+    }
+
+    func free(_ handle: UnsafeMutableRawPointer) { freedCount += 1 }
+
+    func toggle(_ handle: UnsafeMutableRawPointer) {
+        toggleCount += 1
+        if currentView.phase == .listening {
+            currentView.phase = .converting
+            currentView.epoch &+= 1
+        } else if currentView.phase == .hidden || currentView.phase.isError {
+            // Mirrors real `keytao_voice::Dictation::toggle_at` which wipes unread completed_text.
+            pendingText = nil
+            currentView.dictation &+= 1
+            currentView.phase = .listening
+            currentView.text = ""
+            currentView.epoch &+= 1
+        }
+    }
+
+    func push(_ handle: UnsafeMutableRawPointer, samples: UnsafePointer<Int16>, count: Int) {
+        pushedSamples.append(contentsOf: UnsafeBufferPointer(start: samples, count: count))
+    }
+
+    func cancel(_ handle: UnsafeMutableRawPointer) {
+        cancelCount += 1
+        currentView.phase = .hidden
+        currentView.text = ""
+        currentView.epoch &+= 1
+        pendingText = nil
+    }
+
+    func viewJSON(_ handle: UnsafeMutableRawPointer) -> String? {
+        guard let data = try? JSONEncoder().encode(currentView) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func takeText(_ handle: UnsafeMutableRawPointer) -> String? {
+        let result = pendingText
+        pendingText = nil
+        return result
+    }
+}
+
+func testEnginesAndHelperLocator() {
+    // 1. VoiceHelperLocator path validation (Finding 12).
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("keytao-helper-loc-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let exeFile = tmp.appendingPathComponent("keytao-voice")
+    try! "#!/bin/sh\n".write(to: exeFile, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exeFile.path)
+
+    // Relative override must be rejected even in DEBUG builds.
+    check(VoiceHelperLocator.resolvedHelperPath(
+        environment: ["KEYTAO_VOICE_HELPER_PATH": "keytao-voice"],
+        bundleExecutableURL: tmp.appendingPathComponent("KeyTaoIME")
+    ) == nil)
+    check(VoiceHelperLocator.resolvedHelperPath(
+        environment: ["KEYTAO_VOICE_HELPER_PATH": tmp.path],
+        bundleExecutableURL: tmp.appendingPathComponent("KeyTaoIME")
+    ) == nil, "directory path must be rejected")
+    check(VoiceHelperLocator.resolvedHelperPath(
+        environment: ["KEYTAO_VOICE_HELPER_PATH": exeFile.path],
+        bundleExecutableURL: nil
+    ) == exeFile.path, "existing absolute executable override must work in DEBUG")
+    check(VoiceHelperLocator.resolvedHelperPath(
+        environment: [:],
+        bundleExecutableURL: tmp.appendingPathComponent("KeyTaoIME")
+    ) == exeFile.path)
+
+    // 2. SystemVoiceEngine with FakeSpeechRecognizerDriver (server 55 s cap, Rule 7 stale callback, Rule 9).
+    var now: TimeInterval = 10.0
+    let driver = FakeSpeechRecognizerDriver()
+    driver.supportsOnDeviceRecognition = false
+    let sysEngine = SystemVoiceEngine(driverFactory: { driver }, clock: { now })
+
+    sysEngine.toggle(now: now)
+    check(sysEngine.view(now: now).phase == .listening)
+    let task1 = driver.tasks[0]
+    let pcm: [Int16] = [10, 20, 30]
+    pcm.withUnsafeBufferPointer { sysEngine.pushAudio(samples: $0, level: 0.5) }
+    check(task1.appendedSamples == [10, 20, 30])
+
+    task1.onResult(task1.id, "持续讲话", false)
+    now = 65.0 // 55 s since start with supportsOnDeviceRecognition == false -> end like pause!
+    check(sysEngine.view(now: now).phase == .converting)
+    check(task1.endAudioCalls == 1)
+
+    // Stale error/result from wrong ID is ignored (Rule 7).
+    task1.onError(task1.id + 99, false)
+    check(sysEngine.view(now: now).phase == .converting)
+
+    // Error during converting with partial text delivers text (Rule 9).
+    task1.onError(task1.id, false)
+    check(sysEngine.view(now: now).phase == .hidden)
+    check(sysEngine.takeText() == "持续讲话")
+
+    // kAFAssistantErrorDomain code 203 is NOT classified as no-speech/cancel.
+    check(!SystemSpeechRecognizerDriver.isNoSpeechOrCancellation(
+        NSError(domain: "kAFAssistantErrorDomain", code: 203)
+    ))
+    check(SystemSpeechRecognizerDriver.isNoSpeechOrCancellation(
+        NSError(domain: "kAFAssistantErrorDomain", code: 1110)
+    ))
+
+    // 3. SenseVoiceEngine with FakeSenseVoiceFFI (Rule 9 recorder error with text, device change).
+    let ffi = FakeSenseVoiceFFI()
+    let svEngine = SenseVoiceEngine(
+        helperPathProvider: { exeFile.path },
+        ffi: ffi,
+        clock: { now }
+    )
+    svEngine.toggle(now: now)
+    check(svEngine.view(now: now).phase == .listening)
+    pcm.withUnsafeBufferPointer { svEngine.pushAudio(samples: $0, level: 0.3) }
+    check(ffi.pushedSamples == [10, 20, 30])
+    ffi.currentView.text = "半句本地识别"
+    svEngine.handleRecorderError(hasInputDevice: true, now: now)
+    check(svEngine.takeText() == "半句本地识别", "SenseVoice recorder error must deliver recognized text")
+    svEngine.shutdown()
+    check(ffi.freedCount == 1)
+}
+
+// MARK: - 9. Full VoiceDictationCoordinator integration tests (with fakes + -enforce-exclusivity=checked)
+
+final class FakePermissionChecker: VoicePermissionChecking {
+    var decision: VoicePermissionDecision = .grant
+    var calls = 0
+    func checkAndRequest(for engine: KeyTaoVoiceEngine) -> VoicePermissionDecision {
+        calls += 1
+        return decision
+    }
+}
+
+final class FakeSystemEventsObserver: VoiceSystemEventsObserving {
+    var isObserving = false
+    var startCount = 0
+    var stopCount = 0
+    private var handler: (() -> Void)?
+
+    func startObserving(onCancelEvent: @escaping () -> Void) {
+        isObserving = true
+        startCount += 1
+        handler = onCancelEvent
+    }
+
+    func stopObserving() {
+        isObserving = false
+        stopCount += 1
+        handler = nil
+    }
+
+    func fireEvent() {
+        handler?()
+    }
+}
+
+final class FakeBarPanel: VoiceBarPresenting {
+    var onButtonAction: ((VoiceBarButtonAction) -> Void)?
+    var isVisible = false
+    var lastView: VoiceView?
+    var updateCount = 0
+    var hideCount = 0
+    var deferHideCompletion = false
+    private var pendingHideCompletion: (() -> Void)?
+
+    func update(
+        view: VoiceView,
+        theme: ImeTheme,
+        windowLevel: NSWindow.Level,
+        near cursorRect: NSRect?,
+        reduceMotion: Bool
+    ) {
+        updateCount += 1
+        isVisible = true
+        lastView = view
+        pendingHideCompletion = nil
+    }
+
+    func hide(animated: Bool, completion: (() -> Void)?) {
+        hideCount += 1
+        isVisible = false
+        if animated && deferHideCompletion {
+            pendingHideCompletion = completion
+        } else {
+            completion?()
+        }
+    }
+
+    func finishFade() {
+        let cb = pendingHideCompletion
+        pendingHideCompletion = nil
+        cb?()
+    }
+}
+
+final class FakeAudioCapture: VoiceAudioCapturing {
+    var hasDevice = true
+    var activeToken: UInt64?
+    var startCount = 0
+    var stopCount = 0
+    var syncDisposeCount = 0
+    var lastStartedAt: TimeInterval = 0
+    var lastAudioAt: TimeInterval = 0
+    var onAudio: ((UInt64, UnsafeBufferPointer<Int16>, Float) -> Void)?
+    var onEnded: ((UInt64, VoiceRecorderEndReason) -> Void)?
+    var onCompletion: ((UInt64, VoiceAudioRecorder.StartResult) -> Void)?
+    var autoComplete: VoiceAudioRecorder.StartResult? = .started
+
+    func hasDefaultInputDevice() -> Bool { hasDevice }
+
+    func start(
+        token: UInt64,
+        now: TimeInterval,
+        onAudio: @escaping (UInt64, UnsafeBufferPointer<Int16>, Float) -> Void,
+        onEnded: @escaping (UInt64, VoiceRecorderEndReason) -> Void,
+        completion: @escaping (UInt64, VoiceAudioRecorder.StartResult) -> Void
+    ) {
+        startCount += 1
+        activeToken = token
+        lastStartedAt = now
+        lastAudioAt = now
+        self.onAudio = onAudio
+        self.onEnded = onEnded
+        self.onCompletion = completion
+        if let res = autoComplete {
+            completion(token, res)
+        }
+    }
+
+    func tick(now: TimeInterval) {
+        if let tok = activeToken, now - lastAudioAt >= VoiceAudioRecorder.noBufferTimeoutSeconds {
+            let cb = onEnded
+            activeToken = nil
+            cb?(tok, .noDataTimeout(hasInputDevice: hasDevice))
+        }
+    }
+
+    func stop(waitUntilDisposed: Bool) {
+        stopCount += 1
+        if waitUntilDisposed {
+            syncDisposeCount += 1
+        }
+        activeToken = nil
+    }
+
+    func emitAudio(_ samples: [Int16], now: TimeInterval) {
+        guard let tok = activeToken else { return }
+        lastAudioAt = now
+        samples.withUnsafeBufferPointer { onAudio?(tok, $0, 0.5) }
+    }
+}
+
+final class FakeTextClientController: VoiceTextClientController {
+    var currentClient: AnyObject?
+    var hostPID: Int32? = 4242
+    var isActive = true
+    var hasComposition = false
+    var hasMarkedText = false
+    var cursorRect: NSRect? = NSRect(x: 100, y: 100, width: 2, height: 18)
+
+    var commitCompositionCount = 0
+    var insertedTexts: [String] = []
+    var refuseInsert = false
+    var onCommitComposition: (() -> Void)?
+    var onInsertText: ((String) -> Void)?
+
+    func prepareForVoiceDictation(client: AnyObject) -> Bool {
+        if hasComposition || hasMarkedText {
+            commitCompositionForVoice(client: client)
+        }
+        return isActive && currentClient === client && !hasMarkedText
+    }
+
+    func commitCompositionForVoice(client: AnyObject) {
+        commitCompositionCount += 1
+        hasComposition = false
+        hasMarkedText = false
+        onCommitComposition?()
+    }
+
+    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool {
+        guard !refuseInsert else { return false }
+        insertedTexts.append(text)
+        onInsertText?(text)
+        return true
+    }
+
+    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot {
+        VoiceContextSnapshot(
+            client: currentClient,
+            hostPID: hostPID,
+            isActive: isActive,
+            hasComposition: hasComposition,
+            hasMarkedText: hasMarkedText,
+            windowLevel: .popUpMenu,
+            cursorRect: cursorRect
+        )
+    }
+}
+
+func makeVoiceShortcutKey(isRepeat: Bool = false) -> VoiceKeyEvent {
+    VoiceKeyEvent(
+        isKeyDown: true,
+        keyCode: UInt16(kVK_ANSI_R),
+        isARepeat: isRepeat,
+        modifierFlags: [.control, .option],
+        characters: "®",
+        charactersIgnoringModifiers: "r"
+    )
+}
+
+func makeEscKey(isRepeat: Bool = false, modifiers: NSEvent.ModifierFlags = []) -> VoiceKeyEvent {
+    VoiceKeyEvent(
+        isKeyDown: true,
+        keyCode: UInt16(kVK_Escape),
+        isARepeat: isRepeat,
+        modifierFlags: modifiers
+    )
+}
+
+func testCoordinatorIntegration() {
+    var now: TimeInterval = 1000.0
+    var secureInput = false
+    var secureInputQueryCount = 0
+    var frontPID: Int32? = 4242
+    var engineChoice: KeyTaoVoiceEngine = .system
+    var helperAvailable = true
+
+    let perms = FakePermissionChecker()
+    let sysEvents = FakeSystemEventsObserver()
+    let recorder = FakeAudioCapture()
+    let speechDriver = FakeSpeechRecognizerDriver()
+    let senseFFI = FakeSenseVoiceFFI()
+    var createdPanels: [FakeBarPanel] = []
+    var recorderCreated = false
+    var backendCreated = false
+
+    let coordinator = VoiceDictationCoordinator(
+        permissionChecker: perms,
+        systemEvents: sysEvents,
+        clock: { now },
+        isSecureInput: {
+            secureInputQueryCount += 1
+            return secureInput
+        },
+        frontmostHostPID: { frontPID },
+        currentProcessPID: 1,
+        shortcutsProvider: { .defaults },
+        engineChoiceProvider: { _ in engineChoice },
+        helperAvailableProvider: { helperAvailable },
+        recorderFactory: {
+            recorderCreated = true
+            return recorder
+        },
+        systemBackendFactory: {
+            backendCreated = true
+            return SystemVoiceEngine(driverFactory: { speechDriver }, clock: { now })
+        },
+        senseVoiceBackendFactory: {
+            backendCreated = true
+            return SenseVoiceEngine(helperPathProvider: { "/fake/keytao-voice" }, ffi: senseFFI, clock: { now })
+        },
+        barPanelFactory: {
+            let p = FakeBarPanel()
+            createdPanels.append(p)
+            return p
+        },
+        themeProvider: { makeTheme(dark: false) },
+        reduceMotionProvider: { false },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: false
+    )
+
+    let controller = FakeTextClientController()
+    let client1 = NSObject()
+    controller.currentClient = client1
+
+    // 1. Fast path for ordinary keys when idle: never calls IsSecureEventInputEnabled(),
+    //    never creates recorder, backend, panel, or system event observers (Finding 15).
+    let ordinaryKey = VoiceKeyEvent(keyCode: UInt16(kVK_ANSI_A), characters: "a", charactersIgnoringModifiers: "a")
+    check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client1))
+    check(secureInputQueryCount == 0, "idle ordinary key must not call IsSecureEventInputEnabled()")
+    check(!recorderCreated && !backendCreated && createdPanels.isEmpty && !sysEvents.isObserving)
+
+    // 2. Permission prompt clears swallowed keys so keyUp is never stuck (Finding 15).
+    perms.decision = .requestMicrophone
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)), "permission prompt must clear swallowed keys")
+    check(!coordinator.isHandlingSession)
+    perms.decision = .grant
+
+    // 3. Exclusivity + 10 s composition rule (Finding 1, Rule 1a + 1b):
+    //    Start dictation, open composition while listening, finish speech, wait 10 s.
+    //    commitCompositionForVoice synchronously calls coordinator.notifyCompositionChanged ->
+    //    MUST NOT crash under -enforce-exclusivity=checked, and writes text ONCE!
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(coordinator.isRecordingAudio && sysEvents.isObserving)
+    let task1 = speechDriver.tasks.last!
+    let panel1 = createdPanels.last!
+    panel1.deferHideCompletion = true
+    check(panel1.isVisible)
+
+    // Finding 16: bar hidden when hasMarkedText && !hasComposition.
+    controller.hasMarkedText = true
+    controller.hasComposition = false
+    coordinator.pollTick()
+    check(!panel1.isVisible, "bar must hide when hasMarkedText is true")
+    controller.hasMarkedText = false
+    coordinator.pollTick()
+    check(panel1.isVisible)
+
+    // Open composition while listening, finish speech -> waits 10 s.
+    controller.hasComposition = true
+    coordinator.pollTick()
+    check(!panel1.isVisible)
+    now = 1001.0
+    task1.onResult(task1.id, "十秒后写入", true)
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio, "mic must close once listening ends")
+    check(controller.insertedTexts.isEmpty, "text must wait while composition is open")
+    check(coordinator.hasBarPanelAllocated, "panel stays allocated until fade finishes")
+    panel1.finishFade()
+    check(!coordinator.hasBarPanelAllocated, "Finding 14: barPanel must be released after fade")
+
+    controller.onCommitComposition = {
+        // Reentrant IMKit callback during commitComposition (used to SIGABRT on exclusivity)!
+        coordinator.notifyCompositionChanged(controller: controller)
+    }
+    now = 1010.9
+    coordinator.pollTick()
+    check(controller.commitCompositionCount == 0 && controller.insertedTexts.isEmpty)
+
+    now = 1011.0 // 10.0 s elapsed!
+    coordinator.pollTick()
+    check(controller.commitCompositionCount == 1, "composition must be committed at 10 s")
+    check(controller.insertedTexts == ["十秒后写入"], "voice text must be written exactly once after composition commit")
+    check(!coordinator.isHandlingSession)
+    controller.onCommitComposition = nil
+
+    // 4. Rule 1b: 10 s refusal retry window starts at FIRST try of step (b), not text arrival!
+    now = 1100.0
+    controller.insertedTexts.removeAll()
+    controller.commitCompositionCount = 0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskRefuse = speechDriver.tasks.last!
+    controller.hasComposition = true
+    controller.refuseInsert = true
+    now = 1101.0
+    taskRefuse.onResult(taskRefuse.id, "延迟重试", true)
+    coordinator.pollTick()
+    now = 1111.0 // 10 s composition wait -> commits composition alone (step a)
+    coordinator.pollTick()
+    check(controller.commitCompositionCount == 1 && controller.insertedTexts.isEmpty)
+    // Next tick (step b first attempt at 1111.05): refused, MUST keep retrying for 10 s!
+    now = 1111.05
+    coordinator.pollTick()
+    check(coordinator.isHandlingSession, "first refusal after 10 s comp wait must not drop text")
+    now = 1120.5 // 9.45 s after first write attempt -> still retrying!
+    controller.refuseInsert = false
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["延迟重试"], "text must still succeed within 10 s of first write attempt")
+
+    // 5. Reentrant client during insertText (Finding 2, Rule 2): written ONCE!
+    now = 1200.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskReent = speechDriver.tasks.last!
+    controller.onInsertText = { _ in
+        // Simulate Electron/Chromium synchronously invalidating / notifying during insertText.
+        coordinator.notifyCompositionChanged(controller: controller)
+    }
+    now = 1201.0
+    taskReent.onResult(taskReent.id, "只写一次", true)
+    for step in 0..<5 {
+        now = 1201.0 + Double(step) * 0.05
+        coordinator.pollTick()
+    }
+    check(controller.insertedTexts == ["只写一次"], "reentrant insertText must write exactly once")
+    controller.onInsertText = nil
+
+    // 6. Esc key-up, Esc repeats, and modified Esc (Finding 8, Rule 5).
+    now = 1300.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    // Cmd+Esc during listening must NOT cancel (Rule 5: Esc without modifiers).
+    check(!coordinator.handleKeyDown(makeEscKey(modifiers: [.command]), controller: controller, client: client1))
+    check(coordinator.isRecordingAudio, "modified Esc must not cancel dictation")
+    // Plain Esc cancels and swallows repeats + key-up!
+    check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client1))
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession)
+    check(coordinator.handleKeyDown(makeEscKey(isRepeat: true), controller: controller, client: client1),
+          "held Esc repeat after cancel must be swallowed")
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)), "Esc keyUp after cancel must be swallowed")
+    check(!coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client1),
+          "Esc when idle must pass through")
+
+    // Focus loss clears swallowed keys even when !isHandlingSession (Rule 5).
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client1))
+    coordinator.cancelForDeactivate(controller: controller)
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)),
+          "deactivate must clear swallowed keys even when session already ended")
+
+    // 7. Quick second shortcut before pollTick drains takeText (Finding 9, Rule 6) on BOTH engines.
+    now = 1400.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskQ1 = speechDriver.tasks.last!
+    now = 1401.0
+    taskQ1.onResult(taskQ1.id, "第一句未取", true)
+    // User presses shortcut again at 1401.02 BEFORE any pollTick()!
+    now = 1401.02
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(controller.insertedTexts == ["第一句未取"], "quick second shortcut must write Dictation 1 text first")
+    check(coordinator.isRecordingAudio, "Dictation 2 must start cleanly after writing Dictation 1")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // Same quick-second-shortcut test on SenseVoice (where Dictation::toggle_at wipes unread completed_text!).
+    engineChoice = .senseVoice
+    now = 1420.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    senseFFI.pendingText = "本地第一句未取"
+    senseFFI.currentView.phase = .hidden
+    now = 1421.02
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(controller.insertedTexts == ["本地第一句未取"], "coordinator must drain SenseVoice text before toggle wipes it")
+    coordinator.cancelForDeactivate(controller: controller)
+    engineChoice = .system
+
+    // 8. Stale recorder callback from Dictation 1 ignored during Dictation 2 (Finding 7, Rule 7).
+    now = 1500.0
+    recorder.autoComplete = nil // manually deliver callbacks
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let staleToken = recorder.activeToken!
+    let staleEnded = recorder.onEnded!
+    let staleCompletion = recorder.onCompletion!
+    // Cancel Dictation 1 and start Dictation 2.
+    _ = coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client1)
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape))
+    now = 1501.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let activeToken2 = recorder.activeToken!
+    recorder.onCompletion?(activeToken2, .started)
+    // Now fire stale callbacks from Dictation 1!
+    staleEnded(staleToken, .error(hasInputDevice: true))
+    staleCompletion(staleToken, .failed)
+    check(coordinator.isRecordingAudio, "stale callback from Dictation 1 must not clobber Dictation 2")
+    recorder.autoComplete = .started
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // 9. Sleep, screen lock, fast user switching (Finding 4, Rule 10).
+    for i in 0..<3 {
+        now = 1600.0 + Double(i) * 10.0
+        check(!sysEvents.isObserving)
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+        _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+        check(sysEvents.isObserving && coordinator.isRecordingAudio)
+        sysEvents.fireEvent()
+        check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession && !sysEvents.isObserving)
+    }
+
+    // 10. Recorder error and 1 s no-data timeout (Findings 3 & 5, Rules 9 & 10).
+    now = 1700.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskErr1 = speechDriver.tasks.last!
+    taskErr1.onResult(taskErr1.id, "出错前的字", false)
+    recorder.onEnded?(recorder.activeToken!, .error(hasInputDevice: true))
+    check(controller.insertedTexts == ["出错前的字"], "recorder error with text must deliver text (Rule 9)")
+    check(!coordinator.isRecordingAudio)
+
+    now = 1710.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    // Advance 1.0 s with zero audio buffers -> 1 s no-data watchdog fires!
+    now = 1711.0
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio, "1 s without audio buffer must close mic (Rule 10)")
+    check(createdPanels.last?.lastView?.phase == .failed, "1 s no-data without text shows failed error")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // 11. Strong client retention (no ABA reuse), 300 ms unknown-field timeout, unknown caret OK (Finding 11, Rule 3).
+    now = 1800.0
+    weak var weakEphemeralClient: NSObject?
+    do {
+        let tempClient = NSObject()
+        weakEphemeralClient = tempClient
+        controller.currentClient = tempClient
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: tempClient))
+        _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+        controller.currentClient = nil // Field becomes temporarily unknown!
+    }
+    check(weakEphemeralClient != nil, "coordinator must retain ownerClient strongly while dictating")
+
+    // Unknown caret place does NOT cancel!
+    controller.currentClient = weakEphemeralClient
+    controller.cursorRect = nil
+    now = 1800.1
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio, "unknown caret rect must NOT cancel")
+
+    // Unknown field (client == nil) writes nothing and cancels at 300 ms.
+    controller.currentClient = nil
+    now = 1800.2
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio, "unknown field < 300 ms must wait")
+    now = 1800.45
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio, "unknown field at 250 ms must still wait")
+    now = 1800.51 // >= 0.3 s since 1800.2 -> cancel!
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession, "unknown field >= 300 ms must cancel")
+    check(weakEphemeralClient == nil, "ownerClient must be released after dictation ends")
+    controller.currentClient = client1
+    controller.cursorRect = NSRect(x: 100, y: 100, width: 2, height: 18)
+
+    // 12. Fresh password check directly before write (Rule 4).
+    now = 1900.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskPwd = speechDriver.tasks.last!
+    taskPwd.onResult(taskPwd.id, "绝不写入密码框", true)
+    secureInput = true
+    coordinator.pollTick()
+    check(controller.insertedTexts.isEmpty, "must never write text when secure input turned on")
+    check(!coordinator.isHandlingSession)
+    secureInput = false
+
+    // 12b. Host app PID change cancels immediately (Rule 3).
+    now = 1950.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio)
+    frontPID = 9999
+    controller.hostPID = 9999
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession, "host PID change must cancel")
+    frontPID = 4242
+    controller.hostPID = 4242
+
+    // 13. Quit while listening (Finding 6, Rule 10).
+    now = 2000.0
+    let syncDisposeBefore = recorder.syncDisposeCount
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && sysEvents.isObserving && coordinator.hasBarPanelAllocated)
+    coordinator.cancelForShutdown()
+    check(!coordinator.isRecordingAudio)
+    check(recorder.syncDisposeCount == syncDisposeBefore + 1, "quit while listening must synchronously dispose AudioQueue")
+    check(!sysEvents.isObserving)
+    check(!coordinator.hasBarPanelAllocated, "quit must release barPanel immediately")
+    check(!coordinator.isHandlingSession)
+
+    // Keep unused local vars satisfied.
+    engineChoice = .senseVoice
+    helperAvailable = false
+    check(!coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+}
+
 // MARK: - Main
 
 testRustConstantsMirror()
@@ -730,5 +1774,8 @@ testShortcutsAndEngineSettings()
 testPermissions()
 testSystemStateMachine()
 testSessionPolicy()
+testVoiceAudioRecorder()
+testEnginesAndHelperLocator()
+testCoordinatorIntegration()
 testLayoutPlacementAndRendering()
 print("macOS voice tests passed")
