@@ -1,7 +1,7 @@
-use crate::runtime_state::{lock_for_key, reload_candidate, KEY_WAIT_BUDGET};
-use crate::voice::{
-    strip_voice_from_response, voice_allowed_for_connection, VoiceManager,
+use crate::runtime_state::{
+    dispatch_request, reload_candidate, ClientSession, ServerSessionEngine, KEY_WAIT_BUDGET,
 };
+use crate::voice::VoiceManager;
 use keytao_core::deploy_child;
 use keytao_core::runtime_log::{self, Level};
 use keytao_core::DeployProgress;
@@ -832,16 +832,12 @@ fn serve(
     // (`pipe_client_identity`), never from the untrusted `Hello` payload.
     // Low-integrity or unreadable integrity tokens are treated identically to
     // AppContainer clients (no voice shortcut, Unsupported on voice RPCs).
-    let voice_allowed = voice_allowed_for_connection(
+    let mut session = ClientSession::new(
+        session_id,
         Some(client.is_appcontainer),
         client.integrity_level,
         voice.helper_exists(),
     );
-    let mut session = ClientSession {
-        id: session_id,
-        voice_allowed,
-        ..ClientSession::default()
-    };
     let mut sequence = hello.seq;
     loop {
         let request: RequestEnvelope = read_request(&mut file).map_err(|e| e.to_string())?;
@@ -927,13 +923,60 @@ fn serve(
     }
 }
 
-#[derive(Default)]
-struct ClientSession {
-    id: u64,
-    voice_allowed: bool,
-    engine: Option<InProcEngine>,
-    generation: Option<u64>,
-    initial_generation: Option<u64>,
+impl ServerSessionEngine for InProcEngine {
+    fn set_voice_available(&self, available: bool) {
+        InProcEngine::set_voice_available(self, available);
+    }
+
+    fn process_keys(&self, keys: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
+        ImeEngineBackend::process_keys(self, keys)
+    }
+
+    fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
+        ImeEngineBackend::process_enter(self)
+    }
+
+    fn select_candidate_on_page(&self, index: usize) -> Option<keytao_core::ImeState> {
+        ImeEngineBackend::select_candidate_on_page(self, index)
+    }
+
+    fn change_page(&self, backward: bool) -> Option<keytao_core::ImeState> {
+        ImeEngineBackend::change_page(self, backward)
+    }
+
+    fn reset(&self) -> Option<keytao_core::ImeState> {
+        ImeEngineBackend::reset(self)
+    }
+
+    fn state(&self) -> keytao_core::ImeState {
+        ImeEngineBackend::state(self)
+    }
+
+    fn candidate_word_action(
+        &self,
+        index: usize,
+    ) -> Option<keytao_core::lua_action::LuaActionRequest> {
+        ImeEngineBackend::candidate_word_action(self, index)
+    }
+
+    fn set_input_policy(
+        &self,
+        policy: keytao_core::InputContextPolicy,
+    ) -> Option<keytao_core::ImeState> {
+        ImeEngineBackend::set_input_policy(self, policy)
+    }
+
+    fn set_context_ascii_mode(&self, enabled: Option<bool>) -> Option<keytao_core::ImeState> {
+        ImeEngineBackend::set_context_ascii_mode(self, enabled)
+    }
+
+    fn set_english_mode(&self, enabled: bool) -> Result<keytao_core::ImeState, String> {
+        ImeEngineBackend::set_english_mode(self, enabled)
+    }
+
+    fn key_left_to_application(&self, keysym: u32, mask: u32) {
+        ImeEngineBackend::key_left_to_application(self, keysym, mask);
+    }
 }
 
 fn create_session(
@@ -970,106 +1013,13 @@ fn create_session(
 
 fn dispatch(
     request: &Request,
-    session: &mut ClientSession,
+    session: &mut ClientSession<InProcEngine>,
     runtime: &Mutex<Runtime>,
     voice: &Arc<VoiceManager>,
 ) -> Response {
-    let mut response = match request {
-        // Answered before anything that takes the runtime mutex, including during deployment.
-        Request::VoiceToggle => {
-            if !session.voice_allowed {
-                Response::Err(EngineError::Unsupported)
-            } else {
-                voice.toggle(session.id)
-            }
-        }
-        Request::VoiceCancel => {
-            if !session.voice_allowed {
-                Response::Err(EngineError::Unsupported)
-            } else {
-                voice.cancel(session.id)
-            }
-        }
-        Request::VoicePoll { ack } => {
-            if !session.voice_allowed {
-                Response::Err(EngineError::Unsupported)
-            } else {
-                voice.poll(session.id, *ack)
-            }
-        }
-        Request::CreateSession => {
-            match create_session(runtime, Instant::now() + SESSION_WAIT_BUDGET) {
-                Ok((engine, generation, schema_id)) => {
-                    session.engine = Some(engine);
-                    session.generation = Some(generation);
-                    session.initial_generation = Some(generation);
-                    Response::Handle { schema_id }
-                }
-                Err(error) => Response::Err(error),
-            }
-        }
-        Request::Generation => {
-            // Bind the client's baseline to the session, even if a deploy races its first query.
-            if let Some(generation) = session.initial_generation.take() {
-                return Response::Generation(generation);
-            }
-            let Some(runtime) = runtime.try_lock() else {
-                return Response::Err(EngineError::Busy);
-            };
-            Response::Generation(runtime.generation)
-        }
-        Request::Hello { .. } => Response::HelloErr("connection is already initialized".into()),
-        // Privileged requests are authorized against the authenticated process in serve.
-        Request::Deploy | Request::DeployPackages { .. } => {
-            Response::Deployed(Err("Deploy requires caller authorization".into()))
-        }
-        Request::Shutdown => Response::Err(EngineError::Failed(
-            "Shutdown requires caller authorization".into(),
-        )),
-        Request::Unknown => Response::Err(EngineError::Unsupported),
-        request => {
-            let Some(runtime) = lock_for_key(runtime) else {
-                return Response::Err(EngineError::Busy);
-            };
-            if let Some(error) = runtime.key_error(session.generation) {
-                return Response::Err(error);
-            }
-            let Some(engine) = &session.engine else {
-                return Response::Err(EngineError::NotReady);
-            };
-            match request {
-                Request::ProcessKeys { keys } => Response::Key(engine.process_keys(keys)),
-                Request::ProcessEnter => Response::Key(engine.process_enter()),
-                Request::SelectCandidate { index } => {
-                    Response::State(engine.select_candidate_on_page(*index))
-                }
-                Request::ChangePage { backward } => Response::State(engine.change_page(*backward)),
-                Request::Reset => Response::State(engine.reset()),
-                Request::GetState => Response::State(Some(engine.state())),
-                Request::CandidateWordAction { index } => {
-                    Response::CandidateWordAction(engine.candidate_word_action(*index))
-                }
-                Request::SetInputPolicy { policy } => {
-                    Response::State(engine.set_input_policy(*policy))
-                }
-                Request::SetContextAsciiMode { enabled } => {
-                    Response::State(engine.set_context_ascii_mode(*enabled))
-                }
-                Request::SetEnglishMode { enabled } => {
-                    Response::English(engine.set_english_mode(*enabled))
-                }
-                Request::KeyLeftToApplication { keysym, mask } => {
-                    engine.key_left_to_application(*keysym, *mask);
-                    Response::Ok
-                }
-                _ => unreachable!(),
-            }
-        }
-    };
-    if !session.voice_allowed {
-        strip_voice_from_response(&mut response);
-    }
-    response
+    dispatch_request(request, session, runtime, voice, || {
+        create_session(runtime, Instant::now() + SESSION_WAIT_BUDGET)
+    })
 }
 
 #[cfg(test)]
@@ -1241,11 +1191,12 @@ mod tests {
             deploying: true,
             ..Runtime::default()
         });
-        let mut session = ClientSession {
-            id: 42,
-            voice_allowed: true,
-            ..ClientSession::default()
-        };
+        let mut session = ClientSession::new(
+            42,
+            Some(false),
+            Some(crate::voice::SECURITY_MANDATORY_MEDIUM_RID),
+            voice.helper_exists(),
+        );
         // Hold both runtime and maintenance locks to simulate an active deployment.
         let _maintenance = MAINTENANCE_LOCK.lock();
         let _guard = runtime.lock();

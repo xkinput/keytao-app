@@ -331,6 +331,14 @@ impl InProcEngine {
         })
     }
 
+    /// Server-only: toggle the desktop voice shortcut gate on a forked engine
+    /// session. In-process and AppContainer engines never call this.
+    pub fn set_voice_available(&self, available: bool) {
+        if let Some(session) = self.session() {
+            session.set_voice_available(available);
+        }
+    }
+
     pub(crate) fn reload_stamp(&self) -> (Option<PathBuf>, Option<String>) {
         let inner = self
             .inner
