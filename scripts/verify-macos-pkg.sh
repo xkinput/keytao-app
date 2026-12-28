@@ -127,6 +127,7 @@ payload_contains "$PAYLOAD_FILES" "./Applications/KeyTao.app/Contents/Resources/
 payload_contains "$PAYLOAD_FILES" "./Applications/KeyTao.app/Contents/Frameworks/rime-plugins/librime-lua.dylib"
 payload_contains "$PAYLOAD_FILES" "./Library/Input Methods/KeyTao.app"
 payload_contains "$PAYLOAD_FILES" "./Library/Input Methods/KeyTao.app/Contents/MacOS/KeyTaoIME"
+payload_contains "$PAYLOAD_FILES" "./Library/Input Methods/KeyTao.app/Contents/MacOS/keytao-voice"
 payload_contains "$PAYLOAD_FILES" "./Library/Input Methods/KeyTao.app/Contents/Resources/default-theme.yaml"
 payload_contains "$PAYLOAD_FILES" "./Library/Input Methods/KeyTao.app/Contents/Frameworks/rime-plugins/librime-lua.dylib"
 if grep -Eq '^\./Library/Input Methods/KeyTao\.app/Contents/Resources/rime-data(/|$)' <<<"$PAYLOAD_FILES"; then
@@ -172,6 +173,7 @@ require_glob "$MAIN_APP/Contents/Frameworks/librime*.dylib"
 require_file "$MAIN_APP/Contents/Frameworks/rime-plugins/librime-lua.dylib"
 require_file "$MAIN_APP/Contents/Frameworks/rime-plugins/librime-ime-lm.dylib"
 require_file "$IME_APP/Contents/MacOS/KeyTaoIME"
+require_file "$IME_APP/Contents/MacOS/keytao-voice"
 require_file "$IME_APP/Contents/Info.plist"
 require_file "$IME_APP/Contents/Resources/default-theme.yaml"
 require_glob "$IME_APP/Contents/Frameworks/librime*.dylib"
@@ -183,6 +185,8 @@ require_architectures "$MAIN_APP/Contents/MacOS/KeyTao"
 require_architectures "$MAIN_APP/Contents/Frameworks/keytao_app_bridge.framework/keytao_app_bridge"
 IME_BINARY="$IME_APP/Contents/MacOS/KeyTaoIME"
 require_architectures "$IME_BINARY"
+VOICE_HELPER="$IME_APP/Contents/MacOS/keytao-voice"
+require_architectures "$VOICE_HELPER"
 # An older Swift compiler can silently omit the native Liquid Glass code.
 for arch in $(lipo -archs "$IME_BINARY"); do
     if ! xcrun nm -arch "$arch" -ju "$IME_BINARY" | grep -Fx '_OBJC_CLASS_$_NSGlassEffectView' >/dev/null; then
@@ -225,6 +229,13 @@ if [[ "$(plist_value "$IME_APP/Contents/Info.plist" InputMethodConnectionName)" 
     echo "ERROR: the IMKit connection name must match the IME bundle identifier" >&2
     exit 1
 fi
+for usage_key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+    usage_value="$(plist_value "$IME_APP/Contents/Info.plist" "$usage_key" 2>/dev/null || true)"
+    if [ -z "$usage_value" ]; then
+        echo "ERROR: IME Info.plist is missing $usage_key" >&2
+        exit 1
+    fi
+done
 
 PKG_VERSION="$(sed -n 's/.*<pkg-info[^>]*[[:space:]]version="\([^"]*\)".*/\1/p' "$PACKAGE_INFO" | head -1)"
 echo "pkg version: $PKG_VERSION"
@@ -258,7 +269,26 @@ fi
 check_external_links "$MAIN_APP" "main app" "$TMP_DIR/main-otool.txt"
 check_external_links "$IME_APP" "IME app" "$TMP_DIR/ime-otool.txt"
 
+HELPER_FOREIGN_DEPS="$(otool -L "$VOICE_HELPER" | awk '/^[[:space:]]/ { print $1 }' | grep -Ev '^(/usr/lib/|/System/)' || true)"
+if [ -n "$HELPER_FOREIGN_DEPS" ]; then
+    echo "ERROR: keytao-voice links against non-system libraries:" >&2
+    echo "$HELPER_FOREIGN_DEPS" >&2
+    exit 1
+fi
+
 codesign --verify --deep --strict --verbose=2 "$MAIN_APP"
 codesign --verify --deep --strict --verbose=2 "$IME_APP"
+codesign --verify --strict --verbose=2 "$VOICE_HELPER"
+
+IME_ENTITLEMENTS="$(codesign -d --entitlements :- "$IME_APP" 2>/dev/null || true)"
+if ! grep -Fq '<key>com.apple.security.device.audio-input</key>' <<<"$IME_ENTITLEMENTS"; then
+    echo "ERROR: IME app is missing com.apple.security.device.audio-input entitlement" >&2
+    exit 1
+fi
+HELPER_ENTITLEMENTS="$(codesign -d --entitlements :- "$VOICE_HELPER" 2>/dev/null || true)"
+if grep -Eq 'com\.apple\.security\.(device\.audio-input|cs\.disable-library-validation)' <<<"$HELPER_ENTITLEMENTS"; then
+    echo "ERROR: keytao-voice helper must not carry IME entitlements" >&2
+    exit 1
+fi
 
 echo "==> macOS pkg verification passed"

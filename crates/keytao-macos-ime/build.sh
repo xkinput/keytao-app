@@ -224,14 +224,27 @@ echo "==> Generating input source icons..."
 "$SCRIPT_DIR/generate-icons.sh"
 
 echo "==> Building universal keytao-core-ffi ($CARGO_PROFILE)..."
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"
 DYLIB_SLICES=()
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     cargo build "${CARGO_FLAGS[@]}" \
         --manifest-path "$WORKSPACE_DIR/Cargo.toml" \
         -p keytao-core-ffi \
         --target "$target" \
-        --target-dir "$WORKSPACE_DIR/target"
-    DYLIB_SLICES+=("$WORKSPACE_DIR/target/$target/$CARGO_PROFILE/libkeytao_core_ffi.dylib")
+        --target-dir "$CARGO_TARGET_DIR"
+    DYLIB_SLICES+=("$CARGO_TARGET_DIR/$target/$CARGO_PROFILE/libkeytao_core_ffi.dylib")
+done
+
+echo "==> Building universal keytao-voice helper ($CARGO_PROFILE)..."
+VOICE_HELPER_SLICES=()
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+    cargo build "${CARGO_FLAGS[@]}" \
+        --manifest-path "$WORKSPACE_DIR/Cargo.toml" \
+        -p keytao-voice-helper \
+        --bin keytao-voice \
+        --target "$target" \
+        --target-dir "$CARGO_TARGET_DIR"
+    VOICE_HELPER_SLICES+=("$CARGO_TARGET_DIR/$target/$CARGO_PROFILE/keytao-voice")
 done
 
 echo "==> Creating app bundle skeleton..."
@@ -329,6 +342,13 @@ module CKeytaoCore [system] {
 }
 MMEOF
 
+echo "==> Bundling universal keytao-voice helper..."
+lipo -create "${VOICE_HELPER_SLICES[@]}" -output "$APP/Contents/MacOS/keytao-voice"
+chmod +x "$APP/Contents/MacOS/keytao-voice"
+for arch in x86_64 arm64; do
+    lipo "$APP/Contents/MacOS/keytao-voice" -verify_arch "$arch"
+done
+
 echo "==> Building universal Swift IME executable..."
 SWIFT_SLICES=()
 for arch in arm64 x86_64; do
@@ -340,6 +360,9 @@ for arch in arm64 x86_64; do
         -framework Cocoa \
         -framework InputMethodKit \
         -framework Carbon \
+        -framework AVFoundation \
+        -framework Speech \
+        -framework CoreAudio \
         -I "$HEADER_DIR" \
         -L "$APP/Contents/Frameworks" -lkeytao_core_ffi \
         -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
@@ -384,6 +407,8 @@ while IFS= read -r -d '' dylib; do
         --entitlements "$ENTITLEMENTS" \
         "$dylib"
 done < <(find "$APP/Contents/Frameworks" -type f -name '*.dylib' -print0)
+codesign --force --sign "$SIGN_ID" --options runtime \
+    "$APP/Contents/MacOS/keytao-voice"
 codesign --force --sign "$SIGN_ID" --options runtime \
     --entitlements "$ENTITLEMENTS" \
     "$APP"
@@ -435,6 +460,7 @@ PLISTEOF
 cat > "$PKG_SCRIPTS/postinstall" << 'SCRIPTEOF'
 #!/bin/bash
 # Stop an old input method server before refreshing Launch Services.
+killall keytao-voice 2>/dev/null || true
 killall KeyTaoIME 2>/dev/null || true
 killall imklaunchagent 2>/dev/null || true
 killall TextInputMenuAgent 2>/dev/null || true
