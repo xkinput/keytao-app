@@ -1,5 +1,10 @@
 #![cfg(not(target_os = "android"))]
 
+#[cfg(target_os = "macos")]
+mod voice;
+#[cfg(target_os = "macos")]
+pub use voice::*;
+
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::os::raw::c_char;
