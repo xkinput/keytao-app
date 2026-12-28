@@ -8,6 +8,8 @@ members = [
   "crates/keytao-core",
   "crates/keytao-core-ffi",
   "crates/keytao-speech",
+  "crates/keytao-voice",
+  "crates/keytao-voice-helper",
   "crates/keytao-ime-ipc",
   "crates/keytao-theme",
   "crates/keytao-schema-logo",

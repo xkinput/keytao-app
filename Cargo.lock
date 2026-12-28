@@ -1885,6 +1885,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "keytao-voice"
+version = "4.0.0-alpha.2"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "keytao-voice-helper"
+version = "4.0.0-alpha.2"
+dependencies = [
+ "keytao-speech",
+ "keytao-voice",
+ "libc",
+ "windows",
+]
+
+[[package]]
 name = "keytao-windows-ime"
 version = "4.0.0-alpha.2"
 dependencies = [
