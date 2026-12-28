@@ -467,15 +467,34 @@ func testSessionPolicy() {
         now: 2.30, isActive: true, currentClient: nil, currentHostPID: 100, isSecureInput: false
     ) == .cancel)
 
-    // Composition hides bar; finished text uses two-step pure actions (Rule 1).
+    // Composition hides bar; starting hides bar; finished text uses two-step pure actions (Rule 1 & 2).
+    check(!VoiceSessionPolicy.shouldShowBar(phase: .hidden, hasComposition: false))
+    check(!VoiceSessionPolicy.shouldShowBar(phase: .starting, hasComposition: false))
     check(!VoiceSessionPolicy.shouldShowBar(phase: .listening, hasComposition: true))
     check(VoiceSessionPolicy.shouldShowBar(phase: .listening, hasComposition: false))
 
+    // Starting phase key handling: Esc cancels and is swallowed; secure input cancels; ordinary keys pass through.
+    check(policy.handleKeyDown(
+        keyCode: UInt16(kVK_Escape), isRepeat: false, isVoiceShortcut: false,
+        isEscape: true, isSecureInput: false, voiceAvailable: true, activePhase: .starting
+    ) == .cancelVoice)
+    check(policy.handleKeyUp(keyCode: UInt16(kVK_Escape)), "Esc in starting must be swallowed")
+    check(policy.handleKeyDown(
+        keyCode: UInt16(kVK_ANSI_A), isRepeat: false, isVoiceShortcut: false,
+        isEscape: false, isSecureInput: true, voiceAvailable: true, activePhase: .starting
+    ) == .cancelVoice)
+    check(policy.handleKeyDown(
+        keyCode: UInt16(kVK_ANSI_A), isRepeat: false, isVoiceShortcut: false,
+        isEscape: false, isSecureInput: false, voiceAvailable: true, activePhase: .starting
+    ) == .passThrough)
+
     policy.enqueuePendingCommit(text: "语音文本", now: 100.0)
     check(policy.nextPendingCommitAction(now: 105.0, hasComposition: true, canWriteField: true) == .none)
-    check(policy.nextPendingCommitAction(now: 106.0, hasComposition: false, canWriteField: true) == .writeText("语音文本"))
-    policy.recordWriteOutcome(written: true, now: 106.0)
-    check(!policy.hasPendingCommit)
+    let action1 = policy.nextPendingCommitAction(now: 106.0, hasComposition: false, canWriteField: true)
+    guard case let .writeText(pending1) = action1, pending1.text == "语音文本" else {
+        fail("expected .writeText(语音文本), got \(action1)")
+    }
+    check(!policy.hasPendingCommit, "nextPendingCommitAction must take pendingCommit OUT before insertText")
 
     // Rule 1a + 1b: composition open 10 s -> commits composition alone; 10 s refusal retry starts at FIRST write try!
     policy.enqueuePendingCommit(text: "超时后重试", now: 200.0)
@@ -483,15 +502,25 @@ func testSessionPolicy() {
     check(policy.nextPendingCommitAction(now: 210.0, hasComposition: true, canWriteField: true) == .commitComposition)
     check(policy.hasPendingCommit, "step (a) must not clear voice text")
     // Composition closed at 210.1 -> first write attempt starts 10 s refusal clock at 210.1!
-    check(policy.nextPendingCommitAction(now: 210.1, hasComposition: false, canWriteField: true) == .writeText("超时后重试"))
-    policy.recordWriteOutcome(written: false, now: 210.1)
-    check(policy.hasPendingCommit, "first refusal after 10 s composition wait must NOT drop immediately")
-    check(policy.nextPendingCommitAction(now: 219.9, hasComposition: false, canWriteField: true) == .writeText("超时后重试"))
-    policy.recordWriteOutcome(written: false, now: 219.9)
+    guard case let .writeText(try1) = policy.nextPendingCommitAction(now: 210.1, hasComposition: false, canWriteField: true),
+          try1.text == "超时后重试" else {
+        fail("expected first writeText try")
+    }
+    check(!policy.hasPendingCommit, "pendingCommit must be empty while write is in flight")
+    check(policy.restoreRefusedPendingCommit(try1, now: 210.1), "first refusal after 10 s composition wait must be restored")
     check(policy.hasPendingCommit)
-    check(policy.nextPendingCommitAction(now: 220.1, hasComposition: false, canWriteField: true) == .writeText("超时后重试"))
-    policy.recordWriteOutcome(written: false, now: 220.1)
-    check(!policy.hasPendingCommit, "refused voice text must be dropped 10 s after FIRST write try")
+    guard case let .writeText(try2) = policy.nextPendingCommitAction(now: 219.9, hasComposition: false, canWriteField: true),
+          try2.text == "超时后重试" else {
+        fail("expected retry within 10 s")
+    }
+    check(policy.restoreRefusedPendingCommit(try2, now: 219.9))
+    check(policy.hasPendingCommit)
+    guard case let .writeText(try3) = policy.nextPendingCommitAction(now: 220.1, hasComposition: false, canWriteField: true),
+          try3.text == "超时后重试" else {
+        fail("expected final retry at 10 s")
+    }
+    check(!policy.restoreRefusedPendingCommit(try3, now: 220.1), "refused voice text must be dropped 10 s after FIRST write try")
+    check(!policy.hasPendingCommit)
 }
 
 // MARK: - 6. Layout, placement, contrast, ink centering, and real rendering
@@ -544,8 +573,10 @@ func testLayoutPlacementAndRendering() {
         VoiceBarLayoutEngine.measureSingleLineText(text, font: .systemFont(ofSize: size))
     }
 
-    // Hidden returns nil.
+    // Hidden and starting both return nil (no bar).
     check(VoiceBarLayoutEngine.layout(theme: light, phase: .hidden, text: "", measureText: measure) == nil)
+    check(VoiceBarLayoutEngine.layout(theme: light, phase: .starting, text: "", measureText: measure) == nil)
+    check(VoiceBarErrorSpec.forPhase(.starting) == nil)
 
     // Corner radius clamped at half barHeight (19).
     let bigLayout = VoiceBarLayoutEngine.layout(theme: bigCorner, phase: .listening, text: "你好", measureText: measure)!
@@ -597,9 +628,10 @@ func testLayoutPlacementAndRendering() {
     let visualCenter = baselineY + ink.origin.y + ink.height * 0.5
     check(abs(visualCenter - 19.0) <= 1.0, "ink center \(visualCenter) should be near 19.0")
 
-    // Real VoiceBarPanel offscreen render succeeds at 2x for all states.
+    // Real VoiceBarPanel offscreen render returns nil for hidden/starting and succeeds at 2x for all visible states.
     _ = NSApplication.shared
     let panel = VoiceBarPanel()
+    check(panel.renderSnapshotImage(view: VoiceView(epoch: 0, dictation: 1, phase: .starting, text: "", level: 0), theme: light) == nil)
     let states: [VoiceView] = [
         VoiceView(epoch: 1, dictation: 1, phase: .listening, text: "", level: 0.5),
         VoiceView(epoch: 2, dictation: 1, phase: .listening, text: "我这边大概七点", level: 0.7),
@@ -1078,14 +1110,32 @@ final class FakeSpeechRecognizerDriver: SpeechRecognizerDriver {
 }
 
 final class FakeSenseVoiceFFI: SenseVoiceFFI {
+    private struct WireView: Encodable {
+        let epoch: UInt64
+        let dictation: UInt64
+        let phase: String
+        let text: String
+        let level: Float
+        let active: Bool
+    }
+
     var nextHandleRaw: Int = 1
     var createdPaths: [String] = []
     var freedCount = 0
     var toggleCount = 0
     var cancelCount = 0
+    var viewJSONCalls = 0
     var pushedSamples: [Int16] = []
-    var currentView: VoiceView = .hidden
+    /// Raw Rust-side phase (`.hidden` during `InternalStage::Starting`, paired with `isActive = true`).
+    var rawPhase: String = "hidden"
+    var isActive: Bool = false
+    var epoch: UInt64 = 0
+    var dictation: UInt64 = 0
+    var text: String = ""
+    var level: Float = 0
     var pendingText: String?
+    /// If true, toggle from idle enters `no_model` instead of `Starting`.
+    var missingModel = false
 
     func create(helperPath: String) -> UnsafeMutableRawPointer? {
         createdPaths.append(helperPath)
@@ -1098,17 +1148,79 @@ final class FakeSenseVoiceFFI: SenseVoiceFFI {
 
     func toggle(_ handle: UnsafeMutableRawPointer) {
         toggleCount += 1
-        if currentView.phase == .listening {
-            currentView.phase = .converting
-            currentView.epoch &+= 1
-        } else if currentView.phase == .hidden || currentView.phase.isError {
-            // Mirrors real `keytao_voice::Dictation::toggle_at` which wipes unread completed_text.
-            pendingText = nil
-            currentView.dictation &+= 1
-            currentView.phase = .listening
-            currentView.text = ""
-            currentView.epoch &+= 1
+        if rawPhase == "converting" {
+            return
         }
+        if rawPhase == "listening" {
+            rawPhase = "converting"
+            level = 0
+            epoch &+= 1
+            return
+        }
+        if rawPhase == "hidden" && isActive {
+            // Mirrors `Dictation::toggle` during `InternalStage::Starting`: cancels to Idle/Hidden.
+            rawPhase = "hidden"
+            isActive = false
+            text = ""
+            level = 0
+            epoch &+= 1
+            return
+        }
+        // Idle or Error -> start new dictation (or no_model).
+        dictation &+= 1
+        text = ""
+        level = 0
+        epoch &+= 1
+        if missingModel {
+            rawPhase = "no_model"
+            isActive = true
+        } else {
+            // Mirrors real `keytao_voice::Dictation` InternalStage::Starting:
+            // phase stays "hidden" while active == true until helper sends `ready`.
+            rawPhase = "hidden"
+            isActive = true
+        }
+    }
+
+    func emitReady() {
+        guard rawPhase == "hidden" && isActive else { return }
+        rawPhase = "listening"
+        epoch &+= 1
+    }
+
+    func emitUpdate(_ nextText: String, level nextLevel: Float = 0.5) {
+        guard rawPhase == "listening" else { return }
+        text = nextText
+        level = nextLevel
+    }
+
+    func emitDone(_ finalText: String) {
+        guard rawPhase == "listening" || rawPhase == "converting" else { return }
+        if !finalText.isEmpty {
+            pendingText = finalText
+        }
+        rawPhase = "hidden"
+        isActive = false
+        text = ""
+        level = 0
+        epoch &+= 1
+    }
+
+    func emitError(_ errorPhase: String = "failed") {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingText = text
+            rawPhase = "hidden"
+            isActive = false
+            text = ""
+            level = 0
+            epoch &+= 1
+            return
+        }
+        rawPhase = errorPhase
+        isActive = true
+        text = ""
+        level = 0
+        epoch &+= 1
     }
 
     func push(_ handle: UnsafeMutableRawPointer, samples: UnsafePointer<Int16>, count: Int) {
@@ -1117,14 +1229,25 @@ final class FakeSenseVoiceFFI: SenseVoiceFFI {
 
     func cancel(_ handle: UnsafeMutableRawPointer) {
         cancelCount += 1
-        currentView.phase = .hidden
-        currentView.text = ""
-        currentView.epoch &+= 1
+        rawPhase = "hidden"
+        isActive = false
+        text = ""
+        level = 0
+        epoch &+= 1
         pendingText = nil
     }
 
     func viewJSON(_ handle: UnsafeMutableRawPointer) -> String? {
-        guard let data = try? JSONEncoder().encode(currentView) else { return nil }
+        viewJSONCalls += 1
+        let wire = WireView(
+            epoch: epoch,
+            dictation: dictation,
+            phase: rawPhase,
+            text: text,
+            level: level,
+            active: isActive
+        )
+        guard let data = try? JSONEncoder().encode(wire) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -1198,7 +1321,28 @@ func testEnginesAndHelperLocator() {
         NSError(domain: "kAFAssistantErrorDomain", code: 1110)
     ))
 
-    // 3. SenseVoiceEngine with FakeSenseVoiceFFI (Rule 9 recorder error with text, device change).
+    // Defect D8: SystemVoiceEngine.handleDeviceChange transitions to converting (with text)
+    // or noMicrophone (when input device disappeared with no text).
+    now = 80.0
+    sysEngine.toggle(now: now)
+    let taskDev1 = driver.tasks.last!
+    taskDev1.onResult(taskDev1.id, "设备切换前", false)
+    sysEngine.handleDeviceChange(hasInputDevice: true, now: 81.0)
+    check(sysEngine.view(now: 81.0).phase == .converting, "SystemVoiceEngine.handleDeviceChange must end like pause")
+    check(taskDev1.endAudioCalls == 1)
+    taskDev1.onResult(taskDev1.id, "设备切换前完整", true)
+    check(sysEngine.takeText() == "设备切换前完整")
+
+    now = 90.0
+    sysEngine.toggle(now: now)
+    let taskDev2 = driver.tasks.last!
+    sysEngine.handleDeviceChange(hasInputDevice: false, now: 90.5)
+    check(sysEngine.view(now: 90.5).phase == .noMicrophone, "SystemVoiceEngine.handleDeviceChange without mic & text must show noMicrophone")
+    check(taskDev2.cancelCalls == 1)
+    sysEngine.dismissError(now: 90.6)
+    check(sysEngine.view(now: 90.6).phase == .hidden)
+
+    // 3. SenseVoiceEngine with FakeSenseVoiceFFI (starting phase, device change, Rule 9 recorder error).
     let ffi = FakeSenseVoiceFFI()
     let svEngine = SenseVoiceEngine(
         helperPathProvider: { exeFile.path },
@@ -1206,10 +1350,38 @@ func testEnginesAndHelperLocator() {
         clock: { now }
     )
     svEngine.toggle(now: now)
-    check(svEngine.view(now: now).phase == .listening)
+    check(svEngine.view(now: now).phase == .starting, "hidden + active=true must decode as .starting")
+    check(svEngine.isActive && svEngine.isListening)
     pcm.withUnsafeBufferPointer { svEngine.pushAudio(samples: $0, level: 0.3) }
-    check(ffi.pushedSamples == [10, 20, 30])
-    ffi.currentView.text = "半句本地识别"
+    check(ffi.pushedSamples == [10, 20, 30], "audio pushed during starting must reach FFI")
+
+    // Device change during starting cancels helper cleanly.
+    svEngine.handleDeviceChange(hasInputDevice: true, now: now)
+    check(svEngine.view(now: now).phase == .hidden && !svEngine.isActive, "device change during starting must cancel helper")
+
+    // Recorder error during starting cancels helper cleanly.
+    svEngine.toggle(now: now)
+    check(svEngine.view(now: now).phase == .starting)
+    svEngine.handleRecorderError(hasInputDevice: true, now: now)
+    check(svEngine.view(now: now).phase == .hidden && !svEngine.isActive, "recorder error during starting must cancel helper")
+
+    // Device change during listening: with input device -> converting; without device & no text -> cancelled.
+    svEngine.toggle(now: now)
+    ffi.emitReady()
+    check(svEngine.view(now: now).phase == .listening)
+    svEngine.handleDeviceChange(hasInputDevice: true, now: now)
+    check(svEngine.view(now: now).phase == .converting, "SenseVoice handleDeviceChange with mic must finish like pause")
+    svEngine.cancel(now: now)
+
+    svEngine.toggle(now: now)
+    ffi.emitReady()
+    svEngine.handleDeviceChange(hasInputDevice: false, now: now)
+    check(svEngine.view(now: now).phase == .hidden, "SenseVoice handleDeviceChange without mic & text must cancel")
+
+    // Recorder error during listening with text delivers text (Rule 9).
+    svEngine.toggle(now: now)
+    ffi.emitReady()
+    ffi.emitUpdate("半句本地识别")
     svEngine.handleRecorderError(hasInputDevice: true, now: now)
     check(svEngine.takeText() == "半句本地识别", "SenseVoice recorder error must deliver recognized text")
     svEngine.shutdown()
@@ -1428,6 +1600,8 @@ func testCoordinatorIntegration() {
     let speechDriver = FakeSpeechRecognizerDriver()
     let senseFFI = FakeSenseVoiceFFI()
     var createdPanels: [FakeBarPanel] = []
+    var openedURLs: [URL] = []
+    var openedAppURLs: [URL] = []
     var recorderCreated = false
     var backendCreated = false
 
@@ -1463,8 +1637,8 @@ func testCoordinatorIntegration() {
         },
         themeProvider: { makeTheme(dark: false) },
         reduceMotionProvider: { false },
-        openURL: { _ in },
-        openAppAction: { _ in },
+        openURL: { openedURLs.append($0) },
+        openAppAction: { openedAppURLs.append($0) },
         autoScheduleTimer: false
     )
 
@@ -1618,20 +1792,122 @@ func testCoordinatorIntegration() {
     check(coordinator.isRecordingAudio, "Dictation 2 must start cleanly after writing Dictation 1")
     coordinator.cancelForDeactivate(controller: controller)
 
-    // Same quick-second-shortcut test on SenseVoice (where Dictation::toggle_at wipes unread completed_text!).
+    // Same quick-second-shortcut test on SenseVoice (starting phase + ready + done + quick re-toggle).
     engineChoice = .senseVoice
     now = 1420.0
     controller.insertedTexts.removeAll()
+    let panelsBeforeSV = createdPanels.count
     check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
     _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
-    senseFFI.pendingText = "本地第一句未取"
-    senseFFI.currentView.phase = .hidden
+    // In `.starting`: recording, observers, session stay; NO bar yet!
+    check(coordinator.isRecordingAudio && sysEvents.isObserving && coordinator.isHandlingSession,
+          "SenseVoice starting phase must keep recording, observers, and session active")
+    check(createdPanels.count == panelsBeforeSV, "SenseVoice starting phase must NOT show a bar before ready")
+    // Poll ticks during starting must NOT tear down recording/session.
+    now = 1420.1
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && sysEvents.isObserving && coordinator.isHandlingSession)
+    check(createdPanels.count == panelsBeforeSV)
+    // Helper sends ready -> bar shows!
+    senseFFI.emitReady()
+    senseFFI.emitUpdate("本地识别中")
+    now = 1420.2
+    coordinator.pollTick()
+    check(createdPanels.count == panelsBeforeSV + 1 && createdPanels.last?.isVisible == true)
+    senseFFI.emitDone("本地第一句未取")
+    // Press shortcut again BEFORE pollTick drains takeText, WITH reentrant insertText (Round 2 Blocking #2)!
+    controller.onInsertText = { _ in
+        coordinator.notifyCompositionChanged(controller: controller)
+    }
     now = 1421.02
     check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
     _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
-    check(controller.insertedTexts == ["本地第一句未取"], "coordinator must drain SenseVoice text before toggle wipes it")
+    controller.onInsertText = nil
+    check(controller.insertedTexts == ["本地第一句未取"],
+          "reentrant quick second shortcut must write text ONCE, never twice")
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+          "Dictation 2 must be starting cleanly after writing Dictation 1")
+    // Esc during `.starting` cancels and is swallowed!
+    check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client1))
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession && !sysEvents.isObserving)
+    check(coordinator.handleKeyDown(makeEscKey(isRepeat: true), controller: controller, client: client1))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)))
+
+    // Shortcut again during `.starting` ends it cleanly!
+    now = 1430.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession)
+    now = 1430.05
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession && !sysEvents.isObserving,
+          "second shortcut during starting must cancel cleanly")
+
+    // Recorder error & device change during `.starting` cancel helper and show error (Round 2 Finding #1).
+    now = 1440.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    recorder.onEnded?(recorder.activeToken!, .error(hasInputDevice: true))
+    check(!coordinator.isRecordingAudio && !senseFFI.isActive, "recorder error during starting must cancel helper")
+    check(createdPanels.last?.lastView?.phase == .failed)
     coordinator.cancelForDeactivate(controller: controller)
+
+    now = 1445.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    recorder.onEnded?(recorder.activeToken!, .deviceChanged(hasInputDevice: false))
+    check(!coordinator.isRecordingAudio && !senseFFI.isActive, "device removal during starting must cancel helper")
+    check(createdPanels.last?.lastView?.phase == .noMicrophone)
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // Requirement 4: ZERO FFI calls on ordinary keys & notifications when idle AFTER SenseVoice use!
+    let ffiViewsBeforeIdleKeys = senseFFI.viewJSONCalls
+    for _ in 0..<25 {
+        check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client1))
+    }
+    coordinator.notifyFocusOrClientChanged(controller: controller, client: client1, isActive: true)
+    coordinator.notifyCompositionChanged(controller: controller)
+    check(senseFFI.viewJSONCalls == ffiViewsBeforeIdleKeys,
+          "idle ordinary keys and notifications must NEVER call FFI viewJSON after SenseVoice use")
+
+    // Reentrant toggle() on System engine too + definite refusal restore preserving writeFirstAttemptAt!
     engineChoice = .system
+    now = 1450.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskReentToggle = speechDriver.tasks.last!
+    taskReentToggle.onResult(taskReentToggle.id, "重入快捷键只写一次", true)
+    controller.onInsertText = { _ in
+        coordinator.notifyCompositionChanged(controller: controller)
+    }
+    now = 1451.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    controller.onInsertText = nil
+    check(controller.insertedTexts == ["重入快捷键只写一次"],
+          "reentrant toggle() insertVoiceText must write ONCE, never twice")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // Definite refusal during toggle() puts text back with its timestamp and retries on pollTick!
+    now = 1460.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskRefuseToggle = speechDriver.tasks.last!
+    taskRefuseToggle.onResult(taskRefuseToggle.id, "拒绝后放回", true)
+    controller.refuseInsert = true
+    now = 1461.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(controller.insertedTexts.isEmpty && coordinator.isHandlingSession,
+          "definite refusal during toggle must restore pending text and not start next dictation")
+    now = 1470.5 // 9.5 s after first attempt at 1461.0 -> still retrying
+    controller.refuseInsert = false
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["拒绝后放回"], "restored pending text must retry and succeed within 10 s")
+    check(!coordinator.isHandlingSession)
 
     // 8. Stale recorder callback from Dictation 1 ignored during Dictation 2 (Finding 7, Rule 7).
     now = 1500.0
@@ -1655,6 +1931,151 @@ func testCoordinatorIntegration() {
     check(coordinator.isRecordingAudio, "stale callback from Dictation 1 must not clobber Dictation 2")
     recorder.autoComplete = .started
     coordinator.cancelForDeactivate(controller: controller)
+
+    // 8b. Defect D2: late callback after stopAudioCapture WITHOUT starting a new dictation is ignored!
+    now = 1520.0
+    controller.insertedTexts.removeAll()
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskD2 = speechDriver.tasks.last!
+    let tokenD2 = recorder.activeToken!
+    let lateEndedD2 = recorder.onEnded!
+    let lateCompletionD2 = recorder.onCompletion!
+    taskD2.onResult(taskD2.id, "转换中忽略迟到回调", false)
+    // Press shortcut again -> calls stopAudioCapture (bumps token) and enters `.converting`.
+    now = 1521.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(!coordinator.isRecordingAudio)
+    // Fire late callbacks using the pre-stop token WITHOUT starting a new dictation!
+    lateEndedD2(tokenD2, .error(hasInputDevice: false))
+    lateCompletionD2(tokenD2, .noMicrophone)
+    // Converting must NOT be clobbered by stale callbacks; final text still delivers!
+    taskD2.onResult(taskD2.id, "转换中忽略迟到回调", true)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["转换中忽略迟到回调"],
+          "Defect D2: late recorder callback after stopAudioCapture must be ignored")
+    check(!coordinator.isHandlingSession)
+
+    // 8c. Defect D4: notifyFocusOrClientChanged cancels on controller/client/isActive change & clears swallowed keys!
+    now = 1540.0
+    let otherController = FakeTextClientController()
+    let otherClient = NSObject()
+    otherController.currentClient = otherClient
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession)
+    coordinator.notifyFocusOrClientChanged(controller: otherController, client: otherClient, isActive: true)
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession,
+          "Defect D4: switching controller via notifyFocusOrClientChanged must cancel dictation")
+
+    // Different client on SAME controller cancels immediately.
+    now = 1545.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    coordinator.notifyFocusOrClientChanged(controller: controller, client: otherClient, isActive: true)
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession,
+          "Defect D4: switching client on same controller via notifyFocusOrClientChanged must cancel")
+
+    // isActive == false cancels and clears swallowed keys.
+    now = 1550.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    // Keep shortcut key swallowed (no keyUp yet), then notify focus lost!
+    coordinator.notifyFocusOrClientChanged(controller: controller, client: client1, isActive: false)
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession)
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)),
+          "Defect D4: notifyFocusOrClientChanged(isActive: false) must clear swallowed keys")
+
+    // 8d. Defect D8: coordinator device change on BOTH System and SenseVoice engines!
+    now = 1560.0
+    controller.insertedTexts.removeAll()
+    engineChoice = .system
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let taskD8 = speechDriver.tasks.last!
+    taskD8.onResult(taskD8.id, "系统切设备", false)
+    recorder.onEnded?(recorder.activeToken!, .deviceChanged(hasInputDevice: true))
+    check(!coordinator.isRecordingAudio && taskD8.endAudioCalls == 1,
+          "Defect D8: System device change must endAudio and enter converting")
+    check(createdPanels.last?.lastView?.phase == .converting)
+    taskD8.onResult(taskD8.id, "系统切设备完成", true)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["系统切设备完成"])
+
+    // SenseVoice device change while listening (with mic -> converting -> done).
+    now = 1570.0
+    controller.insertedTexts.removeAll()
+    engineChoice = .senseVoice
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    senseFFI.emitReady()
+    coordinator.pollTick()
+    recorder.onEnded?(recorder.activeToken!, .deviceChanged(hasInputDevice: true))
+    check(!coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .converting,
+          "SenseVoice device change with mic must enter converting")
+    senseFFI.emitDone("本地切设备完成")
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["本地切设备完成"])
+    engineChoice = .system
+
+    // 8e. dismissErrorNow via ordinary key on both local error and backend error!
+    now = 1580.0
+    perms.decision = .deny(.microphone)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(createdPanels.last?.lastView?.phase == .noPermission && coordinator.isHandlingSession)
+    check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client1),
+          "ordinary key during error must pass through while dismissing error")
+    check(!coordinator.isHandlingSession && createdPanels.last?.isVisible == false,
+          "dismissErrorNow must hide bar and end session")
+    perms.decision = .grant
+
+    // Backend error (no_model) dismissed by ordinary key, followed by zero FFI calls while idle!
+    now = 1585.0
+    engineChoice = .senseVoice
+    senseFFI.missingModel = true
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(createdPanels.last?.lastView?.phase == .noModel && coordinator.isHandlingSession)
+    check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client1))
+    check(!coordinator.isHandlingSession)
+    let viewsAfterDismiss = senseFFI.viewJSONCalls
+    check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client1))
+    check(senseFFI.viewJSONCalls == viewsAfterDismiss, "after dismissErrorNow, idle keys must not call FFI")
+    senseFFI.missingModel = false
+    engineChoice = .system
+
+    // 8f. Both bar buttons: openSettings (mic & speech) and openModelDownload!
+    now = 1590.0
+    openedURLs.removeAll()
+    openedAppURLs.removeAll()
+    perms.decision = .deny(.microphone)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    createdPanels.last?.onButtonAction?(.openSettings)
+    check(openedURLs.count == 1 && openedURLs[0].absoluteString.contains("Privacy_Microphone"),
+          "openSettings button must open Privacy_Microphone URL for mic denial")
+    check(!coordinator.isHandlingSession)
+
+    perms.decision = .deny(.speechRecognition)
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    createdPanels.last?.onButtonAction?(.openSettings)
+    check(openedURLs.count == 2 && openedURLs[1].absoluteString.contains("Privacy_SpeechRecognition"),
+          "openSettings button must open Privacy_SpeechRecognition URL for speech denial")
+    check(!coordinator.isHandlingSession)
+    perms.decision = .grant
+
+    engineChoice = .senseVoice
+    senseFFI.missingModel = true
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    createdPanels.last?.onButtonAction?(.openModelDownload)
+    check(openedAppURLs.count == 1 && openedAppURLs[0].absoluteString == VoiceBarMetrics.voiceModelDownloadURI,
+          "openModelDownload button must open keytao://ime/voice")
+    check(!coordinator.isHandlingSession)
+    senseFFI.missingModel = false
+    engineChoice = .system
 
     // 9. Sleep, screen lock, fast user switching (Finding 4, Rule 10).
     for i in 0..<3 {
