@@ -1,6 +1,8 @@
 <h1><img src="packaging/icons/icon.png" width="40" height="40" align="left" alt="">&nbsp;KeyTao 输入法</h1>
 
-KeyTao 是支持 macOS、Windows、Linux、Android 和 iOS 的系统输入法，用同一套配置、主题和方案库在桌面与手机上工作。内置 [Rime](https://github.com/rime/librime) 和 [ime-jd](https://github.com/hronro/ime-jd) 双引擎，可运行音形码、全拼、双拼、整句或自定义方案。
+KeyTao 是开源的系统输入法，支持 macOS、Windows、Linux、Android 和 iOS。五个系统用的是同一个 App，方案、主题和键盘布局调好以后，可以带到另一台设备上接着用。
+
+[Rime](https://github.com/rime/librime) 和 [ime-jd](https://github.com/hronro/ime-jd) 两个引擎都已内置，音形码、双拼、全拼和自己写的方案都能用。
 
 [下载 Releases](https://github.com/xkinput/keytao-app/releases) · [安装页](https://keytao.rea.ink/install) · [主题图鉴](docs/themes/README.md) · [使用说明](docs/usage.md)
 
@@ -13,9 +15,11 @@ KeyTao 是支持 macOS、Windows、Linux、Android 和 iOS 的系统输入法，
 
 <p align="center"><sub>截图来自 4.0 预览版 · <a href="docs/images/showcase.jpg">浅色大图</a> · <a href="docs/images/showcase-dark.jpg">深色大图</a> · <a href="docs/images/showcase/">各端原图</a></sub></p>
 
+## 特性
+
 ### 五个系统，同一套体验
 
-macOS、Windows、Linux、Android 和 iOS 共用同一份 Rust 核心、方案管理逻辑与主题格式，换一台设备不必从头重配。各端界面保持一致的深浅色外观，内置 42 套主题（Android 12 及以上另提供跟随系统取色的 Material You，共 43 套），输入方案、皮肤和键盘布局都可以导出后在另一台设备上导入。
+电脑和手机上的 App 是同一套界面，只按屏幕大小调整排布。输入方案、主题和键盘布局都能导出，在另一台设备上导入就能用。登录后，键道6的自造词可以在设备之间双向同步。
 
 <p align="center">
   <picture>
@@ -30,23 +34,36 @@ macOS、Windows、Linux、Android 和 iOS 共用同一份 Rust 核心、方案�
 
 ### 主题边改边看
 
-在桌面端的「皮肤与键盘」页可以同时看到桌面候选框和移动端键盘两份实时预览。进入主题编辑器后，可在「PC」与「移动端」之间切换编辑目标，并分别调整浅色和深色外观，修改强调色、圆角、按键阴影、字号或背景图时预览立即刷新。编辑完成的主题可以复制分享串或导出为 JSON 文件，再在手机或另一台电脑上导入使用（Linux GNOME IBus 桌面环境使用系统原生候选栏）。
+改主题时，键盘或候选框就在旁边跟着变。在电脑上可以改手机键盘的样子，在手机上也可以改电脑的候选框，浅色和深色分开设置。
+
+App 自带四十多套主题，有素色的，也有图片背景的，可以挑一套改成自己的。改好后复制成一段文字或导出成文件，发给别人也行。GNOME 桌面的候选框由系统绘制，不跟随主题。
 
 <p align="center">
-  <img src="docs/images/demo/theme-editing.gif" width="740" alt="主题编辑时桌面候选框与移动端键盘同步刷新预览">
+  <img src="docs/images/demo/theme-editing.gif" width="760" alt="在主题编辑器中调整强调色、圆角、按键底色、切换 PC 预览并设置背景图">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/skin-dark.webp">
+    <img src="docs/images/showcase/skin-light.webp" width="840" alt="桌面端皮肤与键盘页，展示深海潮汐图片主题与双端实时预览">
+  </picture>
 </p>
 
 ### 按键特效可以叠加
 
-Android 和 iOS 触屏键盘的按键特效分为三层，可以自由组合，在桌面端主题编辑器的「移动端」视图也能直接试按预览。键帽特效有 11 种（下沉、缩放、回弹、果冻、上浮、光晕、闪光、涟漪、描边、字符弹出、变色），叠加特效有 8 种（光环、火花、彩纸、星星、气泡、波纹、墨迹、飞字），邻键特效有 4 种（避让、收缩、多米诺、晃动），另可单独调节特效色、特效时长（0 到 200 ms）与 4 档动效节奏预设。
+手机键盘的按键特效有三层。键帽特效作用在按下的键上，例如果冻、涟漪和上浮；叠加特效从键上散开，例如彩纸、星星和飞字；邻键特效带动旁边的键，例如避让和多米诺。
+
+三层各选一种搭配起来用，颜色和时长也可以调。现在有 11 种键帽特效、8 种叠加特效和 4 种邻键特效，在编辑器里点按键就能试。
 
 <p align="center">
   <img src="docs/images/demo/press-effects.gif" width="720" alt="触屏键盘四组键帽特效、叠加特效与邻键特效组合演示">
 </p>
 
-### 细到每个键的设置
+### 每个键都能改
 
-主题编辑器按平台拆成明确分组：移动端有背景与纹理、全局与按键、字体、功能键、按键细节、动效与特效、候选栏和工具栏共 8 组，PC 有背景与材质、全局与布局、字体、面板、候选、翻页按钮和模式提示共 7 组。五个平台都可以从本机已安装的中文字体里挑选候选框和键盘字体（字重设置生效于 macOS、Android 和 iOS，主题跨系统使用时会自动匹配同类字体）。需要改键位时，键盘布局编辑器支持逐键设置键面文字、输入值、上下提示、Rime 编码值、键宽权重、跨行数、配色分组、长按候选、槽位助记，以及轻按、长按和上下左右四向滑动动作；整盘可调高度、间距、数字行模式、多键盘层和候选工具栏。
+主题编辑器里，手机键盘有 8 组设置，电脑候选框有 7 组，圆角、阴影、边距和字号都可以单独调。字体从系统已安装的中文字体里选。
+
+键位在布局编辑器里改：每个键显示什么、输入什么，点按、长按和向四个方向滑动各做什么，都由你定。键宽、键盘高度、数字行和候选工具栏也可以改。
 
 <p align="center">
   <picture>
@@ -57,7 +74,9 @@ Android 和 iOS 触屏键盘的按键特效分为三层，可以自由组合，�
 
 ### 引擎和方案自己选
 
-KeyTao 内置 Rime 和 ime-jd 两套引擎。Rime 适合音形码、全拼、双拼和整句方案，支持 Lua 处理器、语法模型、水杉候选重排和 Easy English 英文混输；ime-jd 面向 1 至 6 位小写字母及前置分号编码的码表方案，在 App 内将兼容方案词库转换后即可直接切换。已有自己的 Rime 配置时，可以从「方案库 → 添加方案」导入本地文件夹、ZIP、7z 压缩包或 Git 仓库，多方案包支持勾选要启用的子方案。
+方案库里有键道6、星猫键道、雾凇拼音、万象拼音等方案，下载后就能切换。已经有自己的 Rime 配置，可以从文件夹、ZIP、7z 或 Git 仓库导入。
+
+ime-jd 适合键道这类码表方案，兼容的词库在 App 里转换一次，就可以从 Rime 切过去。
 
 <p align="center">
   <picture>
@@ -66,12 +85,29 @@ KeyTao 内置 Rime 和 ime-jd 两套引擎。Rime 适合音形码、全拼、双
   </picture>
 </p>
 
-### AI 辅助输入
+### 跟着键盘学键位
 
-AI 功能默认关闭，需要登录 KeyTao 账号并具备可用额度（试用、订阅或加油包，用完即停，不自动续费）；开启后，最近上屏文字、预编辑候选或输入到工作台的文本会发送到 KeyTao 服务器处理。云端联想与错字纠错支持五个系统，桌面端按 Tab 采纳或原地纠错（macOS 在浏览器与 Electron 应用中需授予辅助功能权限），移动端轻点键盘上方云条胶囊（iOS 需开启「允许完全访问」）。润色（自然、正式、简洁、口语 4 种风格）、8 种语言互译以及边输边译和边输边润色在 macOS 浮窗（`⌃⌥A`、`⌃⌥T`、`⌃⌥P`）和 Android、iOS 键盘内可直接替换原文；Windows 和 Linux 通过状态栏菜单打开 App 工作台，生成结果后点击复制使用。
+刚换新方案时，编码记不住很正常。「键位编码学习」把一句话拆成词，按你正在用的 Rime 方案显示每个词的编码，并在键盘图上标出下一个键。按错了会告诉你该按哪个，打完一句接着练下一句。
+
+句子可以用内置的，可以从在线句库获取，也可以贴一段自己的文字。
 
 <p align="center">
-  <img src="docs/images/demo/ai.gif" width="720" alt="AI 云端联想、错字修复、边输边译与润色演示">
+  <img src="docs/images/demo/learning.gif" width="760" alt="键位编码学习演示，逐键高亮下一步按键并提示误按键位">
+</p>
+
+### AI 辅助输入
+
+- 联想：接着刚打的字往下推荐词句，电脑按 Tab 上屏，手机点一下。
+- 纠错：找出同音和形近的错字，在原处改正。
+- 边输边译：打中文时同步给出译文，支持 8 种语言互译。
+- 润色：把一句话改得自然、正式、简洁或口语一些。
+
+在 macOS、Android 和 iOS 上，译文和润色结果可以直接替换原文。Windows 和 Linux 会打开 App 的 AI 页面，结果需要复制。
+
+AI 默认关闭，使用时需要登录并有可用额度。开启后，最近输入的文字会发送到 KeyTao 的服务器处理。
+
+<p align="center">
+  <img src="docs/images/demo/ai.gif" width="720" alt="AI 联想、纠错、边输边译与润色演示">
 </p>
 
 ## 支持的平台
@@ -118,7 +154,7 @@ App 内置的方案、附加方案、模型和推荐的 Git 方案，以及 App 
 
 ## 使用
 
-安装方案后点击「部署」即可启用 Rime，或在首页切换至 ime-jd 并转换兼容词库。日常输入、命令行开关、用户数据目录、语法模型参数、水杉候选重排、候选条改词与 Rime Lua 唤起编辑窗口的详细说明见 [docs/usage.md](docs/usage.md)。
+安装方案后点击「部署」即可启用 Rime，或在首页切换至 ime-jd 并转换兼容词库。日常输入、主题与按键设置明细、键位编码学习、AI 权限与快捷键、命令行开关、用户数据目录、语法模型参数、水杉候选重排、候选条改词与 Rime Lua 唤起编辑窗口的详细说明见 [docs/usage.md](docs/usage.md)。
 
 ## 开发
 
