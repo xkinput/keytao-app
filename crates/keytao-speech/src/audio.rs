@@ -23,7 +23,7 @@ pub const NOISE_FLOOR_RATIO: f32 = 1.65;
 
 /// Lower multiplier used while already inside an utterance (hysteresis) so quiet trailing
 /// syllables stay inside the utterance instead of triggering a premature pause cut.
-pub const NOISE_FLOOR_HOLD_RATIO: f32 = 1.35;
+pub const NOISE_FLOOR_HOLD_RATIO: f32 = 1.18;
 
 /// Upper cap for the tracked noise floor so steady noise/hum up to RMS 0.06 raises the
 /// floor above itself while loud sustained speech tones (> 0.12 RMS) remain active.

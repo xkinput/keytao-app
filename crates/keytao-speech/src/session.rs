@@ -14,8 +14,8 @@ use crate::error::Error;
 /// Minimum new samples in the open buffer before starting another live recognition pass (300 ms).
 const LIVE_STEP_SAMPLES: usize = SAMPLE_RATE * 3 / 10; // 4800
 
-/// Pause length after speech that triggers a permanent cut into `fixed` (600 ms).
-const PAUSE_CUT_SAMPLES: usize = SAMPLE_RATE * 6 / 10; // 9600
+/// Pause length after speech that triggers a permanent cut into `fixed` (~660 ms).
+const PAUSE_CUT_SAMPLES: usize = SAMPLE_RATE * 66 / 100; // 10_560
 
 /// Maximum open utterance length before forcing a quietest-place cut (15 s).
 const MAX_OPEN_SAMPLES: usize = SAMPLE_RATE * 15; // 240_000
@@ -30,12 +30,15 @@ const LONG_QUIET_EDGE_SAMPLES: usize = SAMPLE_RATE / 2; // 8_000
 /// Maximum pushed audio interval between status updates even when text has not changed (200 ms).
 const UPDATE_CADENCE_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
 
-/// Consecutive speech-like 20 ms frames required to confirm speech onset / resume after a pause.
+/// Consecutive speech-like 20 ms frames required to confirm speech onset after silence.
 /// Rejects isolated 20-40 ms keyboard clicks while catching all real syllables (>= 80 ms).
 const ONSET_FRAMES: usize = 4; // 80 ms
 
-/// Minimum trailing silence before requiring full `ONSET_FRAMES` confirmation again.
-const PAUSE_CONFIRM_GATE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
+/// Consecutive speech-like 20 ms frames required to resume after a mid-utterance pause.
+const RESUME_FRAMES: usize = 3; // 60 ms
+
+/// Minimum trailing silence before requiring `RESUME_FRAMES` confirmation again.
+const PAUSE_CONFIRM_GATE_SAMPLES: usize = FRAME_SAMPLES * 12; // 240 ms
 
 /// Live status snapshot emitted by a streaming [`Session`].
 #[derive(Debug, Clone, PartialEq)]
@@ -244,9 +247,10 @@ impl SpeechTracker {
             }
             recent.sort_by(|a, b| a.total_cmp(b));
             let p15 = recent[QUIET_FLOOR_WINDOW_FRAMES * 15 / 100];
+            let p50 = recent[QUIET_FLOOR_WINDOW_FRAMES / 2];
             let p90 = recent[QUIET_FLOOR_WINDOW_FRAMES * 90 / 100];
-            if p15 > self.noise_floor && p15 <= 0.008 && p90 <= p15 * 1.35 {
-                self.noise_floor = self.noise_floor * 0.55 + p15 * 0.45;
+            if p50 > self.noise_floor && p15 <= 0.008 && p90 <= p15 * 1.35 {
+                self.noise_floor = self.noise_floor * 0.55 + p50 * 0.45;
             }
         }
 
@@ -263,9 +267,10 @@ impl SpeechTracker {
             }
             tmp[..n].sort_by(|a, b| a.total_cmp(b));
             let p15 = tmp[n * 15 / 100];
+            let p50 = tmp[n / 2];
             let p90 = tmp[n * 90 / 100];
-            if p15 > self.noise_floor && p90 <= p15 * 1.6 {
-                self.noise_floor = self.noise_floor * 0.78 + p15 * 0.22;
+            if p50 > self.noise_floor && p90 <= p15 * 1.6 {
+                self.noise_floor = self.noise_floor * 0.78 + p50 * 0.22;
             }
         }
 
@@ -364,7 +369,7 @@ impl SpeechTracker {
                     self.onset_frames += 1;
                     self.utterance_silence_samples += FRAME_SAMPLES;
                     self.session_silence_samples += FRAME_SAMPLES as u64;
-                    if self.onset_frames >= ONSET_FRAMES {
+                    if self.onset_frames >= RESUME_FRAMES {
                         self.utterance_silence_samples = 0;
                         self.session_silence_samples = 0;
                         self.onset_frames = 0;
