@@ -129,9 +129,19 @@ class KeytaoRowLayoutTest {
     }
 
     @Test
-    fun `language toggle shows only current Chinese or English glyph and screen reader hint`() {
-        assertEquals("中", KeytaoKeyboardView.languageModeLabel(english = false))
-        assertEquals("英", KeytaoKeyboardView.languageModeLabel(english = true))
+    fun `language toggle uses alphabet icons, respects own custom labels, and keeps screen reader hints`() {
+        val defaultModeKey = KeySpec(label = "中", value = "", action = KeyCommand(KeyCommandTypes.MODE))
+        val blankModeKey = KeySpec(label = "", value = "", action = KeyCommand(KeyCommandTypes.MODE))
+        val customLabelModeKey = KeySpec(label = "切换", value = "", action = KeyCommand(KeyCommandTypes.MODE))
+        val forcedLabelModeKey = KeySpec(label = "中", value = "", icon = "label", action = KeyCommand(KeyCommandTypes.MODE))
+
+        assertEquals("\uf8c5", KeytaoKeyboardView.modeKeyIconGlyph(defaultModeKey, defaultModeKey.action, english = false))
+        assertEquals("\uf1e1", KeytaoKeyboardView.modeKeyIconGlyph(defaultModeKey, defaultModeKey.action, english = true))
+        assertEquals("\uf8c5", KeytaoKeyboardView.modeKeyIconGlyph(blankModeKey, blankModeKey.action, english = false))
+        assertEquals("\uf1e1", KeytaoKeyboardView.modeKeyIconGlyph(blankModeKey, blankModeKey.action, english = true))
+        assertEquals(null, KeytaoKeyboardView.modeKeyIconGlyph(customLabelModeKey, customLabelModeKey.action, english = false))
+        assertEquals(null, KeytaoKeyboardView.modeKeyIconGlyph(forcedLabelModeKey, forcedLabelModeKey.action, english = false))
+
         assertEquals("中文", KeytaoKeyboardView.languageModeAccessibilityLabel(english = false))
         assertEquals("英文", KeytaoKeyboardView.languageModeAccessibilityLabel(english = true))
         assertEquals("点按切换到英文", KeytaoKeyboardView.languageModeAccessibilityHint(english = false))

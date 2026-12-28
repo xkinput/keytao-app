@@ -201,7 +201,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val id: String? = null,
         val accessibilityLabel: String? = null,
         val accessibilityHint: String? = null,
-        val iconStyleGlyph: Boolean = false,
     )
     private data class ToolbarRect(
         val label: String,
@@ -214,7 +213,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val drawingRect: RectF = rect,
         val accessibilityLabel: String? = null,
         val accessibilityHint: String? = null,
-        val iconStyleGlyph: Boolean = false,
     ) {
         val isPageButton: Boolean
             get() = command.type == KeyCommandTypes.PREVIOUS_PAGE || command.type == KeyCommandTypes.NEXT_PAGE
@@ -230,6 +228,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         FUNCTION("\uedba"), SELECTION("\uee6d"), CLIPBOARD("\uea6f"), EMOJI("\ueaf7"),
         GLOBE("\ueb54"), ONE_HANDED("\ueada"), FLOATING("\ued35"), BACK("\uea19"),
         FORWARD("\uea1f"), EDIT("\ueb04"), SETTINGS("\ueb20"), AI(""),
+        CHINESE("\uf8c5"), ENGLISH("\uf1e1"),
     }
     private enum class PanelItemStyle {
         DEFAULT, SECTION, SCHEMA, OPTION, RADIO_OPTION, SLIDER, SWATCHES, EMPTY, MEDIA,
@@ -1915,7 +1914,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     else -> "切换大小写"
                 }
                 KeyCommandTypes.SPACE -> if (isVoiceInputOffered(key.spec)) "空格，长按语音输入" else "空格"
+                KeyCommandTypes.MODE -> if (modeKeyIconGlyph(key.spec, command, isEnglishMode) != null) {
+                    languageModeAccessibilityLabel(isEnglishMode)
+                } else {
+                    displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { languageModeAccessibilityLabel(isEnglishMode) }
+                }
                 else -> displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { "按键" }
+            }
+            val keyHint = if (command.type == KeyCommandTypes.MODE && command.value !in setOf("chinese", "ascii")) {
+                languageModeAccessibilityHint(isEnglishMode)
+            } else {
+                null
             }
             targets.add(
                 AccessibilityTarget(
@@ -1924,6 +1933,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     key.rect,
                     selected = isActiveKey(command),
                     checked = if (command.type == KeyCommandTypes.SHIFT) shiftState == KeyboardShiftState.LOCKED else null,
+                    hint = keyHint,
                 ) { activateKey(key) }
             )
         }
@@ -4811,7 +4821,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 drawingRect = rect,
                 accessibilityLabel = action.accessibilityLabel,
                 accessibilityHint = action.accessibilityHint,
-                iconStyleGlyph = action.iconStyleGlyph,
             )
             val hitRect = RectF(rect)
             if (hitRect.intersect(viewport) && hitRect.width() > 0f) {
@@ -4881,7 +4890,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun toolbarChipWidth(action: ToolbarAction): Float {
-        if (action.icon != null || action.iconStyleGlyph) {
+        if (action.icon != null) {
             return dp(46f)
         }
         textPaint.textSize = sp(labelSizeSp)
@@ -4991,22 +5000,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val color = theme.toolbar.themeColor(if (pressed || item.selected) "selectedForeground" else "foreground").toArgb()
         if (item.icon != null) {
             drawToolbarIcon(canvas, item.icon, item.rect, color)
-        } else if (item.iconStyleGlyph) {
-            val scale = minOf(
-                1f,
-                (item.rect.width() - dp(16f)) / dp(21f),
-                (item.rect.height() - dp(11f)) / dp(21f),
-            ).coerceAtLeast(14f / 21f)
-            val previousTypeface = textPaint.typeface
-            textPaint.typeface = if (Build.VERSION.SDK_INT >= 28) {
-                Typeface.create(theme.typeface, 600, false)
-            } else {
-                Typeface.create(theme.typeface, Typeface.BOLD)
-            }
-            textPaint.textSize = sp(18f * scale)
-            textPaint.color = color
-            canvas.drawText(item.label, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
-            textPaint.typeface = previousTypeface
         } else {
             textPaint.textSize = sp(labelSizeSp)
             textPaint.color = color
@@ -5666,6 +5659,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val glyph = when (command.type) {
             KeyCommandTypes.SHIFT -> if (filled) "\uf6cf" else "\ueddd"
             KeyCommandTypes.BACKSPACE -> if (filled) "\uf7dc" else "\uea2d"
+            KeyCommandTypes.MODE -> modeKeyIconGlyph(key, command, isEnglishMode)
             // The names of actions, such as 发送, stay readable.
             KeyCommandTypes.ENTER -> "\uea7c".takeIf {
                 label == "↵" || label == "↩" || label == "⏎" || theme.enterIcon && (label == "换行" || label == "Return")
@@ -6522,6 +6516,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return state.schemaName.ifBlank { key.label }
         }
         if (key.action.type == KeyCommandTypes.MODE) {
+            val ownLabel = labelForMode(key)
+            if (ownLabel.trim().isNotEmpty() && ownLabel.trim() !in defaultModeLabels) {
+                return ownLabel
+            }
             val modeText = if (isEnglishMode) theme.modeHintEnglishText else theme.modeHintChineseText
             return modeText.ifBlank { languageModeLabel(isEnglishMode) }
         }
@@ -6997,14 +6995,31 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     }
                     continue
                 }
+                val customIcon = parseToolbarIcon(spec.icon)
+                    ?: if (spec.label.isBlank() && customAction.type == KeyCommandTypes.MODE) {
+                        when (customAction.value) {
+                            "chinese" -> ToolbarIcon.CHINESE
+                            "ascii" -> ToolbarIcon.ENGLISH
+                            else -> if (isEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE
+                        }
+                    } else {
+                        null
+                    }
+                val isModeToggle = customAction.type == KeyCommandTypes.MODE && customAction.value !in setOf("chinese", "ascii")
                 add(
                     ToolbarAction(
                         label = spec.label.ifBlank { defaultLabelForToolbarCommand(customAction) },
                         command = customAction,
                         selected = isToolbarCommandSelected(customAction),
-                        icon = parseToolbarIcon(spec.icon),
+                        icon = customIcon,
                         longPressCommand = spec.longPress,
                         id = spec.id,
+                        accessibilityLabel = if (isModeToggle && spec.label.isBlank()) {
+                            languageModeAccessibilityLabel(isEnglishMode)
+                        } else {
+                            null
+                        },
+                        accessibilityHint = if (isModeToggle) languageModeAccessibilityHint(isEnglishMode) else null,
                     ),
                 )
             }
@@ -7119,8 +7134,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             buildList {
                 addAll(listOf(
                 function,
-                ToolbarAction("中", KeyCommand(KeyCommandTypes.MODE, "chinese"), selected = !isEnglishMode, id = "chinese"),
-                ToolbarAction("英", KeyCommand(KeyCommandTypes.MODE, "ascii"), selected = isEnglishMode, id = "english"),
+                ToolbarAction("中文", KeyCommand(KeyCommandTypes.MODE, "chinese"), selected = !isEnglishMode, icon = ToolbarIcon.CHINESE, id = "chinese"),
+                ToolbarAction("英文", KeyCommand(KeyCommandTypes.MODE, "ascii"), selected = isEnglishMode, icon = ToolbarIcon.ENGLISH, id = "english"),
                 ToolbarAction("123", KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers"), id = "numbers"),
                 ToolbarAction("ABC", KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "letters"), id = "letters"),
                 ))
@@ -7179,13 +7194,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun languageToggleAction(): ToolbarAction {
         return ToolbarAction(
-            label = languageModeLabel(isEnglishMode),
+            label = languageModeAccessibilityLabel(isEnglishMode),
             command = KeyCommand(KeyCommandTypes.MODE),
+            icon = if (isEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE,
             longPressCommand = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last"),
             id = "language",
             accessibilityLabel = languageModeAccessibilityLabel(isEnglishMode),
             accessibilityHint = languageModeAccessibilityHint(isEnglishMode),
-            iconStyleGlyph = true,
         )
     }
 
@@ -9435,11 +9450,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     companion object {
         private val editHintGlyphs = setOf("☑", "✂", "❐", "▣")
+        private val defaultModeLabels = setOf("中", "英", "En", "en", "EN", "中/英", "中/En")
+        internal const val MODE_ICON_CHINESE = "\uf8c5"
+        internal const val MODE_ICON_ENGLISH = "\uf1e1"
         internal fun usesIconFontForKeyHint(hint: String?): Boolean = hint != null && hint in editHintGlyphs
         internal fun languageModeLabel(english: Boolean): String = if (english) "英" else "中"
         internal fun languageModeAccessibilityLabel(english: Boolean): String = if (english) "英文" else "中文"
         internal fun languageModeAccessibilityHint(english: Boolean): String =
             if (english) "点按切换到中文" else "点按切换到英文"
+        internal fun modeKeyIconGlyph(key: KeySpec, command: KeyCommand, english: Boolean): String? {
+            if (command.type != KeyCommandTypes.MODE || key.icon == "label") return null
+            val raw = key.label.trim()
+            if (raw.isNotEmpty() && raw !in defaultModeLabels) return null
+            return when (command.value) {
+                "chinese" -> MODE_ICON_CHINESE
+                "ascii" -> MODE_ICON_ENGLISH
+                else -> if (english) MODE_ICON_ENGLISH else MODE_ICON_CHINESE
+            }
+        }
         private val backgroundImageExecutor = Executors.newSingleThreadExecutor()
         private const val FEEDBACK_SYSTEM_CACHE_TTL_MS = 3_000L
         @Volatile private var cachedEmojiKeywordIndex: Map<String, List<String>>? = null
