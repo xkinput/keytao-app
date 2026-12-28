@@ -1195,4 +1195,70 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn app_owned_sounds_fonts_auth_and_mobile_files_are_not_orphans() {
+        let _serial = crate::wanxiang::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_temp, core, root) = setup();
+        crate::package_migration::start_app(&core, &root).unwrap();
+        assert!(RuntimeDirs::migration_complete(&root));
+
+        crate::ime_settings::ensure_builtin_key_sounds_materialized(&root, "system").unwrap();
+        let sounds_dir = crate::ime_settings::mobile_key_sounds_dir(&root);
+        fs::write(sounds_dir.join("custom-click.wav"), b"RIFFcustom-sound").unwrap();
+        fs::write(
+            sounds_dir.join("library.json"),
+            br#"{"items":[{"filename":"custom-click.wav","name":"Click"}]}"#,
+        )
+        .unwrap();
+
+        let fonts_dir = keytao_theme::font_resolution::user_fonts_dir(&root.join("theme.yaml"));
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::write(fonts_dir.join("0123456789abcdef.ttf"), b"font-bytes").unwrap();
+
+        crate::account::sync_prediction_auth(&root, Some("test-token"));
+
+        for (relative, bytes) in [
+            ("theme.yaml", b"ui: {}\n".as_slice()),
+            ("themes/my.custom.yaml", b"id: my.custom\n"),
+            ("theme-backgrounds/dune-light.png", b"png-bytes"),
+            ("keyboard.yaml", b"layers: {}\n"),
+            ("keyboards/my.custom.yaml", b"id: my.custom\n"),
+            (".keyboard.seed", b"0123456789abcdef"),
+            ("keyboard.yaml.bak", b"old-keyboard\n"),
+            ("clipboard/history.json", b"[]"),
+            ("clipboard/item-1.png", b"clip-img"),
+            (".rime-data-staging/default.yaml", b"staged"),
+            (".rime-data-previous/default.yaml", b"previous"),
+        ] {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+
+        let initial = report(&core, &root).unwrap();
+        assert!(
+            initial.files.is_empty(),
+            "App-owned files should not be reported as leftovers: {:?}",
+            initial
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+
+        fs::write(root.join("orphan.txt"), b"leftover").unwrap();
+        fs::write(root.join(".tmp-leftover"), b"temp leftover").unwrap();
+        let with_leftovers = report(&core, &root).unwrap();
+        assert_eq!(
+            with_leftovers
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            [".tmp-leftover", "orphan.txt"]
+        );
+    }
 }
