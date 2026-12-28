@@ -5,6 +5,7 @@
 //! never wait on the engine runtime mutex or deployment lock.
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
@@ -20,6 +21,7 @@ pub(crate) const SILENT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Windows `SECURITY_MANDATORY_MEDIUM_RID` (`S-1-16-8192`).
 pub(crate) const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 const WATCHDOG_MAX_SLEEP: Duration = Duration::from_millis(500);
+const MAX_PENDING_FINISHED: usize = 8;
 
 type ModelResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
@@ -88,7 +90,8 @@ struct VoiceInner {
     helper_spec: Option<HelperSpec>,
     owner: Option<u64>,
     last_activity: Option<Instant>,
-    pending_finished: Option<(u64, String)>,
+    pending_finished: VecDeque<(u64, String)>,
+    last_finished_id: u64,
     watchdog_running: bool,
     shutting_down: bool,
     silent_timeout: Duration,
@@ -100,7 +103,7 @@ impl VoiceInner {
         if self.owner.is_none() {
             return false;
         }
-        self.pending_finished.is_some()
+        !self.pending_finished.is_empty()
             || self.dictation.as_ref().is_some_and(Dictation::is_active)
     }
 
@@ -110,7 +113,31 @@ impl VoiceInner {
         }
         self.owner = None;
         self.last_activity = None;
-        self.pending_finished = None;
+        self.pending_finished.clear();
+    }
+
+    fn drain_completed_texts_locked(&mut self) {
+        if self.owner.is_none() {
+            return;
+        }
+        let Some(dictation) = self.dictation.as_mut() else {
+            return;
+        };
+        let current_dictation = dictation.view().dictation;
+        while let Some(text) = dictation.take_text() {
+            if text.is_empty() {
+                continue;
+            }
+            let id = if current_dictation > self.last_finished_id {
+                current_dictation
+            } else {
+                self.last_finished_id.saturating_add(1).max(1)
+            };
+            self.last_finished_id = id;
+            if self.pending_finished.len() < MAX_PENDING_FINISHED {
+                self.pending_finished.push_back((id, text));
+            }
+        }
     }
 
     fn snapshot_for_owner(&mut self, session_id: u64, ack: u64) -> VoiceView {
@@ -120,35 +147,33 @@ impl VoiceInner {
         if ack != 0
             && self
                 .pending_finished
-                .as_ref()
+                .front()
                 .is_some_and(|(id, _)| *id == ack)
         {
-            self.pending_finished = None;
+            self.pending_finished.pop_front();
         }
+        self.drain_completed_texts_locked();
         let Some(dictation) = self.dictation.as_mut() else {
             return VoiceView::default();
         };
         let view = dictation.view();
-        if let Some(text) = dictation.take_text() {
-            if !text.is_empty() {
-                self.pending_finished = Some((view.dictation, text));
-            }
-        }
-        if !dictation.is_active() && self.pending_finished.is_none() {
+        let dictation_active = dictation.is_active();
+        if !dictation_active && self.pending_finished.is_empty() {
             self.owner = None;
             self.last_activity = None;
             return VoiceView::default();
         }
-        let (dictation_id, finished) = match &self.pending_finished {
-            Some((fin_id, fin_text)) => (*fin_id, Some(fin_text.clone())),
-            None => (view.dictation, None),
+        let (finished_id, finished) = match self.pending_finished.front() {
+            Some((fin_id, fin_text)) => (Some(*fin_id), Some(fin_text.clone())),
+            None => (None, None),
         };
         VoiceView {
             epoch: view.epoch,
-            dictation: dictation_id,
+            dictation: if dictation_active { view.dictation } else { 0 },
             phase: map_phase(view.phase),
             text: view.text,
             level: view.level,
+            finished_id,
             finished,
         }
     }
@@ -195,7 +220,8 @@ impl VoiceManager {
                 helper_spec,
                 owner: None,
                 last_activity: None,
-                pending_finished: None,
+                pending_finished: VecDeque::new(),
+                last_finished_id: 0,
                 watchdog_running: false,
                 shutting_down: false,
                 silent_timeout,
@@ -237,19 +263,12 @@ impl VoiceManager {
                 if let Some(dictation) = inner.dictation.as_mut() {
                     dictation.cancel();
                 }
-                inner.pending_finished = None;
+                inner.pending_finished.clear();
             } else if inner.owner == Some(session_id) {
                 // Amendment 1 rule 6: text that is finished but not fetched yet
                 // survives a new shortcut from the same session so the client
                 // writes it first.
-                if let Some(dictation) = inner.dictation.as_mut() {
-                    let pre = dictation.view();
-                    if let Some(text) = dictation.take_text() {
-                        if !text.is_empty() {
-                            inner.pending_finished = Some((pre.dictation, text));
-                        }
-                    }
-                }
+                inner.drain_completed_texts_locked();
             }
             inner.owner = Some(session_id);
             inner.last_activity = Some(Instant::now());
@@ -377,14 +396,7 @@ fn watchdog_loop(manager: Arc<VoiceManager>) {
             inner.watchdog_running = false;
             return;
         }
-        if let Some(dictation) = inner.dictation.as_mut() {
-            let view = dictation.view();
-            if let Some(text) = dictation.take_text() {
-                if !text.is_empty() && inner.owner.is_some() {
-                    inner.pending_finished = Some((view.dictation, text));
-                }
-            }
-        }
+        inner.drain_completed_texts_locked();
         if !inner.needs_watchdog() {
             inner.owner = None;
             inner.last_activity = None;
@@ -665,11 +677,11 @@ while True:
         // Session 1 toggles again to finish.
         let _ = mgr.toggle(1);
 
-        // Finished text arrives with dictation id.
+        // Finished text arrives with its own finished_id (dictation is idle = 0).
         assert!(wait_for(Duration::from_secs(3), || {
             matches!(
                 mgr.poll(1, 0),
-                Response::Voice(v) if v.dictation == did && v.finished.as_deref() == Some("你好世界")
+                Response::Voice(v) if v.dictation == 0 && v.finished_id == Some(did) && v.finished.as_deref() == Some("你好世界")
             )
         }));
 
@@ -678,7 +690,8 @@ while True:
             let Response::Voice(retry) = mgr.poll(1, wrong_ack) else {
                 panic!("expected Voice response");
             };
-            assert_eq!(retry.dictation, did);
+            assert_eq!(retry.dictation, 0);
+            assert_eq!(retry.finished_id, Some(did));
             assert_eq!(retry.finished.as_deref(), Some("你好世界"));
         }
 
@@ -983,10 +996,12 @@ while True:
         }));
 
         // Same session presses the shortcut again before fetching dictation 1's text.
+        // `dictation` stays the present one (2) while `finished_id` carries 1.
         let Response::Voice(v2) = mgr.toggle(1) else {
             panic!("expected Voice response");
         };
-        assert_eq!(v2.dictation, 1);
+        assert_eq!(v2.dictation, 2);
+        assert_eq!(v2.finished_id, Some(1));
         assert_eq!(v2.finished.as_deref(), Some("未取走的文本"));
 
         // Polling until dictation 2 is listening still carries dictation 1's unacked text.
@@ -995,7 +1010,8 @@ while True:
                 mgr.poll(1, 0),
                 Response::Voice(v)
                     if v.phase == VoicePhase::Listening
-                        && v.dictation == 1
+                        && v.dictation == 2
+                        && v.finished_id == Some(1)
                         && v.finished.as_deref() == Some("未取走的文本")
             )
         }));
@@ -1005,8 +1021,208 @@ while True:
             panic!("expected Voice response");
         };
         assert_eq!(v3.finished, None);
+        assert_eq!(v3.finished_id, None);
         assert_eq!(v3.dictation, 2);
         assert_eq!(v3.phase, VoicePhase::Listening);
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_texts_queue_in_order_without_overwriting_and_cap_at_8() {
+        let dir = temp_dir("fifo-queue");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            r#"
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        write_frame(0x11, {'id': did})
+        write_frame(0x14, {'id': did, 'text': f'第{did}句'})
+"#,
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(30),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        // Trigger 10 dictations without acking any of them; server keeps the
+        // oldest 8 in strict FIFO order and never replaces an unacked text.
+        for expected in 1..=10u64 {
+            let _ = mgr.toggle(1);
+            assert!(wait_for(Duration::from_secs(5), || {
+                let mut inner = mgr.inner.lock();
+                inner
+                    .dictation
+                    .as_mut()
+                    .is_some_and(|d| !d.is_active() && d.view().dictation == expected)
+            }));
+            // Drain into server state via poll(ack=0): must STILL report #1!
+            let Response::Voice(v) = mgr.poll(1, 0) else {
+                panic!("expected Voice response");
+            };
+            assert_eq!(v.finished_id, Some(1));
+            assert_eq!(v.finished.as_deref(), Some("第1句"));
+        }
+
+        // Ack 1..=8 in order and observe each oldest waiting text in turn.
+        for id in 1..=8u64 {
+            let Response::Voice(v) = mgr.poll(1, 0) else {
+                panic!("expected Voice response");
+            };
+            assert_eq!(v.finished_id, Some(id));
+            assert_eq!(v.finished.as_deref(), Some(format!("第{id}句").as_str()));
+
+            let Response::Voice(next) = mgr.poll(1, id) else {
+                panic!("expected Voice response");
+            };
+            if id < 8 {
+                assert_eq!(next.finished_id, Some(id + 1));
+                assert_eq!(
+                    next.finished.as_deref(),
+                    Some(format!("第{}句", id + 1).as_str())
+                );
+            } else {
+                assert_eq!(next.finished_id, None);
+                assert_eq!(next.finished, None);
+                assert_eq!(next.dictation, 0);
+            }
+        }
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn error_after_recognized_words_delivers_text_through_server() {
+        let dir = temp_dir("error-after-words");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            r#"
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        write_frame(0x11, {'id': did})
+        write_frame(0x12, {'id': did, 'fixed': '已识别', 'open': '文字', 'level': 0.5, 'heard': True})
+        time.sleep(0.05)
+        write_frame(0x15, {'id': did, 'code': 'failed'})
+"#,
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(30),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        let _ = mgr.toggle(1);
+        assert!(wait_for(Duration::from_secs(5), || {
+            matches!(
+                mgr.poll(1, 0),
+                Response::Voice(v)
+                    if v.phase == VoicePhase::Hidden
+                        && v.finished_id == Some(1)
+                        && v.finished.as_deref() == Some("已识别文字")
+            )
+        }));
+
+        let Response::Voice(done) = mgr.poll(1, 1) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(done.finished, None);
+        assert_eq!(done.dictation, 0);
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_helper_startup_reports_hidden_with_nonzero_dictation_and_cancels() {
+        let dir = temp_dir("slow-helper-esc");
+        let log_path = dir.join("events.log");
+        let log_str = log_path.to_string_lossy().replace('\\', "\\\\");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            &format!(
+                r#"
+log = open(r'{log_str}', 'a', buffering=1)
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        log.write(f'start:{{payload["id"]}}\n')
+        # Deliberately stay slow and never send ready before cancel arrives.
+    elif t == 4:
+        log.write(f'cancel:{{payload["id"]}}\n')
+"#
+            ),
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(30),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        let Response::Voice(v) = mgr.toggle(1) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(v.phase, VoicePhase::Hidden);
+        assert_ne!(v.dictation, 0);
+
+        // Wait until the slow helper has actually received `start` (without sending `ready`).
+        assert!(wait_for(Duration::from_secs(3), || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains(&format!("start:{}", v.dictation))
+        }));
+
+        let Response::Voice(polled) = mgr.poll(1, 0) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(polled.phase, VoicePhase::Hidden);
+        assert_eq!(polled.dictation, v.dictation);
+
+        let _ = mgr.cancel(1);
+        assert!(wait_for(Duration::from_secs(3), || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains(&format!("cancel:{}", v.dictation))
+        }));
 
         mgr.shutdown();
         fs::remove_dir_all(&dir).unwrap();
