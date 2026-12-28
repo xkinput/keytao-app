@@ -198,6 +198,13 @@ impl SharedState {
 
     fn set_error(&mut self, phase: Phase, now: AwakeInstant) {
         debug_assert!(phase.is_error());
+        // Words that were already recognized are delivered, not thrown away with the error.
+        if !self.text.trim().is_empty() {
+            let text = std::mem::take(&mut self.text);
+            self.completed_texts.push_back(text);
+            self.set_hidden_idle();
+            return;
+        }
         self.text.clear();
         self.level = 0.0;
         self.stage = InternalStage::Error { since: now };
@@ -1312,7 +1319,7 @@ mod tests {
             1,
             HelperMessage::Converting {
                 id: 1,
-                text: "hello".into(),
+                text: String::new(),
             },
             at(0),
         );
@@ -1331,7 +1338,7 @@ mod tests {
                 1,
                 HelperMessage::Converting {
                     id: 1,
-                    text: "hello".into(),
+                    text: String::new(),
                 },
                 now,
             );
@@ -1345,7 +1352,7 @@ mod tests {
             1,
             HelperMessage::Converting {
                 id: 1,
-                text: "hello".into(),
+                text: String::new(),
             },
             at(55),
         );
@@ -1369,7 +1376,7 @@ mod tests {
             2,
             HelperMessage::Converting {
                 id: 2,
-                text: "world".into(),
+                text: String::new(),
             },
             at(0),
         );
@@ -1377,7 +1384,7 @@ mod tests {
             2,
             HelperMessage::Converting {
                 id: 2,
-                text: "world".into(),
+                text: String::new(),
             },
             at(10),
         );
@@ -1389,6 +1396,33 @@ mod tests {
             "15 s after last Converting frame must kill helper and fail"
         );
         assert_eq!(st2.phase, Phase::Failed);
+    }
+
+    #[test]
+    fn error_after_recognized_words_delivers_them_once() {
+        let now = AwakeInstant::now();
+        for helper_dies in [true, false] {
+            for (words, phase, delivered) in [
+                ("你好", Phase::Hidden, Some("你好")),
+                ("", Phase::Failed, None),
+            ] {
+                let mut st = SharedState::new();
+                st.active_child_gen = Some(1);
+                st.dictation = 1;
+                st.stage = InternalStage::Listening { id: 1, last_frame_at: now };
+                st.phase = Phase::Listening;
+                st.text = words.into();
+                if helper_dies {
+                    st.on_child_exited(1, false, None, now);
+                } else {
+                    let code = ErrorCode::Failed;
+                    st.on_helper_message(1, HelperMessage::Error { id: 1, code }, now);
+                }
+                assert_eq!(st.phase, phase);
+                assert_eq!(st.completed_texts.pop_front().as_deref(), delivered);
+                assert!(st.completed_texts.is_empty());
+            }
+        }
     }
 
     #[cfg(unix)]
