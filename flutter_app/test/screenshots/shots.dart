@@ -745,7 +745,7 @@ Future<void> loadShotFonts() async {
   // and what the list of system fonts shows. Load regular and bold CJK faces
   // so font-weight changes render visibly on Chinese text in screenshots.
   final cjkFolder = [
-    if (folder != null) folder,
+    ?folder,
     if (Platform.environment['FONT_DIR'] case final dir? when dir.isNotEmpty)
       dir,
     '../../../.agent-runs/redesign/parity/fonts',

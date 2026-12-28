@@ -17,8 +17,6 @@ import '../rust/api/core.dart' as core;
 import '../rust/api/timing.dart' show AppOperationName;
 import '../rust/api/types.dart';
 import '../settings/android_settings.dart';
-import '../ui/features/skin/editor/theme_view.dart'
-    show themeWeightOverrideTargets;
 import 'builtin_schemes.dart' show bundledSchemeName, isBundledSchemePackage;
 import 'operation_timing.dart';
 import 'options.dart'

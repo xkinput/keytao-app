@@ -3434,7 +3434,24 @@ mod tests {
         let copy_id = theme_store::duplicate_theme(&path, SYSTEM_THEME_ID).unwrap();
         theme_store::apply_theme(&path, &copy_id).unwrap();
         let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
-        assert_eq!(settings.accent_color_override.as_deref(), Some("#475D92"));
+        // Untouched copy of Material You still matches its origin accent -> no override yet.
+        assert_eq!(settings.accent_color, "#475D92");
+        assert_eq!(settings.accent_color_override, None);
+
+        // Once the user picks a different accent on the copy, it counts as an override.
+        keytao_theme::write_ime_ui_settings_to_path_with_changes(
+            &path,
+            keytao_theme::UiColorScheme::Light,
+            settings.orientation,
+            Some("#D87A32".into()),
+            settings.font_size,
+            settings.corner_radius,
+            settings.background_color,
+            Some(0),
+        )
+        .unwrap();
+        let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
+        assert_eq!(settings.accent_color_override.as_deref(), Some("#D87A32"));
     }
 
     #[test]
