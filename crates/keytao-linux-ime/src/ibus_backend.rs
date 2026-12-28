@@ -50,6 +50,7 @@ struct InputContext {
     closed: bool,
     session: ImeSession,
     control_alt_tap: ControlAltTap,
+    swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     kimpanel_ctxt: Option<SignalContext<'static>>,
     cursor: Arc<CursorLocation>,
@@ -162,6 +163,7 @@ impl InputContext {
         let change = self.content_type.set(purpose, hints);
         if change.turned_sensitive {
             self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         }
         self.session.set_input_policy(change.policy);
         if change.turned_sensitive {
@@ -328,6 +330,7 @@ impl InputContext {
         let mut active = self.active.lock().await;
         self.activate(&mut active).await;
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         tracing::debug!("IBus InputContext: FocusIn");
         self.deployment.reset().await;
         self.publish_current_mode().await;
@@ -335,6 +338,7 @@ impl InputContext {
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
         self.session.clear_composition();
@@ -347,6 +351,7 @@ impl InputContext {
             return;
         }
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
         self.session.clear_composition();
@@ -400,6 +405,7 @@ impl InputContext {
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Disable");
         self.session.clear_composition();
@@ -458,7 +464,7 @@ impl InputContext {
     async fn process_key_event(
         &self,
         keyval: u32,
-        _keycode: u32,
+        keycode: u32,
         state: u32,
         #[zbus(signal_context)] ctxt: SignalContext<'_>,
     ) -> crate::hot_update::KeyReply {
@@ -490,7 +496,9 @@ impl InputContext {
         let outcome = ibus_shared::process_key_event(
             &self.session,
             &self.control_alt_tap,
+            &self.swallowed_ai_keys,
             keyval,
+            keycode,
             state,
             &self.theme_resolver,
         );
@@ -684,6 +692,7 @@ impl IBusBus {
             closed: false,
             session,
             control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
             deployment: deployment.clone(),
             kimpanel_ctxt: self.kimpanel_ctxt.clone(),
             cursor,

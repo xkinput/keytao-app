@@ -469,23 +469,29 @@ impl KeyOutcome {
 pub fn process_key_event(
     session: &ImeSession,
     control_alt_tap: &ControlAltTap,
+    swallowed_ai_keys: &crate::ai_actions::SwallowedAiKeys,
     keyval: u32,
+    keycode: u32,
     state: u32,
     theme_resolver: &ThemeResolver,
 ) -> KeyOutcome {
     // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
-    let state = if state & (1 << 6) != 0 {
-        state | keytao_core::RIME_MOD_SUPER
-    } else {
-        state
-    };
+    // Mask off our private repeat bit defensively from untrusted client masks.
+    let state = (state & !keytao_core::RIME_REPEAT_MASK)
+        | if state & (1 << 6) != 0 {
+            keytao_core::RIME_MOD_SUPER
+        } else {
+            0
+        };
+    let physical_key = crate::ai_actions::LinuxPhysicalKey::new(keycode, keyval);
     match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
             control_alt_tap.clear();
+            swallowed_ai_keys.clear();
             KeyOutcome::Forward
         }
         KeyPhase::OtherRelease => {
-            if session.take_swallowed_ai_key_release(keyval) {
+            if swallowed_ai_keys.take_release(physical_key, None) {
                 return KeyOutcome::Consumed;
             }
             if let Some(result) = control_alt_tap.release(keyval, state, session) {
@@ -507,7 +513,12 @@ pub fn process_key_event(
             if control_alt_tap.press(keyval, state) {
                 return KeyOutcome::Forward;
             }
-            tracing::trace!("IBus ProcessKeyEvent keyval={keyval:#x} state={state:#x}");
+            if !is_shift_key(keyval) {
+                let _ = swallowed_ai_keys.on_press(physical_key, None);
+            }
+            tracing::trace!(
+                "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
+            );
             let before = session.state();
             match press_route(keyval, state, &before) {
                 PressRoute::SystemShortcut => KeyOutcome::Forward,
@@ -528,12 +539,8 @@ pub fn process_key_event(
                     let result = session.process_key_result(keysym, mods);
                     if let Some(result) = &result {
                         if let Some(action) = result.state.ai_action {
+                            swallowed_ai_keys.record_swallowed(physical_key);
                             crate::ai_actions::launch_ai_action(action);
-                            return KeyOutcome::Consumed;
-                        }
-                        if result.accepted
-                            && key_policy::is_configured_ai_shortcut(keysym, mods, &before)
-                        {
                             return KeyOutcome::Consumed;
                         }
                     }

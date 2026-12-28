@@ -1,30 +1,26 @@
-use crate::ai_actions::{ai_menu_labels, launch_ai_action};
-use keytao_core::ai_shortcuts::{
-    read_ai_shortcuts_for_platform, AiShortcutAction, AiShortcutPlatform, AiShortcuts,
-};
+use crate::ai_actions::{launch_ai_action, read_active_ai_menu_labels};
+use keytao_core::ai_shortcuts::AiShortcutAction;
 use ksni::{MenuItem, Tray};
 use std::process::Command;
 
 pub struct KeytaoTray {
-    shortcuts: AiShortcuts,
+    menu_labels: [String; 3],
 }
 
 impl KeytaoTray {
     fn load() -> Self {
         Self {
-            shortcuts: Self::read_shortcuts(),
+            menu_labels: Self::read_labels(),
         }
     }
 
-    fn read_shortcuts() -> AiShortcuts {
-        match keytao_core::default_user_data_dir() {
-            Some(root) => read_ai_shortcuts_for_platform(&root, AiShortcutPlatform::Linux),
-            None => AiShortcuts::for_platform(AiShortcutPlatform::Linux),
-        }
+    fn read_labels() -> [String; 3] {
+        let root = keytao_core::default_user_data_dir();
+        read_active_ai_menu_labels(root.as_deref())
     }
 
     fn reload_shortcuts(&mut self) {
-        self.shortcuts = Self::read_shortcuts();
+        self.menu_labels = Self::read_labels();
     }
 }
 
@@ -38,7 +34,7 @@ impl Tray for KeytaoTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let [assistant_label, translate_label, polish_label] = ai_menu_labels(&self.shortcuts);
+        let [assistant_label, translate_label, polish_label] = self.menu_labels.clone();
         vec![
             MenuItem::Standard(ksni::menu::StandardItem {
                 label: assistant_label,
