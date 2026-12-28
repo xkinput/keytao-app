@@ -2,6 +2,8 @@ activity
 adjustments-horizontal
 alert-circle
 alert-triangle
+alphabet-chinese=U+F8C5
+alphabet-latin
 archive
 arrow-back-up
 arrow-bar-to-up
