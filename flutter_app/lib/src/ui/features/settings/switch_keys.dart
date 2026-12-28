@@ -244,7 +244,7 @@ String aiShortcutDefault(String action, {required bool isLinux}) =>
       _ => 'disabled',
     };
 
-String aiShortcutLabel(String value) {
+String aiShortcutLabel(String value, {bool isMacOs = false}) {
   final trimmed = value.trim();
   if (trimmed.isEmpty ||
       trimmed.toLowerCase() == 'disabled' ||
@@ -252,12 +252,94 @@ String aiShortcutLabel(String value) {
       trimmed.toLowerCase() == 'none') {
     return '禁用';
   }
-  return englishSwitchKeyLabel(trimmed, isMacOs: false);
+  return englishSwitchKeyLabel(trimmed, isMacOs: isMacOs);
 }
 
-Map<String, String> aiShortcutPresets(String action, {required bool isLinux}) {
+Map<String, String> aiShortcutPresets(
+  String action, {
+  required bool isLinux,
+  bool isMacOs = false,
+}) {
   final defaultKey = aiShortcutDefault(action, isLinux: isLinux);
-  return {defaultKey: aiShortcutLabel(defaultKey), 'disabled': '禁用'};
+  return {
+    defaultKey: aiShortcutLabel(defaultKey, isMacOs: isMacOs),
+    'disabled': '禁用',
+  };
+}
+
+/// Compact display for inline copy, badges, and demo tags, or `null` when
+/// disabled. macOS uses symbols (`⌃⌥A`, `⌃⇧K`, `F8`); Windows/Linux use
+/// `Ctrl+Alt+A`, `Ctrl+Shift+K`, `F8`.
+String? aiShortcutCompactLabel(String value, {required bool isMacOs}) {
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return null;
+  final lower = trimmed.toLowerCase();
+  if (lower == 'disabled' || lower == 'off' || lower == 'none') return null;
+  final parts = trimmed
+      .split('+')
+      .map((p) => p.trim())
+      .where((p) => p.isNotEmpty);
+  if (isMacOs) {
+    final buf = StringBuffer();
+    for (final part in parts) {
+      buf.write(switch (part) {
+        'Control' => '⌃',
+        'Alt' => '⌥',
+        'Shift' => '⇧',
+        'space' => 'Space',
+        'grave' => '`',
+        'minus' => '-',
+        'equal' => '=',
+        'bracketleft' => '[',
+        'bracketright' => ']',
+        'backslash' => '\\',
+        'semicolon' => ';',
+        'apostrophe' => "'",
+        'comma' => ',',
+        'period' => '.',
+        'slash' => '/',
+        'BackSpace' => '⌫',
+        'Return' => '↩',
+        'Escape' => '⎋',
+        'Tab' => '⇥',
+        'Delete' => '⌦',
+        'Page_Up' => 'PageUp',
+        'Page_Down' => 'PageDown',
+        _ when part.length == 1 => part.toUpperCase(),
+        _ => part,
+      });
+    }
+    return buf.isEmpty ? null : buf.toString();
+  }
+  return parts
+      .map(
+        (part) => switch (part) {
+          'Control' => 'Ctrl',
+          'Alt' => 'Alt',
+          'Shift' => 'Shift',
+          'space' => 'Space',
+          'grave' => '`',
+          'minus' => '-',
+          'equal' => '=',
+          'bracketleft' => '[',
+          'bracketright' => ']',
+          'backslash' => '\\',
+          'semicolon' => ';',
+          'apostrophe' => "'",
+          'comma' => ',',
+          'period' => '.',
+          'slash' => '/',
+          'BackSpace' => 'Backspace',
+          'Return' => 'Enter',
+          'Escape' => 'Esc',
+          'Tab' => 'Tab',
+          'Page_Up' => 'PageUp',
+          'Page_Down' => 'PageDown',
+          _ when part.length == 1 => part.toUpperCase(),
+          _ => part,
+        },
+      )
+      .join('+');
 }
 
 /// Canonical chord key for conflict comparisons (`Control+Alt+A` == `Control+Alt+a`).

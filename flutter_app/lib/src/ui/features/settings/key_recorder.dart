@@ -62,27 +62,28 @@ Future<String?> showSwitcherHotkeyDialog(
   );
 }
 
-/// Records a desktop AI action shortcut on Windows and Linux.
+/// Records a desktop AI action shortcut.
 Future<String?> showAiShortcutDialog(
   BuildContext context, {
   required String title,
   required String currentKey,
   required String defaultKey,
+  bool isMacOs = false,
   Map<String, String> takenKeys = const {},
 }) => _record(
   context,
   (_) => _KeyRecorder(
     title: title,
     help:
-        '按下功能键（如 F8）或组合键（如 ${aiShortcutLabel(defaultKey).replaceAll(' + ', '+')}），'
+        '按下功能键（如 F8）或组合键（如 ${aiShortcutLabel(defaultKey, isMacOs: isMacOs).replaceAll(' + ', '+')}），'
         '或点击「禁用」关闭快捷键。',
     current: currentKey,
-    isMacOs: false,
+    isMacOs: isMacOs,
     single: false,
     resetValue: defaultKey,
     resetLabel: '恢复默认',
     takenKeys: takenKeys,
-    label: aiShortcutLabel,
+    label: (key) => aiShortcutLabel(key, isMacOs: isMacOs),
   ),
 );
 

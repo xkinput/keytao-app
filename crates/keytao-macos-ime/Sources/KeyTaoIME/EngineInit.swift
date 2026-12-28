@@ -140,6 +140,7 @@ final class KeyTaoRuntime {
         claimRequests = claims
 
         queue.async {
+            self.refreshAiShortcuts()
             self.initializeIfNeeded()
             self.startWatchingReloadStamp()
         }
@@ -251,6 +252,7 @@ final class KeyTaoRuntime {
                 }
             }
             if reloaded {
+                self.refreshAiShortcuts()
                 self.discardSpareSession()
                 _ = keytao_prewarm()
                 self.fillSessionPool()
@@ -309,8 +311,19 @@ final class KeyTaoRuntime {
         lastInitializationAttempt = Date()
         initializeEngine()
         if keytao_is_initialized() {
+            refreshAiShortcuts()
             fillSessionPool()
             postDidReload()
+        }
+    }
+
+    private func refreshAiShortcuts() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let userDir = resolveUserDataDir(home: home)
+        guard let ptr = userDir.withCString({ keytao_ai_shortcuts_json_at($0) }) else { return }
+        defer { keytao_free_string(ptr) }
+        if let shortcuts = KeyTaoAiShortcuts.decode(json: String(cString: ptr)) {
+            KeyTaoAiShortcutsStore.shared.update(shortcuts)
         }
     }
 
@@ -323,6 +336,7 @@ final class KeyTaoRuntime {
         refreshSharedDataStatus()
         let reloaded = keytao_reload_if_stamp_changed()
         if reloaded {
+            refreshAiShortcuts()
             discardSpareSession()
             _ = keytao_prewarm()
         }

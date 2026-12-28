@@ -631,3 +631,117 @@ fn finding7_keytao_ime_json_writers_replace_file_atomically() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn macos_defaults_changed_disabled_conflicts_and_core_passthrough() {
+    use keytao_core::ai_shortcuts::resolve_ai_shortcuts_for_root;
+
+    let _guard = lock_rime();
+    let dir = smoke_fixture::scratch_dir("ai-shortcuts-macos");
+    write_fixture_dir(&dir);
+
+    // 1. Defaults on macOS are Control+Alt+a / t / p (⌃⌥A / ⌃⌥T / ⌃⌥P).
+    let defaults = resolve_ai_shortcuts_for_root(&dir, AiShortcutPlatform::MacOs);
+    let assistant = defaults.assistant.as_ref().expect("default assistant");
+    let translate = defaults.live_translate.as_ref().expect("default live_translate");
+    let polish = defaults.live_polish.as_ref().expect("default live_polish");
+    assert!(assistant.is_default);
+    assert_eq!(assistant.spec, "Control+Alt+a");
+    assert_eq!(assistant.display, "⌃⌥A");
+    assert_eq!(assistant.key, u32::from(b'a'));
+    assert_eq!(assistant.modifiers, RIME_MOD_CONTROL | RIME_MOD_ALT);
+    assert!(translate.is_default);
+    assert_eq!(translate.spec, "Control+Alt+t");
+    assert_eq!(translate.display, "⌃⌥T");
+    assert!(polish.is_default);
+    assert_eq!(polish.spec, "Control+Alt+p");
+    assert_eq!(polish.display, "⌃⌥P");
+
+    // 2. Changed key and switched-off key persist in keytao-ime.json.
+    write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        AiShortcutAction::Assistant,
+        &AiShortcut::parse("Ctrl+Shift+K").unwrap(),
+    )
+    .unwrap();
+    write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        AiShortcutAction::LivePolish,
+        &AiShortcut::Disabled,
+    )
+    .unwrap();
+    let updated = resolve_ai_shortcuts_for_root(&dir, AiShortcutPlatform::MacOs);
+    let custom = updated.assistant.as_ref().expect("custom assistant");
+    assert!(!custom.is_default);
+    assert_eq!(custom.spec, "Control+Shift+k");
+    assert_eq!(custom.display, "⌃⇧K");
+    assert_eq!(custom.key, u32::from(b'k'));
+    assert_eq!(custom.modifiers, RIME_MOD_CONTROL | RIME_MOD_SHIFT);
+    assert!(updated.live_translate.as_ref().is_some_and(|b| b.is_default));
+    assert_eq!(updated.live_polish, None);
+
+    // 3. Conflicts on macOS reuse the exact same rules as Windows/Linux.
+    let err_same_ai = write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        AiShortcutAction::LivePolish,
+        &AiShortcut::parse("Control+Shift+k").unwrap(),
+    )
+    .unwrap_err();
+    assert!(err_same_ai.contains("已用于「AI 润色与翻译」"), "{err_same_ai}");
+
+    let err_default_ai = write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        AiShortcutAction::LivePolish,
+        &AiShortcut::parse("Control+Alt+t").unwrap(),
+    )
+    .unwrap_err();
+    assert!(err_default_ai.contains("已用于「边输边译」"), "{err_default_ai}");
+
+    write_switcher_hotkey(&dir, &SwitcherHotkey::parse("F8").unwrap()).unwrap();
+    let err_switcher = write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        AiShortcutAction::LivePolish,
+        &AiShortcut::parse("F8").unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err_switcher.contains("已用于「方案选单快捷键」"),
+        "{err_switcher}"
+    );
+
+    write_english_switch_key(&dir, &EnglishSwitchKey::parse("Control+Alt+e").unwrap()).unwrap();
+    let err_english = write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        AiShortcutAction::LivePolish,
+        &AiShortcut::parse("Control+Alt+e").unwrap(),
+    )
+    .unwrap_err();
+    assert!(err_english.contains("已用于「切换中英键」"), "{err_english}");
+
+    // If switcherHotkey is manually set to a default AI key, switcher wins.
+    write_switcher_hotkey(&dir, &SwitcherHotkey::parse("Control+Alt+t").unwrap()).unwrap();
+    let blocked = resolve_ai_shortcuts_for_root(&dir, AiShortcutPlatform::MacOs);
+    assert_eq!(blocked.live_translate, None);
+
+    // 4. On macOS, core runtime does NOT swallow AI keys in keys.rs: Swift owns the decision.
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+        .with_ime_host()
+        .with_ai_shortcut_platform(AiShortcutPlatform::MacOs);
+    runtime.init().unwrap();
+    let session = runtime.create_session().unwrap();
+    let res = session
+        .process_key_result(u32::from(b'k'), RIME_MOD_CONTROL | RIME_MOD_SHIFT)
+        .unwrap();
+    assert!(!res.accepted);
+    assert_eq!(res.state.ai_action, None);
+    drop(session);
+    runtime.shutdown().unwrap();
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
