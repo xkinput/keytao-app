@@ -68,9 +68,11 @@ use crate::{
     },
     ibus_shared::is_shift_key,
     panel::{load_font, CardEntrance, PanelPointerState, PanelRenderer, WaylandPanel},
-    panel_hit::{PanelClick, PanelHitAreas},
+    panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
     surrounding::SurroundingText,
+    voice::{self, BackendKind, FieldId, KeyIntercept},
+    voice_wiring::{BackendVoiceGuard, WlrootsVoiceHost, WlrootsVoiceState},
     wayland_common::{
         deadline_active, key_repeats, key_sym, mode_hint_deadline, panel_poll_timeout_ms,
         poll_timeout_ms, preedit_cursor_bytes, strip_stale_corrections, take_expired_deadline,
@@ -84,17 +86,12 @@ const WL_KEY_PRESSED: u32 = 1;
 /// `BTN_LEFT` from linux/input-event-codes.h.
 const BTN_LEFT: u32 = 0x110;
 
-const DEACTIVATE_DEBOUNCE: Duration = Duration::from_millis(180);
-
 /// `zwp_text_input_v3::content_purpose::password`.
 const TEXT_INPUT_PURPOSE_PASSWORD: u32 = 8;
 /// `zwp_text_input_v3::content_purpose::pin`.
 const TEXT_INPUT_PURPOSE_PIN: u32 = 9;
 /// `zwp_text_input_v3::content_hint`: `hidden_text | sensitive_data`.
 const TEXT_INPUT_HINT_SECRET: u32 = 0x40 | 0x80;
-/// Hint `none` and purpose `normal` — what `activate` resets the content type
-/// to, per the protocol.
-const DEFAULT_CONTENT_TYPE: (u32, u32) = (0, 0);
 
 /// The session policy a `zwp_input_method_v2` content type maps to.
 ///
@@ -143,12 +140,6 @@ struct App {
     virtual_keymap: Option<File>,
     forwarded_keys: HashSet<u32>,
     last_key_time: u32,
-    serial: u32,
-    active: bool,
-    pending_active: Option<bool>,
-    deactivate_deadline: Option<Instant>,
-    /// Double-buffered `content_type`, applied on the next `done`.
-    pending_content_type: Option<(u32, u32)>,
     surrounding_text: SurroundingText,
     key_repeat: KeyRepeat,
 
@@ -170,6 +161,7 @@ struct App {
     panel_buffers: WaylandPanelBuffers,
     panel_redraw_pending: bool,
     panel_visible: bool,
+    panel_showing_voice: bool,
     /// Where the candidates on screen were drawn; empty unless candidates are.
     panel_hit_areas: PanelHitAreas,
     pointer: Option<WlPointer>,
@@ -182,6 +174,15 @@ struct App {
     ime_state: Option<ImeState>,
     ascii_mode: bool,
     mode_hint_until: Option<Instant>,
+    voice: WlrootsVoiceState,
+    voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
+    voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
+}
+
+struct PopupBuffer<'a> {
+    buffer: &'a WlBuffer,
+    physical: (i32, i32),
+    logical: (i32, i32),
 }
 
 impl App {
@@ -206,11 +207,6 @@ impl App {
             virtual_keymap: None,
             forwarded_keys: HashSet::new(),
             last_key_time: 0,
-            serial: 0,
-            active: false,
-            pending_active: None,
-            deactivate_deadline: None,
-            pending_content_type: None,
             surrounding_text: SurroundingText::default(),
             key_repeat: KeyRepeat::default(),
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
@@ -223,6 +219,7 @@ impl App {
             panel_buffers: WaylandPanelBuffers::default(),
             panel_redraw_pending: false,
             panel_visible: false,
+            panel_showing_voice: false,
             panel_hit_areas: PanelHitAreas::default(),
             pointer: None,
             pointer_pos: None,
@@ -233,7 +230,145 @@ impl App {
             ascii_mode: false,
             mode_hint_until: None,
             wayland_unavailable: false,
+            voice: WlrootsVoiceState::new(),
+            voice_buttons: Vec::new(),
+            voice_pressed: None,
         }
+    }
+
+    fn field_id(&self) -> FieldId {
+        self.voice.field_id()
+    }
+
+    fn clear_voice_ui(&mut self) {
+        self.voice.clear_voice_ui();
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
+    }
+
+    /// Single "this field has ended" entry point for wlroots Wayland.
+    fn end_voice_field(&mut self, qh: Option<&QueueHandle<Self>>) {
+        let ended = self.voice.end_field(voice::global());
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
+        if ended {
+            if let Some(qh) = qh {
+                self.redraw_panel(qh);
+            }
+        }
+    }
+
+    fn voice_button_at(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> Option<keytao_theme::voice_bar::VoiceBarButtonAction> {
+        let fx = x as f32;
+        let fy = y as f32;
+        self.voice_buttons.iter().find_map(|(r, action)| {
+            (fx >= r.x && fx <= r.x + r.width && fy >= r.y && fy <= r.y + r.height)
+                .then_some(*action)
+        })
+    }
+
+    fn has_open_composition(&self) -> bool {
+        let state = self.session.peek_state();
+        let theme = self.theme_resolver.current();
+        panel_has_composition(&state, &theme.ui)
+            || !state.preedit.is_empty()
+            || !state.candidates.is_empty()
+    }
+
+    fn sync_voice_bar_ui(&mut self, has_bar: bool, had_bar: bool, qh: &QueueHandle<Self>) {
+        if has_bar {
+            if self.panel_surface.is_none() {
+                self.create_panel_popup(qh);
+            }
+            let theme = self.theme_resolver.current();
+            self.redraw_panel_with_theme(&theme, qh);
+        } else if had_bar {
+            self.voice_buttons.clear();
+            self.voice_pressed = None;
+            let theme = self.theme_resolver.current();
+            self.redraw_panel_with_theme(&theme, qh);
+        }
+    }
+
+    fn apply_voice_tick(&mut self, tick: voice::VoiceTick, qh: &QueueHandle<Self>) {
+        let mut voice_state = std::mem::take(&mut self.voice);
+        let mut bar_sync = None;
+        {
+            struct Host<'a> {
+                app: &'a mut App,
+                bar_sync: &'a mut Option<(bool, bool)>,
+            }
+            impl WlrootsVoiceHost for Host<'_> {
+                fn has_input_method(&self) -> bool {
+                    self.app.input_method.is_some()
+                }
+                fn policy_composing(&self) -> bool {
+                    self.app.session.input_policy().composing
+                }
+                fn engine_enabled(&self) -> bool {
+                    reload_bus::engine_enabled()
+                }
+                fn has_open_composition(&self) -> bool {
+                    self.app.has_open_composition()
+                }
+                fn commit_composition_alone(&mut self, serial: u32) -> bool {
+                    let theme = self.app.theme_resolver.current();
+                    let sent = if let Some(committed) = self.app.session.commit_composition() {
+                        self.app
+                            .apply_state_to_input_method_with_serial(&committed, &theme, serial)
+                    } else {
+                        false
+                    };
+                    self.app.ime_state = None;
+                    sent
+                }
+                fn commit_toggle_composition(&mut self, _serial: u32) -> bool {
+                    false
+                }
+                fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool {
+                    let Some(im) = &self.app.input_method else {
+                        return false;
+                    };
+                    // Never log recognized voice text.
+                    im.commit_string(text.to_owned());
+                    im.commit(serial);
+                    self.app.surrounding_text.apply_commit("", text);
+                    true
+                }
+                fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
+                    *self.bar_sync = Some((has_bar, had_bar));
+                }
+                fn record_swallowed(&mut self, key: crate::ai_actions::LinuxPhysicalKey) {
+                    self.app.swallowed_ai_keys.record_swallowed(key);
+                }
+            }
+            let mut host = Host {
+                app: self,
+                bar_sync: &mut bar_sync,
+            };
+            voice_state.apply_tick(tick, voice::global(), &mut host);
+        }
+        self.voice = voice_state;
+        if let Some((has_bar, had_bar)) = bar_sync {
+            self.sync_voice_bar_ui(has_bar, had_bar, qh);
+        } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
+            self.redraw_panel(qh);
+        }
+    }
+
+    fn tick_voice(&mut self, qh: &QueueHandle<Self>) {
+        let field = self.field_id();
+        if !voice::global().is_active_for(field) && self.voice.voice_bar.is_none() {
+            self.voice.voice_poll_ms = -1;
+            return;
+        }
+        let comp_open = self.has_open_composition();
+        let tick = voice::global().tick(field, comp_open);
+        self.apply_voice_tick(tick, qh);
     }
 
     fn setup_ime(&mut self, qh: &QueueHandle<Self>) {
@@ -281,6 +416,55 @@ impl App {
         tracing::debug!("virtual keyboard keymap installed ({} bytes)", keymap.len());
     }
 
+    /// Single place where the popup surface buffer is attached or detached,
+    /// `panel_visible` changes, and wlroots popup map/hide transitions are
+    /// recorded (for candidate panel, mode hint, deployment hint, and voice bar).
+    fn commit_panel_buffer(&mut self, next: Option<PopupBuffer<'_>>, showing_voice: bool) {
+        let now = Instant::now();
+        let Some(surface) = &self.panel_surface else {
+            if next.is_none() {
+                self.panel_visible = false;
+                if self.panel_showing_voice {
+                    self.panel_showing_voice = false;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_voice_background();
+                    }
+                }
+            }
+            return;
+        };
+        match next {
+            Some(buf) => {
+                surface.attach(Some(buf.buffer), 0, 0);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, 0, buf.physical.0, buf.physical.1);
+                } else {
+                    surface.damage(0, 0, buf.logical.0, buf.logical.1);
+                }
+                surface.commit();
+                if !self.panel_visible {
+                    self.panel_visible = true;
+                    self.voice.note_popup_mapped(now);
+                }
+                self.panel_showing_voice = showing_voice;
+            }
+            None => {
+                surface.attach(None, 0, 0);
+                surface.commit();
+                if self.panel_visible {
+                    self.panel_visible = false;
+                    self.voice.note_popup_hidden(now);
+                }
+                if self.panel_showing_voice {
+                    self.panel_showing_voice = false;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_voice_background();
+                    }
+                }
+            }
+        }
+    }
+
     fn create_panel_popup(&mut self, qh: &QueueHandle<Self>) {
         let (Some(compositor), Some(im), Some(shm)) =
             (&self.compositor, &self.input_method, &self.shm)
@@ -290,7 +474,7 @@ impl App {
         // 1x1 transparent dummy buffer to make surface valid for KWin
         // KWin drops surfaces without buffers, so it won't send TextInputRectangle.
         let buffer = match self.panel_buffers.write(0, shm, qh, (1, 1), 1, &[0; 4]) {
-            Ok(buffer) => buffer,
+            Ok(buffer) => buffer.clone(),
             Err(e) => {
                 tracing::warn!("failed to create dummy SHM buffer: {e}");
                 return;
@@ -299,27 +483,26 @@ impl App {
         let surface = compositor.create_surface(qh, ());
         self.panel_scale.attach_surface(&surface, qh);
         let popup = im.get_input_popup_surface(&surface, qh, ());
-        surface.attach(Some(buffer), 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, 1, 1);
-        } else {
-            surface.damage(0, 0, 1, 1);
-        }
-        surface.commit();
 
         self.panel_surface = Some(surface);
         self.panel_popup = Some(popup);
+        self.commit_panel_buffer(
+            Some(PopupBuffer {
+                buffer: &buffer,
+                physical: (1, 1),
+                logical: (1, 1),
+            }),
+            false,
+        );
     }
 
     fn hide_panel_popup(&mut self) {
         self.word_menu = None;
-        if let Some(surface) = &self.panel_surface {
-            surface.attach(None, 0, 0);
-            surface.commit();
-        }
+        self.commit_panel_buffer(None, false);
         self.panel_redraw_pending = false;
-        self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
         self.panel_pointer.clear();
         self.card_entrance.clear();
         self.ime_state = None;
@@ -331,15 +514,14 @@ impl App {
     }
 
     fn redraw_panel_with_theme(&mut self, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
-        let (Some(renderer), Some(shm), Some(surface)) = (
-            self.renderer.as_mut(),
-            self.shm.as_ref(),
-            self.panel_surface.as_ref(),
-        ) else {
+        let Some(surface) = self.panel_surface.clone() else {
             return;
         };
+        if self.renderer.is_none() || self.shm.is_none() {
+            return;
+        }
 
-        self.panel_scale.attach_surface(surface, qh);
+        self.panel_scale.attach_surface(&surface, qh);
         let show_hint = deadline_active(self.mode_hint_until);
         let menu = self.word_menu.as_ref().map(|menu| menu.display());
         let state = menu.as_ref().or_else(|| {
@@ -356,16 +538,79 @@ impl App {
                 .and_then(|state| state.switch_hint.as_deref())
         });
         if state.is_none() && !show_hint && deployment_hint.is_none() {
+            if let Some(frame) = self.voice.voice_bar.clone() {
+                let Some(slot) = self.panel_buffers.available_slot() else {
+                    self.panel_redraw_pending = true;
+                    return;
+                };
+                self.panel_redraw_pending = false;
+                let scale = self.panel_scale.scale(&surface);
+                let rendered = self
+                    .renderer
+                    .as_mut()
+                    .unwrap()
+                    .render_wayland_voice_bar(&frame, scale, theme);
+                if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
+                    self.hide_panel_popup();
+                    return;
+                }
+                let buffer = match self.panel_buffers.write(
+                    slot,
+                    self.shm.as_ref().unwrap(),
+                    qh,
+                    (rendered.width, rendered.height),
+                    rendered.raster_width,
+                    &rendered.pixels,
+                ) {
+                    Ok(buffer) => buffer.clone(),
+                    Err(e) => {
+                        tracing::warn!("failed to write voice bar SHM buffer: {e}");
+                        return;
+                    }
+                };
+                if let Some(compositor) = self.compositor.as_ref() {
+                    let region = compositor.create_region(qh, ());
+                    for (rect, _) in &rendered.buttons {
+                        let rx = rect.x.floor().max(0.0) as i32;
+                        let ry = rect.y.floor().max(0.0) as i32;
+                        let rw = rect.width.ceil().max(0.0) as i32;
+                        let rh = rect.height.ceil().max(0.0) as i32;
+                        if rw > 0 && rh > 0 {
+                            region.add(rx, ry, rw, rh);
+                        }
+                    }
+                    surface.set_input_region(Some(&region));
+                    region.destroy();
+                }
+                self.panel_scale.configure_surface(
+                    &surface,
+                    rendered.logical_width,
+                    rendered.logical_height,
+                );
+                self.panel_hit_areas = PanelHitAreas::default();
+                self.voice_buttons = rendered.buttons;
+                self.commit_panel_buffer(
+                    Some(PopupBuffer {
+                        buffer: &buffer,
+                        physical: (rendered.width as i32, rendered.height as i32),
+                        logical: (rendered.logical_width as i32, rendered.logical_height as i32),
+                    }),
+                    true,
+                );
+                return;
+            }
             self.hide_panel_popup();
             return;
         }
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
         let Some(slot) = self.panel_buffers.available_slot() else {
             self.panel_redraw_pending = true;
             self.card_entrance.expire_if_finished(Instant::now());
             return;
         };
         self.panel_redraw_pending = false;
-        let scale = self.panel_scale.scale(surface);
+        let scale = self.panel_scale.scale(&surface);
         let now = Instant::now();
         let include_preedit = !theme.ui.effective_embedded_composition();
         let entrance = if text_hint.is_none() {
@@ -390,7 +635,7 @@ impl App {
             logical_height,
             hit_areas,
             box_rects,
-        } = renderer.render_wayland_with_entrance(
+        } = self.renderer.as_mut().unwrap().render_wayland_with_entrance(
             state,
             self.ascii_mode,
             scale,
@@ -404,11 +649,15 @@ impl App {
             self.hide_panel_popup();
             return;
         }
-        let buffer = match self
-            .panel_buffers
-            .write(slot, shm, qh, (w, h), raster_width, &pixels)
-        {
-            Ok(buffer) => buffer,
+        let buffer = match self.panel_buffers.write(
+            slot,
+            self.shm.as_ref().unwrap(),
+            qh,
+            (w, h),
+            raster_width,
+            &pixels,
+        ) {
+            Ok(buffer) => buffer.clone(),
             Err(e) => {
                 tracing::warn!("failed to write panel SHM buffer: {e}");
                 return;
@@ -430,16 +679,16 @@ impl App {
         }
 
         self.panel_scale
-            .configure_surface(surface, logical_width, logical_height);
-        surface.attach(Some(buffer), 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, w as i32, h as i32);
-        } else {
-            surface.damage(0, 0, logical_width as i32, logical_height as i32);
-        }
-        surface.commit();
-
+            .configure_surface(&surface, logical_width, logical_height);
         self.panel_hit_areas = hit_areas;
+        self.commit_panel_buffer(
+            Some(PopupBuffer {
+                buffer: &buffer,
+                physical: (w as i32, h as i32),
+                logical: (logical_width as i32, logical_height as i32),
+            }),
+            false,
+        );
     }
 
     fn prune_session_corrections(&self) -> bool {
@@ -468,11 +717,14 @@ impl App {
         }
         let show_hint = deadline_active(self.mode_hint_until);
         self.ime_state = Some(state);
-        if has_content || show_hint || self.deployment_text.is_some() {
+        if has_content
+            || show_hint
+            || self.deployment_text.is_some()
+            || self.voice.voice_bar.is_some()
+        {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
-            self.panel_visible = true;
             self.redraw_panel_with_theme(theme, qh);
         } else {
             self.hide_panel_popup();
@@ -503,11 +755,23 @@ impl App {
     /// `zwp_input_method_v2.commit` prescribes.  Every path that produces a
     /// state goes through here so none of them can forget the preedit.
     fn apply_state_to_input_method(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
+        let serial = self.voice.serial;
+        let _ = self.apply_state_to_input_method_with_serial(state, theme, serial);
+    }
+
+    fn apply_state_to_input_method_with_serial(
+        &mut self,
+        state: &ImeState,
+        theme: &ResolvedImeTheme,
+        serial: u32,
+    ) -> bool {
         let allow_inline_replacement = state.delete_before > 0
             && self
                 .surrounding_text
                 .allows_inline_replacement(state.replace_original.as_deref());
-        let Some(im) = &self.input_method else { return };
+        let Some(im) = &self.input_method else {
+            return false;
+        };
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
                 if state.delete_before > 0 {
@@ -547,13 +811,14 @@ impl App {
         let cursor = preedit_cursor_bytes(preedit, caret);
         // v2 has no converted-span style; clients style preedit, so keep both caret ends together.
         im.set_preedit_string(preedit.to_owned(), cursor, cursor);
-        im.commit(self.serial);
+        im.commit(serial);
+        true
     }
 
     fn clear_client_preedit(&mut self) {
         let Some(im) = &self.input_method else { return };
         im.set_preedit_string(String::new(), 0, 0);
-        im.commit(self.serial);
+        im.commit(self.voice.serial);
     }
 
     /// Apply a `content_type` that `done` made current.
@@ -564,6 +829,12 @@ impl App {
             self.swallowed_ai_keys.clear();
             self.deployment.reset();
             self.deployment_text = None;
+            let ended = self.voice.end_field(voice::global());
+            self.voice_buttons.clear();
+            self.voice_pressed = None;
+            if ended {
+                self.hide_panel_popup();
+            }
         }
         let previous = self.session.input_policy();
         self.session.set_input_policy(policy);
@@ -599,16 +870,28 @@ impl App {
     fn poll_timeout_ms(&self) -> i32 {
         let base = poll_timeout_ms([
             self.mode_hint_until,
-            self.deactivate_deadline,
+            self.voice.deactivate_deadline,
             self.key_repeat.next_deadline(),
         ]);
-        panel_poll_timeout_ms(
+        let mut timeout = panel_poll_timeout_ms(
             base,
             self.panel_visible && self.card_entrance.is_active(),
             self.panel_buffers.available_slot().is_some(),
             self.is_prediction_loading(),
             self.deployment_text.is_some(),
-        )
+        );
+        if self.voice.voice_poll_ms >= 0 {
+            let effective_voice =
+                if self.voice.voice_poll_ms <= 16 && self.panel_buffers.available_slot().is_none() {
+                    80
+                } else {
+                    self.voice.voice_poll_ms
+                };
+            if timeout < 0 || effective_voice < timeout {
+                timeout = effective_voice;
+            }
+        }
+        timeout
     }
 
     fn refresh_deployment_hint(
@@ -635,7 +918,10 @@ impl App {
     }
 
     fn handle_prediction(&mut self, qh: &QueueHandle<Self>) {
-        if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
+        if !self.voice.active
+            || !reload_bus::engine_enabled()
+            || !self.session.input_policy().composing
+        {
             return;
         }
         let pruned = self.prune_session_corrections();
@@ -662,6 +948,10 @@ impl App {
         self.session.clear_composition();
         self.clear_client_preedit();
         self.mode_hint_until = None;
+        if !reload_bus::engine_enabled() {
+            voice::global().on_daemon_disabled();
+            self.clear_voice_ui();
+        }
         self.hide_panel_popup();
         self.deployment_text = None;
 
@@ -671,10 +961,10 @@ impl App {
                 grab.release();
             }
         } else if self.keyboard_grab.is_none()
-            && (self.pending_active == Some(true)
-                || (self.active
-                    && self.pending_active != Some(false)
-                    && self.deactivate_deadline.is_none()))
+            && (self.voice.pending_active == Some(true)
+                || (self.voice.active
+                    && self.voice.pending_active != Some(false)
+                    && self.voice.deactivate_deadline.is_none()))
         {
             if let Some(input_method) = &self.input_method {
                 self.keyboard_grab = Some(input_method.grab_keyboard(qh, ()));
@@ -698,7 +988,7 @@ impl App {
         self.key_repeat.cancel();
         if let Some(menu) = self.word_menu.take() {
             self.redraw_panel(qh);
-            if self.active
+            if self.voice.active
                 && reload_bus::engine_enabled()
                 && self.session.input_policy().composing
                 && menu.press(key_sym(self.xkb_state.as_ref(), evdev_keycode))
@@ -714,7 +1004,7 @@ impl App {
         // `active`, so a Shift tapped right after focus lands here. It must
         // still arm librime's ascii_composer, or the release path below sees
         // an unpaired Shift and the zh/en toggle never fires.
-        if !self.active {
+        if !self.voice.active {
             let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
             let base_sym = key_sym(self.xkb_base_state.as_ref(), evdev_keycode);
             if is_shift_key(base_sym)
@@ -796,10 +1086,31 @@ impl App {
         }
         self.prune_session_corrections();
         let before_state = self.session.state();
+        let is_voice_shortcut =
+            key_policy::is_configured_voice_shortcut(sym_raw, dispatch_mods, &before_state);
+        match voice::global().on_key_press(
+            self.field_id(),
+            sym_raw,
+            dispatch_mods,
+            key_policy::is_modifier_keysym(sym_raw),
+            is_voice_shortcut,
+        ) {
+            KeyIntercept::CancelAndSwallow => {
+                self.swallowed_ai_keys.record_swallowed(physical_key);
+                self.tick_voice(qh);
+                return;
+            }
+            KeyIntercept::DismissedError => {
+                self.clear_voice_ui();
+                self.redraw_panel_with_theme(&theme, qh);
+            }
+            KeyIntercept::PassThrough => {}
+        }
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
         if self.control_alt_tap.press(sym_raw, tap_mods) {
-            if self.pending_active == Some(false) || self.deactivate_deadline.is_some() {
+            if self.voice.pending_active == Some(false) || self.voice.deactivate_deadline.is_some()
+            {
                 self.control_alt_tap.clear();
             }
             self.forward_unhandled_key(evdev_keycode, sym_raw);
@@ -849,6 +1160,103 @@ impl App {
         if let Some(action) = result.state.ai_action {
             self.swallowed_ai_keys.record_swallowed(physical_key);
             crate::ai_actions::launch_ai_action(action);
+            return;
+        }
+        if result.state.voice_toggle {
+            let has_toggle_comp = result
+                .state
+                .committed
+                .as_deref()
+                .is_some_and(|t| !t.is_empty())
+                || !before_state.preedit.is_empty()
+                || !before_state.candidates.is_empty();
+            let toggle_state = result.state.clone();
+            let mut voice_state = std::mem::take(&mut self.voice);
+            let mut bar_sync = None;
+            let handled = {
+                struct ToggleHost<'a> {
+                    app: &'a mut App,
+                    toggle_state: ImeState,
+                    theme: &'a ResolvedImeTheme,
+                    bar_sync: &'a mut Option<(bool, bool)>,
+                }
+                impl WlrootsVoiceHost for ToggleHost<'_> {
+                    fn has_input_method(&self) -> bool {
+                        self.app.input_method.is_some()
+                    }
+                    fn policy_composing(&self) -> bool {
+                        self.app.session.input_policy().composing
+                    }
+                    fn engine_enabled(&self) -> bool {
+                        reload_bus::engine_enabled()
+                    }
+                    fn has_open_composition(&self) -> bool {
+                        self.app.has_open_composition()
+                    }
+                    fn commit_composition_alone(&mut self, serial: u32) -> bool {
+                        let sent = if let Some(committed) = self.app.session.commit_composition() {
+                            self.app.apply_state_to_input_method_with_serial(
+                                &committed,
+                                self.theme,
+                                serial,
+                            )
+                        } else {
+                            false
+                        };
+                        self.app.ime_state = None;
+                        sent
+                    }
+                    fn commit_toggle_composition(&mut self, serial: u32) -> bool {
+                        let sent = self.app.apply_state_to_input_method_with_serial(
+                            &self.toggle_state,
+                            self.theme,
+                            serial,
+                        );
+                        self.app.ime_state = None;
+                        sent
+                    }
+                    fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool {
+                        let Some(im) = &self.app.input_method else {
+                            return false;
+                        };
+                        im.commit_string(text.to_owned());
+                        im.commit(serial);
+                        self.app.surrounding_text.apply_commit("", text);
+                        true
+                    }
+                    fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
+                        *self.bar_sync = Some((has_bar, had_bar));
+                    }
+                    fn record_swallowed(&mut self, key: crate::ai_actions::LinuxPhysicalKey) {
+                        self.app.swallowed_ai_keys.record_swallowed(key);
+                    }
+                }
+                let mut host = ToggleHost {
+                    app: self,
+                    toggle_state,
+                    theme: &theme,
+                    bar_sync: &mut bar_sync,
+                };
+                voice_state.handle_toggle(
+                    physical_key,
+                    has_toggle_comp,
+                    voice::global(),
+                    &mut host,
+                )
+            };
+            self.voice = voice_state;
+            if let Some((has_bar, had_bar)) = bar_sync {
+                self.sync_voice_bar_ui(has_bar, had_bar, qh);
+            } else if self.panel_visible
+                && self.ime_state.is_none()
+                && self.voice.voice_bar.is_none()
+            {
+                self.redraw_panel(qh);
+            }
+            if handled {
+                return;
+            }
+            self.forward_unhandled_key(evdev_keycode, sym_raw);
             return;
         }
 
@@ -931,7 +1339,7 @@ impl App {
                 }
                 None => tracing::debug!("shift release: process_key_result returned None"),
             }
-        } else if self.active && composing {
+        } else if self.voice.active && composing {
             let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
             let physical_key = crate::ai_actions::LinuxPhysicalKey::new(evdev_keycode, sym_raw);
             if self.swallowed_ai_keys.take_release(physical_key, None) {
@@ -974,7 +1382,10 @@ impl App {
     /// A primary click on the panel: the same session calls and client updates
     /// as a number-key selection or a page key.
     fn handle_panel_click(&mut self, click: PanelClick, qh: &QueueHandle<Self>) {
-        if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
+        if !self.voice.active
+            || !reload_bus::engine_enabled()
+            || !self.session.input_policy().composing
+        {
             return;
         }
         if let Some(menu) = self.word_menu.take() {
@@ -1047,17 +1458,18 @@ impl App {
         let Some(im) = &self.input_method else {
             return false;
         };
-        match sym {
+        let serial = self.voice.serial;
+        let committed = match sym {
             // Space
             0x0020 => {
                 im.commit_string(" ".into());
-                im.commit(self.serial);
+                im.commit(serial);
                 true
             }
             // Return / KP_Enter
             0xff0d | 0xff8d => {
                 im.commit_string("\n".into());
-                im.commit(self.serial);
+                im.commit(serial);
                 true
             }
             // The protocol counts UTF-8 bytes. Use each fresh collapsed
@@ -1065,15 +1477,15 @@ impl App {
             0xff08 | 0xffff => {
                 if let Some((before, after)) = self.surrounding_text.take_delete(sym == 0xff08) {
                     im.delete_surrounding_text(before, after);
-                    im.commit(self.serial);
+                    im.commit(serial);
                 }
                 // Keep the repeat timer alive while awaiting a fresh snapshot.
-                true
+                return true;
             }
             // Tab
             0xff09 => {
                 im.commit_string("\t".into());
-                im.commit(self.serial);
+                im.commit(serial);
                 true
             }
             _ => {
@@ -1082,13 +1494,14 @@ impl App {
                 // they still need to reach the client as committed text.
                 if let Some(ch) = unhandled_keysym_text(sym, self.mods) {
                     im.commit_string(ch.to_string());
-                    im.commit(self.serial);
+                    im.commit(serial);
                     true
                 } else {
                     false
                 }
             }
-        }
+        };
+        committed
     }
 }
 
@@ -1160,14 +1573,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
     ) {
         match event {
             zwp_input_method_v2::Event::Activate => {
+                state.voice.on_activate();
                 state.control_alt_tap.clear();
-                state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
                 state.session.clear_inline_corrections();
-                state.pending_active = Some(true);
-                // activate resets the content type together with everything
-                // else the previous text input had set.
-                state.pending_content_type = Some(DEFAULT_CONTENT_TYPE);
                 if state.keyboard_grab.is_none()
                     && (reload_bus::engine_enabled() || state.virtual_keyboard.is_some())
                 {
@@ -1176,11 +1585,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 tracing::debug!("IME activate pending until done");
             }
             zwp_input_method_v2::Event::Deactivate => {
+                state.voice.on_deactivate();
                 state.control_alt_tap.clear();
-                state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
                 state.session.clear_inline_corrections();
-                state.pending_active = Some(false);
                 tracing::debug!("IME deactivate pending until done");
             }
             zwp_input_method_v2::Event::SurroundingText {
@@ -1188,6 +1596,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 cursor,
                 anchor,
             } => {
+                state.voice.on_surrounding_text(text.clone(), cursor, anchor);
                 state.surrounding_text.stage(text, cursor, anchor);
             }
             zwp_input_method_v2::Event::ContentType { hint, purpose } => {
@@ -1200,12 +1609,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     WEnum::Unknown(raw) => raw,
                 };
                 tracing::debug!("IME content type: hint={hint:#x} purpose={purpose}");
-                state.pending_content_type = Some((hint, purpose));
+                state.voice.on_content_type(hint, purpose);
             }
             zwp_input_method_v2::Event::Done => {
                 // `done` makes every double-buffered event since the last one
                 // current, in the order the protocol lists them.
-                state.serial = state.serial.wrapping_add(1);
+                let effect = state.voice.on_done(Instant::now(), voice::global());
                 if state.surrounding_text.done() {
                     let session_pruned = state.prune_session_corrections();
                     if state.panel_visible {
@@ -1219,18 +1628,25 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                         }
                     }
                 }
-                let next_active = state.pending_active.take();
-                match next_active {
+                match effect.next_active {
                     Some(true) => {
+                        crate::engine::sync_voice_available(
+                            &state.session,
+                            voice::global().is_available(),
+                        );
                         let had_deployment_hint = state.deployment_text.is_some();
                         state.deployment.reset();
                         state.deployment_text = None;
                         if had_deployment_hint {
                             state.hide_panel_popup();
                         }
-                        state.deactivate_deadline = None;
-                        state.active = true;
-                        tracing::debug!("IME activated");
+                        if !effect.continued_field {
+                            state.swallowed_ai_keys.clear();
+                        }
+                        tracing::debug!(
+                            "IME activated (continued_field={})",
+                            effect.continued_field
+                        );
                     }
                     Some(false) => {
                         let had_deployment_hint = state.deployment_text.is_some();
@@ -1253,15 +1669,19 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                             let theme = state.theme_resolver.current();
                             state.show_panel(current, &theme, qh);
                         }
-                        state.deactivate_deadline = Some(Instant::now() + DEACTIVATE_DEBOUNCE);
                         tracing::debug!("IME deactivation deferred for debounce");
                     }
                     None => {}
                 }
-                if let Some((hint, purpose)) = state.pending_content_type.take() {
+                if let Some((hint, purpose)) = effect.content_type {
                     state.apply_content_type(hint, purpose);
                 }
-                if next_active == Some(true) {
+                if effect.voice_ended {
+                    state.voice_buttons.clear();
+                    state.voice_pressed = None;
+                    state.redraw_panel(qh);
+                }
+                if effect.next_active == Some(true) {
                     // activate also dropped the preedit the compositor was
                     // holding, so a composition that survived the debounce has
                     // to be published again or the client and Rime silently
@@ -1277,6 +1697,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 }
             }
             zwp_input_method_v2::Event::Unavailable => {
+                state.end_voice_field(Some(qh));
                 runtime_log::drain_key_stats();
                 state.surrounding_text.invalidate();
                 // KDE Plasma: this fires when another IME (Fcitx5, IBus, Maliit) already
@@ -1414,10 +1835,12 @@ impl Dispatch<ZwpInputPopupSurfaceV2, ()> for App {
                 .as_ref()
                 .map_or(false, |s| !s.candidates.is_empty());
             let show_mode_hint = deadline_active(state.mode_hint_until);
-            if state.panel_surface.is_some() && (has_content || show_mode_hint) {
+            let show_voice_bar = state.voice.voice_bar.is_some();
+            if state.panel_surface.is_some() && (has_content || show_mode_hint || show_voice_bar) {
                 tracing::debug!("rerender_panel_after_rectangle");
                 state.pointer_pos = None;
                 state.panel_pointer.clear();
+                state.voice_pressed = None;
                 state.redraw_panel(qh);
             }
         }
@@ -1638,6 +2061,31 @@ impl Dispatch<WlPointer, ()> for App {
                 let Some((x, y)) = state.pointer_pos else {
                     return;
                 };
+                if !state.voice_buttons.is_empty() {
+                    let hit = state.voice_button_at(x, y);
+                    match button_state {
+                        WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                            state.voice_pressed = hit;
+                        }
+                        WEnum::Value(wl_pointer::ButtonState::Released) => {
+                            if let (Some(p), Some(r)) = (state.voice_pressed.take(), hit) {
+                                if p == r {
+                                    let dictation = state
+                                        .voice
+                                        .voice_bar
+                                        .as_ref()
+                                        .map_or(0, |b| b.dictation);
+                                    voice::launch_button_action(r);
+                                    voice::global().dismiss_error(state.field_id(), dictation);
+                                    state.clear_voice_ui();
+                                    state.redraw_panel(qh);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let click = state.panel_hit_areas.click_at(x, y);
                 match button_state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => {
@@ -1705,6 +2153,9 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
         })
         .ok();
 
+    let _voice_guard = BackendVoiceGuard::new(|| {
+        voice::global().end_backend(BackendKind::WaylandWlroots);
+    });
     let mut app = App::new(session);
     app.panel_scale.bind_initial(&globals, &qh);
     app.compositor = Some(compositor);
@@ -1751,11 +2202,11 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
         }
 
         if app
-            .deactivate_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .voice
+            .expire_deactivate_if_due(Instant::now(), voice::global())
         {
-            app.deactivate_deadline = None;
-            app.active = false;
+            app.voice_buttons.clear();
+            app.voice_pressed = None;
             app.key_repeat.cancel();
             app.swallowed_ai_keys.clear();
             // `grab_keyboard` hands out an object whose `release` request is a
@@ -1785,6 +2236,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }
+        app.tick_voice(&qh);
 
         let write_blocked = match queue.flush() {
             Ok(()) => {
@@ -1980,7 +2432,7 @@ mod tests {
 xkb_keymap {
   xkb_keycodes {
     minimum = 8; maximum = 255;
-    <AE01> = 10; <BKSP> = 22; <TAB> = 23; <RTRN> = 36;
+    <AE01> = 10; <BKSP> = 22; <TAB> = 23; <AD04> = 27; <RTRN> = 36;
     <AC01> = 38; <AB01> = 52; <AB04> = 55; <LEFT> = 113;
   };
   xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };
@@ -1989,6 +2441,7 @@ xkb_keymap {
     key <AE01> { [ 1 ] };
     key <BKSP> { [ BackSpace ] };
     key <TAB>  { [ Tab ] };
+    key <AD04> { [ r ] };
     key <RTRN> { [ Return ] };
     key <AC01> { [ a ] };
     key <AB01> { [ z ] };
@@ -2461,5 +2914,155 @@ xkb_keymap {
                 && reqs.iter().any(|&(id, op)| id == im_id && op == 0),
             "matching real echo must delete and commit replacement, got reqs={reqs:?}"
         );
+    }
+
+    #[test]
+    fn remapped_voice_bar_records_popup_transition_and_moves_on_text_input_rectangle() {
+        use wayland_client::Proxy;
+        struct LocalReg;
+        wayland_client::delegate_noop!(LocalReg: ignore super::wl_registry::WlRegistry);
+        let mut comp = V2Compositor::new(Vec::new());
+        let reg_q = comp.conn.new_event_queue::<LocalReg>();
+        let registry = comp.conn.display().get_registry(&reg_q.handle(), ());
+        let qh = comp.queue.handle();
+        comp.app.compositor = Some(registry.bind::<super::WlCompositor, _, _>(2, 4, &qh, ()));
+        comp.app.shm = Some(registry.bind::<super::WlShm, _, _>(3, 1, &qh, ()));
+        let Some(source) = super::load_font() else {
+            return;
+        };
+        comp.app.renderer = super::PanelRenderer::new(source);
+        assert!(comp.app.renderer.is_some());
+
+        // Client activates WITHOUT surrounding text (like Foot/Alacritty/Electron).
+        comp.send_activate_done();
+        let epoch_before = comp.app.voice.field_epoch;
+
+        // 1. Create and hide an old popup (e.g. from an earlier Chinese composition).
+        comp.app.create_panel_popup(&qh);
+        assert!(comp.app.panel_visible);
+        comp.app.hide_panel_popup();
+        assert!(!comp.app.panel_visible);
+        assert!(comp.app.panel_surface.is_some());
+
+        // 2. Simulate 5 s passing since the old popup hid so its transition expired.
+        comp.app
+            .voice
+            .note_popup_hidden(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        assert!(
+            comp.app
+                .voice
+                .last_popup_transition()
+                .unwrap()
+                .elapsed()
+                >= std::time::Duration::from_secs(4)
+        );
+
+        // 3. Start dictation and map voice bar through real sync_voice_bar_ui ->
+        //    redraw_panel_with_theme -> commit_panel_buffer.
+        comp.app.voice.voice_bar = Some(crate::voice::VoiceBarFrame {
+            dictation: 1,
+            phase: keytao_theme::voice_bar::VoiceBarPhase::Listening,
+            text: "测试".into(),
+            level: 0.4,
+            anim_time: std::time::Duration::from_millis(16),
+            opacity: 1.0,
+            offset_y: 0.0,
+            reduce_motion: true,
+        });
+        comp.app.sync_voice_bar_ui(true, false, &qh);
+        assert!(comp.app.panel_visible);
+        assert!(
+            comp.app
+                .voice
+                .last_popup_transition()
+                .unwrap()
+                .elapsed()
+                < std::time::Duration::from_millis(200),
+            "remapping an existing popup surface must refresh last_popup_transition"
+        );
+
+        // 4. Compositor sends deactivate+done then activate+done with NO surrounding text.
+        //    Because commit_panel_buffer refreshed last_popup_transition, dictation MUST go on!
+        let im_id = comp.im.id().protocol_id();
+        comp.event(im_id, 1, &[]); // deactivate
+        comp.event(im_id, 5, &[]); // done
+        comp.dispatch();
+        comp.send_activate_done();
+        assert_eq!(
+            comp.app.voice.field_epoch, epoch_before,
+            "own voice bar remap must not cancel dictation on deactivate/activate without surrounding text"
+        );
+        assert!(comp.app.voice.voice_bar.is_some());
+
+        // 5. TextInputRectangle while voice bar is visible re-commits the popup surface
+        //    so the compositor repositions the bar.
+        let surface_id = comp.app.panel_surface.as_ref().unwrap().id().protocol_id();
+        let popup_id = comp.app.panel_popup.as_ref().unwrap().id().protocol_id();
+        comp.app.panel_buffers.release_all();
+        comp.requests();
+        comp.event(popup_id, 0, &[120, 240, 2, 20]); // TextInputRectangle
+        comp.dispatch();
+        let reqs = comp.requests();
+        // wl_surface.commit is opcode 6.
+        assert!(
+            reqs.iter().any(|&(id, op)| id == surface_id && op == 6),
+            "TextInputRectangle must re-commit the popup surface when voice bar is shown, got {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn voice_shortcut_gate_follows_helper_on_activation_and_preserves_open_composition() {
+        use wayland_client::Proxy;
+        crate::reload_bus::set_engine_enabled(true);
+        let guard = crate::voice::install_test_global_voice(None, None);
+        let mut comp = V2Compositor::new(Vec::new());
+
+        comp.send_activate_done();
+        assert!(!comp.app.session.voice_available());
+        assert!(comp.app.session.state().voice_shortcut.is_none());
+
+        // Open a composition with 'a' (evdev 30), then press Ctrl+Alt+R (evdev 19).
+        let qh = comp.queue.handle();
+        comp.app
+            .handle_key_event(30, super::wl_keyboard::KeyState::Pressed, &qh);
+        assert!(!comp.app.session.peek_state().preedit.is_empty());
+
+        comp.app.mods = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
+        comp.app
+            .handle_key_event(19, super::wl_keyboard::KeyState::Pressed, &qh);
+        comp.app.mods = 0;
+
+        assert!(!crate::voice::global().is_active_for(comp.app.field_id()));
+        assert!(comp.app.voice.voice_bar.is_none());
+        assert!(
+            !comp.app.session.peek_state().preedit.is_empty(),
+            "helper-missing Ctrl+Alt+R must not commit open composition for voice"
+        );
+
+        // Helper installed -> next activation turns voice gate on.
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        let im_id = comp.im.id().protocol_id();
+        comp.event(im_id, 1, &[]); // deactivate
+        comp.event(im_id, 5, &[]); // done
+        comp.dispatch();
+        comp.send_activate_done();
+        assert!(comp.app.session.voice_available());
+        assert!(comp.app.session.state().voice_shortcut.is_some());
+
+        // Helper removed -> next activation turns voice gate off again.
+        guard.set_resolvers(None, None);
+        comp.event(im_id, 1, &[]);
+        comp.event(im_id, 5, &[]);
+        comp.dispatch();
+        comp.send_activate_done();
+        assert!(!comp.app.session.voice_available());
+        assert!(comp.app.session.state().voice_shortcut.is_none());
     }
 }

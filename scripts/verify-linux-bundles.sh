@@ -35,13 +35,17 @@ RPM="$BUNDLE_DIR/rpm/keytao-app-$VERSION-linux-$ASSET_ARCH.rpm"
 [[ $(dpkg-deb -f "$DEB" Architecture) == "$DEB_ARCH" ]] || fail 'Wrong deb architecture'
 [[ $(dpkg-deb -f "$DEB" Maintainer) == 'Rea <hi@rea.ink>' ]] || fail 'Wrong deb maintainer'
 depends="$(dpkg-deb -f "$DEB" Depends)"
-[[ "$depends" == *libgtk-3-* && "$depends" != *libwebkit* && "$depends" != *librime* ]] || fail "Wrong deb dependencies: $depends"
+[[ "$depends" == *libgtk-3-* && "$depends" != *libwebkit* && "$depends" != *librime* && "$depends" != *libpulse* ]] || fail "Wrong deb dependencies: $depends"
 [[ "$depends" != *libicu[0-9]* && "$depends" != *libxml2* && "$depends" != *libmanette* ]] \
   || fail "Indirect WebKit dependencies in deb: $depends"
+recommends="$(dpkg-deb -f "$DEB" Recommends)"
+[[ "$recommends" == *libpulse0* ]] || fail "Missing recommended libpulse0 in deb: $recommends"
 RPM_VERSION="${VERSION//-/_}"
 [[ $(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "$RPM") == "key-tao $RPM_VERSION 1 $RPM_ARCH" ]] || fail 'Wrong rpm identity'
 requires="$(rpm -qp --requires "$RPM")"
-[[ "$requires" == *gtk3* && "$requires" != *libwebkit* ]] || fail 'Wrong rpm dependencies'
+[[ "$requires" == *gtk3* && "$requires" != *libwebkit* && "$requires" != *libpulse* && "$requires" != *pulseaudio-libs* ]] || fail 'Wrong rpm dependencies'
+rpm_recommends="$(rpm -qp --recommends "$RPM")"
+[[ "$rpm_recommends" == *pulseaudio-libs* ]] || fail "Missing recommended pulseaudio-libs in rpm: $rpm_recommends"
 [[ -z $(rpm -qp --scripts "$RPM") ]] || fail 'Unexpected rpm scriptlets'
 # rpm.vercmp parses '-' as the version-release separator; the old Tauri rpm
 # stored '1.2.1-alpha.88' as the plain Version tag, which rpm compares segment
@@ -72,9 +76,34 @@ for format in deb rpm; do
   grep -Eq '\(NEEDED\).*\[libsnappy\.so\.1\]' <<< "$rime_dynamic" || fail "$format: missing Snappy dependency"
   [[ $(patchelf --print-rpath "$app/keytao-app") == '$ORIGIN/lib' ]] || fail 'Wrong app RPATH'
   [[ $(patchelf --print-rpath "$app/keytao-ime") == '$ORIGIN/runtime/lib' ]] || fail 'Wrong daemon RPATH'
+  [[ -x "$app/keytao-voice" ]] || fail "$format: missing executable keytao-voice"
+  [[ -z $(patchelf --print-rpath "$app/keytao-voice") ]] || fail 'Unexpected keytao-voice RPATH'
+  # keytao-voice may only link standard system C/C++/runtime libraries and must
+  # not require a newer GLIBC than keytao-ime.
+  python3 - "$app/keytao-ime" "$app/keytao-voice" <<'PY'
+import re, subprocess, sys
+
+ime_path, voice_path = sys.argv[1], sys.argv[2]
+allowed_needed = re.compile(
+    r'^(libc|libm|libstdc\+\+|libgcc_s|libpthread|libdl|librt|ld-linux[^ ]*)\.so(\.[0-9]+)*$'
+)
+dynamic = subprocess.check_output(['readelf', '-d', voice_path], text=True)
+needed = re.findall(r'\(NEEDED\).*\[([^\]]+)\]', dynamic)
+bad = [lib for lib in needed if not allowed_needed.match(lib)]
+assert not bad, f'Disallowed DT_NEEDED in keytao-voice: {bad} (all: {needed})'
+
+def max_glibc(path):
+    ver = subprocess.check_output(['readelf', '--version-info', path], text=True)
+    versions = [tuple(int(p) for p in m.split('.')) for m in re.findall(r'GLIBC_([0-9]+(?:\.[0-9]+)+)', ver)]
+    return max(versions) if versions else (0, 0)
+
+ime_glibc = max_glibc(ime_path)
+voice_glibc = max_glibc(voice_path)
+assert voice_glibc <= ime_glibc, f'keytao-voice GLIBC {voice_glibc} exceeds keytao-ime GLIBC {ime_glibc}'
+PY
   while IFS= read -r -d '' binary; do
     case "$binary" in
-      "$app/keytao-app"|"$app/keytao-ime"|*.so|*.so.*) ;;
+      "$app/keytao-app"|"$app/keytao-ime"|"$app/keytao-voice"|*.so|*.so.*) ;;
       *) continue ;;
     esac
     header="$(readelf -h "$binary")" || fail "Invalid ELF: $binary"
