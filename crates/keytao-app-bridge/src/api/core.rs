@@ -2132,6 +2132,34 @@ pub fn apply_theme(id: String) -> Result<(), String> {
     keytao_app_core::theme_library::apply_theme(theme_library_host()?, &id)
 }
 
+pub fn get_theme_adjustments() -> Result<ThemeAdjustmentsDto, String> {
+    runtime::dto(keytao_app_core::theme_library::get_theme_adjustments(
+        theme_library_host()?,
+    )?)
+}
+
+pub fn set_theme_adjustment(
+    key: String,
+    value_json: Option<String>,
+) -> Result<ThemeAdjustmentsDto, String> {
+    runtime::dto(keytao_app_core::theme_library::set_theme_adjustment(
+        theme_library_host()?,
+        &key,
+        value_json.as_deref(),
+    )?)
+}
+
+pub fn apply_synced_theme(
+    theme_id: Option<String>,
+    adjustments_json: Option<String>,
+) -> Result<bool, String> {
+    keytao_app_core::theme_library::apply_synced_theme(
+        theme_library_host()?,
+        theme_id.as_deref(),
+        adjustments_json.as_deref(),
+    )
+}
+
 pub fn duplicate_theme(id: String) -> Result<String, String> {
     keytao_app_core::theme_library::duplicate_theme(theme_library_host()?, &id)
 }

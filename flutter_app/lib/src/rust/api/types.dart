@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 class AccountBadgeDto {
   final String key;
@@ -1908,6 +1908,52 @@ class SystemFontFamilyDto {
           displayName == other.displayName &&
           weights == other.weights &&
           imported == other.imported;
+}
+
+class ThemeAdjustmentsDto {
+  final String? accentColor;
+  final String? backgroundColor;
+  final double? cornerRadius;
+  final String? fontFamily;
+  final String? fontWeight;
+  final double? fontSize;
+  final String? orientation;
+
+  const ThemeAdjustmentsDto({
+    this.accentColor,
+    this.backgroundColor,
+    this.cornerRadius,
+    this.fontFamily,
+    this.fontWeight,
+    this.fontSize,
+    this.orientation,
+  });
+
+  static Future<ThemeAdjustmentsDto> default_() =>
+      RustLib.instance.api.crateApiTypesThemeAdjustmentsDtoDefault();
+
+  @override
+  int get hashCode =>
+      accentColor.hashCode ^
+      backgroundColor.hashCode ^
+      cornerRadius.hashCode ^
+      fontFamily.hashCode ^
+      fontWeight.hashCode ^
+      fontSize.hashCode ^
+      orientation.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ThemeAdjustmentsDto &&
+          runtimeType == other.runtimeType &&
+          accentColor == other.accentColor &&
+          backgroundColor == other.backgroundColor &&
+          cornerRadius == other.cornerRadius &&
+          fontFamily == other.fontFamily &&
+          fontWeight == other.fontWeight &&
+          fontSize == other.fontSize &&
+          orientation == other.orientation;
 }
 
 class ThemeExportDto {

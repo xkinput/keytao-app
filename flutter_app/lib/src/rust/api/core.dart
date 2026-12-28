@@ -854,6 +854,23 @@ String resolveThemeEditorPreview({
 Future<void> applyTheme({required String id}) =>
     RustLib.instance.api.crateApiCoreApplyTheme(id: id);
 
+Future<ThemeAdjustmentsDto> getThemeAdjustments() =>
+    RustLib.instance.api.crateApiCoreGetThemeAdjustments();
+
+Future<ThemeAdjustmentsDto> setThemeAdjustment({
+  required String key,
+  String? valueJson,
+}) => RustLib.instance.api.crateApiCoreSetThemeAdjustment(
+  key: key,
+  valueJson: valueJson,
+);
+
+Future<bool> applySyncedTheme({String? themeId, String? adjustmentsJson}) =>
+    RustLib.instance.api.crateApiCoreApplySyncedTheme(
+      themeId: themeId,
+      adjustmentsJson: adjustmentsJson,
+    );
+
 Future<String> duplicateTheme({required String id}) =>
     RustLib.instance.api.crateApiCoreDuplicateTheme(id: id);
 
