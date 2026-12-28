@@ -806,10 +806,13 @@ fn is_public_asset(path: &Path) -> bool {
     {
         return true;
     }
-    if path.components().any(|part| {
-        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        name.starts_with('.') || name.ends_with(".userdb") || name == "log"
-    }) {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if crate::package_activation::refused_user_data(&normalized)
+        || path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            name.starts_with('.') || name == "log" || name == "logs"
+        })
+    {
         return false;
     }
     let name = path
@@ -840,7 +843,7 @@ fn is_public_lua_metadata(path: &Path) -> bool {
     parts.iter().all(|part| {
         matches!(part, Component::Normal(name)
         if !name.to_string_lossy().starts_with('.')
-            && !name.to_string_lossy().to_ascii_lowercase().ends_with(".userdb")
+            && !crate::package_activation::is_reserved_user_component(&name.to_string_lossy())
             && !name.to_string_lossy().eq_ignore_ascii_case("log"))
     }) && (parts.len() < 2 || parts[1].as_os_str() == "lua")
 }
@@ -923,7 +926,13 @@ fn package_directory_files(directory: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>
                     relative,
                     std::fs::read(entry.path()).map_err(|error| error.to_string())?,
                 );
-            } else if !kind.is_file() {
+            } else if kind.is_file() {
+                crate::generic_rime::log_skipped_file(
+                    "windows_public",
+                    &relative.to_string_lossy().replace('\\', "/"),
+                    "not_public_asset",
+                );
+            } else {
                 return Err("unsupported file in public package directory".into());
             }
         }
@@ -1047,6 +1056,13 @@ fn update_public_lua_package(
         serde_json::to_vec(&marker).map_err(|error| error.to_string())?,
     );
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn public_activation_files_for_test(
+    incoming: &Path,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
+    public_activation_files(BTreeMap::new(), Some(incoming), None, &BTreeMap::new(), None)
 }
 
 #[cfg(test)]
@@ -1232,7 +1248,8 @@ fn sanitize_public_package_entry(
     if !crate::package_activation::user_file(&normalized) {
         return Some((PathBuf::from(raw_path), bytes));
     }
-    if !normalized.contains('/') && normalized.ends_with(".user.dict.yaml") {
+    let lower = normalized.to_ascii_lowercase();
+    if !lower.contains('/') && lower.ends_with(".user.dict.yaml") {
         // Keep only the dictionary YAML header so `import_tables: [*.user]` compiles in
         // the public AppContainer build without publishing any personal user words.
         let header = std::str::from_utf8(&bytes)
@@ -1250,10 +1267,10 @@ fn sanitize_public_package_entry(
             .unwrap_or_default();
         return Some((PathBuf::from(raw_path), header));
     }
-    if !normalized.contains('/') && (normalized.ends_with("_user.txt") || normalized == "user_dict.txt")
-    {
+    if !lower.contains('/') && (lower.ends_with("_user.txt") || lower == "user_dict.txt") {
         return Some((PathBuf::from(raw_path), Vec::new()));
     }
+    crate::generic_rime::log_skipped_file("windows_public", &normalized, "user_file");
     None
 }
 
@@ -1467,6 +1484,11 @@ fn merge_public_files(
             || relative.starts_with("build")
             || relative == Path::new(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE)
         {
+            crate::generic_rime::log_skipped_file(
+                "windows_public",
+                &relative.to_string_lossy().replace('\\', "/"),
+                "not_public_asset",
+            );
             continue;
         }
         if relative == Path::new("default.custom.yaml")

@@ -841,6 +841,12 @@ fn extract_tar(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
         let Some(relative) = sanitize_archive_entry(&raw_path)? else {
             continue;
         };
+        if crate::package_activation::refused_user_data(&relative)
+            || crate::generic_rime::has_excluded_hidden_component(&relative)
+        {
+            crate::generic_rime::log_skipped_file("git_tar", &relative, "excluded");
+            continue;
+        }
         let target = super::safe_path(dest, &relative).map_err(CoreError::Other)?;
         let expected = entry.size();
         total = total.saturating_add(expected);
@@ -906,7 +912,17 @@ pub async fn import_git_scheme(
     display_name: &str,
     scheme_key: Option<&str>,
 ) -> Result<String, CoreError> {
-    let _operation = AppOperation::start("import_git_scheme");
+    let scope = AppOperation::scope("import_git_scheme");
+    scope.finish(import_git_scheme_inner(core, user_root, config, display_name, scheme_key).await)
+}
+
+async fn import_git_scheme_inner(
+    core: &Core,
+    user_root: &Path,
+    config: GitSchemeConfig,
+    display_name: &str,
+    scheme_key: Option<&str>,
+) -> Result<String, CoreError> {
     crate::package_migration::ensure_before_write(core, user_root).await?;
 
     let (normalized, host) = normalize_config(config)?;

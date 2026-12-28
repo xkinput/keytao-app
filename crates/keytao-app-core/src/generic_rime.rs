@@ -19,41 +19,51 @@ pub(crate) fn has_excluded_hidden_component(relative: &str) -> bool {
         || parent.split('/').any(|component| component.starts_with('.'))
 }
 
+pub(crate) fn log_skipped_file(source: &str, path: &str, reason: &str) {
+    tracing::info!(source, path, reason, "Skipped non-installable package file");
+    keytao_core::rt_log!(
+        keytao_core::runtime_log::Level::Info,
+        "rime",
+        "package_file_skipped",
+        source = source,
+        path = path,
+        reason = reason,
+    );
+}
+
 pub(crate) fn ships_with_scheme(name: &str) -> bool {
-    name.ends_with(".user.dict.yaml") || name.ends_with("_user.txt") || name == "user_dict.txt"
+    if name.contains('/') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".user.dict.yaml") || lower.ends_with("_user.txt") || lower == "user_dict.txt"
 }
 
 pub(crate) fn is_excluded_path(relative: &str) -> bool {
-    let top = relative.split('/').next().unwrap_or(relative);
-    if matches!(
-        top,
-        "sync"
-            | "log"
-            | "logs"
-            | "installation.yaml"
-            | "user.yaml"
-            | "squirrel.yaml"
-            | "squirrel.custom.yaml"
-            | "weasel.yaml"
-            | "weasel.custom.yaml"
-            | "__MACOSX"
-    ) {
+    if crate::package_activation::refused_user_data(relative)
+        || has_excluded_hidden_component(relative)
+    {
         return true;
     }
-    has_excluded_hidden_component(relative)
-        || relative.split('/').any(|part| {
-            part == "__MACOSX"
-                || part.eq_ignore_ascii_case("Thumbs.db")
-                || part.eq_ignore_ascii_case("desktop.ini")
-                || part.eq_ignore_ascii_case("System Volume Information")
-                || part.eq_ignore_ascii_case("$RECYCLE.BIN")
-                || part.eq_ignore_ascii_case("app-state.json")
-                || part.ends_with(".userdb")
-                || part.ends_with(".leveldb")
-                || (part != "user.yaml"
-                    && !ships_with_scheme(part)
-                    && crate::install::is_protected_user_file(part))
-        })
+    let top = relative.split('/').next().unwrap_or(relative);
+    if top.eq_ignore_ascii_case("log")
+        || top.eq_ignore_ascii_case("logs")
+        || top.eq_ignore_ascii_case("installation.yaml")
+        || top.eq_ignore_ascii_case("squirrel.yaml")
+        || top.eq_ignore_ascii_case("weasel.yaml")
+        || top == "__MACOSX"
+    {
+        return true;
+    }
+    relative.split('/').any(|part| {
+        part == "__MACOSX"
+            || part.eq_ignore_ascii_case("Thumbs.db")
+            || part.eq_ignore_ascii_case("desktop.ini")
+            || part.eq_ignore_ascii_case("System Volume Information")
+            || part.eq_ignore_ascii_case("$RECYCLE.BIN")
+            || part.eq_ignore_ascii_case("app-state.json")
+            || part.eq_ignore_ascii_case("auth-tokens.json")
+    })
 }
 
 pub(crate) fn is_orphan_prebuilt_bin<S: AsRef<str>>(
@@ -181,7 +191,11 @@ fn extract_archive_inner(
                 Some(prefix) => raw_name.strip_prefix(prefix)?.to_owned(),
                 None => raw_name,
             };
-            if relative.is_empty() || is_excluded_path(&relative) {
+            if relative.is_empty() {
+                return None;
+            }
+            if is_excluded_path(&relative) {
+                log_skipped_file(primary_schema.unwrap_or("generic_rime"), &relative, "excluded");
                 return None;
             }
             Some((index, relative))
@@ -202,6 +216,7 @@ fn extract_archive_inner(
     for (index, relative) in mapped {
         if relative.starts_with("build/") {
             if !is_orphan_prebuilt_bin(&relative, |candidate| all_non_build.contains(candidate), None::<&str>) {
+                log_skipped_file(primary_schema.unwrap_or("generic_rime"), &relative, "build_artifact");
                 continue;
             }
         }
@@ -238,6 +253,7 @@ fn extract_archive_inner(
             && !valid_yaml_mapping(&bytes)
         {
             seen_lower.remove(&relative.to_ascii_lowercase());
+            log_skipped_file(primary_schema.unwrap_or("generic_rime"), &relative, "invalid_default_custom");
             continue;
         }
 

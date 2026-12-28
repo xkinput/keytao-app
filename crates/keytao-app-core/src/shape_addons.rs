@@ -305,10 +305,29 @@ impl Package {
                 return Err(format!("{}发布包缺少必要文件：{name}", self.addon().name));
             }
         }
-        for file in &files {
-            if !self.installable(&file.path) {
-                return Err(format!("附加方案文件不在安装范围：{}", file.path));
+        let mut skipped = Vec::new();
+        files.retain(|file| {
+            if self.installable(&file.path) {
+                true
+            } else {
+                skipped.push(file.path.clone());
+                false
             }
+        });
+        for path in skipped {
+            generic_rime::log_skipped_file(self.addon().id, &path, "not_installable");
+            if let Ok(target) = wanxiang::safe_target(stage, &path) {
+                let _ = fs::remove_file(&target);
+                let mut parent = target.parent();
+                while let Some(dir) = parent.filter(|dir| *dir != stage) {
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+        for file in &files {
             if file.path.ends_with(".schema.yaml") {
                 let schema: Schema = serde_yaml::from_reader(
                     File::open(stage.join(&file.path)).map_err(|e| e.to_string())?,

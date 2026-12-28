@@ -546,19 +546,24 @@ impl<'a> PackageStore<'a> {
                 .map_err(|error| CoreError::Other(error.to_string()))?;
             let relative = entry.name().trim_end_matches('/').to_owned();
             let target = safe_path(&files_root, &relative).map_err(CoreError::Other)?;
-            if entry
-                .unix_mode()
-                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            if entry.is_symlink()
+                || entry
+                    .unix_mode()
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
                 return Err(CoreError::Other("Package contains a symlink".into()));
+            }
+            if entry.is_dir() {
+                continue;
+            }
+            if crate::generic_rime::is_excluded_path(&relative) {
+                crate::generic_rime::log_skipped_file(&meta.scheme_key, &relative, "excluded");
+                continue;
             }
             if !names.insert(relative.to_lowercase()) {
                 return Err(CoreError::Other(format!(
                     "Package contains case-insensitive duplicate path: {relative}"
                 )));
-            }
-            if entry.is_dir() {
-                continue;
             }
             let expected_size = entry.size();
             total = total.saturating_add(expected_size);

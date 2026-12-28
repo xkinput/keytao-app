@@ -115,14 +115,26 @@ impl AddonStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let active: Activation = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut active: Activation = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if active.key != self.id || Path::new(&active.root) != self.root {
             return Ok(None);
         }
-        for file in active.owned.iter().chain(&active.generated) {
-            validate_file(&self.id, &file.path, &file.sha256)?;
-            safe_path(&self.root, &file.path)?;
-        }
+        let check_and_filter = |entries: &mut Vec<OwnedFile>| -> Result<(), String> {
+            let mut kept = Vec::with_capacity(entries.len());
+            for file in std::mem::take(entries) {
+                validate_file_syntax(&file.path, &file.sha256)?;
+                safe_path(&self.root, &file.path)?;
+                if !is_allowed_path(&self.id, &file.path) {
+                    crate::generic_rime::log_skipped_file(&self.id, &file.path, "legacy_excluded");
+                    continue;
+                }
+                kept.push(file);
+            }
+            *entries = kept;
+            Ok(())
+        };
+        check_and_filter(&mut active.owned)?;
+        check_and_filter(&mut active.generated)?;
         Ok(Some(active))
     }
 
@@ -295,6 +307,10 @@ impl AddonStore {
         collect_official(official_files, official_files, &mut names).map_err(CoreError::Other)?;
         for relative in names {
             if relative == GRAMMAR {
+                continue;
+            }
+            if !is_allowed_path(&self.id, &relative) {
+                crate::generic_rime::log_skipped_file(&self.id, &relative, "not_installable");
                 continue;
             }
             let source = safe_path(official_files, &relative).map_err(CoreError::Other)?;
@@ -506,13 +522,17 @@ fn generated(path: &str) -> bool {
         || path.ends_with("-NOTICE.txt")
 }
 
-fn validate_path(id: &str, path: &str) -> Result<(), String> {
-    crate::packages::validate_relative(path)?;
-    if matches!(path, "default.yaml" | "default.custom.yaml" | "default-custom.yaml") { return Ok(()); }
-    if !crate::generic_rime::ships_with_scheme(path) && crate::package_activation::user_file(path) {
-        return Err("Add-on manifest contains protected user data".into());
+fn is_allowed_path(id: &str, path: &str) -> bool {
+    if matches!(
+        path,
+        "default.yaml" | "default.custom.yaml" | "default-custom.yaml"
+    ) {
+        return true;
     }
-    let allowed = match id {
+    if crate::package_activation::refused_user_data(path) {
+        return false;
+    }
+    match id {
         "easy_en" => crate::addon::is_package_file(path) || path == "easy_en.custom.yaml",
         "wanxiang" => crate::wanxiang::installable(path) || path == GRAMMAR,
         "rime_ice" => crate::rime_ice::installable(path),
@@ -521,15 +541,11 @@ fn validate_path(id: &str, path: &str) -> Result<(), String> {
         "snow_jiandao" => (crate::pinyin_addons::SNOW.installable)(path),
         "triple_pinyin_lssp" => (crate::pinyin_addons::LSSP.installable)(path),
         _ => false,
-    };
-    if !allowed {
-        return Err(format!("File does not belong to add-on {id}: {path}"));
     }
-    Ok(())
 }
 
-fn validate_file(id: &str, path: &str, hash: &str) -> Result<(), String> {
-    validate_path(id, path)?;
+fn validate_file_syntax(path: &str, hash: &str) -> Result<(), String> {
+    crate::packages::validate_relative(path)?;
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid add-on file checksum".into());
     }
@@ -555,13 +571,19 @@ fn parse_manifest(value: &serde_json::Value, id: &str) -> Result<Vec<ManifestFil
         return Err("Add-on manifest contains too many files".into());
     }
     let mut seen = BTreeSet::new();
-    for file in &files {
-        validate_file(id, &file.path, &file.sha256)?;
+    let mut kept = Vec::with_capacity(files.len());
+    for file in files {
+        validate_file_syntax(&file.path, &file.sha256)?;
         if !seen.insert(file.path.to_lowercase()) || file.path == GRAMMAR {
             return Err("Duplicate or misplaced add-on file".into());
         }
+        if !is_allowed_path(id, &file.path) {
+            crate::generic_rime::log_skipped_file(id, &file.path, "legacy_excluded");
+            continue;
+        }
+        kept.push(file);
     }
-    Ok(files)
+    Ok(kept)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -623,13 +645,14 @@ pub(crate) fn file_inventory(
     path: &Path,
     id: &str,
 ) -> Result<(StoredPackage, Vec<PathBuf>), CoreError> {
-    let stored = read_stored(path, id)?;
+    let mut stored = read_stored(path, id)?;
     let root = safe_path(path, "files").map_err(CoreError::Other)?;
     let mut expected = BTreeSet::new();
+    let mut kept_files = Vec::with_capacity(stored.files.len());
     let mut paths = Vec::with_capacity(stored.files.len());
     let mut total = 0u64;
-    for file in &stored.files {
-        validate_file(id, &file.path, &file.sha256).map_err(CoreError::Other)?;
+    for file in stored.files {
+        validate_file_syntax(&file.path, &file.sha256).map_err(CoreError::Other)?;
         if file.path == GRAMMAR || !expected.insert(file.path.clone()) {
             return Err(CoreError::Other("Invalid add-on source inventory".into()));
         }
@@ -641,8 +664,14 @@ pub(crate) fn file_inventory(
                 "Add-on source fingerprint mismatch".into(),
             ));
         }
+        if !is_allowed_path(id, &file.path) {
+            crate::generic_rime::log_skipped_file(id, &file.path, "legacy_excluded");
+            continue;
+        }
+        kept_files.push(file);
         paths.push(source);
     }
+    stored.files = kept_files;
     let mut actual = BTreeSet::new();
     collect_official(&root, &root, &mut actual).map_err(CoreError::Other)?;
     if actual != expected {
@@ -655,7 +684,10 @@ pub(crate) fn file_inventory(
         return Err(CoreError::Other("Add-on activation id mismatch".into()));
     }
     for file in active.owned.iter().chain(&active.generated) {
-        validate_file(id, &file.path, &file.sha256).map_err(CoreError::Other)?;
+        validate_file_syntax(&file.path, &file.sha256).map_err(CoreError::Other)?;
+        if !is_allowed_path(id, &file.path) {
+            crate::generic_rime::log_skipped_file(id, &file.path, "legacy_excluded");
+        }
     }
     Ok((stored, paths))
 }
@@ -729,7 +761,11 @@ pub(crate) fn read_report_paths(core: &Core, root: &Path) -> Result<BTreeSet<Str
             Ok(bytes) => {
                 let modified: Vec<String> = serde_json::from_slice(&bytes)?;
                 for path in modified {
-                    validate_path(id, &path).map_err(CoreError::Other)?;
+                    crate::packages::validate_relative(&path).map_err(CoreError::Other)?;
+                    if !is_allowed_path(id, &path) {
+                        crate::generic_rime::log_skipped_file(id, &path, "legacy_excluded");
+                        continue;
+                    }
                     paths.insert(path);
                 }
             }

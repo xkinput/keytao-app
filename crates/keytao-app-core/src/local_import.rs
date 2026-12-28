@@ -36,37 +36,28 @@ pub(crate) fn too_many_files_local_error() -> CoreError {
     ))
 }
 
-fn ships_with_scheme(name: &str) -> bool {
-    name.ends_with(".user.dict.yaml") || name.ends_with("_user.txt") || name == "user_dict.txt"
-}
-
 fn is_excluded_top_entry(top: &str) -> bool {
+    let lower = top.to_ascii_lowercase();
     matches!(
-        top,
-        "build" | "sync" | "log" | "logs" | "installation.yaml" | "user.yaml" | "__MACOSX"
+        lower.as_str(),
+        "build" | "sync" | "log" | "logs" | "installation.yaml" | "user.yaml" | "__macosx"
     )
 }
 
 fn excluded_common(relative: &str, exclude_default_custom: bool) -> bool {
     let top = relative.split('/').next().unwrap_or(relative);
     is_excluded_top_entry(top)
+        || crate::package_activation::refused_user_data(relative)
         || has_excluded_hidden_component(relative)
         || relative.split('/').any(|part| {
             part == "__MACOSX"
                 || part.eq_ignore_ascii_case("System Volume Information")
                 || part.eq_ignore_ascii_case("$RECYCLE.BIN")
                 || part.eq_ignore_ascii_case("app-state.json")
-                || part.ends_with(".userdb")
-                || part.ends_with(".leveldb")
+                || part.eq_ignore_ascii_case("auth-tokens.json")
                 || (exclude_default_custom
                     && !is_custom_directory_entry(relative)
                     && matches!(part, "default.custom.yaml" | "default-custom.yaml"))
-                // Schemes import their user dictionaries, so ship them; install keeps an
-                // existing copy in the Rime root and only fills in a missing one.
-                || (part != "user.yaml"
-                    && !matches!(part, "default.custom.yaml" | "default-custom.yaml")
-                    && !ships_with_scheme(part)
-                    && crate::install::is_protected_user_file(part))
         })
 }
 
@@ -201,7 +192,7 @@ fn collect(
             excluded(&relative)
         };
         if skip {
-            tracing::warn!(path = %path.display(), "Skipping hidden, protected or runtime import entry");
+            crate::generic_rime::log_skipped_file("local_import", &relative, "excluded");
             continue;
         }
         validate_relative(&relative).map_err(CoreError::Other)?;
@@ -379,7 +370,11 @@ fn select_archive_entries(
         let Some(relative) = raw_path.strip_prefix(&prefix) else {
             continue;
         };
-        if relative.is_empty() || excluded_from_archive_extract(relative) {
+        if relative.is_empty() {
+            continue;
+        }
+        if excluded_from_archive_extract(relative) {
+            crate::generic_rime::log_skipped_file("local_archive", relative, "excluded");
             continue;
         }
         if is_symlink {
@@ -1361,7 +1356,18 @@ pub(super) fn import_local_scheme_with(
     scheme_key: Option<&str>,
     options: LocalImportOptions<'_>,
 ) -> Result<String, CoreError> {
-    let _operation = AppOperation::start("import_local_scheme");
+    AppOperation::run("import_local_scheme", || {
+        import_local_scheme_with_inner(core, directory, display_name, scheme_key, options)
+    })
+}
+
+fn import_local_scheme_with_inner(
+    core: &Core,
+    directory: &Path,
+    display_name: &str,
+    scheme_key: Option<&str>,
+    options: LocalImportOptions<'_>,
+) -> Result<String, CoreError> {
     let directory = directory
         .canonicalize()
         .map_err(|error| context("读取方案目录", directory, error))?;

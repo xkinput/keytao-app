@@ -140,7 +140,15 @@ pub async fn download_scheme_package(
     scheme_key: &str,
     user_root: &Path,
 ) -> Result<(), CoreError> {
-    let _operation = AppOperation::start("download_scheme_package");
+    let scope = AppOperation::scope("download_scheme_package");
+    scope.finish(download_scheme_package_inner(core, scheme_key, user_root).await)
+}
+
+async fn download_scheme_package_inner(
+    core: &Core,
+    scheme_key: &str,
+    user_root: &Path,
+) -> Result<(), CoreError> {
     crate::package_migration::ensure_before_write(core, user_root).await?;
     if crate::scheme::is_local_scheme_key(scheme_key) {
         if let Some(recommendation) = git_import::recommended_scheme(scheme_key)
@@ -398,7 +406,31 @@ pub(crate) fn store_cloud_archive_reader(
     user_root: &Path,
     origin: Option<&str>,
 ) -> Result<String, CoreError> {
-    let _operation = AppOperation::start("store_cloud_archive");
+    AppOperation::run("store_cloud_archive", || {
+        store_cloud_archive_reader_inner(
+            core,
+            scheme_key,
+            version,
+            source,
+            display_name,
+            reader,
+            user_root,
+            origin,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_cloud_archive_reader_inner(
+    core: &Core,
+    scheme_key: &str,
+    version: Option<&str>,
+    source: &str,
+    display_name: Option<&str>,
+    reader: impl Read + Seek,
+    user_root: &Path,
+    origin: Option<&str>,
+) -> Result<String, CoreError> {
     let scheme_key = crate::scheme::validate_scheme_key(scheme_key).map_err(CoreError::Other)?;
     let store = PackageStore::new(core);
     let dir = store.checked_root()?;
@@ -1226,7 +1258,17 @@ pub(crate) async fn repair_package_for_redeploy_with(
     mode: RepairMode,
     download_fresh: impl AsyncFnOnce(&Core, &Path, String) -> Result<(), CoreError>,
 ) -> Result<Option<String>, CoreError> {
-    let _operation = AppOperation::start("repair_scheme_package");
+    let scope = AppOperation::scope("repair_scheme_package");
+    scope.finish(repair_package_for_redeploy_inner(core, root, package_key, mode, download_fresh).await)
+}
+
+async fn repair_package_for_redeploy_inner(
+    core: &Core,
+    root: &Path,
+    package_key: &str,
+    mode: RepairMode,
+    download_fresh: impl AsyncFnOnce(&Core, &Path, String) -> Result<(), CoreError>,
+) -> Result<Option<String>, CoreError> {
     let key = package_key.strip_prefix("builtin/").unwrap_or(package_key);
     validate_relative(key).map_err(CoreError::Other)?;
     crate::deploy::ensure_not_using_libjd(core, root)?;
@@ -1630,20 +1672,25 @@ pub(super) fn checked_archive_paths<R: Read + Seek>(
         let file = archive.by_index(index).map_err(|e| e.to_string())?;
         let relative = file.name().trim_end_matches('/');
         safe_path(root, relative)?;
+        if file.is_symlink()
+            || file
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(format!("Package contains a symlink: {relative}"));
+        }
+        if file.is_dir() {
+            continue;
+        }
+        if crate::generic_rime::is_excluded_path(relative) {
+            continue;
+        }
         if !names.insert(relative.to_lowercase()) {
             return Err(format!(
                 "Package contains a case-insensitive duplicate path: {relative}"
             ));
         }
-        if file
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
-        {
-            return Err(format!("Package contains a symlink: {relative}"));
-        }
-        if !file.is_dir() {
-            paths.insert(relative.into());
-        }
+        paths.insert(relative.into());
     }
     Ok(paths)
 }

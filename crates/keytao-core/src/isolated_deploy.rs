@@ -1364,26 +1364,32 @@ fn input_signature_with<T: Clone + Serialize>(
 
 /// Managed directories are reserved at the root of the package, where KeyTao creates them.
 pub fn reserved_package_input_component(name: &str, top_level: bool) -> bool {
-    name.starts_with('.')
-        || name.contains(".userdb")
-        || name.ends_with(".leveldb")
-        || matches!(name, "sync" | "log")
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || lower.contains(".userdb")
+        || lower.contains(".leveldb")
+        || matches!(lower.as_str(), "sync" | "log")
         || (top_level
             && matches!(
-                name,
+                lower.as_str(),
                 "build" | "runtime" | "prebuilt" | "scheme-packages" | "rime-data" | "shared"
             ))
 }
 
 fn excluded_input(name: &str, shared: bool, top_level: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
     let shared_source = shared
         && top_level
-        && matches!(name, "build" | "scheme-packages" | "rime-data" | "shared");
+        && matches!(
+            lower.as_str(),
+            "build" | "scheme-packages" | "rime-data" | "shared"
+        );
     (!shared_source && reserved_package_input_component(name, top_level))
         || matches!(
-            name,
-            "user.yaml" | "installation.yaml" | "app-state.json" | "auth-tokens.json" | PREVIOUS_BUILD
+            lower.as_str(),
+            "user.yaml" | "installation.yaml" | "app-state.json" | "auth-tokens.json"
         )
+        || name == PREVIOUS_BUILD
 }
 
 fn walk_files(

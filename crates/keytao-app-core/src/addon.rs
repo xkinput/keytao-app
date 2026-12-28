@@ -78,20 +78,28 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     if bytes.len() > 1024 * 1024 {
         return Err("English 安装记录过大".into());
     }
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|e| format!("English 安装记录损坏：{e}"))?;
     let mut seen = std::collections::BTreeSet::new();
-    if manifest.format != 1
-        || manifest.files.len() > 5
-        || manifest.files.iter().any(|file| {
-            !is_package_file(&file.path)
-                || !seen.insert(&file.path)
-                || file.sha256.len() != 64
-                || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-    {
+    if manifest.format != 1 || manifest.files.len() > 4096 {
         return Err("English 安装记录含无效文件".into());
     }
+    let mut kept = Vec::with_capacity(manifest.files.len());
+    for file in std::mem::take(&mut manifest.files) {
+        crate::packages::validate_relative(&file.path)?;
+        if !seen.insert(file.path.to_ascii_lowercase())
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("English 安装记录含无效文件".into());
+        }
+        if !is_package_file(&file.path) {
+            crate::generic_rime::log_skipped_file(EASY_EN_ADDON_ID, &file.path, "legacy_excluded");
+            continue;
+        }
+        kept.push(file);
+    }
+    manifest.files = kept;
     if manifest.archive_sha256.len() != 64
         || !manifest
             .archive_sha256
@@ -370,24 +378,35 @@ fn commit_package(
     receipt.replace_manifest(MANIFEST, &path)
 }
 
+#[cfg(test)]
+pub(crate) async fn reinstall_store_only(core: &Core, root: &Path) -> Result<(), String> {
+    let mut receipt = InstallReceipt::new(root)?;
+    receipt.attach_store(core, EASY_EN_ADDON_ID)?;
+    let mut receipt = install_package(receipt, |_, _| {}).await?;
+    receipt.commit_store(true)?;
+    receipt.finish()
+}
+
 async fn install_package(
     receipt: InstallReceipt,
     progress: impl Fn(u8, &str) + Send + Sync,
 ) -> Result<InstallReceipt, String> {
-    let _operation = keytao_core::runtime_log::AppOperation::start("install_easy_english");
-    if let Some(bytes) = receipt.manifest_bytes(MANIFEST)? {
-        parse_manifest(&bytes)?;
-    }
-    let package = crate::cdn::addon_package(EASY_EN_ADDON_ID).await?;
-    let archive = receipt.work.join("download.zip");
-    wanxiang::download(&package.file, &archive, &progress, wanxiang::MAX_DOWNLOAD_BYTES).await?;
-    tokio::task::spawn_blocking(move || {
-        let mut receipt = receipt;
-        commit_package(&mut receipt, &archive, &package)?;
-        Ok(receipt)
+    keytao_core::runtime_log::AppOperation::run_async("install_easy_english", async {
+        if let Some(bytes) = receipt.manifest_bytes(MANIFEST)? {
+            parse_manifest(&bytes)?;
+        }
+        let package = crate::cdn::addon_package(EASY_EN_ADDON_ID).await?;
+        let archive = receipt.work.join("download.zip");
+        wanxiang::download(&package.file, &archive, &progress, wanxiang::MAX_DOWNLOAD_BYTES).await?;
+        tokio::task::spawn_blocking(move || {
+            let mut receipt = receipt;
+            commit_package(&mut receipt, &archive, &package)?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(|e| format!("English 安装任务失败：{e}"))?
     })
     .await
-    .map_err(|e| format!("English 安装任务失败：{e}"))?
 }
 
 #[cfg(test)]
