@@ -21,4 +21,4 @@ pub mod android_jni;
 pub use engine::{Recognizer, compute_fbank, recommended_threads, simd_variant};
 pub use error::Error;
 pub use gguf::{ModelInfo, STRUCTURE_ID, check_model};
-pub use session::{Session, Update};
+pub use session::{CancelHandle, Session, Update};

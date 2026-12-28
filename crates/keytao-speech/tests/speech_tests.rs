@@ -10,7 +10,7 @@ use keytao_speech::audio::{
     FRAME_SAMPLES, SAMPLE_RATE, calm_open_text, contains_speech, join_segments, split_long_audio,
 };
 use keytao_speech::{
-    Error, Recognizer, STRUCTURE_ID, Session, Update, check_model, compute_fbank,
+    CancelHandle, Error, Recognizer, STRUCTURE_ID, Session, Update, check_model, compute_fbank,
     recommended_threads, simd_variant,
 };
 use tempfile::NamedTempFile;
@@ -719,6 +719,56 @@ fn model_session_cancel_under_100ms() {
         "session cancel took {:?}, expected < 100 ms",
         elapsed
     );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_session_cancel_handle_aborts_finish_and_reuses_recognizer() {
+    fn assert_clone_send_sync<T: Clone + Send + Sync>() {}
+    assert_clone_send_sync::<CancelHandle>();
+
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let rec = Recognizer::open_with_threads(&model, 1).expect("open 1t");
+
+    let mut sess = Session::new(rec);
+    let cancel_handle = sess.cancel_handle();
+    let kept_after = cancel_handle.clone();
+
+    let mut long_clip = Vec::with_capacity(zh.len() * 3);
+    for _ in 0..3 {
+        long_clip.extend_from_slice(&zh);
+    }
+    sess.push(&long_clip);
+
+    let fin_thread = thread::spawn(move || {
+        let res = sess.finish();
+        let rec = sess.into_recognizer();
+        (res, rec)
+    });
+
+    thread::sleep(Duration::from_millis(40));
+    let t0 = Instant::now();
+    cancel_handle.cancel();
+    let (res, mut rec) = fin_thread.join().unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "expected finish() to return Cancelled, got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "cancel_handle.cancel() took {elapsed:?} to abort finish()"
+    );
+
+    // A handle kept after the session has ended must do nothing and not affect the recognizer.
+    kept_after.cancel();
+    let text = rec
+        .transcribe(&zh, &AtomicBool::new(false))
+        .expect("recognizer must remain usable after cancelled finish");
+    assert_eq!(text, "开饭时间早上9点至下午5点。");
 }
 
 #[test]

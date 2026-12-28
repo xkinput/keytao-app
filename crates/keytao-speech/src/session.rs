@@ -139,6 +139,21 @@ impl SessionControl {
     }
 }
 
+/// Cloneable, thread-safe handle to cancel a [`Session`] (including an in-flight `finish()`)
+/// from another thread. Waits for a running update callback at most 200 ms, then returns.
+/// Calling `cancel()` after the session has already ended does nothing.
+#[derive(Clone)]
+pub struct CancelHandle(SessionControl);
+
+impl CancelHandle {
+    /// Cancels the associated session (stopping active inference within < 100 ms) and waits
+    /// for a currently running update callback at most 200 ms, then returns.
+    /// Does nothing if the session has already ended.
+    pub fn cancel(&self) {
+        let _ = self.0.cancel();
+    }
+}
+
 /// Streaming dictation session running recognition on one dedicated worker thread.
 pub struct Session {
     control: SessionControl,
@@ -496,6 +511,12 @@ impl Session {
 
     pub(crate) fn control(&self) -> SessionControl {
         self.control.clone()
+    }
+
+    /// Returns a cloneable [`CancelHandle`] that can cancel this session (including an in-flight
+    /// [`Session::finish`]) from another thread.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle(self.control.clone())
     }
 
     /// Pushes 16 kHz mono PCM16 samples from the recording thread.
