@@ -171,6 +171,8 @@ impl ImeRuntimeSession {
                     state.delete_before = 0;
                     state.replace_original = None;
                     state.switch_hint = None;
+                    state.ai_action = None;
+                    state.voice_toggle = false;
                     context.armed = Some(state);
                 }
             }
@@ -296,6 +298,8 @@ impl ImeRuntimeSession {
         state.highlighted_candidate_index = 0;
         state.page_size = 0;
         state.select_keys = None;
+        state.ai_action = None;
+        state.voice_toggle = false;
         state
     }
 

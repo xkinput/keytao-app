@@ -520,6 +520,7 @@ pub(crate) struct Menu {
     hotkeys: Vec<SchemaShortcut>,
     ai_shortcuts: Vec<SchemaShortcut>,
     ai_bindings: Vec<crate::ai_shortcuts::ActiveAiBinding>,
+    voice_shortcut: Option<SchemaShortcut>,
 }
 
 impl Menu {
@@ -749,6 +750,7 @@ impl Menu {
                 .collect(),
             ai_shortcuts: state.ai_shortcuts,
             ai_bindings: state.ai_bindings,
+            voice_shortcut: state.voice_shortcut,
         })
     }
 
@@ -772,6 +774,7 @@ impl Menu {
             schema_shortcuts: self.hotkeys.clone(),
             ai_shortcuts: self.ai_shortcuts.clone(),
             ai_bindings: self.ai_bindings.clone(),
+            voice_shortcut: self.voice_shortcut,
             ..ImeState::empty()
         }
     }
@@ -1283,5 +1286,35 @@ mod tests {
         );
         assert_eq!(read_switcher_hotkey(&dir), SwitcherHotkey::Schema);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_preserves_voice_shortcut_and_never_replays_voice_toggle() {
+        let voice = SchemaShortcut::parse("Control+Alt+r", "always").unwrap();
+        let menu = Menu::open(
+            true,
+            ImeState {
+                schema_id: "keytao".into(),
+                voice_shortcut: Some(voice),
+                voice_toggle: true,
+                ..ImeState::empty()
+            },
+            vec![SchemaInfo {
+                id: "keytao".into(),
+                name: "键道6".into(),
+            }],
+            Vec::new(),
+            DEFAULT_PAGE_SIZE,
+            Vec::new,
+        )
+        .unwrap();
+        let menu_state = menu.state();
+        assert_eq!(menu_state.voice_shortcut, Some(voice));
+        assert!(!menu_state.voice_toggle);
+        assert!(crate::key_policy::is_configured_ai_shortcut(
+            u32::from(b'r'),
+            crate::RIME_MOD_CONTROL | crate::RIME_MOD_ALT,
+            &menu_state
+        ));
     }
 }

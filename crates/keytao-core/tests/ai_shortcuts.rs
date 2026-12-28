@@ -91,20 +91,27 @@ fn windows_and_linux_defaults_match_and_only_three_ctrl_alt_letters_are_swallowe
         let session = runtime.create_session().unwrap();
         let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
 
-        // Exhaustive table of all 26 Ctrl+Alt+letters: only the 3 defaults are taken.
+        // Exhaustive table of all 26 Ctrl+Alt+letters: only the 3 AI defaults
+        // and the 1 voice default (`r`) are taken.
         for letter in b'a'..=b'z' {
-            let expected = expected_letters
+            let expected_ai = expected_letters
                 .iter()
                 .find_map(|&(k, action)| (k == letter).then_some(action));
+            let expected_voice = letter == b'r';
             let result = session.process_key_result(u32::from(letter), ctrl_alt).unwrap();
             assert_eq!(
-                result.state.ai_action, expected,
+                result.state.ai_action, expected_ai,
+                "platform={platform:?}, letter={}",
+                letter as char
+            );
+            assert_eq!(
+                result.state.voice_toggle, expected_voice,
                 "platform={platform:?}, letter={}",
                 letter as char
             );
             assert_eq!(
                 result.accepted,
-                expected.is_some(),
+                expected_ai.is_some() || expected_voice,
                 "platform={platform:?}, letter={}",
                 letter as char
             );
@@ -133,12 +140,13 @@ fn windows_and_linux_defaults_match_and_only_three_ctrl_alt_letters_are_swallowe
         .with_ai_shortcut_platform(AiShortcutPlatform::Unsupported);
     runtime.init().unwrap();
     let session = runtime.create_session().unwrap();
-    for letter in *b"atyp" {
+    for letter in *b"atypr" {
         let result = session
             .process_key_result(u32::from(letter), RIME_MOD_CONTROL | RIME_MOD_ALT)
             .unwrap();
         assert!(!result.accepted);
         assert_eq!(result.state.ai_action, None);
+        assert!(!result.state.voice_toggle);
     }
     drop(session);
     runtime.shutdown().unwrap();
@@ -740,8 +748,346 @@ fn macos_defaults_changed_disabled_conflicts_and_core_passthrough() {
         .unwrap();
     assert!(!res.accepted);
     assert_eq!(res.state.ai_action, None);
+    assert!(!res.state.voice_toggle);
     drop(session);
     runtime.shutdown().unwrap();
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn voice_settings_precedence_key_handling_and_composition_commit() {
+    use keytao_core::ai_shortcuts::{
+        VoiceEngine, check_shortcut_conflict_with_ai, read_active_voice_menu_label,
+        read_voice_engine_for_platform, read_voice_hotkey, resolve_ai_shortcuts_for_root,
+        write_voice_engine_for_platform, write_voice_hotkey,
+    };
+
+    let _guard = lock_rime();
+    let dir = smoke_fixture::scratch_dir("voice-shortcuts-core");
+    write_fixture_dir(&dir);
+
+    // 1. Default voiceEngine per platform; invalid values & `system` on Win/Linux fall back.
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::MacOs),
+        VoiceEngine::System
+    );
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::Windows),
+        VoiceEngine::SenseVoice
+    );
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::Linux),
+        VoiceEngine::SenseVoice
+    );
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"unrelated":42,"voiceEngine":"system"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::MacOs),
+        VoiceEngine::System
+    );
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::Windows),
+        VoiceEngine::SenseVoice
+    );
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::Linux),
+        VoiceEngine::SenseVoice
+    );
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"unrelated":42,"voiceEngine":"bogus"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::MacOs),
+        VoiceEngine::System
+    );
+    assert_eq!(
+        read_voice_engine_for_platform(&dir, AiShortcutPlatform::Windows),
+        VoiceEngine::SenseVoice
+    );
+
+    // Writing voiceEngine and voiceHotkey preserves unrelated keys.
+    assert_eq!(
+        write_voice_engine_for_platform(&dir, AiShortcutPlatform::MacOs, VoiceEngine::SenseVoice)
+            .unwrap(),
+        VoiceEngine::SenseVoice
+    );
+    assert_eq!(
+        write_voice_hotkey(
+            &dir,
+            AiShortcutPlatform::MacOs,
+            &AiShortcut::parse("Ctrl+Shift+V").unwrap(),
+        )
+        .unwrap(),
+        AiShortcut::parse("Control+Shift+v").unwrap()
+    );
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("keytao-ime.json")).unwrap()).unwrap();
+    assert_eq!(raw["unrelated"], 42);
+    assert_eq!(raw["voiceEngine"], "sensevoice");
+    assert_eq!(raw["voiceHotkey"], "Control+Shift+v");
+
+    // Resetting voiceHotkey to platform default removes the key without touching others.
+    write_voice_hotkey(
+        &dir,
+        AiShortcutPlatform::MacOs,
+        &AiShortcut::parse("Control+Alt+r").unwrap(),
+    )
+    .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("keytao-ime.json")).unwrap()).unwrap();
+    assert_eq!(raw["unrelated"], 42);
+    assert_eq!(raw["voiceEngine"], "sensevoice");
+    assert!(raw.get("voiceHotkey").is_none());
+    assert_eq!(read_voice_hotkey(&dir), AiShortcut::Default);
+
+    // 2. Conflict refusal across AI, voice, switcher, and English switch key.
+    let err_voice_on_ai = write_voice_hotkey(
+        &dir,
+        AiShortcutPlatform::Windows,
+        &AiShortcut::parse("Control+Alt+a").unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err_voice_on_ai.contains("已用于「AI 润色与翻译」"),
+        "{err_voice_on_ai}"
+    );
+    let err_ai_on_voice = write_ai_shortcut(
+        &dir,
+        AiShortcutPlatform::Windows,
+        AiShortcutAction::Assistant,
+        &AiShortcut::parse("Control+Alt+r").unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err_ai_on_voice.contains("已用于「语音输入」"),
+        "{err_ai_on_voice}"
+    );
+    let (_, voice_chord) = AiShortcut::Default
+        .resolve_voice(AiShortcutPlatform::Windows)
+        .unwrap();
+    let err_switcher_on_voice =
+        check_shortcut_conflict_with_ai(&dir, AiShortcutPlatform::Windows, voice_chord)
+            .unwrap_err();
+    assert!(
+        err_switcher_on_voice.contains("已用于「语音输入」"),
+        "{err_switcher_on_voice}"
+    );
+
+    // 3. Hand-edited precedence: switcher/english > own AI > own voice > AI default > voice default.
+    // (a) Own voice chord beats AI default.
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"voiceHotkey":"Control+Alt+a"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_active_menu_labels(&dir, AiShortcutPlatform::Windows)[0],
+        "AI 润色与翻译"
+    );
+    assert_eq!(
+        read_active_voice_menu_label(&dir, AiShortcutPlatform::Windows),
+        "语音输入 (Ctrl+Alt+A)"
+    );
+    let mac_resolved = resolve_ai_shortcuts_for_root(&dir, AiShortcutPlatform::MacOs);
+    assert!(mac_resolved.assistant.is_none());
+    assert_eq!(
+        mac_resolved
+            .voice
+            .as_ref()
+            .map(|b| (b.spec.as_str(), b.is_default)),
+        Some(("Control+Alt+a", false))
+    );
+
+    // (b) Own AI chord beats own voice chord on the same chord.
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"aiAssistantHotkey":"Control+Alt+k","voiceHotkey":"Control+Alt+k"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_active_menu_labels(&dir, AiShortcutPlatform::Windows)[0],
+        "AI 润色与翻译 (Ctrl+Alt+K)"
+    );
+    assert_eq!(
+        read_active_voice_menu_label(&dir, AiShortcutPlatform::Windows),
+        "语音输入"
+    );
+    let mac_resolved = resolve_ai_shortcuts_for_root(&dir, AiShortcutPlatform::MacOs);
+    assert_eq!(
+        mac_resolved.assistant.as_ref().map(|b| b.spec.as_str()),
+        Some("Control+Alt+k")
+    );
+    assert!(mac_resolved.voice.is_none());
+
+    // (c) Own AI chord beats voice default (`Control+Alt+r`).
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"aiLivePolishHotkey":"Control+Alt+r"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_active_voice_menu_label(&dir, AiShortcutPlatform::Windows),
+        "语音输入"
+    );
+    assert_eq!(
+        read_active_menu_labels(&dir, AiShortcutPlatform::Windows)[2],
+        "边输边润色 (Ctrl+Alt+R)"
+    );
+
+    // (d) Switcher / English switch key beats own voice chord.
+    std::fs::write(
+        dir.join("keytao-ime.json"),
+        r#"{"switcherHotkey":"Control+Alt+k","voiceHotkey":"Control+Alt+k"}"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_ai_shortcuts_for_root(&dir, AiShortcutPlatform::MacOs)
+            .voice
+            .is_none()
+    );
+
+    // 4. Runtime key handling: voice_shortcut, one-shot voice_toggle, commit on open composition,
+    // repeat, release, AltGr, CapsLock, password field, Shift+space nonstarter bypass.
+    std::fs::remove_file(dir.join("keytao-ime.json")).unwrap();
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+        .with_ime_host()
+        .with_ai_shortcut_platform(AiShortcutPlatform::Windows);
+    runtime.init().unwrap();
+    let session = runtime.create_session().unwrap();
+    let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
+
+    let initial = session.state();
+    assert!(initial.voice_shortcut.is_some());
+    assert!(!initial.voice_toggle);
+    assert_eq!(initial.ai_bindings.len(), 3);
+    assert_eq!(initial.ai_shortcuts.len(), 3);
+    assert!(key_policy::is_configured_ai_shortcut(
+        u32::from(b'r'),
+        ctrl_alt,
+        &initial
+    ));
+    assert!(key_policy::is_configured_voice_shortcut(
+        u32::from(b'r'),
+        ctrl_alt,
+        &initial
+    ));
+    // Omitted from JSON when empty/false.
+    let initial_json = serde_json::to_value(&initial).unwrap();
+    assert!(initial_json.get("voice_toggle").is_none());
+    assert!(initial_json.get("voice_shortcut").is_some());
+    let empty_json = serde_json::to_value(keytao_core::ImeState::empty()).unwrap();
+    assert!(empty_json.get("voice_toggle").is_none());
+    assert!(empty_json.get("voice_shortcut").is_none());
+
+    // CapsLock + uppercase R triggers voice_toggle once; subsequent state() clears it.
+    let press = session
+        .process_key_result(u32::from(b'R'), ctrl_alt | RIME_MOD_LOCK)
+        .unwrap();
+    assert!(press.accepted);
+    assert!(press.state.voice_toggle);
+    assert_eq!(press.state.ai_action, None);
+    assert!(!session.state().voice_toggle);
+    assert!(!session.peek_state().voice_toggle);
+
+    // Repeat is swallowed and does not toggle again.
+    let repeat = session
+        .process_key_result(u32::from(b'r'), ctrl_alt | RIME_REPEAT_MASK)
+        .unwrap();
+    assert!(repeat.accepted);
+    assert!(!repeat.state.voice_toggle);
+    assert_eq!(repeat.state.ai_action, None);
+
+    // AltGr (X11 Mod5) is never swallowed.
+    let altgr = session
+        .process_key_result(u32::from(b'r'), ctrl_alt | (1 << 7))
+        .unwrap();
+    assert!(!altgr.accepted);
+    assert!(!altgr.state.voice_toggle);
+
+    // Release is never treated as a fresh toggle.
+    let release = session
+        .process_key_result(u32::from(b'r'), ctrl_alt | RIME_RELEASE_MASK)
+        .unwrap();
+    assert!(!release.state.voice_toggle);
+
+    // Open composition is committed before voice_toggle (and repeat does not commit).
+    for ch in b"fjv" {
+        session.process_key_result(u32::from(*ch), 0).unwrap();
+    }
+    assert_eq!(session.state().preedit, "fjv");
+    let repeat_during_comp = session
+        .process_key_result(u32::from(b'r'), ctrl_alt | RIME_REPEAT_MASK)
+        .unwrap();
+    assert!(repeat_during_comp.accepted);
+    assert!(!repeat_during_comp.state.voice_toggle);
+    assert_eq!(repeat_during_comp.state.preedit, "fjv");
+
+    let toggle_during_comp = session
+        .process_key_result(u32::from(b'r'), ctrl_alt)
+        .unwrap();
+    assert!(toggle_during_comp.accepted);
+    assert!(toggle_during_comp.state.voice_toggle);
+    assert!(
+        toggle_during_comp
+            .state
+            .committed
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        "open composition must be committed before voice toggle: {:?}",
+        toggle_during_comp.state
+    );
+    assert!(toggle_during_comp.state.preedit.is_empty());
+    assert!(session.state().preedit.is_empty());
+    assert!(!session.state().voice_toggle);
+
+    // Password / sensitive field ignores voice chord.
+    session.set_input_policy(InputContextPolicy::sensitive());
+    let sensitive = session
+        .process_key_result(u32::from(b'r'), ctrl_alt)
+        .unwrap();
+    assert!(!sensitive.accepted);
+    assert!(!sensitive.state.voice_toggle);
+
+    drop(session);
+    runtime.shutdown().unwrap();
+
+    // Custom Shift+space voice chord is not bypassed when composition is empty.
+    write_voice_hotkey(
+        &dir,
+        AiShortcutPlatform::Linux,
+        &AiShortcut::parse("Shift+space").unwrap(),
+    )
+    .unwrap();
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+        .with_ime_host()
+        .with_ai_shortcut_platform(AiShortcutPlatform::Linux);
+    runtime.init().unwrap();
+    let session = runtime.create_session().unwrap();
+    let state = session.state();
+    assert!(!key_policy::should_bypass_empty_composition(
+        key_policy::XK_SPACE,
+        RIME_MOD_SHIFT,
+        &state
+    ));
+    let _ = session.process_key_result(0xffe1, 0).unwrap();
+    let hit = session
+        .process_key_result(key_policy::XK_SPACE, RIME_MOD_SHIFT)
+        .unwrap();
+    assert!(hit.accepted);
+    assert!(hit.state.voice_toggle);
+    let shift_up = session
+        .process_key_result(0xffe1, RIME_RELEASE_MASK)
+        .unwrap();
+    assert!(!shift_up.state.ascii_mode);
+    assert!(!shift_up.state.voice_toggle);
+
+    drop(session);
+    runtime.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

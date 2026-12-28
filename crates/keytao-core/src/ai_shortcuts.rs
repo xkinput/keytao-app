@@ -18,6 +18,72 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const VOICE_HOTKEY_SETTING: &str = "voiceHotkey";
+pub const VOICE_ENGINE_SETTING: &str = "voiceEngine";
+pub const DEFAULT_VOICE_HOTKEY_SPEC: &str = "Control+Alt+r";
+pub const VOICE_SHORTCUT_LABEL: &str = "语音输入";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceEngine {
+    System,
+    SenseVoice,
+}
+
+impl VoiceEngine {
+    pub const fn default_for_platform(platform: AiShortcutPlatform) -> Self {
+        match platform {
+            AiShortcutPlatform::MacOs => Self::System,
+            AiShortcutPlatform::Windows
+            | AiShortcutPlatform::Linux
+            | AiShortcutPlatform::Unsupported => Self::SenseVoice,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::SenseVoice => "sensevoice",
+        }
+    }
+
+    pub const fn normalize_for_platform(self, platform: AiShortcutPlatform) -> Self {
+        match (self, platform) {
+            (Self::System, AiShortcutPlatform::MacOs) => Self::System,
+            _ => Self::SenseVoice,
+        }
+    }
+
+    pub fn from_setting(value: &str, platform: AiShortcutPlatform) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "system" if platform == AiShortcutPlatform::MacOs => Self::System,
+            "sensevoice" => Self::SenseVoice,
+            _ => Self::default_for_platform(platform),
+        }
+    }
+}
+
+pub const fn default_voice_hotkey_spec(platform: AiShortcutPlatform) -> Option<&'static str> {
+    match platform {
+        AiShortcutPlatform::Windows | AiShortcutPlatform::Linux | AiShortcutPlatform::MacOs => {
+            Some(DEFAULT_VOICE_HOTKEY_SPEC)
+        }
+        AiShortcutPlatform::Unsupported => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopShortcutMatch {
+    Ai(AiShortcutAction),
+    Voice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectiveDesktopShortcuts {
+    pub ai: Vec<(AiShortcutAction, String, SchemaShortcut)>,
+    pub voice: Option<(String, SchemaShortcut)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiShortcutAction {
@@ -181,6 +247,19 @@ impl AiShortcut {
             Self::Shortcut { spec, shortcut } => Some((spec.clone(), *shortcut)),
         }
     }
+
+    pub fn resolve_voice(&self, platform: AiShortcutPlatform) -> Option<(String, SchemaShortcut)> {
+        if platform == AiShortcutPlatform::Unsupported {
+            return None;
+        }
+        match self {
+            Self::Disabled => None,
+            Self::Default => default_voice_hotkey_spec(platform).and_then(|spec| {
+                Some((spec.to_owned(), SchemaShortcut::parse(spec, "always")?))
+            }),
+            Self::Shortcut { spec, shortcut } => Some((spec.clone(), *shortcut)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +268,7 @@ pub struct AiShortcuts {
     pub assistant: AiShortcut,
     pub live_translate: AiShortcut,
     pub live_polish: AiShortcut,
+    pub voice: AiShortcut,
 }
 
 impl Default for AiShortcuts {
@@ -204,6 +284,7 @@ impl AiShortcuts {
             assistant: AiShortcut::Default,
             live_translate: AiShortcut::Default,
             live_polish: AiShortcut::Default,
+            voice: AiShortcut::Default,
         }
     }
 
@@ -230,6 +311,13 @@ impl AiShortcuts {
         }
     }
 
+    pub fn voice_setting_value(&self) -> String {
+        match self.voice.resolve_voice(self.platform) {
+            Some((spec, _)) => spec,
+            None => "disabled".into(),
+        }
+    }
+
     pub fn menu_label(&self, action: AiShortcutAction) -> String {
         self.menu_label_with_blocked(action, &[])
     }
@@ -240,7 +328,8 @@ impl AiShortcuts {
         blocked: &[SchemaShortcut],
     ) -> String {
         match self
-            .effective_bindings(blocked)
+            .resolve_all_effective(blocked)
+            .ai
             .into_iter()
             .find(|(candidate, _, _)| *candidate == action)
         {
@@ -256,48 +345,132 @@ impl AiShortcuts {
         }
     }
 
-    /// Resolve active bindings while honoring conflict precedence:
-    /// `blocked` IME hotkeys (switcher / English switch key) always win;
-    /// explicit AI overrides beat another action's default; ties keep the
-    /// earlier action in [`AiShortcutAction::ALL`].
-    pub fn effective_bindings(
-        &self,
-        blocked: &[SchemaShortcut],
-    ) -> Vec<(AiShortcutAction, String, SchemaShortcut)> {
+    pub fn voice_menu_label(&self) -> String {
+        self.voice_menu_label_with_blocked(&[])
+    }
+
+    pub fn voice_menu_label_with_blocked(&self, blocked: &[SchemaShortcut]) -> String {
+        match self.resolve_all_effective(blocked).voice {
+            Some((spec, _)) => {
+                let formatted = if self.platform == AiShortcutPlatform::MacOs {
+                    format_macos_shortcut(&spec)
+                } else {
+                    format_menu_shortcut(&spec)
+                };
+                format!("{VOICE_SHORTCUT_LABEL} ({formatted})")
+            }
+            None => VOICE_SHORTCUT_LABEL.to_owned(),
+        }
+    }
+
+    /// Resolve all four desktop shortcuts (three AI actions + voice) together
+    /// under one precedence order:
+    /// 1. `blocked` IME hotkeys (scheme switcher and Chinese/English key)
+    /// 2. explicit custom AI chords (in [`AiShortcutAction::ALL`] order)
+    /// 3. explicit custom voice chord
+    /// 4. default AI chords (in [`AiShortcutAction::ALL`] order)
+    /// 5. default voice chord (`Control+Alt+r`)
+    ///
+    /// The loser of any chord collision is inactive. Core key dispatch, menus,
+    /// and macOS FFI all read through this function.
+    pub fn resolve_all_effective(&self, blocked: &[SchemaShortcut]) -> EffectiveDesktopShortcuts {
         if self.platform == AiShortcutPlatform::Unsupported {
-            return Vec::new();
+            return EffectiveDesktopShortcuts::default();
         }
         let mut taken: Vec<SchemaShortcut> = blocked.to_vec();
-        let mut resolved: [Option<(String, SchemaShortcut)>; 3] = [None, None, None];
+        let mut resolved_ai: [Option<(String, SchemaShortcut)>; 3] = [None, None, None];
+        let mut resolved_voice: Option<(String, SchemaShortcut)> = None;
 
-        // Pass 1: explicit custom bindings first.
+        // Pass 1: explicit custom AI bindings.
         for (index, &action) in AiShortcutAction::ALL.iter().enumerate() {
             if matches!(self.get(action), AiShortcut::Shortcut { .. }) {
                 if let Some((spec, shortcut)) = self.get(action).resolve(action, self.platform) {
                     if !taken.iter().any(|existing| existing.same_chord(shortcut)) {
                         taken.push(shortcut);
-                        resolved[index] = Some((spec, shortcut));
+                        resolved_ai[index] = Some((spec, shortcut));
                     }
                 }
             }
         }
-        // Pass 2: defaults that do not collide with blocked or custom bindings.
+        // Pass 2: explicit custom voice binding.
+        if matches!(self.voice, AiShortcut::Shortcut { .. }) {
+            if let Some((spec, shortcut)) = self.voice.resolve_voice(self.platform) {
+                if !taken.iter().any(|existing| existing.same_chord(shortcut)) {
+                    taken.push(shortcut);
+                    resolved_voice = Some((spec, shortcut));
+                }
+            }
+        }
+        // Pass 3: default AI bindings.
         for (index, &action) in AiShortcutAction::ALL.iter().enumerate() {
             if matches!(self.get(action), AiShortcut::Default) {
                 if let Some((spec, shortcut)) = self.get(action).resolve(action, self.platform) {
                     if !taken.iter().any(|existing| existing.same_chord(shortcut)) {
                         taken.push(shortcut);
-                        resolved[index] = Some((spec, shortcut));
+                        resolved_ai[index] = Some((spec, shortcut));
                     }
                 }
             }
         }
+        // Pass 4: default voice binding.
+        if matches!(self.voice, AiShortcut::Default) {
+            if let Some((spec, shortcut)) = self.voice.resolve_voice(self.platform) {
+                if !taken.iter().any(|existing| existing.same_chord(shortcut)) {
+                    taken.push(shortcut);
+                    resolved_voice = Some((spec, shortcut));
+                }
+            }
+        }
 
-        AiShortcutAction::ALL
+        let ai = AiShortcutAction::ALL
             .into_iter()
-            .zip(resolved)
+            .zip(resolved_ai)
             .filter_map(|(action, item)| item.map(|(spec, shortcut)| (action, spec, shortcut)))
-            .collect()
+            .collect();
+        EffectiveDesktopShortcuts {
+            ai,
+            voice: resolved_voice,
+        }
+    }
+
+    /// Active AI action bindings after unified conflict resolution.
+    pub fn effective_bindings(
+        &self,
+        blocked: &[SchemaShortcut],
+    ) -> Vec<(AiShortcutAction, String, SchemaShortcut)> {
+        self.resolve_all_effective(blocked).ai
+    }
+
+    /// Active voice binding after unified conflict resolution.
+    pub fn effective_voice_binding(
+        &self,
+        blocked: &[SchemaShortcut],
+    ) -> Option<(String, SchemaShortcut)> {
+        self.resolve_all_effective(blocked).voice
+    }
+
+    pub fn match_desktop_key(
+        &self,
+        key: u32,
+        mask: u32,
+        blocked: &[SchemaShortcut],
+    ) -> Option<DesktopShortcutMatch> {
+        if !self.platform.handles_in_core() {
+            return None;
+        }
+        let effective = self.resolve_all_effective(blocked);
+        if let Some(action) = effective.ai.into_iter().find_map(|(action, _, shortcut)| {
+            shortcut.matches_ai_key(key, mask).then_some(action)
+        }) {
+            return Some(DesktopShortcutMatch::Ai(action));
+        }
+        if effective
+            .voice
+            .is_some_and(|(_, shortcut)| shortcut.matches_ai_key(key, mask))
+        {
+            return Some(DesktopShortcutMatch::Voice);
+        }
+        None
     }
 
     pub fn match_key(
@@ -306,26 +479,31 @@ impl AiShortcuts {
         mask: u32,
         blocked: &[SchemaShortcut],
     ) -> Option<AiShortcutAction> {
-        if !self.platform.handles_in_core() {
-            return None;
+        match self.match_desktop_key(key, mask, blocked) {
+            Some(DesktopShortcutMatch::Ai(action)) => Some(action),
+            _ => None,
         }
-        self.effective_bindings(blocked)
-            .into_iter()
-            .find_map(|(action, _, shortcut)| shortcut.matches_ai_key(key, mask).then_some(action))
     }
 
     pub fn apply_to_state(&self, state: &mut ImeState, blocked: &[SchemaShortcut]) {
         if !self.platform.handles_in_core() {
             state.ai_shortcuts.clear();
             state.ai_bindings.clear();
+            state.voice_shortcut = None;
             return;
         }
-        let bindings = self.effective_bindings(blocked);
-        state.ai_shortcuts = bindings.iter().map(|(_, _, shortcut)| *shortcut).collect();
-        state.ai_bindings = bindings
+        let effective = self.resolve_all_effective(blocked);
+        state.ai_shortcuts = effective
+            .ai
+            .iter()
+            .map(|(_, _, shortcut)| *shortcut)
+            .collect();
+        state.ai_bindings = effective
+            .ai
             .into_iter()
             .map(|(action, _, shortcut)| ActiveAiBinding { action, shortcut })
             .collect();
+        state.voice_shortcut = effective.voice.map(|(_, shortcut)| shortcut);
     }
 }
 
@@ -345,6 +523,7 @@ pub struct ResolvedAiShortcuts {
     pub assistant: Option<ResolvedAiShortcut>,
     pub live_translate: Option<ResolvedAiShortcut>,
     pub live_polish: Option<ResolvedAiShortcut>,
+    pub voice: Option<ResolvedAiShortcut>,
 }
 
 pub fn resolve_ai_shortcuts_for_root(
@@ -353,17 +532,21 @@ pub fn resolve_ai_shortcuts_for_root(
 ) -> ResolvedAiShortcuts {
     let shortcuts = read_ai_shortcuts_for_platform(root, platform);
     let blocked = blocked_shortcuts_for_root(root);
+    let effective = shortcuts.resolve_all_effective(&blocked);
     let mut resolved = ResolvedAiShortcuts::default();
-    for (action, spec, shortcut) in shortcuts.effective_bindings(&blocked) {
+    let format_display = |spec: &str| {
+        if platform == AiShortcutPlatform::MacOs {
+            format_macos_shortcut(spec)
+        } else {
+            format_menu_shortcut(spec)
+        }
+    };
+    for (action, spec, shortcut) in effective.ai {
         let is_default = action
             .default_spec(platform)
             .and_then(|def| SchemaShortcut::parse(def, "always"))
             .is_some_and(|def| def.same_chord(shortcut));
-        let display = if platform == AiShortcutPlatform::MacOs {
-            format_macos_shortcut(&spec)
-        } else {
-            format_menu_shortcut(&spec)
-        };
+        let display = format_display(&spec);
         let binding = ResolvedAiShortcut {
             is_default,
             spec,
@@ -376,6 +559,19 @@ pub fn resolve_ai_shortcuts_for_root(
             AiShortcutAction::LiveTranslate => resolved.live_translate = Some(binding),
             AiShortcutAction::LivePolish => resolved.live_polish = Some(binding),
         }
+    }
+    if let Some((spec, shortcut)) = effective.voice {
+        let is_default = default_voice_hotkey_spec(platform)
+            .and_then(|def| SchemaShortcut::parse(def, "always"))
+            .is_some_and(|def| def.same_chord(shortcut));
+        let display = format_display(&spec);
+        resolved.voice = Some(ResolvedAiShortcut {
+            is_default,
+            spec,
+            display,
+            key: shortcut.key,
+            modifiers: shortcut.modifiers,
+        });
     }
     resolved
 }
@@ -474,7 +670,64 @@ pub fn read_ai_shortcuts_for_platform(root: &Path, platform: AiShortcutPlatform)
             shortcuts.set(action, AiShortcut::from_setting(raw));
         }
     }
+    if let Some(raw) = object.get(VOICE_HOTKEY_SETTING).and_then(|v| v.as_str()) {
+        shortcuts.voice = AiShortcut::from_setting(raw);
+    }
     shortcuts
+}
+
+pub fn read_voice_hotkey(root: &Path) -> AiShortcut {
+    let Some(bytes) = read_regular_file(&root.join(SETTINGS_FILE)) else {
+        return AiShortcut::Default;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return AiShortcut::Default;
+    };
+    value
+        .as_object()
+        .and_then(|object| object.get(VOICE_HOTKEY_SETTING))
+        .and_then(|v| v.as_str())
+        .map(AiShortcut::from_setting)
+        .unwrap_or_default()
+}
+
+pub fn read_voice_engine(root: &Path) -> VoiceEngine {
+    read_voice_engine_for_platform(root, AiShortcutPlatform::current())
+}
+
+pub fn read_voice_engine_for_platform(root: &Path, platform: AiShortcutPlatform) -> VoiceEngine {
+    let Some(bytes) = read_regular_file(&root.join(SETTINGS_FILE)) else {
+        return VoiceEngine::default_for_platform(platform);
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return VoiceEngine::default_for_platform(platform);
+    };
+    value
+        .as_object()
+        .and_then(|object| object.get(VOICE_ENGINE_SETTING))
+        .and_then(|v| v.as_str())
+        .map(|raw| VoiceEngine::from_setting(raw, platform))
+        .unwrap_or_else(|| VoiceEngine::default_for_platform(platform))
+}
+
+/// Preserve unrelated settings in `keytao-ime.json` while updating `voiceEngine`.
+pub fn write_voice_engine(root: &Path, engine: VoiceEngine) -> Result<VoiceEngine, String> {
+    write_voice_engine_for_platform(root, AiShortcutPlatform::current(), engine)
+}
+
+pub fn write_voice_engine_for_platform(
+    root: &Path,
+    platform: AiShortcutPlatform,
+    engine: VoiceEngine,
+) -> Result<VoiceEngine, String> {
+    let effective = engine.normalize_for_platform(platform);
+    crate::english_mode::update_ime_settings_json(root, "voice engine settings", |object| {
+        object.insert(
+            VOICE_ENGINE_SETTING.into(),
+            serde_json::json!(effective.as_str()),
+        );
+    })?;
+    Ok(read_voice_engine_for_platform(root, platform))
 }
 
 /// Collect every IME hotkey that blocks an AI shortcut: active switcher hotkeys
@@ -557,8 +810,14 @@ pub fn read_active_menu_labels(root: &Path, platform: AiShortcutPlatform) -> [St
     ]
 }
 
+pub fn read_active_voice_menu_label(root: &Path, platform: AiShortcutPlatform) -> String {
+    let shortcuts = read_ai_shortcuts_for_platform(root, platform);
+    let blocked = blocked_shortcuts_for_root(root);
+    shortcuts.voice_menu_label_with_blocked(&blocked)
+}
+
 /// Check whether assigning an explicit shortcut (such as a custom switcher
-/// hotkey) collides with an active AI action shortcut.
+/// hotkey) collides with an active AI action or voice shortcut.
 pub fn check_shortcut_conflict_with_ai(
     root: &Path,
     platform: AiShortcutPlatform,
@@ -566,16 +825,23 @@ pub fn check_shortcut_conflict_with_ai(
 ) -> Result<(), String> {
     let blocked = blocked_shortcuts_for_root(root);
     let current = read_ai_shortcuts_for_platform(root, platform);
-    for (action, _, shortcut) in current.effective_bindings(&blocked) {
+    let effective = current.resolve_all_effective(&blocked);
+    for (action, _, shortcut) in effective.ai {
         if candidate.same_chord(shortcut) {
             return Err(format!("已用于「{}」", action.label()));
+        }
+    }
+    if let Some((_, shortcut)) = effective.voice {
+        if candidate.same_chord(shortcut) {
+            return Err(format!("已用于「{VOICE_SHORTCUT_LABEL}」"));
         }
     }
     Ok(())
 }
 
 /// Check whether assigning `candidate` to `target_action` collides with another
-/// active AI action, the switcher hotkey, or the English switch key.
+/// active AI action, the voice shortcut, the switcher hotkey, or the English
+/// switch key.
 pub fn check_conflict_for_root(
     root: &Path,
     platform: AiShortcutPlatform,
@@ -602,12 +868,85 @@ pub fn check_conflict_for_root(
     let mut blocked = active_switchers;
     blocked.extend(active_english);
     let current = read_ai_shortcuts_for_platform(root, platform);
-    for (other, _, other_shortcut) in current.effective_bindings(&blocked) {
+    let effective = current.resolve_all_effective(&blocked);
+    for (other, _, other_shortcut) in effective.ai {
         if other != target_action && candidate_shortcut.same_chord(other_shortcut) {
             return Err(format!("已用于「{}」", other.label()));
         }
     }
+    if let Some((_, voice_shortcut)) = effective.voice {
+        if candidate_shortcut.same_chord(voice_shortcut) {
+            return Err(format!("已用于「{VOICE_SHORTCUT_LABEL}」"));
+        }
+    }
     Ok(())
+}
+
+/// Check whether assigning `candidate` to the voice shortcut collides with an
+/// active AI action, the switcher hotkey, or the English switch key.
+pub fn check_voice_conflict_for_root(
+    root: &Path,
+    platform: AiShortcutPlatform,
+    candidate: &AiShortcut,
+) -> Result<(), String> {
+    let Some((_, candidate_shortcut)) = candidate.resolve_voice(platform) else {
+        return Ok(());
+    };
+    let active_switchers = active_switcher_shortcuts(root);
+    if active_switchers
+        .iter()
+        .any(|shortcut| candidate_shortcut.same_chord(*shortcut))
+    {
+        return Err("已用于「方案选单快捷键」".into());
+    }
+    let active_english = active_english_switch_shortcuts(root);
+    if active_english
+        .iter()
+        .any(|shortcut| candidate_shortcut.same_chord(*shortcut))
+    {
+        return Err("已用于「切换中英键」".into());
+    }
+    let mut blocked = active_switchers;
+    blocked.extend(active_english);
+    let current = read_ai_shortcuts_for_platform(root, platform);
+    for (other, _, other_shortcut) in current.resolve_all_effective(&blocked).ai {
+        if candidate_shortcut.same_chord(other_shortcut) {
+            return Err(format!("已用于「{}」", other.label()));
+        }
+    }
+    Ok(())
+}
+
+/// Preserve unrelated settings in `keytao-ime.json` and remove `voiceHotkey`
+/// when set back to the platform default.
+pub fn write_voice_hotkey(
+    root: &Path,
+    platform: AiShortcutPlatform,
+    key: &AiShortcut,
+) -> Result<AiShortcut, String> {
+    check_voice_conflict_for_root(root, platform, key)?;
+    let default_shortcut = default_voice_hotkey_spec(platform)
+        .and_then(|spec| SchemaShortcut::parse(spec, "always"));
+    let is_default = match key {
+        AiShortcut::Default => true,
+        AiShortcut::Disabled => false,
+        AiShortcut::Shortcut { shortcut, .. } => {
+            default_shortcut.is_some_and(|def| def.same_chord(*shortcut))
+        }
+    };
+    crate::english_mode::update_ime_settings_json(root, "voice shortcut settings", |object| {
+        if is_default {
+            object.remove(VOICE_HOTKEY_SETTING);
+        } else {
+            let value = match key {
+                AiShortcut::Disabled => "disabled",
+                AiShortcut::Shortcut { spec, .. } => spec.as_str(),
+                AiShortcut::Default => unreachable!(),
+            };
+            object.insert(VOICE_HOTKEY_SETTING.into(), serde_json::json!(value));
+        }
+    })?;
+    Ok(read_voice_hotkey(root))
 }
 
 /// Preserve unrelated settings in `keytao-ime.json` and remove the key when set
