@@ -581,6 +581,7 @@ fn decode_keyboard_source(text: &str) -> Result<(Value, MobileLayout, Vec<String
     if version > KEYBOARD_SOURCE_VERSION as u64 {
         return Err("该键盘配置版本高于当前支持版本（v2）".into());
     }
+    sanitize_json_key_gaps(&mut value);
     let yaml_text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     let layout = resolve_mobile_layout_from_yaml(&yaml_text);
     if layout.rows.is_empty() {
@@ -591,6 +592,56 @@ fn decode_keyboard_source(text: &str) -> Result<(Value, MobileLayout, Vec<String
         warnings.push("原键盘 ID 不规范，导入时将自动生成新 ID".into());
     }
     Ok((value, layout, warnings))
+}
+
+fn sanitize_json_key_gaps(root: &mut Value) {
+    fn clean_rows(rows: &mut Value) {
+        let Some(row_list) = rows.as_array_mut() else {
+            return;
+        };
+        for row in row_list {
+            let Some(keys) = row.as_array_mut() else {
+                continue;
+            };
+            for key in keys {
+                let Some(obj) = key.as_object_mut() else {
+                    continue;
+                };
+                for field in ["gapLeft", "gapRight"] {
+                    let valid = obj
+                        .get(field)
+                        .and_then(Value::as_f64)
+                        .is_some_and(|v| v.is_finite() && v > 0.0 && v <= 3.0);
+                    if !valid {
+                        obj.remove(field);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clean_container(obj: &mut serde_json::Map<String, Value>) {
+        for field in ["rows", "asciiRows", "numberRows", "symbolRows"] {
+            if let Some(rows) = obj.get_mut(field) {
+                clean_rows(rows);
+            }
+        }
+        if let Some(layers) = obj.get_mut("layers").and_then(Value::as_object_mut) {
+            for rows in layers.values_mut() {
+                clean_rows(rows);
+            }
+        }
+    }
+
+    if let Some(obj) = root.as_object_mut() {
+        clean_container(obj);
+        if let Some(kb) = obj.get_mut("keyboard").and_then(Value::as_object_mut) {
+            clean_container(kb);
+        }
+        if let Some(en) = obj.get_mut("english").and_then(Value::as_object_mut) {
+            clean_container(en);
+        }
+    }
 }
 
 fn suggest_non_conflicting_id(base_id: &str, existing: &BTreeSet<String>) -> String {
@@ -1731,6 +1782,57 @@ mod tests {
         assert_eq!(imported_json["rows"][0][4]["gapRight"], 1.0);
         assert_eq!(imported_json["rows"][1][0]["gapLeft"], 0.5);
         assert_eq!(imported_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        // Bad gapLeft/gapRight values (text, numeric string, bool, list, negative, too large)
+        // drop only the invalid field across save, preview import, and import without discarding the key/keyboard.
+        let mut dirty_layout: Value = serde_json::from_str(&saved_doc.layout_json).unwrap();
+        dirty_layout["rows"][0][0]["label"] = serde_json::json!("mycustom");
+        dirty_layout["rows"][0][0]["gapLeft"] = serde_json::json!("abc");
+        dirty_layout["rows"][0][0]["gapRight"] = serde_json::json!("0.5");
+        dirty_layout["rows"][0][1]["gapLeft"] = serde_json::json!(true);
+        dirty_layout["rows"][0][1]["gapRight"] = serde_json::json!([1, 2]);
+        dirty_layout["rows"][0][2]["gapLeft"] = serde_json::json!(-0.5);
+        dirty_layout["rows"][0][2]["gapRight"] = serde_json::json!(9.0);
+        dirty_layout["rows"][0][3]["gapLeft"] = serde_json::json!(1.25);
+
+        let saved_bad =
+            save_keyboard_document(&path, &saved.id, &dirty_layout.to_string(), false).unwrap();
+        let saved_bad_json: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &saved_bad.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(saved_bad_json["rows"][0][0]["label"], "mycustom");
+        assert!(saved_bad_json["rows"][0][0].get("gapLeft").is_none());
+        assert!(saved_bad_json["rows"][0][0].get("gapRight").is_none());
+        assert!(saved_bad_json["rows"][0][1].get("gapLeft").is_none());
+        assert!(saved_bad_json["rows"][0][1].get("gapRight").is_none());
+        assert!(saved_bad_json["rows"][0][2].get("gapLeft").is_none());
+        assert!(saved_bad_json["rows"][0][2].get("gapRight").is_none());
+        assert_eq!(saved_bad_json["rows"][0][3]["gapLeft"], 1.25);
+
+        let mut import_obj: Value = serde_json::from_str(&exported.json).unwrap();
+        import_obj["rows"][0][0]["label"] = serde_json::json!("imported_custom");
+        import_obj["rows"][0][0]["gapLeft"] = serde_json::json!("0.5");
+        import_obj["rows"][0][0]["gapRight"] = serde_json::json!(5.0);
+        let preview = preview_keyboard_import(&path, &import_obj.to_string()).unwrap();
+        let preview_json: Value = serde_json::from_str(&preview.preview_layout_json).unwrap();
+        assert_eq!(preview_json["rows"][0][0]["label"], "imported_custom");
+        assert!(preview_json["rows"][0][0].get("gapLeft").is_none());
+        assert!(preview_json["rows"][0][0].get("gapRight").is_none());
+
+        let imported_bad = import_keyboard(&path, &import_obj.to_string(), false).unwrap();
+        let imported_bad_json: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &imported_bad.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(imported_bad_json["rows"][0][0]["label"], "imported_custom");
+        assert!(imported_bad_json["rows"][0][0].get("gapLeft").is_none());
+        assert!(imported_bad_json["rows"][0][0].get("gapRight").is_none());
+        assert_eq!(imported_bad_json["rows"][1][0]["gapLeft"], 0.5);
 
         let _ = fs::remove_dir_all(&dir);
     }
