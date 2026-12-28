@@ -1541,20 +1541,15 @@ void main() {
               textDirection: TextDirection.ltr,
               child: _PointerOverlay(
                 pointer: pointer,
-                child: Container(
+                child: SizedBox(
                   width: size.width,
                   height: size.height,
-                  padding: const EdgeInsets.all(12),
-                  color: const Color(0xFF1B2333),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(20),
-                    child: ColoredBox(
-                      color: const Color(0xFFF3F6FB),
-                      child: KeyTaoTheme(
-                        platform: BridgePlatform.macOs,
-                        scheme: UiColorSchemeDto.light,
-                        home: ThemeEditorPage(controller: c),
-                      ),
+                  child: ColoredBox(
+                    color: const Color(0xFFF3F6FB),
+                    child: KeyTaoTheme(
+                      platform: BridgePlatform.macOs,
+                      scheme: UiColorSchemeDto.light,
+                      home: ThemeEditorPage(controller: c),
                     ),
                   ),
                 ),
@@ -1830,20 +1825,15 @@ void main() {
         await tester.pumpWidget(
           RepaintBoundary(
             key: _boundaryKey,
-            child: Container(
+            child: SizedBox(
               width: size.width,
               height: size.height,
-              padding: const EdgeInsets.all(12),
-              color: const Color(0xFF1B2333),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(20),
-                child: ColoredBox(
-                  color: const Color(0xFFF3F6FB),
-                  child: KeyTaoTheme(
-                    platform: BridgePlatform.macOs,
-                    scheme: UiColorSchemeDto.light,
-                    home: LearningPage(controller: c),
-                  ),
+              child: ColoredBox(
+                color: const Color(0xFFF3F6FB),
+                child: KeyTaoTheme(
+                  platform: BridgePlatform.macOs,
+                  scheme: UiColorSchemeDto.light,
+                  home: LearningPage(controller: c),
                 ),
               ),
             ),
@@ -2308,7 +2298,6 @@ class _PressFxStage extends StatelessWidget {
     );
     final dark = state.dark;
     final cardBg = dark ? const Color(0xFF0F172A) : const Color(0xFFF4F7FC);
-    final cardBorder = dark ? const Color(0xFF28354E) : const Color(0xFFD6E0EE);
     final chipBg = dark ? const Color(0xFF1E293B) : const Color(0xFFFFFFFF);
     final mutedText = dark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
     final dotInactive = dark
@@ -2318,16 +2307,9 @@ class _PressFxStage extends StatelessWidget {
     return Container(
       width: 720,
       height: 444,
-      padding: const EdgeInsets.all(10),
-      color: const Color(0xFF1B2333),
-      child: Container(
-        decoration: BoxDecoration(
-          color: cardBg,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: cardBorder),
-        ),
-        padding: const EdgeInsets.fromLTRB(18, 12, 18, 14),
-        child: Column(
+      color: cardBg,
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+      child: Column(
           children: [
             Row(
               children: [
@@ -2422,8 +2404,7 @@ class _PressFxStage extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
+      );
   }
 
   Widget _fxChip(
@@ -2505,16 +2486,9 @@ class _AiShowcaseStage extends StatelessWidget {
     return Container(
       width: 720,
       height: 428,
-      padding: const EdgeInsets.all(10),
-      color: const Color(0xFF1B2333),
-      child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xFFF4F7FC),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: const Color(0xFFD6E0EE)),
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-        child: Row(
+      color: const Color(0xFFF4F7FC),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      child: Row(
           spacing: 20,
           children: [
             // Left: only four large, crisp words (联想, 纠错, 边输边译, 润色)
@@ -2554,8 +2528,7 @@ class _AiShowcaseStage extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
+      );
   }
 
   Widget _featureWord(
