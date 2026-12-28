@@ -95,10 +95,10 @@ impl PanelBackground {
         let image = self.image(id, keytao_theme::default_user_theme_path);
         draw_surface(
             pm,
-            0.5,
-            0.5,
-            width - 1.0,
-            height - 1.0,
+            0.0,
+            0.0,
+            width,
+            height,
             radius,
             fill,
             border,
@@ -231,12 +231,11 @@ fn draw_surface(
     } else {
         0.0
     };
-    let stroke_inset = ((stroke_width - 1.0) * 0.5).max(0.0);
-    let path_x = x + stroke_inset;
-    let path_y = y + stroke_inset;
-    let path_width = (width - stroke_inset * 2.0).max(1.0);
-    let path_height = (height - stroke_inset * 2.0).max(1.0);
-    let path_radius = (radius - stroke_inset).max(0.0);
+    let path_x = x;
+    let path_y = y;
+    let path_width = width.max(1.0);
+    let path_height = height.max(1.0);
+    let path_radius = radius.max(0.0);
     let Some(path) = rounded_rect_path(path_x, path_y, path_width, path_height, path_radius) else {
         return;
     };
@@ -293,7 +292,7 @@ fn draw_surface(
     }
     if let Some((color, line)) = finish.highlight {
         // It follows the corners and fades out on them, like an inset shadow of one pixel.
-        let inset = (stroke_width.max(1.0) + line) * 0.5;
+        let inset = stroke_width.max(line) + line * 0.5;
         let (inner, top) = ((path_radius - inset).max(0.0), path_y + inset);
         let width = path_width - inset * 2.0;
         let height = path_height - inset * 2.0;
@@ -316,10 +315,19 @@ fn draw_surface(
         }
     }
     if stroke_width > 0.0 {
-        paint.set_color(tiny_color(border));
-        let mut stroke = Stroke::default();
-        stroke.width = stroke_width;
-        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        let border_inset = stroke_width * 0.5;
+        if let Some(border_path) = rounded_rect_path(
+            path_x + border_inset,
+            path_y + border_inset,
+            (path_width - stroke_width).max(1.0),
+            (path_height - stroke_width).max(1.0),
+            (path_radius - border_inset).max(0.0),
+        ) {
+            paint.set_color(tiny_color(border));
+            let mut stroke = Stroke::default();
+            stroke.width = stroke_width;
+            pm.stroke_path(&border_path, &paint, &stroke, Transform::identity(), None);
+        }
     }
 }
 

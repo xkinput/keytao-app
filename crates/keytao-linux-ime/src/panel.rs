@@ -17,9 +17,9 @@ use std::{
 use freetype::{bitmap::PixelMode, face::LoadFlag, ffi, Face, Library};
 use keytao_core::ImeState;
 use keytao_theme::{
-    ai_card, preedit_caret_color, resolved_panel_shadow, scaled_candidate_panel,
-    CandidatePanelInput, CommentPosition, FontWeight, PanelOrientation, PanelShadow,
-    ResolvedImeTheme, RgbaColor, ThemeCandidate, ThemeResolver, UiCapabilities,
+    ai_card, resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput, CommentPosition,
+    FontWeight, PanelOrientation, PanelShadow, ResolvedImeTheme, RgbaColor, ThemeCandidate,
+    ThemeResolver, UiCapabilities,
 };
 use tiny_skia::*;
 
@@ -199,7 +199,11 @@ fn fc_weight_to_css(fc: i32) -> u16 {
 }
 
 fn embolden_strength_for_weight(wanted: FontWeight, found_css_weight: u16) -> f32 {
-    ai_card::synthetic_bold_strength(font_weight_css(wanted), found_css_weight)
+    ai_card::synthetic_bold_strength_with_medium(
+        font_weight_css(wanted),
+        found_css_weight,
+        ai_card::FREETYPE_SYNTHETIC_MEDIUM_STRENGTH,
+    )
 }
 
 fn face_os2_weight(face: &Face) -> Option<u16> {
@@ -2612,22 +2616,7 @@ impl PanelRenderer {
         );
 
         let mut option_hits = Vec::with_capacity(parts.card.len());
-        let strike_color =
-            if theme.ui.effective_color_scheme == keytao_theme::EffectiveColorScheme::Dark {
-                RgbaColor {
-                    red: 255,
-                    green: 69,
-                    blue: 58,
-                    alpha: 224,
-                }
-            } else {
-                RgbaColor {
-                    red: 255,
-                    green: 59,
-                    blue: 48,
-                    alpha: 224,
-                }
-            };
+        let strike_color = ai_card::CORRECTION_STRIKE_COLOR;
 
         for ((candidate, measure), rect) in parts
             .card
@@ -2717,21 +2706,11 @@ impl PanelRenderer {
             let right = opt_rect.x + opt_rect.width - card_pad_x;
 
             if let Some(lines) = measure.correction_lines.as_ref() {
-                let first_baseline = if lines.len() > 1 {
-                    self.centered_line_baseline_weighted(
-                        opt_rect.y + card_pad_y,
-                        card_font_size,
-                        card_font_size,
-                        card_theme.font.weight,
-                    )
-                } else {
-                    self.centered_line_baseline_weighted(
-                        opt_rect.y,
-                        opt_rect.height,
-                        card_font_size,
-                        card_theme.font.weight,
-                    )
-                };
+                let first_baseline = self.top_line_baseline_weighted(
+                    opt_rect.y + card_pad_y,
+                    card_font_size,
+                    card_theme.font.weight,
+                );
                 if !candidate.label.is_empty() {
                     self.draw_text_weighted(
                         &mut pm,
@@ -2771,7 +2750,7 @@ impl PanelRenderer {
                                 run.style.weight,
                             );
                             if run.strike {
-                                let strike_h = self.s(1.0).max(1.0);
+                                let strike_h = self.s(1.25).max(1.0);
                                 let strike_y = run_baseline - run.style.size * 0.34;
                                 draw_rounded_rect(
                                     &mut pm,
@@ -2790,9 +2769,8 @@ impl PanelRenderer {
                     }
                 }
             } else {
-                let baseline = self.centered_line_baseline_weighted(
-                    opt_rect.y,
-                    opt_rect.height,
+                let baseline = self.top_line_baseline_weighted(
+                    opt_rect.y + card_pad_y,
                     card_font_size,
                     card_theme.font.weight,
                 );
@@ -2987,11 +2965,9 @@ impl PanelRenderer {
                             self.text_width(wrong, font_size) + inline_gap * 0.6
                         });
                     let comment = candidate.comment.as_deref().filter(|_| below);
-                    let label_gap = if candidate.label.is_empty() {
-                        0.0
-                    } else {
-                        inline_gap
-                    };
+                    // Keep the label gap even when the AI card has focus and hides
+                    // native numbers, matching macOS and Windows so words do not shift.
+                    let label_gap = inline_gap;
                     if comment.is_some() || align_stacked_row {
                         let (_, label_top, label_right, label_bottom) =
                             if candidate.label.is_empty() {
@@ -3027,7 +3003,7 @@ impl PanelRenderer {
                         );
                     }
                     let label_w = if candidate.label.is_empty() {
-                        0.0
+                        inline_gap
                     } else {
                         self.text_width(&candidate.label, label_size) + inline_gap
                     };
@@ -3125,7 +3101,7 @@ impl PanelRenderer {
                             let word_x = stacked[index].map_or_else(
                                 || {
                                     if candidate.label.is_empty() {
-                                        0.0
+                                        inline_gap
                                     } else {
                                         self.text_width(&candidate.label, label_size) + inline_gap
                                     }
@@ -3267,7 +3243,9 @@ impl PanelRenderer {
                     bgra(preedit_color),
                     preedit_size,
                     self.theme_weight,
-                    preedit_caret.map(|index| (index, bgra(preedit_caret_color(preedit_color)))),
+                    preedit_caret.map(|index| {
+                        (index, ai_card::effective_preedit_caret_color(preedit_color))
+                    }),
                 );
                 y += preedit_height;
             }
@@ -3799,12 +3777,17 @@ impl PanelRenderer {
                 top + stacked.comment_baseline,
             )
         } else {
-            let baseline = self.centered_line_baseline(y, height, font_size);
-            let text_x = if candidate.label.is_empty() {
-                label_x
+            let baseline = self.top_line_baseline_weighted(
+                y + self.s(candidate_theme.padding_y),
+                font_size,
+                self.theme_weight,
+            );
+            let label_w = if candidate.label.is_empty() {
+                0.0
             } else {
-                label_x + self.text_width(&candidate.label, label_size) + inline_gap
+                self.text_width(&candidate.label, label_size)
             };
+            let text_x = label_x + label_w + inline_gap;
             (text_x, baseline, baseline)
         };
         let label_color = if candidate.selected {
@@ -3933,27 +3916,17 @@ impl PanelRenderer {
         );
     }
 
-    fn centered_line_baseline(&self, y: f32, height: f32, size: f32) -> f32 {
-        self.centered_line_baseline_weighted(y, height, size, self.theme_weight)
-    }
-
-    fn centered_line_baseline_weighted(
-        &self,
-        y: f32,
-        height: f32,
-        size: f32,
-        weight: FontWeight,
-    ) -> f32 {
+    /// Pin single-line candidate/card baselines to `padding_y` from the top of
+    /// the option box, matching macOS `CandidateOptionView` and Windows.
+    fn top_line_baseline_weighted(&self, top_y: f32, size: f32, weight: FontWeight) -> f32 {
         for sample in ['中', '候', 'H'] {
             if let Some(layout) = self.layout_glyph(sample, size, weight) {
                 if layout.width > 0 && layout.rows > 0 {
-                    let top = -layout.top;
-                    let bottom = top + layout.rows as f32;
-                    return (y + (height - (bottom - top)) * 0.5 - top).round();
+                    return (top_y + layout.top + size * 0.095).round();
                 }
             }
         }
-        (y + height * 0.5 + size * 0.38).round()
+        (top_y + size * 0.96).round()
     }
 
     fn ellipsis(&self) -> &'static str {
@@ -4262,7 +4235,14 @@ impl PanelRenderer {
                 return None;
             }
             let slot = glyph.raw() as *const _ as ffi::FT_GlyphSlot;
-            let strength = ai_card::effective_synthetic_strength(ch, embolden_strength);
+            let strength = if embolden_strength > 0.0
+                && embolden_strength < 0.99
+                && ch.is_ascii_digit()
+            {
+                (embolden_strength * 1.65).min(1.60)
+            } else {
+                embolden_strength
+            };
             unsafe {
                 if strength > 0.0 {
                     if (*slot).format == ffi::FT_GLYPH_FORMAT_OUTLINE {
@@ -4387,7 +4367,7 @@ impl PanelRenderer {
         color: [u8; 4],
         size: f32,
         weight: FontWeight,
-        caret: Option<(usize, [u8; 4])>,
+        caret: Option<(usize, RgbaColor)>,
     ) {
         for (char_index, ch) in text.chars().enumerate() {
             if is_zero_width_selector(ch) {
@@ -4397,10 +4377,36 @@ impl PanelRenderer {
                 x += (size * 0.12).max(1.0);
                 continue;
             }
-            let draw_color = match caret {
-                Some((caret_index, caret_color)) if caret_index == char_index => caret_color,
-                _ => color,
-            };
+            if let Some((caret_index, caret_color)) = caret {
+                if caret_index == char_index {
+                    let advance = self
+                        .layout_glyph(ch, size, weight)
+                        .map_or(size * 0.5, |layout| layout.advance);
+                    let bar_w = (size * 0.11).max(1.0);
+                    let bar_h = size * 0.882;
+                    let bar_top = baseline - size * 0.705;
+                    let raw_x = x + ((advance - bar_w) * 0.5).max(0.0);
+                    let bar_x = if advance - bar_w >= 1.0 {
+                        raw_x.round().clamp(x, x + advance - bar_w)
+                    } else {
+                        raw_x
+                    };
+                    draw_rounded_rect(
+                        pm,
+                        bar_x,
+                        bar_top,
+                        bar_w,
+                        bar_h,
+                        0.0,
+                        caret_color,
+                        caret_color,
+                        0.0,
+                    );
+                    x += advance;
+                    continue;
+                }
+            }
+            let draw_color = color;
             let Some(layout) = self.layout_glyph(ch, size, weight) else {
                 x += size * 0.5;
                 continue;
@@ -5571,9 +5577,12 @@ mod tests {
                 let (word_top, word_bottom) = y_span(theme.candidate.selected_foreground, rect);
                 let word_top_gap = word_top - rect.y;
                 let word_bottom_gap = (rect.y + rect.height - 1.0) - word_bottom;
+                let expected_top = theme.candidate.padding_y * scale;
                 assert!(
-                    (word_top_gap - word_bottom_gap).abs() <= 2.5 * scale,
-                    "candidate glyph off-center at scale={scale} font_size={font_size}: top_gap={word_top_gap}, bottom_gap={word_bottom_gap}"
+                    word_top_gap >= (expected_top - 2.0 * scale).max(0.0)
+                        && word_top_gap <= expected_top + font_size * scale * 0.25
+                        && word_bottom_gap >= (expected_top - 2.0 * scale).max(0.0),
+                    "candidate glyph baseline should sit at padding_y={expected_top} at scale={scale} font_size={font_size}: top_gap={word_top_gap}, bottom_gap={word_bottom_gap}"
                 );
 
                 let (nav_top, nav_bottom) = y_span(theme.navigation.foreground, nav_rect);
@@ -6542,7 +6551,12 @@ mod tests {
         // 0.0 when a real face is close enough.
         assert_eq!(embolden_strength_for_weight(FontWeight::Light, 300), 0.0);
         assert_eq!(embolden_strength_for_weight(FontWeight::Regular, 400), 0.0);
-        assert!((embolden_strength_for_weight(FontWeight::Medium, 400) - 0.45).abs() < 1e-5);
+        assert!(
+            (embolden_strength_for_weight(FontWeight::Medium, 400)
+                - ai_card::FREETYPE_SYNTHETIC_MEDIUM_STRENGTH)
+                .abs()
+                < 1e-5
+        );
         assert_eq!(embolden_strength_for_weight(FontWeight::Medium, 500), 0.0);
         assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 400), 1.0);
         assert_eq!(embolden_strength_for_weight(FontWeight::SemiBold, 500), 0.0);
@@ -6633,10 +6647,10 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .embolden_strength
-                - 0.45)
+                - ai_card::FREETYPE_SYNTHETIC_MEDIUM_STRENGTH)
                 .abs()
                 < 1e-5,
-            "missing Medium face must use gentle 0.45 thickening"
+            "missing Medium face must use FreeType synthetic Medium thickening"
         );
         assert!(synth_med_w >= reg_w);
         let measured = renderer.text_width_weighted("A", 34.0, FontWeight::Medium);
@@ -6724,12 +6738,11 @@ mod tests {
             blue: 246,
             alpha: 255,
         };
-        let caret_color = preedit_caret_color(foreground);
+        let caret_color = ai_card::effective_preedit_caret_color(foreground);
         for (text, caret_index) in [("|ab", 0), ("a||b", 1), ("a||b", 2), ("ab|", 2), ("中|文", 1)] {
             let mut original = Pixmap::new(200, 40).unwrap();
             original.fill(Color::from_rgba8(248, 250, 255, 255));
             let mut muted = original.clone();
-            let mut mask = original.clone();
             renderer.draw_text_weighted(
                 &mut original,
                 text,
@@ -6747,31 +6760,25 @@ mod tests {
                 bgra(foreground),
                 24.0,
                 FontWeight::Regular,
-                Some((caret_index, bgra(caret_color))),
+                Some((caret_index, caret_color)),
             );
             let prefix: String = text.chars().take(caret_index).collect();
-            renderer.draw_text_weighted(
-                &mut mask,
-                "|",
-                4.0 + renderer.text_width_weighted(&prefix, 24.0, FontWeight::Regular),
-                30.0,
-                bgra(foreground),
-                24.0,
-                FontWeight::Regular,
-            );
+            let slot_x = 4.0 + renderer.text_width_weighted(&prefix, 24.0, FontWeight::Regular);
+            let slot_w = renderer.text_width_weighted("|", 24.0, FontWeight::Regular);
             let mut changed = 0usize;
-            for ((orig_px, muted_px), mask_px) in original
+            for (idx, (orig_px, muted_px)) in original
                 .data()
                 .chunks_exact(4)
                 .zip(muted.data().chunks_exact(4))
-                .zip(mask.data().chunks_exact(4))
+                .enumerate()
             {
-                let bg = [248u8, 250, 255, 255];
                 if orig_px != muted_px {
                     changed += 1;
-                    assert_ne!(
-                        mask_px, bg,
-                        "caret mutated a pixel outside the caret glyph for {text:?}@{caret_index}"
+                    let px_x = (idx % 200) as f32;
+                    assert!(
+                        px_x >= slot_x.floor() - 1.0 && px_x <= (slot_x + slot_w).ceil() + 1.0,
+                        "caret mutated pixel x={px_x} outside caret slot [{slot_x}..{}] for {text:?}@{caret_index}",
+                        slot_x + slot_w
                     );
                 }
             }

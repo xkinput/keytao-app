@@ -647,13 +647,41 @@ pub fn ai_accent_color(theme: &ResolvedImeTheme) -> RgbaColor {
 ///   real face is more than 50 lighter (e.g. Noto Sans CJK / Microsoft YaHei
 ///   shipping only Regular 400 and Bold 700)
 /// - `0.0`: real face (or variable font) is close enough; no thickening.
+/// Gentle synthetic Medium strength tuned for static TrueType CJK fonts
+/// (Windows Microsoft YaHei Regular 400 with bitmap dilation).
+pub const SYNTHETIC_MEDIUM_STRENGTH: f32 = 0.45;
+
+/// Synthetic Medium strength tuned for FreeType outline emboldening
+/// (`FT_Outline_EmboldenXY`) on static CFF CJK fonts such as Linux Noto Sans
+/// CJK Regular (400), where outline expansion adds clean geometric width
+/// without bitmap-dilation bloom. Real Medium / variable faces return 0.0.
+pub const FREETYPE_SYNTHETIC_MEDIUM_STRENGTH: f32 = 0.95;
+
+/// Red strikethrough color for crossed-out inline-correction text, matching
+/// macOS `NSColor.systemRed.withAlphaComponent(0.88)` under AppKit's effective
+/// alpha curve (`1 - (1 - 224/255)^2 ≈ 251/255`).
+pub const CORRECTION_STRIKE_COLOR: RgbaColor = RgbaColor {
+    red: 255,
+    green: 66,
+    blue: 69,
+    alpha: 251,
+};
+
 pub fn synthetic_bold_strength(wanted_weight: u16, face_weight: u16) -> f32 {
+    synthetic_bold_strength_with_medium(wanted_weight, face_weight, SYNTHETIC_MEDIUM_STRENGTH)
+}
+
+pub fn synthetic_bold_strength_with_medium(
+    wanted_weight: u16,
+    face_weight: u16,
+    medium_strength: f32,
+) -> f32 {
     if wanted_weight >= 600 && face_weight.saturating_add(150) < wanted_weight {
         1.0
     } else if (500..600).contains(&wanted_weight)
         && face_weight.saturating_add(50) < wanted_weight
     {
-        0.45
+        medium_strength
     } else {
         0.0
     }
@@ -678,6 +706,16 @@ pub fn effective_synthetic_strength(ch: char, base_strength: f32) -> f32 {
 pub fn muted_span_opacity(base_opacity: f32) -> f32 {
     let a = base_opacity.clamp(0.0, 1.0);
     1.0 - (1.0 - a) * (1.0 - a)
+}
+
+/// Effective preedit caret color applying AppKit's attributed-string alpha
+/// curve (`1 - (1 - a)^2`) to `preedit_caret_color(foreground)`.
+pub fn effective_preedit_caret_color(foreground: RgbaColor) -> RgbaColor {
+    let base = crate::preedit_caret_color(foreground);
+    let alpha = (muted_span_opacity(f32::from(base.alpha) / 255.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    RgbaColor { alpha, ..base }
 }
 
 /// None when the entrance is over; offset in px (downwards), opacity 0..1.
