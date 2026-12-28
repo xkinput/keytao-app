@@ -68,15 +68,13 @@ pub(crate) enum VoiceClientAction {
     SendToggle,
     SendCancel,
     SendPoll { ack: u64 },
+    CloseIdle,
     CommitOpenComposition,
     CommitText {
         connection_id: u64,
         dictation_id: u64,
         text: String,
     },
-    StartPollTimer,
-    StopPollTimer,
-    UpdateBar,
     DisableVoiceForSession,
 }
 
@@ -84,6 +82,7 @@ pub(crate) enum VoiceClientAction {
 struct PendingVoiceCommit {
     connection_id: u64,
     dictation_id: u64,
+    generation: u64,
     text: String,
     arrived_at: Instant,
     write_started_at: Option<Instant>,
@@ -113,9 +112,12 @@ pub(crate) fn voice_shortcut_enabled(engine_supports_voice: bool, voice_unsuppor
 #[derive(Debug, Default)]
 pub(crate) struct VoiceController {
     written_ids: VecDeque<(u64, u64)>,
+    dropped_ids: VecDeque<(u64, u64)>,
+    current_connection_id: u64,
     unsupported: bool,
     active: bool,
     awaiting_start: bool,
+    hide_immediately: bool,
     last_view: VoiceView,
     pending_commit: Option<PendingVoiceCommit>,
     pending_ack: u64,
@@ -131,6 +133,14 @@ impl VoiceController {
 
     pub(crate) fn is_active(&self) -> bool {
         self.active || self.pending_commit.is_some() || self.pending_ack != 0
+    }
+
+    pub(crate) fn wants_poll_timer(&self) -> bool {
+        self.is_active()
+    }
+
+    pub(crate) fn should_hide_immediately(&self, composing: bool) -> bool {
+        composing || self.hide_immediately
     }
 
     #[cfg(test)]
@@ -185,6 +195,18 @@ impl VoiceController {
                 .any(|&(conn, id)| conn == connection_id && id == dictation_id)
     }
 
+    fn is_dropped(&self, connection_id: u64, dictation_id: u64) -> bool {
+        dictation_id != 0
+            && self
+                .dropped_ids
+                .iter()
+                .any(|&(conn, id)| conn == connection_id && id == dictation_id)
+    }
+
+    fn is_settled(&self, connection_id: u64, dictation_id: u64) -> bool {
+        self.is_written(connection_id, dictation_id) || self.is_dropped(connection_id, dictation_id)
+    }
+
     fn record_written(&mut self, connection_id: u64, dictation_id: u64) {
         if dictation_id == 0 || self.is_written(connection_id, dictation_id) {
             return;
@@ -193,6 +215,16 @@ impl VoiceController {
             self.written_ids.pop_front();
         }
         self.written_ids.push_back((connection_id, dictation_id));
+    }
+
+    fn record_dropped(&mut self, connection_id: u64, dictation_id: u64) {
+        if dictation_id == 0 || self.is_dropped(connection_id, dictation_id) {
+            return;
+        }
+        if self.dropped_ids.len() >= MAX_WRITTEN_IDS {
+            self.dropped_ids.pop_front();
+        }
+        self.dropped_ids.push_back((connection_id, dictation_id));
     }
 
     pub(crate) fn reset_unsupported(&mut self) {
@@ -214,6 +246,10 @@ impl VoiceController {
         let changed = self
             .started_generation
             .is_some_and(|started| started != field.generation)
+            || self
+                .pending_commit
+                .as_ref()
+                .is_some_and(|pending| pending.generation != field.generation)
             || field.context == FieldMatch::Different
             || field.hwnd == FieldMatch::Different
             || field.blocked_or_password;
@@ -239,17 +275,25 @@ impl VoiceController {
         if blocked_or_password || self.unsupported {
             return Vec::new();
         }
+        let mut actions = Vec::new();
+        if self.is_active() && self.started_generation.is_some_and(|g| g != generation) {
+            // Field changed before toggle: drop previous field's session/queue
+            // before starting a fresh dictation in the new field.
+            actions.extend(self.on_cancel());
+        }
         if !self.active {
             self.started_generation = Some(generation);
             self.field_unknown_since = None;
             self.active = true;
             self.awaiting_start = true;
+            self.hide_immediately = false;
             self.consecutive_errors = 0;
+        } else if self.last_view.dictation == 0 && self.last_view.phase == VoicePhase::Hidden {
+            self.awaiting_start = true;
+            self.hide_immediately = false;
         }
-        vec![
-            VoiceClientAction::SendToggle,
-            VoiceClientAction::StartPollTimer,
-        ]
+        actions.push(VoiceClientAction::SendToggle);
+        actions
     }
 
     pub(crate) fn on_cancel(&mut self) -> Vec<VoiceClientAction> {
@@ -257,11 +301,17 @@ impl VoiceController {
             return Vec::new();
         }
         self.reset_active_state();
-        vec![
-            VoiceClientAction::SendCancel,
-            VoiceClientAction::StopPollTimer,
-            VoiceClientAction::UpdateBar,
-        ]
+        self.hide_immediately = true;
+        vec![VoiceClientAction::SendCancel]
+    }
+
+    fn ack_action_for(&mut self, connection_id: u64, dictation_id: u64) -> VoiceClientAction {
+        if self.current_connection_id == 0 || connection_id == self.current_connection_id {
+            self.pending_ack = dictation_id;
+            VoiceClientAction::SendPoll { ack: dictation_id }
+        } else {
+            VoiceClientAction::SendPoll { ack: 0 }
+        }
     }
 
     pub(crate) fn on_rpc_result(
@@ -276,8 +326,8 @@ impl VoiceController {
         if matches!(result, VoiceRpcResult::Unsupported) {
             self.unsupported = true;
             self.reset_active_state();
-            actions.push(VoiceClientAction::StopPollTimer);
-            actions.push(VoiceClientAction::UpdateBar);
+            self.hide_immediately = true;
+            actions.push(VoiceClientAction::CloseIdle);
             actions.push(VoiceClientAction::DisableVoiceForSession);
             return actions;
         }
@@ -300,33 +350,41 @@ impl VoiceController {
                     && self.pending_commit.is_none()
                 {
                     self.reset_active_state();
-                    actions.push(VoiceClientAction::StopPollTimer);
-                    actions.push(VoiceClientAction::UpdateBar);
+                    self.hide_immediately = true;
+                    actions.push(VoiceClientAction::CloseIdle);
                 }
             }
             VoiceRpcResult::View(view) => {
                 self.consecutive_errors = 0;
-                self.awaiting_start = false;
+                self.current_connection_id = connection_id;
+                // Keep Esc active between shortcut and the first Listening frame
+                // while the server reports the present dictation as Hidden/Starting.
+                self.awaiting_start = view.dictation != 0 && view.phase == VoicePhase::Hidden;
+                if view.phase != VoicePhase::Hidden {
+                    self.hide_immediately = false;
+                }
+                let finished_id = view
+                    .finished_id
+                    .or_else(|| view.finished.as_ref().map(|_| view.dictation))
+                    .unwrap_or(0);
                 if self.pending_ack != 0
-                    && (view.finished.is_none() || view.dictation != self.pending_ack)
+                    && (view.finished.is_none() || finished_id != self.pending_ack)
                 {
                     self.pending_ack = 0;
                 }
                 if let Some(text) = view.finished.as_deref() {
-                    if !text.is_empty() && view.dictation != 0 {
-                        if self.is_written(connection_id, view.dictation) {
-                            // Never write an already-written id again on the same connection.
-                            self.pending_ack = view.dictation;
-                            actions.push(VoiceClientAction::SendPoll {
-                                ack: view.dictation,
-                            });
-                        } else if self.pending_commit.as_ref().is_none_or(|pending| {
-                            pending.connection_id != connection_id
-                                || pending.dictation_id != view.dictation
-                        }) {
+                    if !text.is_empty() && finished_id != 0 {
+                        if self.is_settled(connection_id, finished_id) {
+                            // Never write or re-queue an already written or dropped id on the same connection.
+                            self.pending_ack = finished_id;
+                            actions.push(VoiceClientAction::SendPoll { ack: finished_id });
+                        } else if self.pending_commit.is_none() {
+                            // Take the next finished text only after the previous one
+                            // has been written or given up; never replace it.
                             self.pending_commit = Some(PendingVoiceCommit {
                                 connection_id,
-                                dictation_id: view.dictation,
+                                dictation_id: finished_id,
+                                generation: self.started_generation.unwrap_or(field.generation),
                                 text: text.to_owned(),
                                 arrived_at: now,
                                 write_started_at: None,
@@ -345,11 +403,11 @@ impl VoiceController {
                     && self.last_view.finished.is_none();
                 if server_idle && self.pending_commit.is_none() && self.pending_ack == 0 {
                     self.active = false;
+                    self.awaiting_start = false;
                     self.started_generation = None;
                     self.field_unknown_since = None;
-                    actions.push(VoiceClientAction::StopPollTimer);
+                    actions.push(VoiceClientAction::CloseIdle);
                 }
-                actions.push(VoiceClientAction::UpdateBar);
             }
         }
         actions
@@ -362,7 +420,7 @@ impl VoiceController {
         now: Instant,
     ) -> Vec<VoiceClientAction> {
         if !self.is_active() {
-            return vec![VoiceClientAction::StopPollTimer];
+            return vec![VoiceClientAction::CloseIdle];
         }
         let field_decision = self.check_field(field, now);
         if field_decision == FieldDecision::Cancel {
@@ -394,9 +452,6 @@ impl VoiceController {
         if field_decision == FieldDecision::OkToWrite {
             self.try_dispatch_pending_commit(false, now, &mut actions);
         }
-        if self.is_active() {
-            actions.push(VoiceClientAction::UpdateBar);
-        }
         actions
     }
 
@@ -411,8 +466,7 @@ impl VoiceController {
         }) {
             self.pending_commit = None;
         }
-        self.pending_ack = dictation_id;
-        vec![VoiceClientAction::SendPoll { ack: dictation_id }]
+        vec![self.ack_action_for(connection_id, dictation_id)]
     }
 
     pub(crate) fn on_commit_refused(
@@ -433,12 +487,9 @@ impl VoiceController {
             return Vec::new();
         };
         if expired {
+            self.record_dropped(connection_id, dictation_id);
             self.pending_commit = None;
-            self.pending_ack = dictation_id;
-            return vec![
-                VoiceClientAction::SendPoll { ack: dictation_id },
-                VoiceClientAction::UpdateBar,
-            ];
+            return vec![self.ack_action_for(connection_id, dictation_id)];
         }
         Vec::new()
     }
@@ -471,11 +522,12 @@ impl VoiceController {
         // the text arrived.
         let first_try = *pending.write_started_at.get_or_insert(now);
         if now.saturating_duration_since(first_try) >= VOICE_COMMIT_TIMEOUT {
+            let conn_id = pending.connection_id;
             let dropped_id = pending.dictation_id;
+            self.record_dropped(conn_id, dropped_id);
             self.pending_commit = None;
-            self.pending_ack = dropped_id;
-            actions.push(VoiceClientAction::SendPoll { ack: dropped_id });
-            actions.push(VoiceClientAction::UpdateBar);
+            let ack = self.ack_action_for(conn_id, dropped_id);
+            actions.push(ack);
             return;
         }
         pending.in_flight = true;

@@ -6,9 +6,10 @@ use keytao_core::{
     DeploymentState, ImeState, InputContextPolicy,
 };
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{atomic::AtomicIsize, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
     core::{Interface, GUID},
@@ -166,6 +167,10 @@ pub struct TsfState {
     pub candidate_win: Option<crate::candidate_win::CandidateWindow>,
     pub mode_hint_win: Option<crate::candidate_win::CandidateWindow>,
     pub(crate) voice: crate::voice_state::VoiceController,
+    pub(crate) voice_worker: Option<crate::voice_runtime::VoiceWorker>,
+    pub(crate) voice_result_hwnd: Arc<AtomicIsize>,
+    pub(crate) voice_mailbox:
+        Arc<Mutex<VecDeque<(u64, crate::voice_state::VoiceRpcResult)>>>,
     pub(crate) voice_win: crate::voice_runtime::DetachedWindowSlot<crate::voice_win::VoiceWindow>,
     /// Strong COM reference to the `ITfContext` where the active dictation
     /// started, kept alive for the lifetime of the dictation so its address
@@ -253,6 +258,7 @@ pub struct TsfState {
     caret_rearm_pending: bool,
     pub ime_write_session_active: bool,
     pub caret_probe_session_in_progress: bool,
+    pub voice_edit_session_active: bool,
     /// COM identity of the composition temporarily owned by the active write
     /// session while `st.composition` is taken out of shared state.
     pub composition_in_flight: Option<usize>,
@@ -367,6 +373,9 @@ impl TsfState {
             candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
             mode_hint_win: Some(crate::candidate_win::CandidateWindow::new_mode_hint()),
             voice: crate::voice_state::VoiceController::default(),
+            voice_worker: None,
+            voice_result_hwnd: Arc::new(AtomicIsize::new(0)),
+            voice_mailbox: Arc::new(Mutex::new(VecDeque::new())),
             voice_win: crate::voice_runtime::DetachedWindowSlot::default(),
             voice_context: None,
             voice_hwnd: None,
@@ -426,6 +435,7 @@ impl TsfState {
             caret_rearm_pending: false,
             ime_write_session_active: false,
             caret_probe_session_in_progress: false,
+            voice_edit_session_active: false,
             composition_in_flight: None,
             composition_clear_pending: false,
             layout_sink: None,
@@ -2343,6 +2353,7 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
     crate::key_event_sink::flush_pending_ime_apply(shared_state);
     crate::key_event_sink::flush_pending_window_update(shared_state);
     crate::voice_win::on_composition_state_changed(shared_state);
+    crate::voice_win::sync_voice_window_if_dirty(shared_state);
     if rearm_pending && !hide_pending {
         rearm_caret_reprobe(shared_state);
     }

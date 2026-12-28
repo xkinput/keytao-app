@@ -66,6 +66,11 @@ pub fn pin_module() -> windows::core::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub fn is_module_pinned() -> bool {
+    DLL_PINNED.get().is_some()
+}
+
 pub fn obj_add() {
     DLL_OBJ_COUNT.fetch_add(1, Ordering::SeqCst);
 }

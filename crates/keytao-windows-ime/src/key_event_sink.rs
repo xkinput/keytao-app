@@ -2333,9 +2333,40 @@ fn commit_retry_is_current(shared_state: &SharedState, retry: &PendingCommitRetr
         && st.input_generation == retry.input_generation
 }
 
+/// RAII guard marking that a voice-owned TSF `DoEditSession` is currently
+/// executing on this thread so no window creation, rendering, positioning, or
+/// timer calls ever run while the host holds a document lock.
+struct VoiceEditSessionGuard {
+    state: SharedState,
+    previous: bool,
+}
+
+impl VoiceEditSessionGuard {
+    fn enter(state: &SharedState) -> Self {
+        let previous = {
+            let mut st = state.borrow_mut();
+            let prev = st.voice_edit_session_active;
+            st.voice_edit_session_active = true;
+            prev
+        };
+        Self {
+            state: Rc::clone(state),
+            previous,
+        }
+    }
+}
+
+impl Drop for VoiceEditSessionGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().voice_edit_session_active = self.previous;
+    }
+}
+
 /// Probe the caret position once when voice dictation starts via an async TSF
 /// read session so the floating voice bar opens below the caret even when no
-/// composition was active beforehand.
+/// composition was active beforehand. Never touches Win32 windows inside
+/// `DoEditSession`: stores the caret, marks dirty, and continues via a posted
+/// message once the document lock is gone.
 pub(crate) fn probe_caret_for_voice(shared_state: &SharedState, context: &ITfContext) {
     let (client_id, expected_generation) = {
         let st = shared_state.borrow();
@@ -2346,6 +2377,7 @@ pub(crate) fn probe_caret_for_voice(shared_state: &SharedState, context: &ITfCon
     }
     let state_for_session = Rc::clone(shared_state);
     let _ = with_async_read_session(context, client_id, move |ec, ctx| {
+        let _edit_guard = VoiceEditSessionGuard::enter(&state_for_session);
         if state_for_session.borrow().input_generation != expected_generation {
             return Ok(());
         }
@@ -2357,17 +2389,22 @@ pub(crate) fn probe_caret_for_voice(shared_state: &SharedState, context: &ITfCon
                 top: probe.line_top.unwrap_or(y - 20),
                 owner_hwnd: probe.owner_hwnd,
             };
-            let should_update = {
+            let should_post = {
                 let mut st = state_for_session.borrow_mut();
                 if st.input_generation != expected_generation {
                     false
                 } else {
                     st.last_caret = Some(caret);
-                    st.voice.is_active()
+                    if st.voice.is_active() {
+                        st.voice_win.mark_dirty();
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
-            if should_update {
-                crate::voice_win::update_voice_bar(&state_for_session);
+            if should_post {
+                crate::voice_win::post_sync_voice_window(&state_for_session);
             }
         }
         Ok(())
@@ -2520,6 +2557,10 @@ impl crate::voice_runtime::VoiceCommitHost for TsfVoiceCommitHost<'_> {
             };
             use crate::voice_runtime::{finish_voice_commit_session, SessionWriteOutcome};
 
+            // Keep voice_edit_session_active set for the ENTIRE DoEditSession so
+            // cancel / commit-succeeded / commit-refused callbacks only update
+            // state + worker and defer window sync via PostMessageW.
+            let _voice_edit_guard = VoiceEditSessionGuard::enter(&state_for_session);
             drop_guard.handled.set(true);
             let (state_ok, already_written, composing, thread_mgr, started_ctx) = {
                 let st = state_for_session.borrow();
