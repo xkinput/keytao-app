@@ -76,6 +76,25 @@ impl<'a> Finish<'a> {
     }
 }
 
+/// Panel background image for the mode hint, only when it follows the panel surface.
+#[allow(dead_code)]
+pub(super) fn mode_hint_background_image(theme: &ResolvedImeTheme) -> Option<&str> {
+    theme
+        .mode_hint_follows_panel()
+        .then_some(theme.panel.background_image.as_deref())
+        .flatten()
+}
+
+/// Panel material for the mode hint, only when it follows the panel surface.
+#[allow(dead_code)]
+pub(super) fn mode_hint_material(theme: &ResolvedImeTheme) -> PanelMaterial {
+    if theme.mode_hint_follows_panel() {
+        theme.panel.material
+    } else {
+        PanelMaterial::Flat
+    }
+}
+
 impl PanelBackground {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
@@ -351,24 +370,23 @@ pub(super) fn shadow_backdrop(
     };
     let inner_x = inner(inset_f, body_width as f32);
     let inner_y = inner(inset_f, body_height as f32);
-    // (color, offset, standard deviation), the widest first.
-    // Themed shadows match macOS Core Animation (`PanelShadowBackdropView` / `CALayer`):
+    // (color, offset, sigma, hard), first layer on top as in CSS.
+    // Soft themed shadows match macOS Core Animation (`PanelShadowBackdropView` / `CALayer`):
     // `offset = offset_y * scale * 0.5`, `sigma = blur_radius * scale * 0.25`, with
     // Gaussian box-edge falloff `0.5 * erfc(d / (sqrt(2) * sigma))`.
-    let offset_scale = if shadow.themed { 0.5 } else { 1.0 };
+    // Hard shadows (`blur_radius <= 0`) keep the full `offset_y * scale` drop.
+    let soft_offset_scale = if shadow.themed { 0.5 } else { 1.0 };
     let sigma_scale = if shadow.themed { 0.25 } else { 0.5 };
-    let far = (
-        shadow.color,
-        shadow.offset_y * scale * offset_scale,
-        shadow.blur_radius * scale * sigma_scale,
-    );
-    let near = shadow.contact.map(|layer| {
-        (
-            layer.color,
-            layer.offset_y * scale * offset_scale,
-            layer.blur_radius * scale * sigma_scale,
-        )
-    });
+    let layer_params = |color: RgbaColor, offset_y: f32, blur_radius: f32| {
+        let hard = blur_radius <= 0.0;
+        let offset = offset_y * scale * if hard { 1.0 } else { soft_offset_scale };
+        let sigma = if hard { 0.0 } else { blur_radius * scale * sigma_scale };
+        (color, offset, sigma, hard)
+    };
+    let top = layer_params(shadow.color, shadow.offset_y, shadow.blur_radius);
+    let bottom = shadow
+        .contact
+        .map(|layer| layer_params(layer.color, layer.offset_y, layer.blur_radius));
     let width = result.width() as usize;
     for (index, pixel) in result.data_mut().chunks_exact_mut(4).enumerate() {
         let (px, py) = (index % width, index / width);
@@ -384,9 +402,11 @@ pub(super) fn shadow_backdrop(
         if distance(0.0) <= 0.0 {
             continue;
         }
-        let alpha = |(color, offset, sigma): (RgbaColor, f32, f32)| {
+        let alpha = |(color, offset, sigma, hard): (RgbaColor, f32, f32, bool)| {
             let distance = distance(offset);
-            let coverage = if shadow.themed {
+            let coverage = if hard {
+                (0.5 - distance).clamp(0.0, 1.0)
+            } else if shadow.themed {
                 // Gaussian blurred box edge: 0.5 * erfc(d / (sqrt(2) * sigma)).
                 0.5 * erfc_approx(distance / (std::f32::consts::SQRT_2 * sigma.max(0.1)))
             } else if distance <= 0.0 {
@@ -396,16 +416,16 @@ pub(super) fn shadow_backdrop(
             };
             color.alpha as f32 * coverage / 255.0
         };
-        let below = alpha(far);
-        let above = near.map_or(0.0, alpha);
-        let near_color = near.map_or(far.0, |near| near.0);
-        let mixed = |far: u8, near: u8| {
-            (far as f32 * below * (1.0 - above) + near as f32 * above).round() as u8
+        let top_a = alpha(top);
+        let bottom_a = bottom.map_or(0.0, alpha);
+        let bottom_color = bottom.map_or(top.0, |layer| layer.0);
+        let mixed = |top_c: u8, bottom_c: u8| {
+            (top_c as f32 * top_a + bottom_c as f32 * bottom_a * (1.0 - top_a)).round() as u8
         };
         pixel.copy_from_slice(&[
-            mixed(far.0.red, near_color.red),
-            mixed(far.0.green, near_color.green),
-            mixed(far.0.blue, near_color.blue),
+            mixed(top.0.red, bottom_color.red),
+            mixed(top.0.green, bottom_color.green),
+            mixed(top.0.blue, bottom_color.blue),
             mixed(255, 255),
         ]);
     }
@@ -721,5 +741,142 @@ mod tests {
         let mut arrow = Pixmap::new(40, 30).unwrap();
         draw_correction_arrow(&mut arrow, 2.0, 15.0, 22.56, false, fg);
         assert!(arrow.pixels().iter().filter(|p| p.alpha() > 0).count() > 40);
+    }
+
+    #[test]
+    fn hard_shadow_uses_full_offset_and_first_layer_composites_over_second() {
+        let keycap_hard = keytao_theme::ShadowLayer {
+            color: RgbaColor {
+                red: 0x94,
+                green: 0x89,
+                blue: 0x6F,
+                alpha: 0xFF,
+            },
+            offset_y: 4.0,
+            blur_radius: 0.0,
+        };
+        let keycap_soft = keytao_theme::ShadowLayer {
+            color: RgbaColor {
+                red: 0x35,
+                green: 0x33,
+                blue: 0x2F,
+                alpha: 0x40,
+            },
+            offset_y: 12.0,
+            blur_radius: 22.0,
+        };
+        let shadow = keytao_theme::resolved_panel_shadow(true, &[keycap_hard, keycap_soft]).unwrap();
+        let (pm, inset) = shadow_backdrop(60, 40, 8.0, &shadow, 1.0).unwrap();
+        // 3 px below the 40 px body is still inside the 4 px hard shadow.
+        let p = pm.pixel(inset + 30, inset + 40 + 3).unwrap();
+        assert_eq!(
+            (p.red(), p.green(), p.blue(), p.alpha()),
+            (0x94, 0x89, 0x6F, 0xFF),
+            "layer 0 hard shadow must stay full 4px and sit on top of layer 1"
+        );
+        // 6 px below the body is past the 4 px hard shadow, showing only the soft layer.
+        let below = pm.pixel(inset + 30, inset + 40 + 6).unwrap();
+        assert!(below.alpha() > 0 && below.alpha() < 0x80);
+    }
+
+    #[test]
+    fn bundled_pictures_load_and_missing_file_falls_back_to_plain_background() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-bg-test-{}",
+            std::process::id()
+        ));
+        let bg_dir = dir.join("theme-backgrounds");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&bg_dir).unwrap();
+        let theme_yaml = dir.join("theme.yaml");
+
+        // Write a tiny valid 4x4 bright green PNG for one of the 12 new built-in ids.
+        let mut src = Pixmap::new(4, 4).unwrap();
+        src.fill(Color::from_rgba8(10, 220, 40, 255));
+        let png = src.encode_png().unwrap();
+        fs::write(bg_dir.join("ridge-day-panel.png"), &png).unwrap();
+
+        let plain = RgbaColor {
+            red: 200,
+            green: 20,
+            blue: 30,
+            alpha: 255,
+        };
+        let mut bg = PanelBackground::default();
+        let img = bg.image(Some("ridge-day-panel"), || Some(theme_yaml.clone()));
+        assert!(img.is_some(), "new built-in id ridge-day-panel must load");
+
+        let mut loaded = Pixmap::new(16, 16).unwrap();
+        draw_surface(
+            &mut loaded,
+            0.0,
+            0.0,
+            16.0,
+            16.0,
+            0.0,
+            plain,
+            plain,
+            0.0,
+            img.map(|i| (i, None)),
+            PanelMaterial::Flat,
+            Finish::default(),
+        );
+        let px = loaded.pixel(8, 8).unwrap();
+        assert!(px.green() > 200 && px.red() < 30, "expected loaded PNG, got {px:?}");
+
+        // Missing file for a valid built-in id must fall back to the theme's plain background.
+        let missing = bg.image(Some("sky-night-panel"), || Some(theme_yaml.clone()));
+        assert!(missing.is_none());
+        let mut fallback = Pixmap::new(16, 16).unwrap();
+        draw_surface(
+            &mut fallback,
+            0.0,
+            0.0,
+            16.0,
+            16.0,
+            0.0,
+            plain,
+            plain,
+            0.0,
+            missing.map(|i| (i, None)),
+            PanelMaterial::Flat,
+            Finish::default(),
+        );
+        let px = fallback.pixel(8, 8).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (200, 20, 30, 255));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_hint_only_uses_panel_picture_gradient_and_material_when_following_panel() {
+        let ridge = keytao_theme::source::parse_theme_source_json(include_str!(
+            "../presets/ridge.json"
+        ))
+        .unwrap();
+        let sky = keytao_theme::source::parse_theme_source_json(include_str!(
+            "../presets/sky.json"
+        ))
+        .unwrap();
+        for scheme in [
+            keytao_theme::EffectiveColorScheme::Light,
+            keytao_theme::EffectiveColorScheme::Dark,
+        ] {
+            let ridge_resolved = keytao_theme::source::resolve_theme_source(&ridge, scheme);
+            assert!(!ridge_resolved.mode_hint_follows_panel());
+            assert_eq!(mode_hint_background_image(&ridge_resolved), None);
+            assert_eq!(mode_hint_material(&ridge_resolved), PanelMaterial::Flat);
+            let ridge_finish = Finish::mode_hint(&ridge_resolved, 1.0);
+            assert!(ridge_finish.stops.is_empty() && ridge_finish.highlight.is_none());
+
+            let sky_resolved = keytao_theme::source::resolve_theme_source(&sky, scheme);
+            assert!(sky_resolved.mode_hint_follows_panel());
+            assert_eq!(
+                mode_hint_background_image(&sky_resolved),
+                sky_resolved.panel.background_image.as_deref()
+            );
+            assert_eq!(mode_hint_material(&sky_resolved), sky_resolved.panel.material);
+            let sky_finish = Finish::mode_hint(&sky_resolved, 1.0);
+            assert!(sky_finish.highlight.is_some());
+        }
     }
 }

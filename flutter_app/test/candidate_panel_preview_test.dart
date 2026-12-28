@@ -11,6 +11,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/ui/features/skin/color_popover.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
@@ -217,6 +218,22 @@ Future<void> _capture(WidgetTester tester, String name) async {
 }
 
 void main() {
+  test('the first shadow layer of a theme is painted last, on top', () {
+    final layer = {
+      'color': {'red': 148, 'green': 137, 'blue': 111, 'alpha': 255},
+      'offsetY': 4.0,
+      'blurRadius': 0.0,
+    };
+    final soft = {...layer, 'offsetY': 12.0, 'blurRadius': 22.0};
+    for (final value in [
+      [layer, soft],
+      {...layer, 'contact': soft},
+    ]) {
+      expect(themePreviewShadows(value).map((s) => s.blurRadius), [22, 0]);
+    }
+    expect(themePreviewShadows(null), isEmpty);
+  });
+
   var screenshotFontAvailable = false;
   setUpAll(() async {
     const directory = String.fromEnvironment(

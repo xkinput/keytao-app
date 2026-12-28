@@ -40,7 +40,8 @@ mod ai_sparkle;
 mod panel_background;
 use panel_background::{
     correction_arrow_slot_width, draw_correction_arrow, draw_finished_rect, draw_nav_chevron,
-    draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+    draw_rounded_rect, mode_hint_background_image, mode_hint_material, shadow_backdrop, Finish,
+    PanelBackground,
 };
 
 pub(crate) fn ai_focus_from_state(state: &ImeState) -> AiFocus {
@@ -56,7 +57,6 @@ use crate::{
     color_emoji::{
         composite_premultiplied_rgba, text_clusters, ColorEmojiGlyph, ColorEmojiRasterizer,
     },
-    globals::dll_related_dirs,
     outline_font::{select_collection_face, FontData, Metrics, OutlineFont},
 };
 
@@ -2279,13 +2279,13 @@ impl PanelRenderer {
         let (width, height) = (pm.width(), pm.height());
         self.background.borrow_mut().draw(
             &mut pm,
-            theme.panel.background_image.as_deref(),
+            mode_hint_background_image(&theme),
             theme.mode_hint.corner_radius.min(height as f32 / 2.0),
             theme.mode_hint.background,
             theme.mode_hint.border_color,
             theme.mode_hint.border_width,
             Some(scale),
-            theme.panel.material,
+            mode_hint_material(&theme),
             Finish::mode_hint(&theme, scale),
         );
 
@@ -3016,26 +3016,17 @@ fn scale_candidate_ui_metrics(theme: &mut ResolvedImeTheme, scale: f32) -> f32 {
     scale
 }
 
-fn windows_bundled_default_theme_path() -> Option<PathBuf> {
-    for base in dll_related_dirs() {
-        for candidate in [
-            base.join("default-theme.yaml"),
-            base.join("theme.yaml"),
-            base.join("resources").join("default-theme.yaml"),
-            base.join("resources").join("theme.yaml"),
-            base.join("share").join("keytao").join("default-theme.yaml"),
-        ] {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+fn env_bundled_default_theme_path() -> Option<PathBuf> {
+    std::env::var("KEYTAO_IME_DEFAULT_THEME_PATH")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 pub(crate) fn windows_theme_resolver() -> ThemeResolver {
     ThemeResolver::new(
-        windows_bundled_default_theme_path().or_else(keytao_theme::default_bundled_theme_path),
+        env_bundled_default_theme_path(),
         keytao_theme::default_user_theme_path(),
     )
 }
@@ -3499,12 +3490,13 @@ mod tests {
     fn appearance_file_updates_reach_panel_pixels_without_engine_transport() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("theme.yaml");
-        keytao_theme::theme_store::apply_theme(&path, "keytao.default").unwrap();
+        keytao_theme::theme_store::apply_theme(&path, "keytao.keycap").unwrap();
         let resolver = keytao_theme::ThemeResolver::with_system_scheme(
             None,
             Some(path.clone()),
             Some(keytao_theme::EffectiveColorScheme::Light),
         );
+        let initial_font_size = resolver.current().font.size;
         let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
         let render = || {
             let mut theme = resolver.current();
@@ -3528,7 +3520,7 @@ mod tests {
             keytao_theme::UiColorScheme::Light,
             PanelOrientation::Horizontal,
             Some("#4A8DF6".into()),
-            ResolvedImeTheme::default().font.size,
+            initial_font_size,
             Some(0.0),
             "#2468AC".into(),
         )
@@ -3546,10 +3538,92 @@ mod tests {
         assert_eq!(pixel(&rounded, 1, 1)[3], 0);
         assert!(pixel(&square, 1, 1)[3] > 0);
         let background = pixel(&square, square.width / 2, 3);
-        assert_eq!(background[3], 0xF2);
+        assert_eq!(background[3], 0xFF);
         for (actual, channel) in background[..3].iter().zip([0xACu16, 0x68, 0x24]) {
-            let expected = (channel * 0xF2 + 127) / 255;
-            assert!((*actual as i32 - expected as i32).abs() <= 1);
+            assert!((*actual as i32 - channel as i32).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn first_look_without_theme_file_uses_windows_default_and_mode_hint_follows_panel_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("theme.yaml");
+        let unreadable = dir.path().join("broken.yaml");
+        std::fs::write(&unreadable, ":::not valid yaml[[[").unwrap();
+        let expected_id = keytao_theme::theme_store::default_theme_id(None);
+        assert_eq!(expected_id, "keytao.windows");
+        for scheme in [
+            keytao_theme::EffectiveColorScheme::Light,
+            keytao_theme::EffectiveColorScheme::Dark,
+        ] {
+            let compiled_dir = tempfile::tempdir().unwrap();
+            let compiled = compiled_dir.path().join("theme.yaml");
+            keytao_theme::theme_store::apply_theme(&compiled, expected_id).unwrap();
+            let expected = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&compiled),
+                scheme,
+            );
+            for path in [&missing, &unreadable] {
+                let resolver = keytao_theme::ThemeResolver::with_system_scheme(
+                    None,
+                    Some(path.clone()),
+                    Some(scheme),
+                );
+                let actual = resolver.current();
+                assert_eq!(actual.panel.background, expected.panel.background);
+                assert_eq!(actual.candidate.selected_indicator_color, expected.candidate.selected_indicator_color);
+            }
+        }
+
+        // Mode hint takes panel picture only when mode_hint_follows_panel() is true.
+        let bg_dir = dir.path().join("theme-backgrounds");
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        let mut green = tiny_skia::Pixmap::new(8, 8).unwrap();
+        green.fill(tiny_skia::Color::from_rgba8(10, 230, 30, 255));
+        let png = green.encode_png().unwrap();
+        std::fs::write(bg_dir.join("ridge-day-panel.png"), &png).unwrap();
+        std::fs::write(bg_dir.join("sky-day-panel.png"), &png).unwrap();
+
+        let prev_env = std::env::var_os("KEYTAO_IME_THEME_PATH");
+        std::env::set_var("KEYTAO_IME_THEME_PATH", &missing);
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
+
+        keytao_theme::theme_store::apply_theme(&missing, "keytao.ridge").unwrap();
+        let mut ridge = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&missing),
+            keytao_theme::EffectiveColorScheme::Light,
+        );
+        ridge.mode_hint.shadow = false;
+        let ridge_hint = renderer.render_mode_hint(false, 1.0, ridge.clone(), Some(""));
+        let center = ((ridge_hint.height / 2 * ridge_hint.width + ridge_hint.width / 2) * 4) as usize;
+        // BGRA: ridge light modeHint is cinnabar #A92C1D, NOT the bright green PNG.
+        assert!(
+            ridge_hint.pixels[center + 2] > 140 && ridge_hint.pixels[center + 1] < 80,
+            "ridge mode hint must stay solid cinnabar, got BGRA {:?}",
+            &ridge_hint.pixels[center..center + 4]
+        );
+
+        keytao_theme::theme_store::apply_theme(&missing, "keytao.sky").unwrap();
+        let mut sky = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&missing),
+            keytao_theme::EffectiveColorScheme::Light,
+        );
+        sky.mode_hint.shadow = false;
+        let sky_hint = renderer.render_mode_hint(false, 1.0, sky, Some(""));
+        let center = ((sky_hint.height / 2 * sky_hint.width + sky_hint.width / 2) * 4) as usize;
+        assert!(
+            sky_hint.pixels[center + 1] > 200 && sky_hint.pixels[center + 2] < 40,
+            "sky mode hint follows panel and must draw sky-day-panel, got BGRA {:?}",
+            &sky_hint.pixels[center..center + 4]
+        );
+
+        if let Some(value) = prev_env {
+            std::env::set_var("KEYTAO_IME_THEME_PATH", value);
+        } else {
+            std::env::remove_var("KEYTAO_IME_THEME_PATH");
         }
     }
 

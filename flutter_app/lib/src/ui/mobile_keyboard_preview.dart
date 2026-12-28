@@ -259,9 +259,11 @@ class _AngleGradient extends LinearGradient {
 }
 
 /// `shadowLayers` of a theme, or the one or two layers of a `shadowStyle`.
+/// The first layer lies on top, as in CSS; Flutter paints the last one on top.
 List<BoxShadow> themePreviewShadows(Object? value) => [
   for (final layer
-      in value is List ? value : [value, (value as Map?)?['contact']])
+      in (value is List ? value : [value, (value as Map?)?['contact']])
+          .reversed)
     if (layer is Map<String, dynamic>)
       BoxShadow(
         color: themePreviewColor(layer['color'] as Map<String, dynamic>),

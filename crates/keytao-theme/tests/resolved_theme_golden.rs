@@ -123,17 +123,30 @@ fn emergency_renderer_fallbacks_match_the_look_without_a_theme() {
         "iOS bundled fallback must match 液态玻璃 (keytao.liquid-glass) light"
     );
 
-    let expected_macos: Value =
-        serde_json::from_str(include_str!("fixtures/standard-light.json")).unwrap();
     let swift = include_str!("../../keytao-macos-ime/Sources/KeyTaoIME/ImeTheme.swift");
-    let fallback = swift
-        .split_once("private static let fallbackJSON = #\"")
-        .unwrap()
-        .1
-        .split_once("\"#")
-        .unwrap()
-        .0;
-    assert_eq!(serde_json::from_str::<Value>(fallback).unwrap(), expected_macos);
+    // The Mac starts with its own look too.
+    let mac = parse_theme_source_yaml(include_str!("../presets/macos.yaml")).unwrap();
+    for (name, scheme) in [
+        ("fallbackLightJSON", EffectiveColorScheme::Light),
+        ("fallbackDarkJSON", EffectiveColorScheme::Dark),
+    ] {
+        let fallback = swift
+            .split_once(&format!("private static let {name} = #\""))
+            .unwrap()
+            .1
+            .split_once("\"#")
+            .unwrap()
+            .0;
+        let expected: Value = serde_json::from_str(
+            &resolved_renderer_theme_json(&resolve_theme_source(&mac, scheme)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(fallback).unwrap(),
+            expected,
+            "{name}"
+        );
+    }
 }
 
 #[test]
