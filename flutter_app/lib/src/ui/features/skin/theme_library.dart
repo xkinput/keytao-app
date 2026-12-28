@@ -453,7 +453,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
       if (!theme.builtIn)
         MenuEntry(
           '分享到在线市场',
-          icon: AppIcons.upload,
+          icon: AppIcons.buildingStore,
           onPress: _enabled
               ? () => shareThemeToMarket(context, _controller, theme.id)
               : null,

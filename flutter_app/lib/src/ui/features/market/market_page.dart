@@ -9,6 +9,7 @@ import '../../../rust/api/market.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../shell_frame.dart' show openSubPage;
+import '../account/login.dart' show showAccountDialog;
 import 'market_card.dart';
 import 'market_detail.dart';
 import 'market_mine_page.dart';
@@ -533,24 +534,47 @@ class _MarketPageState extends State<MarketPage> {
     return false;
   }
 
-  void _openShare() => unawaited(
-    openSubPage(
-      context,
-      widget.controller,
-      (_) => MarketSharePage(
-        controller: widget.controller,
-        kind: _state.kind,
-      ),
-    ),
-  );
+  Future<void> _pushShare() async {
+    await openMarketShare(context, widget.controller, kind: _state.kind);
+    if (mounted) unawaited(_state.refreshIfCatalogChanged());
+  }
 
-  void _openMine() => unawaited(
-    openSubPage(
-      context,
-      widget.controller,
-      (_) => MarketMinePage(controller: widget.controller),
-    ),
-  );
+  void _openShare() {
+    if (widget.controller.accountUser == null) {
+      unawaited(
+        showAccountDialog(
+          context,
+          widget.controller,
+          onSignedIn: () {
+            if (mounted) unawaited(_pushShare());
+          },
+        ),
+      );
+      return;
+    }
+    unawaited(_pushShare());
+  }
+
+  Future<void> _pushMine() async {
+    await openMarketMine(context, widget.controller);
+    if (mounted) unawaited(_state.refreshIfCatalogChanged());
+  }
+
+  void _openMine() {
+    if (widget.controller.accountUser == null) {
+      unawaited(
+        showAccountDialog(
+          context,
+          widget.controller,
+          onSignedIn: () {
+            if (mounted) unawaited(_pushMine());
+          },
+        ),
+      );
+      return;
+    }
+    unawaited(_pushMine());
+  }
 
   Future<void> _download(MarketItemDto item) async {
     try {
@@ -663,6 +687,10 @@ class _MarketPageState extends State<MarketPage> {
                   ),
               ],
             ),
+          if (!_state.loading &&
+              items.isEmpty &&
+              _state.blockedAuthors.isNotEmpty)
+            _buildBlockedAuthorsButton(context),
         ];
 
         final Widget? gridSliver = _state.loading
@@ -889,9 +917,28 @@ class _MarketPageState extends State<MarketPage> {
               ),
             ),
           ),
+        if (_state.blockedAuthors.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: AppSpace.s8),
+              child: _buildBlockedAuthorsButton(context),
+            ),
+          ),
       ],
     );
   }
+
+  Widget _buildBlockedAuthorsButton(BuildContext context) => Center(
+    child: AppButton(
+      '已屏蔽的作者',
+      key: const ValueKey('market-blocked-authors-button'),
+      rank: ButtonRank.ghost,
+      small: true,
+      onPress: () => unawaited(
+        showBlockedAuthorsDialog(context, widget.controller),
+      ),
+    ),
+  );
 
   Widget _buildCell({
     required List<MarketItemDto> items,

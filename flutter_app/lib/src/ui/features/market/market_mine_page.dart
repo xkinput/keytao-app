@@ -432,6 +432,12 @@ class _MineCard extends StatelessWidget {
     final hidden = item.status == MarketItemStatusDto.hidden;
     final note = item.note?.trim();
 
+    final thumbChild = MarketLoadedThumb(
+      controller: controller,
+      kind: item.kind,
+      loaded: loaded,
+      loading: loadingPreview,
+    );
     final thumb = Container(
       width: thumbWidth,
       decoration: AppDecoration(
@@ -440,12 +446,9 @@ class _MineCard extends StatelessWidget {
         radius: AppRadius.sm,
       ),
       clipBehavior: Clip.antiAlias,
-      child: MarketLoadedThumb(
-        controller: controller,
-        kind: item.kind,
-        loaded: loaded,
-        loading: loadingPreview,
-      ),
+      child: item.kind == MarketKindDto.keyboard && loaded?.keyboardPreview != null
+          ? CustomPaint(painter: StageDots(palette.dots), child: thumbChild)
+          : thumbChild,
     );
 
     final info = Column(

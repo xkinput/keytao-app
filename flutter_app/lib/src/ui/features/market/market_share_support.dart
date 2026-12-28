@@ -256,6 +256,7 @@ Map<String, dynamic>? decodePreviewTheme(String? rawJson) {
 Widget buildMarketCandidatePreview({
   required AppController controller,
   required Map<String, dynamic> theme,
+  String? preedit,
 }) => Padding(
   padding: const EdgeInsets.all(AppSpace.s8),
   child: CandidatePanelPreview(
@@ -264,7 +265,7 @@ Widget buildMarketCandidatePreview({
     theme: theme,
     orientation: PanelOrientationDto.horizontal,
     showPreedit: true,
-    preedit: controller.candidatePreviewPreedit,
+    preedit: preedit ?? controller.candidatePreviewPreedit,
     candidateCount: 5,
     candidates: controller.candidatePreviewCandidates,
   ),
@@ -335,27 +336,24 @@ class MarketLoadedThumb extends StatelessWidget {
         final light = decodePreviewTheme(data.lightPreviewJson);
         final dark = decodePreviewTheme(data.darkPreviewJson);
         if (light != null && dark != null) {
-          return _MarketThemeThumb(
+          return ThemeThumbnail.resolved(
             controller: controller,
-            light: light,
-            dark: dark,
+            looks: (light: light, dark: dark),
+            centerCandidate: true,
           );
         }
       } else if (data.keyboardPreview case final preview?) {
         return ExcludeSemantics(
           child: AspectRatio(
             aspectRatio: ThemeThumbnail.ratio,
-            child: CustomPaint(
-              painter: StageDots(palette.dots),
-              child: FittedBox(
-                child: KeyboardPicture(
-                  controller: controller,
-                  theme: keyboardPreviewTheme(context, controller),
-                  schemeName: keyboardSchemeName(controller),
-                  layoutJson: preview.previewLayoutJson,
-                  mnemonics: false,
-                  radius: 24,
-                ),
+            child: FittedBox(
+              child: KeyboardPicture(
+                controller: controller,
+                theme: keyboardPreviewTheme(context, controller),
+                schemeName: keyboardSchemeName(controller),
+                layoutJson: preview.previewLayoutJson,
+                mnemonics: false,
+                radius: 24,
               ),
             ),
           ),
@@ -383,156 +381,4 @@ class MarketLoadedThumb extends StatelessWidget {
       ),
     );
   }
-}
-
-class _MarketThemeThumb extends StatelessWidget {
-  const _MarketThemeThumb({
-    required this.controller,
-    required this.light,
-    required this.dark,
-  });
-
-  final AppController controller;
-  final Map<String, dynamic> light;
-  final Map<String, dynamic> dark;
-
-  static const _width = 160.0;
-  static const _height = 104.0;
-  static const _halfHeight = _height / 2;
-  static const _insetX = 10.0;
-  static const _insetY = 6.0;
-  static const _boxMaxWidth = _width - _insetX * 2;
-  static const _boxMaxHeight = _halfHeight - _insetY * 2;
-  static const _targetTextHeight = 11.0;
-
-  @override
-  Widget build(BuildContext context) {
-    return RepaintBoundary(
-      child: ExcludeSemantics(
-        child: AspectRatio(
-          aspectRatio: ThemeThumbnail.ratio,
-          child: FittedBox(
-            child: SizedBox(
-              width: _width,
-              height: _height,
-              child: controller.isMobile
-                  ? Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: _keyboardHalf(light, dark: false)),
-                        Expanded(child: _keyboardHalf(dark, dark: true)),
-                      ],
-                    )
-                  : Column(
-                      children: [
-                        _candidateHalf(light, dark: false),
-                        _candidateHalf(dark, dark: true),
-                      ],
-                    ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _candidateHalf(Map<String, dynamic> look, {required bool dark}) {
-    final palette = AppPalette.resolve(
-      dark ? Brightness.dark : Brightness.light,
-      glass: false,
-    );
-    final fontSize =
-        ((look['font'] as Map?)?['size'] as num?)?.toDouble() ?? 16.0;
-    final targetScale = (_targetTextHeight / fontSize.clamp(10.0, 36.0)).clamp(
-      0.25,
-      1.0,
-    );
-    return SizedBox(
-      width: _width,
-      height: _halfHeight,
-      child: ClipRect(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            CustomPaint(
-              painter: _ThumbGroundPainter(palette.stageFill, palette.dots),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: _insetX,
-                vertical: _insetY,
-              ),
-              child: Center(
-                child: SizedBox(
-                  width: _boxMaxWidth,
-                  height: _boxMaxHeight,
-                  child: FittedBox(
-                    fit: BoxFit.contain,
-                    child: SizedBox(
-                      width: _boxMaxWidth / targetScale,
-                      height: _boxMaxHeight / targetScale,
-                      child: Center(
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: CandidatePanelPreview(
-                            theme: look,
-                            userRoot: controller.info.userRoot,
-                            fontCatalog: SystemFontCatalog.forController(
-                              controller,
-                            ),
-                            orientation: PanelOrientationDto.horizontal,
-                            showPreedit: false,
-                            showNavigation: false,
-                            candidateCount: 3,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _keyboardHalf(Map<String, dynamic> look, {required bool dark}) {
-    final base = dark ? const Color(0xFF14161A) : const Color(0xFFFFFFFF);
-    return ClipRect(
-      child: CustomPaint(
-        painter: _ThumbGroundPainter(base, null),
-        child: FittedBox(
-          fit: BoxFit.cover,
-          alignment: Alignment.topLeft,
-          child: SizedBox(
-            width: 390,
-            child: buildMarketThemeKeyboardPreview(
-              controller: controller,
-              theme: look,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ThumbGroundPainter extends CustomPainter {
-  const _ThumbGroundPainter(this.fill, this.dots);
-  final Color fill;
-  final Color? dots;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..color = fill);
-    if (dots case final dotColor?) {
-      StageDots(dotColor).paint(canvas, size);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_ThumbGroundPainter old) =>
-      fill != old.fill || dots != old.dots;
 }

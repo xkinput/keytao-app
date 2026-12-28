@@ -19,6 +19,8 @@ import '../../../rust/api/market.dart'
         MarketReportReasonDto;
 import '../../../rust/api/types.dart';
 import '../skin/theme_thumbnail.dart' show ThemeLooks;
+import 'market_share_support.dart'
+    show decodePreviewTheme, marketCatalogRevision;
 
 /// Loading status of a single market item's rendered preview.
 enum MarketPreviewStatus { idle, loading, ready, broken, needsUpdate }
@@ -54,6 +56,8 @@ class MarketState extends ChangeNotifier {
     _lastKeyboards = controller.keyboards;
     _cachedActiveThemeId = controller.activeThemeId;
     controller.addListener(_onControllerChanged);
+    _catalogRevision = marketCatalogRevision(controller);
+    _catalogRevision.addListener(_onCatalogChanged);
   }
 
   static final _all = Expando<MarketState>();
@@ -77,15 +81,9 @@ class MarketState extends ChangeNotifier {
     MarketKindDto.keyboard => item.formatVersion > maxKeyboardFormatVersion,
   };
 
-  static String formatDate(String publishedAt) {
-    if (publishedAt.length >= 10 &&
-        RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(publishedAt)) {
-      return publishedAt.substring(0, 10);
-    }
-    return publishedAt;
-  }
-
   final AppController controller;
+  late final ValueNotifier<int> _catalogRevision;
+  bool _catalogDirty = false;
 
   MarketKindDto _kind = MarketKindDto.theme;
   String _query = '';
@@ -106,6 +104,7 @@ class MarketState extends ChangeNotifier {
 
   Map<String, InstalledMarketItemDto> _installed = {};
   Set<String> _blockedAuthors = {};
+  final Map<String, String> _authorNames = {};
   final Map<String, double?> _downloads = {};
   final Map<String, String> _downloadErrors = {};
   String? _applyingId;
@@ -140,6 +139,9 @@ class MarketState extends ChangeNotifier {
   int get cachedPreviewCount => _previewCache.length;
   int get inFlightPreviewCount => _inFlightPreviews.length;
   int get peakConcurrentPreviews => _peakConcurrentPreviews;
+
+  List<String> get blockedAuthors => _blockedAuthors.toList(growable: false);
+  String blockedAuthorName(String authorId) => _authorNames[authorId] ?? '键友';
 
   List<MarketItemDto> get visibleItems => [
     for (final item in _items)
@@ -190,6 +192,11 @@ class MarketState extends ChangeNotifier {
     if (dirty) _notify();
   }
 
+  void _onCatalogChanged() {
+    if (_disposed) return;
+    _catalogDirty = true;
+  }
+
   void _notify() {
     if (!_disposed) notifyListeners();
   }
@@ -199,6 +206,7 @@ class MarketState extends ChangeNotifier {
     _disposed = true;
     _searchTimer?.cancel();
     controller.removeListener(_onControllerChanged);
+    _catalogRevision.removeListener(_onCatalogChanged);
     for (final notifier in _previewNotifiers.values) {
       notifier.dispose();
     }
@@ -207,12 +215,24 @@ class MarketState extends ChangeNotifier {
   }
 
   /// Ensures local installed/blocked state is fresh and loads the first page
-  /// when opening the market page.
+  /// when opening the market page (or reloads after sharing, editing, or
+  /// withdrawing).
   Future<void> ensureLoaded() async {
     unawaited(syncLocalState());
-    if (_initialized) return;
+    if (_initialized) {
+      await refreshIfCatalogChanged();
+      return;
+    }
     _initialized = true;
+    _catalogDirty = false;
     await _fetchFirstPage(showSkeleton: true);
+  }
+
+  /// Reloads the public list if the share/mine slice signaled a catalog change.
+  Future<void> refreshIfCatalogChanged() async {
+    if (_disposed || !_catalogDirty) return;
+    _catalogDirty = false;
+    await _fetchFirstPage(showSkeleton: _items.isEmpty);
   }
 
   /// Re-reads locally installed market items, blocked authors, and the active
@@ -224,9 +244,6 @@ class MarketState extends ChangeNotifier {
       if (_disposed) return;
       _installed = installed;
       _blockedAuthors = blocked.toSet();
-      if (_blockedAuthors.isNotEmpty) {
-        _items.removeWhere((item) => _blockedAuthors.contains(item.author.id));
-      }
       if (controller.activeThemeId != null) {
         _cachedActiveThemeId = controller.activeThemeId;
       } else if (_installed.values.any((e) => e.kind == MarketKindDto.theme)) {
@@ -336,14 +353,15 @@ class MarketState extends ChangeNotifier {
         cursor: null,
       );
       if (_disposed || seq != _listSeq) return;
-      _items = [
-        for (final item in page.items)
-          if (!_blockedAuthors.contains(item.author.id)) item,
-      ];
+      for (final item in page.items) {
+        _authorNames[item.author.id] = item.author.name;
+      }
+      _items = List<MarketItemDto>.of(page.items);
       _nextCursor = page.nextCursor;
       _offline = false;
       _error = null;
       _hasLoaded = true;
+      _catalogDirty = false;
     } catch (failure) {
       if (_disposed || seq != _listSeq) return;
       if (_isOfflineError(failure)) {
@@ -381,7 +399,8 @@ class MarketState extends ChangeNotifier {
       if (_disposed || seq != _listSeq) return;
       final seen = {for (final item in _items) item.id};
       for (final item in page.items) {
-        if (!_blockedAuthors.contains(item.author.id) && seen.add(item.id)) {
+        _authorNames[item.author.id] = item.author.name;
+        if (seen.add(item.id)) {
           _items.add(item);
         }
       }
@@ -557,14 +576,9 @@ class MarketState extends ChangeNotifier {
   ) {
     try {
       if (item.kind == MarketKindDto.theme) {
-        final lightRaw = loaded.lightPreviewJson;
-        final darkRaw = loaded.darkPreviewJson;
-        if (lightRaw == null || darkRaw == null) return null;
-        final light = jsonDecode(lightRaw);
-        final dark = jsonDecode(darkRaw);
-        if (light is! Map<String, dynamic> || dark is! Map<String, dynamic>) {
-          return null;
-        }
+        final light = decodePreviewTheme(loaded.lightPreviewJson);
+        final dark = decodePreviewTheme(loaded.darkPreviewJson);
+        if (light == null || dark == null) return null;
         if (light['mobile'] is! Map ||
             light['panel'] is! Map ||
             dark['mobile'] is! Map ||
@@ -717,11 +731,13 @@ class MarketState extends ChangeNotifier {
     detail: detail == null || detail.trim().isEmpty ? null : detail.trim(),
   );
 
-  Future<void> blockAuthor(String authorId) async {
+  Future<void> blockAuthor(String authorId, {String? name}) async {
     await market.marketBlockAuthor(authorId: authorId);
     if (_disposed) return;
+    if (name != null && name.isNotEmpty) {
+      _authorNames[authorId] = name;
+    }
     _blockedAuthors.add(authorId);
-    _items.removeWhere((item) => item.author.id == authorId);
     _notify();
   }
 
@@ -730,10 +746,13 @@ class MarketState extends ChangeNotifier {
     if (_disposed) return;
     _blockedAuthors.remove(authorId);
     _notify();
+    if (_initialized && !_offline && !_loading) {
+      unawaited(_fetchFirstPage(showSkeleton: false));
+    }
   }
 
   /// Test-only helper for deterministic screenshot states (loading, offline,
-  /// progress, failed download).
+  /// progress, failed download, blocked authors).
   @visibleForTesting
   void debugSetState({
     MarketKindDto? kind,
@@ -745,6 +764,8 @@ class MarketState extends ChangeNotifier {
     bool? offline,
     Map<String, double?>? downloads,
     Map<String, String>? downloadErrors,
+    Set<String>? blockedAuthors,
+    Map<String, String>? authorNames,
   }) {
     _initialized = true;
     _hasLoaded = true;
@@ -754,7 +775,12 @@ class MarketState extends ChangeNotifier {
       _query = query;
       _submittedQuery = query;
     }
-    if (items != null) _items = List<MarketItemDto>.of(items);
+    if (items != null) {
+      _items = List<MarketItemDto>.of(items);
+      for (final item in items) {
+        _authorNames[item.author.id] = item.author.name;
+      }
+    }
     if (clearNextCursor) {
       _nextCursor = null;
     } else if (nextCursor != null) {
@@ -771,6 +797,10 @@ class MarketState extends ChangeNotifier {
       _downloadErrors
         ..clear()
         ..addAll(downloadErrors);
+    }
+    if (authorNames != null) _authorNames.addAll(authorNames);
+    if (blockedAuthors != null) {
+      _blockedAuthors = Set<String>.of(blockedAuthors);
     }
     _notify();
   }

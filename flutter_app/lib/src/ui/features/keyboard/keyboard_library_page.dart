@@ -400,7 +400,7 @@ List<List<MenuEntry>> keyboardMenu({
     if (!builtIn && onShareToMarket != null)
       MenuEntry(
         '分享到在线市场',
-        icon: AppIcons.upload,
+        icon: AppIcons.buildingStore,
         onPress: free ? onShareToMarket : null,
       ),
     MenuEntry('复制分享串', icon: AppIcons.copy, onPress: free ? onCopy : null),

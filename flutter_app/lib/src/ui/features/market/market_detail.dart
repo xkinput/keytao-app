@@ -1,23 +1,19 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../rust/api/market.dart';
-import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
-import '../../schema_logo.dart' show SchemaLogo;
 import '../../shell_frame.dart' show openSubPage;
 import '../keyboard/keyboard_pictures.dart';
 import '../skin/candidate_panel_preview.dart';
-import '../skin/skin_previews.dart' show previewSchemeName;
-import '../skin/system_font_picker.dart' show SystemFontCatalog;
 import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
 import 'market_card.dart';
+import 'market_share_support.dart';
 import 'market_state.dart';
 
 /// Opens item detail as a sub-page on narrow windows (< 600 px) and as a
@@ -61,6 +57,15 @@ Future<void> showMarketReportDialog(
     state: MarketState.of(controller),
     item: item,
   ),
+);
+
+/// Opens the 「已屏蔽的作者」 dialog listing each blocked author with 「取消屏蔽」.
+Future<void> showBlockedAuthorsDialog(
+  BuildContext context,
+  AppController controller,
+) => showAppDialog<void>(
+  context,
+  builder: (_) => _BlockedAuthorsDialog(state: MarketState.of(controller)),
 );
 
 Future<void> _downloadItem(
@@ -112,10 +117,15 @@ Future<void> _blockAuthor(
   );
   if (!ok || !context.mounted) return;
   try {
-    await state.blockAuthor(item.author.id);
+    await state.blockAuthor(item.author.id, name: item.author.name);
     if (!context.mounted) return;
+    showToast(
+      context,
+      '已屏蔽作者「${item.author.name}」',
+      actionLabel: '撤销',
+      onAction: () => unawaited(state.unblockAuthor(item.author.id)),
+    );
     onBlocked();
-    showToast(context, '已屏蔽作者「${item.author.name}」');
   } catch (failure) {
     if (context.mounted) {
       showToast(context, errorText(failure));
@@ -315,7 +325,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
     final palette = AppPalette.of(context);
     final dark = _dark ?? Theme.of(context).brightness == Brightness.dark;
     final item = widget.item;
-    final date = MarketState.formatDate(item.publishedAt);
+    final date = formatMarketDate(item.publishedAt);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -406,9 +416,6 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
         ? (dark ? entry.themeLooks?.dark : entry.themeLooks?.light)
         : null;
     final c = widget.controller;
-    final keyboard =
-        c.keyboards.where((k) => k.current).firstOrNull ??
-        c.keyboards.firstOrNull;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -436,18 +443,10 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                     centerCandidate: true,
                   ),
                 )
-              : Padding(
-                  padding: const EdgeInsets.all(AppSpace.s8),
-                  child: CandidatePanelPreview(
-                    theme: look,
-                    userRoot: c.info.userRoot,
-                    fontCatalog: SystemFontCatalog.forController(c),
-                    orientation: PanelOrientationDto.horizontal,
-                    showPreedit: true,
-                    preedit: c.candidatePreviewPreedit ?? 'f',
-                    candidateCount: 5,
-                    candidates: c.candidatePreviewCandidates,
-                  ),
+              : buildMarketCandidatePreview(
+                  controller: c,
+                  theme: look,
+                  preedit: c.candidatePreviewPreedit ?? 'f',
                 ),
         ),
         PreviewStage.keyboard(
@@ -466,22 +465,9 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                 )
               : SizedBox(
                   width: 400,
-                  child: CandidatePanelPreview(
+                  child: buildMarketThemeKeyboardPreview(
+                    controller: c,
                     theme: look,
-                    userRoot: c.info.userRoot,
-                    fontCatalog: SystemFontCatalog.forController(c),
-                    orientation: PanelOrientationDto.horizontal,
-                    showPreedit: false,
-                    candidateCount: 5,
-                    candidates: c.candidatePreviewCandidates,
-                    keyboard: true,
-                    showKeyboardCandidates: true,
-                    editorPreview: true,
-                    keyboardSettings: c.androidSettings,
-                    keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
-                    spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
-                    keyboardSchemeName: previewSchemeName(c),
-                    keyboardLogo: SchemaLogo(controller: c, size: 28),
                   ),
                 ),
         ),
@@ -613,7 +599,6 @@ class _MarketReportDialogState extends State<_MarketReportDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
     return DialogPane(
       title: '举报',
@@ -662,49 +647,78 @@ class _MarketReportDialogState extends State<_MarketReportDialog> {
               ),
             ),
           ),
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s4,
-            children: [
-              ListenableBuilder(
-                listenable: _detail,
-                builder: (context, _) => Row(
-                  spacing: AppSpace.s8,
-                  children: [
-                    Expanded(
-                      child: ExcludeSemantics(
-                        child: Text(
-                          '补充说明（可选）',
-                          style: AppType.body.copyWith(color: palette.ink),
-                        ),
-                      ),
-                    ),
-                    Text(
-                      '${_detail.text.length}/200',
-                      style: AppType.caption
-                          .merge(AppType.tabular)
-                          .copyWith(color: palette.muted),
-                    ),
-                  ],
-                ),
-              ),
-              AppTextField(
-                label: '补充说明（可选）',
-                hideLabel: true,
-                controller: _detail,
-                placeholder: '可补充具体情况',
-                lines: 3,
-                enabled: !_submitting,
-                error: _error,
-                inputFormatters: [LengthLimitingTextInputFormatter(200)],
-              ),
-            ],
+          MarketCountedField(
+            label: '补充说明（可选）',
+            maxChars: marketDescriptionMaxChars,
+            controller: _detail,
+            placeholder: '可补充具体情况',
+            lines: 3,
+            enabled: !_submitting,
+            error: _error,
           ),
         ],
       ),
     );
   }
+}
+
+class _BlockedAuthorsDialog extends StatefulWidget {
+  const _BlockedAuthorsDialog({required this.state});
+  final MarketState state;
+
+  @override
+  State<_BlockedAuthorsDialog> createState() => _BlockedAuthorsDialogState();
+}
+
+class _BlockedAuthorsDialogState extends State<_BlockedAuthorsDialog> {
+  String? _unblocking;
+
+  Future<void> _unblock(String authorId) async {
+    if (_unblocking != null) return;
+    setState(() => _unblocking = authorId);
+    try {
+      await widget.state.unblockAuthor(authorId);
+      if (!mounted) return;
+      if (widget.state.blockedAuthors.isEmpty) {
+        Navigator.pop(context);
+      }
+    } catch (failure) {
+      if (mounted) showToast(context, errorText(failure));
+    } finally {
+      if (mounted) setState(() => _unblocking = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.state,
+    builder: (context, _) {
+      final blocked = widget.state.blockedAuthors;
+      return DialogPane(
+        title: '已屏蔽的作者',
+        actions: [
+          AppButton('关闭', onPress: () => Navigator.pop(context)),
+        ],
+        child: SettingGroup(
+          children: [
+            for (final id in blocked)
+              SettingTile(
+                key: ValueKey('market-blocked-row-$id'),
+                label: widget.state.blockedAuthorName(id),
+                control: AppButton(
+                  '取消屏蔽',
+                  key: ValueKey('market-unblock-$id'),
+                  rank: ButtonRank.secondary,
+                  small: true,
+                  busy: _unblocking == id,
+                  onPress: _unblocking == null ? () => _unblock(id) : null,
+                ),
+              ),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 class _RadioOptionRow extends StatelessWidget {
