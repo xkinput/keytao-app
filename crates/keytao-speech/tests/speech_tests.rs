@@ -242,6 +242,62 @@ fn calm_open_and_join_helpers() {
     assert!(!simd_variant().is_empty());
 }
 
+#[test]
+fn c_api_unknown_handles_and_utf8_error_truncation() {
+    use keytao_speech::c_api::{
+        KeytaoSpeechRecognizer, keytao_speech_cancel, keytao_speech_check_model,
+        keytao_speech_close, keytao_speech_open, keytao_speech_session_finish,
+        keytao_speech_session_push, keytao_speech_session_start, keytao_speech_string_free,
+        keytao_speech_transcribe,
+    };
+    use std::ffi::{CStr, CString, c_char};
+
+    let fake = std::ptr::without_provenance_mut::<KeytaoSpeechRecognizer>(424_242);
+    let mut err = [0 as c_char; 128];
+
+    unsafe {
+        assert!(
+            keytao_speech_transcribe(fake, std::ptr::null(), 0, err.as_mut_ptr(), err.len())
+                .is_null()
+        );
+        assert!(
+            CStr::from_ptr(err.as_ptr())
+                .to_str()
+                .unwrap()
+                .contains("unknown")
+        );
+        assert_eq!(
+            keytao_speech_session_start(
+                fake,
+                None,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            -1
+        );
+        assert!(keytao_speech_session_finish(fake, err.as_mut_ptr(), err.len()).is_null());
+        keytao_speech_session_push(fake, std::ptr::null(), 0);
+        keytao_speech_cancel(fake);
+        keytao_speech_close(fake);
+        keytao_speech_close(std::ptr::null_mut());
+        keytao_speech_string_free(std::ptr::null_mut());
+
+        // Missing model path with multi-byte UTF-8 into a tiny error buffer must produce valid UTF-8.
+        let bad_path = CString::new("/nonexistent/路径_😀_𠀀.gguf").unwrap();
+        let mut small_err = [0x55u8 as c_char; 14];
+        assert!(
+            keytao_speech_check_model(bad_path.as_ptr(), small_err.as_mut_ptr(), 12).is_null()
+        );
+        let msg = CStr::from_ptr(small_err.as_ptr())
+            .to_str()
+            .expect("truncated error must stay valid UTF-8");
+        assert!(msg.len() <= 11);
+        assert_eq!(small_err[12], 0x55 as c_char);
+        assert!(keytao_speech_open(bad_path.as_ptr(), err.as_mut_ptr(), err.len()).is_null());
+    }
+}
+
 // =========================================================================
 // Model-backed integration tests (ignored by default; pass KEYTAO_SPEECH_MODEL)
 // =========================================================================
@@ -1037,4 +1093,248 @@ fn model_session_no_updates_after_cancel_or_finish_and_finish_twice() {
         "cancel() must not wait for a recognition pass, took {cancel_return_dt:?}"
     );
     let _rec = sess3.into_recognizer();
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
+    use keytao_speech::c_api::{
+        KeytaoSpeechRecognizer, KeytaoSpeechUpdate, keytao_speech_cancel, keytao_speech_close,
+        keytao_speech_open, keytao_speech_session_finish, keytao_speech_session_push,
+        keytao_speech_session_start, keytao_speech_string_free, keytao_speech_transcribe,
+    };
+    use std::ffi::{CStr, CString, c_char, c_void};
+
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let c_model = CString::new(model.to_str().unwrap()).unwrap();
+    let mut err = [0 as c_char; 256];
+
+    // 1. Handle value is a small integer ID (never a heap address), double close & use-after-close are safe.
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null(), "open failed: {:?}", CStr::from_ptr(err.as_ptr()));
+        assert!(h.addr() < 1_000_000, "handle must be table ID, not heap address: {:#x}", h.addr());
+        let txt = keytao_speech_transcribe(h, zh.as_ptr(), zh.len(), err.as_mut_ptr(), err.len());
+        assert!(!txt.is_null());
+        assert_eq!(CStr::from_ptr(txt).to_str().unwrap(), "开饭时间早上9点至下午5点。");
+        keytao_speech_string_free(txt);
+
+        keytao_speech_close(h);
+        keytao_speech_close(h); // double close: must be safe no-op
+        assert!(
+            keytao_speech_transcribe(h, zh.as_ptr(), zh.len(), err.as_mut_ptr(), err.len())
+                .is_null(),
+            "transcribe on closed handle must fail safely"
+        );
+    }
+
+    // 2. cancel during waiting finish aborts finish in < 100 ms.
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null());
+        assert_eq!(
+            keytao_speech_session_start(h, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            0
+        );
+        let mut long_clip = Vec::with_capacity(SAMPLE_RATE * 20);
+        for _ in 0..3 {
+            long_clip.extend_from_slice(&zh);
+        }
+        keytao_speech_session_push(h, long_clip.as_ptr(), long_clip.len());
+        let h_id = h.addr();
+        let t_fin = thread::spawn(move || {
+            let mut e = [0 as c_char; 256];
+            let p = keytao_speech_session_finish(
+                std::ptr::without_provenance_mut(h_id),
+                e.as_mut_ptr(),
+                e.len(),
+            );
+            let msg = CStr::from_ptr(e.as_ptr()).to_string_lossy().into_owned();
+            (p.is_null(), msg)
+        });
+        thread::sleep(Duration::from_millis(40));
+        let t0 = Instant::now();
+        keytao_speech_cancel(h);
+        let (is_null, msg) = t_fin.join().unwrap();
+        let dt = t0.elapsed();
+        assert!(is_null, "cancelled finish must return NULL");
+        assert!(msg.contains("cancelled"), "expected cancelled error, got: {msg}");
+        assert!(dt < Duration::from_millis(150), "cancel took {dt:?} to abort waiting finish");
+        keytao_speech_close(h);
+    }
+
+    // 3. close during waiting finish aborts finish safely without UAF.
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null());
+        assert_eq!(
+            keytao_speech_session_start(h, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            0
+        );
+        let mut long_clip = Vec::with_capacity(SAMPLE_RATE * 20);
+        for _ in 0..3 {
+            long_clip.extend_from_slice(&zh);
+        }
+        keytao_speech_session_push(h, long_clip.as_ptr(), long_clip.len());
+        let h_id = h.addr();
+        let t_fin = thread::spawn(move || {
+            let mut e = [0 as c_char; 256];
+            let p = keytao_speech_session_finish(
+                std::ptr::without_provenance_mut(h_id),
+                e.as_mut_ptr(),
+                e.len(),
+            );
+            p.is_null()
+        });
+        thread::sleep(Duration::from_millis(40));
+        keytao_speech_close(h);
+        assert!(t_fin.join().unwrap(), "close during finish must end finish cleanly");
+    }
+
+    // 4. Calls from inside callback:
+    //    - finish / transcribe / start return error (no self-join / panic / deadlock)
+    //    - push / cancel work without deadlocking
+    struct CbState {
+        handle_id: usize,
+        done: AtomicBool,
+        finish_errored: AtomicBool,
+        transcribe_errored: AtomicBool,
+        start_errored: AtomicBool,
+        mode: u8, // 0 = check errors + push + cancel; 1 = close from callback; 2 = push while main calls start
+    }
+    unsafe extern "C" fn reentrant_cb(_u: *const KeytaoSpeechUpdate, ud: *mut c_void) {
+        let st = unsafe { &*(ud as *const CbState) };
+        let h: *mut KeytaoSpeechRecognizer = std::ptr::without_provenance_mut(st.handle_id);
+        let mut e = [0 as c_char; 128];
+        if st.mode == 0 {
+            if st.done.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let r_fin = unsafe { keytao_speech_session_finish(h, e.as_mut_ptr(), e.len()) };
+            st.finish_errored.store(r_fin.is_null(), Ordering::Release);
+            let r_tr = unsafe {
+                keytao_speech_transcribe(h, std::ptr::null(), 0, e.as_mut_ptr(), e.len())
+            };
+            st.transcribe_errored.store(r_tr.is_null(), Ordering::Release);
+            let r_st = unsafe {
+                keytao_speech_session_start(h, None, std::ptr::null_mut(), e.as_mut_ptr(), e.len())
+            };
+            st.start_errored.store(r_st != 0, Ordering::Release);
+            let extra = [0i16; 320];
+            unsafe {
+                keytao_speech_session_push(h, extra.as_ptr(), extra.len());
+                keytao_speech_cancel(h);
+            }
+        } else if st.mode == 1 {
+            if st.done.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            unsafe {
+                keytao_speech_close(h);
+            }
+        } else if st.mode == 2 {
+            st.done.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(30));
+            let extra = [0i16; 320];
+            unsafe {
+                keytao_speech_session_push(h, extra.as_ptr(), extra.len());
+            }
+        }
+    }
+
+    // 4a: finish/transcribe/start error + push + cancel from callback
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null());
+        let cb_state = Box::new(CbState {
+            handle_id: h.addr(),
+            done: AtomicBool::new(false),
+            finish_errored: AtomicBool::new(false),
+            transcribe_errored: AtomicBool::new(false),
+            start_errored: AtomicBool::new(false),
+            mode: 0,
+        });
+        let ud = (&*cb_state as *const CbState) as *mut c_void;
+        assert_eq!(
+            keytao_speech_session_start(h, Some(reentrant_cb), ud, err.as_mut_ptr(), err.len()),
+            0
+        );
+        let silence = vec![0i16; SAMPLE_RATE];
+        keytao_speech_session_push(h, silence.as_ptr(), silence.len());
+        let t0 = Instant::now();
+        while !cb_state.done.load(Ordering::Acquire) {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Reclaim handle via start/close after callback-cancel
+        keytao_speech_cancel(h);
+        assert!(cb_state.finish_errored.load(Ordering::Acquire));
+        assert!(cb_state.transcribe_errored.load(Ordering::Acquire));
+        assert!(cb_state.start_errored.load(Ordering::Acquire));
+        keytao_speech_close(h);
+    }
+
+    // 4b: close from inside callback (must not self-join or panic)
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null());
+        let cb_state = Box::new(CbState {
+            handle_id: h.addr(),
+            done: AtomicBool::new(false),
+            finish_errored: AtomicBool::new(false),
+            transcribe_errored: AtomicBool::new(false),
+            start_errored: AtomicBool::new(false),
+            mode: 1,
+        });
+        let ud = (&*cb_state as *const CbState) as *mut c_void;
+        assert_eq!(
+            keytao_speech_session_start(h, Some(reentrant_cb), ud, err.as_mut_ptr(), err.len()),
+            0
+        );
+        let silence = vec![0i16; SAMPLE_RATE];
+        keytao_speech_session_push(h, silence.as_ptr(), silence.len());
+        let t0 = Instant::now();
+        while !cb_state.done.load(Ordering::Acquire) {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Wait briefly for detached worker thread to finish returning from callback before dropping cb_state.
+        thread::sleep(Duration::from_millis(40));
+        // Handle was closed inside callback, so further calls fail cleanly.
+        assert!(keytao_speech_session_finish(h, err.as_mut_ptr(), err.len()).is_null());
+    }
+
+    // 4c: callback calling push while main thread calls start (previously AB-BA deadlock)
+    unsafe {
+        let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+        assert!(!h.is_null());
+        let cb_state = Box::new(CbState {
+            handle_id: h.addr(),
+            done: AtomicBool::new(false),
+            finish_errored: AtomicBool::new(false),
+            transcribe_errored: AtomicBool::new(false),
+            start_errored: AtomicBool::new(false),
+            mode: 2,
+        });
+        let ud = (&*cb_state as *const CbState) as *mut c_void;
+        assert_eq!(
+            keytao_speech_session_start(h, Some(reentrant_cb), ud, err.as_mut_ptr(), err.len()),
+            0
+        );
+        let silence = vec![0i16; SAMPLE_RATE * 2];
+        keytao_speech_session_push(h, silence.as_ptr(), silence.len());
+        let t0 = Instant::now();
+        while !cb_state.done.load(Ordering::Acquire) {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        // While callback is sleeping then calling push(), replace session via start().
+        assert_eq!(
+            keytao_speech_session_start(h, None, std::ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            0
+        );
+        keytao_speech_close(h);
+    }
 }

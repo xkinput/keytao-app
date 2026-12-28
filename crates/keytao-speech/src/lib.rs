@@ -12,6 +12,7 @@ pub mod c_api;
 mod engine;
 mod error;
 mod gguf;
+mod handles;
 mod session;
 
 #[cfg(any(target_os = "android", feature = "android-jni"))]

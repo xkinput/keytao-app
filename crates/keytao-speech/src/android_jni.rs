@@ -23,34 +23,33 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JShortArray, JString, JValue};
 use jni::sys::{jint, jlong, jstring};
 
-use crate::engine::Recognizer;
 use crate::gguf::check_model;
-use crate::session::{Session, Update};
+use crate::handles;
+use crate::session::Update;
 
-enum HandleState {
-    Idle(Recognizer),
-    Streaming(Session),
-    Closed,
-}
-
-struct NativeHandle {
-    state: Mutex<HandleState>,
-    cancel_flag: AtomicBool,
+fn jlong_to_id(handle: jlong) -> usize {
+    if handle <= 0 {
+        return 0;
+    }
+    usize::try_from(handle).unwrap_or(0)
 }
 
 fn throw_runtime(env: &mut JNIEnv<'_>, msg: &str) {
-    let _ = env.throw_new("java/lang/RuntimeException", msg);
+    if !env.exception_check().unwrap_or(false) {
+        let _ = env.throw_new("java/lang/RuntimeException", msg);
+    }
 }
 
 fn throw_illegal_arg(env: &mut JNIEnv<'_>, msg: &str) {
-    let _ = env.throw_new("java/lang/IllegalArgumentException", msg);
+    if !env.exception_check().unwrap_or(false) {
+        let _ = env.throw_new("java/lang/IllegalArgumentException", msg);
+    }
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: JString<'_>) -> Result<String, String> {
@@ -58,14 +57,22 @@ fn read_jstring(env: &mut JNIEnv<'_>, s: JString<'_>) -> Result<String, String> 
         return Err("null string argument".into());
     }
     env.get_string(&s)
-        .map(|v| v.to_string_lossy().into_owned())
+        .map(String::from)
         .map_err(|e| format!("failed to read JNI string: {e}"))
 }
 
 fn to_jstring(env: &mut JNIEnv<'_>, value: &str) -> jstring {
+    // jni 0.21 encodes Rust UTF-8 into Java Modified UTF-8 (CESU-8 surrogate pairs)
+    // via JNIString::from, preserving 4-byte Unicode scalars towards Java.
     env.new_string(value)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
 }
 
 fn guard_jni<T>(env: &mut JNIEnv<'_>, fallback: T, f: impl FnOnce(&mut JNIEnv<'_>) -> T) -> T {
@@ -116,14 +123,8 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_open(
                 return 0;
             }
         };
-        match Recognizer::open(Path::new(&path_str)) {
-            Ok(rec) => {
-                let boxed = Box::new(NativeHandle {
-                    state: Mutex::new(HandleState::Idle(rec)),
-                    cancel_flag: AtomicBool::new(false),
-                });
-                Box::into_raw(boxed) as jlong
-            }
+        match handles::open(Path::new(&path_str)) {
+            Ok(id) => id as jlong,
             Err(e) => {
                 throw_runtime(env, &e.to_string());
                 0
@@ -140,12 +141,11 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_transcribe(
     samples: JShortArray<'_>,
 ) -> jstring {
     guard_jni(&mut env, std::ptr::null_mut(), |env| {
-        if handle == 0 {
+        let id = jlong_to_id(handle);
+        if id == 0 {
             throw_illegal_arg(env, "null speech recognizer handle");
             return std::ptr::null_mut();
         }
-        let native = unsafe { &*(handle as *const NativeHandle) };
-        native.cancel_flag.store(false, Ordering::Relaxed);
 
         let pcm = if samples.is_null() {
             Vec::new()
@@ -159,21 +159,16 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_transcribe(
                 }
             };
             let mut buf = vec![0i16; len];
-            if len > 0 {
-                if let Err(e) = env.get_short_array_region(&samples, 0, &mut buf) {
-                    throw_runtime(env, &format!("failed to copy short[] samples: {e}"));
-                    return std::ptr::null_mut();
-                }
+            if len > 0
+                && let Err(e) = env.get_short_array_region(&samples, 0, &mut buf)
+            {
+                throw_runtime(env, &format!("failed to copy short[] samples: {e}"));
+                return std::ptr::null_mut();
             }
             buf
         };
 
-        let mut state = native.state.lock().unwrap();
-        let HandleState::Idle(ref mut rec) = *state else {
-            throw_runtime(env, "recognizer is busy or closed");
-            return std::ptr::null_mut();
-        };
-        match rec.transcribe(&pcm, &native.cancel_flag) {
+        match handles::transcribe(id, &pcm) {
             Ok(text) => to_jstring(env, &text),
             Err(e) => {
                 throw_runtime(env, &e.to_string());
@@ -191,11 +186,11 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_start(
     listener: JObject<'_>,
 ) {
     guard_jni(&mut env, (), |env| {
-        if handle == 0 {
+        let id = jlong_to_id(handle);
+        if id == 0 {
             throw_illegal_arg(env, "null speech recognizer handle");
             return;
         }
-        let native = unsafe { &*(handle as *const NativeHandle) };
         let jvm = match env.get_java_vm() {
             Ok(vm) => Arc::new(vm),
             Err(e) => {
@@ -215,51 +210,56 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_start(
             }
         };
 
-        let mut state = native.state.lock().unwrap();
-        let prev = std::mem::replace(&mut *state, HandleState::Closed);
-        let rec = match prev {
-            HandleState::Idle(rec) => rec,
-            HandleState::Streaming(session) => {
-                session.cancel();
-                session.into_recognizer()
-            }
-            HandleState::Closed => {
-                throw_runtime(env, "speech recognizer handle is closed");
-                return;
-            }
+        let res = match listener_ref {
+            Some(global_listener) => handles::start(
+                id,
+                Some(move |u: Update| {
+                    // Attach the worker thread once per session; jni automatically detaches it
+                    // when the worker thread exits, and subsequent calls reuse the cached JNIEnv.
+                    let Ok(mut cb_env) = jvm.attach_current_thread_permanently() else {
+                        return;
+                    };
+                    let frame_res = cb_env.with_local_frame(16, |cb_env| -> jni::errors::Result<()> {
+                        let j_fixed = match cb_env.new_string(&u.fixed) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                clear_pending_exception(cb_env);
+                                return Err(e);
+                            }
+                        };
+                        let j_open = match cb_env.new_string(&u.open) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                clear_pending_exception(cb_env);
+                                return Err(e);
+                            }
+                        };
+                        let silence_ms = i32::try_from(u.silence_ms).unwrap_or(i32::MAX);
+                        let call_res = cb_env.call_method(
+                            global_listener.as_obj(),
+                            "onUpdate",
+                            "(Ljava/lang/String;Ljava/lang/String;FZI)V",
+                            &[
+                                JValue::Object(&j_fixed),
+                                JValue::Object(&j_open),
+                                JValue::Float(u.level),
+                                JValue::Bool(u8::from(u.heard)),
+                                JValue::Int(silence_ms),
+                            ],
+                        );
+                        clear_pending_exception(cb_env);
+                        call_res.map(|_| ())
+                    });
+                    if frame_res.is_err() {
+                        clear_pending_exception(&mut cb_env);
+                    }
+                }),
+            ),
+            None => handles::start::<fn(Update)>(id, None),
         };
-
-        let session = match listener_ref {
-            Some(global_listener) => Session::with_callback(rec, move |u: Update| {
-                let Ok(mut cb_env) = jvm.attach_current_thread() else {
-                    return;
-                };
-                let Ok(j_fixed) = cb_env.new_string(&u.fixed) else {
-                    return;
-                };
-                let Ok(j_open) = cb_env.new_string(&u.open) else {
-                    return;
-                };
-                let silence_ms = i32::try_from(u.silence_ms).unwrap_or(i32::MAX);
-                let _ = cb_env.call_method(
-                    global_listener.as_obj(),
-                    "onUpdate",
-                    "(Ljava/lang/String;Ljava/lang/String;FZI)V",
-                    &[
-                        JValue::Object(&j_fixed),
-                        JValue::Object(&j_open),
-                        JValue::Float(u.level),
-                        JValue::Bool(u8::from(u.heard)),
-                        JValue::Int(silence_ms),
-                    ],
-                );
-                if cb_env.exception_check().unwrap_or(false) {
-                    let _ = cb_env.exception_clear();
-                }
-            }),
-            None => Session::new(rec),
-        };
-        *state = HandleState::Streaming(session);
+        if let Err(e) = res {
+            throw_runtime(env, &e.to_string());
+        }
     });
 }
 
@@ -272,7 +272,8 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_push(
     length: jint,
 ) {
     guard_jni(&mut env, (), |env| {
-        if handle == 0 || samples.is_null() || length <= 0 {
+        let id = jlong_to_id(handle);
+        if id == 0 || samples.is_null() || length <= 0 {
             return;
         }
         let array_len = match env.get_array_length(&samples) {
@@ -285,13 +286,10 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_push(
         }
         let mut buf = vec![0i16; copy_len];
         if env.get_short_array_region(&samples, 0, &mut buf).is_err() {
+            clear_pending_exception(env);
             return;
         }
-        let native = unsafe { &*(handle as *const NativeHandle) };
-        let state = native.state.lock().unwrap();
-        if let HandleState::Streaming(ref session) = *state {
-            session.push(&buf);
-        }
+        handles::push(id, &buf);
     });
 }
 
@@ -302,29 +300,12 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_finish(
     handle: jlong,
 ) -> jstring {
     guard_jni(&mut env, std::ptr::null_mut(), |env| {
-        if handle == 0 {
+        let id = jlong_to_id(handle);
+        if id == 0 {
             throw_illegal_arg(env, "null speech recognizer handle");
             return std::ptr::null_mut();
         }
-        let native = unsafe { &*(handle as *const NativeHandle) };
-        let mut session = {
-            let mut state = native.state.lock().unwrap();
-            match std::mem::replace(&mut *state, HandleState::Closed) {
-                HandleState::Streaming(s) => s,
-                other => {
-                    *state = other;
-                    throw_runtime(env, "no active streaming session");
-                    return std::ptr::null_mut();
-                }
-            }
-        };
-        let result = session.finish();
-        let rec = session.into_recognizer();
-        {
-            let mut state = native.state.lock().unwrap();
-            *state = HandleState::Idle(rec);
-        }
-        match result {
+        match handles::finish(id) {
             Ok(text) => to_jstring(env, &text),
             Err(e) => {
                 throw_runtime(env, &e.to_string());
@@ -341,29 +322,9 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_cancel(
     handle: jlong,
 ) {
     guard_jni(&mut env, (), |_env| {
-        if handle == 0 {
-            return;
-        }
-        let native = unsafe { &*(handle as *const NativeHandle) };
-        native.cancel_flag.store(true, Ordering::Relaxed);
-        let session_opt = {
-            let mut state = native.state.lock().unwrap();
-            if let HandleState::Streaming(ref session) = *state {
-                session.cancel();
-                if let HandleState::Streaming(s) = std::mem::replace(&mut *state, HandleState::Closed)
-                {
-                    Some(s)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(session) = session_opt {
-            let rec = session.into_recognizer();
-            let mut state = native.state.lock().unwrap();
-            *state = HandleState::Idle(rec);
+        let id = jlong_to_id(handle);
+        if id != 0 {
+            handles::cancel(id);
         }
     });
 }
@@ -375,28 +336,23 @@ pub extern "system" fn Java_ink_rea_keytao_1app_speech_NativeSpeech_close(
     handle: jlong,
 ) {
     guard_jni(&mut env, (), |_env| {
-        if handle == 0 {
-            return;
+        let id = jlong_to_id(handle);
+        if id != 0 {
+            handles::close(id);
         }
-        let native = unsafe { Box::from_raw(handle as *mut NativeHandle) };
-        native.cancel_flag.store(true, Ordering::Relaxed);
-        let session_opt = {
-            let mut state = native.state.lock().unwrap();
-            if let HandleState::Streaming(ref session) = *state {
-                session.cancel();
-                if let HandleState::Streaming(s) = std::mem::replace(&mut *state, HandleState::Closed)
-                {
-                    Some(s)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(session) = session_opt {
-            drop(session.into_recognizer());
-        }
-        drop(native);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jlong_to_id_rejects_zero_and_negative() {
+        assert_eq!(jlong_to_id(0), 0);
+        assert_eq!(jlong_to_id(-1), 0);
+        assert_eq!(jlong_to_id(jlong::MIN), 0);
+        assert_eq!(jlong_to_id(1), 1);
+        assert_eq!(jlong_to_id(42), 42);
+    }
 }
