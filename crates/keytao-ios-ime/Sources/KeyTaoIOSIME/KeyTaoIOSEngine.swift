@@ -649,7 +649,8 @@ final class KeyTaoIOSEngine {
     func resolveTheme(systemColorScheme: KeyTaoEffectiveColorScheme?) -> (theme: KeyTaoImeTheme, cacheKey: String?) {
         let userTheme = KeyTaoIOSPaths.themeFile(userRoot: userRoot)
         let themeSignature = fileSignature(userTheme)
-        let signature = "\(themeSignature)|\(systemColorScheme?.rawValue ?? "auto")"
+        let fontsSignature = fontsDirectorySignature(userRoot: userRoot)
+        let signature = "\(themeSignature)|\(fontsSignature)|\(systemColorScheme?.rawValue ?? "auto")"
         if let lastTheme, lastThemeSignature == signature {
             return (lastTheme, signature)
         }
@@ -661,11 +662,14 @@ final class KeyTaoIOSEngine {
             if let lastTheme, lastThemeColorScheme == systemColorScheme {
                 return (lastTheme, lastThemeSignature)
             }
-            return (KeyTaoIOSThemeResolver.resolve(
+            let fallback = KeyTaoIOSThemeResolver.resolve(
                 userThemePath: path,
                 systemColorScheme: systemColorScheme
-            ), nil)
+            )
+            KeyTaoIOSImportedFontRegistry.shared.activate(file: fallback.font.effectiveFile)
+            return (fallback, nil)
         }
+        KeyTaoIOSImportedFontRegistry.shared.activate(file: theme.font.effectiveFile)
         lastTheme = theme
         lastThemeSignature = signature
         lastThemeColorScheme = systemColorScheme
@@ -707,6 +711,18 @@ final class KeyTaoIOSEngine {
             return "missing"
         }
         return "\(modified.timeIntervalSince1970):\(size.uint64Value)"
+    }
+
+    private func fontsDirectorySignature(userRoot: URL) -> String {
+        let dir = userRoot.appendingPathComponent("fonts", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
+            return "missing"
+        }
+        return entries
+            .filter { !$0.hasPrefix(".") }
+            .sorted()
+            .map { name in "\(name):\(fileSignature(dir.appendingPathComponent(name)))" }
+            .joined(separator: ";")
     }
 
     private func sessionConfigurationSignature() -> [String] {

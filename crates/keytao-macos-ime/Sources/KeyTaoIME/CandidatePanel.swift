@@ -609,17 +609,17 @@ private struct CandidatePanelFonts {
 
     init(_ style: ImeTheme.Font) {
         self.style = style
-        preedit = .keytaoThemeFont(family: style.effectiveFamily, size: style.preeditSize, weight: style.weight)
-        label = .keytaoThemeFont(family: style.effectiveFamily, size: style.labelSize, weight: style.weight)
-        text = .keytaoThemeFont(family: style.effectiveFamily, size: style.size, weight: style.weight)
-        comment = .keytaoThemeFont(family: style.effectiveFamily, size: style.commentSize, weight: style.weight)
+        preedit = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.preeditSize, weight: style.weight)
+        label = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.labelSize, weight: style.weight)
+        text = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size, weight: style.weight)
+        comment = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.commentSize, weight: style.weight)
         let lightWeight = Self.lighterWeight(than: style.weight)
         let boldWeight = Self.emphasizedWeight(for: style.weight)
-        correctionContext = .keytaoThemeFont(family: style.effectiveFamily, size: max(11, style.size - 2), weight: lightWeight)
-        correctionWrong = .keytaoThemeFont(family: style.effectiveFamily, size: max(11, style.size - 1.5), weight: lightWeight)
-        correctionFixed = .keytaoThemeFont(family: style.effectiveFamily, size: style.size, weight: boldWeight)
-        correctionArrow = .keytaoThemeFont(family: style.effectiveFamily, size: max(10, style.size - 3), weight: .regular)
-        navigation = .keytaoThemeFont(family: style.effectiveFamily, size: style.size * 1.3)
+        correctionContext = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(11, style.size - 2), weight: lightWeight)
+        correctionWrong = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(11, style.size - 1.5), weight: lightWeight)
+        correctionFixed = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size, weight: boldWeight)
+        correctionArrow = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(10, style.size - 3), weight: .regular)
+        navigation = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size * 1.3)
         let navigationLabel = NSTextField(labelWithString: "‹")
         navigationLabel.font = navigation
         navigationHeight = navigationLabel.intrinsicContentSize.height
@@ -627,7 +627,10 @@ private struct CandidatePanelFonts {
     }
 
     func matches(_ other: ImeTheme.Font) -> Bool {
-        style.effectiveFamily == other.effectiveFamily && style.weight == other.weight
+        style.effectiveFamily == other.effectiveFamily
+            && style.effectiveFile == other.effectiveFile
+            && style.effectiveIndex == other.effectiveIndex
+            && style.weight == other.weight
             && style.size == other.size && style.labelSize == other.labelSize
             && style.commentSize == other.commentSize && style.preeditSize == other.preeditSize
     }
