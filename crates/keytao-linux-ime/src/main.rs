@@ -28,6 +28,8 @@ mod panel_hit;
 mod panel_scale;
 #[cfg(target_os = "linux")]
 mod reload_bus;
+#[cfg(any(target_os = "linux", test))]
+mod session_watch;
 mod surrounding;
 #[cfg(target_os = "linux")]
 mod tray;

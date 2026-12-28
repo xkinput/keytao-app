@@ -161,6 +161,7 @@ struct App {
     panel_buffers: WaylandPanelBuffers,
     panel_redraw_pending: bool,
     panel_visible: bool,
+    panel_showing_voice: bool,
     /// Where the candidates on screen were drawn; empty unless candidates are.
     panel_hit_areas: PanelHitAreas,
     pointer: Option<WlPointer>,
@@ -176,6 +177,12 @@ struct App {
     voice: WlrootsVoiceState,
     voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
     voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
+}
+
+struct PopupBuffer<'a> {
+    buffer: &'a WlBuffer,
+    physical: (i32, i32),
+    logical: (i32, i32),
 }
 
 impl App {
@@ -212,6 +219,7 @@ impl App {
             panel_buffers: WaylandPanelBuffers::default(),
             panel_redraw_pending: false,
             panel_visible: false,
+            panel_showing_voice: false,
             panel_hit_areas: PanelHitAreas::default(),
             pointer: None,
             pointer_pos: None,
@@ -276,7 +284,6 @@ impl App {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
-            self.panel_visible = true;
             let theme = self.theme_resolver.current();
             self.redraw_panel_with_theme(&theme, qh);
         } else if had_bar {
@@ -348,6 +355,8 @@ impl App {
         self.voice = voice_state;
         if let Some((has_bar, had_bar)) = bar_sync {
             self.sync_voice_bar_ui(has_bar, had_bar, qh);
+        } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
+            self.redraw_panel(qh);
         }
     }
 
@@ -407,6 +416,55 @@ impl App {
         tracing::debug!("virtual keyboard keymap installed ({} bytes)", keymap.len());
     }
 
+    /// Single place where the popup surface buffer is attached or detached,
+    /// `panel_visible` changes, and wlroots popup map/hide transitions are
+    /// recorded (for candidate panel, mode hint, deployment hint, and voice bar).
+    fn commit_panel_buffer(&mut self, next: Option<PopupBuffer<'_>>, showing_voice: bool) {
+        let now = Instant::now();
+        let Some(surface) = &self.panel_surface else {
+            if next.is_none() {
+                self.panel_visible = false;
+                if self.panel_showing_voice {
+                    self.panel_showing_voice = false;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_voice_background();
+                    }
+                }
+            }
+            return;
+        };
+        match next {
+            Some(buf) => {
+                surface.attach(Some(buf.buffer), 0, 0);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, 0, buf.physical.0, buf.physical.1);
+                } else {
+                    surface.damage(0, 0, buf.logical.0, buf.logical.1);
+                }
+                surface.commit();
+                if !self.panel_visible {
+                    self.panel_visible = true;
+                    self.voice.note_popup_mapped(now);
+                }
+                self.panel_showing_voice = showing_voice;
+            }
+            None => {
+                surface.attach(None, 0, 0);
+                surface.commit();
+                if self.panel_visible {
+                    self.panel_visible = false;
+                    self.voice.note_popup_hidden(now);
+                }
+                if self.panel_showing_voice {
+                    self.panel_showing_voice = false;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_voice_background();
+                    }
+                }
+            }
+        }
+    }
+
     fn create_panel_popup(&mut self, qh: &QueueHandle<Self>) {
         let (Some(compositor), Some(im), Some(shm)) =
             (&self.compositor, &self.input_method, &self.shm)
@@ -416,7 +474,7 @@ impl App {
         // 1x1 transparent dummy buffer to make surface valid for KWin
         // KWin drops surfaces without buffers, so it won't send TextInputRectangle.
         let buffer = match self.panel_buffers.write(0, shm, qh, (1, 1), 1, &[0; 4]) {
-            Ok(buffer) => buffer,
+            Ok(buffer) => buffer.clone(),
             Err(e) => {
                 tracing::warn!("failed to create dummy SHM buffer: {e}");
                 return;
@@ -425,34 +483,23 @@ impl App {
         let surface = compositor.create_surface(qh, ());
         self.panel_scale.attach_surface(&surface, qh);
         let popup = im.get_input_popup_surface(&surface, qh, ());
-        surface.attach(Some(buffer), 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, 1, 1);
-        } else {
-            surface.damage(0, 0, 1, 1);
-        }
-        surface.commit();
 
         self.panel_surface = Some(surface);
         self.panel_popup = Some(popup);
-        self.voice.note_popup_mapped(Instant::now());
+        self.commit_panel_buffer(
+            Some(PopupBuffer {
+                buffer: &buffer,
+                physical: (1, 1),
+                logical: (1, 1),
+            }),
+            false,
+        );
     }
 
     fn hide_panel_popup(&mut self) {
-        let was_visible = self.panel_visible;
         self.word_menu = None;
-        if let Some(surface) = &self.panel_surface {
-            surface.attach(None, 0, 0);
-            surface.commit();
-        }
-        if was_visible {
-            self.voice.note_popup_hidden(Instant::now());
-        }
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.release_background();
-        }
+        self.commit_panel_buffer(None, false);
         self.panel_redraw_pending = false;
-        self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
         self.voice_buttons.clear();
         self.voice_pressed = None;
@@ -467,15 +514,14 @@ impl App {
     }
 
     fn redraw_panel_with_theme(&mut self, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
-        let (Some(renderer), Some(shm), Some(surface)) = (
-            self.renderer.as_mut(),
-            self.shm.as_ref(),
-            self.panel_surface.as_ref(),
-        ) else {
+        let Some(surface) = self.panel_surface.clone() else {
             return;
         };
+        if self.renderer.is_none() || self.shm.is_none() {
+            return;
+        }
 
-        self.panel_scale.attach_surface(surface, qh);
+        self.panel_scale.attach_surface(&surface, qh);
         let show_hint = deadline_active(self.mode_hint_until);
         let menu = self.word_menu.as_ref().map(|menu| menu.display());
         let state = menu.as_ref().or_else(|| {
@@ -493,27 +539,30 @@ impl App {
         });
         if state.is_none() && !show_hint && deployment_hint.is_none() {
             if let Some(frame) = self.voice.voice_bar.clone() {
-                let was_visible = self.panel_visible;
                 let Some(slot) = self.panel_buffers.available_slot() else {
                     self.panel_redraw_pending = true;
                     return;
                 };
                 self.panel_redraw_pending = false;
-                let scale = self.panel_scale.scale(surface);
-                let rendered = renderer.render_wayland_voice_bar(&frame, scale, theme);
+                let scale = self.panel_scale.scale(&surface);
+                let rendered = self
+                    .renderer
+                    .as_mut()
+                    .unwrap()
+                    .render_wayland_voice_bar(&frame, scale, theme);
                 if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
                     self.hide_panel_popup();
                     return;
                 }
                 let buffer = match self.panel_buffers.write(
                     slot,
-                    shm,
+                    self.shm.as_ref().unwrap(),
                     qh,
                     (rendered.width, rendered.height),
                     rendered.raster_width,
                     &rendered.pixels,
                 ) {
-                    Ok(buffer) => buffer,
+                    Ok(buffer) => buffer.clone(),
                     Err(e) => {
                         tracing::warn!("failed to write voice bar SHM buffer: {e}");
                         return;
@@ -534,28 +583,20 @@ impl App {
                     region.destroy();
                 }
                 self.panel_scale.configure_surface(
-                    surface,
+                    &surface,
                     rendered.logical_width,
                     rendered.logical_height,
                 );
-                surface.attach(Some(buffer), 0, 0);
-                if surface.version() >= 4 {
-                    surface.damage_buffer(0, 0, rendered.width as i32, rendered.height as i32);
-                } else {
-                    surface.damage(
-                        0,
-                        0,
-                        rendered.logical_width as i32,
-                        rendered.logical_height as i32,
-                    );
-                }
-                surface.commit();
                 self.panel_hit_areas = PanelHitAreas::default();
                 self.voice_buttons = rendered.buttons;
-                self.panel_visible = true;
-                if !was_visible {
-                    self.voice.note_popup_mapped(Instant::now());
-                }
+                self.commit_panel_buffer(
+                    Some(PopupBuffer {
+                        buffer: &buffer,
+                        physical: (rendered.width as i32, rendered.height as i32),
+                        logical: (rendered.logical_width as i32, rendered.logical_height as i32),
+                    }),
+                    true,
+                );
                 return;
             }
             self.hide_panel_popup();
@@ -569,7 +610,7 @@ impl App {
             return;
         };
         self.panel_redraw_pending = false;
-        let scale = self.panel_scale.scale(surface);
+        let scale = self.panel_scale.scale(&surface);
         let now = Instant::now();
         let include_preedit = !theme.ui.effective_embedded_composition();
         let entrance = if text_hint.is_none() {
@@ -594,7 +635,7 @@ impl App {
             logical_height,
             hit_areas,
             box_rects,
-        } = renderer.render_wayland_with_entrance(
+        } = self.renderer.as_mut().unwrap().render_wayland_with_entrance(
             state,
             self.ascii_mode,
             scale,
@@ -608,11 +649,15 @@ impl App {
             self.hide_panel_popup();
             return;
         }
-        let buffer = match self
-            .panel_buffers
-            .write(slot, shm, qh, (w, h), raster_width, &pixels)
-        {
-            Ok(buffer) => buffer,
+        let buffer = match self.panel_buffers.write(
+            slot,
+            self.shm.as_ref().unwrap(),
+            qh,
+            (w, h),
+            raster_width,
+            &pixels,
+        ) {
+            Ok(buffer) => buffer.clone(),
             Err(e) => {
                 tracing::warn!("failed to write panel SHM buffer: {e}");
                 return;
@@ -634,16 +679,16 @@ impl App {
         }
 
         self.panel_scale
-            .configure_surface(surface, logical_width, logical_height);
-        surface.attach(Some(buffer), 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, w as i32, h as i32);
-        } else {
-            surface.damage(0, 0, logical_width as i32, logical_height as i32);
-        }
-        surface.commit();
-
+            .configure_surface(&surface, logical_width, logical_height);
         self.panel_hit_areas = hit_areas;
+        self.commit_panel_buffer(
+            Some(PopupBuffer {
+                buffer: &buffer,
+                physical: (w as i32, h as i32),
+                logical: (logical_width as i32, logical_height as i32),
+            }),
+            false,
+        );
     }
 
     fn prune_session_corrections(&self) -> bool {
@@ -677,13 +722,8 @@ impl App {
             || self.deployment_text.is_some()
             || self.voice.voice_bar.is_some()
         {
-            let was_visible = self.panel_visible;
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
-            }
-            self.panel_visible = true;
-            if !was_visible {
-                self.voice.note_popup_mapped(Instant::now());
             }
             self.redraw_panel_with_theme(theme, qh);
         } else {
@@ -716,9 +756,7 @@ impl App {
     /// state goes through here so none of them can forget the preedit.
     fn apply_state_to_input_method(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
         let serial = self.voice.serial;
-        if self.apply_state_to_input_method_with_serial(state, theme, serial) {
-            self.voice.note_im_commit();
-        }
+        let _ = self.apply_state_to_input_method_with_serial(state, theme, serial);
     }
 
     fn apply_state_to_input_method_with_serial(
@@ -781,7 +819,6 @@ impl App {
         let Some(im) = &self.input_method else { return };
         im.set_preedit_string(String::new(), 0, 0);
         im.commit(self.voice.serial);
-        self.voice.note_im_commit();
     }
 
     /// Apply a `content_type` that `done` made current.
@@ -1214,6 +1251,11 @@ impl App {
             self.voice = voice_state;
             if let Some((has_bar, had_bar)) = bar_sync {
                 self.sync_voice_bar_ui(has_bar, had_bar, qh);
+            } else if self.panel_visible
+                && self.ime_state.is_none()
+                && self.voice.voice_bar.is_none()
+            {
+                self.redraw_panel(qh);
             }
             if handled {
                 return;
@@ -1440,7 +1482,6 @@ impl App {
                 if let Some((before, after)) = self.surrounding_text.take_delete(sym == 0xff08) {
                     im.delete_surrounding_text(before, after);
                     im.commit(serial);
-                    self.voice.note_im_commit();
                 }
                 // Keep the repeat timer alive while awaiting a fresh snapshot.
                 return true;
@@ -1464,9 +1505,6 @@ impl App {
                 }
             }
         };
-        if committed {
-            self.voice.note_im_commit();
-        }
         committed
     }
 }
@@ -1797,10 +1835,12 @@ impl Dispatch<ZwpInputPopupSurfaceV2, ()> for App {
                 .as_ref()
                 .map_or(false, |s| !s.candidates.is_empty());
             let show_mode_hint = deadline_active(state.mode_hint_until);
-            if state.panel_surface.is_some() && (has_content || show_mode_hint) {
+            let show_voice_bar = state.voice.voice_bar.is_some();
+            if state.panel_surface.is_some() && (has_content || show_mode_hint || show_voice_bar) {
                 tracing::debug!("rerender_panel_after_rectangle");
                 state.pointer_pos = None;
                 state.panel_pointer.clear();
+                state.voice_pressed = None;
                 state.redraw_panel(qh);
             }
         }
@@ -2872,6 +2912,98 @@ xkb_keymap {
             reqs.iter().any(|&(id, op)| id == im_id && op == 2)
                 && reqs.iter().any(|&(id, op)| id == im_id && op == 0),
             "matching real echo must delete and commit replacement, got reqs={reqs:?}"
+        );
+    }
+
+    #[test]
+    fn remapped_voice_bar_records_popup_transition_and_moves_on_text_input_rectangle() {
+        use wayland_client::Proxy;
+        struct LocalReg;
+        wayland_client::delegate_noop!(LocalReg: ignore super::wl_registry::WlRegistry);
+        let mut comp = V2Compositor::new(Vec::new());
+        let reg_q = comp.conn.new_event_queue::<LocalReg>();
+        let registry = comp.conn.display().get_registry(&reg_q.handle(), ());
+        let qh = comp.queue.handle();
+        comp.app.compositor = Some(registry.bind::<super::WlCompositor, _, _>(2, 4, &qh, ()));
+        comp.app.shm = Some(registry.bind::<super::WlShm, _, _>(3, 1, &qh, ()));
+        let source = super::load_font().expect("system font required for Linux Wayland popup test");
+        comp.app.renderer = super::PanelRenderer::new(source);
+        assert!(comp.app.renderer.is_some());
+
+        // Client activates WITHOUT surrounding text (like Foot/Alacritty/Electron).
+        comp.send_activate_done();
+        let epoch_before = comp.app.voice.field_epoch;
+
+        // 1. Create and hide an old popup (e.g. from an earlier Chinese composition).
+        comp.app.create_panel_popup(&qh);
+        assert!(comp.app.panel_visible);
+        comp.app.hide_panel_popup();
+        assert!(!comp.app.panel_visible);
+        assert!(comp.app.panel_surface.is_some());
+
+        // 2. Simulate 5 s passing since the old popup hid so its transition expired.
+        comp.app
+            .voice
+            .note_popup_hidden(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        assert!(
+            comp.app
+                .voice
+                .last_popup_transition()
+                .unwrap()
+                .elapsed()
+                >= std::time::Duration::from_secs(4)
+        );
+
+        // 3. Start dictation and map voice bar through real sync_voice_bar_ui ->
+        //    redraw_panel_with_theme -> commit_panel_buffer.
+        comp.app.voice.voice_bar = Some(crate::voice::VoiceBarFrame {
+            dictation: 1,
+            phase: keytao_theme::voice_bar::VoiceBarPhase::Listening,
+            text: "测试".into(),
+            level: 0.4,
+            anim_time: std::time::Duration::from_millis(16),
+            opacity: 1.0,
+            offset_y: 0.0,
+            reduce_motion: true,
+        });
+        comp.app.sync_voice_bar_ui(true, false, &qh);
+        assert!(comp.app.panel_visible);
+        assert!(
+            comp.app
+                .voice
+                .last_popup_transition()
+                .unwrap()
+                .elapsed()
+                < std::time::Duration::from_millis(200),
+            "remapping an existing popup surface must refresh last_popup_transition"
+        );
+
+        // 4. Compositor sends deactivate+done then activate+done with NO surrounding text.
+        //    Because commit_panel_buffer refreshed last_popup_transition, dictation MUST go on!
+        let im_id = comp.im.id().protocol_id();
+        comp.event(im_id, 1, &[]); // deactivate
+        comp.event(im_id, 5, &[]); // done
+        comp.dispatch();
+        comp.send_activate_done();
+        assert_eq!(
+            comp.app.voice.field_epoch, epoch_before,
+            "own voice bar remap must not cancel dictation on deactivate/activate without surrounding text"
+        );
+        assert!(comp.app.voice.voice_bar.is_some());
+
+        // 5. TextInputRectangle while voice bar is visible re-commits the popup surface
+        //    so the compositor repositions the bar.
+        let surface_id = comp.app.panel_surface.as_ref().unwrap().id().protocol_id();
+        let popup_id = comp.app.panel_popup.as_ref().unwrap().id().protocol_id();
+        comp.app.panel_buffers.release_all();
+        comp.requests();
+        comp.event(popup_id, 0, &[120, 240, 2, 20]); // TextInputRectangle
+        comp.dispatch();
+        let reqs = comp.requests();
+        // wl_surface.commit is opcode 6.
+        assert!(
+            reqs.iter().any(|&(id, op)| id == surface_id && op == 6),
+            "TextInputRectangle must re-commit the popup surface when voice bar is shown, got {reqs:?}"
         );
     }
 }

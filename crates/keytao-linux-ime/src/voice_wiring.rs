@@ -132,14 +132,15 @@ impl VoiceMonitorCache {
         was_visible: bool,
         fetch: impl FnOnce() -> CachedMonitorRect,
     ) -> CachedMonitorRect {
-        if !was_visible || self.monitor.is_none() || self.anchor != Some(anchor) {
-            let rect = fetch();
-            self.anchor = Some(anchor);
-            self.monitor = Some(rect);
-            rect
-        } else {
-            self.monitor.unwrap()
+        if was_visible && self.anchor == Some(anchor) {
+            if let Some(rect) = self.monitor {
+                return rect;
+            }
         }
+        let rect = fetch();
+        self.anchor = Some(anchor);
+        self.monitor = Some(rect);
+        rect
     }
 
     pub fn invalidate(&mut self) {
@@ -210,8 +211,7 @@ pub trait WlrootsVoiceHost {
 }
 
 /// Embedded directly in `wayland_backend::App`. Tracks the double-buffered
-/// field identity, 180 ms deactivate debounce, 300 ms popup-transition grace,
-/// and per-`done` serial commit gating.
+/// field identity, 180 ms deactivate debounce, and 300 ms popup-transition grace.
 pub struct WlrootsVoiceState {
     pub field_epoch: u64,
     pub serial: u32,
@@ -226,7 +226,6 @@ pub struct WlrootsVoiceState {
     pending_surrounding: Option<(String, u32, u32)>,
     deactivated_snapshot: Option<WlrootsFieldSnapshot>,
     last_popup_transition: Option<Instant>,
-    last_committed_serial: Option<u32>,
     pub voice_bar: Option<VoiceBarFrame>,
     pub voice_poll_ms: i32,
 }
@@ -253,7 +252,6 @@ impl WlrootsVoiceState {
             pending_surrounding: None,
             deactivated_snapshot: None,
             last_popup_transition: None,
-            last_committed_serial: None,
             voice_bar: None,
             voice_poll_ms: -1,
         }
@@ -276,10 +274,9 @@ impl WlrootsVoiceState {
         self.last_popup_transition = Some(now);
     }
 
-    /// Record that `im.commit(self.serial)` has already been sent for the
-    /// current `done` serial.
-    pub fn note_im_commit(&mut self) {
-        self.last_committed_serial = Some(self.serial);
+    #[cfg(all(target_os = "linux", test))]
+    pub fn last_popup_transition(&self) -> Option<Instant> {
+        self.last_popup_transition
     }
 
     pub fn on_activate(&mut self) {
@@ -326,7 +323,6 @@ impl WlrootsVoiceState {
 
     pub fn on_done(&mut self, now: Instant, voice: &dyn VoiceController) -> WlrootsDoneEffect {
         self.serial = self.serial.wrapping_add(1);
-        self.last_committed_serial = None;
 
         let new_surrounding = if std::mem::take(&mut self.pending_surrounding_update) {
             self.pending_surrounding.take()
@@ -419,12 +415,11 @@ impl WlrootsVoiceState {
         true
     }
 
-    pub fn can_commit_for_serial(&self, has_im: bool) -> bool {
+    pub fn can_commit(&self, has_im: bool) -> bool {
         has_im
             && self.active
             && self.deactivate_deadline.is_none()
             && self.pending_active != Some(false)
-            && self.last_committed_serial != Some(self.serial)
     }
 
     pub fn apply_tick<H: WlrootsVoiceHost>(
@@ -436,13 +431,12 @@ impl WlrootsVoiceState {
         self.voice_poll_ms = tick.poll_timeout_ms();
         match tick.commit {
             Some(VoiceCommitAction::CommitComposition { .. }) => {
-                if self.can_commit_for_serial(host.has_input_method())
+                if self.can_commit(host.has_input_method())
                     && host.policy_composing()
                     && host.engine_enabled()
                     && host.has_open_composition()
-                    && host.commit_composition_alone(self.serial)
                 {
-                    self.note_im_commit();
+                    let _ = host.commit_composition_alone(self.serial);
                 }
             }
             Some(VoiceCommitAction::WriteText { id, text }) => {
@@ -467,19 +461,12 @@ impl WlrootsVoiceState {
                     && self.deactivate_deadline.is_none()
                     && self.pending_active != Some(false)
                 {
-                    if self.last_committed_serial == Some(self.serial) {
-                        // Wait for the next `done` serial so we never issue two
-                        // `im.commit(serial)` calls for one `done`.
-                        voice.report_commit_result(self.field_id(), id, false);
-                    } else if host.has_input_method() {
-                        let ok = host.commit_voice_text(&text, self.serial);
-                        if ok {
-                            self.note_im_commit();
-                        }
-                        voice.report_commit_result(self.field_id(), id, ok);
+                    let ok = if host.has_input_method() {
+                        host.commit_voice_text(&text, self.serial)
                     } else {
-                        voice.report_commit_result(self.field_id(), id, false);
-                    }
+                        false
+                    };
+                    voice.report_commit_result(self.field_id(), id, ok);
                 }
             }
             None => {}
@@ -515,11 +502,8 @@ impl WlrootsVoiceState {
             ToggleOutcome::Handled(tick) => {
                 // Finding 9: record swallowed key ONLY when voice took the press.
                 host.record_swallowed(physical_key);
-                if commit_open_composition
-                    && self.can_commit_for_serial(host.has_input_method())
-                    && host.commit_toggle_composition(self.serial)
-                {
-                    self.note_im_commit();
+                if commit_open_composition && self.can_commit(host.has_input_method()) {
+                    let _ = host.commit_toggle_composition(self.serial);
                 }
                 self.apply_tick(tick, voice, host);
                 true
@@ -696,6 +680,76 @@ pub trait X11VoiceHost {
     fn hide_voice_bar(&mut self);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X11SetIcValuesAction {
+    /// Not the active voice IC.
+    None,
+    /// Same IC and same focus window: caret moved, reposition the bar.
+    Reposition,
+    /// Same IC switched its focus/client window: dictation was ended.
+    EndedField,
+}
+
+/// Tracks X11 windows temporarily subscribed to `StructureNotify` while a voice
+/// dictation runs, preserving and restoring each window's prior `your_event_mask`
+/// when dictation ends (Findings 3 & 7).
+#[derive(Default, Debug)]
+pub struct X11WindowWatchState {
+    watched: Vec<(u32, u32)>,
+}
+
+impl X11WindowWatchState {
+    pub fn watch_windows<FGet, FSet>(
+        &mut self,
+        targets: &[u32],
+        structure_notify_mask: u32,
+        mut get_mask: FGet,
+        mut set_mask: FSet,
+    ) where
+        FGet: FnMut(u32) -> Option<u32>,
+        FSet: FnMut(u32, u32),
+    {
+        let mut retained = Vec::with_capacity(self.watched.len());
+        for (win, prev_mask) in self.watched.drain(..) {
+            if targets.contains(&win) {
+                retained.push((win, prev_mask));
+            } else {
+                set_mask(win, prev_mask);
+            }
+        }
+        self.watched = retained;
+
+        for &win in targets {
+            if win == 0 || self.watched.iter().any(|(w, _)| *w == win) {
+                continue;
+            }
+            let Some(prev_mask) = get_mask(win) else {
+                continue;
+            };
+            if prev_mask & structure_notify_mask == 0 {
+                set_mask(win, prev_mask | structure_notify_mask);
+                self.watched.push((win, prev_mask));
+            }
+        }
+    }
+
+    pub fn restore_all<FSet>(&mut self, skip_destroyed: Option<u32>, mut set_mask: FSet)
+    where
+        FSet: FnMut(u32, u32),
+    {
+        for (win, prev_mask) in self.watched.drain(..) {
+            if skip_destroyed != Some(win) {
+                set_mask(win, prev_mask);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn watched(&self) -> &[(u32, u32)] {
+        &self.watched
+    }
+}
+
 #[derive(Default)]
 pub struct X11VoiceState {
     pub owner_field: Option<FieldId>,
@@ -705,7 +759,7 @@ pub struct X11VoiceState {
 
 impl X11VoiceState {
     /// Single "this field has ended" entry point for X11/XIM (`DestroyIC`,
-    /// `ResetIC`, `UnsetFocus`, `DestroyNotify` on client window).
+    /// `ResetIC`, `UnsetFocus`, `SetICValues` focus-window change, `DestroyNotify`).
     pub fn end_field(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
         let cancelled = voice.end_field(field);
         if cancelled || self.owner_field == Some(field) {
@@ -718,9 +772,9 @@ impl X11VoiceState {
         }
     }
 
-    /// Cancel dictation when a client X11 window is destroyed abruptly
-    /// (`kill -9` without `XIM_DESTROY_IC`).
-    pub fn on_client_window_destroyed(
+    /// Cancel dictation when either the focused target window or the XIM client
+    /// window is destroyed abruptly (without `XIM_DESTROY_IC`).
+    pub fn on_window_destroyed(
         &mut self,
         window: u32,
         voice: &dyn VoiceController,
@@ -728,10 +782,54 @@ impl X11VoiceState {
         let Some(field) = self.owner_field else {
             return false;
         };
-        if matches!(field, FieldId::X11 { client_win, .. } if client_win == window) {
+        if matches!(
+            field,
+            FieldId::X11 {
+                client_win,
+                focus_win,
+                ..
+            } if client_win == window || focus_win == window
+        ) {
             self.end_field(field, voice)
         } else {
             false
+        }
+    }
+
+    /// Handle `XIM_SET_IC_VALUES` for an IC. A change of `focus_win`
+    /// (`app_focus_win`, else `app_win`, else `client_win`) on the active IC
+    /// ends dictation immediately; keeping the same focus window repositions
+    /// the voice bar.
+    pub fn on_set_ic_values(
+        &mut self,
+        client_win: u32,
+        focus_win: u32,
+        im_id: u16,
+        ic_id: u16,
+        voice: &dyn VoiceController,
+    ) -> X11SetIcValuesAction {
+        let Some(owner) = self.owner_field else {
+            return X11SetIcValuesAction::None;
+        };
+        match owner {
+            FieldId::X11 {
+                client_win: owner_client,
+                focus_win: owner_focus,
+                im_id: owner_im,
+                ic_id: owner_ic,
+                ..
+            } if owner_client == client_win
+                && owner_im == im_id
+                && owner_ic == ic_id =>
+            {
+                if owner_focus != focus_win {
+                    self.end_field(owner, voice);
+                    X11SetIcValuesAction::EndedField
+                } else {
+                    X11SetIcValuesAction::Reposition
+                }
+            }
+            _ => X11SetIcValuesAction::None,
         }
     }
 
@@ -1242,16 +1340,17 @@ mod tests {
     }
 
     #[test]
-    fn finding3_wlroots_blocks_write_during_deactivate_and_uses_distinct_serials_for_two_steps() {
+    fn wlroots_blocks_write_during_deactivate_and_allows_repeated_commits_without_done() {
         let voice = FakeVoice::available();
         let mut wl = WlrootsVoiceState::new();
         let mut host = FakeWlrootsHost::default();
         let t0 = Instant::now();
 
+        // Client activates once and NEVER sends `done` after commits (e.g. Foot / Alacritty / Electron).
         wl.on_activate();
-        wl.on_surrounding_text("hi".into(), 2, 2);
+        wl.on_content_type(0, 0);
         wl.on_done(t0, &voice);
-        let s1 = wl.serial;
+        let serial = wl.serial;
 
         // Deactivate armed: WriteText must NOT commit or report accepted=true!
         wl.on_deactivate();
@@ -1270,61 +1369,29 @@ mod tests {
             &mut host,
         );
         assert!(host.commits.is_empty(), "must not commit after deactivate");
-        assert!(voice.commit_results().is_empty(), "must not mark lost text as written");
+        assert!(
+            voice.commit_results().is_empty(),
+            "must not mark lost text as written"
+        );
 
-        // Harmless activate continues; now test 10 s two-step commit serial separation!
+        // Harmless activate continues (popup mapped right before deactivate).
+        wl.note_popup_mapped(t0 + Duration::from_millis(20));
         wl.on_activate();
-        wl.on_surrounding_text("hi".into(), 2, 2);
+        wl.on_content_type(0, 0);
         wl.on_done(t0 + Duration::from_millis(50), &voice);
-        let s_comp = wl.serial;
-        assert!(s_comp > s1);
+        let s_stable = wl.serial;
+        assert!(s_stable > serial);
 
-        host.composition_open = true;
-        // Step 1a: CommitComposition alone on serial `s_comp`.
-        wl.apply_tick(
-            VoiceTick {
-                bar: None,
-                auxiliary_text: None,
-                commit: Some(VoiceCommitAction::CommitComposition { id: 2 }),
-                next_poll: Some(Duration::from_millis(80)),
-            },
-            &voice,
-            &mut host,
-        );
-        assert_eq!(host.commits, vec![("COMP".into(), s_comp)]);
-        assert!(!host.composition_open);
-
-        // Step 1b BEFORE compositor sends `done` (same serial `s_comp`): MUST NOT commit yet!
+        // 1) Plain dictation after typing: multiple commits on the SAME serial succeed
+        // without waiting for `done`.
+        host.commits.push(("TYPED".into(), s_stable));
         wl.apply_tick(
             VoiceTick {
                 bar: None,
                 auxiliary_text: None,
                 commit: Some(VoiceCommitAction::WriteText {
                     id: 2,
-                    text: "语音内容".into(),
-                }),
-                next_poll: Some(Duration::from_millis(80)),
-            },
-            &voice,
-            &mut host,
-        );
-        assert_eq!(
-            host.commits.len(),
-            1,
-            "must never emit two im.commit(serial) for the same done serial"
-        );
-
-        // Compositor sends `done` -> serial advances to `s_voice` -> WriteText succeeds!
-        wl.on_done(t0 + Duration::from_millis(70), &voice);
-        let s_voice = wl.serial;
-        assert_ne!(s_voice, s_comp);
-        wl.apply_tick(
-            VoiceTick {
-                bar: None,
-                auxiliary_text: None,
-                commit: Some(VoiceCommitAction::WriteText {
-                    id: 2,
-                    text: "语音内容".into(),
+                    text: "普通听写".into(),
                 }),
                 next_poll: None,
             },
@@ -1333,12 +1400,90 @@ mod tests {
         );
         assert_eq!(
             host.commits,
-            vec![("COMP".into(), s_comp), ("语音内容".into(), s_voice)]
+            vec![("TYPED".into(), s_stable), ("普通听写".into(), s_stable)]
         );
         assert_eq!(
             voice.commit_results().last(),
             Some(&(wl.field_id(), 2, true))
         );
+
+        // 2) 10 s forced composition rule: TWO separate commits on the SAME serial
+        // (step 1a commits composition alone, step 1b writes voice text, no `done` in between).
+        host.commits.clear();
+        host.composition_open = true;
+        wl.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::CommitComposition { id: 3 }),
+                next_poll: Some(Duration::from_millis(80)),
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(host.commits, vec![("COMP".into(), s_stable)]);
+        assert!(!host.composition_open);
+
+        wl.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 3,
+                    text: "十秒后语音".into(),
+                }),
+                next_poll: None,
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(
+            host.commits,
+            vec![("COMP".into(), s_stable), ("十秒后语音".into(), s_stable)]
+        );
+        assert_eq!(
+            voice.commit_results().last(),
+            Some(&(wl.field_id(), 3, true))
+        );
+
+        // 3) Composition + shortcut (and waiting finished text from Rule 6) on a client
+        // that never echoes `done`: BOTH commits succeed immediately on the same serial!
+        host.commits.clear();
+        host.composition_open = true;
+        let key = LinuxPhysicalKey::new(27, b'r' as u32);
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: None,
+            commit: Some(VoiceCommitAction::WriteText {
+                id: 4,
+                text: "旧识别".into(),
+            }),
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(wl.handle_toggle(key, true, &voice, &mut host));
+        assert_eq!(
+            host.commits,
+            vec![("TOGGLE_COMP".into(), s_stable), ("旧识别".into(), s_stable)]
+        );
+        assert_eq!(
+            voice.commit_results().last(),
+            Some(&(wl.field_id(), 4, true))
+        );
+
+        // 4) Popup hidden -> 5 s later -> remapped -> deactivate/activate without surrounding
+        // text continues dictation.
+        let epoch_before = wl.field_epoch;
+        wl.note_popup_hidden(t0 + Duration::from_secs(1));
+        let t_remap = t0 + Duration::from_secs(6);
+        wl.note_popup_mapped(t_remap);
+        wl.on_deactivate();
+        wl.on_done(t_remap + Duration::from_millis(15), &voice);
+        wl.on_activate();
+        wl.on_content_type(0, 0);
+        let eff = wl.on_done(t_remap + Duration::from_millis(30), &voice);
+        assert!(eff.continued_field);
+        assert!(!eff.voice_ended);
+        assert_eq!(wl.field_epoch, epoch_before);
     }
 
     // ── Finding 5: KDE Reset cancels voice & fresh password check before write ─
@@ -1442,13 +1587,14 @@ mod tests {
     // ── Findings 6, 8, 9, 10: X11 client window kill, swallowed key, monitor cache
 
     #[test]
-    fn finding8_and_9_x11_client_destroy_cancels_and_ignored_toggle_never_swallows_key() {
+    fn finding8_and_9_x11_client_and_focus_window_destroy_set_ic_values_and_masks() {
         let voice = FakeVoice::available();
         let mut x11 = X11VoiceState::default();
         let swallowed = SwallowedAiKeys::default();
         let key = LinuxPhysicalKey::new(27, b'r' as u32);
         let field = FieldId::X11 {
             client_win: 0x1234,
+            focus_win: 0x5678,
             im_id: 1,
             ic_id: 1,
             seq: 1,
@@ -1473,12 +1619,63 @@ mod tests {
         assert_eq!(x11.owner_field, Some(field));
         assert!(swallowed.take_release(key, None));
 
-        // Finding 8: abrupt X11 client DestroyNotify cancels owner immediately.
-        assert!(!x11.on_client_window_destroyed(0x9999, &voice));
+        // Same IC, same focus_win -> Reposition (does not cancel).
+        assert_eq!(
+            x11.on_set_ic_values(0x1234, 0x5678, 1, 1, &voice),
+            X11SetIcValuesAction::Reposition
+        );
         assert_eq!(x11.owner_field, Some(field));
-        assert!(x11.on_client_window_destroyed(0x1234, &voice));
+
+        // Two-window program sharing an XIC switches focus_win via XIM_SET_IC_VALUES -> ends dictation!
+        assert_eq!(
+            x11.on_set_ic_values(0x1234, 0x5679, 1, 1, &voice),
+            X11SetIcValuesAction::EndedField
+        );
         assert_eq!(x11.owner_field, None);
         assert_eq!(voice.ended_fields(), vec![field]);
+
+        // Re-start dictation on (client_win=0x1234, focus_win=0x5678):
+        // DestroyNotify on focus_win (Window 1 closed while XIM connection lives) cancels immediately!
+        x11.owner_field = Some(field);
+        assert!(!x11.on_window_destroyed(0x9999, &voice));
+        assert_eq!(x11.owner_field, Some(field));
+        assert!(x11.on_window_destroyed(0x5678, &voice));
+        assert_eq!(x11.owner_field, None);
+
+        // DestroyNotify on client_win (full process kill -9) also cancels immediately!
+        x11.owner_field = Some(field);
+        assert!(x11.on_window_destroyed(0x1234, &voice));
+        assert_eq!(x11.owner_field, None);
+
+        // Finding 7: watch adds STRUCTURE_NOTIFY preserving prior mask and restores exact prior mask.
+        const STRUCTURE_NOTIFY: u32 = 0x20000;
+        const PROPERTY_CHANGE: u32 = 0x400000;
+        let masks = std::cell::RefCell::new(std::collections::HashMap::from([
+            (0x1234u32, PROPERTY_CHANGE),
+            (0x5678u32, 0u32),
+            (0x7777u32, STRUCTURE_NOTIFY | PROPERTY_CHANGE),
+        ]));
+        let mut watches = X11WindowWatchState::default();
+        watches.watch_windows(
+            &[0x1234, 0x5678, 0x5678, 0x7777],
+            STRUCTURE_NOTIFY,
+            |w| masks.borrow().get(&w).copied(),
+            |w, m| {
+                masks.borrow_mut().insert(w, m);
+            },
+        );
+        assert_eq!(masks.borrow()[&0x1234], PROPERTY_CHANGE | STRUCTURE_NOTIFY);
+        assert_eq!(masks.borrow()[&0x5678], STRUCTURE_NOTIFY);
+        assert_eq!(masks.borrow()[&0x7777], STRUCTURE_NOTIFY | PROPERTY_CHANGE);
+        assert_eq!(watches.watched(), &[(0x1234, PROPERTY_CHANGE), (0x5678, 0)]);
+
+        // Restore skipping destroyed 0x5678 restores 0x1234 and leaves 0x7777 untouched.
+        watches.restore_all(Some(0x5678), |w, m| {
+            masks.borrow_mut().insert(w, m);
+        });
+        assert_eq!(masks.borrow()[&0x1234], PROPERTY_CHANGE);
+        assert_eq!(masks.borrow()[&0x7777], STRUCTURE_NOTIFY | PROPERTY_CHANGE);
+        assert!(watches.watched().is_empty());
     }
 
     #[test]
@@ -1575,8 +1772,8 @@ mod tests {
         assert!(!wl.handle_toggle(key, true, &voice, &mut host));
         assert!(!swallowed_wl.take_release(key, None));
 
-        // Now normal field with open composition AND waiting finished text (Rule 6 + Finding 3):
-        // toggle commits composition on current serial, while WriteText waits for next `done`!
+        // Now normal field with open composition AND waiting finished text (Rule 6):
+        // toggle commits composition and WriteText both on the current serial without needing `done`.
         host.policy_composing = true;
         host.composition_open = true;
         let s_before = wl.serial;
@@ -1590,8 +1787,11 @@ mod tests {
             next_poll: Some(Duration::from_millis(80)),
         }));
         assert!(wl.handle_toggle(key, true, &voice, &mut host));
-        assert_eq!(host.commits, vec![("TOGGLE_COMP".into(), s_before)]);
-        assert_eq!(voice.commit_results(), vec![(wl.field_id(), 5, false)]);
+        assert_eq!(
+            host.commits,
+            vec![("TOGGLE_COMP".into(), s_before), ("旧识别".into(), s_before)]
+        );
+        assert_eq!(voice.commit_results(), vec![(wl.field_id(), 5, true)]);
 
         // Popup hidden grace: hiding popup within 300 ms also allows continuation without surrounding text.
         wl.note_popup_hidden(t0 + Duration::from_millis(20));
@@ -1665,12 +1865,14 @@ mod tests {
         };
         let f1 = FieldId::X11 {
             client_win: 10,
+            focus_win: 11,
             im_id: 1,
             ic_id: 1,
             seq: 1,
         };
         let f2 = FieldId::X11 {
             client_win: 20,
+            focus_win: 21,
             im_id: 1,
             ic_id: 2,
             seq: 2,

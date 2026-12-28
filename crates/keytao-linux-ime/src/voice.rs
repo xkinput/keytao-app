@@ -10,7 +10,7 @@
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -71,6 +71,7 @@ pub enum FieldId {
     WaylandKde(u64),
     X11 {
         client_win: u32,
+        focus_win: u32,
         im_id: u16,
         ic_id: u16,
         seq: u64,
@@ -467,10 +468,6 @@ struct VoiceInner {
     owner: Option<FieldId>,
     composition_open: bool,
     pending_texts: VecDeque<PendingText>,
-    /// Non-empty partial/converting text seen for the current dictation id so
-    /// an error after recognized text delivers that text instead of an error
-    /// bar (amendment rule 9).
-    recognized_text: Option<(u64, String)>,
     next_pending_id: u64,
     shown_since: Option<Instant>,
     fade: FadeState,
@@ -485,13 +482,30 @@ impl Default for VoiceInner {
             owner: None,
             composition_open: false,
             pending_texts: VecDeque::new(),
-            recognized_text: None,
             next_pending_id: 1,
             shown_since: None,
             fade: FadeState::Hidden,
             last_visible: None,
             reduce_motion: false,
         }
+    }
+}
+
+/// Daemon-wide listener for sleep, screen lock, and user-session switches.
+/// Started when a dictation runs and stopped as soon as it ends.
+pub trait SessionMonitor: Send + Sync {
+    fn start(&self);
+    fn stop(&self);
+}
+
+#[cfg(target_os = "linux")]
+impl SessionMonitor for crate::session_watch::DbusSessionMonitor {
+    fn start(&self) {
+        crate::session_watch::DbusSessionMonitor::start(self);
+    }
+
+    fn stop(&self) {
+        crate::session_watch::DbusSessionMonitor::stop(self);
     }
 }
 
@@ -502,10 +516,50 @@ pub struct DaemonVoice {
     helper_resolver: Box<dyn Fn() -> Option<HelperSpec> + Send + Sync>,
     model_resolver: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     reduce_motion_resolver: Box<dyn Fn() -> bool + Send + Sync>,
+    session_monitor: Option<Arc<dyn SessionMonitor>>,
 }
 
 #[cfg(target_os = "linux")]
 static GLOBAL_VOICE: std::sync::OnceLock<DaemonVoice> = std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "linux", test))]
+static TEST_RESOLVERS: Mutex<Option<(Option<HelperSpec>, Option<PathBuf>)>> = Mutex::new(None);
+
+#[cfg(all(target_os = "linux", test))]
+static TEST_VOICE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(all(target_os = "linux", test))]
+pub(crate) struct GlobalVoiceTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(target_os = "linux", test))]
+impl Drop for GlobalVoiceTestGuard {
+    fn drop(&mut self) {
+        global().shutdown();
+        *TEST_RESOLVERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// Install an isolated fake helper & model path for Linux backend integration
+/// tests exercising `voice::global()`. Serialized across tests and cleaned up
+/// automatically on drop.
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn install_test_global_voice(
+    helper: Option<HelperSpec>,
+    model: Option<PathBuf>,
+) -> GlobalVoiceTestGuard {
+    let lock = TEST_VOICE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    global().shutdown();
+    *TEST_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((helper, model));
+    GlobalVoiceTestGuard { _lock: lock }
+}
 
 #[cfg(target_os = "linux")]
 pub fn global() -> &'static DaemonVoice {
@@ -524,19 +578,55 @@ pub fn shutdown_global() {
 impl DaemonVoice {
     #[cfg(target_os = "linux")]
     pub fn new_default() -> Self {
-        Self::with_resolvers(
-            resolve_default_helper_spec,
+        let monitor = Arc::new(crate::session_watch::DbusSessionMonitor::new(|reason| {
+            tracing::info!(reason, "voice dictation cancelled by system event");
+            global().cancel_for_system_event();
+        }));
+        Self::with_resolvers_and_monitor(
             || {
+                #[cfg(test)]
+                if let Some((ref helper, _)) = *TEST_RESOLVERS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    return helper.clone();
+                }
+                resolve_default_helper_spec()
+            },
+            || {
+                #[cfg(test)]
+                if let Some((_, ref model)) = *TEST_RESOLVERS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    return model.clone();
+                }
                 keytao_core::speech_models::read_default_installed(
                     keytao_core::speech_models::SENSEVOICE_SMALL_ID,
                 )
                 .map(|installed| installed.model_path)
             },
             system_reduce_motion,
+            Some(monitor),
         )
     }
 
+    #[cfg(test)]
     pub fn with_resolvers<H, M, R>(helper_resolver: H, model_resolver: M, reduce_motion: R) -> Self
+    where
+        H: Fn() -> Option<HelperSpec> + Send + Sync + 'static,
+        M: Fn() -> Option<PathBuf> + Send + Sync + 'static,
+        R: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self::with_resolvers_and_monitor(helper_resolver, model_resolver, reduce_motion, None)
+    }
+
+    pub fn with_resolvers_and_monitor<H, M, R>(
+        helper_resolver: H,
+        model_resolver: M,
+        reduce_motion: R,
+        session_monitor: Option<Arc<dyn SessionMonitor>>,
+    ) -> Self
     where
         H: Fn() -> Option<HelperSpec> + Send + Sync + 'static,
         M: Fn() -> Option<PathBuf> + Send + Sync + 'static,
@@ -547,7 +637,26 @@ impl DaemonVoice {
             helper_resolver: Box::new(helper_resolver),
             model_resolver: Box::new(model_resolver),
             reduce_motion_resolver: Box::new(reduce_motion),
+            session_monitor,
         }
+    }
+
+    fn sync_session_monitor(&self, active: bool) {
+        if let Some(monitor) = &self.session_monitor {
+            if active {
+                monitor.start();
+            } else {
+                monitor.stop();
+            }
+        }
+    }
+
+    fn needs_session_monitor(inner: &mut VoiceInner) -> bool {
+        !inner.pending_texts.is_empty()
+            || inner
+                .dictation
+                .as_mut()
+                .is_some_and(|d| d.is_active() && !d.view().phase.is_error())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VoiceInner> {
@@ -622,42 +731,46 @@ impl DaemonVoice {
         is_voice_shortcut: bool,
         now: Instant,
     ) -> KeyIntercept {
-        let mut inner = self.lock();
-        if inner.owner.is_some_and(|o| o != field) {
-            Self::cancel_locked(&mut inner, true);
-            return KeyIntercept::PassThrough;
-        }
-        if inner.owner != Some(field) {
-            return KeyIntercept::PassThrough;
-        }
-        let phase = inner
-            .dictation
-            .as_mut()
-            .map_or(Phase::Hidden, |d| d.view().phase);
-        if keysym == XK_ESCAPE
-            && (mods & ESC_FORBIDDEN_MODS == 0)
-            && matches!(phase, Phase::Listening | Phase::Converting)
-        {
-            if let Some(d) = inner.dictation.as_mut() {
-                d.cancel();
+        let (intercept, stop_monitor) = {
+            let mut inner = self.lock();
+            if inner.owner.is_some_and(|o| o != field) {
+                Self::cancel_locked(&mut inner, true);
+                (KeyIntercept::PassThrough, true)
+            } else if inner.owner != Some(field) {
+                (KeyIntercept::PassThrough, false)
+            } else {
+                let phase = inner
+                    .dictation
+                    .as_mut()
+                    .map_or(Phase::Hidden, |d| d.view().phase);
+                if keysym == XK_ESCAPE
+                    && (mods & ESC_FORBIDDEN_MODS == 0)
+                    && matches!(phase, Phase::Listening | Phase::Converting)
+                {
+                    if let Some(d) = inner.dictation.as_mut() {
+                        d.cancel();
+                    }
+                    inner.pending_texts.clear();
+                    Self::begin_fade_out_or_hide(&mut inner, now, false);
+                    (KeyIntercept::CancelAndSwallow, true)
+                } else if phase.is_error() && !is_modifier && !is_voice_shortcut {
+                    if let Some(d) = inner.dictation.as_mut() {
+                        d.dismiss_error();
+                    }
+                    Self::hide_immediately(&mut inner);
+                    if inner.pending_texts.is_empty() {
+                        inner.owner = None;
+                    }
+                    (KeyIntercept::DismissedError, !Self::needs_session_monitor(&mut inner))
+                } else {
+                    (KeyIntercept::PassThrough, false)
+                }
             }
-            inner.pending_texts.clear();
-            inner.recognized_text = None;
-            Self::begin_fade_out_or_hide(&mut inner, now, false);
-            return KeyIntercept::CancelAndSwallow;
+        };
+        if stop_monitor {
+            self.sync_session_monitor(false);
         }
-        if phase.is_error() && !is_modifier && !is_voice_shortcut {
-            if let Some(d) = inner.dictation.as_mut() {
-                d.dismiss_error();
-            }
-            inner.recognized_text = None;
-            Self::hide_immediately(&mut inner);
-            if inner.pending_texts.is_empty() {
-                inner.owner = None;
-            }
-            return KeyIntercept::DismissedError;
-        }
-        KeyIntercept::PassThrough
+        intercept
     }
 
     /// Handle a `voice_toggle` shortcut trigger for `field`.
@@ -694,41 +807,52 @@ impl DaemonVoice {
         let reduce_motion = (self.reduce_motion_resolver)();
         let model = (self.model_resolver)();
 
-        let mut inner = self.lock();
-        if inner.dictation.is_none() {
-            if let Some(spec) = resolved_spec {
-                inner.dictation = Some(Dictation::new(spec));
-            } else {
-                return ToggleOutcome::HelperMissing;
+        let (outcome, should_watch) = {
+            let mut inner = self.lock();
+            if inner.dictation.is_none() {
+                if let Some(spec) = resolved_spec {
+                    inner.dictation = Some(Dictation::new(spec));
+                } else {
+                    return ToggleOutcome::HelperMissing;
+                }
             }
-        }
-        if inner.owner.is_some_and(|o| o != field) {
-            Self::cancel_locked(&mut inner, true);
-        } else if inner.owner == Some(field) {
-            // Amendment rule 6: text that is finished but not fetched yet
-            // survives a new shortcut — fetch it BEFORE `d.toggle()` clears
-            // `Dictation`'s internal completed buffer.
-            Self::harvest_finished_text(&mut inner, now);
-        }
-        inner.reduce_motion = reduce_motion;
-        inner.owner = Some(field);
-        inner.composition_open = false;
-        if let Some(d) = inner.dictation.as_mut() {
-            d.toggle(model.as_deref());
-        }
-        let tick = Self::tick_locked(&mut inner, field, false, now);
-        ToggleOutcome::Handled(tick)
+            if inner.owner.is_some_and(|o| o != field) {
+                Self::cancel_locked(&mut inner, true);
+            } else if inner.owner == Some(field) {
+                // Amendment rule 6: text that is finished but not fetched yet
+                // survives a new shortcut — fetch it BEFORE `d.toggle()` clears
+                // `Dictation`'s internal completed buffer.
+                Self::harvest_finished_text(&mut inner, now);
+            }
+            inner.reduce_motion = reduce_motion;
+            inner.owner = Some(field);
+            inner.composition_open = false;
+            if let Some(d) = inner.dictation.as_mut() {
+                d.toggle(model.as_deref());
+            }
+            let tick = Self::tick_locked(&mut inner, field, false, now);
+            let watch = Self::needs_session_monitor(&mut inner);
+            (ToggleOutcome::Handled(tick), watch)
+        };
+        self.sync_session_monitor(should_watch);
+        outcome
     }
 
     /// Focus moved into `field`. Cancels any dictation owned by another field.
     pub fn on_focus_in(&self, field: FieldId) -> bool {
-        let mut inner = self.lock();
-        if inner.owner.is_some_and(|o| o != field) {
-            Self::cancel_locked(&mut inner, true);
-            true
-        } else {
-            false
+        let cancelled = {
+            let mut inner = self.lock();
+            if inner.owner.is_some_and(|o| o != field) {
+                Self::cancel_locked(&mut inner, true);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.sync_session_monitor(false);
         }
+        cancelled
     }
 
     /// Single canonical "this field has ended" entry point used by every
@@ -736,40 +860,77 @@ impl DaemonVoice {
     /// sensitive content type, or client disconnect. Cancels immediately and
     /// drops any pending text for `field`.
     pub fn end_field(&self, field: FieldId) -> bool {
-        let mut inner = self.lock();
-        if inner.owner == Some(field) {
-            Self::cancel_locked(&mut inner, true);
-            true
-        } else {
-            false
+        let cancelled = {
+            let mut inner = self.lock();
+            if inner.owner == Some(field) {
+                Self::cancel_locked(&mut inner, true);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.sync_session_monitor(false);
         }
+        cancelled
     }
 
     /// End any active dictation owned by `backend` (called when a backend loses
     /// its daemon/display connection or exits its loop in multi-backend mode).
     /// Leaves dictations owned by sibling backends untouched.
     pub fn end_backend(&self, backend: BackendKind) -> bool {
-        let mut inner = self.lock();
-        if inner.owner.is_some_and(|o| o.backend() == backend) {
-            Self::cancel_locked(&mut inner, true);
-            true
-        } else {
-            false
+        let cancelled = {
+            let mut inner = self.lock();
+            if inner.owner.is_some_and(|o| o.backend() == backend) {
+                Self::cancel_locked(&mut inner, true);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.sync_session_monitor(false);
         }
+        cancelled
     }
 
     /// The input method daemon was switched off.
     pub fn on_daemon_disabled(&self) -> bool {
-        let mut inner = self.lock();
-        if inner.owner.is_some()
-            || !inner.pending_texts.is_empty()
-            || inner.dictation.as_ref().is_some_and(Dictation::is_active)
-        {
-            Self::cancel_locked(&mut inner, true);
-            true
-        } else {
-            false
+        let cancelled = {
+            let mut inner = self.lock();
+            if inner.owner.is_some()
+                || !inner.pending_texts.is_empty()
+                || inner.dictation.as_ref().is_some_and(Dictation::is_active)
+            {
+                Self::cancel_locked(&mut inner, true);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.sync_session_monitor(false);
         }
+        cancelled
+    }
+
+    /// Cancel any active dictation due to system sleep, screen lock, or user
+    /// session switch (Amendment Rule 10).
+    pub fn cancel_for_system_event(&self) -> bool {
+        let cancelled = {
+            let mut inner = self.lock();
+            if inner.owner.is_some()
+                || !inner.pending_texts.is_empty()
+                || inner.dictation.as_ref().is_some_and(Dictation::is_active)
+            {
+                Self::cancel_locked(&mut inner, true);
+                true
+            } else {
+                false
+            }
+        };
+        self.sync_session_monitor(false);
+        cancelled
     }
 
     /// Dismiss any visible error phase for `field` (e.g. after clicking
@@ -777,26 +938,29 @@ impl DaemonVoice {
     /// with an older dictation number does nothing.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn dismiss_error(&self, field: FieldId, dictation: u64) -> bool {
-        let mut inner = self.lock();
-        if inner.owner != Some(field) {
-            return false;
-        }
-        let current_dictation = inner
-            .dictation
-            .as_mut()
-            .map_or(0, |d| d.view().dictation);
-        if dictation != 0 && current_dictation != dictation {
-            return false;
-        }
-        if let Some(d) = inner.dictation.as_mut() {
-            d.dismiss_error();
-        }
-        inner.recognized_text = None;
-        Self::hide_immediately(&mut inner);
-        if inner.pending_texts.is_empty() {
-            inner.owner = None;
-        }
-        true
+        let (dismissed, should_watch) = {
+            let mut inner = self.lock();
+            if inner.owner != Some(field) {
+                return false;
+            }
+            let current_dictation = inner
+                .dictation
+                .as_mut()
+                .map_or(0, |d| d.view().dictation);
+            if dictation != 0 && current_dictation != dictation {
+                return false;
+            }
+            if let Some(d) = inner.dictation.as_mut() {
+                d.dismiss_error();
+            }
+            Self::hide_immediately(&mut inner);
+            if inner.pending_texts.is_empty() {
+                inner.owner = None;
+            }
+            (true, Self::needs_session_monitor(&mut inner))
+        };
+        self.sync_session_monitor(should_watch);
+        dismissed
     }
 
     /// Advance the non-blocking voice state machine for `field`.
@@ -805,8 +969,14 @@ impl DaemonVoice {
     }
 
     pub fn tick_at(&self, field: FieldId, composition_open: bool, now: Instant) -> VoiceTick {
-        let mut inner = self.lock();
-        Self::tick_locked(&mut inner, field, composition_open, now)
+        let (tick, should_watch) = {
+            let mut inner = self.lock();
+            let tick = Self::tick_locked(&mut inner, field, composition_open, now);
+            let watch = Self::needs_session_monitor(&mut inner);
+            (tick, watch)
+        };
+        self.sync_session_monitor(should_watch);
+        tick
     }
 
     /// Report whether the application accepted committing `pending_id`.
@@ -823,36 +993,42 @@ impl DaemonVoice {
         accepted: bool,
         now: Instant,
     ) {
-        let mut inner = self.lock();
-        if inner.owner != Some(field) {
-            return;
-        }
-        let drop_front = if let Some(pending) = inner.pending_texts.front_mut() {
-            if pending.id != pending_id {
+        let stop_monitor = {
+            let mut inner = self.lock();
+            if inner.owner != Some(field) {
                 return;
             }
-            if accepted {
-                true
+            let drop_front = if let Some(pending) = inner.pending_texts.front_mut() {
+                if pending.id != pending_id {
+                    return;
+                }
+                if accepted {
+                    true
+                } else {
+                    let first_try = *pending.first_write_try.get_or_insert(now);
+                    pending.attempts = pending.attempts.saturating_add(1);
+                    now.saturating_duration_since(first_try) >= PENDING_TEXT_TIMEOUT
+                }
             } else {
-                let first_try = *pending.first_write_try.get_or_insert(now);
-                pending.attempts = pending.attempts.saturating_add(1);
-                now.saturating_duration_since(first_try) >= PENDING_TEXT_TIMEOUT
+                return;
+            };
+            if drop_front {
+                inner.pending_texts.pop_front();
+                let still_running = inner
+                    .dictation
+                    .as_mut()
+                    .is_some_and(|d| d.is_active() || d.view().phase != Phase::Hidden);
+                if inner.pending_texts.is_empty()
+                    && !still_running
+                    && matches!(inner.fade, FadeState::Hidden)
+                {
+                    inner.owner = None;
+                }
             }
-        } else {
-            return;
+            !Self::needs_session_monitor(&mut inner)
         };
-        if drop_front {
-            inner.pending_texts.pop_front();
-            let still_running = inner
-                .dictation
-                .as_mut()
-                .is_some_and(|d| d.is_active() || d.view().phase != Phase::Hidden);
-            if inner.pending_texts.is_empty()
-                && !still_running
-                && matches!(inner.fade, FadeState::Hidden)
-            {
-                inner.owner = None;
-            }
+        if stop_monitor {
+            self.sync_session_monitor(false);
         }
     }
 
@@ -860,13 +1036,13 @@ impl DaemonVoice {
     /// Releases the state mutex BEFORE dropping `Dictation` (whose `Drop` joins
     /// the supervisor thread) per amendment rule 8.
     pub fn shutdown(&self) {
+        self.sync_session_monitor(false);
         let dictation = {
             let mut inner = self.lock();
             let d = inner.dictation.take();
             inner.owner = None;
             inner.composition_open = false;
             inner.pending_texts.clear();
-            inner.recognized_text = None;
             Self::hide_immediately(&mut inner);
             d
         };
@@ -891,31 +1067,21 @@ impl DaemonVoice {
         });
     }
 
-    /// Pull any finished text out of `Dictation` (or recover recognized text
-    /// from an error per amendment rule 9) into `pending_texts`.
+    /// Pull any finished text out of `Dictation` into `pending_texts`.
+    /// `keytao_voice` itself delivers already-recognized words when a dictation
+    /// ends with an error (Amendment Rule 9).
     fn harvest_finished_text(inner: &mut VoiceInner, now: Instant) {
-        let Some(d) = inner.dictation.as_mut() else {
-            return;
-        };
-        let view = d.view();
-        if let Some(text) = d.take_text().filter(|t| !t.is_empty()) {
-            inner.recognized_text = None;
-            Self::enqueue_pending(inner, text, now);
-            return;
-        }
-        if matches!(view.phase, Phase::Listening | Phase::Converting)
-            && !view.text.trim().is_empty()
-        {
-            inner.recognized_text = Some((view.dictation, view.text));
-        } else if view.phase.is_error() {
-            if let Some((did, text)) = inner.recognized_text.take() {
-                if did == view.dictation && !text.trim().is_empty() {
-                    d.dismiss_error();
-                    Self::enqueue_pending(inner, text, now);
+        let mut texts = Vec::new();
+        if let Some(d) = inner.dictation.as_mut() {
+            let _ = d.view();
+            while let Some(text) = d.take_text() {
+                if !text.is_empty() {
+                    texts.push(text);
                 }
             }
-        } else if view.phase == Phase::Hidden && !d.is_active() {
-            inner.recognized_text = None;
+        }
+        for text in texts {
+            Self::enqueue_pending(inner, text, now);
         }
     }
 
@@ -925,7 +1091,6 @@ impl DaemonVoice {
             let _ = d.take_text();
         }
         inner.pending_texts.clear();
-        inner.recognized_text = None;
         inner.owner = None;
         inner.composition_open = false;
         if immediate_hide {
@@ -971,7 +1136,6 @@ impl DaemonVoice {
             Self::hide_immediately(inner);
             inner.owner = None;
             inner.pending_texts.clear();
-            inner.recognized_text = None;
             return VoiceTick::idle();
         }
 
@@ -1135,12 +1299,14 @@ mod tests {
 
     const FIELD_A: FieldId = FieldId::X11 {
         client_win: 100,
+        focus_win: 101,
         im_id: 1,
         ic_id: 1,
         seq: 1,
     };
     const FIELD_B: FieldId = FieldId::X11 {
         client_win: 200,
+        focus_win: 201,
         im_id: 1,
         ic_id: 2,
         seq: 2,
@@ -2171,6 +2337,100 @@ if f:
         assert!(voice.end_backend(BackendKind::WaylandWlroots));
         assert!(!voice.is_active_for(wl));
         assert_eq!(voice.tick(wl, false), VoiceTick::idle());
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_monitor_starts_with_dictation_stops_on_finish_and_cancels_on_system_event() {
+        #[derive(Default)]
+        struct FakeMonitor {
+            running: AtomicBool,
+            starts: std::sync::atomic::AtomicUsize,
+            stops: std::sync::atomic::AtomicUsize,
+        }
+        impl SessionMonitor for FakeMonitor {
+            fn start(&self) {
+                if !self.running.swap(true, Ordering::AcqRel) {
+                    self.starts.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            fn stop(&self) {
+                if self.running.swap(false, Ordering::AcqRel) {
+                    self.stops.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+    elif kind == FRAME_FINISH:
+        did = msg['id']
+        send_frame(FRAME_DONE, {{'id': did, 'text': '完成'}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let s = script.clone();
+        let monitor = Arc::new(FakeMonitor::default());
+        let voice = DaemonVoice::with_resolvers_and_monitor(
+            move || Some(helper_spec(&s)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+            Some(monitor.clone()),
+        );
+
+        // Nothing started before first use.
+        assert!(!monitor.running.load(Ordering::Acquire));
+        assert_eq!(monitor.starts.load(Ordering::Acquire), 0);
+
+        // Starting dictation starts the monitor.
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(monitor.running.load(Ordering::Acquire));
+        assert_eq!(monitor.starts.load(Ordering::Acquire), 1);
+
+        // System sleep/lock/session event cancels immediately and stops the monitor.
+        assert!(voice.cancel_for_system_event());
+        assert!(!monitor.running.load(Ordering::Acquire));
+        assert_eq!(monitor.stops.load(Ordering::Acquire), 1);
+        assert!(!voice.is_active_for(FIELD_A));
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+
+        // Start a second dictation and finish normally -> monitor stops once committed.
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(monitor.running.load(Ordering::Acquire));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        let done = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
+        let Some(VoiceCommitAction::WriteText { id, text }) = done.commit else {
+            panic!("expected WriteText");
+        };
+        assert_eq!(text, "完成");
+        voice.report_commit_result(FIELD_A, id, true);
+        assert!(!monitor.running.load(Ordering::Acquire));
+        assert_eq!(monitor.stops.load(Ordering::Acquire), 2);
+
         voice.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

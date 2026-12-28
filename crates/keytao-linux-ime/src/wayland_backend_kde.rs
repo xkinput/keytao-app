@@ -155,6 +155,7 @@ struct App {
     panel_buffers: WaylandPanelBuffers,
     panel_redraw_pending: bool,
     panel_visible: bool,
+    panel_showing_voice: bool,
     /// Where the candidates on screen were drawn; empty unless candidates are.
     panel_hit_areas: PanelHitAreas,
     pointer: Option<WlPointer>,
@@ -167,6 +168,12 @@ struct App {
     voice: KdeVoiceState,
     voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
     voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
+}
+
+struct PopupBuffer<'a> {
+    buffer: &'a WlBuffer,
+    physical: (i32, i32),
+    logical: (i32, i32),
 }
 
 impl App {
@@ -212,6 +219,7 @@ impl App {
             panel_buffers: WaylandPanelBuffers::default(),
             panel_redraw_pending: false,
             panel_visible: false,
+            panel_showing_voice: false,
             panel_hit_areas: PanelHitAreas::default(),
             pointer: None,
             pointer_pos: None,
@@ -292,7 +300,6 @@ impl App {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
-            self.panel_visible = true;
             let theme = self.theme_resolver.current();
             self.redraw_panel_with_theme(&theme, qh);
         } else if had_bar {
@@ -375,6 +382,8 @@ impl App {
         }
         if let Some((has_bar, had_bar)) = bar_sync {
             self.sync_voice_bar_ui(has_bar, had_bar, qh);
+        } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
+            self.redraw_panel(qh);
         }
     }
 
@@ -578,6 +587,47 @@ impl App {
         }
     }
 
+    /// Single place where the KDE popup surface buffer is attached or detached
+    /// and `panel_visible` is updated.
+    fn commit_panel_buffer(&mut self, next: Option<PopupBuffer<'_>>, showing_voice: bool) {
+        let Some(surface) = &self.panel_surface else {
+            if next.is_none() {
+                self.panel_visible = false;
+                if self.panel_showing_voice {
+                    self.panel_showing_voice = false;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_voice_background();
+                    }
+                }
+            }
+            return;
+        };
+        match next {
+            Some(buf) => {
+                surface.attach(Some(buf.buffer), 0, 0);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, 0, buf.physical.0, buf.physical.1);
+                } else {
+                    surface.damage(0, 0, buf.logical.0, buf.logical.1);
+                }
+                surface.commit();
+                self.panel_visible = true;
+                self.panel_showing_voice = showing_voice;
+            }
+            None => {
+                surface.attach(None, 0, 0);
+                surface.commit();
+                self.panel_visible = false;
+                if self.panel_showing_voice {
+                    self.panel_showing_voice = false;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_voice_background();
+                    }
+                }
+            }
+        }
+    }
+
     fn create_panel_popup(&mut self, qh: &QueueHandle<Self>) {
         let (Some(compositor), Some(panel_manager), Some(shm)) =
             (&self.compositor, &self.input_panel, &self.shm)
@@ -586,7 +636,7 @@ impl App {
         };
         // 1x1 transparent dummy buffer to make surface valid for KWin
         let buffer = match self.panel_buffers.write(0, shm, qh, (1, 1), 1, &[0; 4]) {
-            Ok(buffer) => buffer,
+            Ok(buffer) => buffer.clone(),
             Err(e) => {
                 tracing::warn!("failed to create dummy SHM buffer: {e}");
                 return;
@@ -596,29 +646,23 @@ impl App {
         self.panel_scale.attach_surface(&surface, qh);
         let popup = panel_manager.get_input_panel_surface(&surface, qh, ());
         popup.set_overlay_panel();
-        surface.attach(Some(buffer), 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, 1, 1);
-        } else {
-            surface.damage(0, 0, 1, 1);
-        }
-        surface.commit();
 
         self.panel_surface = Some(surface);
         self.panel_popup = Some(popup);
+        self.commit_panel_buffer(
+            Some(PopupBuffer {
+                buffer: &buffer,
+                physical: (1, 1),
+                logical: (1, 1),
+            }),
+            false,
+        );
     }
 
     fn hide_panel_popup(&mut self) {
         self.word_menu = None;
-        if let Some(surface) = &self.panel_surface {
-            surface.attach(None, 0, 0);
-            surface.commit();
-        }
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.release_background();
-        }
+        self.commit_panel_buffer(None, false);
         self.panel_redraw_pending = false;
-        self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
         self.voice_buttons.clear();
         self.voice_pressed = None;
@@ -633,15 +677,14 @@ impl App {
     }
 
     fn redraw_panel_with_theme(&mut self, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
-        let (Some(renderer), Some(shm), Some(surface)) = (
-            self.renderer.as_mut(),
-            self.shm.as_ref(),
-            self.panel_surface.as_ref(),
-        ) else {
+        let Some(surface) = self.panel_surface.clone() else {
             return;
         };
+        if self.renderer.is_none() || self.shm.is_none() {
+            return;
+        }
 
-        self.panel_scale.attach_surface(surface, qh);
+        self.panel_scale.attach_surface(&surface, qh);
         let show_hint = deadline_active(self.mode_hint_until);
         let menu = self.word_menu.as_ref().map(|menu| menu.display());
         let state = menu.as_ref().or_else(|| {
@@ -664,21 +707,25 @@ impl App {
                     return;
                 };
                 self.panel_redraw_pending = false;
-                let scale = self.panel_scale.scale(surface);
-                let rendered = renderer.render_wayland_voice_bar(&frame, scale, theme);
+                let scale = self.panel_scale.scale(&surface);
+                let rendered = self
+                    .renderer
+                    .as_mut()
+                    .unwrap()
+                    .render_wayland_voice_bar(&frame, scale, theme);
                 if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
                     self.hide_panel_popup();
                     return;
                 }
                 let buffer = match self.panel_buffers.write(
                     slot,
-                    shm,
+                    self.shm.as_ref().unwrap(),
                     qh,
                     (rendered.width, rendered.height),
                     rendered.raster_width,
                     &rendered.pixels,
                 ) {
-                    Ok(buffer) => buffer,
+                    Ok(buffer) => buffer.clone(),
                     Err(e) => {
                         tracing::warn!("failed to write KDE voice bar SHM buffer: {e}");
                         return;
@@ -699,25 +746,20 @@ impl App {
                     region.destroy();
                 }
                 self.panel_scale.configure_surface(
-                    surface,
+                    &surface,
                     rendered.logical_width,
                     rendered.logical_height,
                 );
-                surface.attach(Some(buffer), 0, 0);
-                if surface.version() >= 4 {
-                    surface.damage_buffer(0, 0, rendered.width as i32, rendered.height as i32);
-                } else {
-                    surface.damage(
-                        0,
-                        0,
-                        rendered.logical_width as i32,
-                        rendered.logical_height as i32,
-                    );
-                }
-                surface.commit();
                 self.panel_hit_areas = PanelHitAreas::default();
                 self.voice_buttons = rendered.buttons;
-                self.panel_visible = true;
+                self.commit_panel_buffer(
+                    Some(PopupBuffer {
+                        buffer: &buffer,
+                        physical: (rendered.width as i32, rendered.height as i32),
+                        logical: (rendered.logical_width as i32, rendered.logical_height as i32),
+                    }),
+                    true,
+                );
                 return;
             }
             self.hide_panel_popup();
@@ -731,7 +773,7 @@ impl App {
             return;
         };
         self.panel_redraw_pending = false;
-        let scale = self.panel_scale.scale(surface);
+        let scale = self.panel_scale.scale(&surface);
         let now = Instant::now();
         let include_preedit = !theme.ui.effective_embedded_composition();
         let entrance = if text_hint.is_none() {
@@ -756,7 +798,7 @@ impl App {
             logical_height,
             hit_areas,
             box_rects,
-        } = renderer.render_wayland_with_entrance(
+        } = self.renderer.as_mut().unwrap().render_wayland_with_entrance(
             state,
             self.ascii_mode,
             scale,
@@ -770,11 +812,15 @@ impl App {
             self.hide_panel_popup();
             return;
         }
-        let buffer = match self
-            .panel_buffers
-            .write(slot, shm, qh, (w, h), raster_width, &pixels)
-        {
-            Ok(buffer) => buffer,
+        let buffer = match self.panel_buffers.write(
+            slot,
+            self.shm.as_ref().unwrap(),
+            qh,
+            (w, h),
+            raster_width,
+            &pixels,
+        ) {
+            Ok(buffer) => buffer.clone(),
             Err(e) => {
                 tracing::warn!("failed to write panel SHM buffer: {e}");
                 return;
@@ -797,16 +843,16 @@ impl App {
             region.destroy();
         }
         self.panel_scale
-            .configure_surface(surface, logical_width, logical_height);
-        surface.attach(Some(buffer), 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, w as i32, h as i32);
-        } else {
-            surface.damage(0, 0, logical_width as i32, logical_height as i32);
-        }
-        surface.commit();
-
+            .configure_surface(&surface, logical_width, logical_height);
         self.panel_hit_areas = hit_areas;
+        self.commit_panel_buffer(
+            Some(PopupBuffer {
+                buffer: &buffer,
+                physical: (w as i32, h as i32),
+                logical: (logical_width as i32, logical_height as i32),
+            }),
+            false,
+        );
     }
 
     fn show_panel(&mut self, mut state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
@@ -839,7 +885,6 @@ impl App {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
-            self.panel_visible = true;
             self.redraw_panel_with_theme(theme, qh);
         } else {
             self.hide_panel_popup();
@@ -1242,6 +1287,11 @@ impl App {
             }
             if let Some((has_bar, had_bar)) = bar_sync {
                 self.sync_voice_bar_ui(has_bar, had_bar, qh);
+            } else if self.panel_visible
+                && self.ime_state.is_none()
+                && self.voice.voice_bar.is_none()
+            {
+                self.redraw_panel(qh);
             }
             if handled {
                 return;

@@ -779,6 +779,12 @@ pub struct PanelRenderer {
     base_source: FontSource,
     symbol_faces: Vec<Face>,
     background: PanelBackground,
+    /// True once the candidate panel / mode hint has drawn using the current
+    /// theme's background image, so hiding the voice bar keeps it cached as on `main`.
+    background_loaded_by_panel: bool,
+    /// True when the voice bar alone loaded a theme background image into
+    /// `self.background`, so hiding the voice bar gives it back.
+    background_loaded_by_voice: bool,
     weight_faces: RefCell<HashMap<u16, WeightFaces>>,
     glyph_cache: RefCell<HashMap<(char, u32, u16), Option<GlyphLayout>>>,
     font_family: String,
@@ -2076,7 +2082,7 @@ impl X11OverlayPanel {
             self.voice_visible = false;
         }
         if !self.visible {
-            self.renderer.release_background();
+            self.renderer.release_voice_background();
         }
     }
 }
@@ -2460,6 +2466,8 @@ impl PanelRenderer {
             base_source: source,
             symbol_faces,
             background: PanelBackground::default(),
+            background_loaded_by_panel: false,
+            background_loaded_by_voice: false,
             weight_faces: RefCell::default(),
             glyph_cache: RefCell::default(),
             font_family: String::new(),
@@ -2629,10 +2637,24 @@ impl PanelRenderer {
         }
     }
 
-    /// Release any cached decoded background-image `Pixmap` when the bar/panel
-    /// hides (Finding 10).
-    pub fn release_background(&mut self) {
-        self.background = PanelBackground::default();
+    fn note_panel_background_use(&mut self, image_id: Option<&str>) {
+        if image_id.is_some() {
+            self.background_loaded_by_panel = true;
+            self.background_loaded_by_voice = false;
+        } else {
+            self.background_loaded_by_panel = false;
+            self.background_loaded_by_voice = false;
+        }
+    }
+
+    /// Release any cached decoded background-image `Pixmap` ONLY when the voice
+    /// bar alone loaded it. Hiding the candidate panel during normal typing
+    /// keeps the decoded picture cached as on `main`.
+    pub fn release_voice_background(&mut self) {
+        if self.background_loaded_by_voice && !self.background_loaded_by_panel {
+            self.background = PanelBackground::default();
+            self.background_loaded_by_voice = false;
+        }
     }
 
     /// Render the floating voice bar to a BGRA buffer for X11/XIM/X11OverlayPanel
@@ -2665,6 +2687,14 @@ impl PanelRenderer {
             self,
         );
         self.background = bg;
+        if theme.panel.background_image.is_some() {
+            if !self.background_loaded_by_panel {
+                self.background_loaded_by_voice = true;
+            }
+        } else {
+            self.background_loaded_by_panel = false;
+            self.background_loaded_by_voice = false;
+        }
         let Some(painted) = painted else {
             return RenderedVoiceBar {
                 pixels: Vec::new(),
@@ -3061,6 +3091,7 @@ impl PanelRenderer {
                 let color = theme.panel.background;
                 pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
             }
+            self.note_panel_background_use(theme.panel.background_image.as_deref());
             self.background.draw(
                 &mut pm,
                 theme.panel.background_image.as_deref(),
@@ -3179,6 +3210,7 @@ impl PanelRenderer {
             let color = theme.panel.background;
             pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
         }
+        self.note_panel_background_use(theme.panel.background_image.as_deref());
         self.background.draw(
             &mut pm,
             theme.panel.background_image.as_deref(),
@@ -3823,6 +3855,7 @@ impl PanelRenderer {
                 let color = theme.panel.background;
                 pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
             }
+            self.note_panel_background_use(theme.panel.background_image.as_deref());
             self.background.draw(
                 &mut pm,
                 theme.panel.background_image.as_deref(),
@@ -4260,6 +4293,7 @@ impl PanelRenderer {
             let color = theme.mode_hint.background;
             pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
         }
+        self.note_panel_background_use(theme.panel.background_image.as_deref());
         self.background.draw(
             &mut pm,
             theme.panel.background_image.as_deref(),
@@ -8687,8 +8721,23 @@ mod tests {
         };
         assert!(renderer.render_voice_bar(&no_perm).buttons.is_empty());
 
-        // Finding 10: releasing background drops cached picture without breaking future renders.
-        renderer.release_background();
+        // Finding 8: voice-only background image is released when voice bar hides,
+        // while a panel-loaded background image is preserved for typing.
+        let mut themed_bg = theme.clone();
+        themed_bg.panel.background_image = Some("test-bg-id".into());
+        let _ = renderer.render_voice_bar_themed(&no_model, &themed_bg, true);
+        assert!(renderer.background_loaded_by_voice);
+        assert!(!renderer.background_loaded_by_panel);
+        renderer.release_voice_background();
+        assert!(!renderer.background_loaded_by_voice);
+
+        renderer.note_panel_background_use(themed_bg.panel.background_image.as_deref());
+        assert!(renderer.background_loaded_by_panel);
+        let _ = renderer.render_voice_bar_themed(&no_model, &themed_bg, true);
+        assert!(!renderer.background_loaded_by_voice);
+        renderer.release_voice_background();
+        assert!(renderer.background_loaded_by_panel);
+
         let after_release = renderer.render_voice_bar(&no_model);
         assert!(after_release.width > 0 && after_release.height > 0);
     }

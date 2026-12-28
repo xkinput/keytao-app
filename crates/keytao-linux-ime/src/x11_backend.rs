@@ -37,7 +37,10 @@ use crate::{
     panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
     voice::{self, BackendKind, FieldId, KeyIntercept},
-    voice_wiring::{BackendVoiceGuard, CachedMonitorRect, X11VoiceHost, X11VoiceState},
+    voice_wiring::{
+        BackendVoiceGuard, CachedMonitorRect, VoiceController, X11SetIcValuesAction, X11VoiceHost,
+        X11VoiceState, X11WindowWatchState,
+    },
 };
 
 /// X11 core protocol event numbers.
@@ -147,19 +150,28 @@ struct IcData {
     state_epoch: u64,
 }
 
-/// The input context whose candidates the panel is showing, so a click that
-/// arrives outside any XIM callback can still reach its session and client.
+/// The input context whose candidates or voice bar are shown, so a click or
+/// timer outside an XIM callback can still reach its session and client.
 struct PanelOwner {
     seq: u64,
     session: ImeSession,
     client_win: u32,
+    focus_win: u32,
     input_method_id: NonZeroU16,
     input_context_id: NonZeroU16,
+}
+
+fn ic_focus_win(ic: &InputContext) -> u32 {
+    ic.app_focus_win()
+        .or_else(|| ic.app_win())
+        .map(|window| window.get())
+        .unwrap_or_else(|| ic.client_win())
 }
 
 fn ic_field_id(user_ic: &UserInputContext<IcData>) -> FieldId {
     FieldId::X11 {
         client_win: user_ic.ic.client_win(),
+        focus_win: ic_focus_win(&user_ic.ic),
         im_id: user_ic.ic.input_method_id().get(),
         ic_id: user_ic.ic.input_context_id().get(),
         seq: user_ic.user_data.seq,
@@ -170,6 +182,7 @@ impl PanelOwner {
     fn field_id(&self) -> FieldId {
         FieldId::X11 {
             client_win: self.client_win,
+            focus_win: self.focus_win,
             im_id: self.input_method_id.get(),
             ic_id: self.input_context_id.get(),
             seq: self.seq,
@@ -256,6 +269,7 @@ struct KeyTaoHandler {
     voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
     voice_dictation: u64,
     voice: X11VoiceState,
+    voice_watches: X11WindowWatchState,
     next_ic_seq: u64,
     voice_last_body_size: (f32, f32),
     voice_last_inset: i32,
@@ -401,6 +415,7 @@ impl KeyTaoHandler {
             voice_pressed: None,
             voice_dictation: 0,
             voice: X11VoiceState::default(),
+            voice_watches: X11WindowWatchState::default(),
             next_ic_seq: 1,
             voice_last_body_size: (0.0, 0.0),
             voice_last_inset: 0,
@@ -493,7 +508,7 @@ impl KeyTaoHandler {
         if !reload_bus::engine_enabled() {
             voice::global().on_daemon_disabled();
             self.hide_voice_bar();
-            self.voice_owner = None;
+            self.clear_voice_owner();
             self.voice.owner_field = None;
             self.voice.voice_poll_ms = -1;
         }
@@ -641,6 +656,7 @@ impl KeyTaoHandler {
                 seq: user_ic.user_data.seq,
                 session: user_ic.user_data.session.clone(),
                 client_win: user_ic.ic.client_win(),
+                focus_win: ic_focus_win(&user_ic.ic),
                 input_method_id: user_ic.ic.input_method_id(),
                 input_context_id: user_ic.ic.input_context_id(),
             });
@@ -1179,9 +1195,65 @@ impl KeyTaoHandler {
         }
         if !self.panel_visible {
             if let Some(renderer) = self.renderer.as_mut() {
-                renderer.release_background();
+                renderer.release_voice_background();
             }
         }
+    }
+
+    fn watch_voice_windows(&mut self, client_win: u32, focus_win: u32) {
+        let mut targets = Vec::with_capacity(2);
+        for win in [client_win, focus_win] {
+            if win != 0
+                && win != self.root
+                && win != self.panel_win
+                && self.voice_win != Some(win)
+            {
+                targets.push(win);
+            }
+        }
+        let conn = Arc::clone(&self.conn);
+        let mask = u32::from(EventMask::STRUCTURE_NOTIFY);
+        self.voice_watches.watch_windows(
+            &targets,
+            mask,
+            |win| {
+                conn.get_window_attributes(win)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| u32::from(r.your_event_mask))
+            },
+            |win, new_mask| {
+                let _ = conn.change_window_attributes(
+                    win,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::from(new_mask)),
+                );
+            },
+        );
+        self.conn.flush().ok();
+    }
+
+    fn restore_voice_windows(&mut self, skip_destroyed: Option<u32>) {
+        let conn = Arc::clone(&self.conn);
+        let mut restored = false;
+        self.voice_watches.restore_all(skip_destroyed, |win, prev_mask| {
+            restored = true;
+            let _ = conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::from(prev_mask)),
+            );
+        });
+        if restored {
+            self.conn.flush().ok();
+        }
+    }
+
+    fn clear_voice_owner_with_destroyed(&mut self, skip_destroyed: Option<u32>) {
+        self.voice_owner = None;
+        self.restore_voice_windows(skip_destroyed);
+    }
+
+    fn clear_voice_owner(&mut self) {
+        self.clear_voice_owner_with_destroyed(None);
     }
 
     /// Single "this field has ended" entry point for X11/XIM.
@@ -1189,21 +1261,55 @@ impl KeyTaoHandler {
         let ended = self.voice.end_field(field, voice::global());
         if ended || self.voice_owner.as_ref().is_some_and(|o| o.field_id() == field) {
             self.hide_voice_bar();
-            self.voice_owner = None;
+            self.clear_voice_owner();
+        }
+    }
+
+    fn end_voice_for_ic(&mut self, ic: &InputContext, seq: u64) {
+        if let Some(owner_field) = self
+            .voice_owner
+            .as_ref()
+            .filter(|o| o.is(ic))
+            .map(PanelOwner::field_id)
+        {
+            self.end_voice_field(owner_field);
+        } else {
+            let field = FieldId::X11 {
+                client_win: ic.client_win(),
+                focus_win: ic_focus_win(ic),
+                im_id: ic.input_method_id().get(),
+                ic_id: ic.input_context_id().get(),
+                seq,
+            };
+            self.end_voice_field(field);
         }
     }
 
     fn end_voice_for_destroyed_window(&mut self, window: u32) {
-        if self.voice.on_client_window_destroyed(window, voice::global())
-            || self
-                .voice_owner
-                .as_ref()
-                .is_some_and(|o| o.client_win == window)
-        {
+        let conn = Arc::clone(&self.conn);
+        let ended = end_voice_for_destroyed_window_core(
+            &mut self.voice,
+            &mut self.voice_watches,
+            window,
+            voice::global(),
+            |win, prev_mask| {
+                let _ = conn.change_window_attributes(
+                    win,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::from(prev_mask)),
+                );
+            },
+        );
+        let owner_matched = self
+            .voice_owner
+            .as_ref()
+            .is_some_and(|o| o.client_win == window || o.focus_win == window);
+        if ended || owner_matched {
             if let Some(owner) = self.voice_owner.take() {
                 let _ = voice::global().end_field(owner.field_id());
             }
+            self.restore_voice_windows(Some(window));
             self.hide_voice_bar();
+            self.conn.flush().ok();
         }
     }
 
@@ -1270,7 +1376,7 @@ impl KeyTaoHandler {
         let finished = voice_state.owner_field.is_none();
         self.voice = voice_state;
         if finished {
-            self.voice_owner = None;
+            self.clear_voice_owner();
         }
     }
 
@@ -1313,7 +1419,7 @@ impl KeyTaoHandler {
                     voice::global().dismiss_error(owner.field_id(), dictation);
                 }
                 self.hide_voice_bar();
-                self.voice_owner = None;
+                self.clear_voice_owner();
                 self.voice.owner_field = None;
                 self.voice.voice_poll_ms = -1;
             }
@@ -1431,7 +1537,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             self.panel_owner = None;
             self.clicked_state = None;
         }
-        self.end_voice_field(ic_field_id(&user_ic));
+        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq);
         self.hide_panel();
         Ok(())
     }
@@ -1449,7 +1555,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_input_state = None;
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
-        self.end_voice_field(ic_field_id(user_ic));
+        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq);
         self.hide_panel();
         Ok(String::new())
     }
@@ -1461,10 +1567,24 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
     ) -> Result<(), ServerError> {
         // xim stores SpotLocation internally; read via user_ic.ic.preedit_spot().
         // Over-the-spot clients move the caret while composing, so follow it
-        // instead of waiting for the next key.
-        if self.voice_owner.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
-            self.last_anchor = self.anchor_point(user_ic);
-            self.reposition_voice_bar();
+        // instead of waiting for the next key. If a shared IC changes its focus
+        // window (XNFocusWindow/XNClientWindow), end the active dictation.
+        match self.voice.on_set_ic_values(
+            user_ic.ic.client_win(),
+            ic_focus_win(&user_ic.ic),
+            user_ic.ic.input_method_id().get(),
+            user_ic.ic.input_context_id().get(),
+            voice::global(),
+        ) {
+            X11SetIcValuesAction::EndedField => {
+                self.hide_voice_bar();
+                self.clear_voice_owner();
+            }
+            X11SetIcValuesAction::Reposition => {
+                self.last_anchor = self.anchor_point(user_ic);
+                self.reposition_voice_bar();
+            }
+            X11SetIcValuesAction::None => {}
         }
         if user_ic.user_data.state_epoch != self.reload_epoch {
             // A reload replaced the dictionaries this state came from; moving
@@ -1499,7 +1619,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.panel_owner = None;
         if self.voice.on_focus_in(ic_field_id(user_ic), voice::global()) {
             self.hide_voice_bar();
-            self.voice_owner = None;
+            self.clear_voice_owner();
         }
         self.hide_panel();
         Ok(())
@@ -1521,7 +1641,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // "discard" half of the shared focus-loss contract.
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
-        self.end_voice_field(ic_field_id(user_ic));
+        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq);
         self.hide_panel();
         Ok(())
     }
@@ -1714,7 +1834,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             }
             KeyIntercept::DismissedError => {
                 self.hide_voice_bar();
-                self.voice_owner = None;
+                self.clear_voice_owner();
                 self.voice.owner_field = None;
                 self.voice.voice_poll_ms = -1;
             }
@@ -1795,19 +1915,18 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             user_ic.user_data.last_state = None;
             self.last_anchor = self.anchor_point(user_ic);
             let client_win = user_ic.ic.client_win();
+            let focus_win = ic_focus_win(&user_ic.ic);
             self.voice_owner = Some(PanelOwner {
                 seq: user_ic.user_data.seq,
                 session: user_ic.user_data.session.clone(),
                 client_win,
+                focus_win,
                 input_method_id: user_ic.ic.input_method_id(),
                 input_context_id: user_ic.ic.input_context_id(),
             });
-            // Finding 8: subscribe StructureNotify on the focused client window
-            // so `kill -9` (without XIM_DESTROY_IC) cancels voice immediately.
-            let _ = self.conn.change_window_attributes(
-                client_win,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
-            );
+            // Findings 3 & 7: watch DestroyNotify on BOTH focus_win and
+            // client_win only while dictation runs, restoring prior masks afterwards.
+            self.watch_voice_windows(client_win, focus_win);
             self.apply_voice_tick(server, tick);
             return Ok(true);
         }
@@ -1818,6 +1937,45 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         crate::request_claim();
         applied?;
         Ok(consumed)
+    }
+}
+
+impl Drop for KeyTaoHandler {
+    fn drop(&mut self) {
+        self.restore_voice_windows(None);
+    }
+}
+
+trait X11DestroySink {
+    fn end_voice_for_destroyed_window(&mut self, window: u32);
+}
+
+impl X11DestroySink for KeyTaoHandler {
+    fn end_voice_for_destroyed_window(&mut self, window: u32) {
+        KeyTaoHandler::end_voice_for_destroyed_window(self, window);
+    }
+}
+
+fn end_voice_for_destroyed_window_core(
+    voice_state: &mut X11VoiceState,
+    watches: &mut X11WindowWatchState,
+    window: u32,
+    controller: &dyn VoiceController,
+    set_mask: impl FnMut(u32, u32),
+) -> bool {
+    if voice_state.on_window_destroyed(window, controller) {
+        watches.restore_all(Some(window), set_mask);
+        true
+    } else {
+        false
+    }
+}
+
+/// Real X11 `Event::DestroyNotify` dispatch entry point called by `run()` and
+/// exercised directly by tests without requiring a live X server (B4).
+fn dispatch_x11_destroy_event(event: &Event, sink: &mut impl X11DestroySink) {
+    if let Event::DestroyNotify(ev) = event {
+        sink.end_voice_for_destroyed_window(ev.window);
     }
 }
 
@@ -1901,8 +2059,8 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                         {
                             handler.handle_panel_button(&mut server, false, ev.event_x, ev.event_y);
                         }
-                        Event::DestroyNotify(ev) => {
-                            handler.end_voice_for_destroyed_window(ev.window);
+                        Event::DestroyNotify(_) => {
+                            dispatch_x11_destroy_event(&event, &mut handler);
                         }
                         Event::ButtonRelease(ev)
                             if ev.event == handler.panel_win && ev.detail == 3 =>
@@ -2101,5 +2259,182 @@ mod tests {
             PredictionUpdateAction::Redraw,
             "pure additive suggestions remain shown on XIM"
         );
+    }
+
+    #[test]
+    fn destroy_notify_entry_point_cancels_focus_and_client_windows_and_restores_masks() {
+        use super::{
+            dispatch_x11_destroy_event, end_voice_for_destroyed_window_core, X11DestroySink,
+        };
+        use crate::{
+            voice::{DaemonVoice, FieldId, ToggleOutcome},
+            voice_wiring::{X11VoiceState, X11WindowWatchState},
+        };
+        use std::collections::HashMap;
+        use x11rb::protocol::{
+            xproto::{DestroyNotifyEvent, EventMask},
+            Event,
+        };
+
+        struct FakeDestroyHandler<'a> {
+            voice_state: X11VoiceState,
+            watches: X11WindowWatchState,
+            controller: &'a DaemonVoice,
+            masks: std::cell::RefCell<HashMap<u32, u32>>,
+            bars_hidden: usize,
+        }
+
+        impl X11DestroySink for FakeDestroyHandler<'_> {
+            fn end_voice_for_destroyed_window(&mut self, window: u32) {
+                let masks = &self.masks;
+                if end_voice_for_destroyed_window_core(
+                    &mut self.voice_state,
+                    &mut self.watches,
+                    window,
+                    self.controller,
+                    |win, prev| {
+                        masks.borrow_mut().insert(win, prev);
+                    },
+                ) {
+                    self.bars_hidden += 1;
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-x11-b4-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-helper.py");
+        std::fs::write(
+            &script,
+            "import json, struct, sys\n\
+             while True:\n\
+                 hdr = sys.stdin.buffer.read(5)\n\
+                 if len(hdr) < 5: break\n\
+                 kind, n = struct.unpack('<BI', hdr)\n\
+                 msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
+                 if kind == 1:\n\
+                     out = json.dumps({'id': msg['id']}).encode()\n\
+                     sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
+                     sys.stdout.buffer.flush()\n",
+        )
+        .unwrap();
+        let s = script.clone();
+        let controller = DaemonVoice::with_resolvers(
+            move || {
+                Some(keytao_voice::HelperSpec {
+                    program: std::path::PathBuf::from("/usr/bin/env"),
+                    args: vec!["python3".into(), "-u".into(), s.display().to_string()],
+                    mic: true,
+                })
+            },
+            || Some(std::path::PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+
+        let structure_notify = u32::from(EventMask::STRUCTURE_NOTIFY);
+        let property_change = u32::from(EventMask::PROPERTY_CHANGE);
+        let field = FieldId::X11 {
+            client_win: 0x100,
+            focus_win: 0x200,
+            im_id: 1,
+            ic_id: 1,
+            seq: 1,
+        };
+
+        // 1. Destroying focus_win (0x200) via real Event::DestroyNotify cancels
+        //    dictation and restores client_win (0x100)'s earlier event mask.
+        assert!(matches!(
+            controller.on_voice_toggle(field, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(controller.is_active_for(field));
+
+        let mut handler = FakeDestroyHandler {
+            voice_state: X11VoiceState {
+                owner_field: Some(field),
+                ..Default::default()
+            },
+            watches: X11WindowWatchState::default(),
+            controller: &controller,
+            masks: std::cell::RefCell::new(HashMap::from([
+                (0x100, property_change),
+                (0x200, 0),
+            ])),
+            bars_hidden: 0,
+        };
+        handler.watches.watch_windows(
+            &[0x100, 0x200],
+            structure_notify,
+            |w| handler.masks.borrow().get(&w).copied(),
+            |w, m| {
+                handler.masks.borrow_mut().insert(w, m);
+            },
+        );
+        assert_eq!(
+            handler.masks.borrow()[&0x100],
+            property_change | structure_notify
+        );
+        assert_eq!(handler.masks.borrow()[&0x200], structure_notify);
+
+        // Unrelated window destroy does nothing.
+        dispatch_x11_destroy_event(
+            &Event::DestroyNotify(DestroyNotifyEvent {
+                response_type: 17,
+                sequence: 1,
+                event: 0x999,
+                window: 0x999,
+            }),
+            &mut handler,
+        );
+        assert!(controller.is_active_for(field));
+        assert_eq!(handler.bars_hidden, 0);
+
+        // focus_win destroy cancels immediately and restores client_win's mask.
+        dispatch_x11_destroy_event(
+            &Event::DestroyNotify(DestroyNotifyEvent {
+                response_type: 17,
+                sequence: 2,
+                event: 0x200,
+                window: 0x200,
+            }),
+            &mut handler,
+        );
+        assert!(!controller.is_active_for(field));
+        assert_eq!(handler.bars_hidden, 1);
+        assert_eq!(handler.masks.borrow()[&0x100], property_change);
+
+        // 2. Destroying client_win (0x100) also cancels and restores focus_win's mask.
+        assert!(matches!(
+            controller.on_voice_toggle(field, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        handler.voice_state.owner_field = Some(field);
+        handler.masks.borrow_mut().insert(0x200, property_change);
+        handler.watches.watch_windows(
+            &[0x100, 0x200],
+            structure_notify,
+            |w| handler.masks.borrow().get(&w).copied(),
+            |w, m| {
+                handler.masks.borrow_mut().insert(w, m);
+            },
+        );
+        dispatch_x11_destroy_event(
+            &Event::DestroyNotify(DestroyNotifyEvent {
+                response_type: 17,
+                sequence: 3,
+                event: 0x100,
+                window: 0x100,
+            }),
+            &mut handler,
+        );
+        assert!(!controller.is_active_for(field));
+        assert_eq!(handler.bars_hidden, 2);
+        assert_eq!(handler.masks.borrow()[&0x200], property_change);
+
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
