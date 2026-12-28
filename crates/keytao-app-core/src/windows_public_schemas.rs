@@ -1931,6 +1931,9 @@ mod tests {
         let bytes = build_public_english_settings_bytes(root.path(), true).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["voiceHotkey"], "disabled");
+        assert!(!is_public_asset_for_test(Path::new(
+            keytao_core::english_mode::SETTINGS_LOCK_FILE
+        )));
     }
 
     #[test]
