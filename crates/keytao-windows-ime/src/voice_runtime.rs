@@ -1,25 +1,188 @@
-//! Portable voice worker inbox, reentrancy-safe detached-window slot, and
-//! commit-decision seam shared by the Windows TSF DLL and macOS fake-host tests.
+//! Portable voice worker inbox, pipe-opening stop seam, state-driven window
+//! sync with epoch/reentrancy guard, and commit-decision seam shared by the
+//! Windows TSF DLL and macOS fake-host tests.
 
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         Arc, Condvar, Mutex,
     },
 };
 
-use keytao_ime_ipc::Request;
+use keytao_ime_ipc::{Request, VoiceView};
 
 use crate::voice_state::VoiceRpcResult;
 
 const MAX_MAILBOX_ITEMS: usize = 16;
+pub(crate) const MAX_VOICE_WINDOW_SYNC_PASSES: usize = 8;
+
+// ── Pipe opening & cancellation seam ─────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeRequestError {
+    Unsupported,
+    /// Nothing was written to the pipe; stream framing is still intact.
+    Retryable,
+    /// Framing may be out of sync or peer disconnected; close the pipe.
+    ClosePipe,
+}
+
+pub(crate) trait VoicePipeBackend: Send + 'static {
+    type Pipe: Clone + Send + Sync + 'static;
+
+    fn open_pipe(&mut self) -> Result<Self::Pipe, VoiceRpcResult>;
+    fn verify_server(&mut self, pipe: &Self::Pipe) -> Result<(), VoiceRpcResult>;
+    fn send_hello(&mut self, pipe: &Self::Pipe, stop: &AtomicBool) -> Result<(), VoiceRpcResult>;
+    fn send_request(
+        &mut self,
+        pipe: &Self::Pipe,
+        request: Request,
+        stop: &AtomicBool,
+    ) -> Result<VoiceRpcResult, PipeRequestError>;
+    fn send_cancel_best_effort(&mut self, pipe: &Self::Pipe, stop: &AtomicBool);
+    fn cancel_io(pipe: &Self::Pipe);
+    fn close_pipe(&mut self, pipe: Self::Pipe);
+}
+
+/// Manages a single lazy pipe connection with monotonic `connection_id`,
+/// registering the OS handle for `CancelIoEx` BEFORE `verify_server` and
+/// `Hello`, and checking `stop` after opening, before `Hello`, and before each
+/// request.
+pub(crate) struct ManagedVoiceTransport<B: VoicePipeBackend> {
+    backend: B,
+    pipe: Option<B::Pipe>,
+    active_pipe: Arc<Mutex<Option<B::Pipe>>>,
+    connection_id: u64,
+}
+
+impl<B: VoicePipeBackend> ManagedVoiceTransport<B> {
+    pub(crate) fn new(backend: B) -> Self {
+        Self {
+            backend,
+            pipe: None,
+            active_pipe: Arc::new(Mutex::new(None)),
+            connection_id: 0,
+        }
+    }
+
+    /// Returns a thread-safe cancellation closure for `Deactivate` that calls
+    /// `B::cancel_io` while holding a cloned handle, so the handle cannot be
+    /// closed or recycled underneath `CancelIoEx`.
+    pub(crate) fn cancel_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let active_pipe = Arc::clone(&self.active_pipe);
+        Arc::new(move || {
+            let pipe = active_pipe
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(pipe) = pipe {
+                B::cancel_io(&pipe);
+            }
+        })
+    }
+
+    fn abort_opening(&mut self, pipe: B::Pipe) {
+        *self.active_pipe.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        B::cancel_io(&pipe);
+        self.backend.close_pipe(pipe);
+    }
+
+    fn ensure_connection(&mut self, stop: &AtomicBool) -> Result<(), VoiceRpcResult> {
+        if self.pipe.is_some() {
+            return Ok(());
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(VoiceRpcResult::TransientError);
+        }
+        let pipe = self.backend.open_pipe()?;
+        // Register the pipe handle for CancelIoEx BEFORE verify_server and Hello
+        // so Deactivate can interrupt a slow/hung Hello handshake immediately.
+        *self.active_pipe.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipe.clone());
+        if stop.load(Ordering::Acquire) {
+            self.abort_opening(pipe);
+            return Err(VoiceRpcResult::TransientError);
+        }
+        if let Err(err) = self.backend.verify_server(&pipe) {
+            self.abort_opening(pipe);
+            return Err(err);
+        }
+        if stop.load(Ordering::Acquire) {
+            self.abort_opening(pipe);
+            return Err(VoiceRpcResult::TransientError);
+        }
+        if let Err(err) = self.backend.send_hello(&pipe, stop) {
+            self.abort_opening(pipe);
+            return Err(err);
+        }
+        if stop.load(Ordering::Acquire) {
+            self.abort_opening(pipe);
+            return Err(VoiceRpcResult::TransientError);
+        }
+        self.connection_id = self.connection_id.wrapping_add(1).max(1);
+        self.pipe = Some(pipe);
+        Ok(())
+    }
+}
+
+impl<B: VoicePipeBackend> Drop for ManagedVoiceTransport<B> {
+    fn drop(&mut self) {
+        VoiceTransport::close(self);
+    }
+}
+
+impl<B: VoicePipeBackend> VoiceTransport for ManagedVoiceTransport<B> {
+    fn send(&mut self, request: Request, stop: &AtomicBool) -> (u64, VoiceRpcResult) {
+        if stop.load(Ordering::Acquire) {
+            self.close();
+            return (self.connection_id, VoiceRpcResult::TransientError);
+        }
+        if let Err(err) = self.ensure_connection(stop) {
+            return (self.connection_id, err);
+        }
+        if stop.load(Ordering::Acquire) {
+            self.close();
+            return (self.connection_id, VoiceRpcResult::TransientError);
+        }
+        let conn_id = self.connection_id;
+        let pipe = self.pipe.as_ref().unwrap().clone();
+        match self.backend.send_request(&pipe, request, stop) {
+            Ok(result) => (conn_id, result),
+            Err(PipeRequestError::Unsupported) => {
+                self.close();
+                (conn_id, VoiceRpcResult::Unsupported)
+            }
+            Err(PipeRequestError::Retryable) => (conn_id, VoiceRpcResult::TransientError),
+            Err(PipeRequestError::ClosePipe) => {
+                self.close();
+                (conn_id, VoiceRpcResult::TransientError)
+            }
+        }
+    }
+
+    fn cancel_if_connected(&mut self, stop: &AtomicBool) {
+        if !stop.load(Ordering::Acquire) {
+            if let Some(pipe) = self.pipe.as_ref().cloned() {
+                self.backend.send_cancel_best_effort(&pipe, stop);
+            }
+        }
+        self.close();
+    }
+
+    fn close(&mut self) {
+        *self.active_pipe.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(pipe) = self.pipe.take() {
+            B::cancel_io(&pipe);
+            self.backend.close_pipe(pipe);
+        }
+    }
+}
 
 // ── Pipe transport & non-blocking inbox worker ───────────────────────────────
 
 pub(crate) trait VoiceTransport: Send + 'static {
-    fn send(&mut self, request: Request) -> (u64, VoiceRpcResult);
-    fn cancel_if_connected(&mut self);
+    fn send(&mut self, request: Request, stop: &AtomicBool) -> (u64, VoiceRpcResult);
+    fn cancel_if_connected(&mut self, stop: &AtomicBool);
     fn close(&mut self);
 }
 
@@ -33,6 +196,7 @@ struct VoiceInbox {
 }
 
 pub(crate) struct VoiceWorker {
+    stopped: Arc<AtomicBool>,
     inbox: Arc<(Mutex<VoiceInbox>, Condvar)>,
     cancel_io: Arc<dyn Fn() + Send + Sync>,
 }
@@ -50,6 +214,8 @@ impl VoiceWorker {
         T: VoiceTransport,
         F: Fn(isize) + Send + Sync + 'static,
     {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = Arc::clone(&stopped);
         let inbox = Arc::new((Mutex::new(VoiceInbox::default()), Condvar::new()));
         let worker_inbox = Arc::clone(&inbox);
         std::thread::Builder::new()
@@ -93,34 +259,57 @@ impl VoiceWorker {
                         }
                     };
 
+                    if worker_stopped.load(Ordering::Acquire) {
+                        transport.close();
+                        break;
+                    }
+
                     match step {
                         Step::Stop => {
                             transport.close();
                             break;
                         }
                         Step::Cancel => {
-                            transport.cancel_if_connected();
+                            transport.cancel_if_connected(&worker_stopped);
                         }
                         Step::CloseIdle => {
                             transport.close();
                         }
                         Step::Toggle => {
-                            let (conn_id, result) = transport.send(Request::VoiceToggle);
-                            if !is_stopped(lock) {
-                                push_and_notify(&result_hwnd, &mailbox, conn_id, result, &notify_hwnd);
+                            let (conn_id, result) =
+                                transport.send(Request::VoiceToggle, &worker_stopped);
+                            if !worker_stopped.load(Ordering::Acquire) && !is_stopped(lock) {
+                                push_and_notify(
+                                    &result_hwnd,
+                                    &mailbox,
+                                    conn_id,
+                                    result,
+                                    &notify_hwnd,
+                                );
                             }
                         }
                         Step::Poll(ack) => {
-                            let (conn_id, result) = transport.send(Request::VoicePoll { ack });
-                            if !is_stopped(lock) {
-                                push_and_notify(&result_hwnd, &mailbox, conn_id, result, &notify_hwnd);
+                            let (conn_id, result) =
+                                transport.send(Request::VoicePoll { ack }, &worker_stopped);
+                            if !worker_stopped.load(Ordering::Acquire) && !is_stopped(lock) {
+                                push_and_notify(
+                                    &result_hwnd,
+                                    &mailbox,
+                                    conn_id,
+                                    result,
+                                    &notify_hwnd,
+                                );
                             }
                         }
                     }
                 }
             })
             .map_err(|e| format!("spawn voice pipe worker: {e}"))?;
-        Ok(Self { inbox, cancel_io })
+        Ok(Self {
+            stopped,
+            inbox,
+            cancel_io,
+        })
     }
 
     pub(crate) fn send_toggle(&self) {
@@ -176,6 +365,7 @@ impl VoiceWorker {
     /// Signal stop, wake the worker, cancel any in-flight I/O, and return
     /// immediately without joining the thread (DLL is pinned; worker exits alone).
     pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         {
             let (lock, cv) = &*self.inbox;
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -187,6 +377,12 @@ impl VoiceWorker {
             cv.notify_all();
         }
         (self.cancel_io)();
+    }
+}
+
+impl Drop for VoiceWorker {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -214,10 +410,26 @@ fn push_and_notify<F: Fn(isize)>(
     }
 }
 
-// ── Reentrancy-safe detached window slot with epoch guard ────────────────────
+// ── Reentrancy-safe detached window slot + state-driven sync loop ────────────
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct VoiceWindowDesired<C> {
+    pub view: Option<VoiceView>,
+    pub caret: Option<C>,
+    pub poll_timer_wanted: bool,
+    pub hide_immediately: bool,
+    pub display_or_dpi_changed: bool,
+    pub anim_tick: bool,
+}
+
+impl<C> VoiceWindowDesired<C> {
+    pub(crate) fn needs_window(&self) -> bool {
+        self.view.is_some() || self.poll_timer_wanted
+    }
+}
 
 pub(crate) enum ReattachOutcome<W> {
-    Restored { drain_pending: bool },
+    Restored { drain_pending: bool, dirty: bool },
     Destroy(W),
 }
 
@@ -225,6 +437,9 @@ pub(crate) struct DetachedWindowSlot<W> {
     epoch: u64,
     window: Option<W>,
     detached: bool,
+    dirty: bool,
+    display_dirty: bool,
+    anim_tick_pending: bool,
     result_pending: bool,
 }
 
@@ -234,14 +449,48 @@ impl<W> Default for DetachedWindowSlot<W> {
             epoch: 0,
             window: None,
             detached: false,
+            dirty: false,
+            display_dirty: false,
+            anim_tick_pending: false,
             result_pending: false,
         }
     }
 }
 
 impl<W> DetachedWindowSlot<W> {
+    #[allow(dead_code)]
     pub(crate) fn as_ref(&self) -> Option<&W> {
         self.window.as_ref()
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty || self.display_dirty || self.anim_tick_pending || self.result_pending
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn mark_display_dirty(&mut self) {
+        self.dirty = true;
+        self.display_dirty = true;
+    }
+
+    pub(crate) fn mark_anim_tick(&mut self) {
+        self.dirty = true;
+        self.anim_tick_pending = true;
+    }
+
+    pub(crate) fn take_sync_flags(&mut self) -> (bool, bool) {
+        self.dirty = false;
+        (
+            std::mem::take(&mut self.display_dirty),
+            std::mem::take(&mut self.anim_tick_pending),
+        )
     }
 
     pub(crate) fn detach(
@@ -249,9 +498,12 @@ impl<W> DetachedWindowSlot<W> {
         create_if_missing: bool,
         create: impl FnOnce() -> W,
     ) -> Option<(u64, W)> {
+        if self.detached {
+            return None;
+        }
         let win = match self.window.take() {
             Some(win) => win,
-            None if create_if_missing && !self.detached => create(),
+            None if create_if_missing => create(),
             None => return None,
         };
         self.detached = true;
@@ -268,7 +520,11 @@ impl<W> DetachedWindowSlot<W> {
         self.detached = false;
         self.window = Some(win);
         let drain_pending = std::mem::take(&mut self.result_pending);
-        ReattachOutcome::Restored { drain_pending }
+        let dirty = self.dirty || self.display_dirty || self.anim_tick_pending;
+        ReattachOutcome::Restored {
+            drain_pending,
+            dirty,
+        }
     }
 
     /// Called by `Deactivate`: raises `epoch` so any currently detached window
@@ -277,6 +533,9 @@ impl<W> DetachedWindowSlot<W> {
     pub(crate) fn deactivate(&mut self) -> Option<W> {
         self.epoch = self.epoch.wrapping_add(1);
         self.detached = false;
+        self.dirty = false;
+        self.display_dirty = false;
+        self.anim_tick_pending = false;
         self.result_pending = false;
         self.window.take()
     }
@@ -287,9 +546,71 @@ impl<W> DetachedWindowSlot<W> {
     pub(crate) fn begin_result_drain(&mut self) -> bool {
         if self.detached {
             self.result_pending = true;
+            self.dirty = true;
             return false;
         }
-        self.window.is_some()
+        true
+    }
+}
+
+pub(crate) trait VoiceSyncHost {
+    type Window;
+    type Caret: Clone + PartialEq;
+
+    fn in_edit_session(&self) -> bool;
+    fn begin_sync_pass(&self) -> Option<(u64, Self::Window, VoiceWindowDesired<Self::Caret>)>;
+    fn sync_window(&self, window: &mut Self::Window, desired: VoiceWindowDesired<Self::Caret>);
+    fn finish_sync_pass(&self, epoch: u64, window: Self::Window) -> ReattachOutcome<Self::Window>;
+    fn destroy_window(&self, window: Self::Window);
+    fn drain_results(&self);
+    fn needs_another_pass(&self) -> bool;
+    fn defer_sync_via_message(&self);
+}
+
+/// Single state-driven sync loop for `VoiceWindow`.
+///
+/// Never executes window operations while a TSF edit session is active. When a
+/// synchronous Win32 callback marks the slot dirty while the window is
+/// detached, the outer call observes the dirty mark right after reattaching and
+/// loops around (up to `MAX_VOICE_WINDOW_SYNC_PASSES`, then posts a message to
+/// continue asynchronously).
+pub(crate) fn sync_voice_window_with(host: &impl VoiceSyncHost) {
+    if host.in_edit_session() {
+        host.defer_sync_via_message();
+        return;
+    }
+    for pass in 0..MAX_VOICE_WINDOW_SYNC_PASSES {
+        let Some((epoch, mut win, desired)) = host.begin_sync_pass() else {
+            return;
+        };
+        host.sync_window(&mut win, desired);
+        match host.finish_sync_pass(epoch, win) {
+            ReattachOutcome::Destroy(win) => {
+                host.destroy_window(win);
+                return;
+            }
+            ReattachOutcome::Restored {
+                drain_pending,
+                dirty,
+            } => {
+                if drain_pending {
+                    host.drain_results();
+                }
+                if host.in_edit_session() {
+                    if dirty || host.needs_another_pass() {
+                        host.defer_sync_via_message();
+                    }
+                    return;
+                }
+                if !dirty && !host.needs_another_pass() {
+                    return;
+                }
+                if pass + 1 == MAX_VOICE_WINDOW_SYNC_PASSES {
+                    host.defer_sync_via_message();
+                    return;
+                }
+            }
+        }
     }
 }
 
