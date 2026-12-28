@@ -154,6 +154,7 @@ pub struct IbusDeploymentHint {
     overlay: Option<crate::panel::OverlaySender>,
     cursor: Arc<CursorLocation>,
     normal_state: Mutex<Option<PanelComposition>>,
+    voice_aux: Mutex<Option<(String, bool)>>,
     publication: tokio::sync::Mutex<()>,
     reload_task: OnceLock<tokio::task::AbortHandle>,
     prediction_task: OnceLock<tokio::task::AbortHandle>,
@@ -186,6 +187,7 @@ impl IbusDeploymentHint {
             overlay,
             cursor,
             normal_state: Mutex::new(None),
+            voice_aux: Mutex::new(None),
             publication: tokio::sync::Mutex::new(()),
             reload_task: OnceLock::new(),
             prediction_task: OnceLock::new(),
@@ -255,7 +257,31 @@ impl IbusDeploymentHint {
             .normal_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .voice_aux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         generation
+    }
+
+    pub async fn set_voice_aux(&self, text: Option<String>, force_system_aux: bool) {
+        let next = text.map(|t| (t, force_system_aux));
+        let changed = {
+            let mut slot = self
+                .voice_aux
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *slot == next {
+                false
+            } else {
+                *slot = next;
+                true
+            }
+        };
+        if changed {
+            let generation = self.generation.load(Ordering::AcqRel);
+            self.publish(self.deployment.hint(), generation).await;
+        }
     }
 
     pub async fn key_pressed(self: &Arc<Self>) {
@@ -312,8 +338,14 @@ impl IbusDeploymentHint {
                 auxiliary_preedit,
             });
         let hint = self.deployment.hint();
+        let has_voice_aux = self
+            .voice_aux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
         if hint.is_some()
             || auxiliary_preedit
+            || has_voice_aux
             || previous.is_some_and(|state| state.auxiliary_preedit)
         {
             self.publish(hint, generation).await;
@@ -383,13 +415,23 @@ impl IbusDeploymentHint {
             .clone();
         let has_content = state.as_ref().is_some_and(|state| state.visible);
         let hint = keytao_core::DeploymentState::visible_hint(hint, has_content);
-        let auxiliary = match hint {
-            Some(text) => Some(text),
-            None => state
+        let voice_aux_entry = self
+            .voice_aux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let force_system_aux = voice_aux_entry.as_ref().is_some_and(|(_, force)| *force);
+        let voice_aux = voice_aux_entry.map(|(text, _)| text);
+        // Never mix voice auxiliary text with composition auxiliary text.
+        let auxiliary_owned: Option<String> = match hint {
+            Some(text) => Some(text.to_owned()),
+            None if has_content => state
                 .as_ref()
                 .filter(|state| state.auxiliary_preedit)
-                .map(|state| state.state.preedit.as_str()),
+                .map(|state| state.state.preedit.clone()),
+            None => voice_aux.clone(),
         };
+        let auxiliary = auxiliary_owned.as_deref();
         if let Some(context) = &self.context {
             let _ = context
                 .connection()
@@ -400,15 +442,21 @@ impl IbusDeploymentHint {
                     "UpdateAuxiliaryText",
                     &(
                         ibus_text_variant(auxiliary.unwrap_or_default()),
-                        auxiliary.is_some() && self.overlay.is_none(),
+                        auxiliary.is_some() && (self.overlay.is_none() || force_system_aux),
                     ),
                 )
                 .await;
         }
         if let Some(context) = &self.aux_context {
-            let visible = hint.is_some() && self.overlay.is_none();
+            let kim_aux = if has_content {
+                hint
+            } else {
+                hint.or(voice_aux.as_deref())
+            };
+            let visible = kim_aux.is_some() && (self.overlay.is_none() || force_system_aux);
             let _ =
-                crate::kimpanel::Kimpanel::update_aux(context, hint.unwrap_or_default(), "").await;
+                crate::kimpanel::Kimpanel::update_aux(context, kim_aux.unwrap_or_default(), "")
+                    .await;
             let _ = crate::kimpanel::Kimpanel::show_aux(context, visible).await;
         }
         if let Some(overlay) = &self.overlay {
@@ -521,6 +569,11 @@ pub enum KeyOutcome {
     Forward,
     /// Key was swallowed without mutating composition or panel UI.
     Consumed,
+    /// Esc cancelled an active dictation and must be swallowed.
+    VoiceCancelled,
+    /// Voice shortcut triggered; caller commits any open composition in `state`
+    /// and toggles the shared voice controller.
+    VoiceToggle(Box<ImeState>),
     /// Tear the preedit and candidate UI down, then the client keeps the key.
     ClearUi,
     /// Publish the new IME state.
@@ -535,7 +588,7 @@ impl KeyOutcome {
     pub fn accepted(&self) -> bool {
         match self {
             KeyOutcome::Forward | KeyOutcome::ClearUi => false,
-            KeyOutcome::Consumed => true,
+            KeyOutcome::Consumed | KeyOutcome::VoiceCancelled | KeyOutcome::VoiceToggle(_) => true,
             KeyOutcome::Publish { accepted, .. } => *accepted,
         }
     }
@@ -567,7 +620,9 @@ pub fn normalize_ibus_mods(state: u32) -> u32 {
 }
 
 /// Run one IBus `ProcessKeyEvent` against `session`.
+#[allow(clippy::too_many_arguments)]
 pub fn process_key_event(
+    field: crate::voice::FieldId,
     session: &ImeSession,
     control_alt_tap: &ControlAltTap,
     swallowed_ai_keys: &crate::ai_actions::SwallowedAiKeys,
@@ -616,6 +671,24 @@ pub fn process_key_event(
                 "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
             );
             let before = session.state();
+            let is_voice_shortcut = key_policy::is_configured_voice_shortcut(keyval, state, &before);
+            match crate::voice::global().on_key_press(
+                field,
+                keyval,
+                state,
+                key_policy::is_modifier_keysym(keyval),
+                is_voice_shortcut,
+            ) {
+                crate::voice::KeyIntercept::CancelAndSwallow => {
+                    swallowed_ai_keys.record_swallowed(physical_key);
+                    return KeyOutcome::VoiceCancelled;
+                }
+                crate::voice::KeyIntercept::DismissedError
+                | crate::voice::KeyIntercept::PassThrough => {}
+            }
+            if is_voice_shortcut && !crate::voice::global().is_available() {
+                return KeyOutcome::Forward;
+            }
             match press_route(keyval, state, &before) {
                 PressRoute::SystemShortcut => KeyOutcome::Forward,
                 PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
@@ -638,6 +711,13 @@ pub fn process_key_event(
                             swallowed_ai_keys.record_swallowed(physical_key);
                             crate::ai_actions::launch_ai_action(action);
                             return KeyOutcome::Consumed;
+                        }
+                        if result.state.voice_toggle {
+                            if !crate::voice::global().is_available() {
+                                return KeyOutcome::Forward;
+                            }
+                            swallowed_ai_keys.record_swallowed(physical_key);
+                            return KeyOutcome::VoiceToggle(Box::new(result.state.clone()));
                         }
                     }
                     KeyOutcome::from_result(result)

@@ -12,6 +12,7 @@ use crate::ibus_shared::{
 };
 use crate::kimpanel::{mode_property as kimpanel_mode_property, Kimpanel};
 use crate::panel::{spawn_x11_overlay_panel, OverlayPanelMessage};
+use crate::voice::{self, FieldId, ToggleOutcome};
 use keytao_core::{runtime_log, ImeState};
 use keytao_theme::ThemeResolver;
 use std::{
@@ -59,12 +60,141 @@ struct InputContext {
     theme_resolver: Arc<ThemeResolver>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
+    voice_task: Mutex<Option<tokio::task::AbortHandle>>,
     /// Signal context for the paths the caller does not give one, such as the
     /// `ContentType` property setter.
     signal_ctxt: Option<SignalContext<'static>>,
 }
 
 impl InputContext {
+    fn field_id(&self) -> FieldId {
+        FieldId::IbusContext(self.id)
+    }
+
+    fn stop_voice_task(&self) {
+        if let Some(handle) = self
+            .voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    async fn hide_voice_ui(&self) {
+        let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceHide);
+        self.deployment.set_voice_aux(None, false).await;
+    }
+
+    async fn cancel_voice(&self) {
+        let field = self.field_id();
+        self.stop_voice_task();
+        if voice::global().on_focus_out(field) {
+            self.hide_voice_ui().await;
+        }
+    }
+
+    async fn apply_voice_tick(
+        &self,
+        tick: voice::VoiceTick,
+        ctxt: &SignalContext<'_>,
+    ) -> Option<std::time::Duration> {
+        if let Some(commit) = tick.commit {
+            let active = self.active.lock().await;
+            let is_active = self.is_active(&active);
+            let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
+            if commit.commit_composition_first {
+                clear_preedit(ctxt, kimpanel_ctxt).await;
+                let committed = self.session.commit_composition();
+                if let Some(comp_text) = committed
+                    .committed
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                {
+                    let _ = Self::commit_text(ctxt, ibus_text_variant(comp_text)).await;
+                    self.surrounding_text.apply_commit("", comp_text);
+                }
+                self.clear_ui(ctxt, is_active).await;
+            }
+            // Never log recognized voice text.
+            let ok = Self::commit_text(ctxt, ibus_text_variant(&commit.text))
+                .await
+                .is_ok();
+            if ok {
+                self.surrounding_text.apply_commit("", &commit.text);
+                let _ = Self::require_surrounding_text(ctxt).await;
+            }
+            voice::global().report_commit_result(self.field_id(), commit.id, ok);
+        }
+        if self.deployment.has_overlay() {
+            if let Some(frame) = tick.bar {
+                let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceShow {
+                    owner: self.field_id(),
+                    frame,
+                    anchor: self.cursor.anchor(),
+                });
+            } else {
+                let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceHide);
+            }
+            self.deployment.set_voice_aux(None, false).await;
+        } else {
+            let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceHide);
+            self.deployment
+                .set_voice_aux(tick.auxiliary_text, true)
+                .await;
+        }
+        if tick.next_poll.is_none() {
+            self.stop_voice_task();
+        }
+        tick.next_poll
+    }
+
+    fn ensure_voice_ticker(&self, initial_delay: std::time::Duration) {
+        let Some(ctxt) = self.signal_ctxt.clone() else {
+            return;
+        };
+        let mut slot = self
+            .voice_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let handle = tokio::spawn(async move {
+            let mut delay = initial_delay;
+            loop {
+                tokio::time::sleep(delay).await;
+                let server = ctxt.connection().object_server();
+                let Ok(iface) = server.interface::<_, InputContext>(ctxt.path()).await else {
+                    break;
+                };
+                let guard = iface.get().await;
+                if guard.closed || !crate::reload_bus::engine_enabled() {
+                    if !crate::reload_bus::engine_enabled() {
+                        voice::global().on_daemon_disabled();
+                    } else {
+                        voice::global().on_focus_out(guard.field_id());
+                    }
+                    guard.hide_voice_ui().await;
+                    break;
+                }
+                let state = guard.session.peek_state();
+                let theme = guard.theme_resolver.current();
+                let comp_open = panel_has_composition(&state, &theme.ui)
+                    || !state.preedit.is_empty()
+                    || !state.candidates.is_empty();
+                let tick = voice::global().tick(guard.field_id(), comp_open);
+                match guard.apply_voice_tick(tick, &ctxt).await {
+                    Some(next) => delay = next,
+                    None => break,
+                }
+            }
+        })
+        .abort_handle();
+        *slot = Some(handle);
+    }
+
     fn is_active(&self, active: &Option<FocusedContext>) -> bool {
         active.as_ref().is_some_and(|context| context.id == self.id)
     }
@@ -172,6 +302,10 @@ impl InputContext {
         }
         if change.turned_sensitive {
             tracing::debug!("IBus InputContext: sensitive content type, passing keys through");
+            self.stop_voice_task();
+            if voice::global().on_sensitive_field(self.field_id()) {
+                self.hide_voice_ui().await;
+            }
             self.reset_ui(self.signal_ctxt.as_ref(), false).await;
         }
     }
@@ -365,6 +499,9 @@ impl InputContext {
         }
         let mut active = self.active.lock().await;
         self.activate(&mut active).await;
+        if voice::global().on_focus_in(self.field_id()) {
+            self.hide_voice_ui().await;
+        }
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -381,6 +518,7 @@ impl InputContext {
         self.surrounding_text.invalidate();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
+        self.cancel_voice().await;
         self.session.clear_composition();
         self.reset_ui(Some(&ctxt), true).await;
         runtime_log::drain_key_stats();
@@ -395,6 +533,7 @@ impl InputContext {
         self.surrounding_text.invalidate();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
+        self.cancel_voice().await;
         self.session.clear_composition();
         self.reset_ui(Some(&ctxt), false).await;
     }
@@ -563,6 +702,7 @@ impl InputContext {
         // The decision is shared with the GNOME engine backend; this object only
         // publishes the outcome over org.freedesktop.IBus.InputContext.
         let outcome = ibus_shared::process_key_event(
+            self.field_id(),
             &self.session,
             &self.control_alt_tap,
             &self.swallowed_ai_keys,
@@ -574,7 +714,46 @@ impl InputContext {
         let accepted = outcome.accepted();
         let forwarded_without_ui = matches!(outcome, KeyOutcome::Forward);
         match outcome {
-            KeyOutcome::Forward | KeyOutcome::Consumed => {}
+            KeyOutcome::Forward | KeyOutcome::Consumed => {
+                if !voice::global().is_active_for(self.field_id()) {
+                    self.stop_voice_task();
+                    self.hide_voice_ui().await;
+                }
+            }
+            KeyOutcome::VoiceCancelled => {
+                let tick = voice::global().tick(self.field_id(), false);
+                if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
+                    self.ensure_voice_ticker(delay);
+                }
+            }
+            KeyOutcome::VoiceToggle(ime_state) => {
+                if let Some(text) = ime_state
+                    .committed
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                {
+                    let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
+                    clear_preedit(&ctxt, kimpanel_ctxt).await;
+                    let _ = Self::commit_text(&ctxt, ibus_text_variant(text)).await;
+                    self.surrounding_text.apply_commit("", text);
+                    let _ = Self::require_surrounding_text(&ctxt).await;
+                }
+                self.clear_ui(&ctxt, is_active).await;
+                match voice::global().on_voice_toggle(
+                    self.field_id(),
+                    self.session.input_policy().composing,
+                    crate::reload_bus::engine_enabled(),
+                ) {
+                    ToggleOutcome::Handled(tick) => {
+                        if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
+                            self.ensure_voice_ticker(delay);
+                        }
+                    }
+                    ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => {
+                        return crate::hot_update::KeyReply::new(false, activity);
+                    }
+                }
+            }
             KeyOutcome::ClearUi => {
                 self.clear_ui(&ctxt, is_active).await;
             }
@@ -684,6 +863,7 @@ async fn remove_input_context(server: &ObjectServer, path: &ObjectPath<'_>) -> z
         let mut input = context.get_mut().await;
         input.closed = true;
         runtime_log::drain_key_stats();
+        input.cancel_voice().await;
         input.session.clear_composition();
         input.reset_ui(None, true).await;
     }
@@ -783,6 +963,7 @@ impl IBusBus {
             theme_resolver: self.theme_resolver.clone(),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
+            voice_task: Mutex::new(None),
             signal_ctxt,
         };
         server
@@ -805,6 +986,9 @@ impl IBusBus {
             return Err(zbus::fdo::Error::Failed(e.to_string()));
         }
         deployment.watch_reload(|ctxt| async move {
+            if !crate::reload_bus::engine_enabled() {
+                voice::global().on_daemon_disabled();
+            }
             let server = ctxt.connection().object_server();
             if let Ok(context) = server.interface::<_, InputContext>(ctxt.path()).await {
                 // Serialize reset with key replies that may still be publishing.
