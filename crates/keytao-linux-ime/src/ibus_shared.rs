@@ -510,11 +510,11 @@ pub fn process_key_event(
             KeyOutcome::from_result(session.process_key_result(keyval, shift_key_modifiers(state)))
         }
         KeyPhase::Press => {
+            if swallowed_ai_keys.on_press(physical_key, None) {
+                return KeyOutcome::Consumed;
+            }
             if control_alt_tap.press(keyval, state) {
                 return KeyOutcome::Forward;
-            }
-            if !is_shift_key(keyval) {
-                let _ = swallowed_ai_keys.on_press(physical_key, None);
             }
             tracing::trace!(
                 "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"

@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod ai_actions;
+#[cfg(any(target_os = "linux", test))]
+mod ai_key_tracker;
 #[cfg(target_os = "linux")]
 mod engine;
 mod frontend;

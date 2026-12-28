@@ -690,6 +690,7 @@ impl App {
 
         // Password and PIN fields: nothing reaches librime and nothing is drawn.
         if !self.session.input_policy().composing {
+            self.swallowed_ai_keys.clear();
             self.forward_key_press(evdev_keycode);
             return;
         }
@@ -719,6 +720,9 @@ impl App {
             effective_mods
         };
         let physical_key = crate::ai_actions::LinuxPhysicalKey::new(evdev_keycode, base_sym);
+        if self.swallowed_ai_keys.on_press(physical_key, None) {
+            return;
+        }
 
         let theme = self.theme_resolver.current();
         self.deployment_text = self.deployment.key_pressed();
@@ -742,9 +746,6 @@ impl App {
         if self.control_alt_tap.press(sym_raw, tap_mods) {
             self.forward_key_press(evdev_keycode);
             return;
-        }
-        if !shift_press {
-            let _ = self.swallowed_ai_keys.on_press(physical_key, None);
         }
         if key_policy::should_bypass_empty_composition(sym_raw, dispatch_mods, &before_state) {
             self.forward_key_press(evdev_keycode);

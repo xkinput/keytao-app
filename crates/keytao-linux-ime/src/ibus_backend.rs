@@ -398,6 +398,8 @@ impl InputContext {
         if self.closed {
             return;
         }
+        self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         tracing::debug!("IBus InputContext: Enable");
         self.deployment.reset().await;
         self.publish_current_mode().await;

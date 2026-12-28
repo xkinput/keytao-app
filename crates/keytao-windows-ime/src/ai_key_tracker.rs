@@ -37,8 +37,6 @@ impl PhysicalKey {
 pub(crate) struct ClaimedAiKey {
     pub physical_key: PhysicalKey,
     pub lparam: isize,
-    pub keysym: u32,
-    pub mods: u32,
     pub action: Option<u8>,
 }
 
@@ -66,11 +64,17 @@ impl AiKeyTracker {
 
     /// Run at the start of `OnTestKeyDown` for any non-modifier key.
     /// A new real press clears any stale swallowed record for that physical key.
-    pub fn begin_test_key_down(&mut self, generation: u64, key: PhysicalKey, lparam: isize) {
+    /// Returns `true` when this event is a hardware repeat of a physical key
+    /// already swallowed for an AI shortcut, so repeats stay suppressed even if
+    /// settings reload or modifiers change mid-hold.
+    pub fn begin_test_key_down(&mut self, generation: u64, key: PhysicalKey, lparam: isize) -> bool {
         self.sync_generation(generation);
         self.claimed = None;
-        if !PhysicalKey::is_repeat(lparam) {
+        if PhysicalKey::is_repeat(lparam) {
+            self.swallowed.iter().any(|existing| existing.matches(key))
+        } else {
             self.swallowed.retain(|existing| !existing.matches(key));
+            false
         }
     }
 
@@ -81,7 +85,9 @@ impl AiKeyTracker {
     }
 
     /// Run at the start of `OnKeyDown` for any non-modifier key.
-    /// Returns the binding claimed by `OnTestKeyDown` if it matches this event.
+    /// Returns the binding claimed by `OnTestKeyDown` if it matches this event,
+    /// or a silent repeat claim when a hardware repeat matches an already
+    /// swallowed AI shortcut key.
     pub fn begin_key_down(
         &mut self,
         generation: u64,
@@ -93,10 +99,39 @@ impl AiKeyTracker {
             .claimed
             .take()
             .filter(|claimed| claimed.physical_key.matches(key) && claimed.lparam == lparam);
-        if !PhysicalKey::is_repeat(lparam) {
+        if claimed.is_some() {
+            return claimed;
+        }
+        if PhysicalKey::is_repeat(lparam) {
+            if self.swallowed.iter().any(|existing| existing.matches(key)) {
+                return Some(ClaimedAiKey {
+                    physical_key: key,
+                    lparam,
+                    action: None,
+                });
+            }
+        } else {
             self.swallowed.retain(|existing| !existing.matches(key));
         }
-        claimed
+        None
+    }
+
+    /// Complete a claimed AI key directly in `OnKeyDown` without dispatching
+    /// through the engine again. Records the physical key as swallowed so its
+    /// release is also consumed, and returns the action to launch only on a
+    /// non-repeat press.
+    pub fn consume_claimed_key_down(
+        &mut self,
+        generation: u64,
+        claimed: ClaimedAiKey,
+        lparam: isize,
+    ) -> Option<u8> {
+        self.record_swallowed(generation, claimed.physical_key);
+        if PhysicalKey::is_repeat(lparam) {
+            None
+        } else {
+            claimed.action
+        }
     }
 
     /// Record a physical key whose press was swallowed by an AI shortcut

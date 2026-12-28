@@ -698,6 +698,7 @@ impl App {
 
         // Password and PIN fields: nothing reaches librime and nothing is drawn.
         if !reload_bus::engine_enabled() || !self.session.input_policy().composing {
+            self.swallowed_ai_keys.clear();
             self.forward_unhandled_key(
                 evdev_keycode,
                 key_sym(self.xkb_state.as_ref(), evdev_keycode),
@@ -740,6 +741,9 @@ impl App {
             effective_mods
         };
         let physical_key = crate::ai_actions::LinuxPhysicalKey::new(evdev_keycode, base_sym);
+        if self.swallowed_ai_keys.on_press(physical_key, None) {
+            return;
+        }
 
         let theme = self.theme_resolver.current();
         self.deployment_text = self.deployment.key_pressed();
@@ -766,9 +770,6 @@ impl App {
             }
             self.forward_unhandled_key(evdev_keycode, sym_raw);
             return;
-        }
-        if !shift_press {
-            let _ = self.swallowed_ai_keys.on_press(physical_key, None);
         }
         if key_policy::should_bypass_empty_composition(sym_raw, dispatch_mods, &before_state) {
             self.forward_unhandled_key(evdev_keycode, sym_raw);

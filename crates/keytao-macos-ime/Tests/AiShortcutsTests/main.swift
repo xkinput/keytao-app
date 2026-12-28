@@ -100,4 +100,87 @@ assert(allOff.menuTitle(base: "展开完整 AI 面板", binding: allOff.assistan
 // 5. Invalid JSON returns nil (store keeps fallback/defaults).
 assert(KeyTaoAiShortcuts.decode(json: "{bad") == nil)
 
+// 6. In-IME schema change triggers shortcut + menu refresh (ignoring switcher and empty IDs).
+var tracker = KeyTaoSchemaChangeTracker()
+assert(!tracker.observe(schemaId: "", isPackageSwitcher: false))
+assert(!tracker.observe(schemaId: "keytao", isPackageSwitcher: false),
+       "initial schema observation should not trigger redundant refresh")
+assert(!tracker.observe(schemaId: ".keytao_packages", isPackageSwitcher: true),
+       "opening switcher menu must not trigger refresh")
+assert(!tracker.observe(schemaId: "keytao", isPackageSwitcher: false),
+       "canceling switcher back to same schema must not trigger refresh")
+assert(tracker.observe(schemaId: "custom_conflict", isPackageSwitcher: false),
+       "switching to a different schema must trigger shortcut and menu refresh")
+assert(!tracker.observe(schemaId: "custom_conflict", isPackageSwitcher: false),
+       "staying on the new schema must not trigger refresh again")
+assert(!tracker.observe(schemaId: "", isPackageSwitcher: false),
+       "empty schemaId must not wipe tracked schema")
+assert(tracker.observe(schemaId: "keytao", isPackageSwitcher: false),
+       "switching back to original schema must trigger refresh again")
+
+// Package switcher observed before any baseline schema still refreshes once a schema is picked.
+var coldTracker = KeyTaoSchemaChangeTracker()
+assert(!coldTracker.observe(schemaId: ".keytao_packages", isPackageSwitcher: true))
+assert(coldTracker.observe(schemaId: "custom_conflict", isPackageSwitcher: false))
+
+// 7. Store reports changes and updates existing NSMenu items in place.
+final class MenuTarget: NSObject {
+    @objc func openAssistant(_ sender: Any?) {}
+    @objc func toggleTranslate(_ sender: Any?) {}
+    @objc func togglePolish(_ sender: Any?) {}
+    @objc func redeploy(_ sender: Any?) {}
+}
+let target = MenuTarget()
+let menu = NSMenu(title: "KeyTao")
+let assistantItem = NSMenuItem(
+    title: defaults.menuTitle(base: "AI 润色与翻译", binding: defaults.assistant),
+    action: #selector(MenuTarget.openAssistant(_:)),
+    keyEquivalent: ""
+)
+let translateItem = NSMenuItem(
+    title: defaults.menuTitle(base: "边输边译", binding: defaults.liveTranslate),
+    action: #selector(MenuTarget.toggleTranslate(_:)),
+    keyEquivalent: ""
+)
+let polishItem = NSMenuItem(
+    title: defaults.menuTitle(base: "边输边润色", binding: defaults.livePolish),
+    action: #selector(MenuTarget.togglePolish(_:)),
+    keyEquivalent: ""
+)
+let redeployItem = NSMenuItem(
+    title: "Redeploy KeyTao",
+    action: #selector(MenuTarget.redeploy(_:)),
+    keyEquivalent: ""
+)
+for item in [assistantItem, translateItem, polishItem, redeployItem] {
+    item.target = target
+    menu.addItem(item)
+}
+
+let store = KeyTaoAiShortcutsStore.shared
+assert(!store.update(defaults), "re-applying identical defaults should report unchanged")
+assert(store.update(custom), "updating to changed shortcuts should report changed")
+assert(!store.update(custom), "repeating same shortcuts should report unchanged")
+store.current.applyMenuTitles(
+    to: menu,
+    assistantAction: #selector(MenuTarget.openAssistant(_:)),
+    liveTranslateAction: #selector(MenuTarget.toggleTranslate(_:)),
+    livePolishAction: #selector(MenuTarget.togglePolish(_:))
+)
+assert(assistantItem.title == "AI 润色与翻译 (⌃⇧K)")
+assert(translateItem.title == "边输边译 (F8)")
+assert(polishItem.title == "边输边润色")
+assert(redeployItem.title == "Redeploy KeyTao")
+
+assert(store.update(defaults))
+store.current.applyMenuTitles(
+    to: menu,
+    assistantAction: #selector(MenuTarget.openAssistant(_:)),
+    liveTranslateAction: #selector(MenuTarget.toggleTranslate(_:)),
+    livePolishAction: #selector(MenuTarget.togglePolish(_:))
+)
+assert(assistantItem.title == "AI 润色与翻译 (⌃⌥A)")
+assert(translateItem.title == "边输边译 (⌃⌥T)")
+assert(polishItem.title == "边输边润色 (⌃⌥P)")
+
 print("ai shortcut policy tests passed")
