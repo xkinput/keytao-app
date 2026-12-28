@@ -469,7 +469,7 @@ class AppController extends ChangeNotifier {
         'ink.rea.keytao/window',
       ).invokeMethod<String>('pickLocalSchemeSource');
 
-  static const _maxFontImportBytes = 100 * 1024 * 1024;
+  static const _maxFontImportBytes = 200 * 1024 * 1024;
   static const fontFileTypeGroup = XTypeGroup(
     label: '字体文件',
     extensions: ['ttf', 'otf', 'ttc', 'otc', 'woff', 'woff2'],

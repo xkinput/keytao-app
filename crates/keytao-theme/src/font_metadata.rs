@@ -3,7 +3,7 @@
 //!
 //! Reads only the TTC header, offset tables, table directories, and small
 //! metadata tables (`name`, `OS/2`, `head`, `post`) via positioned seeks so a
-//! 100 MiB font costs only a few kilobytes of I/O and memory.
+//! large font costs only a few kilobytes of I/O and memory.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-pub const MAX_FONT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_FONT_FILE_BYTES: u64 = 200 * 1024 * 1024;
 /// Raised from 32 to 128 so real CJK/UI collections (Sarasa Gothic 48 faces,
 /// Inter 36, Source Han Sans 45, Source Han Serif 35, Source Han Mono 70) work.
 pub const MAX_FACES_PER_FILE: u32 = 128;

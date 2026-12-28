@@ -2264,17 +2264,17 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         let theme_path = dir.path().join("theme.yaml");
 
-        // 1) WOFF2 declaring totalSfntSize = 200 MiB -> REASON_TOO_LARGE immediately.
+        // 1) WOFF2 declaring one byte more than the limit -> REASON_TOO_LARGE immediately.
         let mut declared_oversize_woff2 = encode_woff2_from_sfnt(&build_minimal_ttf("Big", 400, false));
         declared_oversize_woff2[16..20]
-            .copy_from_slice(&((200 * 1024 * 1024) as u32).to_be_bytes());
+            .copy_from_slice(&(MAX_FONT_BYTES as u32 + 1).to_be_bytes());
         let p1 = src.join("declared_big.woff2");
         fs::write(&p1, &declared_oversize_woff2).unwrap();
 
-        // 2) WOFF1 declaring totalSfntSize = 200 MiB -> REASON_TOO_LARGE immediately.
+        // 2) WOFF1 declaring one byte more than the limit -> REASON_TOO_LARGE immediately.
         let mut declared_oversize_woff1 = encode_woff1_from_sfnt(&build_minimal_ttf("Big1", 400, false));
         declared_oversize_woff1[16..20]
-            .copy_from_slice(&((200 * 1024 * 1024) as u32).to_be_bytes());
+            .copy_from_slice(&(MAX_FONT_BYTES as u32 + 1).to_be_bytes());
         let p2 = src.join("declared_big.woff");
         fs::write(&p2, &declared_oversize_woff1).unwrap();
 
