@@ -92,8 +92,8 @@ Future<bool?> askThemeOverwrite(
               ClipRRect(
                 borderRadius: BorderRadius.circular(AppRadius.md),
                 child: SizedBox(
-                  width: 160,
-                  height: 104,
+                  width: 144,
+                  height: 160,
                   child: ThemeThumbnail(
                     controller: controller,
                     theme: existing,

@@ -595,6 +595,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.editorPreview = false,
     this.showToolbar = true,
     this.fullHeight = false,
+    this.previewWidth,
     this.layoutOverride,
     this.layoutJsonOverride,
     this.toolbarButtonsOverride,
@@ -628,6 +629,7 @@ class MobileKeyboardPreview extends StatelessWidget {
   final bool editorPreview;
   final bool showToolbar;
   final bool fullHeight;
+  final double? previewWidth;
   final Map<String, dynamic>? layoutOverride;
   final String? layoutJsonOverride;
   final List<Map<String, dynamic>>? toolbarButtonsOverride;
@@ -895,8 +897,12 @@ class MobileKeyboardPreview extends StatelessWidget {
     final ios = platform == TargetPlatform.iOS;
     final android = platform == TargetPlatform.android;
     final mobilePreview = ios || android;
-    final screen = MediaQuery.sizeOf(context);
-    final width = mobilePreview && screen.width > 0 ? screen.width : 390.0;
+    final screen = previewWidth != null
+        ? Size(previewWidth!, 0)
+        : MediaQuery.sizeOf(context);
+    final width =
+        previewWidth ??
+        (mobilePreview && screen.width > 0 ? screen.width : 390.0);
     final wide = screen.shortestSide >= 600 && screen.width >= 600;
     final compactLandscape =
         mobilePreview && screen.width > screen.height && !wide;

@@ -84,7 +84,11 @@ void main() {
       await tester.pumpWidget(
         KeyTaoTheme(
           platform: BridgePlatform.macOs,
-          home: FScaffold(child: ThemeLibrarySection(controller: controller)),
+          home: FScaffold(
+            child: SingleChildScrollView(
+              child: ThemeLibrarySection(controller: controller),
+            ),
+          ),
         ),
       );
       await tester.pumpAndSettle();

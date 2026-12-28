@@ -464,11 +464,10 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               ? null
               : look == null
               ? SizedBox(
-                  width: 240,
+                  width: 120,
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
-                    centerCandidate: true,
                   ),
                 )
               : buildMarketCandidatePreview(
@@ -484,11 +483,10 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               ? null
               : look == null
               ? SizedBox(
-                  width: 240,
+                  width: 180,
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
-                    centerCandidate: true,
                   ),
                 )
               : SizedBox(
@@ -544,11 +542,10 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               ? null
               : kb == null
               ? SizedBox(
-                  width: 240,
+                  width: 180,
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
-                    centerCandidate: true,
                   ),
                 )
               : PhoneFrame(

@@ -585,7 +585,10 @@ void main() {
 
           // Built-in theme: menu must NOT have 「分享到在线市场」.
           final builtInMenu = byLabel('KeyTao 默认 主题操作');
-          await tester.ensureVisible(builtInMenu);
+          await Scrollable.ensureVisible(
+            tester.element(builtInMenu),
+            alignment: 0.5,
+          );
           await settleMarket(tester);
           await tester.tap(builtInMenu);
           await settleMarket(tester);
@@ -598,14 +601,20 @@ void main() {
 
           // Switch to 「我的」 tab.
           final mineTab = find.textContaining(RegExp(r'^我的 \d')).last;
-          await tester.ensureVisible(mineTab);
+          await Scrollable.ensureVisible(
+            tester.element(mineTab),
+            alignment: 0.5,
+          );
           await settleMarket(tester);
           await tester.tap(mineTab);
           await settleMarket(tester);
 
           // Own theme: menu MUST show 「分享到在线市场」 and open MarketSharePage locked to it.
           final ownMenu = byLabel('青瓷 · 夏 主题操作');
-          await tester.ensureVisible(ownMenu);
+          await Scrollable.ensureVisible(
+            tester.element(ownMenu),
+            alignment: 0.5,
+          );
           await settleMarket(tester);
           await tester.tap(ownMenu);
           await settleMarket(tester);

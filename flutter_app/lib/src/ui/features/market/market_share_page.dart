@@ -467,6 +467,7 @@ class _MarketSharePageState extends State<MarketSharePage> {
                         key: ValueKey('market-pick-theme-${theme.id}'),
                         name: theme.name,
                         selected: theme.id == _pickedId,
+                        aspectRatio: ThemeThumbnail.ratio,
                         thumb: ThemeThumbnail(
                           controller: _controller,
                           theme: theme,
@@ -484,6 +485,7 @@ class _MarketSharePageState extends State<MarketSharePage> {
                         key: ValueKey('market-pick-keyboard-${keyboard.id}'),
                         name: keyboard.name,
                         selected: keyboard.id == _pickedId,
+                        aspectRatio: KeyboardThumb.ratio,
                         thumb: ColoredBox(
                           color: AppPalette.of(context).stageFill,
                           child: KeyboardThumb(
@@ -699,12 +701,14 @@ class _PickCard extends StatelessWidget {
     super.key,
     required this.name,
     required this.selected,
+    required this.aspectRatio,
     required this.thumb,
     required this.onPress,
   });
 
   final String name;
   final bool selected;
+  final double aspectRatio;
   final Widget thumb;
   final VoidCallback? onPress;
 
@@ -738,7 +742,7 @@ class _PickCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               AspectRatio(
-                aspectRatio: ThemeThumbnail.ratio,
+                aspectRatio: aspectRatio,
                 child: DecoratedBox(
                   decoration: BoxDecoration(color: palette.stageFill),
                   child: thumb,
