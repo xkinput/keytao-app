@@ -1,4 +1,4 @@
-//! Configurable desktop AI action shortcuts (Windows and Linux).
+//! Configurable desktop AI action shortcuts (Windows, Linux, and macOS).
 //!
 //! Storage lives in `keytao-ime.json` beside `switcherHotkey` and reuses the
 //! desktop shortcut chord parser in `switcher_model`.
@@ -72,14 +72,18 @@ impl AiShortcutAction {
 
     pub const fn default_spec(self, platform: AiShortcutPlatform) -> Option<&'static str> {
         match (self, platform) {
-            (Self::Assistant, AiShortcutPlatform::Windows | AiShortcutPlatform::Linux) => {
-                Some("Control+Alt+a")
+            (
+                Self::Assistant,
+                AiShortcutPlatform::Windows | AiShortcutPlatform::Linux | AiShortcutPlatform::MacOs,
+            ) => Some("Control+Alt+a"),
+            (Self::LiveTranslate, AiShortcutPlatform::Windows | AiShortcutPlatform::MacOs) => {
+                Some("Control+Alt+t")
             }
-            (Self::LiveTranslate, AiShortcutPlatform::Windows) => Some("Control+Alt+t"),
             (Self::LiveTranslate, AiShortcutPlatform::Linux) => Some("Control+Alt+y"),
-            (Self::LivePolish, AiShortcutPlatform::Windows | AiShortcutPlatform::Linux) => {
-                Some("Control+Alt+p")
-            }
+            (
+                Self::LivePolish,
+                AiShortcutPlatform::Windows | AiShortcutPlatform::Linux | AiShortcutPlatform::MacOs,
+            ) => Some("Control+Alt+p"),
             (_, AiShortcutPlatform::Unsupported) => None,
         }
     }
@@ -89,6 +93,7 @@ impl AiShortcutAction {
 pub enum AiShortcutPlatform {
     Windows,
     Linux,
+    MacOs,
     Unsupported,
 }
 
@@ -102,10 +107,20 @@ impl AiShortcutPlatform {
         {
             Self::Linux
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             Self::Unsupported
         }
+    }
+
+    /// Windows and Linux dispatch AI shortcuts through `runtime/session/keys.rs`;
+    /// macOS evaluates them directly in IMKit (`AiAssistantPanel` / `AiLiveBarPanel`).
+    pub const fn handles_in_core(self) -> bool {
+        matches!(self, Self::Windows | Self::Linux)
     }
 }
 
@@ -211,7 +226,14 @@ impl AiShortcuts {
 
     pub fn menu_label(&self, action: AiShortcutAction) -> String {
         match self.get(action).resolve(action, self.platform) {
-            Some((spec, _)) => format!("{} ({})", action.label(), format_menu_shortcut(&spec)),
+            Some((spec, _)) => {
+                let formatted = if self.platform == AiShortcutPlatform::MacOs {
+                    format_macos_shortcut(&spec)
+                } else {
+                    format_menu_shortcut(&spec)
+                };
+                format!("{} ({formatted})", action.label())
+            }
             None => action.label().to_owned(),
         }
     }
@@ -266,18 +288,110 @@ impl AiShortcuts {
         mask: u32,
         blocked: &[SchemaShortcut],
     ) -> Option<AiShortcutAction> {
+        if !self.platform.handles_in_core() {
+            return None;
+        }
         self.effective_bindings(blocked)
             .into_iter()
             .find_map(|(action, _, shortcut)| shortcut.matches_ai_key(key, mask).then_some(action))
     }
 
     pub fn apply_to_state(&self, state: &mut ImeState, blocked: &[SchemaShortcut]) {
+        if !self.platform.handles_in_core() {
+            state.ai_shortcuts.clear();
+            return;
+        }
         state.ai_shortcuts = self
             .effective_bindings(blocked)
             .into_iter()
             .map(|(_, _, shortcut)| shortcut)
             .collect();
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAiShortcut {
+    pub is_default: bool,
+    pub spec: String,
+    pub display: String,
+    pub key: u32,
+    pub modifiers: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAiShortcuts {
+    pub assistant: Option<ResolvedAiShortcut>,
+    pub live_translate: Option<ResolvedAiShortcut>,
+    pub live_polish: Option<ResolvedAiShortcut>,
+}
+
+pub fn resolve_ai_shortcuts_for_root(
+    root: &Path,
+    platform: AiShortcutPlatform,
+) -> ResolvedAiShortcuts {
+    let shortcuts = read_ai_shortcuts_for_platform(root, platform);
+    let mut blocked = active_switcher_shortcuts(root);
+    blocked.extend(active_english_switch_shortcuts(root));
+    let mut resolved = ResolvedAiShortcuts::default();
+    for (action, spec, shortcut) in shortcuts.effective_bindings(&blocked) {
+        let is_default = action
+            .default_spec(platform)
+            .and_then(|def| SchemaShortcut::parse(def, "always"))
+            .is_some_and(|def| def.same_chord(shortcut));
+        let display = if platform == AiShortcutPlatform::MacOs {
+            format_macos_shortcut(&spec)
+        } else {
+            format_menu_shortcut(&spec)
+        };
+        let binding = ResolvedAiShortcut {
+            is_default,
+            spec,
+            display,
+            key: shortcut.key,
+            modifiers: shortcut.modifiers,
+        };
+        match action {
+            AiShortcutAction::Assistant => resolved.assistant = Some(binding),
+            AiShortcutAction::LiveTranslate => resolved.live_translate = Some(binding),
+            AiShortcutAction::LivePolish => resolved.live_polish = Some(binding),
+        }
+    }
+    resolved
+}
+
+pub fn format_macos_shortcut(spec: &str) -> String {
+    spec.split('+')
+        .map(|part| match part {
+            "Control" => "⌃".to_owned(),
+            "Alt" => "⌥".to_owned(),
+            "Shift" => "⇧".to_owned(),
+            "space" => "Space".to_owned(),
+            "grave" => "`".to_owned(),
+            "minus" => "-".to_owned(),
+            "equal" => "=".to_owned(),
+            "bracketleft" => "[".to_owned(),
+            "bracketright" => "]".to_owned(),
+            "backslash" => "\\".to_owned(),
+            "semicolon" => ";".to_owned(),
+            "apostrophe" => "'".to_owned(),
+            "comma" => ",".to_owned(),
+            "period" => ".".to_owned(),
+            "slash" => "/".to_owned(),
+            "BackSpace" => "⌫".to_owned(),
+            "Return" => "↩".to_owned(),
+            "Escape" => "⎋".to_owned(),
+            "Tab" => "⇥".to_owned(),
+            "Delete" => "⌦".to_owned(),
+            "Page_Up" => "PageUp".to_owned(),
+            "Page_Down" => "PageDown".to_owned(),
+            other if other.len() == 1 && other.as_bytes()[0].is_ascii_alphabetic() => {
+                other.to_ascii_uppercase()
+            }
+            other => other.to_owned(),
+        })
+        .collect()
 }
 
 pub fn format_menu_shortcut(spec: &str) -> String {
@@ -489,6 +603,30 @@ mod tests {
             "AI 润色与翻译 (Ctrl+Shift+K)"
         );
         assert_eq!(linux.menu_label(AiShortcutAction::LivePolish), "边输边润色");
+
+        let mut mac = AiShortcuts::for_platform(AiShortcutPlatform::MacOs);
+        assert_eq!(
+            mac.menu_label(AiShortcutAction::Assistant),
+            "AI 润色与翻译 (⌃⌥A)"
+        );
+        assert_eq!(
+            mac.menu_label(AiShortcutAction::LiveTranslate),
+            "边输边译 (⌃⌥T)"
+        );
+        assert_eq!(
+            mac.menu_label(AiShortcutAction::LivePolish),
+            "边输边润色 (⌃⌥P)"
+        );
+        mac.set(
+            AiShortcutAction::Assistant,
+            AiShortcut::parse("ctrl+shift+k").unwrap(),
+        );
+        mac.set(AiShortcutAction::LivePolish, AiShortcut::Disabled);
+        assert_eq!(
+            mac.menu_label(AiShortcutAction::Assistant),
+            "AI 润色与翻译 (⌃⇧K)"
+        );
+        assert_eq!(mac.menu_label(AiShortcutAction::LivePolish), "边输边润色");
     }
 
     #[test]
