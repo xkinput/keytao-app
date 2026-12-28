@@ -78,21 +78,21 @@ final class KeyTaoIOSKeywordStore {
     static let shared = KeyTaoIOSKeywordStore()
 
     struct Snapshot {
-        let emoji: [String: [String]]
-        let symbol: [String: [String]]
         let baseEmojiIndex: KeyTaoCharacterSearchIndex
         let baseSymbolIndex: KeyTaoCharacterSearchIndex
     }
 
     private let queue = DispatchQueue(label: "ink.rea.keytao.keyboard.keywords", qos: .utility)
     private let lock = NSLock()
+    private var generation: UInt64 = 0
     private var loaded = false
     private var loading = false
-    private var emojiKeywordsMap: [String: [String]] = [:]
-    private var symbolKeywordsMap: [String: [String]] = [:]
     private var baseEmojiIndex = KeyTaoCharacterSearchIndex(entries: [])
     private var baseSymbolIndex = KeyTaoCharacterSearchIndex(entries: [])
     private var completionHandlers: [() -> Void] = []
+
+    /// Test hook to simulate delayed or custom keyword loading on the background queue.
+    var loaderOverrideForTesting: (() -> Snapshot)?
 
     var isLoaded: Bool {
         lock.lock()
@@ -100,12 +100,16 @@ final class KeyTaoIOSKeywordStore {
         return loaded
     }
 
+    var isLoading: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return loading
+    }
+
     func snapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
         return Snapshot(
-            emoji: emojiKeywordsMap,
-            symbol: symbolKeywordsMap,
             baseEmojiIndex: baseEmojiIndex,
             baseSymbolIndex: baseSymbolIndex
         )
@@ -123,26 +127,41 @@ final class KeyTaoIOSKeywordStore {
             return
         }
         loading = true
+        let loadGeneration = generation
+        let loader = loaderOverrideForTesting ?? Self.loadAllFromBundle
         lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            let built = Self.loadAllFromBundle()
+            let built: Snapshot = autoreleasepool { loader() }
             self.lock.lock()
+            guard self.generation == loadGeneration else {
+                self.lock.unlock()
+                return
+            }
             if !self.loaded {
-                self.emojiKeywordsMap = built.emoji
-                self.symbolKeywordsMap = built.symbol
                 self.baseEmojiIndex = built.baseEmojiIndex
                 self.baseSymbolIndex = built.baseSymbolIndex
                 self.loaded = true
             }
             self.loading = false
             let handlers = self.completionHandlers
-            self.completionHandlers.removeAll()
+            self.completionHandlers.removeAll(keepingCapacity: false)
             self.lock.unlock()
             DispatchQueue.main.async {
                 for handler in handlers { handler() }
             }
         }
+    }
+
+    func release() {
+        lock.lock()
+        generation &+= 1
+        baseEmojiIndex = KeyTaoCharacterSearchIndex(entries: [])
+        baseSymbolIndex = KeyTaoCharacterSearchIndex(entries: [])
+        loaded = false
+        loading = false
+        completionHandlers.removeAll(keepingCapacity: false)
+        lock.unlock()
     }
 
     func loadSynchronouslyIfNeeded() {
@@ -151,12 +170,12 @@ final class KeyTaoIOSKeywordStore {
             lock.unlock()
             return
         }
+        let loadGeneration = generation
+        let loader = loaderOverrideForTesting ?? Self.loadAllFromBundle
         lock.unlock()
-        let built = Self.loadAllFromBundle()
+        let built: Snapshot = autoreleasepool { loader() }
         lock.lock()
-        if !loaded {
-            emojiKeywordsMap = built.emoji
-            symbolKeywordsMap = built.symbol
+        if self.generation == loadGeneration && !loaded {
             baseEmojiIndex = built.baseEmojiIndex
             baseSymbolIndex = built.baseSymbolIndex
             loaded = true
@@ -169,34 +188,34 @@ final class KeyTaoIOSKeywordStore {
         let emojiOrdered = emoji.keys.sorted().map { ($0, emoji[$0] ?? []) }
         let symbolOrdered = symbol.keys.sorted().map { ($0, symbol[$0] ?? []) }
         lock.lock()
-        emojiKeywordsMap = emoji
-        symbolKeywordsMap = symbol
+        generation &+= 1
         baseEmojiIndex = KeyTaoCharacterSearchIndex(orderedEntries: emojiOrdered)
         baseSymbolIndex = KeyTaoCharacterSearchIndex(orderedEntries: symbolOrdered)
         loaded = true
         loading = false
+        completionHandlers.removeAll(keepingCapacity: false)
         lock.unlock()
     }
 
     private static func loadAllFromBundle() -> Snapshot {
-        let emojiOrdered = loadOrdered(named: "emoji-keywords-zh")
-        let symbolOrdered = loadOrdered(named: "symbol-keywords")
-        let emojiMap = Dictionary(uniqueKeysWithValues: emojiOrdered)
-        let symbolMap = Dictionary(uniqueKeysWithValues: symbolOrdered)
+        let emojiIndex: KeyTaoCharacterSearchIndex = autoreleasepool {
+            loadIndex(named: "emoji-keywords-zh")
+        }
+        let symbolIndex: KeyTaoCharacterSearchIndex = autoreleasepool {
+            loadIndex(named: "symbol-keywords")
+        }
         return Snapshot(
-            emoji: emojiMap,
-            symbol: symbolMap,
-            baseEmojiIndex: KeyTaoCharacterSearchIndex(orderedEntries: emojiOrdered),
-            baseSymbolIndex: KeyTaoCharacterSearchIndex(orderedEntries: symbolOrdered)
+            baseEmojiIndex: emojiIndex,
+            baseSymbolIndex: symbolIndex
         )
     }
 
-    private static func loadOrdered(named name: String) -> [(String, [String])] {
+    private static func loadIndex(named name: String) -> KeyTaoCharacterSearchIndex {
         guard let url = KeyTaoIOSBundle.url(forResource: name, withExtension: "json"),
-              let data = try? Data(contentsOf: url) else {
-            return []
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return KeyTaoCharacterSearchIndex(entries: [])
         }
-        return KeyTaoCharacterSearchIndex.parseOrderedKeywordJSON(data)
+        return KeyTaoCharacterSearchIndex(keywordJSONData: data)
     }
 }
 
@@ -1391,6 +1410,33 @@ final class KeyTaoIOSKeyboardView: UIView {
         return keyRects.first { $0.spec.action?.type == KeyTaoCommandType.keyboardPicker }?.rect
     }
 
+    private var usesKeywordStore: Bool {
+        isEmojiSearching || isEmojiLayer || layerMode.isSymbol
+    }
+
+    func ensureKeywordsLoadedIfNeeded() {
+        guard usesKeywordStore, !KeyTaoIOSKeywordStore.shared.isLoaded else { return }
+        KeyTaoIOSKeywordStore.shared.preload { [weak self] in
+            guard let self else { return }
+            self.cachedEmojiSearchIndex = nil
+            self.cachedSymbolSearchIndex = nil
+            self.cachedIndexKeywordsLoaded = false
+            self.accessibilityElementsDirty = true
+            if self.isEmojiSearching {
+                self.refreshSearchResults()
+                self.invalidateLayoutAndDisplay()
+            }
+        }
+    }
+
+    func releaseKeywordCaches() {
+        cachedEmojiSearchIndex = nil
+        cachedSymbolSearchIndex = nil
+        cachedIndexKeywordsLoaded = false
+        KeyTaoIOSKeywordStore.shared.release()
+        accessibilityElementsDirty = true
+    }
+
     func releaseCaches() {
         cancelPressEffects()
         pressFxStyles.removeAll()
@@ -1403,8 +1449,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         expandedCandidateItemsCache = []
         cachedLogoImage = nil
         schemaLogoImage = nil
-        cachedEmojiSearchIndex = nil
-        cachedSymbolSearchIndex = nil
+        releaseKeywordCaches()
         customKeySoundPlayer.release()
         layer.contents = nil
         invalidateLayoutAndDisplay()
@@ -2201,16 +2246,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         mediumHapticGenerator.prepare()
         selectionHapticGenerator.prepare()
         notificationHapticGenerator.prepare()
-        KeyTaoIOSKeywordStore.shared.preload { [weak self] in
-            guard let self else { return }
-            self.cachedEmojiSearchIndex = nil
-            self.cachedSymbolSearchIndex = nil
-            self.accessibilityElementsDirty = true
-            if self.isEmojiSearching {
-                self.refreshSearchResults()
-                self.invalidateLayoutAndDisplay()
-            }
-        }
     }
 
     @objc private func dismissKeyboard() {
@@ -3922,7 +3957,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             return elements
         }
         let viewport = CGRect(x: 0, y: keyboardScrollViewportTop, width: bounds.width, height: keyboardScrollViewportHeight)
-        let keywordSnapshot = KeyTaoIOSKeywordStore.shared.snapshot()
+        let keywordSnapshot: KeyTaoIOSKeywordStore.Snapshot? = (keyRectsCategorized || isEmojiSearching)
+            ? KeyTaoIOSKeywordStore.shared.snapshot()
+            : nil
         for (keyIndex, key) in keyRects.enumerated() {
             let visibleRect: CGRect
             switch key.role {
@@ -3983,8 +4020,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             if key.role == .browseCell || key.role == .searchResult {
                 let ch = (key.spec.value?.isEmpty == false ? key.spec.value! : key.spec.label)
                 let isEmoji = key.role == .searchResult ? key.isEmojiResult : isEmojiLayer
-                let primaryKeyword = (isEmoji ? keywordSnapshot.emoji[ch] : keywordSnapshot.symbol[ch])?
-                    .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                let primaryKeyword = keywordSnapshot.flatMap {
+                    (isEmoji ? $0.baseEmojiIndex : $0.baseSymbolIndex).firstKeyword(for: ch)
+                }
                 element.accessibilityLabel = primaryKeyword ?? ch
             } else {
                 element.accessibilityLabel = keyAccessibilityLabel(key.spec)
@@ -4776,6 +4814,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             searchSymbolResults = []
             return
         }
+        ensureKeywordsLoadedIfNeeded()
         let recEmoji = visibleRecentList(recentEmojis)
         let recSymbol = visibleRecentList(recentSymbols)
         let query = effectiveSearchQuery().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9947,6 +9986,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             guard delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
         }
         navigation.navigate(to: action)
+        ensureKeywordsLoadedIfNeeded()
         if let restoreEnglish = restoredSearchEndEnglish {
             delegate?.keyboardView(self, searchDidEnd: restoreEnglish)
         }

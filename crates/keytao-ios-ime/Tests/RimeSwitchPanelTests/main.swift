@@ -1068,4 +1068,86 @@ do {
     }
 }
 
+// =========================================================================
+// 9. Review round 1 (4): Keyword store is lazy (0 work on normal typing),
+//    typing before load finishes populates results on completion, and
+//    releaseCaches / hiding frees everything; open page reloads on use.
+// =========================================================================
+do {
+    KeyTaoIOSKeywordStore.shared.release()
+    var loaderCalls = 0
+    let gate = DispatchSemaphore(value: 0)
+    KeyTaoIOSKeywordStore.shared.loaderOverrideForTesting = {
+        loaderCalls += 1
+        gate.wait()
+        return KeyTaoIOSKeywordStore.Snapshot(
+            baseEmojiIndex: KeyTaoCharacterSearchIndex(orderedEntries: [("🐱", ["猫", "cat"]), ("⭐", ["星星", "star"])]),
+            baseSymbolIndex: KeyTaoCharacterSearchIndex(orderedEntries: [("→", ["箭头", "arrow"])])
+        )
+    }
+    defer {
+        KeyTaoIOSKeywordStore.shared.loaderOverrideForTesting = nil
+        KeyTaoIOSKeywordStore.shared.release()
+    }
+
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    var memCfg = config
+    memCfg.customRows["symbols_emoji_face"] = [
+        [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+         KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+        [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    let spy = SpyDelegate()
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: memCfg, theme: theme, state: .empty)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    kb.layoutSubviews()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(!KeyTaoIOSKeywordStore.shared.isLoaded && !KeyTaoIOSKeywordStore.shared.isLoading && loaderCalls == 0,
+           "normal typing on letters must not load keyword store")
+
+    // Open search and type before background load finishes
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    kb.setSearchQueryForTesting("猫")
+    kb.layoutSubviews()
+    expect(KeyTaoIOSKeywordStore.shared.isLoading, "opening emoji/search triggers background keyword load")
+
+    // Unblock background load and pump main runloop -> results appear automatically
+    gate.signal()
+    let deadline = Date(timeIntervalSinceNow: 2.0)
+    while !KeyTaoIOSKeywordStore.shared.isLoaded && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(KeyTaoIOSKeywordStore.shared.isLoaded, "keyword store finished loading in background")
+    let elemsAfterLoad = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(elemsAfterLoad.contains(where: { $0.accessibilityLabel == "猫" }),
+           "typing before keywords loaded must populate search result as soon as load finishes")
+
+    // Memory warning (releaseCaches) frees everything
+    kb.releaseCaches()
+    expect(!KeyTaoIOSKeywordStore.shared.isLoaded, "releaseCaches must free keyword store")
+
+    // Open search page reloads on next search update
+    gate.signal()
+    kb.setSearchQueryForTesting("star")
+    let deadline2 = Date(timeIntervalSinceNow: 2.0)
+    while !KeyTaoIOSKeywordStore.shared.isLoaded && Date() < deadline2 {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(KeyTaoIOSKeywordStore.shared.isLoaded, "open search page must reload keywords after memory warning")
+    let elemsReloaded = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(elemsReloaded.contains(where: { $0.accessibilityLabel == "星星" }),
+           "reloaded search must find matching result")
+
+    // Hiding keyboard (releaseKeywordCaches) frees everything
+    kb.releaseKeywordCaches()
+    expect(!KeyTaoIOSKeywordStore.shared.isLoaded, "releaseKeywordCaches must free keyword store")
+}
+
 print("PASS: RimeSwitchPanelTests")
