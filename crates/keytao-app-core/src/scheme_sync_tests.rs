@@ -169,8 +169,24 @@ fn profile_strips_retired_built_in_themes_and_keeps_current_ones() {
         "keytao.windows",
         "keytao.gnome",
     ] {
-        assert_eq!(sanitize_profile_settings(&ui(current)), ui(current), "{current}");
+        // Built-in themes carry only theme_id + color_scheme + local behavior flags, never look fields.
+        assert_eq!(
+            sanitize_profile_settings(&ui(current)),
+            json!({"ime_ui": {
+                "theme_id": current, "color_scheme": "dark", "embedded_composition": true,
+            }}),
+            "{current}"
+        );
     }
+    // Own copy keeps only the choices that were passed (plus style_choices_only).
+    let own = json!({"ime_ui": {
+        "theme_id": "my.blank-2",
+        "color_scheme": "dark",
+        "style_choices_only": true,
+        "accent_color": "#D87A32",
+        "embedded_composition": true,
+    }});
+    assert_eq!(sanitize_profile_settings(&own), own);
     assert_eq!(sanitize_profile_settings(&json!({})), json!({}));
 }
 

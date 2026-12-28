@@ -5729,8 +5729,9 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  bool get _hasExplicitThemeChoice {
-    final ui = uiSettings;
+  bool get _hasExplicitThemeChoice => _hasExplicitThemeChoiceFor(uiSettings);
+
+  bool _hasExplicitThemeChoiceFor(ImeUiSettingsDto? ui) {
     if (ui == null) return activeThemeId != null;
     if (!ui.themeExists) return false;
     final path = ui.themePath;
@@ -5798,32 +5799,54 @@ class AppController extends ChangeNotifier {
           'floating_landscape_scale': input.floatingLandscapeScale,
         },
       if (ui != null)
-        'ime_ui': {
-          if (_hasExplicitThemeChoice &&
-              activeThemeId != null &&
-              activeThemeId!.isNotEmpty)
-            'theme_id': activeThemeId,
-          'color_scheme': ui.colorScheme.name,
-          if (ui.themePath == null || _hasExplicitThemeChoice) ...{
-            if (ui.accentColorOverride != null)
-              'accent_color': ui.accentColorOverride,
-            'corner_radius': ui.cornerRadius,
-            'background_color': ui.backgroundColor,
-          },
-          if (!isMobile) ...{
-            'orientation': ui.orientation.name,
-            'font_size': ui.fontSize,
-            'embedded_composition': ui.embeddedComposition,
-            'hide_candidate_panel': ui.hideCandidatePanel,
-            if (ui.candidatePanelMaxWidth != null)
-              'candidate_panel_max_width': ui.candidatePanelMaxWidth,
-          },
-          if (isWindows) 'show_tray_mode_indicator': ui.showTrayModeIndicator,
-        },
+        'ime_ui': _imeUiSyncSnapshot(ui),
       if (!isMobile && _desktopEnglishMode != null)
         'desktop_english_mode': desktopEnglishMode.name,
       if (!isMobile) 'desktop_english_switch_key': desktopEnglishSwitchKey,
       if (!isMobile) 'desktop_switcher_hotkey': desktopSwitcherHotkey,
+    };
+  }
+
+  Map<String, dynamic> _imeUiSyncSnapshot(ImeUiSettingsDto ui) {
+    final hasChoice = _hasExplicitThemeChoice;
+    final id = activeThemeId;
+    final hasThemeId = hasChoice && id != null && id.isNotEmpty;
+    final isBuiltIn = hasThemeId && id.startsWith('keytao.');
+    final changed = changedThemeControls;
+    final accentChanged = changed != null
+        ? changed['accent'] == true
+        : ui.accentColorOverride != null;
+    final accentValue = ui.accentColorOverride ?? ui.accentColor;
+    final radiusChanged = changed != null
+        ? changed['cornerRadius'] == true
+        : ui.cornerRadius != null;
+    final backgroundChanged = changed != null
+        ? changed['background'] == true
+        : ui.backgroundColor.isNotEmpty;
+    final orientationChanged = changed?['orientation'] == true;
+    final fontSizeChanged = changed?['fontSize'] == true;
+    return {
+      if (hasThemeId) 'theme_id': id,
+      'color_scheme': ui.colorScheme.name,
+      if (hasThemeId && !isBuiltIn) ...{
+        'style_choices_only': true,
+        if (accentChanged && accentValue.isNotEmpty)
+          'accent_color': accentValue,
+        if (radiusChanged && ui.cornerRadius != null)
+          'corner_radius': ui.cornerRadius,
+        if (backgroundChanged && ui.backgroundColor.isNotEmpty)
+          'background_color': ui.backgroundColor,
+        if (!isMobile && orientationChanged)
+          'orientation': ui.orientation.name,
+        if (!isMobile && fontSizeChanged) 'font_size': ui.fontSize,
+      },
+      if (!isMobile) ...{
+        'embedded_composition': ui.embeddedComposition,
+        'hide_candidate_panel': ui.hideCandidatePanel,
+        if (ui.candidatePanelMaxWidth != null)
+          'candidate_panel_max_width': ui.candidatePanelMaxWidth,
+      },
+      if (isWindows) 'show_tray_mode_indicator': ui.showTrayModeIndicator,
     };
   }
 
@@ -5933,6 +5956,9 @@ class AppController extends ChangeNotifier {
         final ui = settings['ime_ui'];
         final otherUi = otherSettings['ime_ui'];
         if (ui is Map<String, dynamic> && otherUi is Map) {
+          if (!otherUi.containsKey('style_choices_only')) {
+            ui.remove('style_choices_only');
+          }
           if (isMobile) {
             for (final key in const [
               'orientation',
@@ -6228,38 +6254,80 @@ class AppController extends ChangeNotifier {
     if (settings['ime_ui'] is Map) {
       if (isAndroid) await _requireStorage();
       final ui = settings['ime_ui'] as Map;
-      if (ui['theme_id'] case final String themeId when themeId.isNotEmpty) {
+      final incomingThemeId = ui['theme_id'] as String?;
+      final hasIncomingThemeId =
+          incomingThemeId != null && incomingThemeId.isNotEmpty;
+      final isBuiltInThemeId =
+          hasIncomingThemeId && incomingThemeId.startsWith('keytao.');
+      var appliedIncomingTheme = false;
+      if (hasIncomingThemeId) {
         try {
-          await core.applyTheme(id: themeId);
-          activeThemeId = themeId;
+          await core.applyTheme(id: incomingThemeId);
+          activeThemeId = incomingThemeId;
+          appliedIncomingTheme = true;
           themeLibraryRevision++;
           skinRevision++;
         } catch (_) {
-          // Local device may not have a custom theme ID; still apply UI overrides below.
+          // Local device may not have this theme ID (retired built-in or unknown custom theme).
         }
       }
       final current = await core.getImeUiSettings();
+      final localIsUnchosen =
+          !_hasExplicitThemeChoiceFor(current) && !appliedIncomingTheme;
+      final trustedChoices = ui['style_choices_only'] == true;
+      // Built-in themes (present or retired) never carry style overrides; older versions
+      // always sent theme-owned look fields with them. An unchosen device is never turned
+      // into a copy by a sync.
+      final allowStyleOverrides = !isBuiltInThemeId && !localIsUnchosen;
+      final allowNonAccentOverrides = allowStyleOverrides && trustedChoices;
+
+      const radiusChanged = 1;
+      const backgroundChanged = 2;
+      const orientationChanged = 4;
+      const fontSizeChanged = 8;
+      var changedFields = 0;
+
+      final accentToApply =
+          allowStyleOverrides ? ui['accent_color'] as String? : null;
+      double? radiusToApply = current.cornerRadius;
+      if (allowNonAccentOverrides && ui.containsKey('corner_radius')) {
+        radiusToApply = (ui['corner_radius'] as num?)?.toDouble();
+        changedFields |= radiusChanged;
+      }
+      var backgroundToApply = current.backgroundColor;
+      if (allowNonAccentOverrides && ui['background_color'] is String) {
+        backgroundToApply = ui['background_color'] as String;
+        changedFields |= backgroundChanged;
+      }
+      var orientationToApply = current.orientation;
+      if (!isMobile && allowNonAccentOverrides && ui['orientation'] is String) {
+        orientationToApply = PanelOrientationDto.values.firstWhere(
+          (value) => value.name == ui['orientation'],
+          orElse: () => current.orientation,
+        );
+        changedFields |= orientationChanged;
+      }
+      var fontSizeToApply = current.fontSize;
+      if (!isMobile && allowNonAccentOverrides && ui['font_size'] is num) {
+        fontSizeToApply = (ui['font_size'] as num).toDouble();
+        changedFields |= fontSizeChanged;
+      }
+
       uiSettings = await core.setImeUiSettings(
         colorScheme: UiColorSchemeDto.values.firstWhere(
           (value) => value.name == ui['color_scheme'],
           orElse: () => current.colorScheme,
         ),
-        orientation: isMobile
-            ? current.orientation
-            : PanelOrientationDto.values.firstWhere(
-                (value) => value.name == ui['orientation'],
-                orElse: () => current.orientation,
-              ),
-        accentColor: ui['accent_color'] as String?,
-        cornerRadius: ui.containsKey('corner_radius')
-            ? (ui['corner_radius'] as num?)?.toDouble()
-            : current.cornerRadius,
-        backgroundColor:
-            ui['background_color'] as String? ?? current.backgroundColor,
-        fontSize: isMobile
-            ? current.fontSize
-            : (ui['font_size'] as num?)?.toDouble() ?? current.fontSize,
+        orientation: orientationToApply,
+        accentColor: accentToApply,
+        cornerRadius: radiusToApply,
+        backgroundColor: backgroundToApply,
+        fontSize: fontSizeToApply,
+        changedFields: changedFields,
       );
+      if (appliedIncomingTheme || changedFields != 0 || accentToApply != null) {
+        await _refreshActiveThemeId();
+      }
       if (ui['embedded_composition'] case final bool value when !isMobile) {
         uiSettings = await core.setImeEmbeddedComposition(embedded: value);
       }
@@ -8156,6 +8224,8 @@ class AppController extends ChangeNotifier {
           await save();
           if (uiSettings?.themePath != null) {
             await _refreshActiveThemeId();
+          } else {
+            await _refreshChangedThemeControls();
           }
           await _persistSchemeSettings();
         },

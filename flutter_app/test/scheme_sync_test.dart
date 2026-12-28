@@ -19,20 +19,32 @@ class SyncCore implements RustLibApi {
   final appliedThemes = <String>[];
   String? accentOverride;
   String? writtenAccent;
+  int? writtenChangedFields;
   double? radius;
   String background = '';
+  double fontSize = 24;
+  PanelOrientationDto orientation = PanelOrientationDto.vertical;
   String? themePath;
+  Set<String> knownThemes = const {};
+  Map<String, bool> changedControls = {
+    'accent': false,
+    'background': false,
+    'cornerRadius': false,
+    'fontWeight': false,
+    'orientation': false,
+    'fontSize': false,
+  };
   ImeUiSettingsDto get ui => ImeUiSettingsDto(
     colorScheme: UiColorSchemeDto.auto,
     effectiveColorScheme: EffectiveColorSchemeDto.dark,
-    orientation: PanelOrientationDto.vertical,
+    orientation: orientation,
     embeddedComposition: true,
     hideCandidatePanel: true,
     showTrayModeIndicator: true,
     effectiveEmbeddedComposition: true,
     accentColor: accentOverride ?? '#4A8DF6',
     accentColorOverride: accentOverride,
-    fontSize: 24,
+    fontSize: fontSize,
     cornerRadius: radius,
     backgroundColor: background,
     themeExists: true,
@@ -53,16 +65,57 @@ class SyncCore implements RustLibApi {
     if (method.contains('GetImeUiSettings')) {
       return Future<ImeUiSettingsDto>.value(ui);
     }
+    if (method.contains('GetThemeEditor')) {
+      return Future<String>.value(
+        jsonEncode({'changedControls': changedControls}),
+      );
+    }
     if (method.contains('SetImeUiSettings')) {
       writtenAccent = invocation.namedArguments[#accentColor] as String?;
-      accentOverride = writtenAccent ?? accentOverride;
-      radius = invocation.namedArguments[#cornerRadius] as double?;
-      background = invocation.namedArguments[#backgroundColor] as String;
+      writtenChangedFields = invocation.namedArguments[#changedFields] as int?;
+      final fields = writtenChangedFields;
+      if (writtenAccent != null) {
+        accentOverride = writtenAccent;
+        changedControls = {...changedControls, 'accent': true};
+      }
+      if (fields == null || (fields & 1) != 0) {
+        radius = invocation.namedArguments[#cornerRadius] as double?;
+        changedControls = {...changedControls, 'cornerRadius': radius != null};
+      }
+      if (fields == null || (fields & 2) != 0) {
+        background = invocation.namedArguments[#backgroundColor] as String;
+        changedControls = {
+          ...changedControls,
+          'background': background.isNotEmpty,
+        };
+      }
+      if (fields == null || (fields & 4) != 0) {
+        orientation =
+            invocation.namedArguments[#orientation] as PanelOrientationDto;
+        changedControls = {...changedControls, 'orientation': true};
+      }
+      if (fields == null || (fields & 8) != 0) {
+        fontSize = invocation.namedArguments[#fontSize] as double;
+        changedControls = {...changedControls, 'fontSize': true};
+      }
       return Future<ImeUiSettingsDto>.value(ui);
     }
     if (method.contains('ApplyTheme')) {
       final id = invocation.namedArguments[#id] as String;
+      if (knownThemes.isNotEmpty && !knownThemes.contains(id)) {
+        throw StateError('Unknown theme: $id');
+      }
       appliedThemes.add(id);
+      if (id.startsWith('keytao.')) {
+        changedControls = {
+          'accent': false,
+          'background': false,
+          'cornerRadius': false,
+          'fontWeight': false,
+          'orientation': false,
+          'fontSize': false,
+        };
+      }
       return Future<void>.value();
     }
     if (method.contains('GetSchemeSyncState') ||
@@ -192,12 +245,14 @@ void main() {
           ),
           android: SyncAndroidHost(),
         );
+        controller.activeThemeId = 'my.blank-2';
         expect(await controller.saveUi(cornerRadius: 24), isTrue);
         expect(api.writtenAccent, isNull);
         expect(api.savedSettings!['ime_ui'], {
+          'theme_id': 'my.blank-2',
           'color_scheme': 'auto',
+          'style_choices_only': true,
           'corner_radius': 24.0,
-          'background_color': '',
         });
         expect(await controller.saveUi(accentColor: '#123456'), isTrue);
         expect(api.writtenAccent, '#123456');
@@ -205,6 +260,7 @@ void main() {
         expect(api.writtenAccent, isNull);
         expect(api.savedSettings!['ime_ui']['accent_color'], '#123456');
         api.accentOverride = null;
+        api.changedControls = {...api.changedControls, 'accent': false};
         expect(await controller.saveUi(backgroundColor: '#ABCDEF'), isTrue);
         expect(api.writtenAccent, isNull);
         expect(
@@ -214,7 +270,7 @@ void main() {
         controller.pendingCloudProfile = {
           ...api.profile,
           'settings': {
-            'ime_ui': {'corner_radius': 8},
+            'ime_ui': {'style_choices_only': true, 'corner_radius': 8},
           },
         };
         expect(await controller.applyCloudProfile(), isTrue);
@@ -225,16 +281,33 @@ void main() {
     );
   }
 
-  testWidgets('desktop export keeps the complete IME UI settings', (
+  testWidgets('desktop export sends only changed controls for own copies', (
     tester,
   ) async {
+    controller.activeThemeId = 'my.macos-2';
     expect(await controller.saveUi(cornerRadius: 24), isTrue);
     expect(api.savedSettings!['ime_ui'], {
+      'theme_id': 'my.macos-2',
       'color_scheme': 'auto',
-      'orientation': 'vertical',
+      'style_choices_only': true,
       'corner_radius': 24.0,
-      'background_color': '',
-      'font_size': 24.0,
+      'embedded_composition': true,
+      'hide_candidate_panel': true,
+    });
+    expect(
+      await controller.saveUi(
+        orientation: PanelOrientationDto.horizontal,
+        fontSize: 20,
+      ),
+      isTrue,
+    );
+    expect(api.savedSettings!['ime_ui'], {
+      'theme_id': 'my.macos-2',
+      'color_scheme': 'auto',
+      'style_choices_only': true,
+      'corner_radius': 24.0,
+      'orientation': 'horizontal',
+      'font_size': 20.0,
       'embedded_composition': true,
       'hide_candidate_panel': true,
     });
@@ -552,7 +625,7 @@ void main() {
   );
 
   testWidgets(
-    'unchosen platform default does not travel as a chosen theme_id in sync',
+    'sync sends choices not looks for unchosen, built-in, and own copies',
     (tester) async {
       final dir = Directory.systemTemp.createTempSync('keytao-sync-unchosen-');
       addTearDown(() => dir.deleteSync(recursive: true));
@@ -562,27 +635,175 @@ void main() {
       api
         ..themePath = themeFile.path
         ..radius = 15
-        ..background = '#F9F9F9';
+        ..background = '#F9F9F9'
+        ..fontSize = 17.0
+        ..orientation = PanelOrientationDto.horizontal;
       controller.activeThemeId = 'keytao.macos';
 
-      // Unchosen theme.yaml (no themeId) must not export theme_id or theme-owned style fields.
+      // Unchosen theme.yaml (no themeId) exports NONE of theme_id/accent/radius/bg/orientation/font_size.
       expect(await controller.saveUi(colorScheme: UiColorSchemeDto.dark), isTrue);
       final unchosenUi = api.savedSettings!['ime_ui'] as Map<String, dynamic>;
-      expect(unchosenUi.containsKey('theme_id'), isFalse);
-      expect(unchosenUi.containsKey('corner_radius'), isFalse);
-      expect(unchosenUi.containsKey('background_color'), isFalse);
+      for (final key in const [
+        'theme_id',
+        'accent_color',
+        'corner_radius',
+        'background_color',
+        'orientation',
+        'font_size',
+      ]) {
+        expect(unchosenUi.containsKey(key), isFalse, reason: 'unchosen omits $key');
+      }
       expect(unchosenUi['color_scheme'], 'auto');
 
-      // Once user explicitly chooses a theme (themeId written), theme_id travels in sync.
+      // Built-in theme exports ONLY theme_id and color_scheme (+ local flags), NEVER look fields.
       themeFile.writeAsStringSync(
         'version: 2\nthemeId: keytao.blank\nui:\n  colorScheme: dark\n',
       );
       controller.activeThemeId = 'keytao.blank';
       expect(await controller.saveUi(colorScheme: UiColorSchemeDto.dark), isTrue);
-      final chosenUi = api.savedSettings!['ime_ui'] as Map<String, dynamic>;
-      expect(chosenUi['theme_id'], 'keytao.blank');
-      expect(chosenUi['corner_radius'], 15.0);
-      expect(chosenUi['background_color'], '#F9F9F9');
+      final builtInUi = api.savedSettings!['ime_ui'] as Map<String, dynamic>;
+      expect(builtInUi['theme_id'], 'keytao.blank');
+      for (final key in const [
+        'accent_color',
+        'corner_radius',
+        'background_color',
+        'orientation',
+        'font_size',
+      ]) {
+        expect(builtInUi.containsKey(key), isFalse, reason: 'built-in omits $key');
+      }
+
+      // Own copy with only background changed exports theme_id + background_color only.
+      themeFile.writeAsStringSync(
+        'version: 2\nthemeId: my.blank-2\nui:\n  colorScheme: dark\n',
+      );
+      controller.activeThemeId = 'my.blank-2';
+      api.changedControls = {
+        'accent': false,
+        'background': true,
+        'cornerRadius': false,
+        'fontWeight': false,
+        'orientation': false,
+        'fontSize': false,
+      };
+      expect(await controller.saveUi(colorScheme: UiColorSchemeDto.dark), isTrue);
+      final ownUi = api.savedSettings!['ime_ui'] as Map<String, dynamic>;
+      expect(ownUi['theme_id'], 'my.blank-2');
+      expect(ownUi['background_color'], '#F9F9F9');
+      expect(ownUi['style_choices_only'], isTrue);
+      for (final key in const [
+        'accent_color',
+        'corner_radius',
+        'orientation',
+        'font_size',
+      ]) {
+        expect(ownUi.containsKey(key), isFalse, reason: 'own copy omits unchanged $key');
+      }
+    },
+  );
+
+  testWidgets(
+    'receiving sync ignores look fields on built-in/old profiles and never forks an unchosen device',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-sync-recv-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final themeFile = File('${dir.path}/theme.yaml')
+        ..writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+      api
+        ..themePath = themeFile.path
+        ..knownThemes = {'keytao.blank', 'keytao.macos', 'keytao.windows'}
+        ..radius = 14
+        ..background = '#EFEFEF'
+        ..fontSize = 14.0
+        ..orientation = PanelOrientationDto.horizontal;
+      controller.activeThemeId = 'keytao.windows';
+
+      // 1. Old unchosen macOS device sends font_size: 17, orientation: horizontal, bg, radius ->
+      //    unchosen Windows ignores all style overrides and is never turned into a copy.
+      controller.pendingCloudProfile = {
+        ...api.profile,
+        'settings': {
+          'ime_ui': {
+            'color_scheme': 'auto',
+            'accent_color': '#D87A32',
+            'corner_radius': 15.0,
+            'background_color': '#F9F9F9',
+            'orientation': 'vertical',
+            'font_size': 17.0,
+          },
+        },
+      };
+      expect(await controller.applyCloudProfile(), isTrue);
+      expect(api.writtenAccent, isNull);
+      expect(api.writtenChangedFields, 0);
+      expect(api.fontSize, 14.0);
+      expect(api.background, '#EFEFEF');
+
+      // 2. Old device sends built-in theme_id with look fields -> applies theme_id, ignores look fields.
+      controller.pendingCloudProfile = {
+        ...api.profile,
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'color_scheme': 'auto',
+            'accent_color': '#D87A32',
+            'corner_radius': 12.0,
+            'background_color': '#F5F5F2',
+            'orientation': 'vertical',
+            'font_size': 19.0,
+          },
+        },
+      };
+      expect(await controller.applyCloudProfile(), isTrue);
+      expect(api.appliedThemes, ['keytao.blank']);
+      expect(api.writtenAccent, isNull);
+      expect(api.writtenChangedFields, 0);
+
+      // 3. Old device sends unknown custom theme_id with accent + look fields ->
+      //    on a device with an explicit theme choice, keeps ONLY accent_color and ignores look fields.
+      themeFile.writeAsStringSync(
+        'version: 2\nthemeId: keytao.blank\nui:\n  colorScheme: auto\n',
+      );
+      controller.activeThemeId = 'keytao.blank';
+      controller.pendingCloudProfile = {
+        ...api.profile,
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'my.unknown-old',
+            'color_scheme': 'auto',
+            'accent_color': '#D87A32',
+            'corner_radius': 20.0,
+            'background_color': '#1A2B3C',
+            'orientation': 'vertical',
+            'font_size': 22.0,
+          },
+        },
+      };
+      expect(await controller.applyCloudProfile(), isTrue);
+      expect(api.writtenAccent, '#D87A32');
+      expect(api.writtenChangedFields, 0);
+      expect(api.background, '#EFEFEF');
+      expect(api.fontSize, 14.0);
+
+      // 4. Old device sends retired built-in theme_id with accent + look fields -> ignores ALL.
+      api.writtenAccent = null;
+      controller.pendingCloudProfile = {
+        ...api.profile,
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.calm',
+            'color_scheme': 'auto',
+            'accent_color': '#0F9F8F',
+            'corner_radius': 14.0,
+            'background_color': '#EEF3F1',
+            'orientation': 'vertical',
+            'font_size': 18.0,
+          },
+        },
+      };
+      expect(await controller.applyCloudProfile(), isTrue);
+      expect(api.writtenAccent, isNull);
+      expect(api.writtenChangedFields, 0);
     },
   );
 }
