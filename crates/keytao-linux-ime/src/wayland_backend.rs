@@ -68,9 +68,10 @@ use crate::{
     },
     ibus_shared::is_shift_key,
     panel::{load_font, CardEntrance, PanelPointerState, PanelRenderer, WaylandPanel},
-    panel_hit::{PanelClick, PanelHitAreas},
+    panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
     surrounding::SurroundingText,
+    voice::{self, FieldId, KeyIntercept, ToggleOutcome, VoiceBarFrame},
     wayland_common::{
         deadline_active, key_repeats, key_sym, mode_hint_deadline, panel_poll_timeout_ms,
         poll_timeout_ms, preedit_cursor_bytes, strip_stale_corrections, take_expired_deadline,
@@ -182,6 +183,11 @@ struct App {
     ime_state: Option<ImeState>,
     ascii_mode: bool,
     mode_hint_until: Option<Instant>,
+    field_epoch: u64,
+    voice_bar: Option<VoiceBarFrame>,
+    voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
+    voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
+    voice_poll_ms: i32,
 }
 
 impl App {
@@ -233,7 +239,100 @@ impl App {
             ascii_mode: false,
             mode_hint_until: None,
             wayland_unavailable: false,
+            field_epoch: 1,
+            voice_bar: None,
+            voice_buttons: Vec::new(),
+            voice_pressed: None,
+            voice_poll_ms: -1,
         }
+    }
+
+    fn field_id(&self) -> FieldId {
+        FieldId::WaylandWlroots(self.field_epoch)
+    }
+
+    fn clear_voice_ui(&mut self) {
+        self.voice_bar = None;
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
+        self.voice_poll_ms = -1;
+    }
+
+    fn cancel_voice(&mut self, qh: &QueueHandle<Self>) {
+        let had_bar = self.voice_bar.is_some();
+        let cancelled = voice::global().on_focus_out(self.field_id());
+        self.clear_voice_ui();
+        if had_bar || cancelled {
+            self.redraw_panel(qh);
+        }
+    }
+
+    fn voice_button_at(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> Option<keytao_theme::voice_bar::VoiceBarButtonAction> {
+        let fx = x as f32;
+        let fy = y as f32;
+        self.voice_buttons.iter().find_map(|(r, action)| {
+            (fx >= r.x && fx <= r.x + r.width && fy >= r.y && fy <= r.y + r.height)
+                .then_some(*action)
+        })
+    }
+
+    fn apply_voice_tick(&mut self, tick: voice::VoiceTick, qh: &QueueHandle<Self>) {
+        self.voice_poll_ms = tick.poll_timeout_ms();
+        if let Some(commit) = tick.commit {
+            let theme = self.theme_resolver.current();
+            if commit.commit_composition_first {
+                let committed = self.session.commit_composition();
+                self.apply_state_to_input_method(&committed, &theme);
+                self.ime_state = None;
+            }
+            let ok = if let Some(im) = &self.input_method {
+                // Never log recognized voice text.
+                im.commit_string(commit.text.clone());
+                im.commit(self.serial);
+                self.surrounding_text.apply_commit("", &commit.text);
+                true
+            } else {
+                false
+            };
+            voice::global().report_commit_result(self.field_id(), commit.id, ok);
+        }
+        let had_bar = self.voice_bar.is_some();
+        self.voice_bar = tick.bar;
+        if self.voice_bar.is_some() {
+            if self.panel_surface.is_none() {
+                self.create_panel_popup(qh);
+            }
+            self.panel_visible = true;
+            let theme = self.theme_resolver.current();
+            self.redraw_panel_with_theme(&theme, qh);
+        } else if had_bar {
+            self.voice_buttons.clear();
+            self.voice_pressed = None;
+            let theme = self.theme_resolver.current();
+            self.redraw_panel_with_theme(&theme, qh);
+        }
+        if tick.next_poll.is_none() {
+            self.voice_poll_ms = -1;
+        }
+    }
+
+    fn tick_voice(&mut self, qh: &QueueHandle<Self>) {
+        let field = self.field_id();
+        if !voice::global().is_active_for(field) && self.voice_bar.is_none() {
+            self.voice_poll_ms = -1;
+            return;
+        }
+        let state = self.session.peek_state();
+        let theme = self.theme_resolver.current();
+        let comp_open = panel_has_composition(&state, &theme.ui)
+            || !state.preedit.is_empty()
+            || !state.candidates.is_empty();
+        let tick = voice::global().tick(field, comp_open);
+        self.apply_voice_tick(tick, qh);
     }
 
     fn setup_ime(&mut self, qh: &QueueHandle<Self>) {
@@ -320,6 +419,8 @@ impl App {
         self.panel_redraw_pending = false;
         self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
         self.panel_pointer.clear();
         self.card_entrance.clear();
         self.ime_state = None;
@@ -356,9 +457,73 @@ impl App {
                 .and_then(|state| state.switch_hint.as_deref())
         });
         if state.is_none() && !show_hint && deployment_hint.is_none() {
+            if let Some(frame) = self.voice_bar.clone() {
+                let Some(slot) = self.panel_buffers.available_slot() else {
+                    self.panel_redraw_pending = true;
+                    return;
+                };
+                self.panel_redraw_pending = false;
+                let scale = self.panel_scale.scale(surface);
+                let rendered = renderer.render_wayland_voice_bar(&frame, scale, theme);
+                if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
+                    self.hide_panel_popup();
+                    return;
+                }
+                let buffer = match self.panel_buffers.write(
+                    slot,
+                    shm,
+                    qh,
+                    (rendered.width, rendered.height),
+                    rendered.raster_width,
+                    &rendered.pixels,
+                ) {
+                    Ok(buffer) => buffer,
+                    Err(e) => {
+                        tracing::warn!("failed to write voice bar SHM buffer: {e}");
+                        return;
+                    }
+                };
+                if let Some(compositor) = self.compositor.as_ref() {
+                    let region = compositor.create_region(qh, ());
+                    for (rect, _) in &rendered.buttons {
+                        let rx = rect.x.floor().max(0.0) as i32;
+                        let ry = rect.y.floor().max(0.0) as i32;
+                        let rw = rect.width.ceil().max(0.0) as i32;
+                        let rh = rect.height.ceil().max(0.0) as i32;
+                        if rw > 0 && rh > 0 {
+                            region.add(rx, ry, rw, rh);
+                        }
+                    }
+                    surface.set_input_region(Some(&region));
+                    region.destroy();
+                }
+                self.panel_scale.configure_surface(
+                    surface,
+                    rendered.logical_width,
+                    rendered.logical_height,
+                );
+                surface.attach(Some(buffer), 0, 0);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, 0, rendered.width as i32, rendered.height as i32);
+                } else {
+                    surface.damage(
+                        0,
+                        0,
+                        rendered.logical_width as i32,
+                        rendered.logical_height as i32,
+                    );
+                }
+                surface.commit();
+                self.panel_hit_areas = PanelHitAreas::default();
+                self.voice_buttons = rendered.buttons;
+                self.panel_visible = true;
+                return;
+            }
             self.hide_panel_popup();
             return;
         }
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
         let Some(slot) = self.panel_buffers.available_slot() else {
             self.panel_redraw_pending = true;
             self.card_entrance.expire_if_finished(Instant::now());
@@ -468,7 +633,7 @@ impl App {
         }
         let show_hint = deadline_active(self.mode_hint_until);
         self.ime_state = Some(state);
-        if has_content || show_hint || self.deployment_text.is_some() {
+        if has_content || show_hint || self.deployment_text.is_some() || self.voice_bar.is_some() {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
@@ -564,6 +729,10 @@ impl App {
             self.swallowed_ai_keys.clear();
             self.deployment.reset();
             self.deployment_text = None;
+            if voice::global().on_sensitive_field(self.field_id()) {
+                self.clear_voice_ui();
+                self.hide_panel_popup();
+            }
         }
         let previous = self.session.input_policy();
         self.session.set_input_policy(policy);
@@ -602,13 +771,25 @@ impl App {
             self.deactivate_deadline,
             self.key_repeat.next_deadline(),
         ]);
-        panel_poll_timeout_ms(
+        let mut timeout = panel_poll_timeout_ms(
             base,
             self.panel_visible && self.card_entrance.is_active(),
             self.panel_buffers.available_slot().is_some(),
             self.is_prediction_loading(),
             self.deployment_text.is_some(),
-        )
+        );
+        if self.voice_poll_ms >= 0 {
+            let effective_voice =
+                if self.voice_poll_ms <= 16 && self.panel_buffers.available_slot().is_none() {
+                    80
+                } else {
+                    self.voice_poll_ms
+                };
+            if timeout < 0 || effective_voice < timeout {
+                timeout = effective_voice;
+            }
+        }
+        timeout
     }
 
     fn refresh_deployment_hint(
@@ -662,6 +843,10 @@ impl App {
         self.session.clear_composition();
         self.clear_client_preedit();
         self.mode_hint_until = None;
+        if !reload_bus::engine_enabled() {
+            voice::global().on_daemon_disabled();
+            self.clear_voice_ui();
+        }
         self.hide_panel_popup();
         self.deployment_text = None;
 
@@ -796,6 +981,30 @@ impl App {
         }
         self.prune_session_corrections();
         let before_state = self.session.state();
+        let is_voice_shortcut =
+            key_policy::is_configured_voice_shortcut(sym_raw, dispatch_mods, &before_state);
+        match voice::global().on_key_press(
+            self.field_id(),
+            sym_raw,
+            dispatch_mods,
+            key_policy::is_modifier_keysym(sym_raw),
+            is_voice_shortcut,
+        ) {
+            KeyIntercept::CancelAndSwallow => {
+                self.swallowed_ai_keys.record_swallowed(physical_key);
+                self.tick_voice(qh);
+                return;
+            }
+            KeyIntercept::DismissedError => {
+                self.clear_voice_ui();
+                self.redraw_panel_with_theme(&theme, qh);
+            }
+            KeyIntercept::PassThrough => {}
+        }
+        if is_voice_shortcut && !voice::global().is_available() {
+            self.forward_unhandled_key(evdev_keycode, sym_raw);
+            return;
+        }
         self.refresh_deployment_hint(Some(&theme), qh);
         let tap_mods = ControlAltTap::xkb_modifiers(sym_raw, self.mods, self.xkb_state.as_ref());
         if self.control_alt_tap.press(sym_raw, tap_mods) {
@@ -850,6 +1059,38 @@ impl App {
             self.swallowed_ai_keys.record_swallowed(physical_key);
             crate::ai_actions::launch_ai_action(action);
             return;
+        }
+        if result.state.voice_toggle {
+            if !voice::global().is_available() {
+                self.forward_unhandled_key(evdev_keycode, sym_raw);
+                return;
+            }
+            self.swallowed_ai_keys.record_swallowed(physical_key);
+            if result
+                .state
+                .committed
+                .as_deref()
+                .is_some_and(|t| !t.is_empty())
+                || !before_state.preedit.is_empty()
+                || !before_state.candidates.is_empty()
+            {
+                self.apply_state_to_input_method(&result.state, &theme);
+                self.ime_state = None;
+            }
+            match voice::global().on_voice_toggle(
+                self.field_id(),
+                self.session.input_policy().composing,
+                reload_bus::engine_enabled(),
+            ) {
+                ToggleOutcome::Handled(tick) => {
+                    self.apply_voice_tick(tick, qh);
+                    return;
+                }
+                ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => {
+                    self.forward_unhandled_key(evdev_keycode, sym_raw);
+                    return;
+                }
+            }
         }
 
         let ime_state = result.state;
@@ -1160,6 +1401,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
     ) {
         match event {
             zwp_input_method_v2::Event::Activate => {
+                state.cancel_voice(qh);
+                state.field_epoch = state.field_epoch.wrapping_add(1);
+                let _ = voice::global().on_focus_in(state.field_id());
                 state.control_alt_tap.clear();
                 state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
@@ -1176,6 +1420,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 tracing::debug!("IME activate pending until done");
             }
             zwp_input_method_v2::Event::Deactivate => {
+                state.cancel_voice(qh);
                 state.control_alt_tap.clear();
                 state.swallowed_ai_keys.clear();
                 state.surrounding_text.invalidate();
@@ -1277,6 +1522,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 }
             }
             zwp_input_method_v2::Event::Unavailable => {
+                state.cancel_voice(qh);
                 runtime_log::drain_key_stats();
                 state.surrounding_text.invalidate();
                 // KDE Plasma: this fires when another IME (Fcitx5, IBus, Maliit) already
@@ -1638,6 +1884,26 @@ impl Dispatch<WlPointer, ()> for App {
                 let Some((x, y)) = state.pointer_pos else {
                     return;
                 };
+                if !state.voice_buttons.is_empty() {
+                    let hit = state.voice_button_at(x, y);
+                    match button_state {
+                        WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                            state.voice_pressed = hit;
+                        }
+                        WEnum::Value(wl_pointer::ButtonState::Released) => {
+                            if let (Some(p), Some(r)) = (state.voice_pressed.take(), hit) {
+                                if p == r {
+                                    voice::launch_button_action(r);
+                                    voice::global().dismiss_error(state.field_id());
+                                    state.clear_voice_ui();
+                                    state.redraw_panel(qh);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let click = state.panel_hit_areas.click_at(x, y);
                 match button_state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => {
@@ -1785,6 +2051,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }
+        app.tick_voice(&qh);
 
         let write_blocked = match queue.flush() {
             Ok(()) => {
