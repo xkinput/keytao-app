@@ -193,11 +193,7 @@ class KeytaoSenseVoiceTest {
 
         override fun read(buffer: ShortArray): Int {
             if (releaseCount.get() > 0) return -1
-            val item = try {
-                queue.poll(2, TimeUnit.SECONDS)
-            } catch (_: InterruptedException) {
-                return -1
-            } ?: return 0
+            val item = queue.poll() ?: return 0
             return when (item) {
                 is Item.Code -> item.rc
                 is Item.Chunk -> {
