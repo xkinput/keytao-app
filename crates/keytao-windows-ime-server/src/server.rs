@@ -1,4 +1,7 @@
 use crate::runtime_state::{lock_for_key, reload_candidate, KEY_WAIT_BUDGET};
+use crate::voice::{
+    strip_voice_from_response, voice_allowed_for_connection, VoiceManager,
+};
 use keytao_core::deploy_child;
 use keytao_core::runtime_log::{self, Level};
 use keytao_core::DeployProgress;
@@ -23,7 +26,10 @@ use std::{
         io::{AsRawHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -536,6 +542,7 @@ pub fn run() -> Result<(), String> {
     runtime_log::init(&dir, "windows-ime-server");
     let name = crate::engine_config::pipe_name(&identity.sid, identity.session_id);
     let runtime = Arc::new(Mutex::new(Runtime::default()));
+    let voice = VoiceManager::new_for_server();
     let Some(mut listener) = acquire_listener(&name, &identity, &dir)? else {
         return Ok(());
     };
@@ -548,6 +555,7 @@ pub fn run() -> Result<(), String> {
     }
     loop {
         let watched_runtime = Arc::clone(&runtime);
+        let watched_voice = Arc::clone(&voice);
         let watched_dir = dir.clone();
         let mut stamp = keytao_core::ReloadStampGate::new(&watched_dir);
         let started = std::thread::Builder::new()
@@ -569,7 +577,10 @@ pub fn run() -> Result<(), String> {
                     if !keytao_core::engine_choice::is_enabled(&watched_dir) {
                         if let Some(_maintenance) = MAINTENANCE_LOCK.try_lock() {
                             match watched_runtime.lock().shutdown(Some(&watched_dir)) {
-                                Ok(true) => std::process::exit(0),
+                                Ok(true) => {
+                                    watched_voice.shutdown();
+                                    std::process::exit(0);
+                                }
                                 Ok(false) => {}
                                 Err(error) => {
                                     keytao_core::rt_log!(Level::Info, "ipc", "shutdown_failed", msg = error);
@@ -692,6 +703,7 @@ pub fn run() -> Result<(), String> {
         let client_connection = Arc::clone(&connection);
         let identity = identity.clone();
         let runtime = runtime.clone();
+        let voice = Arc::clone(&voice);
         if let Err(error) = std::thread::Builder::new()
             .name("ime-pipe-client".into())
             .spawn(move || {
@@ -700,7 +712,7 @@ pub fn run() -> Result<(), String> {
                     .unwrap_or_else(|p| p.into_inner())
                     .take()
                     .unwrap();
-                if let Err(error) = serve(connection, &identity, &runtime) {
+                if let Err(error) = serve(connection, &identity, &runtime, &voice) {
                     keytao_core::rt_log!(Level::Info, "ipc", "connection_closed", msg = error);
                 }
             })
@@ -743,7 +755,25 @@ fn reject_busy_connection(pipe: OwnedHandle, reason: &str) {
     }
 }
 
-fn serve(pipe: OwnedHandle, server: &Identity, runtime: &Mutex<Runtime>) -> Result<(), String> {
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+struct VoiceSessionGuard<'a> {
+    voice: &'a VoiceManager,
+    session_id: u64,
+}
+
+impl Drop for VoiceSessionGuard<'_> {
+    fn drop(&mut self) {
+        self.voice.on_session_closed(self.session_id);
+    }
+}
+
+fn serve(
+    pipe: OwnedHandle,
+    server: &Identity,
+    runtime: &Mutex<Runtime>,
+    voice: &Arc<VoiceManager>,
+) -> Result<(), String> {
     let handle = pipe.0;
     let mut file = unsafe { File::from_raw_handle(handle.0) };
     std::mem::forget(pipe);
@@ -796,7 +826,17 @@ fn serve(pipe: OwnedHandle, server: &Identity, runtime: &Mutex<Runtime>) -> Resu
         Request::Hello { role, .. } => role,
         _ => unreachable!(),
     };
-    let mut session = ClientSession::default();
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let _voice_guard = VoiceSessionGuard { voice, session_id };
+    // Decided once per connection from the kernel pipe client token
+    // (`pipe_client_identity`), never from the untrusted `Hello` payload.
+    let voice_allowed =
+        voice_allowed_for_connection(Some(client.is_appcontainer), voice.helper_exists());
+    let mut session = ClientSession {
+        id: session_id,
+        voice_allowed,
+        ..ClientSession::default()
+    };
     let mut sequence = hello.seq;
     loop {
         let request: RequestEnvelope = read_request(&mut file).map_err(|e| e.to_string())?;
@@ -860,11 +900,12 @@ fn serve(pipe: OwnedHandle, server: &Identity, runtime: &Mutex<Runtime>) -> Resu
                 ))
             }
         } else {
-            dispatch(&request.message, &mut session, runtime)
+            dispatch(&request.message, &mut session, runtime, voice)
         };
         let exit = shutdown && matches!(response, Response::Ok);
         let written = write_frame(&mut file, &request.reply(response));
         if exit {
+            voice.shutdown();
             // Flush waits until the replacement consumes the acknowledgment.
             if written.is_ok() {
                 let _ = unsafe { FlushFileBuffers(HANDLE(file.as_raw_handle())) };
@@ -883,6 +924,8 @@ fn serve(pipe: OwnedHandle, server: &Identity, runtime: &Mutex<Runtime>) -> Resu
 
 #[derive(Default)]
 struct ClientSession {
+    id: u64,
+    voice_allowed: bool,
     engine: Option<InProcEngine>,
     generation: Option<u64>,
     initial_generation: Option<u64>,
@@ -920,8 +963,35 @@ fn create_session(
     result.map_err(EngineError::Failed)
 }
 
-fn dispatch(request: &Request, session: &mut ClientSession, runtime: &Mutex<Runtime>) -> Response {
-    match request {
+fn dispatch(
+    request: &Request,
+    session: &mut ClientSession,
+    runtime: &Mutex<Runtime>,
+    voice: &Arc<VoiceManager>,
+) -> Response {
+    let mut response = match request {
+        // Answered before anything that takes the runtime mutex, including during deployment.
+        Request::VoiceToggle => {
+            if !session.voice_allowed {
+                Response::Err(EngineError::Unsupported)
+            } else {
+                voice.toggle(session.id)
+            }
+        }
+        Request::VoiceCancel => {
+            if !session.voice_allowed {
+                Response::Err(EngineError::Unsupported)
+            } else {
+                voice.cancel(session.id)
+            }
+        }
+        Request::VoicePoll { ack } => {
+            if !session.voice_allowed {
+                Response::Err(EngineError::Unsupported)
+            } else {
+                voice.poll(session.id, *ack)
+            }
+        }
         Request::CreateSession => {
             match create_session(runtime, Instant::now() + SESSION_WAIT_BUDGET) {
                 Ok((engine, generation, schema_id)) => {
@@ -990,13 +1060,23 @@ fn dispatch(request: &Request, session: &mut ClientSession, runtime: &Mutex<Runt
                 _ => unreachable!(),
             }
         }
+    };
+    if !session.voice_allowed {
+        strip_voice_from_response(&mut response);
     }
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keytao_ime_ipc::VoicePhase;
+    use keytao_voice::HelperSpec;
     use windows::Win32::System::Threading::WaitForSingleObject;
+
+    fn test_voice_manager() -> Arc<VoiceManager> {
+        VoiceManager::with_config(None, crate::voice::SILENT_CLIENT_TIMEOUT, Arc::new(|| None))
+    }
 
     #[test]
     fn only_key_requests_wake_the_claim_thread() {
@@ -1015,6 +1095,9 @@ mod tests {
             Request::CreateSession,
             Request::SetEnglishMode { enabled: true },
             Request::SetContextAsciiMode { enabled: None },
+            Request::VoiceToggle,
+            Request::VoiceCancel,
+            Request::VoicePoll { ack: 0 },
         ] {
             assert!(!wakes_claims(&request), "{request:?}");
         }
@@ -1048,6 +1131,7 @@ mod tests {
     #[test]
     fn requests_cannot_use_an_uncreated_session() {
         let runtime = Mutex::new(Runtime::default());
+        let voice = test_voice_manager();
         let mut session = ClientSession::default();
         for request in [
             Request::ProcessEnter,
@@ -1061,7 +1145,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                dispatch(&request, &mut session, &runtime),
+                dispatch(&request, &mut session, &runtime, &voice),
                 Response::Err(EngineError::NotReady)
             ));
         }
@@ -1082,6 +1166,7 @@ mod tests {
 
     #[test]
     fn deployment_dispatch_requires_authenticated_caller_authorization() {
+        let voice = test_voice_manager();
         for request in [
             Request::Deploy,
             Request::DeployPackages { plan: "[]".into() },
@@ -1090,7 +1175,8 @@ mod tests {
                 dispatch(
                     &request,
                     &mut ClientSession::default(),
-                    &Mutex::new(Runtime::default())
+                    &Mutex::new(Runtime::default()),
+                    &voice
                 ),
                 Response::Deployed(Err(_))
             ));
@@ -1100,12 +1186,14 @@ mod tests {
     #[test]
     fn generation_does_not_build_or_wait_for_a_runtime() {
         let runtime = Mutex::new(Runtime::default());
+        let voice = test_voice_manager();
         let guard = runtime.lock();
         assert!(matches!(
             dispatch(
                 &Request::Generation,
                 &mut ClientSession::default(),
-                &runtime
+                &runtime,
+                &voice
             ),
             Response::Err(EngineError::Busy)
         ));
@@ -1114,11 +1202,85 @@ mod tests {
             dispatch(
                 &Request::Generation,
                 &mut ClientSession::default(),
-                &runtime
+                &runtime,
+                &voice
             ),
             Response::Generation(0)
         ));
         assert!(runtime.lock().engine.is_none());
+    }
+
+    #[test]
+    fn voice_requests_do_not_build_or_wait_for_a_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-win-server-voice-rt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub_helper = dir.join(crate::voice::VOICE_HELPER_EXE);
+        std::fs::write(&stub_helper, b"stub").unwrap();
+        let voice = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: stub_helper,
+                args: vec![],
+                mic: true,
+            }),
+            crate::voice::SILENT_CLIENT_TIMEOUT,
+            Arc::new(|| None),
+        );
+        let runtime = Mutex::new(Runtime {
+            deploying: true,
+            ..Runtime::default()
+        });
+        let mut session = ClientSession {
+            id: 42,
+            voice_allowed: true,
+            ..ClientSession::default()
+        };
+        // Hold both runtime and maintenance locks to simulate an active deployment.
+        let _maintenance = MAINTENANCE_LOCK.lock();
+        let _guard = runtime.lock();
+        assert!(matches!(
+            dispatch(&Request::VoiceToggle, &mut session, &runtime, &voice),
+            Response::Voice(view) if view.phase == VoicePhase::NoModel
+        ));
+        assert!(matches!(
+            dispatch(&Request::VoicePoll { ack: 0 }, &mut session, &runtime, &voice),
+            Response::Voice(view) if view.phase == VoicePhase::NoModel
+        ));
+        assert!(matches!(
+            dispatch(&Request::VoiceCancel, &mut session, &runtime, &voice),
+            Response::Voice(view) if view.phase == VoicePhase::Hidden
+        ));
+        assert!(runtime.try_lock().is_none(), "runtime lock is still held");
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_requests_unsupported_when_session_disallows_voice() {
+        let runtime = Mutex::new(Runtime::default());
+        let voice = test_voice_manager();
+        let mut session = ClientSession {
+            id: 1,
+            voice_allowed: false,
+            ..ClientSession::default()
+        };
+        let _guard = runtime.lock();
+        for request in [
+            Request::VoiceToggle,
+            Request::VoiceCancel,
+            Request::VoicePoll { ack: 0 },
+        ] {
+            assert!(matches!(
+                dispatch(&request, &mut session, &runtime, &voice),
+                Response::Err(EngineError::Unsupported)
+            ));
+        }
     }
 
     #[test]
@@ -1130,17 +1292,20 @@ mod tests {
             deploying: false,
             refreshing: false,
         });
+        let voice = test_voice_manager();
         let mut session = ClientSession {
+            id: 1,
+            voice_allowed: false,
             engine: None,
             generation: Some(7),
             initial_generation: Some(7),
         };
         assert!(matches!(
-            dispatch(&Request::Generation, &mut session, &runtime),
+            dispatch(&Request::Generation, &mut session, &runtime, &voice),
             Response::Generation(7)
         ));
         assert!(matches!(
-            dispatch(&Request::Generation, &mut session, &runtime),
+            dispatch(&Request::Generation, &mut session, &runtime, &voice),
             Response::Generation(8)
         ));
     }
@@ -1154,24 +1319,27 @@ mod tests {
             deploying: false,
             refreshing: false,
         });
+        let voice = test_voice_manager();
         let mut session = ClientSession {
+            id: 1,
+            voice_allowed: false,
             engine: Some(InProcEngine::default()),
             generation: Some(7),
             initial_generation: None,
         };
         let request = Request::ProcessKeys { keys: vec![] };
         assert!(matches!(
-            dispatch(&request, &mut session, &runtime),
+            dispatch(&request, &mut session, &runtime, &voice),
             Response::Err(EngineError::NotReady)
         ));
         session.generation = Some(8);
         assert!(matches!(
-            dispatch(&request, &mut session, &runtime),
+            dispatch(&request, &mut session, &runtime, &voice),
             Response::Key(None)
         ));
         runtime.lock().ready = false;
         assert!(matches!(
-            dispatch(&request, &mut session, &runtime),
+            dispatch(&request, &mut session, &runtime, &voice),
             Response::Err(EngineError::NotReady)
         ));
     }
@@ -1185,13 +1353,16 @@ mod tests {
             deploying: false,
             refreshing: false,
         });
+        let voice = test_voice_manager();
         let mut session = ClientSession {
+            id: 1,
+            voice_allowed: false,
             engine: Some(InProcEngine::default()),
             generation: Some(8),
             initial_generation: None,
         };
         assert!(matches!(
-            dispatch(&Request::Unknown, &mut session, &runtime),
+            dispatch(&Request::Unknown, &mut session, &runtime, &voice),
             Response::Err(EngineError::Unsupported)
         ));
         // Session stays live and handles subsequent requests normally.
@@ -1202,12 +1373,13 @@ mod tests {
                     mask: 0
                 },
                 &mut session,
-                &runtime
+                &runtime,
+                &voice
             ),
             Response::Ok
         ));
         assert!(matches!(
-            dispatch(&Request::Generation, &mut session, &runtime),
+            dispatch(&Request::Generation, &mut session, &runtime, &voice),
             Response::Generation(8)
         ));
     }

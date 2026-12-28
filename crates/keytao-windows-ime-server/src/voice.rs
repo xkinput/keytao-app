@@ -1,0 +1,910 @@
+//! Server-side voice dictation ownership, session binding, ack delivery, and
+//! silent-client watchdog.
+//!
+//! Lives behind its own mutex so `VoiceToggle` / `VoiceCancel` / `VoicePoll`
+//! never wait on the engine runtime mutex or deployment lock.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use keytao_ime_ipc::{EngineError, Response, VoicePhase, VoiceView};
+use keytao_voice::{Dictation, HelperSpec, Phase};
+use parking_lot::{Condvar, Mutex};
+
+pub(crate) const VOICE_HELPER_EXE: &str = "keytao-voice.exe";
+pub(crate) const SILENT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
+const WATCHDOG_MAX_SLEEP: Duration = Duration::from_millis(500);
+
+type ModelResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Resolve the helper binary adjacent to the server executable.
+pub(crate) fn helper_path_beside(server_exe: &Path) -> Option<PathBuf> {
+    if !server_exe.is_absolute() {
+        return None;
+    }
+    Some(server_exe.parent()?.join(VOICE_HELPER_EXE))
+}
+
+/// True when the helper path is absolute and points to a regular file.
+pub(crate) fn helper_available(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| {
+        path.is_absolute()
+            && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+    })
+}
+
+/// Decide once per pipe connection whether voice is enabled.
+///
+/// Fails closed when the pipe client's token could not be read (`None`), when
+/// the caller runs in an AppContainer (`Some(true)`), or when the voice helper
+/// binary is absent (including Windows 7 installs).
+pub(crate) fn voice_allowed_for_connection(
+    token_is_appcontainer: Option<bool>,
+    helper_exists: bool,
+) -> bool {
+    matches!(token_is_appcontainer, Some(false)) && helper_exists
+}
+
+/// Strip voice capability and trigger flags from any `ImeState` response sent
+/// to a connection that is not allowed to use voice.
+pub(crate) fn strip_voice_from_response(response: &mut Response) {
+    match response {
+        Response::Key(Some(result)) => {
+            result.state.voice_shortcut = None;
+            result.state.voice_toggle = false;
+        }
+        Response::State(Some(state)) | Response::English(Ok(state)) => {
+            state.voice_shortcut = None;
+            state.voice_toggle = false;
+        }
+        _ => {}
+    }
+}
+
+fn map_phase(phase: Phase) -> VoicePhase {
+    match phase {
+        Phase::Hidden => VoicePhase::Hidden,
+        Phase::Listening => VoicePhase::Listening,
+        Phase::Converting => VoicePhase::Converting,
+        Phase::NoPermission => VoicePhase::NoPermission,
+        Phase::NoMicrophone => VoicePhase::NoMicrophone,
+        Phase::NoModel => VoicePhase::NoModel,
+        Phase::Failed => VoicePhase::Failed,
+    }
+}
+
+struct VoiceInner {
+    dictation: Option<Dictation>,
+    helper_spec: Option<HelperSpec>,
+    owner: Option<u64>,
+    last_activity: Option<Instant>,
+    pending_finished: Option<(u64, String)>,
+    watchdog_running: bool,
+    shutting_down: bool,
+    silent_timeout: Duration,
+    model_resolver: ModelResolver,
+}
+
+impl VoiceInner {
+    fn needs_watchdog(&self) -> bool {
+        if self.owner.is_none() {
+            return false;
+        }
+        self.pending_finished.is_some()
+            || self.dictation.as_ref().is_some_and(Dictation::is_active)
+    }
+
+    fn cancel_locked(&mut self) {
+        if let Some(dictation) = self.dictation.as_mut() {
+            dictation.cancel();
+        }
+        self.owner = None;
+        self.last_activity = None;
+        self.pending_finished = None;
+    }
+
+    fn snapshot_for_owner(&mut self, session_id: u64, ack: u64) -> VoiceView {
+        if self.owner != Some(session_id) {
+            return VoiceView::default();
+        }
+        if ack != 0
+            && self
+                .pending_finished
+                .as_ref()
+                .is_some_and(|(id, _)| *id == ack)
+        {
+            self.pending_finished = None;
+        }
+        let Some(dictation) = self.dictation.as_mut() else {
+            return VoiceView::default();
+        };
+        let view = dictation.view();
+        if let Some(text) = dictation.take_text() {
+            if !text.is_empty() {
+                self.pending_finished = Some((view.dictation, text));
+            }
+        }
+        if !dictation.is_active() && self.pending_finished.is_none() {
+            self.owner = None;
+            self.last_activity = None;
+            return VoiceView::default();
+        }
+        let (dictation_id, finished) = match &self.pending_finished {
+            Some((fin_id, fin_text)) => (*fin_id, Some(fin_text.clone())),
+            None => (view.dictation, None),
+        };
+        VoiceView {
+            epoch: view.epoch,
+            dictation: dictation_id,
+            phase: map_phase(view.phase),
+            text: view.text,
+            level: view.level,
+            finished,
+        }
+    }
+}
+
+pub(crate) struct VoiceManager {
+    inner: Mutex<VoiceInner>,
+    condvar: Condvar,
+    watchdog_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl VoiceManager {
+    #[allow(dead_code)]
+    pub(crate) fn new_for_server() -> Arc<Self> {
+        let helper_path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.canonicalize().ok().or(Some(exe)))
+            .and_then(|exe| helper_path_beside(&exe));
+        let spec = helper_path.map(|program| HelperSpec {
+            program,
+            args: Vec::new(),
+            mic: true,
+        });
+        Self::with_config(
+            spec,
+            SILENT_CLIENT_TIMEOUT,
+            Arc::new(|| {
+                keytao_core::speech_models::read_default_installed(
+                    keytao_core::speech_models::SENSEVOICE_SMALL_ID,
+                )
+                .map(|model| model.model_path)
+            }),
+        )
+    }
+
+    pub(crate) fn with_config(
+        helper_spec: Option<HelperSpec>,
+        silent_timeout: Duration,
+        model_resolver: ModelResolver,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(VoiceInner {
+                dictation: None,
+                helper_spec,
+                owner: None,
+                last_activity: None,
+                pending_finished: None,
+                watchdog_running: false,
+                shutting_down: false,
+                silent_timeout,
+                model_resolver,
+            }),
+            condvar: Condvar::new(),
+            watchdog_handle: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn helper_exists(&self) -> bool {
+        let inner = self.inner.lock();
+        helper_available(inner.helper_spec.as_ref().map(|spec| spec.program.as_path()))
+    }
+
+    pub(crate) fn toggle(self: &Arc<Self>, session_id: u64) -> Response {
+        let (helper_spec, model_resolver) = {
+            let inner = self.inner.lock();
+            if inner.shutting_down {
+                return Response::Err(EngineError::Unsupported);
+            }
+            (
+                inner.helper_spec.clone(),
+                Arc::clone(&inner.model_resolver),
+            )
+        };
+        let Some(spec) = helper_spec.filter(|spec| helper_available(Some(spec.program.as_path())))
+        else {
+            return Response::Err(EngineError::Unsupported);
+        };
+        let model = model_resolver();
+
+        let (view, start_watchdog) = {
+            let mut inner = self.inner.lock();
+            if inner.shutting_down {
+                return Response::Err(EngineError::Unsupported);
+            }
+            if inner.owner.is_some_and(|owner| owner != session_id) {
+                if let Some(dictation) = inner.dictation.as_mut() {
+                    dictation.cancel();
+                }
+                inner.pending_finished = None;
+            } else if inner.pending_finished.is_some()
+                && !inner.dictation.as_ref().is_some_and(Dictation::is_active)
+            {
+                inner.pending_finished = None;
+            }
+            inner.owner = Some(session_id);
+            inner.last_activity = Some(Instant::now());
+            inner
+                .dictation
+                .get_or_insert_with(|| Dictation::new(spec))
+                .toggle(model.as_deref());
+            let view = inner.snapshot_for_owner(session_id, 0);
+            let needs = inner.needs_watchdog();
+            let start = needs && !inner.watchdog_running;
+            if start {
+                inner.watchdog_running = true;
+            }
+            self.condvar.notify_all();
+            (view, start)
+        };
+
+        if start_watchdog {
+            self.spawn_watchdog();
+        }
+        Response::Voice(view)
+    }
+
+    pub(crate) fn cancel(&self, session_id: u64) -> Response {
+        let mut inner = self.inner.lock();
+        if inner.owner == Some(session_id) {
+            inner.cancel_locked();
+            self.condvar.notify_all();
+        }
+        Response::Voice(VoiceView::default())
+    }
+
+    pub(crate) fn poll(&self, session_id: u64, ack: u64) -> Response {
+        let mut inner = self.inner.lock();
+        if inner.owner != Some(session_id) {
+            return Response::Voice(VoiceView::default());
+        }
+        inner.last_activity = Some(Instant::now());
+        let view = inner.snapshot_for_owner(session_id, ack);
+        if !inner.needs_watchdog() {
+            inner.owner = None;
+            inner.last_activity = None;
+        }
+        self.condvar.notify_all();
+        Response::Voice(view)
+    }
+
+    pub(crate) fn on_session_closed(&self, session_id: u64) {
+        let mut inner = self.inner.lock();
+        if inner.owner == Some(session_id) {
+            inner.cancel_locked();
+            self.condvar.notify_all();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn shutdown(&self) {
+        {
+            let mut inner = self.inner.lock();
+            inner.shutting_down = true;
+            inner.cancel_locked();
+            inner.dictation = None;
+            self.condvar.notify_all();
+        }
+        if let Some(handle) = self.watchdog_handle.lock().take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watchdog_is_running(&self) -> bool {
+        self.inner.lock().watchdog_running
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_dictation(&self) -> bool {
+        self.inner.lock().dictation.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Option<u64> {
+        self.inner.lock().owner
+    }
+
+    fn spawn_watchdog(self: &Arc<Self>) {
+        let previous = self.watchdog_handle.lock().take();
+        if let Some(handle) = previous {
+            let _ = handle.join();
+        }
+        let manager = Arc::clone(self);
+        match thread::Builder::new()
+            .name("ime-voice-watchdog".into())
+            .spawn(move || watchdog_loop(manager))
+        {
+            Ok(handle) => {
+                *self.watchdog_handle.lock() = Some(handle);
+            }
+            Err(_) => {
+                let mut inner = self.inner.lock();
+                inner.watchdog_running = false;
+            }
+        }
+    }
+}
+
+impl Drop for VoiceManager {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.inner.lock();
+            inner.shutting_down = true;
+            inner.cancel_locked();
+            inner.dictation = None;
+            self.condvar.notify_all();
+        }
+        if let Some(handle) = self.watchdog_handle.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn watchdog_loop(manager: Arc<VoiceManager>) {
+    let mut inner = manager.inner.lock();
+    loop {
+        if inner.shutting_down {
+            inner.watchdog_running = false;
+            return;
+        }
+        if let Some(dictation) = inner.dictation.as_mut() {
+            let view = dictation.view();
+            if let Some(text) = dictation.take_text() {
+                if !text.is_empty() && inner.owner.is_some() {
+                    inner.pending_finished = Some((view.dictation, text));
+                }
+            }
+        }
+        if !inner.needs_watchdog() {
+            inner.owner = None;
+            inner.last_activity = None;
+            inner.watchdog_running = false;
+            return;
+        }
+        let now = Instant::now();
+        let deadline = inner
+            .last_activity
+            .map(|last| last + inner.silent_timeout)
+            .unwrap_or(now);
+        if now >= deadline {
+            inner.cancel_locked();
+            inner.watchdog_running = false;
+            return;
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(WATCHDOG_MAX_SLEEP);
+        manager.condvar.wait_for(&mut inner, wait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keytao_core::ai_shortcuts::{AiShortcutPlatform, AiShortcuts};
+    use keytao_core::{ImeState, KeyProcessResult};
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    fn write_fake_helper(dir: &Path, name: &str, python_body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let header = r#"#!/usr/bin/env python3
+import json, struct, sys, time
+
+def read_frame():
+    hdr = sys.stdin.buffer.read(5)
+    if not hdr or len(hdr) < 5:
+        return None
+    t = hdr[0]
+    ln = struct.unpack('<I', hdr[1:5])[0]
+    body = sys.stdin.buffer.read(ln)
+    if len(body) < ln:
+        return None
+    return (t, json.loads(body.decode('utf-8')) if t != 2 else body)
+
+def write_frame(t, obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(bytes([t]) + struct.pack('<I', len(data)) + data)
+    sys.stdout.buffer.flush()
+"#;
+        let script = format!("{header}\n{python_body}\n");
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-win-server-voice-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        pred()
+    }
+
+    #[test]
+    fn voice_allowed_requires_non_appcontainer_token_and_existing_helper() {
+        assert!(voice_allowed_for_connection(Some(false), true));
+        assert!(!voice_allowed_for_connection(Some(true), true));
+        assert!(!voice_allowed_for_connection(None, true));
+        assert!(!voice_allowed_for_connection(Some(false), false));
+        assert!(!voice_allowed_for_connection(Some(true), false));
+        assert!(!voice_allowed_for_connection(None, false));
+    }
+
+    #[test]
+    fn strip_voice_removes_shortcut_and_toggle_from_every_state_response() {
+        let (_, shortcut) = AiShortcuts::for_platform(AiShortcutPlatform::Windows)
+            .voice
+            .resolve_voice(AiShortcutPlatform::Windows)
+            .expect("default voice shortcut");
+        let state_with_voice = || ImeState {
+            voice_shortcut: Some(shortcut),
+            voice_toggle: true,
+            ..ImeState::empty()
+        };
+
+        let mut key_resp = Response::Key(Some(KeyProcessResult {
+            state: state_with_voice(),
+            accepted: true,
+        }));
+        strip_voice_from_response(&mut key_resp);
+        if let Response::Key(Some(res)) = key_resp {
+            assert_eq!(res.state.voice_shortcut, None);
+            assert!(!res.state.voice_toggle);
+        } else {
+            panic!("expected key response");
+        }
+
+        let mut state_resp = Response::State(Some(state_with_voice()));
+        strip_voice_from_response(&mut state_resp);
+        if let Response::State(Some(st)) = state_resp {
+            assert_eq!(st.voice_shortcut, None);
+            assert!(!st.voice_toggle);
+        } else {
+            panic!("expected state response");
+        }
+
+        let mut eng_resp = Response::English(Ok(state_with_voice()));
+        strip_voice_from_response(&mut eng_resp);
+        if let Response::English(Ok(st)) = eng_resp {
+            assert_eq!(st.voice_shortcut, None);
+            assert!(!st.voice_toggle);
+        } else {
+            panic!("expected english response");
+        }
+    }
+
+    #[test]
+    fn missing_helper_returns_unsupported_and_never_starts_dictation() {
+        let dir = temp_dir("missing-helper");
+        let missing = dir.join(VOICE_HELPER_EXE);
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: missing,
+                args: vec![],
+                mic: true,
+            }),
+            SILENT_CLIENT_TIMEOUT,
+            Arc::new(|| Some(PathBuf::from("/tmp/fake.gguf"))),
+        );
+        assert!(!mgr.helper_exists());
+        assert!(matches!(
+            mgr.toggle(1),
+            Response::Err(EngineError::Unsupported)
+        ));
+        assert!(!mgr.has_dictation());
+        assert!(!mgr.watchdog_is_running());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_model_returns_no_model_and_clears_when_cancelled() {
+        let dir = temp_dir("no-model");
+        let fake = dir.join(VOICE_HELPER_EXE);
+        fs::write(&fake, b"stub").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(3),
+            Arc::new(|| None),
+        );
+        assert!(mgr.helper_exists());
+        let Response::Voice(view) = mgr.toggle(10) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(view.phase, VoicePhase::NoModel);
+        assert_eq!(mgr.owner(), Some(10));
+        // Other session sees Hidden, never NoModel.
+        let Response::Voice(other) = mgr.poll(20, 0) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(other.phase, VoicePhase::Hidden);
+        // Other session cannot cancel owner's bar.
+        let _ = mgr.cancel(20);
+        let Response::Voice(still_owner) = mgr.poll(10, 0) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(still_owner.phase, VoicePhase::NoModel);
+        // Owner cancels -> watchdog stops and owner clears.
+        let _ = mgr.cancel(10);
+        assert!(wait_for(Duration::from_secs(1), || !mgr.watchdog_is_running()));
+        assert_eq!(mgr.owner(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_text_finish_delivers_finished_until_acked_and_hides_from_other_sessions() {
+        let dir = temp_dir("roundtrip");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            r#"
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:  # start
+        did = payload['id']
+        write_frame(0x11, {'id': did})  # ready
+        write_frame(0x12, {'id': did, 'fixed': '你好', 'open': '世界', 'level': 0.6, 'heard': True})
+    elif t == 3:  # finish
+        did = payload['id']
+        write_frame(0x13, {'id': did, 'text': '你好世界'})  # converting
+        write_frame(0x14, {'id': did, 'text': '你好世界'})  # done
+    elif t == 4:  # cancel
+        pass
+"#,
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(3),
+            Arc::new(move || Some(model.clone())),
+        );
+        assert!(!mgr.has_dictation());
+        assert!(!mgr.watchdog_is_running());
+
+        // Session 1 starts dictation.
+        let Response::Voice(start_view) = mgr.toggle(1) else {
+            panic!("expected Voice response");
+        };
+        assert_ne!(start_view.dictation, 0);
+        let did = start_view.dictation;
+
+        // Wait until Listening with text.
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(
+                mgr.poll(1, 0),
+                Response::Voice(v) if v.phase == VoicePhase::Listening && v.text == "你好世界"
+            )
+        }));
+
+        // Session 2 never sees session 1's listening view.
+        let Response::Voice(s2) = mgr.poll(2, 0) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(s2, VoiceView::default());
+
+        // Session 1 toggles again to finish.
+        let _ = mgr.toggle(1);
+
+        // Finished text arrives with dictation id.
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(
+                mgr.poll(1, 0),
+                Response::Voice(v) if v.dictation == did && v.finished.as_deref() == Some("你好世界")
+            )
+        }));
+
+        // Lost answer: polling again with ack=0 or wrong ack still returns finished text!
+        for wrong_ack in [0, did + 99] {
+            let Response::Voice(retry) = mgr.poll(1, wrong_ack) else {
+                panic!("expected Voice response");
+            };
+            assert_eq!(retry.dictation, did);
+            assert_eq!(retry.finished.as_deref(), Some("你好世界"));
+        }
+
+        // Session 2 NEVER sees finished text either.
+        let Response::Voice(s2_fin) = mgr.poll(2, 0) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(s2_fin.finished, None);
+        assert_eq!(s2_fin.phase, VoicePhase::Hidden);
+
+        // Ack with exact dictation id clears finished text and shuts down watchdog.
+        let Response::Voice(acked) = mgr.poll(1, did) else {
+            panic!("expected Voice response");
+        };
+        assert_eq!(acked.finished, None);
+        assert_eq!(acked.phase, VoicePhase::Hidden);
+        assert_eq!(acked.dictation, 0);
+        assert!(wait_for(Duration::from_secs(1), || !mgr.watchdog_is_running()));
+        assert_eq!(mgr.owner(), None);
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_session_toggle_cancels_first_and_starts_for_new_owner() {
+        let dir = temp_dir("takeover");
+        let log_path = dir.join("events.log");
+        let log_str = log_path.to_string_lossy().replace('\\', "\\\\");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            &format!(
+                r#"
+log = open(r'{log_str}', 'a', buffering=1)
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        log.write(f'start:{{did}}\n')
+        write_frame(0x11, {{'id': did}})
+    elif t == 4:
+        log.write(f'cancel:{{payload["id"]}}\n')
+"#
+            ),
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(3),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        let Response::Voice(v1) = mgr.toggle(1) else {
+            panic!("expected Voice response");
+        };
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(mgr.poll(1, 0), Response::Voice(v) if v.phase == VoicePhase::Listening)
+        }));
+
+        // Session 2 toggles -> cancels session 1 and becomes owner with new dictation id.
+        let Response::Voice(v2) = mgr.toggle(2) else {
+            panic!("expected Voice response");
+        };
+        assert!(v2.dictation > v1.dictation);
+        assert_eq!(mgr.owner(), Some(2));
+        // Session 1 now sees Hidden.
+        assert_eq!(
+            match mgr.poll(1, 0) {
+                Response::Voice(v) => v,
+                _ => panic!("expected Voice"),
+            },
+            VoiceView::default()
+        );
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(mgr.poll(2, 0), Response::Voice(v) if v.phase == VoicePhase::Listening)
+        }));
+        let events = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(events.contains(&format!("cancel:{}", v1.dictation)), "{events}");
+        assert!(events.contains(&format!("start:{}", v2.dictation)), "{events}");
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_client_watchdog_cancels_when_nobody_asks_and_exits_afterwards() {
+        let dir = temp_dir("silent-watchdog");
+        let log_path = dir.join("events.log");
+        let log_str = log_path.to_string_lossy().replace('\\', "\\\\");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            &format!(
+                r#"
+log = open(r'{log_str}', 'a', buffering=1)
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        log.write(f'start:{{did}}\n')
+        write_frame(0x11, {{'id': did}})
+    elif t == 4:
+        log.write(f'cancel:{{payload["id"]}}\n')
+"#
+            ),
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_millis(250),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        let Response::Voice(v1) = mgr.toggle(1) else {
+            panic!("expected Voice response");
+        };
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(mgr.poll(1, 0), Response::Voice(v) if v.phase == VoicePhase::Listening)
+        }));
+        assert!(mgr.watchdog_is_running());
+
+        // Now STOP polling completely! Watchdog must cancel dictation and exit.
+        assert!(wait_for(Duration::from_secs(2), || {
+            !mgr.watchdog_is_running() && mgr.owner().is_none()
+        }));
+        assert!(wait_for(Duration::from_secs(1), || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains(&format!("cancel:{}", v1.dictation))
+        }));
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_closed_cancels_immediately_and_exits_watchdog() {
+        let dir = temp_dir("session-closed");
+        let log_path = dir.join("events.log");
+        let log_str = log_path.to_string_lossy().replace('\\', "\\\\");
+        let fake = write_fake_helper(
+            &dir,
+            "fake-helper.py",
+            &format!(
+                r#"
+log = open(r'{log_str}', 'a', buffering=1)
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        write_frame(0x11, {{'id': did}})
+    elif t == 4:
+        log.write(f'cancel:{{payload["id"]}}\n')
+"#
+            ),
+        );
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"m").unwrap();
+        let mgr = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(30),
+            Arc::new(move || Some(model.clone())),
+        );
+
+        let Response::Voice(v1) = mgr.toggle(7) else {
+            panic!("expected Voice response");
+        };
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(mgr.poll(7, 0), Response::Voice(v) if v.phase == VoicePhase::Listening)
+        }));
+
+        // Unrelated session closing does nothing.
+        mgr.on_session_closed(8);
+        assert_eq!(mgr.owner(), Some(7));
+
+        // Owner closing cancels immediately.
+        mgr.on_session_closed(7);
+        assert_eq!(mgr.owner(), None);
+        assert!(wait_for(Duration::from_secs(1), || !mgr.watchdog_is_running()));
+        assert!(wait_for(Duration::from_secs(1), || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains(&format!("cancel:{}", v1.dictation))
+        }));
+
+        mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_crash_and_nonsense_yield_failed_phase() {
+        for (tag, body) in [
+            (
+                "crash",
+                "frame = read_frame()\nsys.exit(1)\n",
+            ),
+            (
+                "nonsense",
+                "frame = read_frame()\nsys.stdout.buffer.write(b'\\xff\\xff\\xff\\xff\\xffgarbage')\nsys.stdout.buffer.flush()\ntime.sleep(0.2)\n",
+            ),
+        ] {
+            let dir = temp_dir(tag);
+            let fake = write_fake_helper(&dir, "bad-helper.py", body);
+            let model = dir.join("model.gguf");
+            fs::write(&model, b"m").unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+            let mgr = VoiceManager::with_config(
+                Some(HelperSpec {
+                    program: fake,
+                    args: vec![],
+                    mic: true,
+                }),
+                Duration::from_secs(3),
+                Arc::new(move || {
+                    calls_clone.fetch_add(1, Ordering::SeqCst);
+                    Some(model.clone())
+                }),
+            );
+            let _ = mgr.toggle(1);
+            assert!(
+                wait_for(Duration::from_secs(3), || {
+                    matches!(mgr.poll(1, 0), Response::Voice(v) if v.phase == VoicePhase::Failed)
+                }),
+                "case {tag} should transition to Failed"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            mgr.shutdown();
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}

@@ -19,6 +19,9 @@ mod authorization;
 mod handshake;
 
 #[cfg(any(windows, test))]
+mod voice;
+
+#[cfg(any(windows, test))]
 fn is_staged_libjd_dictionary(root: &std::path::Path, path: &std::path::Path) -> bool {
     let Ok(relative) = path.strip_prefix(root.join("dictionaries")) else {
         return false;
