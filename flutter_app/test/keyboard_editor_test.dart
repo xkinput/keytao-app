@@ -901,12 +901,43 @@ void main() {
     await _key(tester, 1, 1);
     expect(find.textContaining('第 2 行 · 第 2 键「】」'), findsOneWidget);
     await _type(tester, byKey('key-label-input'), '》');
-    await _save(tester);
-    expect(c.saved.single.$2['symbolRows'][1][1]['label'], '》');
 
-    // Tapping a header tab switches to that category layer in the editor.
-    await press(tester, byKey('mobile-tabbed-tab-symbols_en'));
+    // First tap on a header tab SELECTS that tab key (row 1, col 2: 英文) instead of switching layers.
+    await press(tester, byKey('keyboard-editable-key-0-1'));
+    expect(find.textContaining('第 1 行 · 第 2 键「英文」'), findsOneWidget);
+    await _type(tester, byKey('key-label-input'), '西文');
+
+    // Insert a tab after the selected tab by touch; it stays in tabbed mode and is selected.
+    await press(tester, button('右加键'));
+    expect(find.textContaining('第 1 行 · 第 3 键「新」'), findsOneWidget);
+    expect(byKey('mobile-tabbed-page'), findsOneWidget);
+    // Delete the newly inserted tab key.
+    await press(tester, button('删键'));
+    await pressText(tester, '删键');
+    expect(find.textContaining('第 1 行 · 第 2 键「西文」'), findsOneWidget);
+
+    // Second tap on the ALREADY-SELECTED tab opens its target layer (symbols_en).
+    await press(tester, byKey('keyboard-editable-key-0-1'));
     expect(find.textContaining('第 2 行 · 第 1 键「[」'), findsOneWidget);
+
+    // Save and verify body entry, renamed tab, AND untouched footer row in file.
+    await _save(tester);
+    final saved = c.saved.single.$2;
+    expect(saved['symbolRows'][0][1]['label'], '西文');
+    expect(saved['symbolRows'][1][1]['label'], '》');
+    expect(saved['symbolRows'][2], [
+      {'label': 'ABC', 'action': {'type': 'keyboardMode', 'value': 'letters'}},
+      {'label': '空格', 'action': {'type': 'space'}},
+    ]);
+
+    // Deleting the only body row leaves an empty page with an add-first-entry control;
+    // the footer row is never selected or deleted.
+    await press(tester, button('删本行'));
+    await pressText(tester, '删本行');
+    expect(byKey('mobile-tabbed-add-entry'), findsOneWidget);
+    expect(find.textContaining('第 1 行 · 第 1 键'), findsOneWidget);
+    await press(tester, byKey('mobile-tabbed-add-entry'));
+    expect(find.textContaining('第 2 行 · 第 1 键「新」'), findsOneWidget);
     await _done(tester);
   });
 }

@@ -549,6 +549,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.selectedKeyColor,
     this.onKeyTap,
     this.onLayerTap,
+    this.onAddFirstEntry,
     this.recentEntries = const [],
     this.mnemonicHintsOverride,
     this.fontFamily,
@@ -581,6 +582,7 @@ class MobileKeyboardPreview extends StatelessWidget {
   final Color? selectedKeyColor;
   final void Function(int row, int col)? onKeyTap;
   final ValueChanged<String>? onLayerTap;
+  final VoidCallback? onAddFirstEntry;
   final List<String> recentEntries;
   final bool? mnemonicHintsOverride;
   final String? fontFamily;
@@ -941,7 +943,13 @@ class MobileKeyboardPreview extends StatelessWidget {
         : null;
     final tabbedPage = candidateField == 'expandedBackground'
         ? null
-        : _extractTabbedSymbolPage(layerName, letterRows, layout, asciiMode);
+        : _extractTabbedSymbolPage(
+            layerName,
+            letterRows,
+            layout,
+            asciiMode,
+            editorMode: onKeyTap != null,
+          );
     final showFull =
         mobilePreview || editorPreview || fullHeight || tabbedPage != null;
     final visibleHeight = showFull
@@ -2670,8 +2678,17 @@ class MobileKeyboardPreview extends StatelessWidget {
                             () {
                               final tab = page.tabs[i];
                               final active = i == resolvedActiveTab;
-                              final pill = Container(
-                                key: ValueKey('mobile-tabbed-tab-${tab.target}'),
+                              final tabSelected =
+                                  onKeyTap != null &&
+                                  selectedKey != null &&
+                                  selectedKey!.$1 == 0 &&
+                                  selectedKey!.$2 == tab.col;
+                              Widget pill = Container(
+                                key: ValueKey(
+                                  tab.target.isNotEmpty
+                                      ? 'mobile-tabbed-tab-${tab.target}'
+                                      : 'mobile-tabbed-tab-col-${tab.col}',
+                                ),
                                 height: metrics.headerHeight,
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 11,
@@ -2696,13 +2713,45 @@ class MobileKeyboardPreview extends StatelessWidget {
                                   ),
                                 ),
                               );
+                              if (tabSelected) {
+                                pill = CustomPaint(
+                                  foregroundPainter: _SelectedKeyRingPainter(
+                                    color:
+                                        selectedKeyColor ??
+                                        const Color(0xFF0A84FF),
+                                    radius: 9,
+                                  ),
+                                  child: pill,
+                                );
+                              }
                               final semantic = Semantics(
                                 button: true,
-                                selected: active,
+                                selected: active || tabSelected,
                                 label: tab.label,
                                 child: pill,
                               );
-                              if (onLayerTap == null) return semantic;
+                              if (onKeyTap != null) {
+                                return GestureDetector(
+                                  key: ValueKey(
+                                    'keyboard-editable-key-0-${tab.col}',
+                                  ),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {
+                                    if (tabSelected) {
+                                      if (onLayerTap != null &&
+                                          tab.target.isNotEmpty) {
+                                        onLayerTap!(tab.target);
+                                      }
+                                    } else {
+                                      onKeyTap!(0, tab.col);
+                                    }
+                                  },
+                                  child: semantic,
+                                );
+                              }
+                              if (onLayerTap == null || tab.target.isEmpty) {
+                                return semantic;
+                              }
                               return GestureDetector(
                                 behavior: HitTestBehavior.opaque,
                                 onTap: () => onLayerTap!(tab.target),
@@ -2777,16 +2826,64 @@ class MobileKeyboardPreview extends StatelessWidget {
                         color: separatorColor,
                       ),
                     ],
-                    buildCellGrid(
-                      items: [
-                        for (final entry in page.entries)
-                          (text: entry.text, row: entry.row, col: entry.col),
-                      ],
-                      columns: metrics.columns,
-                      wideCells: page.wideCells,
-                      isEmoji: page.isEmojiPage,
-                      keyPrefix: 'mobile-tabbed-cell',
-                    ),
+                    if (page.entries.isEmpty &&
+                        onKeyTap != null &&
+                        onAddFirstEntry != null)
+                      SizedBox(
+                        height: math.max(metrics.cellHeight, metrics.bodyHeight),
+                        child: Center(
+                          child: Semantics(
+                            button: true,
+                            label: '添加按键',
+                            child: GestureDetector(
+                              key: const ValueKey('mobile-tabbed-add-entry'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: onAddFirstEntry,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: chipTrackColor,
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  spacing: 6,
+                                  children: [
+                                    Icon(
+                                      AppIcons.plus,
+                                      size: 16,
+                                      color: toolbarFg,
+                                    ),
+                                    Text(
+                                      '添加按键',
+                                      textScaler: TextScaler.noScaling,
+                                      style: textStyle(
+                                        14,
+                                        toolbarFg,
+                                        FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      buildCellGrid(
+                        items: [
+                          for (final entry in page.entries)
+                            (text: entry.text, row: entry.row, col: entry.col),
+                        ],
+                        columns: metrics.columns,
+                        wideCells: page.wideCells,
+                        isEmoji: page.isEmojiPage,
+                        keyPrefix: 'mobile-tabbed-cell',
+                      ),
                   ],
                 ),
               ),
@@ -3580,7 +3677,7 @@ class _TabbedSymbolPageData {
   });
 
   final bool isEmojiPage;
-  final List<({String label, String target})> tabs;
+  final List<({String label, String target, int col})> tabs;
   final List<({String text, int row, int col})> entries;
   final bool wideCells;
   final bool showPageSegment;
@@ -3592,51 +3689,62 @@ _TabbedSymbolPageData? _extractTabbedSymbolPage(
   String layerName,
   List<List<_PreviewKey>> rows,
   Map<String, dynamic>? layout,
-  bool asciiMode,
-) {
+  bool asciiMode, {
+  bool editorMode = false,
+}) {
   if (layerName != 'symbols' && !layerName.startsWith('symbols_')) {
     return null;
   }
   if (rows.length < 2) return null;
   final firstRow = rows.first;
-  final nonEmptyFirst = firstRow
-      .where((k) => k.label.isNotEmpty || (k.value?.isNotEmpty ?? false))
-      .toList();
+  final nonEmptyFirst = <(int, _PreviewKey)>[
+    for (var col = 0; col < firstRow.length; col++)
+      if (firstRow[col].label.isNotEmpty ||
+          (firstRow[col].value?.isNotEmpty ?? false))
+        (col, firstRow[col]),
+  ];
   if (nonEmptyFirst.isEmpty) return null;
+  bool isTabKey(_PreviewKey k) =>
+      k.action == 'keyboardMode' && (k.actionValue?.isNotEmpty ?? false);
+  bool isPlainInsertedTab(_PreviewKey k) =>
+      editorMode &&
+      (k.action == null ||
+          const {'input', 'directInput', 'rimeInput'}.contains(k.action));
   final isTabRow =
-      nonEmptyFirst.every(
-        (k) =>
-            k.action == 'keyboardMode' &&
-            (k.actionValue?.isNotEmpty ?? false),
-      ) &&
+      nonEmptyFirst.every((pair) => isTabKey(pair.$2) || isPlainInsertedTab(pair.$2)) &&
       nonEmptyFirst.any(
-        (k) => !const {'letters', 'numbers', 'back'}.contains(k.actionValue),
+        (pair) =>
+            isTabKey(pair.$2) &&
+            !const {'letters', 'numbers', 'back'}.contains(pair.$2.actionValue),
       );
   if (!isTabRow) return null;
 
   final isEmojiPage = layerName.startsWith('symbols_emoji');
-  final tabs = <({String label, String target})>[];
-  for (final spec in nonEmptyFirst) {
+  final tabs = <({String label, String target, int col})>[];
+  for (final (col, spec) in nonEmptyFirst) {
     final target = spec.actionValue ?? '';
     final label = spec.label.trim();
-    if (label.isEmpty || target.isEmpty) continue;
-    if (isEmojiPage &&
-        (target == 'symbols_emoji_recent' ||
-            target.endsWith('_recent') ||
-            label == '最近')) {
-      continue;
-    }
-    if (isEmojiPage) {
-      if (!target.startsWith('symbols_emoji')) continue;
-    } else {
-      if (target == 'emoji:last' ||
-          target.startsWith('symbols_emoji') ||
-          target == 'letters' ||
-          target == 'numbers') {
+    if (label.isEmpty && !editorMode) continue;
+    if (target.isEmpty && !editorMode) continue;
+    if (target.isNotEmpty) {
+      if (isEmojiPage &&
+          (target == 'symbols_emoji_recent' ||
+              target.endsWith('_recent') ||
+              label == '最近')) {
         continue;
       }
+      if (isEmojiPage) {
+        if (!target.startsWith('symbols_emoji')) continue;
+      } else {
+        if (target == 'emoji:last' ||
+            target.startsWith('symbols_emoji') ||
+            target == 'letters' ||
+            target == 'numbers') {
+          continue;
+        }
+      }
     }
-    tabs.add((label: label, target: target));
+    tabs.add((label: label.isEmpty ? '新' : label, target: target, col: col));
   }
   if (tabs.isEmpty) return null;
 
@@ -3657,6 +3765,7 @@ _TabbedSymbolPageData? _extractTabbedSymbolPage(
       );
   final bodyEnd = hasFooterRow ? rows.length - 1 : rows.length;
   final entries = <({String text, int row, int col})>[];
+  (int, int)? firstEmptySlot;
   for (var r = 1; r < bodyEnd; r++) {
     final row = rows[r];
     for (var c = 0; c < row.length; c++) {
@@ -3670,9 +3779,15 @@ _TabbedSymbolPageData? _extractTabbedSymbolPage(
           : spec.label.isNotEmpty
           ? spec.label
           : (spec.value ?? '');
-      if (display.isEmpty) continue;
+      if (display.isEmpty) {
+        firstEmptySlot ??= (r, c);
+        continue;
+      }
       entries.add((text: display, row: r, col: c));
     }
+  }
+  if (entries.isEmpty && editorMode && firstEmptySlot != null) {
+    entries.add((text: '', row: firstEmptySlot.$1, col: firstEmptySlot.$2));
   }
 
   final wideCells =

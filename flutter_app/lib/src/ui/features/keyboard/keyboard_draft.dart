@@ -168,15 +168,54 @@ class KeyboardDraft {
           (action['value'] as String?)?.isNotEmpty == true;
     }
 
-    return nonEmpty.every(isTabKey) &&
+    bool isPlainKey(Map<String, dynamic> k) {
+      final action = k['action'];
+      return action == null ||
+          (action is Map &&
+              const {
+                'input',
+                'directInput',
+                'rimeInput',
+              }.contains(action['type']));
+    }
+
+    return nonEmpty.every((k) => isTabKey(k) || isPlainKey(k)) &&
         nonEmpty.any(
-          (k) => !const {
-            'letters',
-            'numbers',
-            'back',
-          }.contains((k['action'] as Map)['value']),
+          (k) =>
+              isTabKey(k) &&
+              !const {
+                'letters',
+                'numbers',
+                'back',
+              }.contains((k['action'] as Map)['value']),
         );
   }
+
+  /// Index of the non-editable footer row on a Section D tabbed symbol/emoji
+  /// page, or null if this layer has no protected footer row.
+  static int? tabbedFooterRowIndex(String layer, List<KeyRow> rows) {
+    if (!isTabbedSymbolLayer(layer, rows)) return null;
+    final nonEmptyLast = rows.last.where(
+      (k) =>
+          ((k['label'] as String?)?.isNotEmpty ?? false) ||
+          ((k['value'] as String?)?.isNotEmpty ?? false),
+    );
+    if (nonEmptyLast.isEmpty) return null;
+    final isFooter = nonEmptyLast.every((k) {
+      final action = k['action'];
+      return action is Map &&
+          const {
+            'keyboardMode',
+            'space',
+            'backspace',
+            'enter',
+            'mode',
+          }.contains(action['type']);
+    });
+    return isFooter ? rows.length - 1 : null;
+  }
+
+  int? get _protectedFooterRow => tabbedFooterRowIndex(_layer, rows);
 
   void _selectFirst() {
     final rows = this.rows;
@@ -185,25 +224,8 @@ class KeyboardDraft {
       return;
     }
     if (isTabbedSymbolLayer(_layer, rows)) {
-      final nonEmptyLast = rows.last.where(
-        (k) =>
-            ((k['label'] as String?)?.isNotEmpty ?? false) ||
-            ((k['value'] as String?)?.isNotEmpty ?? false),
-      );
-      final hasFooter =
-          nonEmptyLast.isNotEmpty &&
-          nonEmptyLast.every((k) {
-            final action = k['action'];
-            return action is Map &&
-                const {
-                  'keyboardMode',
-                  'space',
-                  'backspace',
-                  'enter',
-                  'mode',
-                }.contains(action['type']);
-          });
-      final bodyEnd = hasFooter ? rows.length - 1 : rows.length;
+      final footerRow = tabbedFooterRowIndex(_layer, rows);
+      final bodyEnd = footerRow ?? rows.length;
       for (var r = 1; r < bodyEnd; r++) {
         for (var c = 0; c < rows[r].length; c++) {
           final k = rows[r][c];
@@ -227,13 +249,20 @@ class KeyboardDraft {
     _selected = rows.first.isNotEmpty ? (0, 0) : null;
   }
 
-  void select(int row, int column) => _selected = (row, column);
+  void select(int row, int column) {
+    final footerRow = _protectedFooterRow;
+    if (footerRow != null && row == footerRow) return;
+    _selected = (row, column);
+  }
 
   /// Moves the selection to a neighbour; at an edge it stays.
   void moveSelection(int rows, int columns) {
     final all = this.rows, at = _selected;
     if (at == null || all.isEmpty) return _selectFirst();
-    final row = (at.$1 + rows).clamp(0, all.length - 1);
+    final footerRow = tabbedFooterRowIndex(_layer, all);
+    final maxRow = footerRow != null ? footerRow - 1 : all.length - 1;
+    if (maxRow < 0) return;
+    final row = (at.$1 + rows).clamp(0, maxRow);
     if (all[row].isEmpty) return;
     _selected = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
   }
@@ -500,7 +529,26 @@ class KeyboardDraft {
   bool get canMoveRight =>
       key != null && _selected!.$2 < rows[_selected!.$1].length - 1;
   bool get canDeleteKey => key != null && rows[_selected!.$1].length > 1;
-  bool get canDeleteRow => key != null && rows.length > 1;
+  bool get canDeleteRow {
+    final at = _selected;
+    if (key == null || at == null) return false;
+    final footerRow = _protectedFooterRow;
+    if (footerRow != null) {
+      return at.$1 > 0 && at.$1 < footerRow;
+    }
+    return rows.length > 1;
+  }
+
+  /// Inserts the first body entry on an empty tabbed emoji/symbol page.
+  void insertFirstEntry() => _edit(() {
+    final rows = this.rows;
+    if (rows.isEmpty) return;
+    rows.insert(1, [
+      {'label': '新', 'value': '新'},
+    ]);
+    _write(_layer, rows);
+    _selected = (1, 0);
+  });
 
   void _editRows(void Function(List<KeyRow> rows, int row, int column) change) {
     final at = _selected;
@@ -508,6 +556,8 @@ class KeyboardDraft {
     _edit(() {
       final rows = this.rows;
       if (at.$1 >= rows.length) return;
+      final footerRow = tabbedFooterRowIndex(_layer, rows);
+      if (footerRow != null && at.$1 == footerRow) return;
       change(rows, at.$1, at.$2);
       _write(_layer, rows);
     });
@@ -540,7 +590,11 @@ class KeyboardDraft {
   });
 
   void insertRow({required bool below}) => _editRows((rows, row, _) {
-    final index = below ? row + 1 : row;
+    final footerRow = tabbedFooterRowIndex(_layer, rows);
+    var index = below ? row + 1 : row;
+    if (footerRow != null) {
+      index = index.clamp(1, footerRow);
+    }
     rows.insert(index, [
       for (final letter in const ['a', 'b', 'c'])
         {'label': letter, 'value': letter},
@@ -549,6 +603,15 @@ class KeyboardDraft {
   });
 
   void deleteRow() => _editRows((rows, row, _) {
+    final footerRow = tabbedFooterRowIndex(_layer, rows);
+    if (footerRow != null) {
+      if (row == 0 || row >= footerRow) return;
+      rows.removeAt(row);
+      _autoHints.clear();
+      final nextFooter = rows.length - 1;
+      _selected = (math.min(row, math.max(0, nextFooter - 1)), 0);
+      return;
+    }
     if (rows.length <= 1) return;
     rows.removeAt(row);
     _autoHints.clear();
