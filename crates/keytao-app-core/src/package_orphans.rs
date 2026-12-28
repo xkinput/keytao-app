@@ -366,6 +366,7 @@ fn collect(
                     | "keytao-librime-upgrade.lock"
                     | ".keytao-package-deploy.lock"
                     | keytao_core::english_mode::SETTINGS_FILE
+                    | keytao_core::english_mode::SETTINGS_LOCK_FILE
                     | "theme.yaml"
                     | "themes"
                     | "keyboard.yaml"
@@ -1043,6 +1044,7 @@ mod tests {
         assert!(RuntimeDirs::migration_complete(&root));
         let protected = [
             keytao_core::english_mode::SETTINGS_FILE,
+            keytao_core::english_mode::SETTINGS_LOCK_FILE,
             "theme.yaml",
             "themes/my.default-2.yaml",
             "themes/my.paper-ink-2.yaml",

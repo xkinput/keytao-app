@@ -1469,6 +1469,7 @@ fn empty_runtime_session() -> (ImeRuntime, ImeRuntimeSession) {
         })),
         policy: Arc::new(SessionInputPolicy::new(InputContextPolicy::default())),
         context_ascii_mode: Arc::new(AtomicU8::new(0)),
+        voice_available: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending: Arc::new(Mutex::new(PendingRuntimeInput::default())),
         prediction: runtime.0.prediction.clone(),
     };

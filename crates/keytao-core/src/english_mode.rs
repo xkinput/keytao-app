@@ -10,7 +10,63 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 pub const SETTINGS_FILE: &str = "keytao-ime.json";
+pub const SETTINGS_LOCK_FILE: &str = "keytao-ime.json.lock";
 pub const SWITCH_KEY_SETTING: &str = "englishSwitchKey";
+
+const SETTINGS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const SETTINGS_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+static SETTINGS_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Process-wide and cross-process guard for `keytao-ime.json` updates.
+/// `_file` is declared before `_mutex` so the OS file lock closes before
+/// releasing the in-process mutex.
+pub struct SettingsLockGuard {
+    _file: Option<std::fs::File>,
+    _mutex: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Lock `keytao-ime.json` across threads (via a process-wide mutex) and across
+/// processes (via an exclusive lock on `keytao-ime.json.lock`). Wait at most
+/// 2 seconds for another process, and fall back to the process-wide mutex when
+/// the platform reports `Unsupported` for file locks.
+pub fn lock_ime_settings(root: &Path, label: &str) -> Result<SettingsLockGuard, String> {
+    let mutex = SETTINGS_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(root).map_err(|e| format!("save {label}: {e}"))?;
+    let lock_path = root.join(SETTINGS_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("save {label}: {e}"))?;
+    let deadline = std::time::Instant::now() + SETTINGS_LOCK_TIMEOUT;
+    loop {
+        match crate::lock_file(&file, false) {
+            Ok(()) => {
+                return Ok(SettingsLockGuard {
+                    _file: Some(file),
+                    _mutex: mutex,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(SettingsLockGuard {
+                    _file: None,
+                    _mutex: mutex,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(format!("save {label}: timed out waiting for settings lock"));
+                }
+                std::thread::sleep(SETTINGS_LOCK_POLL.min(deadline - now));
+            }
+            Err(error) => return Err(format!("save {label}: {error}")),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModifierSwitchKey {
@@ -220,13 +276,15 @@ pub fn read_english_switch_key(root: &Path) -> EnglishSwitchKey {
         .unwrap_or_default()
 }
 
-/// Atomically update `keytao-ime.json` while preserving unrelated keys and
-/// rejecting malformed files instead of overwriting them.
-pub(crate) fn update_ime_settings_json(
+/// Atomically validate and update `keytao-ime.json` under the settings lock
+/// while preserving unrelated keys and rejecting malformed files instead of
+/// overwriting them.
+pub fn try_update_ime_settings_json<T>(
     root: &Path,
     label: &str,
-    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
-) -> Result<(), String> {
+    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = lock_ime_settings(root, label)?;
     let path = root.join(SETTINGS_FILE);
     let mut config = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -237,11 +295,24 @@ pub(crate) fn update_ime_settings_json(
     let object = config
         .as_object_mut()
         .ok_or_else(|| format!("{label} must be an object"))?;
-    update(object);
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let output = update(object)?;
     let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
     crate::schema_switch_request::write_file_atomic(&path, &bytes)
-        .map_err(|e| format!("save {label}: {e}"))
+        .map_err(|e| format!("save {label}: {e}"))?;
+    Ok(output)
+}
+
+/// Atomically update `keytao-ime.json` while preserving unrelated keys and
+/// rejecting malformed files instead of overwriting them.
+pub fn update_ime_settings_json(
+    root: &Path,
+    label: &str,
+    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<(), String> {
+    try_update_ime_settings_json(root, label, |object| {
+        update(object);
+        Ok(())
+    })
 }
 
 /// Preserve unrelated settings, and reject malformed files instead of erasing
@@ -596,12 +667,14 @@ impl EnglishModeController {
         key: u32,
         mask: u32,
         schema_switcher_hotkeys: &[SchemaShortcut],
+        voice_available: bool,
     ) -> Option<crate::ai_shortcuts::DesktopShortcutMatch> {
         let blocked = self.blocked_ai_shortcuts(schema_switcher_hotkeys);
-        self.ai_shortcuts.match_desktop_key(key, mask, &blocked)
+        self.ai_shortcuts
+            .match_desktop_key_with_voice(key, mask, &blocked, voice_available)
     }
 
-    pub fn apply_to_state(&self, state: &mut ImeState) {
+    pub fn apply_to_state(&self, state: &mut ImeState, voice_available: bool) {
         self.switch_key.apply_to_state(state);
         self.switcher_hotkey.apply_to_state(state);
         let schema_switchers: Vec<SchemaShortcut> = state
@@ -611,7 +684,8 @@ impl EnglishModeController {
             .filter(|shortcut| shortcut.is_switcher())
             .collect();
         let blocked = self.blocked_ai_shortcuts(&schema_switchers);
-        self.ai_shortcuts.apply_to_state(state, &blocked);
+        self.ai_shortcuts
+            .apply_to_state_with_voice(state, &blocked, voice_available);
     }
 
     pub fn is_english(&self, engine: &dyn EnglishBackend) -> bool {
@@ -1098,8 +1172,7 @@ mod tests {
         std::fs::write(root.join(SETTINGS_FILE), b"invalid").unwrap();
         assert!(write_english_mode(&root, EnglishMode::Ascii).is_err());
         assert_eq!(std::fs::read(root.join(SETTINGS_FILE)).unwrap(), b"invalid");
-        std::fs::remove_file(root.join(SETTINGS_FILE)).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1193,8 +1266,7 @@ mod tests {
         assert_eq!(saved["other"], 7);
         assert!(saved.get(SWITCH_KEY_SETTING).is_none());
 
-        std::fs::remove_file(root.join(SETTINGS_FILE)).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1256,6 +1328,244 @@ mod tests {
             read_schema_english_switch_keys_with_caps(&root, true),
             vec!["Shift_L", "Shift_R", "Caps_Lock"]
         );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_updates_from_two_threads_lose_nothing() {
+        use std::sync::{Arc, Barrier};
+
+        let root = std::env::temp_dir().join(format!(
+            "keytao-settings-threads-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let root_a = root.clone();
+        let barrier_a = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..40u64 {
+                barrier_a.wait();
+                update_ime_settings_json(&root_a, "thread A", |obj| {
+                    let count = obj.get("a").and_then(|v| v.as_u64()).unwrap_or(0);
+                    obj.insert("a".into(), serde_json::json!(count + 1));
+                    obj.insert("voiceHotkey".into(), serde_json::json!(format!("F{}", (i % 12) + 1)));
+                })
+                .unwrap();
+            }
+        });
+        let root_b = root.clone();
+        let barrier_b = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            for i in 0..40u64 {
+                barrier_b.wait();
+                update_ime_settings_json(&root_b, "thread B", |obj| {
+                    let count = obj.get("b").and_then(|v| v.as_u64()).unwrap_or(0);
+                    obj.insert("b".into(), serde_json::json!(count + 1));
+                    let engine = if i % 2 == 0 { "system" } else { "sensevoice" };
+                    obj.insert("voiceEngine".into(), serde_json::json!(engine));
+                })
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["a"], 40);
+        assert_eq!(saved["b"], 40);
+        assert_eq!(saved["voiceHotkey"], "F4");
+        assert_eq!(saved["voiceEngine"], "sensevoice");
+        assert!(root.join(SETTINGS_LOCK_FILE).is_file());
+
+        // Racing two conflicting shortcut assignments under the same lock: only one wins.
+        let race_barrier = Arc::new(Barrier::new(2));
+        let root_ai = root.clone();
+        let rb_ai = race_barrier.clone();
+        let t_ai = std::thread::spawn(move || {
+            rb_ai.wait();
+            crate::ai_shortcuts::write_ai_shortcut(
+                &root_ai,
+                crate::ai_shortcuts::AiShortcutPlatform::Windows,
+                crate::ai_shortcuts::AiShortcutAction::Assistant,
+                &crate::ai_shortcuts::AiShortcut::parse("F9").unwrap(),
+                true,
+            )
+            .is_ok()
+        });
+        let root_voice = root.clone();
+        let rb_voice = race_barrier.clone();
+        let t_voice = std::thread::spawn(move || {
+            rb_voice.wait();
+            crate::ai_shortcuts::write_voice_hotkey(
+                &root_voice,
+                crate::ai_shortcuts::AiShortcutPlatform::Windows,
+                &crate::ai_shortcuts::AiShortcut::parse("F9").unwrap(),
+                true,
+            )
+            .is_ok()
+        });
+        let won_ai = t_ai.join().unwrap();
+        let won_voice = t_voice.join().unwrap();
+        assert_ne!(won_ai, won_voice, "exactly one writer may claim F9");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_updates_from_two_processes_lose_nothing() {
+        const CHILD_DIR_ENV: &str = "KEYTAO_TEST_SETTINGS_PROC_DIR";
+        const CHILD_KEY_ENV: &str = "KEYTAO_TEST_SETTINGS_PROC_KEY";
+        const CHILD_GO_ENV: &str = "KEYTAO_TEST_SETTINGS_PROC_GO";
+
+        if let (Ok(dir), Ok(key), Ok(go)) = (
+            std::env::var(CHILD_DIR_ENV),
+            std::env::var(CHILD_KEY_ENV),
+            std::env::var(CHILD_GO_ENV),
+        ) {
+            let root = std::path::PathBuf::from(dir);
+            let go_path = std::path::PathBuf::from(go);
+            while !go_path.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for _ in 0..40u64 {
+                update_ime_settings_json(&root, "child process", |obj| {
+                    let count = obj.get(&key).and_then(|v| v.as_u64()).unwrap_or(0);
+                    obj.insert(key.clone(), serde_json::json!(count + 1));
+                })
+                .unwrap();
+            }
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "keytao-settings-procs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let go_path = root.join("start-signal");
+        let exe = std::env::current_exe().unwrap();
+        let test_name = "english_mode::tests::settings_updates_from_two_processes_lose_nothing";
+
+        let mut child_a = std::process::Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env(CHILD_DIR_ENV, &root)
+            .env(CHILD_KEY_ENV, "proc_a")
+            .env(CHILD_GO_ENV, &go_path)
+            .spawn()
+            .unwrap();
+        let mut child_b = std::process::Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env(CHILD_DIR_ENV, &root)
+            .env(CHILD_KEY_ENV, "proc_b")
+            .env(CHILD_GO_ENV, &go_path)
+            .spawn()
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&go_path, b"go").unwrap();
+
+        assert!(child_a.wait().unwrap().success());
+        assert!(child_b.wait().unwrap().success());
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["proc_a"], 40);
+        assert_eq!(saved["proc_b"], 40);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_update_errors_after_two_seconds_when_lock_is_held_by_another_process() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::{Command, Stdio};
+
+        const HOLD_DIR_ENV: &str = "KEYTAO_TEST_SETTINGS_HOLD_LOCK_DIR";
+
+        if let Ok(dir) = std::env::var(HOLD_DIR_ENV) {
+            let root = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&root).unwrap();
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join(SETTINGS_LOCK_FILE))
+                .unwrap();
+            crate::lock_file(&file, true).unwrap();
+            println!("LOCKED");
+            let mut buf = [0u8; 1];
+            let _ = std::io::stdin().read(&mut buf);
+            drop(file);
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "keytao-settings-lock-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let original = br#"{"keep":123}"#;
+        std::fs::write(root.join(SETTINGS_FILE), original).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let test_name =
+            "english_mode::tests::settings_update_errors_after_two_seconds_when_lock_is_held_by_another_process";
+        let mut child = Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env(HOLD_DIR_ENV, &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "lock holder exited before signaling LOCKED");
+            if line.trim() == "LOCKED" {
+                break;
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let err = update_ime_settings_json(&root, "timeout check", |obj| {
+            obj.insert("keep".into(), serde_json::json!(999));
+        })
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+
+        assert!(
+            err.contains("timed out waiting for settings lock"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_800)
+                && elapsed < std::time::Duration::from_secs(5),
+            "expected ~2s timeout, got {elapsed:?}"
+        );
+        assert_eq!(std::fs::read(root.join(SETTINGS_FILE)).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(root);
     }
