@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import '../../mobile_keyboard_preview.dart'
+    show editActionHintSigns, editIconGlyphFor;
+
 typedef KeyRow = List<Map<String, dynamic>>;
 
 /// Key fields that English edits through their ascii variant.
@@ -336,7 +339,21 @@ class KeyboardDraft {
     } else {
       key.remove(target);
     }
+    if (field == 'longPress' && value is Map) {
+      final sign = _editSignForCommand(value);
+      if (sign != null) {
+        final current = (key['hint'] as String?) ?? '';
+        if (current.isEmpty || editIconGlyphFor(current) != null) {
+          key['hint'] = sign;
+        }
+      }
+    }
   });
+
+  static String? _editSignForCommand(Map? command) {
+    if (command == null || command['type'] != 'edit') return null;
+    return editActionHintSigns[command['value']];
+  }
 
   /// Sets a swipe and keeps the matching hint filled with its text.
   void setSwipe(String field, Map<String, dynamic>? command) {
@@ -358,6 +375,16 @@ class KeyboardDraft {
       };
       if (hintField == null) return;
       final current = (key[hintField] as String?) ?? '';
+      final editSign = _editSignForCommand(command);
+      if (editSign != null) {
+        if (current.isEmpty ||
+            current == _autoHints[hintField] ||
+            editIconGlyphFor(current) != null) {
+          key[hintField] = editSign;
+          _autoHints[hintField] = editSign;
+        }
+        return;
+      }
       // Never touch a hint the user typed or the file brought.
       if (current.isNotEmpty && current != _autoHints[hintField]) return;
       // The text-producing commands, as the effect test treats them.

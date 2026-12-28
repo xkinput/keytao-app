@@ -14,6 +14,59 @@ import 'theme.dart';
 
 part 'press_fx_preview.dart';
 
+/// Canonical hint sign in `KeyTaoIcons` for each of the four edit actions.
+const editActionHintSigns = <String, String>{
+  'selectAll': '\u2611', // ☑ -> select-all
+  'copy': '\u2750', // ❐ -> copy
+  'cut': '\u2702', // ✂ -> scissors
+  'paste': '\u25A3', // ▣ -> clipboard
+};
+
+/// Returns the canonical `KeyTaoIcons` glyph when [text] represents one of the
+/// four edit-action icons (`☑`, `❐`, `✂`, `▣`, look-alikes `✁`/`✄` for cut,
+/// with optional U+FE0E/U+FE0F variation selectors) in an edit-icon context.
+/// Returns null otherwise (and always returns null when [isEditContext] is
+/// false so typed symbol/emoji entries keep their system font).
+String? editIconGlyphFor(String? text, {bool isEditContext = true}) {
+  if (!isEditContext || text == null || text.isEmpty) return null;
+  final stripped = text.trim().replaceAll('\uFE0E', '').replaceAll('\uFE0F', '');
+  return switch (stripped) {
+    '\u2611' => '\u2611',
+    '\u2750' => '\u2750',
+    '\u2702' || '\u2701' || '\u2704' => '\u2702',
+    '\u25A3' => '\u25A3',
+    _ => null,
+  };
+}
+
+/// Applies `KeyTaoIcons` with no system font fallback for an edit-action glyph.
+TextStyle editIconStyle(TextStyle base) => base.copyWith(
+  fontFamily: 'KeyTaoIcons',
+  fontFamilyFallback: const [],
+  fontWeight: FontWeight.w400,
+);
+
+/// Tabler icon and screen-reader label for the six toolbar edit actions.
+({IconData icon, String label})? toolbarEditIconFor(String? editVerb) =>
+    switch (editVerb) {
+      'selectAll' => (
+        icon: const IconData(0x2611, fontFamily: 'KeyTaoIcons'),
+        label: '全选',
+      ),
+      'copy' => (
+        icon: const IconData(0x2750, fontFamily: 'KeyTaoIcons'),
+        label: '复制',
+      ),
+      'cut' => (
+        icon: const IconData(0x2702, fontFamily: 'KeyTaoIcons'),
+        label: '剪切',
+      ),
+      'paste' => (icon: AppIcons.clipboardText, label: '粘贴'),
+      'undo' => (icon: AppIcons.arrowBackUp, label: '撤销'),
+      'redo' => (icon: AppIcons.arrowForwardUp, label: '重做'),
+      _ => null,
+    };
+
 Border? themePreviewBorder(bool highlighted) =>
     highlighted ? Border.all(color: const Color(0xFFE02020), width: 0.5) : null;
 
@@ -478,8 +531,6 @@ class MobileKeyboardPreview extends StatelessWidget {
 
   /// The value of a letter key that is shown pressed, with its bubble.
   final String? pressedKey;
-
-  static const _editHintGlyphs = {'☑', '✂', '❐', '▣'};
 
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
@@ -986,6 +1037,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       bool pressFxKey = false,
       _PressFx? fx,
       String? glyph,
+      bool glyphIsEditIcon = false,
       bool plainTap = false,
       double pressRadius = 0,
     }) {
@@ -995,6 +1047,7 @@ class MobileKeyboardPreview extends StatelessWidget {
             buildChild: buildKey,
             fx: fx,
             glyph: glyph,
+            glyphIsEditIcon: glyphIsEditIcon,
             plainTap: plainTap,
             pressRadius: pressRadius,
             minVisualHoldMs: onEditField != null ? 120 : 0,
@@ -1027,6 +1080,7 @@ class MobileKeyboardPreview extends StatelessWidget {
           buildChild: buildChild,
           fx: fx,
           glyph: glyph,
+          glyphIsEditIcon: glyphIsEditIcon,
           plainTap: plainTap,
           pressRadius: pressRadius,
           layerRow: layerRow,
@@ -1092,6 +1146,19 @@ class MobileKeyboardPreview extends StatelessWidget {
           : borderColor.a > 0
           ? 1.0
           : 0.0;
+      final bubbleAction = asciiMode
+          ? (spec.asciiAction ?? spec.action)
+          : spec.action;
+      final bubbleRawLabel = labelOf(spec);
+      final bubbleEditGlyph = editIconGlyphFor(
+        bubbleRawLabel,
+        isEditContext: bubbleAction == 'edit',
+      );
+      final bubbleTextStyle = textStyle(
+        number('fontSize', 28 * _metric(style, 'fontScale')),
+        color('foreground', 'pressedForeground'),
+        _weight(style['fontWeight']),
+      );
       return Positioned(
         left: (key.center.dx - w / 2).clamp(4, math.max(4, width - w - 4)),
         top: math.max(
@@ -1117,13 +1184,11 @@ class MobileKeyboardPreview extends StatelessWidget {
                 : themePreviewShadows(own['shadowLayers']),
           ),
           child: Text(
-            labelOf(spec),
+            bubbleEditGlyph ?? bubbleRawLabel,
             textScaler: TextScaler.noScaling,
-            style: textStyle(
-              number('fontSize', 28 * _metric(style, 'fontScale')),
-              color('foreground', 'pressedForeground'),
-              _weight(style['fontWeight']),
-            ),
+            style: bubbleEditGlyph != null
+                ? editIconStyle(bubbleTextStyle)
+                : bubbleTextStyle,
           ),
         ),
       );
@@ -1244,7 +1309,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       String? visibleHint(String? text) =>
           text == null ||
               keyboardSettings?.keyHintVisible == false ||
-              text.length == 1 && style['swipeHintVisible'] == false
+              text.characters.length == 1 && style['swipeHintVisible'] == false
           ? null
           : text;
       final hint = visibleHint(spec.slots?.topRight ?? spec.hint);
@@ -1294,16 +1359,28 @@ class MobileKeyboardPreview extends StatelessWidget {
               itemBuilder: (_, index) {
                 final item = spec.stack[index];
                 final label =
-                    (asciiMode ? item['asciiLabel'] : null) ?? item['label'];
+                    ((asciiMode ? item['asciiLabel'] : null) ?? item['label'])
+                        as String;
+                final itemAction =
+                    ((asciiMode ? item['asciiAction'] : null) ??
+                            item['action'])
+                        as Map<String, dynamic>?;
+                final itemEditGlyph = editIconGlyphFor(
+                  label,
+                  isEditContext: itemAction?['type'] == 'edit',
+                );
+                final itemStyle = textStyle(
+                  15 * fontScale,
+                  foreground,
+                  _weight(style['fontWeight']),
+                );
                 return Center(
                   child: Text(
-                    label as String,
+                    itemEditGlyph ?? label,
                     textScaler: TextScaler.noScaling,
-                    style: textStyle(
-                      15 * fontScale,
-                      foreground,
-                      _weight(style['fontWeight']),
-                    ),
+                    style: itemEditGlyph != null
+                        ? editIconStyle(itemStyle)
+                        : itemStyle,
                   ),
                 );
               },
@@ -1347,23 +1424,18 @@ class MobileKeyboardPreview extends StatelessWidget {
       final hintHighlighted =
           field == 'hintForeground' || field == 'hintFontScale';
       Widget placeHint(String text, String align, {required bool top}) {
-        final isIconHint = _editHintGlyphs.contains(text);
+        final editGlyph = editIconGlyphFor(text);
         final baseStyle = textStyle(
           10 * _metric(style, 'hintFontScale'),
-          text.length == 1 ? swipeHintColor : hintColor,
-          isIconHint ? FontWeight.w400 : _weight(style['fontWeight']),
+          text.characters.length == 1 ? swipeHintColor : hintColor,
+          editGlyph != null ? FontWeight.w400 : _weight(style['fontWeight']),
         );
         final child = edit(
           themePreviewOutline(
             Text(
-              text,
+              editGlyph ?? text,
               textScaler: TextScaler.noScaling,
-              style: isIconHint
-                  ? baseStyle.copyWith(
-                      fontFamily: 'KeyTaoIcons',
-                      fontFamilyFallback: const [],
-                    )
-                  : baseStyle,
+              style: editGlyph != null ? editIconStyle(baseStyle) : baseStyle,
             ),
             hintHighlighted,
           ),
@@ -1389,6 +1461,19 @@ class MobileKeyboardPreview extends StatelessWidget {
         );
       }
 
+      Widget styledKeyText(
+        String text,
+        TextStyle baseStyle, {
+        required bool isEditContext,
+      }) {
+        final glyph = editIconGlyphFor(text, isEditContext: isEditContext);
+        return Text(
+          glyph ?? text,
+          textScaler: TextScaler.noScaling,
+          style: glyph != null ? editIconStyle(baseStyle) : baseStyle,
+        );
+      }
+
       Widget buildBody(Color foreground, _PressFrame? frame) {
         Widget legendMotion(Widget child) =>
             frame?.label(child, width) ?? child;
@@ -1408,14 +1493,14 @@ class MobileKeyboardPreview extends StatelessWidget {
                         child: legendMotion(
                           FittedBox(
                             fit: BoxFit.scaleDown,
-                            child: Text(
+                            child: styledKeyText(
                               label,
-                              textScaler: TextScaler.noScaling,
-                              style: textStyle(
+                              textStyle(
                                 15 * fontScale,
                                 foreground,
                                 _weight(style['fontWeight']),
                               ),
+                              isEditContext: action == 'edit',
                             ),
                           ),
                         ),
@@ -1478,14 +1563,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                           Flexible(
                             child: FittedBox(
                               fit: BoxFit.scaleDown,
-                              child: Text(
+                              child: styledKeyText(
                                 slots.topLeft!,
-                                textScaler: TextScaler.noScaling,
-                                style: textStyle(
-                                  8.5,
-                                  hintColor,
-                                  FontWeight.w500,
-                                ),
+                                textStyle(8.5, hintColor, FontWeight.w500),
+                                isEditContext: true,
                               ),
                             ),
                           ),
@@ -1494,14 +1575,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                             child: Center(
                               child: FittedBox(
                                 fit: BoxFit.scaleDown,
-                                child: Text(
+                                child: styledKeyText(
                                   slots.topCenter!,
-                                  textScaler: TextScaler.noScaling,
-                                  style: textStyle(
-                                    8.5,
-                                    hintColor,
-                                    FontWeight.w500,
-                                  ),
+                                  textStyle(8.5, hintColor, FontWeight.w500),
+                                  isEditContext: true,
                                 ),
                               ),
                             ),
@@ -1510,23 +1587,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                           Flexible(
                             child: FittedBox(
                               fit: BoxFit.scaleDown,
-                              child: Text(
+                              child: styledKeyText(
                                 slots.topRight!,
-                                textScaler: TextScaler.noScaling,
-                                style: _editHintGlyphs.contains(slots.topRight!)
-                                    ? textStyle(
-                                        8.5,
-                                        hintColor,
-                                        FontWeight.w400,
-                                      ).copyWith(
-                                        fontFamily: 'KeyTaoIcons',
-                                        fontFamilyFallback: const [],
-                                      )
-                                    : textStyle(
-                                        8.5,
-                                        hintColor,
-                                        FontWeight.w500,
-                                      ),
+                                textStyle(8.5, hintColor, FontWeight.w500),
+                                isEditContext: true,
                               ),
                             ),
                           ),
@@ -1539,14 +1603,14 @@ class MobileKeyboardPreview extends StatelessWidget {
                       FittedBox(
                         fit: BoxFit.scaleDown,
                         child: icon == null
-                            ? Text(
+                            ? styledKeyText(
                                 mainText,
-                                textScaler: TextScaler.noScaling,
-                                style: textStyle(
+                                textStyle(
                                   (mainText.length > 2 ? 13 : 17) * fontScale,
                                   foreground,
                                   _weight(style['fontWeight']),
                                 ),
+                                isEditContext: action == 'edit',
                               )
                             : drawIcon(20 * fontScale, foreground),
                       ),
@@ -1559,10 +1623,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                     child: Center(
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
-                        child: Text(
+                        child: styledKeyText(
                           slots.bottomLines.first,
-                          textScaler: TextScaler.noScaling,
-                          style: textStyle(8.5, hintColor, FontWeight.w400),
+                          textStyle(8.5, hintColor, FontWeight.w400),
+                          isEditContext: true,
                         ),
                       ),
                     ),
@@ -1582,10 +1646,9 @@ class MobileKeyboardPreview extends StatelessWidget {
                             child: FittedBox(
                               fit: BoxFit.scaleDown,
                               child: themePreviewOutline(
-                                Text(
+                                styledKeyText(
                                   label,
-                                  textScaler: TextScaler.noScaling,
-                                  style: textStyle(
+                                  textStyle(
                                     (label.length > 2 || _cjk.hasMatch(label)
                                             ? 15
                                             : 20) *
@@ -1593,6 +1656,7 @@ class MobileKeyboardPreview extends StatelessWidget {
                                     foreground,
                                     _weight(style['fontWeight']),
                                   ),
+                                  isEditContext: action == 'edit',
                                 ),
                                 legend,
                               ),
@@ -1657,6 +1721,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                 path == backgroundTarget ||
             isPlainSample && path == 'common.cornerRadius',
       );
+      final fxEditGlyph = editIconGlyphFor(
+        label,
+        isEditContext: action == 'edit',
+      );
       return wrapInteractiveKey(
         (touchPressed, [frame]) {
           final swap = frame?.swapFill ?? false;
@@ -1713,7 +1781,8 @@ class MobileKeyboardPreview extends StatelessWidget {
         layerCol,
         pressFxKey: fxActive,
         fx: fx,
-        glyph: fx == null ? null : label,
+        glyph: fx == null ? null : (fxEditGlyph ?? label),
+        glyphIsEditIcon: fxEditGlyph != null,
         plainTap:
             fx != null &&
             (action == null || _plainPressActions.contains(action)),
@@ -1924,19 +1993,24 @@ class MobileKeyboardPreview extends StatelessWidget {
       return SizedBox(
         width: width,
         child: tile(
-          edit(
-            Icon(
-              icon,
-              size: iconSize,
-              color: _color(
-                toolbar,
-                activeSample && toolbarField == 'selectedForeground'
-                    ? 'selectedForeground'
-                    : 'foreground',
+          Semantics(
+            button: true,
+            label: label,
+            excludeSemantics: onEditField == null,
+            child: edit(
+              Icon(
+                icon,
+                size: iconSize,
+                color: _color(
+                  toolbar,
+                  activeSample && toolbarField == 'selectedForeground'
+                      ? 'selectedForeground'
+                      : 'foreground',
+                ),
               ),
+              '${toolbarPath}foreground',
+              '$label 图标字色',
             ),
-            '${toolbarPath}foreground',
-            '$label 图标字色',
           ),
           active: plainSample && editingPlainToolbar ? false : active,
           background:
@@ -2992,12 +3066,25 @@ class MobileKeyboardPreview extends StatelessWidget {
                       }
                       continue;
                     }
-                    final display = label.isNotEmpty
-                        ? label
-                        : ((action['value'] as String?) ??
-                              (action['type'] as String?) ??
-                              id);
-                    addText(display);
+                    final actionType = (action['type'] as String?)?.trim() ?? '';
+                    final actionValue =
+                        (action['value'] as String?)?.trim() ?? '';
+                    final editIcon = actionType == 'edit'
+                        ? toolbarEditIconFor(actionValue)
+                        : null;
+                    if (label.isEmpty && editIcon != null) {
+                      addIcon(editIcon.icon, editIcon.label);
+                    } else {
+                      final display = label.isNotEmpty
+                          ? label
+                          : (editIcon?.label ??
+                                (actionValue.isNotEmpty
+                                    ? actionValue
+                                    : actionType.isNotEmpty
+                                    ? actionType
+                                    : id));
+                      addText(display);
+                    }
                   }
                 } else {
                   addIcon(AppIcons.gridDots, '方案');
@@ -3184,6 +3271,7 @@ class _PressFxPreviewKey extends StatefulWidget {
     required this.buildChild,
     this.fx,
     this.glyph,
+    this.glyphIsEditIcon = false,
     required this.plainTap,
     required this.pressRadius,
     this.layerRow,
@@ -3194,6 +3282,7 @@ class _PressFxPreviewKey extends StatefulWidget {
   final Widget Function(bool, [_PressFrame?]) buildChild;
   final _PressFx? fx;
   final String? glyph;
+  final bool glyphIsEditIcon;
   final bool plainTap;
   final double pressRadius;
   final int? layerRow;
@@ -3233,6 +3322,7 @@ class _PressFxPreviewKeyState extends State<_PressFxPreviewKey> {
       fx: widget.fx,
       radius: widget.pressRadius,
       glyph: widget.glyph,
+      glyphIsEditIcon: widget.glyphIsEditIcon,
       plainTap: widget.plainTap,
       layerRow: widget.layerRow,
       layerCol: widget.layerCol,

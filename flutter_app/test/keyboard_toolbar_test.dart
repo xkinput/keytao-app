@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 
@@ -56,7 +57,7 @@ void main() {
     expect(
       find.descendant(
         of: byKey('mobile-toolbar-live-preview'),
-        matching: find.text('撤销'),
+        matching: find.byIcon(AppIcons.arrowBackUp),
       ),
       findsOneWidget,
     );

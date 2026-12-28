@@ -785,4 +785,166 @@ void main() {
     },
     variant: platform,
   );
+
+  testWidgets(
+    'edit icons use KeyTaoIcons across hints, slots, labels, press bubble, and toolbar while keeping typed symbols/words intact',
+    (tester) async {
+      configureScreen(tester);
+
+      // Single canonical function handles VS15/VS16 and cut look-alikes.
+      expect(editIconGlyphFor('\u2611'), '\u2611');
+      expect(editIconGlyphFor('\u2611\uFE0F'), '\u2611');
+      expect(editIconGlyphFor('\u2750\uFE0E'), '\u2750');
+      expect(editIconGlyphFor('\u2702\uFE0F'), '\u2702');
+      expect(editIconGlyphFor('\u2701'), '\u2702');
+      expect(editIconGlyphFor('\u2704\uFE0F'), '\u2702');
+      expect(editIconGlyphFor('\u25A3\uFE0F'), '\u25A3');
+      expect(editIconGlyphFor('\u2702\uFE0F', isEditContext: false), isNull);
+      expect(editIconGlyphFor('全选'), isNull);
+
+      final editToolbar = [
+        {'id': 'undo', 'action': {'type': 'edit', 'value': 'undo'}, 'enabled': true},
+        {'id': 'redo', 'action': {'type': 'edit', 'value': 'redo'}, 'enabled': true},
+        {'id': 'select_all', 'action': {'type': 'edit', 'value': 'selectAll'}, 'enabled': true},
+        {'id': 'copy', 'action': {'type': 'edit', 'value': 'copy'}, 'enabled': true},
+        {'id': 'cut', 'action': {'type': 'edit', 'value': 'cut'}, 'enabled': true},
+        {'id': 'paste', 'action': {'type': 'edit', 'value': 'paste'}, 'enabled': true},
+        {'id': 'own_undo', 'label': '撤', 'action': {'type': 'edit', 'value': 'undo'}, 'enabled': true},
+        {'id': 'fwd', 'label': '向后删', 'action': {'type': 'edit', 'value': 'forwardDelete'}, 'enabled': true},
+      ];
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 390,
+              child: MobileKeyboardPreview(
+                theme: theme,
+                schemeName: '键道6',
+                showToolbar: true,
+                fullHeight: true,
+                pressedKey: 'cut_btn',
+                toolbarButtonsOverride: editToolbar,
+                layoutOverride: const {
+                  'height': 238.0,
+                  'candidateBarHeight': 50.0,
+                  'verticalGap': 6.0,
+                  'horizontalGap': 4.0,
+                  'outerInset': 6.0,
+                  'rows': [
+                    [
+                      // Hint with variation selector U+FE0F and look-alike bottom hint.
+                      {
+                        'label': 'x',
+                        'value': 'x',
+                        'hint': '\u2702\uFE0F',
+                        'bottomHint': '\u2701',
+                        'longPress': {'type': 'edit', 'value': 'cut'},
+                      },
+                      // Slots across topLeft, topCenter, topRight, bottomCenter.
+                      {
+                        'label': 's',
+                        'value': 's',
+                        'slots': {
+                          'topLeft': '\u2611\uFE0F',
+                          'topCenter': '\u2704',
+                          'topRight': '\u2750\uFE0F',
+                          'bottomCenter': '\u25A3',
+                        },
+                      },
+                      // Key whose own action is edit with icon label -> bubble & label use KeyTaoIcons.
+                      {
+                        'label': '\u2702\uFE0F',
+                        'value': 'cut_btn',
+                        'action': {'type': 'edit', 'value': 'cut'},
+                      },
+                      // Rule 4: edit key with Chinese word keeps its word in system font.
+                      {
+                        'label': '全选',
+                        'value': 'sel_word',
+                        'action': {'type': 'edit', 'value': 'selectAll'},
+                      },
+                      // Rule 2: plain typed character key without edit action keeps system font.
+                      {
+                        'label': '\u2702\uFE0F',
+                        'value': '\u2702\uFE0F',
+                      },
+                    ],
+                  ],
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Press bubble of edit-action key draws normalized U+2702 in KeyTaoIcons (no fallback).
+      final bubbleText = tester.widget<Text>(
+        find.descendant(
+          of: find.byKey(const ValueKey('keyboard-preview-bubble')),
+          matching: find.byType(Text),
+        ),
+      );
+      expect(bubbleText.data, '\u2702');
+      expect(bubbleText.style?.fontFamily, 'KeyTaoIcons');
+      expect(bubbleText.style?.fontFamilyFallback, isEmpty);
+
+      // Key 'x' hints (✂️ with VS16 and look-alike ✁) both draw as normalized U+2702 in KeyTaoIcons.
+      final xTexts = tester
+          .widgetList<Text>(
+            find.descendant(
+              of: find.byKey(const ValueKey('keyboard-preview-key-x')),
+              matching: find.byType(Text),
+            ),
+          )
+          .where((t) => t.data == '\u2702')
+          .toList();
+      expect(xTexts, hasLength(2));
+      for (final t in xTexts) {
+        expect(t.style?.fontFamily, 'KeyTaoIcons');
+        expect(t.style?.fontFamilyFallback, isEmpty);
+      }
+
+      // Slot key 's' draws all four edit icon slots in KeyTaoIcons.
+      final sTexts = tester
+          .widgetList<Text>(
+            find.descendant(
+              of: find.byKey(const ValueKey('keyboard-preview-key-s')),
+              matching: find.byType(Text),
+            ),
+          )
+          .where((t) => const {'\u2611', '\u2702', '\u2750', '\u25A3'}.contains(t.data))
+          .toList();
+      expect(sTexts, hasLength(4));
+      for (final t in sTexts) {
+        expect(t.style?.fontFamily, 'KeyTaoIcons');
+        expect(t.style?.fontFamilyFallback, isEmpty);
+      }
+
+      // Plain typed '✂️' key (no edit action) stays untouched in system font (NOT KeyTaoIcons).
+      final plainCutTexts = tester
+          .widgetList<Text>(find.text('\u2702\uFE0F'))
+          .toList();
+      expect(plainCutTexts, hasLength(1));
+      expect(plainCutTexts.single.style?.fontFamily, isNot('KeyTaoIcons'));
+
+      // Edit key labelled '全选' keeps its word in system font.
+      final wordEditText = tester.widget<Text>(find.text('全选'));
+      expect(wordEditText.style?.fontFamily, isNot('KeyTaoIcons'));
+
+      // All 6 toolbar edit actions render their exact Tabler icons; own label and other edit action keep words.
+      expect(find.byIcon(AppIcons.arrowBackUp), findsOneWidget);
+      expect(find.byIcon(AppIcons.arrowForwardUp), findsOneWidget);
+      expect(find.byIcon(AppIcons.clipboardText), findsOneWidget);
+      expect(find.byIcon(const IconData(0x2611, fontFamily: 'KeyTaoIcons')), findsOneWidget);
+      expect(find.byIcon(const IconData(0x2750, fontFamily: 'KeyTaoIcons')), findsOneWidget);
+      expect(find.byIcon(const IconData(0x2702, fontFamily: 'KeyTaoIcons')), findsOneWidget);
+      expect(find.text('撤'), findsOneWidget);
+      expect(find.text('向后删'), findsOneWidget);
+    },
+    variant: platform,
+  );
 }
