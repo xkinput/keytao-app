@@ -750,6 +750,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SchemeUpdateDto dco_decode_scheme_update_dto(dynamic raw);
 
   @protected
+  SpeechModelStatusDto dco_decode_speech_model_status_dto(dynamic raw);
+
+  @protected
   SystemFontFamilyDto dco_decode_system_font_family_dto(dynamic raw);
 
   @protected
@@ -1727,6 +1730,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SchemeUpdateDto sse_decode_scheme_update_dto(SseDeserializer deserializer);
+
+  @protected
+  SpeechModelStatusDto sse_decode_speech_model_status_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   SystemFontFamilyDto sse_decode_system_font_family_dto(
@@ -2956,6 +2964,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_scheme_update_dto(
     SchemeUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_speech_model_status_dto(
+    SpeechModelStatusDto self,
     SseSerializer serializer,
   );
 
