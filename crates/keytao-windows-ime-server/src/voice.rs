@@ -972,8 +972,15 @@ while True:
         );
 
         let _ = mgr.toggle(1);
-        // Wait for dictation 1 to finish on the helper WITHOUT polling it yet.
-        thread::sleep(Duration::from_millis(250));
+        // Wait deterministically for dictation 1 to finish on the helper
+        // WITHOUT calling `poll` or `take_text`.
+        assert!(wait_for(Duration::from_secs(5), || {
+            let mut inner = mgr.inner.lock();
+            inner
+                .dictation
+                .as_mut()
+                .is_some_and(|d| !d.is_active() && d.view().dictation == 1)
+        }));
 
         // Same session presses the shortcut again before fetching dictation 1's text.
         let Response::Voice(v2) = mgr.toggle(1) else {
