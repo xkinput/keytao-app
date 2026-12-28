@@ -102,7 +102,7 @@ class ThemePictures extends ChangeNotifier {
 ///
 /// Mobile platforms show the phone keyboard (light left, dark right). Desktop
 /// platforms show the horizontal candidate box (light top, dark bottom).
-class ThemeThumbnail extends StatefulWidget {
+class ThemeThumbnail extends StatelessWidget {
   const ThemeThumbnail({
     super.key,
     required this.controller,
@@ -114,46 +114,105 @@ class ThemeThumbnail extends StatefulWidget {
   static const ratio = 160 / 104;
 
   @override
-  State<ThemeThumbnail> createState() => _ThemeThumbnailState();
+  Widget build(BuildContext context) {
+    final pictures = ThemePictures.of(controller);
+    return ValueListenableBuilder<ThemeLooks?>(
+      valueListenable: pictures.watch(theme.id),
+      builder: (context, looks, _) => ThemeThumbnailView(
+        controller: controller,
+        looks: looks,
+        lightColors: theme.light,
+        darkColors: theme.dark,
+      ),
+    );
+  }
 }
 
-class _ThemeThumbnailState extends State<ThemeThumbnail> {
+/// Draws a theme thumbnail from already-resolved [looks] (or fallback plain
+/// [lightColors]/[darkColors] when [looks] is null). Shared by the theme
+/// library and the online market so both use the exact same painter.
+class ThemeThumbnailView extends StatefulWidget {
+  const ThemeThumbnailView({
+    super.key,
+    required this.controller,
+    required this.looks,
+    this.lightColors = defaultLightColors,
+    this.darkColors = defaultDarkColors,
+    this.centerCandidate = false,
+  });
+
+  final AppController controller;
+  final ThemeLooks? looks;
+  final ThemePreviewColorsDto lightColors;
+  final ThemePreviewColorsDto darkColors;
+
+  /// Centers the desktop candidate box horizontally (used on market cards that
+  /// have no corner menu button).
+  final bool centerCandidate;
+
+  static const defaultLightColors = ThemePreviewColorsDto(
+    background: '#FFFFFF',
+    foreground: '#131826',
+    accent: '#3B73D9',
+  );
+  static const defaultDarkColors = ThemePreviewColorsDto(
+    background: '#1C2542',
+    foreground: '#EEF2FC',
+    accent: '#6D9CF5',
+  );
+
+  @override
+  State<ThemeThumbnailView> createState() => _ThemeThumbnailViewState();
+}
+
+class _ThemeThumbnailViewState extends State<ThemeThumbnailView> {
   static const _width = 160.0;
   static const _height = 104.0;
   static const _halfHeight = _height / 2;
   static const _boxLeft = 9.0;
   static const _boxRightClearance = 40.0;
   static const _boxVerticalInset = 6.0;
-  static const _boxMaxWidth = _width - _boxLeft - _boxRightClearance;
   static const _boxMaxHeight = _halfHeight - _boxVerticalInset * 2;
   static const _targetTextHeight = 11.0;
 
   ThemeLooks? _cachedLooks;
-  ThemeSummaryDto? _cachedTheme;
+  ThemePreviewColorsDto? _cachedLight;
+  ThemePreviewColorsDto? _cachedDark;
+  bool? _cachedCentered;
   BridgePlatform? _cachedPlatform;
   String? _cachedUserRoot;
   Widget? _cachedDesktop;
+
+  double get _boxRight =>
+      widget.centerCandidate ? _boxLeft : _boxRightClearance;
+  double get _boxMaxWidth => _width - _boxLeft - _boxRight;
+  Alignment get _boxAlignment =>
+      widget.centerCandidate ? Alignment.center : Alignment.centerLeft;
 
   Widget _desktopContent(ThemeLooks? looks) {
     final platform = widget.controller.info.platform;
     final userRoot = widget.controller.info.userRoot;
     if (_cachedDesktop != null &&
         identical(_cachedLooks, looks) &&
-        _cachedTheme == widget.theme &&
+        _cachedLight == widget.lightColors &&
+        _cachedDark == widget.darkColors &&
+        _cachedCentered == widget.centerCandidate &&
         _cachedPlatform == platform &&
         _cachedUserRoot == userRoot) {
       return _cachedDesktop!;
     }
     _cachedLooks = looks;
-    _cachedTheme = widget.theme;
+    _cachedLight = widget.lightColors;
+    _cachedDark = widget.darkColors;
+    _cachedCentered = widget.centerCandidate;
     _cachedPlatform = platform;
     _cachedUserRoot = userRoot;
     return _cachedDesktop = ExcludeSemantics(
       child: Column(
         key: const ValueKey('theme-thumb-candidate'),
         children: [
-          _candidateHalf(looks?.light, widget.theme.light, dark: false),
-          _candidateHalf(looks?.dark, widget.theme.dark, dark: true),
+          _candidateHalf(looks?.light, widget.lightColors, dark: false),
+          _candidateHalf(looks?.dark, widget.darkColors, dark: true),
         ],
       ),
     );
@@ -161,42 +220,37 @@ class _ThemeThumbnailState extends State<ThemeThumbnail> {
 
   @override
   Widget build(BuildContext context) {
-    final pictures = ThemePictures.of(widget.controller);
     final mobile = widget.controller.isMobile;
-    return ValueListenableBuilder<ThemeLooks?>(
-      valueListenable: pictures.watch(widget.theme.id),
-      builder: (context, looks, _) {
-        return RepaintBoundary(
-          child: AspectRatio(
-            aspectRatio: ThemeThumbnail.ratio,
-            child: FittedBox(
-              child: SizedBox(
-                width: _width,
-                height: _height,
-                child: mobile
-                    ? Row(
-                        key: const ValueKey('theme-thumb-keyboard'),
-                        children: [
-                          _keyboardHalf(
-                            context,
-                            looks?.light,
-                            widget.theme.light,
-                            dark: false,
-                          ),
-                          _keyboardHalf(
-                            context,
-                            looks?.dark,
-                            widget.theme.dark,
-                            dark: true,
-                          ),
-                        ],
-                      )
-                    : _desktopContent(looks),
-              ),
-            ),
+    final looks = widget.looks;
+    return RepaintBoundary(
+      child: AspectRatio(
+        aspectRatio: ThemeThumbnail.ratio,
+        child: FittedBox(
+          child: SizedBox(
+            width: _width,
+            height: _height,
+            child: mobile
+                ? Row(
+                    key: const ValueKey('theme-thumb-keyboard'),
+                    children: [
+                      _keyboardHalf(
+                        context,
+                        looks?.light,
+                        widget.lightColors,
+                        dark: false,
+                      ),
+                      _keyboardHalf(
+                        context,
+                        looks?.dark,
+                        widget.darkColors,
+                        dark: true,
+                      ),
+                    ],
+                  )
+                : _desktopContent(looks),
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 
@@ -219,14 +273,14 @@ class _ThemeThumbnailState extends State<ThemeThumbnail> {
             ColoredBox(color: palette.stageFill),
             CustomPaint(painter: StageDots(palette.dots)),
             Padding(
-              padding: const EdgeInsets.fromLTRB(
+              padding: EdgeInsets.fromLTRB(
                 _boxLeft,
                 _boxVerticalInset,
-                _boxRightClearance,
+                _boxRight,
                 _boxVerticalInset,
               ),
               child: Align(
-                alignment: Alignment.centerLeft,
+                alignment: _boxAlignment,
                 child: look == null
                     ? CustomPaint(
                         key: const ValueKey('theme-thumb-candidate-summary'),
@@ -249,20 +303,22 @@ class _ThemeThumbnailState extends State<ThemeThumbnail> {
       0.25,
       1.0,
     );
+    final alignment = _boxAlignment;
+    final maxWidth = _boxMaxWidth;
     return SizedBox(
-      width: _boxMaxWidth,
+      width: maxWidth,
       height: _boxMaxHeight,
       child: FittedBox(
         fit: BoxFit.contain,
-        alignment: Alignment.centerLeft,
+        alignment: alignment,
         child: SizedBox(
-          width: _boxMaxWidth / targetScale,
+          width: maxWidth / targetScale,
           height: _boxMaxHeight / targetScale,
           child: Align(
-            alignment: Alignment.centerLeft,
+            alignment: alignment,
             child: FittedBox(
               fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
+              alignment: alignment,
               child: CandidatePanelPreview(
                 theme: look,
                 userRoot: widget.controller.info.userRoot,
