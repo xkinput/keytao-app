@@ -215,9 +215,6 @@ pub struct AppUpdateDto {
     #[serde(default)]
     #[frb(default = "flutter")]
     pub current_runtime: String,
-    #[serde(default)]
-    #[frb(default = false)]
-    pub requires_uninstall: bool,
 }
 
 pub struct OnboardingDto {
