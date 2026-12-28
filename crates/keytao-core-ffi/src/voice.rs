@@ -17,14 +17,47 @@ use keytao_voice::{Dictation, HelperSpec};
 
 use crate::{c_string_arg, guard, lock_ignore_poison, to_cstring};
 
-static NEXT_VOICE_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
-static VOICE_HANDLES: OnceLock<Mutex<HashMap<usize, Arc<Mutex<Dictation>>>>> = OnceLock::new();
+struct VoiceEntry {
+    dictation: Option<Mutex<Dictation>>,
+}
 
-fn voice_handles() -> &'static Mutex<HashMap<usize, Arc<Mutex<Dictation>>>> {
+impl VoiceEntry {
+    fn new(dictation: Dictation) -> Self {
+        Self {
+            dictation: Some(Mutex::new(dictation)),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Dictation> {
+        let mutex = self
+            .dictation
+            .as_ref()
+            .expect("VoiceEntry mutex only taken during Drop");
+        lock_ignore_poison(mutex)
+    }
+}
+
+impl Drop for VoiceEntry {
+    fn drop(&mut self) {
+        if let Some(dictation) = self.dictation.take() {
+            // Always tear down the helper process on a background thread so
+            // neither the UI thread nor the CoreAudio sound thread can block.
+            // If thread creation fails, dropping the closure drops `dictation`.
+            let _ = std::thread::Builder::new()
+                .name("keytao-voice-drop".into())
+                .spawn(move || drop(dictation));
+        }
+    }
+}
+
+static NEXT_VOICE_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static VOICE_HANDLES: OnceLock<Mutex<HashMap<usize, Arc<VoiceEntry>>>> = OnceLock::new();
+
+fn voice_handles() -> &'static Mutex<HashMap<usize, Arc<VoiceEntry>>> {
     VOICE_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lookup_handle(handle: *mut c_void) -> Option<Arc<Mutex<Dictation>>> {
+fn lookup_handle(handle: *mut c_void) -> Option<Arc<VoiceEntry>> {
     let id = handle as usize;
     if id == 0 {
         return None;
@@ -32,11 +65,20 @@ fn lookup_handle(handle: *mut c_void) -> Option<Arc<Mutex<Dictation>>> {
     lock_ignore_poison(voice_handles()).get(&id).cloned()
 }
 
+fn is_valid_helper_path(path: &Path) -> bool {
+    path.is_absolute() && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn resolve_model_path() -> Option<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
     if let Some(override_dir) = std::env::var_os("KEYTAO_SPEECH_MODELS_DIR") {
         if !override_dir.is_empty() {
-            return read_installed(Path::new(&override_dir), SENSEVOICE_SMALL_ID)
-                .map(|installed| installed.model_path);
+            let override_path = Path::new(&override_dir);
+            if override_path.is_absolute() {
+                return read_installed(override_path, SENSEVOICE_SMALL_ID)
+                    .map(|installed| installed.model_path);
+            }
+            return None;
         }
     }
     read_default_installed(SENSEVOICE_SMALL_ID).map(|installed| installed.model_path)
@@ -45,22 +87,28 @@ fn resolve_model_path() -> Option<PathBuf> {
 /// Create a desktop voice dictation client for `helper_path`.
 ///
 /// No process, thread, or timer is started until the first `keytao_voice_toggle`.
-/// Free with `keytao_voice_free()`. Returns null if `helper_path` is null or empty.
+/// Free with `keytao_voice_free()`. Returns null unless `helper_path` is an
+/// absolute path to an existing file.
 #[no_mangle]
 pub extern "C" fn keytao_voice_new(helper_path: *const c_char) -> *mut c_void {
     guard("keytao_voice_new", std::ptr::null_mut(), || {
-        let Ok(path) = c_string_arg(helper_path, "helper_path") else {
+        let Ok(path_str) = c_string_arg(helper_path, "helper_path") else {
             return std::ptr::null_mut();
         };
-        if path.trim().is_empty() {
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let path = PathBuf::from(trimmed);
+        if !is_valid_helper_path(&path) {
             return std::ptr::null_mut();
         }
         let spec = HelperSpec {
-            program: PathBuf::from(path),
+            program: path,
             args: Vec::new(),
             mic: false,
         };
-        let dictation = Arc::new(Mutex::new(Dictation::new(spec)));
+        let dictation = Arc::new(VoiceEntry::new(Dictation::new(spec)));
         let id = NEXT_VOICE_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         if id == 0 {
             return std::ptr::null_mut();
@@ -85,20 +133,17 @@ pub extern "C" fn keytao_voice_free(handle: *mut c_void) {
 }
 
 /// Toggle dictation on `handle`: start, finish, or restart after an error.
-/// Resolves the installed SenseVoice model path in Rust.
+/// Resolves the installed SenseVoice model path in Rust before acquiring the dictation lock.
 #[no_mangle]
 pub extern "C" fn keytao_voice_toggle(handle: *mut c_void) {
     guard("keytao_voice_toggle", (), || {
         let Some(entry) = lookup_handle(handle) else {
             return;
         };
-        let mut dictation = lock_ignore_poison(&entry);
-        let needs_model = !dictation.is_active() || dictation.view().phase.is_error();
-        let model_path = if needs_model {
-            resolve_model_path()
-        } else {
-            None
-        };
+        // Read the model path from disk before taking the dictation mutex so
+        // concurrent audio pushes on the sound thread are never stalled by I/O.
+        let model_path = resolve_model_path();
+        let mut dictation = entry.lock();
         dictation.toggle(model_path.as_deref());
     });
 }
@@ -122,7 +167,7 @@ pub unsafe extern "C" fn keytao_voice_push(handle: *mut c_void, samples: *const 
         // SAFETY: Caller promises `samples` points to `len` initialized `i16` values
         // for the duration of this call; null and overflow were checked above.
         let pcm = unsafe { std::slice::from_raw_parts(samples, len) };
-        lock_ignore_poison(&entry).push_audio(pcm);
+        entry.lock().push_audio(pcm);
     });
 }
 
@@ -133,7 +178,7 @@ pub extern "C" fn keytao_voice_cancel(handle: *mut c_void) {
         let Some(entry) = lookup_handle(handle) else {
             return;
         };
-        lock_ignore_poison(&entry).cancel();
+        entry.lock().cancel();
     });
 }
 
@@ -145,7 +190,7 @@ pub extern "C" fn keytao_voice_view_json(handle: *mut c_void) -> *mut c_char {
         let Some(entry) = lookup_handle(handle) else {
             return std::ptr::null_mut();
         };
-        let view = lock_ignore_poison(&entry).view();
+        let view = entry.lock().view();
         serde_json::to_string(&view)
             .ok()
             .as_deref()
@@ -161,7 +206,7 @@ pub extern "C" fn keytao_voice_take_text(handle: *mut c_void) -> *mut c_char {
         let Some(entry) = lookup_handle(handle) else {
             return std::ptr::null_mut();
         };
-        let text = lock_ignore_poison(&entry).take_text();
+        let text = entry.lock().take_text();
         text.as_deref().map_or(std::ptr::null_mut(), to_cstring)
     })
 }
@@ -257,6 +302,13 @@ while True:
             out.write(b'\xff\xff\xff\xff\xffbad')
             out.flush()
             sys.exit(0)
+        if mode == 'slow_exit':
+            write_frame(0x11, {{'id': active_id}})
+            while read_frame() is not None:
+                pass
+            import time
+            time.sleep(0.35)
+            sys.exit(0)
         write_frame(0x11, {{'id': active_id}})  # ready
         write_frame(0x12, {{'id': active_id, 'fixed': '你好', 'open': '', 'level': 0.4, 'heard': True}})
     elif ft == 2:  # audio
@@ -325,7 +377,10 @@ while True:
         assert!(keytao_voice_take_text(null).is_null());
         keytao_voice_free(null);
 
-        let helper = CString::new("/nonexistent/keytao-voice").unwrap();
+        let dir = temp_dir("null-freed");
+        let helper_file = dir.join("fake-helper");
+        std::fs::write(&helper_file, b"#!/bin/sh\n").unwrap();
+        let helper = CString::new(helper_file.to_string_lossy().as_ref()).unwrap();
         let handle = keytao_voice_new(helper.as_ptr());
         assert!(!handle.is_null());
         keytao_voice_free(handle);
@@ -336,6 +391,7 @@ while True:
         keytao_voice_cancel(handle);
         assert!(keytao_voice_view_json(handle).is_null());
         assert!(keytao_voice_take_text(handle).is_null());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -344,7 +400,9 @@ while True:
         let dir = temp_dir("no-model");
         unsafe { std::env::set_var("KEYTAO_SPEECH_MODELS_DIR", &dir) };
 
-        let helper = CString::new("/nonexistent/keytao-voice").unwrap();
+        let helper_file = dir.join("fake-helper");
+        std::fs::write(&helper_file, b"#!/bin/sh\n").unwrap();
+        let helper = CString::new(helper_file.to_string_lossy().as_ref()).unwrap();
         let t0 = Instant::now();
         let handle = keytao_voice_new(helper.as_ptr());
         assert!(t0.elapsed() < Duration::from_millis(50));
@@ -462,6 +520,96 @@ while True:
         }));
         keytao_voice_free(bad_handle);
 
+        unsafe { std::env::remove_var("KEYTAO_SPEECH_MODELS_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_new_rejects_relative_missing_and_directory_paths() {
+        let dir = temp_dir("path-validation");
+        let rel = CString::new("keytao-voice").unwrap();
+        assert!(
+            keytao_voice_new(rel.as_ptr()).is_null(),
+            "relative binary name must be rejected"
+        );
+        let rel_dot = CString::new("./keytao-voice").unwrap();
+        assert!(
+            keytao_voice_new(rel_dot.as_ptr()).is_null(),
+            "relative dot path must be rejected"
+        );
+        let missing = CString::new(dir.join("missing-helper").to_string_lossy().as_ref()).unwrap();
+        assert!(
+            keytao_voice_new(missing.as_ptr()).is_null(),
+            "nonexistent absolute path must be rejected"
+        );
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        assert!(
+            keytao_voice_new(dir_c.as_ptr()).is_null(),
+            "directory path must be rejected"
+        );
+
+        let file = dir.join("fake-bin");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+        let file_c = CString::new(file.to_string_lossy().as_ref()).unwrap();
+        let handle = keytao_voice_new(file_c.as_ptr());
+        assert!(!handle.is_null(), "existing absolute file must be accepted");
+        keytao_voice_free(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_free_and_last_ref_drop_never_block_caller_or_audio_thread() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("nonblocking-free");
+        let models_root = dir.join("models");
+        std::fs::create_dir_all(&models_root).unwrap();
+        let _model_file = write_fake_installed_model(&models_root);
+        let slow_helper = write_fake_helper(&dir, "slow-helper.py", "slow_exit");
+        unsafe { std::env::set_var("KEYTAO_SPEECH_MODELS_DIR", &models_root) };
+
+        let c_helper = CString::new(slow_helper.to_string_lossy().as_ref()).unwrap();
+        let handle = keytao_voice_new(c_helper.as_ptr());
+        assert!(!handle.is_null());
+        keytao_voice_toggle(handle);
+        assert!(wait_until(Duration::from_secs(3), || {
+            read_view(handle)["phase"] == "listening"
+        }));
+
+        // Simulate concurrent sound thread holding the last Arc when keytao_voice_free runs.
+        let audio_ref = lookup_handle(handle).expect("handle must exist");
+        let t_free = Instant::now();
+        keytao_voice_free(handle);
+        assert!(
+            t_free.elapsed() < Duration::from_millis(50),
+            "keytao_voice_free blocked for {:?}",
+            t_free.elapsed()
+        );
+
+        let t_audio_drop = Instant::now();
+        drop(audio_ref);
+        assert!(
+            t_audio_drop.elapsed() < Duration::from_millis(50),
+            "dropping last handle ref on audio thread blocked for {:?}",
+            t_audio_drop.elapsed()
+        );
+
+        // Also test normal free when caller holds the last ref directly.
+        let handle2 = keytao_voice_new(c_helper.as_ptr());
+        assert!(!handle2.is_null());
+        keytao_voice_toggle(handle2);
+        assert!(wait_until(Duration::from_secs(3), || {
+            read_view(handle2)["phase"] == "listening"
+        }));
+        let t_free2 = Instant::now();
+        keytao_voice_free(handle2);
+        assert!(
+            t_free2.elapsed() < Duration::from_millis(50),
+            "direct keytao_voice_free blocked for {:?}",
+            t_free2.elapsed()
+        );
+
+        // Give detached drop threads a moment to reap children before removing temp dir.
+        std::thread::sleep(Duration::from_millis(450));
         unsafe { std::env::remove_var("KEYTAO_SPEECH_MODELS_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
     }
