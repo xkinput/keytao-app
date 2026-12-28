@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 use voice_state::{
-    VoiceClientAction, VoiceController, VoiceRpcResult, VOICE_COMMIT_TIMEOUT,
+    is_plain_esc, voice_shortcut_enabled, FieldMatch, FieldSnapshot, VoiceClientAction,
+    VoiceController, VoiceRpcResult, VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT,
 };
 
 fn view(
@@ -29,20 +30,22 @@ fn view(
 fn start_text_finish_writes_once_and_acks_only_after_write() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
 
     assert!(!ctrl.is_active());
     assert!(!ctrl.should_swallow_esc(false));
 
-    let actions = ctrl.on_toggle(1, Some(0x100), Some(0x200), false);
+    let actions = ctrl.on_toggle(1, false);
     assert_eq!(
         actions,
         vec![VoiceClientAction::SendToggle, VoiceClientAction::StartPollTimer]
     );
     assert!(ctrl.should_swallow_esc(false));
 
-    // Helper becomes Listening with partial text.
     let actions = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "你好", None)),
+        field,
         false,
         t0,
     );
@@ -52,44 +55,57 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
 
     // Finished text arrives: must commit first, NOT ack yet.
     let actions = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("你好世界"))),
+        field,
         false,
         t0 + Duration::from_millis(200),
     );
     assert!(actions.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
         dictation_id: 1,
         text: "你好世界".into(),
     }));
     assert_eq!(ctrl.pending_ack(), 0);
-    assert!(!actions.iter().any(|a| matches!(a, VoiceClientAction::SendPoll { ack: 1 })));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::SendPoll { ack: 1 })));
 
-    // Before write completes, a duplicate poll answer with the same finished id must NOT write again.
+    // Duplicate poll answer before write completes must NOT emit a second CommitText.
     let dup = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("你好世界"))),
+        field,
         false,
         t0 + Duration::from_millis(280),
     );
-    assert!(!dup.iter().any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
+    assert!(!dup
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
 
-    // Now the async edit session confirms the text was written -> ack is sent!
-    let ack_actions = ctrl.on_commit_succeeded(1);
+    // Async edit session confirms text was written -> ack is sent!
+    let ack_actions = ctrl.on_commit_succeeded(1, 1);
     assert_eq!(ack_actions, vec![VoiceClientAction::SendPoll { ack: 1 }]);
-    assert!(ctrl.is_written(1));
+    assert!(ctrl.is_written(1, 1));
 
-    // Even if the ack reply is lost or the client reconnects to the SAME server
-    // and receives id=1 again, it MUST NEVER be written a second time!
-    ctrl.set_server_key(0); // same server reconnect
+    // Lost ack reply on the SAME connection -> re-acks, NEVER writes twice!
     let replay = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("你好世界"))),
+        field,
         false,
         t0 + Duration::from_millis(360),
     );
-    assert!(!replay.iter().any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
+    assert!(!replay
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
     assert!(replay.contains(&VoiceClientAction::SendPoll { ack: 1 }));
 
     // Server confirms ack (idle view) -> timer stops cleanly.
     let done = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(VoiceView::default()),
+        field,
         false,
         t0 + Duration::from_millis(440),
     );
@@ -100,23 +116,45 @@ fn start_text_finish_writes_once_and_acks_only_after_write() {
 #[test]
 fn password_field_blocks_toggle() {
     let mut ctrl = VoiceController::default();
-    let actions = ctrl.on_toggle(1, Some(0x100), Some(0x200), true);
+    let actions = ctrl.on_toggle(1, true);
     assert!(actions.is_empty());
     assert!(!ctrl.is_active());
 }
 
 #[test]
-fn esc_swallowed_only_during_listening_or_converting_and_not_composing() {
+fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
     assert!(!ctrl.should_swallow_esc(false));
 
-    let _ = ctrl.on_toggle(1, None, None, false);
+    // Plain Esc only; Shift+Esc / Ctrl+Esc / Alt+Esc / Win+Esc are never plain Esc.
+    const VK_ESC: u16 = 0x1B;
+    const SHIFT: u32 = 1 << 0;
+    const CTRL: u32 = 1 << 2;
+    const ALT: u32 = 1 << 3;
+    const SUPER: u32 = 1 << 6;
+    const CAPS: u32 = 1 << 1;
+    assert!(is_plain_esc(VK_ESC, 0, VK_ESC, SHIFT, CTRL, ALT, SUPER));
+    assert!(is_plain_esc(VK_ESC, CAPS, VK_ESC, SHIFT, CTRL, ALT, SUPER));
+    assert!(!is_plain_esc(VK_ESC, SHIFT, VK_ESC, SHIFT, CTRL, ALT, SUPER));
+    assert!(!is_plain_esc(VK_ESC, CTRL, VK_ESC, SHIFT, CTRL, ALT, SUPER));
+    assert!(!is_plain_esc(VK_ESC, ALT, VK_ESC, SHIFT, CTRL, ALT, SUPER));
+    assert!(!is_plain_esc(VK_ESC, SUPER, VK_ESC, SHIFT, CTRL, ALT, SUPER));
+
+    // No pipe server -> shortcut disabled so it passes through to the program.
+    assert!(!voice_shortcut_enabled(false, false));
+    assert!(!voice_shortcut_enabled(true, true));
+    assert!(voice_shortcut_enabled(true, false));
+
+    let _ = ctrl.on_toggle(1, false);
     assert!(ctrl.should_swallow_esc(false));
     assert!(!ctrl.should_swallow_esc(true));
 
     let _ = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "测试", None)),
+        field,
         false,
         t0,
     );
@@ -124,15 +162,18 @@ fn esc_swallowed_only_during_listening_or_converting_and_not_composing() {
     assert!(!ctrl.should_swallow_esc(true));
 
     let _ = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Converting, "测试", None)),
+        field,
         false,
         t0,
     );
     assert!(ctrl.should_swallow_esc(false));
 
-    // Error phase does NOT swallow Esc (it dismisses on next key without swallowing).
     let _ = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::NoModel, "", None)),
+        field,
         false,
         t0,
     );
@@ -144,140 +185,144 @@ fn esc_swallowed_only_during_listening_or_converting_and_not_composing() {
 }
 
 #[test]
-fn focus_or_window_change_cancels_and_drops_pending_text() {
+fn focus_or_window_change_cancels_on_poll_and_on_rpc_result_and_unknown_waits_300ms() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
-    let _ = ctrl.on_toggle(10, Some(0x111), Some(0x222), false);
+    let _ = ctrl.on_toggle(10, false);
     let _ = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "旧窗口", None)),
+        FieldSnapshot::same(10),
         false,
         t0,
     );
 
-    // Different HWND on poll tick -> cancels!
-    let actions = ctrl.on_poll_tick(10, Some(0x111), Some(0x999), false, t0);
+    // Temporarily unknown field does NOT write finished text and does NOT cancel before 300 ms.
+    let unknown = FieldSnapshot {
+        generation: 10,
+        context: FieldMatch::Unknown,
+        hwnd: FieldMatch::Same,
+        blocked_or_password: false,
+    };
+    let actions = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("等待焦点确认"))),
+        unknown,
+        false,
+        t0 + Duration::from_millis(100),
+    );
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::CommitText { .. } | VoiceClientAction::SendCancel)));
+    assert!(ctrl.is_active());
+
+    // Staying unknown for 300 ms cancels without writing!
+    let actions = ctrl.on_poll_tick(
+        unknown,
+        false,
+        t0 + Duration::from_millis(100) + VOICE_FIELD_UNKNOWN_TIMEOUT,
+    );
     assert!(actions.contains(&VoiceClientAction::SendCancel));
     assert!(actions.contains(&VoiceClientAction::StopPollTimer));
     assert!(!ctrl.is_active());
+
+    // Focus moving BEFORE an RPC result arrives cancels immediately without committing.
+    let _ = ctrl.on_toggle(11, false);
+    let moved = FieldSnapshot {
+        generation: 11,
+        context: FieldMatch::Different,
+        hwnd: FieldMatch::Same,
+        blocked_or_password: false,
+    };
+    let actions = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(view(2, VoicePhase::Hidden, "", Some("误写文本"))),
+        moved,
+        false,
+        t0 + Duration::from_secs(1),
+    );
+    assert!(actions.contains(&VoiceClientAction::SendCancel));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
 }
 
 #[test]
-fn composition_opened_while_listening_hides_bar_and_waits_then_commits_after_10s() {
+fn open_composition_uses_two_separate_steps_and_fresh_10s_write_refusal_window() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
-    let _ = ctrl.on_toggle(1, Some(0x10), Some(0x20), false);
+    let field = FieldSnapshot::same(1);
+    let _ = ctrl.on_toggle(1, false);
     let _ = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Listening, "说话中", None)),
-        true, // composition is open!
+        field,
+        true,
         t0,
     );
-    // Bar is hidden while composition is open.
     assert!(ctrl.visible_view(true).is_none());
     assert!(ctrl.visible_view(false).is_some());
 
-    // Finished text arrives while composing -> must WAIT, not commit yet!
+    // Finished text arrives while composing -> waits, does NOT commit.
+    let t_arrived = t0 + Duration::from_secs(1);
     let actions = ctrl.on_rpc_result(
+        1,
         VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("语音结果"))),
+        field,
         true,
-        t0 + Duration::from_secs(1),
+        t_arrived,
     );
     assert!(!actions.iter().any(|a| matches!(
         a,
-        VoiceClientAction::CommitText { .. } | VoiceClientAction::CommitOpenCompositionThenWrite { .. }
+        VoiceClientAction::CommitText { .. } | VoiceClientAction::CommitOpenComposition
     )));
 
-    // Still composing at 9 s -> still waits.
-    let actions = ctrl.on_poll_tick(
-        1,
-        Some(0x10),
-        Some(0x20),
-        true,
-        t0 + Duration::from_secs(10),
-    );
-    assert!(!actions.iter().any(|a| matches!(
-        a,
-        VoiceClientAction::CommitOpenCompositionThenWrite { .. }
-    )));
+    // Past 10 s while still composing -> Step 1a: commit the COMPOSITION alone!
+    let t_comp_commit = t_arrived + VOICE_COMMIT_TIMEOUT;
+    let actions = ctrl.on_poll_tick(field, true, t_comp_commit);
+    assert!(actions.contains(&VoiceClientAction::CommitOpenComposition));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
+    assert!(ctrl.has_pending_commit());
 
-    // Past 10 s while still composing -> commits open composition then writes voice text!
-    let actions = ctrl.on_poll_tick(
-        1,
-        Some(0x10),
-        Some(0x20),
-        true,
-        t0 + Duration::from_secs(1) + VOICE_COMMIT_TIMEOUT,
-    );
-    assert!(actions.contains(&VoiceClientAction::CommitOpenCompositionThenWrite {
+    // Composition ends 200 ms later -> Step 1b: FIRST try of writing voice text!
+    let t_first_write = t_comp_commit + Duration::from_millis(200);
+    let actions = ctrl.on_composition_ended(field, t_first_write);
+    assert!(actions.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
         dictation_id: 1,
         text: "语音结果".into(),
     }));
-}
 
-#[test]
-fn composition_ending_flushes_waiting_voice_text_immediately() {
-    let mut ctrl = VoiceController::default();
-    let t0 = Instant::now();
-    let _ = ctrl.on_toggle(1, Some(0x10), Some(0x20), false);
-    let _ = ctrl.on_rpc_result(
-        VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("等待写入"))),
-        true,
-        t0,
-    );
-    // Composition ends at +1 s -> commits immediately!
-    let actions = ctrl.on_composition_ended(t0 + Duration::from_secs(1));
-    assert!(actions.contains(&VoiceClientAction::CommitText {
-        dictation_id: 1,
-        text: "等待写入".into(),
-    }));
-}
+    // Refusal right after Step 1a MUST NOT drop voice text (fresh 10 s timer from t_first_write!).
+    let refused_early = ctrl.on_commit_refused(1, 1, t_first_write + Duration::from_secs(5));
+    assert!(refused_early.is_empty());
+    assert!(ctrl.has_pending_commit());
 
-#[test]
-fn refused_commit_retries_until_10s_then_drops() {
-    let mut ctrl = VoiceController::default();
-    let t0 = Instant::now();
-    let _ = ctrl.on_toggle(1, Some(0x10), Some(0x20), false);
-    let actions = ctrl.on_rpc_result(
-        VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("重试文本"))),
-        false,
-        t0,
-    );
-    assert!(actions.contains(&VoiceClientAction::CommitText {
-        dictation_id: 1,
-        text: "重试文本".into(),
-    }));
-
-    // Refused at +1 s -> kept and retried on next tick.
-    let refused = ctrl.on_commit_refused(1, t0 + Duration::from_secs(1));
-    assert!(refused.is_empty());
-    let retry = ctrl.on_poll_tick(1, Some(0x10), Some(0x20), false, t0 + Duration::from_secs(2));
+    // Retried on next poll tick!
+    let retry = ctrl.on_poll_tick(field, false, t_first_write + Duration::from_secs(6));
     assert!(retry.contains(&VoiceClientAction::CommitText {
+        connection_id: 1,
         dictation_id: 1,
-        text: "重试文本".into(),
+        text: "语音结果".into(),
     }));
 
-    // Refused at +10 s -> dropped and acked so it never loops forever.
-    let dropped = ctrl.on_commit_refused(1, t0 + VOICE_COMMIT_TIMEOUT);
+    // Only after 10 s from t_first_write is ONLY the voice text dropped and acked.
+    let dropped = ctrl.on_commit_refused(1, 1, t_first_write + VOICE_COMMIT_TIMEOUT);
     assert!(dropped.contains(&VoiceClientAction::SendPoll { ack: 1 }));
-    let later = ctrl.on_poll_tick(
-        1,
-        Some(0x10),
-        Some(0x20),
-        false,
-        t0 + VOICE_COMMIT_TIMEOUT + Duration::from_secs(1),
-    );
-    assert!(!later.iter().any(|a| matches!(a, VoiceClientAction::CommitText { .. })));
+    assert!(!ctrl.has_pending_commit());
 }
 
 #[test]
 fn old_server_unsupported_disables_voice_silently_without_bar_or_error() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
-    let _ = ctrl.on_toggle(1, Some(0x10), Some(0x20), false);
-    let actions = ctrl.on_rpc_result(VoiceRpcResult::Unsupported, false, t0);
+    let _ = ctrl.on_toggle(1, false);
+    let actions = ctrl.on_rpc_result(1, VoiceRpcResult::Unsupported, FieldSnapshot::same(1), false, t0);
     assert!(actions.contains(&VoiceClientAction::StopPollTimer));
     assert!(actions.contains(&VoiceClientAction::DisableVoiceForSession));
     assert!(ctrl.is_unsupported());
     assert!(ctrl.visible_view(false).is_none());
-    // Next toggle does nothing (key goes to the program).
-    assert!(ctrl.on_toggle(1, Some(0x10), Some(0x20), false).is_empty());
+    assert!(ctrl.on_toggle(1, false).is_empty());
 }

@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 use windows::{
-    core::{implement, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR, PWSTR},
+    core::{implement, IUnknown, Result, GUID, HRESULT, PCWSTR, PWSTR, VARIANT},
     Win32::{
         Foundation::{BOOL, E_FAIL, E_NOTIMPL, S_OK},
         System::Com::IDataObject,
@@ -56,6 +56,7 @@ struct Host {
     terminate_count: Cell<usize>,
     last_sink: RefCell<Option<ITfCompositionSink>>,
     last_composition: RefCell<Option<ITfComposition>>,
+    keyboard_disabled: Cell<bool>,
     state: RefCell<Option<WeakState>>,
 }
 
@@ -83,10 +84,43 @@ impl Host {
     ITfContext,
     ITfInsertAtSelection,
     ITfContextComposition,
-    ITfContextOwnerCompositionServices
+    ITfContextOwnerCompositionServices,
+    ITfCompartmentMgr
 )]
 struct Context {
     host: Rc<Host>,
+}
+
+#[implement(ITfCompartment)]
+struct MockCompartment {
+    disabled: bool,
+}
+
+impl ITfCompartment_Impl for MockCompartment_Impl {
+    fn SetValue(&self, _tid: u32, _pvarvalue: *const VARIANT) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetValue(&self) -> Result<VARIANT> {
+        if self.disabled {
+            Ok(VARIANT::from(1i32))
+        } else {
+            Ok(VARIANT::default())
+        }
+    }
+}
+
+impl ITfCompartmentMgr_Impl for Context_Impl {
+    fn GetCompartment(&self, rguid: *const GUID) -> Result<ITfCompartment> {
+        let disabled = unsafe { !rguid.is_null() && *rguid == GUID_COMPARTMENT_KEYBOARD_DISABLED }
+            && self.host.keyboard_disabled.get();
+        Ok(MockCompartment { disabled }.into())
+    }
+    fn ClearCompartment(&self, _tid: u32, _rguid: *const GUID) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn EnumCompartments(&self) -> Result<windows::Win32::System::Com::IEnumGUID> {
+        Err(E_NOTIMPL.into())
+    }
 }
 
 impl ITfContext_Impl for Context_Impl {
@@ -977,10 +1011,12 @@ fn voice_commit_uses_async_session_and_acks_only_after_write() {
     {
         let mut st = state.borrow_mut();
         st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
         st.input_context = crate::input_context::ContextInputState::unrestricted();
         st.keyboard_open = true;
-        let _ = st.voice.on_toggle(0, Some(context.as_raw() as usize), None, false);
+        let _ = st.voice.on_toggle(0, false);
         let _ = st.voice.on_rpc_result(
+            1,
             crate::voice_state::VoiceRpcResult::View(keytao_ime_ipc::VoiceView {
                 epoch: 2,
                 dictation: 7,
@@ -989,6 +1025,7 @@ fn voice_commit_uses_async_session_and_acks_only_after_write() {
                 level: 0.0,
                 finished: Some("语音提交".into()),
             }),
+            crate::voice_state::FieldSnapshot::same(0),
             false,
             std::time::Instant::now(),
         );
@@ -996,14 +1033,14 @@ fn voice_commit_uses_async_session_and_acks_only_after_write() {
 
     // Host refuses async edit session first -> text is NOT written and NOT acked.
     host.fail_async_request.set(true);
-    super::commit_voice_text(&state, 7, "语音提交".into(), false);
+    super::commit_voice_text(&state, 1, 7, "语音提交".into());
     assert_eq!(&*host.text.borrow(), "");
     assert_eq!(state.borrow().voice.pending_ack(), 0);
-    assert!(!state.borrow().voice.is_written(7));
+    assert!(!state.borrow().voice.is_written(1, 7));
 
     // Host accepts async edit session -> queued, NOT acked until DoEditSession writes it.
     host.fail_async_request.set(false);
-    super::commit_voice_text(&state, 7, "语音提交".into(), false);
+    super::commit_voice_text(&state, 1, 7, "语音提交".into());
     assert_eq!(host.queued.borrow().len(), 1);
     assert_eq!(
         *host.session_flags.borrow().last().unwrap(),
@@ -1014,7 +1051,7 @@ fn voice_commit_uses_async_session_and_acks_only_after_write() {
     host.run_queued();
     assert_eq!(&*host.text.borrow(), "语音提交");
     assert_eq!(state.borrow().voice.pending_ack(), 7);
-    assert!(state.borrow().voice.is_written(7));
+    assert!(state.borrow().voice.is_written(1, 7));
 }
 
 #[test]
@@ -1023,16 +1060,41 @@ fn voice_commit_drops_when_focus_changes_before_async_session_runs() {
     {
         let mut st = state.borrow_mut();
         st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
         st.input_context = crate::input_context::ContextInputState::unrestricted();
         st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, false);
     }
 
-    super::commit_voice_text(&state, 9, "旧焦点文本".into(), false);
+    super::commit_voice_text(&state, 1, 9, "旧焦点文本".into());
     assert_eq!(host.queued.borrow().len(), 1);
 
     // Focus changes before the queued edit session executes.
     reset_input_for_focus_change(&state);
     host.run_queued();
     assert_eq!(&*host.text.borrow(), "");
-    assert!(!state.borrow().voice.is_written(9));
+    assert!(!state.borrow().voice.is_written(1, 9));
+}
+
+#[test]
+fn voice_commit_drops_when_context_becomes_restricted_before_async_session_runs() {
+    let (host, context, state) = fixture();
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, false);
+    }
+
+    super::commit_voice_text(&state, 1, 11, "密码框文本".into());
+    assert_eq!(host.queued.borrow().len(), 1);
+
+    // Host flips KEYBOARD_DISABLED on the same context before DoEditSession runs.
+    host.keyboard_disabled.set(true);
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "");
+    assert!(!state.borrow().voice.is_written(1, 11));
+    assert!(!state.borrow().voice.is_active());
 }
