@@ -188,7 +188,13 @@ struct KeyTaoRimeSchemaSwitch: Codable, Equatable {
     var reset: Int?
 
     var optionNames: [String] {
-        options.isEmpty ? name.map { [$0] } ?? [] : options
+        if options.isEmpty {
+            let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? [] : [trimmed]
+        }
+        return options
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }
 
@@ -1095,6 +1101,34 @@ final class KeyTaoIOSEngine {
         }
         let state = optionName.withCString {
             decodeState(keytao_session_set_option_json(session, $0, enabled))
+        }
+        guard let state else {
+            return nil
+        }
+        let stable = stableSchemaState(state)
+        lastState = stable.withoutTransientCommit()
+        return stable
+    }
+
+    func setSwitchOptions(_ options: [(String, Bool)]) -> KeyTaoImeState? {
+        guard let session else {
+            return nil
+        }
+        struct Update: Encodable {
+            let name: String
+            let enabled: Bool
+        }
+        let payload = options.compactMap { pair -> Update? in
+            let name = pair.0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? nil : Update(name: name, enabled: pair.1)
+        }
+        guard !payload.isEmpty,
+              let data = try? JSONEncoder().encode(payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let state = json.withCString {
+            decodeState(keytao_session_set_switch_options_json(session, $0))
         }
         guard let state else {
             return nil

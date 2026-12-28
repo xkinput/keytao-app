@@ -74,7 +74,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private static let expandedCandidateLimit = 96
     private static let queuedCommandLimit = 32
     private static let deleteAllBatchLimit = 4096
-    private static let rimeOptionChoicePrefix = "choice:"
 
     private let extensionStarted = ProcessInfo.processInfo.systemUptime
     private var startupLatencyRecorded = false
@@ -1794,17 +1793,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let state: KeyTaoImeState?
         if action == "true" || action == "false" {
             let enabled = action == "true"
-            state = optionName == "ascii_mode" && !usesEnglishSchema
-                ? engine.setAsciiMode(enabled)
-                : engine.setOption(optionName, enabled: enabled)
-        } else if action.hasPrefix(Self.rimeOptionChoicePrefix) {
-            let previous = String(action.dropFirst(Self.rimeOptionChoicePrefix.count))
-            if !previous.isEmpty, previous != optionName,
-               engine.setOption(previous, enabled: false) == nil {
-                showMessage("无法更新 Rime 选项")
-                return
-            }
-            state = engine.setOption(optionName, enabled: true)
+            state = engine.setSwitchOptions([(optionName, enabled)])
+        } else if let groupOptions = KeyTaoRimeSwitchPanel.decodeRadioGroupAction(action) {
+            let updates = KeyTaoRimeSwitchPanel.buildRadioOptionUpdates(
+                selectedOption: optionName,
+                allGroupOptions: groupOptions
+            )
+            guard !updates.isEmpty else { return }
+            state = engine.setSwitchOptions(updates)
         } else {
             return
         }
