@@ -30,8 +30,13 @@ import 'shell_page.dart';
 export 'shell_frame.dart' show PageIcon;
 
 class AppShell extends StatefulWidget {
-  const AppShell({super.key, required this.controller});
+  const AppShell({
+    super.key,
+    required this.controller,
+    this.onboardingReady = true,
+  });
   final AppController controller;
+  final bool onboardingReady;
   @override
   State<AppShell> createState() => _AppShellState();
 }
@@ -39,7 +44,7 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _aiDialogScheduled = false;
   bool _loginDialogScheduled = false;
-  bool _voiceRouteScheduled = false;
+  bool _routeDrainInFlight = false;
   bool _cloudDialogOpen = false;
   bool _recommendedKeyboardDialogOpen = false;
   late AppPage _shown = widget.controller.activePage;
@@ -53,6 +58,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.controller.attachRouteConsumer();
     widget.controller.setWindowTitle();
     widget.controller.addListener(_controllerChanged);
     _controllerChanged();
@@ -67,9 +73,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void didUpdateWidget(covariant AppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.detachRouteConsumer();
       oldWidget.controller.removeListener(_controllerChanged);
+      widget.controller.attachRouteConsumer();
       widget.controller.setWindowTitle();
       widget.controller.addListener(_controllerChanged);
+      _controllerChanged();
+    } else if (oldWidget.onboardingReady != widget.onboardingReady) {
       _controllerChanged();
     }
   }
@@ -77,6 +87,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.controller.detachRouteConsumer();
     widget.controller.removeListener(_controllerChanged);
     for (final collapse in _collapse.values) {
       collapse.dispose();
@@ -118,31 +129,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _collapse[_shown]!.value = 0;
       closeSubPages(c);
     }
-    if (c.bridgeReady && !_voiceRouteScheduled && c.takeVoiceRouteRequest()) {
-      _voiceRouteScheduled = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _voiceRouteScheduled = false;
-        if (!mounted) return;
-        closeSubPages(c).then((left) {
-          if (!left || !mounted) return;
-          c.selectPage(AppPage.settings);
-          if (c.isMobile) {
-            unawaited(
-              openSubPage(context, c, (_) => ToolsPage(controller: c)),
-            );
-            SearchReveal.of(c).request(
-              page: ToolsPage.title,
-              targetId: 'voice-section',
-            );
-          } else if (c.supportsDesktopVoice) {
-            SearchReveal.of(c).request(
-              page: AppPage.settings.heading,
-              targetId: 'voice-card',
-            );
-          }
-        });
-      });
-    }
+    _schedulePendingRoute();
     if (_aiDialogScheduled) return;
     if (c.isMobile &&
         !_recommendedKeyboardDialogOpen &&
@@ -240,6 +227,63 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _cloudDialogOpen = false;
       if (mounted) _controllerChanged();
     });
+  }
+
+  void _schedulePendingRoute() {
+    final c = widget.controller;
+    if (_routeDrainInFlight ||
+        !widget.onboardingReady ||
+        !c.bridgeReady ||
+        !c.hasPendingRoute) {
+      return;
+    }
+    _routeDrainInFlight = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_drainPendingRoute());
+    });
+  }
+
+  Future<void> _drainPendingRoute() async {
+    final c = widget.controller;
+    try {
+      final ready = await clearRoutesAboveShell(
+        context,
+        c,
+        shouldContinue: () =>
+            mounted &&
+            widget.onboardingReady &&
+            c.bridgeReady &&
+            c.hasPendingRoute,
+      );
+      if (!ready || !mounted || !widget.onboardingReady || !c.bridgeReady) {
+        return;
+      }
+      final route = c.takePendingRoute();
+      if (route == null) return;
+      switch (route.kind) {
+        case PendingAppRouteKind.voiceSettings:
+          c.selectPage(AppPage.settings);
+          if (c.isMobile) {
+            unawaited(
+              openSubPage(context, c, (_) => ToolsPage(controller: c)),
+            );
+            SearchReveal.of(c).request(
+              page: ToolsPage.title,
+              targetId: 'voice-section',
+            );
+          } else if (c.supportsDesktopVoice) {
+            SearchReveal.of(c).request(
+              page: AppPage.settings.heading,
+              targetId: 'voice-card',
+            );
+          }
+        case PendingAppRouteKind.page:
+          c.selectPage(route.page);
+      }
+    } finally {
+      _routeDrainInFlight = false;
+      if (mounted) _schedulePendingRoute();
+    }
   }
 
   @override

@@ -53,6 +53,19 @@ enum AiSubscriptionEntryReason {
   };
 }
 
+enum PendingAppRouteKind { page, voiceSettings }
+
+class PendingAppRoute {
+  const PendingAppRoute.voiceSettings()
+    : kind = PendingAppRouteKind.voiceSettings,
+      page = AppPage.settings;
+
+  const PendingAppRoute.page(this.page) : kind = PendingAppRouteKind.page;
+
+  final PendingAppRouteKind kind;
+  final AppPage page;
+}
+
 class AiWorkbenchRequest {
   const AiWorkbenchRequest({
     required this.translate,
@@ -568,16 +581,50 @@ class AppController extends ChangeNotifier {
     'insert-code-word': 'insert_code_word',
   };
 
-  bool _pendingVoiceRoute = false;
+  PendingAppRoute? _pendingRoute;
+  bool _onboardingBlocking = false;
+  int _routeConsumerCount = 0;
+
+  bool get hasPendingRoute => _pendingRoute != null;
+  PendingAppRoute? get pendingRoute => _pendingRoute;
+
+  void setOnboardingBlocking(bool value) {
+    _onboardingBlocking = value;
+  }
+
+  void attachRouteConsumer() {
+    _routeConsumerCount++;
+  }
+
+  void detachRouteConsumer() {
+    if (_routeConsumerCount > 0) _routeConsumerCount--;
+  }
+
   void requestVoiceSettingsRoute() {
-    _pendingVoiceRoute = true;
-    selectPage(AppPage.settings);
+    _pendingRoute = const PendingAppRoute.voiceSettings();
     _changed();
   }
 
+  void requestPageRoute(AppPage page) {
+    if (_onboardingBlocking || _routeConsumerCount > 0 || !bridgeReady) {
+      _pendingRoute = PendingAppRoute.page(page);
+      _changed();
+      return;
+    }
+    _pendingRoute = null;
+    selectPage(page);
+    _changed();
+  }
+
+  PendingAppRoute? takePendingRoute() {
+    final route = _pendingRoute;
+    _pendingRoute = null;
+    return route;
+  }
+
   bool takeVoiceRouteRequest() {
-    if (!_pendingVoiceRoute) return false;
-    _pendingVoiceRoute = false;
+    if (_pendingRoute?.kind != PendingAppRouteKind.voiceSettings) return false;
+    _pendingRoute = null;
     return true;
   }
 
@@ -594,7 +641,7 @@ class AppController extends ChangeNotifier {
     }
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
     if (normalizedPath == 'ai') {
-      selectPage(AppPage.ai);
+      requestPageRoute(AppPage.ai);
       return true;
     }
     if (normalizedPath == 'ai-assistant') {
@@ -605,8 +652,7 @@ class AppController extends ChangeNotifier {
         live: liveParam == '1' || liveParam == 'true',
         nonce: ++_aiWorkbenchNonce,
       );
-      selectPage(AppPage.ai);
-      _changed();
+      requestPageRoute(AppPage.ai);
       return true;
     }
     if (normalizedPath == 'ai-subscribe') {
@@ -2568,7 +2614,7 @@ class AppController extends ChangeNotifier {
             windowsImeError = status.registrationError;
           }
           if (event.kind == BridgeEventKind.windowsImeAction) {
-            selectPage(AppPage.input);
+            requestPageRoute(AppPage.input);
             _windowsActionRequested = true;
           }
           unawaited(_handleWindowsAction());
