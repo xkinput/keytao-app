@@ -512,3 +512,54 @@ impl Recognizer {
         Ok(combined)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpp_extern_c_catches_stl_exceptions_without_abort() {
+        let dummy_mmap = [0u8; 64];
+        let cfg = KeytaoSvConfig {
+            input_size: 560,
+            output_size: 512,
+            n_head: 4,
+            num_blocks: 50,
+            tp_blocks: 20,
+            kernel_size: 11,
+            vocab_size: 25055,
+            blank_id: 0,
+            n_threads: 1,
+        };
+        let cname = CString::new("cmvn.shift").unwrap();
+        let td = KeytaoSvTensorDesc {
+            name: cname.as_ptr(),
+            ggml_type: 0,
+            n_dims: 1,
+            ne: [1, 1, 1, 1],
+            data_offset: 0,
+        };
+        let q = [0i32; 4];
+        let mut handle: *mut KeytaoSvHandle = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; 256];
+        // Passing an impossibly huge n_query_tokens triggers std::length_error / std::bad_alloc
+        // inside std::vector::assign if not caught across extern "C".
+        let status = unsafe {
+            keytao_sv_open(
+                dummy_mmap.as_ptr(),
+                dummy_mmap.len(),
+                &cfg,
+                q.as_ptr(),
+                usize::MAX / 2,
+                &td,
+                1,
+                &mut handle,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_ne!(status, KEYTAO_SV_OK, "huge query_tokens must return an error");
+        assert!(handle.is_null(), "handle must remain null on error");
+        assert!(!c_err_string(&err_buf).is_empty(), "error buffer must be populated");
+    }
+}
