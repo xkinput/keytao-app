@@ -1936,6 +1936,7 @@ dependencies = [
  "keytao-app-core",
  "keytao-core",
  "keytao-ime-ipc",
+ "keytao-voice",
  "keytao-windows-ime",
  "parking_lot",
  "serde_json",

@@ -52,8 +52,8 @@ use crate::{
     },
     deferred_keys::{DeferredKey, KeyEventSource},
     edit_session::{
-        take_selection_range, with_async_dontcare_write_session, with_async_write_session,
-        with_read_session, with_write_session,
+        take_selection_range, with_async_dontcare_write_session, with_async_read_session,
+        with_async_write_session, with_read_session, with_write_session,
     },
     engine_backend::ImeEngineBackend,
     globals::DllActivityGuard,
@@ -62,7 +62,8 @@ use crate::{
         ai_shortcut_binding, ascii_mode_rejects_key, chord_keysym_for_vk, current_mod_mask,
         is_application_shortcut, is_caps_lock_vk, is_enter_vk, modifier_tap_is_alone,
         modifier_tap_keysym, rime_mod_mask_for_vk, schema_shortcut_key,
-        should_bypass_empty_composition, should_eat_key, vk_to_keysym, RIME_RELEASE_MASK,
+        should_bypass_empty_composition, should_eat_key, vk_to_keysym, voice_shortcut_key,
+        RIME_RELEASE_MASK,
     },
     candidate_win::client_area_animations_enabled,
     panel_anchor::{start_panel_anchor, PanelAnchor},
@@ -2207,11 +2208,14 @@ impl ImeWriteSessionGuard {
         if !self.active {
             return;
         }
-        let mut st = self.state.borrow_mut();
-        st.ime_write_session_active = self.previous.is_some();
-        (st.composition_in_flight, st.composition_clear_pending) =
-            self.previous.unwrap_or((None, false));
+        {
+            let mut st = self.state.borrow_mut();
+            st.ime_write_session_active = self.previous.is_some();
+            (st.composition_in_flight, st.composition_clear_pending) =
+                self.previous.unwrap_or((None, false));
+        }
         self.active = false;
+        crate::voice_win::on_edit_session_guard_exit(&self.state);
     }
 }
 
@@ -2246,6 +2250,7 @@ impl CaretProbeSessionGuard {
 impl Drop for CaretProbeSessionGuard {
     fn drop(&mut self) {
         self.state.borrow_mut().caret_probe_session_in_progress = false;
+        crate::voice_win::on_edit_session_guard_exit(&self.state);
     }
 }
 
@@ -2330,6 +2335,382 @@ fn commit_retry_is_current(shared_state: &SharedState, retry: &PendingCommitRetr
     st.client_id != 0
         && st.client_id == retry.client_id
         && st.input_generation == retry.input_generation
+}
+
+/// RAII guard marking that a voice-owned TSF `DoEditSession` is currently
+/// executing on this thread so no window creation, rendering, positioning, or
+/// timer calls ever run while the host holds a document lock.
+struct VoiceEditSessionGuard {
+    state: SharedState,
+    previous: bool,
+}
+
+impl VoiceEditSessionGuard {
+    fn enter(state: &SharedState) -> Self {
+        let previous = {
+            let mut st = state.borrow_mut();
+            let prev = st.voice_edit_session_active;
+            st.voice_edit_session_active = true;
+            prev
+        };
+        Self {
+            state: Rc::clone(state),
+            previous,
+        }
+    }
+}
+
+impl Drop for VoiceEditSessionGuard {
+    fn drop(&mut self) {
+        let post_ime_ui = {
+            let mut st = self.state.borrow_mut();
+            st.voice_edit_session_active = self.previous;
+            !(st.ime_write_session_active
+                || st.caret_probe_session_in_progress
+                || st.voice_edit_session_active)
+                && st.windows_dirty
+        };
+        crate::voice_win::on_edit_session_guard_exit(&self.state);
+        if post_ime_ui {
+            let _ = self
+                .state
+                .borrow()
+                .candidate_win
+                .as_ref()
+                .is_some_and(crate::candidate_win::CandidateWindow::post_pending_ime_ui);
+        }
+    }
+}
+
+/// Probe the caret position once when voice dictation starts via an async TSF
+/// read session so the floating voice bar opens below the caret even when no
+/// composition was active beforehand. Never touches Win32 windows inside
+/// `DoEditSession`: stores the caret, marks dirty, and continues via a posted
+/// message once the document lock is gone.
+pub(crate) fn probe_caret_for_voice(shared_state: &SharedState, context: &ITfContext) {
+    let (client_id, expected_generation) = {
+        let st = shared_state.borrow();
+        (st.client_id, st.input_generation)
+    };
+    if client_id == 0 {
+        return;
+    }
+    let state_for_session = Rc::clone(shared_state);
+    let _ = with_async_read_session(context, client_id, move |ec, ctx| {
+        let _edit_guard = VoiceEditSessionGuard::enter(&state_for_session);
+        if state_for_session.borrow().input_generation != expected_generation {
+            return Ok(());
+        }
+        let probe = probe_caret(ec, ctx, None, &ImeState::empty(), false);
+        if let Some((x, y)) = probe.position.or(probe.clipped_position) {
+            let caret = CaretPosition {
+                x,
+                y,
+                top: probe.line_top.unwrap_or(y - 20),
+                owner_hwnd: probe.owner_hwnd,
+            };
+            let mut st = state_for_session.borrow_mut();
+            if st.input_generation == expected_generation {
+                st.last_caret = Some(caret);
+                if st.voice.is_active() {
+                    st.voice_win.mark_sync_needed_in_edit_session();
+                    st.voice_win.reset_sync_continuations();
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Amendment 1 rule 1a: after 10 s with a composition still open, commit the
+/// composition ALONE through the normal `process_enter` + `apply_ime_state`
+/// path without touching the waiting voice text or clearing state manually.
+pub(crate) fn commit_open_composition_for_voice(shared_state: &SharedState) {
+    let field = crate::voice_win::capture_field_snapshot(shared_state);
+    if field.context == crate::voice_state::FieldMatch::Different
+        || field.hwnd == crate::voice_state::FieldMatch::Different
+        || field.blocked_or_password
+    {
+        crate::voice_win::cancel_voice(shared_state);
+        return;
+    }
+    if field.context == crate::voice_state::FieldMatch::Unknown
+        || field.hwnd == crate::voice_state::FieldMatch::Unknown
+    {
+        return;
+    }
+    let (context, client_id, session) = {
+        let st = shared_state.borrow();
+        let context = st
+            .voice_context
+            .clone()
+            .or_else(|| st.composition_context.clone())
+            .or_else(|| st.key_context.clone());
+        (context, st.client_id, st.session())
+    };
+    let (Some(context), Some(session)) = (context, session) else {
+        return;
+    };
+    if client_id == 0 {
+        return;
+    }
+    if crate::state::input_is_blocked_fresh(shared_state, &context) {
+        crate::voice_win::cancel_voice(shared_state);
+        return;
+    }
+    let Some(result) = session.process_enter() else {
+        return;
+    };
+    let mut clean_state = result.state;
+    clean_state.voice_toggle = false;
+    let _ = apply_ime_state(
+        &context,
+        client_id,
+        shared_state,
+        clean_state,
+        false,
+        true,
+        None,
+    );
+}
+
+struct TsfVoiceCommitHost<'a> {
+    shared_state: &'a SharedState,
+    resolved: Option<(ITfContext, u32, u64, Option<isize>)>,
+}
+
+impl crate::voice_runtime::VoiceCommitHost for TsfVoiceCommitHost<'_> {
+    fn check_pre_write(&mut self) -> crate::voice_runtime::PreWriteCheck {
+        use crate::voice_runtime::PreWriteCheck;
+        use crate::voice_state::FieldMatch;
+
+        let field = crate::voice_win::capture_field_snapshot(self.shared_state);
+        if field.context == FieldMatch::Different
+            || field.hwnd == FieldMatch::Different
+            || field.blocked_or_password
+        {
+            return PreWriteCheck::FocusOrPasswordBlocked;
+        }
+        if field.context == FieldMatch::Unknown || field.hwnd == FieldMatch::Unknown {
+            return PreWriteCheck::FieldUnknown;
+        }
+        let (composing, context, client_id, expected_generation, expected_hwnd) = {
+            let st = self.shared_state.borrow();
+            let context = st
+                .voice_context
+                .clone()
+                .or_else(|| st.key_context.clone());
+            (
+                crate::voice_win::has_open_composition(&st),
+                context,
+                st.client_id,
+                st.input_generation,
+                st.voice_hwnd,
+            )
+        };
+        if composing {
+            return PreWriteCheck::CompositionOpen;
+        }
+        let Some(context) = context else {
+            return PreWriteCheck::NotReady;
+        };
+        if client_id == 0 {
+            return PreWriteCheck::NotReady;
+        }
+        if crate::state::input_is_blocked_fresh(self.shared_state, &context) {
+            return PreWriteCheck::FocusOrPasswordBlocked;
+        }
+        self.resolved = Some((context, client_id, expected_generation, expected_hwnd));
+        PreWriteCheck::Ready
+    }
+
+    fn request_async_write(&mut self, connection_id: u64, dictation_id: u64, text: String) -> bool {
+        let Some((context, client_id, expected_generation, expected_hwnd)) = self.resolved.take()
+        else {
+            return false;
+        };
+        struct VoiceCommitDropGuard {
+            state: WeakState,
+            connection_id: u64,
+            dictation_id: u64,
+            handled: Cell<bool>,
+        }
+        impl Drop for VoiceCommitDropGuard {
+            fn drop(&mut self) {
+                if !self.handled.get() {
+                    if let Some(state) = self.state.upgrade() {
+                        crate::voice_win::on_voice_commit_refused(
+                            &state,
+                            self.connection_id,
+                            self.dictation_id,
+                        );
+                    }
+                }
+            }
+        }
+        let drop_guard = VoiceCommitDropGuard {
+            state: Rc::downgrade(self.shared_state),
+            connection_id,
+            dictation_id,
+            handled: Cell::new(false),
+        };
+        let state_for_session = Rc::clone(self.shared_state);
+        let comp_sink_iface: ITfCompositionSink = CompositionSink {
+            state: Rc::downgrade(self.shared_state),
+            _dll_guard: DllActivityGuard::new(),
+        }
+        .into();
+
+        let result = with_async_write_session(&context, client_id, move |ec, ctx| {
+            use crate::input_context::{
+                context_block_reason, is_native_password_window, probe_password_scope_in_session,
+                ContextProbe,
+            };
+            use crate::voice_runtime::{finish_voice_commit_session, SessionWriteOutcome};
+
+            // Keep voice_edit_session_active set for the ENTIRE DoEditSession so
+            // cancel / commit-succeeded / commit-refused callbacks only update
+            // state + worker and defer window sync via PostMessageW.
+            let _voice_edit_guard = VoiceEditSessionGuard::enter(&state_for_session);
+            drop_guard.handled.set(true);
+            let (state_ok, already_written, composing, thread_mgr, started_ctx) = {
+                let st = state_for_session.borrow();
+                let state_ok = st.input_generation == expected_generation
+                    && st.client_id == client_id
+                    && st.client_id != 0
+                    && st.keyboard_open
+                    && st.voice.is_active();
+                (
+                    state_ok,
+                    st.voice.is_written(connection_id, dictation_id),
+                    st.composition.is_some(),
+                    st.thread_mgr.clone(),
+                    st.voice_context.clone(),
+                )
+            };
+            if already_written {
+                let mut sink = ();
+                finish_voice_commit_session(
+                    &mut sink,
+                    SessionWriteOutcome::AlreadyWritten,
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                );
+                return Ok(());
+            }
+            let same_ctx = started_ctx
+                .as_ref()
+                .is_some_and(|started| crate::state::same_com_object(started, ctx));
+            let focused_hwnd = crate::voice_win::current_focus_hwnd();
+            let same_hwnd = match (expected_hwnd, focused_hwnd) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            let focus_pw = focused_hwnd.is_some_and(|raw| {
+                is_native_password_window(windows::Win32::Foundation::HWND(raw as *mut _))
+            });
+            let compartment_blocked =
+                context_block_reason(thread_mgr.as_ref(), Some(ctx)).is_some();
+            let scope = probe_password_scope_in_session(ec, ctx);
+            let scope_blocked = matches!(
+                scope,
+                ContextProbe::Restricted
+                    | ContextProbe::Unknown
+                    | ContextProbe::UncertainPrivate
+            );
+            drop(started_ctx);
+            drop(thread_mgr);
+
+            if !state_ok || !same_ctx || !same_hwnd || focus_pw || compartment_blocked || scope_blocked {
+                let mut sink = &state_for_session;
+                finish_voice_commit_session(
+                    &mut sink,
+                    SessionWriteOutcome::FocusOrPasswordBlocked,
+                    |st| crate::voice_win::cancel_voice(st),
+                    |_| {},
+                    |_| {},
+                );
+                return Ok(());
+            }
+            if composing {
+                let mut sink = &state_for_session;
+                finish_voice_commit_session(
+                    &mut sink,
+                    SessionWriteOutcome::Refused,
+                    |_| {},
+                    |_| {},
+                    |st| {
+                        crate::voice_win::on_voice_commit_refused(st, connection_id, dictation_id)
+                    },
+                );
+                return Ok(());
+            }
+
+            let committed_written = Cell::new(false);
+            let write_result = {
+                let _write_guard = ImeWriteSessionGuard::enter(&state_for_session);
+                finish_pending_composition_ends_first(ec, ctx, &state_for_session)?;
+                let comp = start_composition(ec, ctx, &comp_sink_iface)?;
+                track_composition_in_flight(&state_for_session, Some(&comp));
+                let res = end_composition_with_commit_tracking(
+                    ec,
+                    ctx,
+                    &comp,
+                    Some(&text),
+                    Some(&committed_written),
+                    Some((&state_for_session, expected_generation)),
+                );
+                if res.is_err() {
+                    end_composition_or_defer(ec, ctx, &state_for_session, &comp, false);
+                }
+                track_composition_in_flight(&state_for_session, None);
+                res
+            };
+            let outcome = if committed_written.get() {
+                SessionWriteOutcome::Written
+            } else {
+                SessionWriteOutcome::Refused
+            };
+            let mut sink = &state_for_session;
+            finish_voice_commit_session(
+                &mut sink,
+                outcome,
+                |st| crate::voice_win::cancel_voice(st),
+                |st| crate::voice_win::on_voice_commit_succeeded(st, connection_id, dictation_id),
+                |st| crate::voice_win::on_voice_commit_refused(st, connection_id, dictation_id),
+            );
+            write_result
+        });
+        result.is_ok()
+    }
+
+    fn cancel_voice(&mut self) {
+        crate::voice_win::cancel_voice(self.shared_state);
+    }
+
+    fn on_commit_refused(&mut self, connection_id: u64, dictation_id: u64) {
+        crate::voice_win::on_voice_commit_refused(self.shared_state, connection_id, dictation_id);
+    }
+}
+
+/// Write finished voice dictation text through an async TSF write edit session,
+/// matching the normal commit path. Verifies field identity (`IUnknown`), HWND,
+/// compartments, InputScope, and native password state both before requesting
+/// the edit session and inside `DoEditSession` with its edit cookie. Acks
+/// `dictation_id` ONLY after the text is written.
+pub(crate) fn commit_voice_text(
+    shared_state: &SharedState,
+    connection_id: u64,
+    dictation_id: u64,
+    text: String,
+) {
+    let mut host = TsfVoiceCommitHost {
+        shared_state,
+        resolved: None,
+    };
+    crate::voice_runtime::execute_voice_commit_request(&mut host, connection_id, dictation_id, text);
 }
 
 fn window_update_context_matches(
@@ -4172,6 +4553,33 @@ pub(crate) fn flush_deferred_keys(state: &SharedState) {
                 }
                 continue;
             }
+            let voice_toggle = result.state.voice_toggle;
+            let voice_supported = state.borrow().supports_voice();
+            if voice_supported
+                && (voice_toggle
+                    || (result.accepted
+                        && key.is_repeat
+                        && key_policy::is_configured_voice_shortcut(
+                            key.keysym,
+                            key.mods,
+                            &result.state,
+                        )))
+            {
+                let mut clean_state = result.state;
+                clean_state.voice_toggle = false;
+                if has_commit(&clean_state) || !before.preedit.is_empty() {
+                    apply_ime_state(&context, client_id, state, clean_state, false, true, None)?;
+                    if state.borrow().input_generation != generation {
+                        break;
+                    }
+                } else {
+                    state.borrow_mut().ime_state = Some(clean_state);
+                }
+                if !key.is_repeat && voice_toggle {
+                    crate::voice_win::toggle_voice(state, &context);
+                }
+                continue;
+            }
             if key.modifier_tap {
                 if !modifier_tap_should_apply(
                     result.accepted,
@@ -4410,31 +4818,60 @@ impl KeyEventSink_Impl {
             record_modifier_press(&state, keysym, lparam.0, mods);
             return Ok(false);
         }
-        let (composing, schema_shortcut, ai_shortcut) = {
+        let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
+            let composing =
+                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic);
+            let voice_shortcut = st
+                .supports_voice()
+                .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
+                .flatten();
+            let plain_esc = crate::voice_state::is_plain_esc(
+                vk,
+                mods,
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0,
+                keytao_core::RIME_MOD_SHIFT,
+                keytao_core::RIME_MOD_CONTROL,
+                keytao_core::RIME_MOD_ALT,
+                keytao_core::RIME_MOD_SUPER,
+            );
             (
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                composing,
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                voice_shortcut,
+                plain_esc && st.voice.should_swallow_esc(composing, Instant::now()),
+                st.voice.is_showing_error(),
             )
         };
+        if voice_error && voice_shortcut.is_none() {
+            crate::voice_win::cancel_voice(&state);
+        }
+        if voice_esc {
+            state.borrow_mut().claimed_key = Some((vk, lparam.0));
+            return Ok(true);
+        }
         if !swallowed_repeat
             && schema_shortcut.is_none()
             && ai_shortcut.is_none()
+            && voice_shortcut.is_none()
             && is_application_shortcut(vk, mods, composing)
         {
             return Ok(false);
         }
         prime_theme_resolver();
         poll_engine_builds(&state);
-        let (composing, schema_shortcut, ai_shortcut, chord_key) = {
+        let (composing, schema_shortcut, ai_shortcut, voice_shortcut, chord_key) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
             (
                 ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                st.supports_voice()
+                    .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
+                    .flatten(),
                 ime_state
                     .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
             )
@@ -4442,6 +4879,7 @@ impl KeyEventSink_Impl {
         if !swallowed_repeat
             && schema_shortcut.is_none()
             && ai_shortcut.is_none()
+            && voice_shortcut.is_none()
             && !chord_key
             && !should_eat_key(vk, composing, mods)
         {
@@ -4459,7 +4897,16 @@ impl KeyEventSink_Impl {
         if !crate::state::deployment_key_pressed(&state, pic) {
             return Ok(false);
         }
-        let (engine_ready, reload_needed, visible, schema_shortcut, ai_shortcut, chord_key, ascii_mode) = {
+        let (
+            engine_ready,
+            reload_needed,
+            visible,
+            schema_shortcut,
+            ai_shortcut,
+            voice_shortcut,
+            chord_key,
+            ascii_mode,
+        ) = {
             let mut st = state.borrow_mut();
             let reload_needed = st.reload_needed_cached();
             let ime_state = st.ime_state.as_ref();
@@ -4469,6 +4916,9 @@ impl KeyEventSink_Impl {
                 ime_state.is_some_and(has_visible_state),
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                st.supports_voice()
+                    .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
+                    .flatten(),
                 ime_state
                     .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
                 ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
@@ -4497,6 +4947,7 @@ impl KeyEventSink_Impl {
         let is_composing = visible || deferred_input_pending(&state, pic);
         let ascii_rejects = schema_shortcut.is_none()
             && ai_shortcut.is_none()
+            && voice_shortcut.is_none()
             && !is_composing
             && ascii_mode
             && ascii_mode_rejects_key(vk, mods);
@@ -4518,6 +4969,7 @@ impl KeyEventSink_Impl {
         }
         let eat = schema_shortcut.is_some()
             || ai_shortcut.is_some()
+            || voice_shortcut.is_some()
             || chord_key
             || should_eat_key(vk, is_composing, mods);
         state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
@@ -4567,16 +5019,47 @@ impl KeyEventSink_Impl {
         // Some hosts call OnKeyDown without OnTestKeyDown. Apply the same
         // shortcut policy before context inspection, warmup, or Enter's
         // modifier-free process_enter path.
-        let (composing, schema_shortcut, ai_shortcut) = {
+        let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
+            let composing =
+                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic);
+            let voice_shortcut = st
+                .supports_voice()
+                .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
+                .flatten();
+            let plain_esc = crate::voice_state::is_plain_esc(
+                vk,
+                mods,
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0,
+                keytao_core::RIME_MOD_SHIFT,
+                keytao_core::RIME_MOD_CONTROL,
+                keytao_core::RIME_MOD_ALT,
+                keytao_core::RIME_MOD_SUPER,
+            );
             (
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                composing,
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                voice_shortcut,
+                plain_esc && st.voice.should_swallow_esc(composing, Instant::now()),
+                st.voice.is_showing_error(),
             )
         };
-        let shortcut_hit = schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
+        if voice_error && voice_shortcut.is_none() {
+            crate::voice_win::cancel_voice(&state);
+        }
+        if voice_esc {
+            let gen = state.borrow().input_generation;
+            self.ai_tracker
+                .borrow_mut()
+                .record_swallowed(gen, physical_key);
+            crate::voice_win::cancel_voice(&state);
+            return Ok(true);
+        }
+        let shortcut_hit = schema_shortcut
+            .or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)))
+            .or(voice_shortcut);
         if !claimed
             && claimed_ai.is_none()
             && shortcut_hit.is_none()
@@ -4585,18 +5068,22 @@ impl KeyEventSink_Impl {
             return Ok(false);
         }
         poll_engine_builds(&state);
-        let (schema_shortcut, ai_shortcut, composing, ascii_mode) = {
+        let (schema_shortcut, ai_shortcut, voice_shortcut, composing, ascii_mode) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
             (
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                st.supports_voice()
+                    .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
+                    .flatten(),
                 ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
                 ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
             )
         };
-        let schema_shortcut =
-            schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
+        let schema_shortcut = schema_shortcut
+            .or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)))
+            .or(voice_shortcut);
         if !claimed
             && claimed_ai.is_none()
             && schema_shortcut.is_none()
@@ -4654,7 +5141,7 @@ impl KeyEventSink_Impl {
         }) else {
             return Ok(false);
         };
-        let dispatch_mods = if ai_shortcut.is_some() && is_repeat {
+        let dispatch_mods = if (ai_shortcut.is_some() || voice_shortcut.is_some()) && is_repeat {
             mods | keytao_core::RIME_REPEAT_MASK
         } else {
             mods
@@ -4668,7 +5155,7 @@ impl KeyEventSink_Impl {
         };
         if deferred_input_pending(&state, Some(&context)) {
             let consumed = !is_caps_lock_vk(vk) && defer_key(&state, &context, key, false);
-            if consumed && ai_shortcut.is_some() {
+            if consumed && (ai_shortcut.is_some() || voice_shortcut.is_some()) {
                 let gen = state.borrow().input_generation;
                 self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
             }
@@ -4687,7 +5174,7 @@ impl KeyEventSink_Impl {
             Some(client_id) => client_id,
             None => {
                 let consumed = !is_caps_lock_vk(vk) && defer_key(&state, &context, key, false);
-                if consumed && ai_shortcut.is_some() {
+                if consumed && (ai_shortcut.is_some() || voice_shortcut.is_some()) {
                     let gen = state.borrow().input_generation;
                     self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
                 }
@@ -4717,7 +5204,7 @@ impl KeyEventSink_Impl {
                     runtime_session(&state).is_some_and(|session| session.consume_failed_key());
                 let consumed =
                     !is_caps_lock_vk(vk) && defer_key(&state, &context, key, already_written);
-                if consumed && ai_shortcut.is_some() {
+                if consumed && (ai_shortcut.is_some() || voice_shortcut.is_some()) {
                     let gen = state.borrow().input_generation;
                     self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
                 }
@@ -4744,6 +5231,37 @@ impl KeyEventSink_Impl {
                 if let Some(action) = ai_action {
                     let _ = crate::app_actions::launch_action(action.into());
                 }
+            }
+            return Ok(true);
+        }
+        let voice_toggle = result.state.voice_toggle;
+        let voice_hit = voice_toggle
+            || (result.accepted
+                && is_repeat
+                && key_policy::is_configured_voice_shortcut(keysym, key.mods, &result.state));
+        if voice_hit {
+            if !state.borrow().supports_voice() {
+                return Ok(false);
+            }
+            let gen = state.borrow().input_generation;
+            self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+            let mut clean_state = result.state;
+            clean_state.voice_toggle = false;
+            if has_commit(&clean_state) || !before_state.preedit.is_empty() {
+                let _ = apply_ime_state(
+                    &context,
+                    client_id,
+                    &state,
+                    clean_state,
+                    false,
+                    false,
+                    key_started,
+                );
+            } else {
+                state.borrow_mut().ime_state = Some(clean_state);
+            }
+            if !is_repeat && voice_toggle {
+                crate::voice_win::toggle_voice(&state, &context);
             }
             return Ok(true);
         }
@@ -5044,6 +5562,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
         guard(|| {
             if let Some(state) = upgrade_state(&self.state) {
                 state.borrow_mut().modifier_tap_press = None;
+                crate::voice_win::cancel_voice(&state);
             }
             Ok(BOOL::from(false))
         })
@@ -5148,7 +5667,7 @@ mod tests {
         should_apply_processed_state, should_arm_caret_reprobe, should_consume_processed_state,
         should_hold_panel_anchor, should_schedule_layout_reposition,
         system_caret_extent_is_usable, AdjacentChar, CaretSource, CompositionPlan,
-        CompositionTarget, ImeWriteSessionGuard,
+        CompositionTarget, ImeWriteSessionGuard, VoiceEditSessionGuard,
     };
 
     fn empty_state() -> ImeState {
@@ -5260,6 +5779,33 @@ mod tests {
         assert!(state.borrow().composition_clear_pending);
         drop(outer);
         assert!(!state.borrow().ime_write_session_active);
+    }
+
+    #[test]
+    fn voice_edit_session_guard_restores_flag_on_normal_nested_and_unwind_exit() {
+        let state = crate::state::new_shared_state();
+        {
+            let outer = VoiceEditSessionGuard::enter(&state);
+            assert!(state.borrow().voice_edit_session_active);
+
+            // flush_pending_ime_ui must defer while voice_edit_session_active is set.
+            state.borrow_mut().windows_dirty = false;
+            crate::state::flush_pending_ime_ui(&state);
+            assert!(state.borrow().windows_dirty);
+
+            drop(VoiceEditSessionGuard::enter(&state));
+            assert!(state.borrow().voice_edit_session_active);
+            drop(outer);
+        }
+        assert!(!state.borrow().voice_edit_session_active);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = VoiceEditSessionGuard::enter(&state);
+            assert!(state.borrow().voice_edit_session_active);
+            panic!("voice edit session panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!state.borrow().voice_edit_session_active);
     }
 
     #[test]

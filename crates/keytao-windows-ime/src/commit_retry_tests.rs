@@ -8,13 +8,14 @@ use crate::state::{
 use keytao_core::ImeState;
 use std::{
     cell::{Cell, RefCell},
+    mem::ManuallyDrop,
     rc::Rc,
 };
 use windows::{
-    core::{implement, IUnknown, Result, GUID, HRESULT, PCWSTR, PWSTR},
+    core::{implement, IUnknown, Interface, Result, BSTR, GUID, HRESULT, PCWSTR, PWSTR, VARIANT},
     Win32::{
         Foundation::{BOOL, E_FAIL, E_NOTIMPL, S_OK},
-        System::Com::IDataObject,
+        System::Com::{CoTaskMemAlloc, IDataObject},
         UI::TextServices::*,
     },
 };
@@ -56,6 +57,8 @@ struct Host {
     terminate_count: Cell<usize>,
     last_sink: RefCell<Option<ITfCompositionSink>>,
     last_composition: RefCell<Option<ITfComposition>>,
+    keyboard_disabled: Cell<bool>,
+    input_scope: Cell<Option<InputScope>>,
     state: RefCell<Option<WeakState>>,
 }
 
@@ -83,10 +86,93 @@ impl Host {
     ITfContext,
     ITfInsertAtSelection,
     ITfContextComposition,
-    ITfContextOwnerCompositionServices
+    ITfContextOwnerCompositionServices,
+    ITfCompartmentMgr
 )]
 struct Context {
     host: Rc<Host>,
+}
+
+#[implement(ITfInputScope)]
+struct MockInputScope(InputScope);
+
+impl ITfInputScope_Impl for MockInputScope_Impl {
+    fn GetInputScopes(&self, buffer: *mut *mut InputScope, count: *mut u32) -> Result<()> {
+        unsafe {
+            let allocated = CoTaskMemAlloc(std::mem::size_of::<InputScope>()).cast::<InputScope>();
+            assert!(!allocated.is_null());
+            allocated.write(self.0);
+            *buffer = allocated;
+            *count = 1;
+        }
+        Ok(())
+    }
+    fn GetPhrase(&self, _phrases: *mut *mut BSTR, _count: *mut u32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetRegularExpression(&self) -> Result<BSTR> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetSRGS(&self) -> Result<BSTR> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetXML(&self) -> Result<BSTR> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+#[implement(ITfReadOnlyProperty)]
+struct MockInputScopeProperty {
+    host: Rc<Host>,
+}
+
+impl ITfReadOnlyProperty_Impl for MockInputScopeProperty_Impl {
+    fn GetValue(&self, _ec: u32, _range: Option<&ITfRange>) -> Result<VARIANT> {
+        match self.host.input_scope.get() {
+            Some(scope) => {
+                let obj: ITfInputScope = MockInputScope(scope).into();
+                Ok(VARIANT::from(obj.cast::<IUnknown>()?))
+            }
+            None => Ok(VARIANT::default()),
+        }
+    }
+    unsupported! {
+        fn GetType(&self) -> GUID;
+        fn EnumRanges(&self, ec: u32, ranges: *mut Option<IEnumTfRanges>, target: Option<&ITfRange>) -> ();
+        fn GetContext(&self) -> ITfContext;
+    }
+}
+
+#[implement(ITfCompartment)]
+struct MockCompartment {
+    disabled: bool,
+}
+
+impl ITfCompartment_Impl for MockCompartment_Impl {
+    fn SetValue(&self, _tid: u32, _pvarvalue: *const VARIANT) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetValue(&self) -> Result<VARIANT> {
+        if self.disabled {
+            Ok(VARIANT::from(1i32))
+        } else {
+            Ok(VARIANT::default())
+        }
+    }
+}
+
+impl ITfCompartmentMgr_Impl for Context_Impl {
+    fn GetCompartment(&self, rguid: *const GUID) -> Result<ITfCompartment> {
+        let disabled = unsafe { !rguid.is_null() && *rguid == GUID_COMPARTMENT_KEYBOARD_DISABLED }
+            && self.host.keyboard_disabled.get();
+        Ok(MockCompartment { disabled }.into())
+    }
+    fn ClearCompartment(&self, _tid: u32, _rguid: *const GUID) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn EnumCompartments(&self) -> Result<windows::Win32::System::Com::IEnumGUID> {
+        Err(E_NOTIMPL.into())
+    }
 }
 
 impl ITfContext_Impl for Context_Impl {
@@ -136,16 +222,44 @@ impl ITfContext_Impl for Context_Impl {
         }
         Ok(())
     }
+    fn GetSelection(
+        &self,
+        _ec: u32,
+        _index: u32,
+        count: u32,
+        selection: *mut TF_SELECTION,
+        fetched: *mut u32,
+    ) -> Result<()> {
+        if self.host.input_scope.get().is_none() {
+            return Err(E_NOTIMPL.into());
+        }
+        assert!(count >= 1);
+        unsafe {
+            (*selection).range = ManuallyDrop::new(Some(self.host.range()));
+            (*selection).style = TF_SELECTIONSTYLE::default();
+            *fetched = 1;
+        }
+        Ok(())
+    }
+    fn GetAppProperty(&self, guid: *const GUID) -> Result<ITfReadOnlyProperty> {
+        if unsafe { !guid.is_null() && *guid == GUID_PROP_INPUTSCOPE }
+            && self.host.input_scope.get().is_some()
+        {
+            return Ok(MockInputScopeProperty {
+                host: self.host.clone(),
+            }
+            .into());
+        }
+        Err(E_NOTIMPL.into())
+    }
     unsupported! {
         fn InWriteSession(&self, id: u32) -> BOOL;
-        fn GetSelection(&self, ec: u32, index: u32, count: u32, selection: *mut TF_SELECTION, fetched: *mut u32) -> ();
         fn GetStart(&self, ec: u32) -> ITfRange;
         fn GetEnd(&self, ec: u32) -> ITfRange;
         fn GetActiveView(&self) -> ITfContextView;
         fn EnumViews(&self) -> IEnumTfContextViews;
         fn GetStatus(&self) -> TS_STATUS;
         fn GetProperty(&self, guid: *const GUID) -> ITfProperty;
-        fn GetAppProperty(&self, guid: *const GUID) -> ITfReadOnlyProperty;
         fn TrackProperties(&self, props: *const *const GUID, count: u32, app_props: *const *const GUID, app_count: u32) -> ITfReadOnlyProperty;
         fn EnumProperties(&self) -> IEnumTfProperties;
         fn GetDocumentMgr(&self) -> ITfDocumentMgr;
@@ -969,4 +1083,126 @@ fn five_refused_ends_release_apply_and_clean_up_raw_preedit_on_next_write_sessio
     assert_eq!(host.active_compositions.get(), 0);
     assert_eq!(&*host.writes.borrow(), &["y", "", "字"]);
     assert_eq!(&*host.text.borrow(), "字");
+}
+
+#[test]
+fn voice_commit_uses_async_session_and_acks_only_after_write() {
+    let (host, context, state) = fixture();
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
+        let _ = st.voice.on_rpc_result(
+            1,
+            crate::voice_state::VoiceRpcResult::View(keytao_ime_ipc::VoiceView {
+                epoch: 2,
+                dictation: 0,
+                phase: keytao_ime_ipc::VoicePhase::Hidden,
+                text: String::new(),
+                level: 0.0,
+                finished_id: Some(7),
+                finished: Some("语音提交".into()),
+            }),
+            crate::voice_state::FieldSnapshot::same(0),
+            false,
+            std::time::Instant::now(),
+        );
+    }
+
+    // Host refuses async edit session first -> text is NOT written and NOT acked.
+    host.fail_async_request.set(true);
+    super::commit_voice_text(&state, 1, 7, "语音提交".into());
+    assert_eq!(&*host.text.borrow(), "");
+    assert_eq!(state.borrow().voice.pending_ack(), 0);
+    assert!(!state.borrow().voice.is_written(1, 7));
+
+    // Host accepts async edit session -> queued, NOT acked until DoEditSession writes it.
+    host.fail_async_request.set(false);
+    super::commit_voice_text(&state, 1, 7, "语音提交".into());
+    assert_eq!(host.queued.borrow().len(), 1);
+    assert_eq!(
+        *host.session_flags.borrow().last().unwrap(),
+        TF_ES_ASYNC | TF_ES_READWRITE
+    );
+    assert_eq!(state.borrow().voice.pending_ack(), 0);
+
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "语音提交");
+    assert_eq!(state.borrow().voice.pending_ack(), 7);
+    assert!(state.borrow().voice.is_written(1, 7));
+    assert!(!state.borrow().voice_edit_session_active);
+}
+
+#[test]
+fn voice_commit_drops_when_focus_changes_before_async_session_runs() {
+    let (host, context, state) = fixture();
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
+    }
+
+    super::commit_voice_text(&state, 1, 9, "旧焦点文本".into());
+    assert_eq!(host.queued.borrow().len(), 1);
+
+    // Focus changes before the queued edit session executes.
+    reset_input_for_focus_change(&state);
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "");
+    assert!(!state.borrow().voice.is_written(1, 9));
+}
+
+#[test]
+fn voice_commit_drops_when_context_becomes_restricted_before_async_session_runs() {
+    let (host, context, state) = fixture();
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
+    }
+
+    super::commit_voice_text(&state, 1, 11, "密码框文本".into());
+    assert_eq!(host.queued.borrow().len(), 1);
+
+    // Host flips KEYBOARD_DISABLED on the same context before DoEditSession runs.
+    host.keyboard_disabled.set(true);
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "");
+    assert!(!state.borrow().voice.is_written(1, 11));
+    assert!(!state.borrow().voice.is_active());
+}
+
+#[test]
+fn voice_commit_drops_when_input_scope_becomes_password_before_async_session_runs() {
+    let (host, context, state) = fixture();
+    host.input_scope.set(Some(IS_DEFAULT));
+    {
+        let mut st = state.borrow_mut();
+        st.key_context = Some(context.clone());
+        st.voice_context = Some(context.clone());
+        st.input_context = crate::input_context::ContextInputState::unrestricted();
+        st.keyboard_open = true;
+        let _ = st.voice.on_toggle(0, false, std::time::Instant::now());
+    }
+
+    super::commit_voice_text(&state, 1, 12, "输入作用域密码".into());
+    assert_eq!(host.queued.borrow().len(), 1);
+
+    // Host switches GUID_PROP_INPUTSCOPE to IS_PASSWORD on the same context
+    // before DoEditSession executes (compartments stay unrestricted).
+    host.input_scope.set(Some(IS_PASSWORD));
+    host.run_queued();
+    assert_eq!(&*host.text.borrow(), "");
+    assert!(!state.borrow().voice.is_written(1, 12));
+    assert!(!state.borrow().voice.is_active());
+    assert!(!state.borrow().voice_edit_session_active);
 }

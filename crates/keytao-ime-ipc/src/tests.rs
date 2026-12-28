@@ -129,6 +129,7 @@ fn responses() -> Vec<Response> {
             phase: VoicePhase::Listening,
             text: "我这边大概七点".into(),
             level: 0.5,
+            finished_id: Some(1),
             finished: Some("我这边大概七点到。".into()),
         }),
         Response::Err(EngineError::Busy),
@@ -687,13 +688,33 @@ fn voice_phase_round_trips_and_unknown_decodes_as_hidden() {
             phase,
             text: "测试语音".into(),
             level: 0.75,
+            finished_id: None,
             finished: None,
         };
         let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("finished_id").is_none());
         assert!(json.get("finished").is_none());
         let decoded: VoiceView = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, view);
     }
+
+    let queued = VoiceView {
+        epoch: 12,
+        dictation: 5,
+        phase: VoicePhase::Listening,
+        text: "第二句".into(),
+        level: 0.3,
+        finished_id: Some(4),
+        finished: Some("第一句".into()),
+    };
+    let queued_json = serde_json::to_value(&queued).unwrap();
+    assert_eq!(queued_json["dictation"], 5);
+    assert_eq!(queued_json["finished_id"], 4);
+    assert_eq!(queued_json["finished"], "第一句");
+    assert_eq!(
+        serde_json::from_value::<VoiceView>(queued_json).unwrap(),
+        queued
+    );
 
     for unknown in ["future_phase", "connecting", ""] {
         let decoded: VoiceView = serde_json::from_value(serde_json::json!({
@@ -707,6 +728,7 @@ fn voice_phase_round_trips_and_unknown_decodes_as_hidden() {
         assert_eq!(decoded.phase, VoicePhase::Hidden);
         assert_eq!(decoded.epoch, 5);
         assert_eq!(decoded.dictation, 2);
+        assert_eq!(decoded.finished_id, None);
         assert_eq!(decoded.finished, None);
     }
 

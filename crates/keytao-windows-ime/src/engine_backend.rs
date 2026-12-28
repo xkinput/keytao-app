@@ -86,6 +86,10 @@ pub trait ImeEngineBackend: Send + Sync {
     fn status_error(&self) -> Option<&'static str> {
         None
     }
+    /// True only when backed by the out-of-proc pipe server that owns voice dictation.
+    fn supports_voice(&self) -> bool {
+        false
+    }
     fn drop_session(&self);
     /// Take the consume decision for a written key that timed out, at most once.
     fn consume_failed_key(&self) -> bool {
@@ -325,6 +329,14 @@ impl InProcEngine {
             }),
             ..Self::default()
         })
+    }
+
+    /// Server-only: toggle the desktop voice shortcut gate on a forked engine
+    /// session. In-process and AppContainer engines never call this.
+    pub fn set_voice_available(&self, available: bool) {
+        if let Some(session) = self.session() {
+            session.set_voice_available(available);
+        }
     }
 
     pub(crate) fn reload_stamp(&self) -> (Option<PathBuf>, Option<String>) {

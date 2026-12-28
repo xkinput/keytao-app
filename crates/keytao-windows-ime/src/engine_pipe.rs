@@ -142,7 +142,10 @@ impl PipeState {
 
 fn request_timeout(request: &Request) -> Duration {
     match request {
-        Request::Generation => REQUEST_TIMEOUT,
+        Request::Generation
+        | Request::VoiceToggle
+        | Request::VoiceCancel
+        | Request::VoicePoll { .. } => REQUEST_TIMEOUT,
         _ => KEY_TIMEOUT,
     }
 }
@@ -381,6 +384,10 @@ impl ImeEngineBackend for PipeEngine {
         }
     }
 
+    fn supports_voice(&self) -> bool {
+        true
+    }
+
     fn process_key(&self, keysym: u32, mods: u32) -> Option<KeyProcessResult> {
         self.process_keys(&[(keysym, mods)])
     }
@@ -598,134 +605,181 @@ impl Connection {
     }
 
     fn request(&mut self, request: Request, deadline: Instant) -> Result<Response, RequestError> {
-        let mut written = false;
-        let result = (|| {
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or("IPC sequence exhausted")?;
-            let mut frame = Vec::new();
-            write_frame(
-                &mut frame,
-                &RequestEnvelope {
-                    seq: self.sequence,
-                    message: request,
-                },
-            )
-            .map_err(|error| format!("encode engine request: {error}"))?;
-            while !frame.is_empty() {
-                let (buffer, count) = self.transfer(frame, false, deadline)?;
-                if count == 0 {
-                    return Err("engine pipe disconnected while writing".into());
-                }
-                frame = buffer[count..].to_vec();
-            }
-            written = true;
-            let header = self.read_exact(4, deadline)?;
-            let length = u32::from_le_bytes(header.as_slice().try_into().unwrap()) as usize;
-            if length > MAX_FRAME_SIZE {
-                return Err("engine response exceeds 1 MiB".into());
-            }
-            let mut frame = header;
-            frame.extend(self.read_exact(length, deadline)?);
-            read_response(&mut Cursor::new(frame), self.sequence)
-                .map_err(|error| RequestError::from(format!("decode engine response: {error}")))
-        })();
-        result.map_err(|mut error| {
-            error.written = written;
-            error
-        })
+        send_pipe_request(
+            &self.pipe,
+            &self.reaper,
+            &mut self.sequence,
+            request,
+            deadline,
+            None,
+        )
     }
+}
 
-    fn read_exact(&self, length: usize, deadline: Instant) -> Result<Vec<u8>, RequestError> {
-        let mut output = Vec::with_capacity(length);
-        while output.len() < length {
-            let (buffer, count) = self.transfer(vec![0; length - output.len()], true, deadline)?;
+fn send_pipe_request(
+    pipe: &Arc<OwnedHandle>,
+    reaper: &Sender<ReaperMessage>,
+    sequence: &mut u64,
+    request: Request,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Response, RequestError> {
+    let mut written = false;
+    let result = (|| {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(RequestError::from("pipe request stopped"));
+        }
+        *sequence = sequence.checked_add(1).ok_or("IPC sequence exhausted")?;
+        let seq = *sequence;
+        let mut frame = Vec::new();
+        write_frame(
+            &mut frame,
+            &RequestEnvelope {
+                seq,
+                message: request,
+            },
+        )
+        .map_err(|error| format!("encode engine request: {error}"))?;
+        while !frame.is_empty() {
+            let (buffer, count) = transfer_on_pipe(pipe, reaper, frame, false, deadline, stop)?;
             if count == 0 {
-                return Err("engine pipe disconnected while reading".into());
+                return Err("engine pipe disconnected while writing".into());
             }
-            output.extend_from_slice(&buffer[..count]);
+            frame = buffer[count..].to_vec();
         }
-        Ok(output)
-    }
+        written = true;
+        let header = read_exact_on_pipe(pipe, reaper, 4, deadline, stop)?;
+        let length = u32::from_le_bytes(header.as_slice().try_into().unwrap()) as usize;
+        if length > MAX_FRAME_SIZE {
+            return Err("engine response exceeds 1 MiB".into());
+        }
+        let mut frame = header;
+        frame.extend(read_exact_on_pipe(pipe, reaper, length, deadline, stop)?);
+        read_response(&mut Cursor::new(frame), seq)
+            .map_err(|error| RequestError::from(format!("decode engine response: {error}")))
+    })();
+    result.map_err(|mut error| {
+        error.written = written;
+        error
+    })
+}
 
-    fn transfer(
-        &self,
-        buffer: Vec<u8>,
-        read: bool,
-        deadline: Instant,
-    ) -> Result<(Vec<u8>, usize), RequestError> {
-        if Instant::now() >= deadline {
-            return Err(RequestError::timeout());
+fn read_exact_on_pipe(
+    pipe: &Arc<OwnedHandle>,
+    reaper: &Sender<ReaperMessage>,
+    length: usize,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<u8>, RequestError> {
+    let mut output = Vec::with_capacity(length);
+    while output.len() < length {
+        let (buffer, count) = transfer_on_pipe(
+            pipe,
+            reaper,
+            vec![0; length - output.len()],
+            true,
+            deadline,
+            stop,
+        )?;
+        if count == 0 {
+            return Err("engine pipe disconnected while reading".into());
         }
-        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|error| format!("create pipe I/O event: {error}"))?;
-        let mut pending = PendingIo {
-            pipe: self.pipe.clone(),
-            event: OwnedHandle(event),
-            overlapped: Box::new(OVERLAPPED {
-                hEvent: event,
-                ..OVERLAPPED::default()
-            }),
-            buffer,
-        };
-        let started = unsafe {
-            if read {
-                ReadFile(
-                    self.pipe.0,
-                    Some(&mut pending.buffer),
-                    None,
-                    Some(&mut *pending.overlapped),
-                )
+        output.extend_from_slice(&buffer[..count]);
+    }
+    Ok(output)
+}
+
+fn transfer_on_pipe(
+    pipe: &Arc<OwnedHandle>,
+    reaper: &Sender<ReaperMessage>,
+    buffer: Vec<u8>,
+    read: bool,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, usize), RequestError> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(RequestError::from("pipe I/O stopped"));
+    }
+    if Instant::now() >= deadline {
+        return Err(RequestError::timeout());
+    }
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+        .map_err(|error| format!("create pipe I/O event: {error}"))?;
+    let mut pending = PendingIo {
+        pipe: pipe.clone(),
+        event: OwnedHandle(event),
+        overlapped: Box::new(OVERLAPPED {
+            hEvent: event,
+            ..OVERLAPPED::default()
+        }),
+        buffer,
+    };
+    let started = unsafe {
+        if read {
+            ReadFile(
+                pipe.0,
+                Some(&mut pending.buffer),
+                None,
+                Some(&mut *pending.overlapped),
+            )
+        } else {
+            WriteFile(
+                pipe.0,
+                Some(&pending.buffer),
+                None,
+                Some(&mut *pending.overlapped),
+            )
+        }
+    };
+    if let Err(error) = &started {
+        if error.code() != ERROR_IO_PENDING.to_hresult() {
+            return Err(format!("start pipe I/O: {error}").into());
+        }
+    }
+    if started.is_err() {
+        // Close the TOCTOU window where `stop()` ran `CancelIoEx` just before
+        // `ReadFile`/`WriteFile` queued the IRP into the kernel.
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            cancel_pending_on_pipe(pipe, reaper, pending);
+            return Err(RequestError::from("pipe I/O stopped"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let milliseconds = remaining.as_millis().min(u32::MAX as u128) as u32;
+        let wait = unsafe { WaitForSingleObject(pending.event.0, milliseconds) };
+        if wait != WAIT_OBJECT_0 {
+            // CancelIoEx is nonblocking. Keep every kernel-visible allocation
+            // alive until a background reaper observes actual completion.
+            cancel_pending_on_pipe(pipe, reaper, pending);
+            return Err(if wait == WAIT_TIMEOUT {
+                RequestError::timeout()
             } else {
-                WriteFile(
-                    self.pipe.0,
-                    Some(&pending.buffer),
-                    None,
-                    Some(&mut *pending.overlapped),
-                )
-            }
-        };
-        if let Err(error) = &started {
-            if error.code() != ERROR_IO_PENDING.to_hresult() {
-                return Err(format!("start pipe I/O: {error}").into());
-            }
+                format!("wait for pipe I/O failed: {wait:?}").into()
+            });
         }
-        if started.is_err() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let milliseconds = remaining.as_millis().min(u32::MAX as u128) as u32;
-            let wait = unsafe { WaitForSingleObject(pending.event.0, milliseconds) };
-            if wait != WAIT_OBJECT_0 {
-                // CancelIoEx is nonblocking. Keep every kernel-visible allocation
-                // alive until a background reaper observes actual completion.
-                self.cancel_pending(pending);
-                return Err(if wait == WAIT_TIMEOUT {
-                    RequestError::timeout()
-                } else {
-                    format!("wait for pipe I/O failed: {wait:?}").into()
-                });
-            }
-        }
-        let mut count = 0;
-        if let Err(error) =
-            unsafe { GetOverlappedResult(self.pipe.0, &*pending.overlapped, &mut count, false) }
-        {
-            if error.code() == ERROR_IO_INCOMPLETE.to_hresult() {
-                self.cancel_pending(pending);
-            }
-            return Err(format!("complete pipe I/O: {error}").into());
-        }
-        Ok((pending.buffer, count as usize))
     }
+    let mut count = 0;
+    if let Err(error) =
+        unsafe { GetOverlappedResult(pipe.0, &*pending.overlapped, &mut count, false) }
+    {
+        if error.code() == ERROR_IO_INCOMPLETE.to_hresult() {
+            cancel_pending_on_pipe(pipe, reaper, pending);
+        }
+        return Err(format!("complete pipe I/O: {error}").into());
+    }
+    Ok((pending.buffer, count as usize))
+}
 
-    fn cancel_pending(&self, pending: PendingIo) {
-        unsafe {
-            let _ = CancelIoEx(self.pipe.0, Some(&*pending.overlapped));
-        }
-        if let Err(error) = self.reaper.send(ReaperMessage::Pending(pending)) {
-            // A failed reaper must leak rather than free pending I/O memory.
-            std::mem::forget(error.0);
-        }
+fn cancel_pending_on_pipe(
+    pipe: &Arc<OwnedHandle>,
+    reaper: &Sender<ReaperMessage>,
+    pending: PendingIo,
+) {
+    unsafe {
+        let _ = CancelIoEx(pipe.0, Some(&*pending.overlapped));
+    }
+    if let Err(error) = reaper.send(ReaperMessage::Pending(pending)) {
+        // A failed reaper must leak rather than free pending I/O memory.
+        std::mem::forget(error.0);
     }
 }
 
@@ -1048,6 +1102,188 @@ fn log_disconnect(error: &str) {
         "pipe_disconnected",
         msg = error
     );
+}
+
+/// Process-wide lazy reaper shared across all `VoicePipeClient` instances so at
+/// most one extra reaper thread exists per program, never one per connection.
+static VOICE_PIPE_REAPER: Mutex<Option<Sender<ReaperMessage>>> = Mutex::new(None);
+
+fn ensure_voice_reaper() -> Result<Sender<ReaperMessage>, ()> {
+    let mut slot = VOICE_PIPE_REAPER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(reaper) = slot.as_ref() {
+        return Ok(reaper.clone());
+    }
+    let reaper = start_reaper(std::sync::Weak::new()).map_err(|_| ())?;
+    *slot = Some(reaper.clone());
+    Ok(reaper)
+}
+
+/// Dedicated lazy pipe backend used by the voice worker thread via
+/// `ManagedVoiceTransport`, so voice polls never contend with the key pipe
+/// mutex, never block the STA, register their handle for `CancelIoEx` before
+/// `Hello`, and share a single process-wide I/O reaper thread.
+pub(crate) struct VoicePipeClient {
+    identity: Option<crate::pipe_security::Identity>,
+    reaper: Option<Sender<ReaperMessage>>,
+    sequence: u64,
+}
+
+impl VoicePipeClient {
+    pub(crate) fn new_transport() -> crate::voice_runtime::ManagedVoiceTransport<Self> {
+        crate::voice_runtime::ManagedVoiceTransport::new(Self {
+            identity: None,
+            reaper: None,
+            sequence: 0,
+        })
+    }
+
+    fn reaper(&mut self) -> Result<Sender<ReaperMessage>, ()> {
+        if let Some(reaper) = &self.reaper {
+            return Ok(reaper.clone());
+        }
+        let reaper = ensure_voice_reaper()?;
+        self.reaper = Some(reaper.clone());
+        Ok(reaper)
+    }
+}
+
+impl crate::voice_runtime::VoicePipeBackend for VoicePipeClient {
+    type Pipe = Arc<OwnedHandle>;
+
+    fn open_pipe(&mut self) -> Result<Self::Pipe, crate::voice_state::VoiceRpcResult> {
+        let _ = self
+            .reaper()
+            .map_err(|()| crate::voice_state::VoiceRpcResult::TransientError)?;
+        let identity = crate::pipe_security::current_identity()
+            .map_err(|_| crate::voice_state::VoiceRpcResult::TransientError)?;
+        let name = wide(&crate::engine_config::pipe_name(
+            &identity.sid,
+            identity.session_id,
+        ));
+        let pipe = unsafe {
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                HANDLE::default(),
+            )
+        }
+        .map_err(|_| crate::voice_state::VoiceRpcResult::TransientError)?;
+        self.identity = Some(identity);
+        self.sequence = 0;
+        Ok(Arc::new(OwnedHandle(pipe)))
+    }
+
+    fn verify_server(&mut self, pipe: &Self::Pipe) -> Result<(), crate::voice_state::VoiceRpcResult> {
+        let Some(identity) = self.identity.as_ref() else {
+            return Err(crate::voice_state::VoiceRpcResult::TransientError);
+        };
+        verify_server_image(pipe.0, identity)
+            .inspect_err(|error| {
+                keytao_core::rt_log!(
+                    keytao_core::runtime_log::Level::Info,
+                    "ipc",
+                    "server_identity_rejected",
+                    msg = &error.message
+                );
+            })
+            .map_err(|_| crate::voice_state::VoiceRpcResult::TransientError)
+    }
+
+    fn send_hello(
+        &mut self,
+        pipe: &Self::Pipe,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), crate::voice_state::VoiceRpcResult> {
+        let Some(identity) = self.identity.as_ref() else {
+            return Err(crate::voice_state::VoiceRpcResult::TransientError);
+        };
+        let is_appcontainer = identity.is_appcontainer;
+        let reaper = self
+            .reaper()
+            .map_err(|()| crate::voice_state::VoiceRpcResult::TransientError)?;
+        match send_pipe_request(
+            pipe,
+            &reaper,
+            &mut self.sequence,
+            Request::Hello {
+                protocol: PROTOCOL_VERSION,
+                client_build: env!("CARGO_PKG_VERSION").into(),
+                role: ClientRole::Ime,
+                is_appcontainer,
+            },
+            deadline,
+            Some(stop),
+        ) {
+            Ok(Response::HelloOk {
+                protocol: accepted, ..
+            }) if accepted == PROTOCOL_VERSION => Ok(()),
+            Ok(Response::HelloErr(_)) => Err(crate::voice_state::VoiceRpcResult::Unsupported),
+            _ => Err(crate::voice_state::VoiceRpcResult::TransientError),
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        pipe: &Self::Pipe,
+        request: Request,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<crate::voice_state::VoiceRpcResult, crate::voice_runtime::PipeRequestError> {
+        let reaper = self
+            .reaper()
+            .map_err(|()| crate::voice_runtime::PipeRequestError::ClosePipe)?;
+        match send_pipe_request(
+            pipe,
+            &reaper,
+            &mut self.sequence,
+            request,
+            deadline,
+            Some(stop),
+        ) {
+            Ok(Response::Voice(view)) => Ok(crate::voice_state::VoiceRpcResult::View(view)),
+            Ok(Response::Err(EngineError::Unsupported)) => {
+                Err(crate::voice_runtime::PipeRequestError::Unsupported)
+            }
+            Ok(Response::Err(EngineError::Busy | EngineError::NotReady)) => {
+                Err(crate::voice_runtime::PipeRequestError::Retryable)
+            }
+            Err(err) if !err.written && err.timed_out => {
+                // Nothing was written to the pipe; stream framing is still intact.
+                Err(crate::voice_runtime::PipeRequestError::Retryable)
+            }
+            Ok(_) | Err(_) => Err(crate::voice_runtime::PipeRequestError::ClosePipe),
+        }
+    }
+
+    fn send_cancel_best_effort(&mut self, pipe: &Self::Pipe, stop: &AtomicBool) {
+        if let Ok(reaper) = self.reaper() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let _ = send_pipe_request(
+                pipe,
+                &reaper,
+                &mut self.sequence,
+                Request::VoiceCancel,
+                deadline,
+                Some(stop),
+            );
+        }
+    }
+
+    fn cancel_io(pipe: &Self::Pipe) {
+        unsafe {
+            let _ = CancelIoEx(pipe.0, None);
+        }
+    }
+
+    fn close_pipe(&mut self, _pipe: Self::Pipe) {
+        self.identity = None;
+        self.sequence = 0;
+    }
 }
 
 #[cfg(test)]

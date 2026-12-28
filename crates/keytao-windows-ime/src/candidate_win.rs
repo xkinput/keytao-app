@@ -131,7 +131,7 @@ fn class_name_wide() -> Vec<u16> {
     CLASS_NAME.encode_utf16().collect()
 }
 
-fn module_handle() -> HMODULE {
+pub(crate) fn module_handle() -> HMODULE {
     DLL_INSTANCE
         .get()
         .map(|raw| HMODULE(*raw as _))
@@ -201,7 +201,7 @@ fn legacy_system_dpi() -> u32 {
     }
 }
 
-fn dpi_scale(owner_hwnd: HWND, point: POINT) -> f32 {
+pub(crate) fn dpi_scale(owner_hwnd: HWND, point: POINT) -> f32 {
     let apis = dynamic_dpi_apis();
     let dpi = unsafe {
         let window_dpi = if !owner_hwnd.0.is_null() {
@@ -245,7 +245,7 @@ fn render_scale_for_dpi(dpi: u32) -> f32 {
     }
 }
 
-fn monitor_work_area(point: POINT) -> windows::Win32::Foundation::RECT {
+pub(crate) fn monitor_work_area(point: POINT) -> windows::Win32::Foundation::RECT {
     unsafe {
         let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -419,7 +419,7 @@ fn click_target<'a>(hwnd: HWND) -> Option<&'a ClickTarget> {
     Some(unsafe { &*(raw as *const ClickTarget) })
 }
 
-unsafe fn clear_host_backdrop(hwnd: HWND) {
+pub(crate) unsafe fn clear_host_backdrop(hwnd: HWND) {
     let backdrop = DWMSBT_NONE;
     let _ = DwmSetWindowAttribute(
         hwnd,
