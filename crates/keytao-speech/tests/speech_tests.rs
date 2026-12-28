@@ -775,3 +775,173 @@ fn model_amendment3_damaged_real_model_variants() {
     write_with_injected_u32_kv(&bad_align, "general.alignment", 3);
     assert_rejected("general.alignment = 3", &bad_align);
 }
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut f = frac;
+            let mut e = 127i32 - 14;
+            while (f & 0x400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            f32::from_bits(sign | ((e as u32) << 23) | (f << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xff << 23) | (frac << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 127 - 15) << 23) | (frac << 13))
+    }
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let frac = bits & 0x7f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (frac | 0x80_0000) >> (1 - exp);
+        sign | (((m + 0x1000) >> 13) as u16)
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | (((frac + 0x1000) >> 13) as u16)
+    }
+}
+
+fn dequant_q8_0(src: &[u8], n_elems: usize) -> Vec<f32> {
+    let n_blocks = n_elems / 32;
+    let mut out = Vec::with_capacity(n_elems);
+    for b in 0..n_blocks {
+        let blk = &src[b * 34..(b + 1) * 34];
+        let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for &q in &blk[2..34] {
+            out.push((q as i8) as f32 * scale);
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_matrix_weight_types_q8_f16_f32_all_run() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let dir = tempfile::tempdir().unwrap();
+    let copy_path = dir.path().join("mixed_matrix_types.gguf");
+    fs::copy(&model, &copy_path).unwrap();
+
+    // Parse header offsets in copy_path to rewrite:
+    // - encoder.encoders0.0.self_attn.linear_q_k_v.weight [560, 1536]: F32 -> F16 (in-place)
+    // - encoder.encoders0.0.self_attn.linear_out.weight   [512, 512]:  Q8_0 -> F16 (appended)
+    // - encoder.encoders.0.self_attn.linear_out.weight    [512, 512]:  Q8_0 -> F32 (appended)
+    // Remaining matrix weights stay Q8_0 (and real file already tests encoders0.0 qkv as F32).
+    let header_len: usize = 422_250;
+    let data_offset: u64 = 422_272;
+    let mut header = vec![0u8; header_len];
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&copy_path)
+        .unwrap();
+    f.read_exact(&mut header).unwrap();
+    let mut end_rel = f.metadata().unwrap().len() - data_offset;
+    let align_up_32 = |v: u64| (v + 31) & !31;
+
+    let find_meta_pos = |name: &[u8]| -> (usize, u32, u64) {
+        let pos = header
+            .windows(name.len())
+            .position(|w| w == name)
+            .expect("tensor name in header");
+        // After name bytes: ndims(4) + 2*u64(16) + type(4) + rel_offset(8)
+        let type_pos = pos + name.len() + 4 + 16;
+        let gtype = u32::from_le_bytes(header[type_pos..type_pos + 4].try_into().unwrap());
+        let rel = u64::from_le_bytes(header[type_pos + 4..type_pos + 12].try_into().unwrap());
+        (type_pos, gtype, rel)
+    };
+
+    // 1. encoders0.0 qkv: F32 -> F16 (in-place, smaller than F32)
+    {
+        let (type_pos, gtype, rel) =
+            find_meta_pos(b"encoder.encoders0.0.self_attn.linear_q_k_v.weight");
+        assert_eq!(gtype, 0);
+        let n_elems = 560 * 1536;
+        let mut raw = vec![0u8; n_elems * 4];
+        f.seek(SeekFrom::Start(data_offset + rel)).unwrap();
+        f.read_exact(&mut raw).unwrap();
+        let mut f16_bytes = Vec::with_capacity(n_elems * 2);
+        for chunk in raw.chunks_exact(4) {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            f16_bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        }
+        f.seek(SeekFrom::Start(data_offset + rel)).unwrap();
+        f.write_all(&f16_bytes).unwrap();
+        f.seek(SeekFrom::Start(type_pos as u64)).unwrap();
+        f.write_all(&1u32.to_le_bytes()).unwrap(); // GGML_TYPE_F16
+    }
+
+    // 2. encoders0.0 linear_out: Q8_0 -> F16 (appended at aligned EOF)
+    {
+        let (type_pos, gtype, rel) =
+            find_meta_pos(b"encoder.encoders0.0.self_attn.linear_out.weight");
+        assert_eq!(gtype, 8);
+        let n_elems = 512 * 512;
+        let mut raw = vec![0u8; (n_elems / 32) * 34];
+        f.seek(SeekFrom::Start(data_offset + rel)).unwrap();
+        f.read_exact(&mut raw).unwrap();
+        let f32_vals = dequant_q8_0(&raw, n_elems);
+        let mut f16_bytes = Vec::with_capacity(n_elems * 2);
+        for v in f32_vals {
+            f16_bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        }
+        end_rel = align_up_32(end_rel);
+        f.seek(SeekFrom::Start(data_offset + end_rel)).unwrap();
+        f.write_all(&f16_bytes).unwrap();
+        f.seek(SeekFrom::Start(type_pos as u64)).unwrap();
+        f.write_all(&1u32.to_le_bytes()).unwrap(); // GGML_TYPE_F16
+        f.write_all(&end_rel.to_le_bytes()).unwrap();
+        end_rel += f16_bytes.len() as u64;
+    }
+
+    // 3. encoders.0 linear_out: Q8_0 -> F32 (appended at aligned EOF)
+    {
+        let (type_pos, gtype, rel) =
+            find_meta_pos(b"encoder.encoders.0.self_attn.linear_out.weight");
+        assert_eq!(gtype, 8);
+        let n_elems = 512 * 512;
+        let mut raw = vec![0u8; (n_elems / 32) * 34];
+        f.seek(SeekFrom::Start(data_offset + rel)).unwrap();
+        f.read_exact(&mut raw).unwrap();
+        let f32_vals = dequant_q8_0(&raw, n_elems);
+        let mut f32_bytes = Vec::with_capacity(n_elems * 4);
+        for v in f32_vals {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        end_rel = align_up_32(end_rel);
+        f.seek(SeekFrom::Start(data_offset + end_rel)).unwrap();
+        f.write_all(&f32_bytes).unwrap();
+        f.seek(SeekFrom::Start(type_pos as u64)).unwrap();
+        f.write_all(&0u32.to_le_bytes()).unwrap(); // GGML_TYPE_F32
+        f.write_all(&end_rel.to_le_bytes()).unwrap();
+    }
+    drop(f);
+
+    let info = check_model(&copy_path).expect("mixed Q8_0/F16/F32 matrix model must pass check_model");
+    assert_eq!(info.structure_id, STRUCTURE_ID);
+    let mut rec = Recognizer::open(&copy_path).expect("mixed matrix model must open");
+    let cancel = AtomicBool::new(false);
+    let text = rec.transcribe(&zh, &cancel).expect("mixed matrix model must transcribe");
+    assert_eq!(text, "开饭时间早上9点至下午5点。");
+}
