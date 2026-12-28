@@ -362,7 +362,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun isVoiceInputOffered(key: KeySpec): Boolean {
-        return isSpaceKey(key) && KeytaoVoiceInput.isOffered(
+        return !usesCategorizedSymbolKeyboard() && isSpaceKey(key) && KeytaoVoiceInput.isOffered(
             recognitionAvailable = voiceRecognitionAvailable,
             privacyAllowed = voicePrivacyAllowed,
             hasComposition = hasActiveComposition(),
@@ -7380,6 +7380,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             enterLabelOverride?.let { return it }
         }
         if (key.action.type == KeyCommandTypes.SPACE) {
+            if (usesCategorizedSymbolKeyboard()) return key.label
+            if (emojiSearchQuery != null && unifiedSearchEnglishMode) return "English"
             return state.schemaName.ifBlank { key.label }
         }
         if (key.action.type == KeyCommandTypes.MODE) {
@@ -7393,7 +7395,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val label = labelForMode(key)
         if (key.action.type == KeyCommandTypes.KEYBOARD_MODE &&
             key.action.value == "letters" &&
-            label.equals("abc", ignoreCase = true)
+            label.equals("abc", ignoreCase = true) &&
+            !usesCategorizedSymbolKeyboard()
         ) {
             return "键盘"
         }
@@ -7748,7 +7751,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                                 label = "↵",
                                 value = "",
                                 weight = item.weight,
-                                style = "accent",
                                 action = KeyCommand(KeyCommandTypes.ENTER),
                                 alternates = listOf(
                                     KeyAlternate(label = "↵", action = KeyCommand(KeyCommandTypes.ENTER)),
