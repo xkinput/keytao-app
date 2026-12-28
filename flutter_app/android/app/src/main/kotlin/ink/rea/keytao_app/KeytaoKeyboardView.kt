@@ -654,7 +654,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var visibleRecentSymbols: List<String> = recentSymbols
     private var emojiHistoryLearningAllowed = true
     private var cachedSymbolSearchSignature: String? = null
-    private var cachedSymbolSearchEntries: List<KeytaoSearchIndexEntry> = emptyList()
+    private var cachedSymbolSearchIndex: KeytaoPreparedSearchIndex = KeytaoPreparedSearchIndex.EMPTY
     private var emojiSearchQuery: String? = null
     private var unifiedSearchEnglishMode: Boolean = false
     private var searchEmojiResults: List<String> = emptyList()
@@ -745,7 +745,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         config = next
         if (symbolsChanged) {
             cachedSymbolSearchSignature = null
-            cachedSymbolSearchEntries = emptyList()
+            cachedSymbolSearchIndex = KeytaoPreparedSearchIndex.EMPTY
             ensureKeywordAssetsLoadedAsync()
         }
         customKeySoundPlayer.updateConfig(next)
@@ -1463,14 +1463,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val effective = effectiveSearchQuery()
         val emojiRecents = KeytaoRecentEntriesPolicy.visible(recentEmojis, emojiHistoryLearningAllowed, maxRecentEmojiCount)
         val symbolRecents = KeytaoRecentEntriesPolicy.visible(recentSymbols, emojiHistoryLearningAllowed, maxRecentEmojiCount)
-        searchEmojiResults = KeytaoUnifiedSearch.rank(
-            entries = cachedEmojiSearchEntries.orEmpty(),
+        searchEmojiResults = KeytaoUnifiedSearch.rankPrepared(
+            index = cachedEmojiSearchIndex ?: KeytaoPreparedSearchIndex.EMPTY,
             query = effective,
             recents = emojiRecents,
             limit = KeytaoUnifiedSearch.DEFAULT_RESULT_LIMIT,
         )
-        searchSymbolResults = KeytaoUnifiedSearch.rank(
-            entries = currentSymbolSearchEntries(),
+        searchSymbolResults = KeytaoUnifiedSearch.rankPrepared(
+            index = currentSymbolSearchIndex(),
             query = effective,
             recents = symbolRecents,
             limit = KeytaoUnifiedSearch.DEFAULT_RESULT_LIMIT,
@@ -1495,57 +1495,35 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun ensureKeywordAssetsLoadedAsync() {
         val appContext = context.applicationContext
         val configSnapshot = config
-        if (cachedEmojiSearchEntries != null && cachedSymbolKeywordMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
+        if (cachedEmojiSearchIndex != null && cachedSymbolKeywordMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
             return
         }
         keywordExecutor.execute {
-            if (cachedEmojiSearchEntries == null) {
+            if (cachedEmojiSearchIndex == null) {
                 val emojiMap = runCatching {
-                    appContext.assets.open("emoji-keywords-zh.json").bufferedReader().use { JSONObject(it.readText()) }
-                        .let { json ->
-                            LinkedHashMap<String, List<String>>().apply {
-                                val keys = json.keys()
-                                while (keys.hasNext()) {
-                                    val emoji = keys.next()
-                                    val keywords = json.optJSONArray(emoji) ?: continue
-                                    val list = ArrayList<String>(keywords.length())
-                                    for (i in 0 until keywords.length()) {
-                                        val word = keywords.optString(i)
-                                        if (word.isNotBlank()) list.add(word)
-                                    }
-                                    put(emoji, list)
-                                }
-                            }
-                        }
-                }.getOrDefault(emptyMap())
+                    appContext.assets.open("emoji-keywords-zh.json").bufferedReader().use {
+                        KeytaoUnifiedSearch.parseKeywordJson(it.readText())
+                    }
+                }.getOrDefault(LinkedHashMap())
                 cachedEmojiKeywordIndex = emojiMap
-                cachedEmojiSearchEntries = emojiMap.entries.map { (k, v) -> KeytaoSearchIndexEntry(k, v) }
+                cachedEmojiSearchIndex = KeytaoPreparedSearchIndex.build(
+                    emojiMap.entries.map { (k, v) -> KeytaoSearchIndexEntry(k, v) },
+                )
             }
             if (cachedSymbolKeywordMap == null) {
                 val symbolMap = runCatching {
-                    appContext.assets.open("symbol-keywords.json").bufferedReader().use { JSONObject(it.readText()) }
-                        .let { json ->
-                            LinkedHashMap<String, List<String>>().apply {
-                                val keys = json.keys()
-                                while (keys.hasNext()) {
-                                    val sym = keys.next()
-                                    val keywords = json.optJSONArray(sym) ?: continue
-                                    val list = ArrayList<String>(keywords.length())
-                                    for (i in 0 until keywords.length()) {
-                                        val word = keywords.optString(i)
-                                        if (word.isNotBlank()) list.add(word)
-                                    }
-                                    put(sym, list)
-                                }
-                            }
-                        }
-                }.getOrDefault(emptyMap())
+                    appContext.assets.open("symbol-keywords.json").bufferedReader().use {
+                        KeytaoUnifiedSearch.parseKeywordJson(it.readText())
+                    }
+                }.getOrDefault(LinkedHashMap())
                 cachedSymbolKeywordMap = symbolMap
             }
-            val builtSymbols = buildSymbolSearchEntriesForConfig(configSnapshot, cachedSymbolKeywordMap.orEmpty())
+            val builtSymbolIndex = KeytaoPreparedSearchIndex.build(
+                buildSymbolSearchEntriesForConfig(configSnapshot, cachedSymbolKeywordMap.orEmpty()),
+            )
             post {
                 cachedSymbolSearchSignature = configSnapshot.keyboardId
-                cachedSymbolSearchEntries = builtSymbols
+                cachedSymbolSearchIndex = builtSymbolIndex
                 if (emojiSearchQuery != null) {
                     refreshUnifiedSearchResults()
                     invalidateKeyboardLayoutCache()
@@ -1555,14 +1533,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun currentSymbolSearchEntries(): List<KeytaoSearchIndexEntry> {
-        if (cachedSymbolSearchSignature == config.keyboardId && cachedSymbolSearchEntries.isNotEmpty()) {
-            return cachedSymbolSearchEntries
+    private fun currentSymbolSearchIndex(): KeytaoPreparedSearchIndex {
+        if (cachedSymbolSearchSignature == config.keyboardId && cachedSymbolSearchIndex.entries.isNotEmpty()) {
+            return cachedSymbolSearchIndex
         }
-        val keywordMap = cachedSymbolKeywordMap ?: return cachedSymbolSearchEntries
-        return buildSymbolSearchEntriesForConfig(config, keywordMap).also {
+        val keywordMap = cachedSymbolKeywordMap ?: return cachedSymbolSearchIndex
+        return KeytaoPreparedSearchIndex.build(buildSymbolSearchEntriesForConfig(config, keywordMap)).also {
             cachedSymbolSearchSignature = config.keyboardId
-            cachedSymbolSearchEntries = it
+            cachedSymbolSearchIndex = it
         }
     }
 
@@ -10632,7 +10610,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private val backgroundImageExecutor = Executors.newSingleThreadExecutor()
         private const val FEEDBACK_SYSTEM_CACHE_TTL_MS = 3_000L
         @Volatile private var cachedEmojiKeywordIndex: Map<String, List<String>>? = null
-        @Volatile private var cachedEmojiSearchEntries: List<KeytaoSearchIndexEntry>? = null
+        @Volatile private var cachedEmojiSearchIndex: KeytaoPreparedSearchIndex? = null
         @Volatile private var cachedSymbolKeywordMap: Map<String, List<String>>? = null
         private val keywordExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "keytao-keywords").apply { isDaemon = true }

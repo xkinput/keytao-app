@@ -5,30 +5,40 @@ import org.junit.Test
 
 class KeytaoEmojiSearchTest {
     @Test
-    fun `exact keywords outrank prefix then contains even when less recent`() {
+    fun `exact name outranks name contains then other word prefix then contains even when less recent`() {
         val entries = listOf(
-            KeytaoSearchIndexEntry("🙂", listOf("开心微笑")),
-            KeytaoSearchIndexEntry("😄", listOf("微笑的脸")),
+            KeytaoSearchIndexEntry("🙂", listOf("表情", "开心微笑")),
+            KeytaoSearchIndexEntry("😄", listOf("表情", "微笑的脸")),
+            KeytaoSearchIndexEntry("😀", listOf("微笑的脸")),
             KeytaoSearchIndexEntry("😊", listOf("微笑")),
         )
 
         assertEquals(
-            listOf("😊", "😄", "🙂"),
+            listOf("😊", "😀", "😄", "🙂"),
             KeytaoUnifiedSearch.rank(entries, "微笑", listOf("🙂", "😄")),
         )
     }
 
     @Test
-    fun `single character queries match exact or prefix only and never substring`() {
-        val entries = listOf(
+    fun `single chinese character allows contains while single latin letter requires prefix`() {
+        val zhEntries = listOf(
             KeytaoSearchIndexEntry("🙂", listOf("大笑")),
             KeytaoSearchIndexEntry("😄", listOf("笑脸")),
             KeytaoSearchIndexEntry("😂", listOf("笑")),
         )
-
         assertEquals(
-            listOf("😂", "😄"),
-            KeytaoUnifiedSearch.rank(entries, "笑", emptyList()),
+            listOf("😂", "😄", "🙂"),
+            KeytaoUnifiedSearch.rank(zhEntries, "笑", emptyList()),
+        )
+
+        val enEntries = listOf(
+            KeytaoSearchIndexEntry("🐶", listOf("dog", "oh")),
+            KeytaoSearchIndexEntry("🏠", listOf("house")),
+            KeytaoSearchIndexEntry("😀", listOf("happy")),
+        )
+        assertEquals(
+            listOf("🏠", "😀"),
+            KeytaoUnifiedSearch.rank(enEntries, "h", emptyList()),
         )
     }
 

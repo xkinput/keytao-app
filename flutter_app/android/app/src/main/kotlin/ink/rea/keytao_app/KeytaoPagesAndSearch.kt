@@ -73,7 +73,56 @@ internal data class KeytaoSearchStripAndRowsLayout(
 internal data class KeytaoSearchIndexEntry(
     val text: String,
     val keywords: List<String>,
+    val tabLabels: List<String> = emptyList(),
 )
+
+internal class KeytaoPreparedSearchEntry(
+    val text: String,
+    val lowerText: String,
+    val words: List<String>,
+    val tabWords: List<String>,
+    val names: List<String>,
+    val dataOrder: Int,
+)
+
+internal class KeytaoPreparedSearchIndex(
+    val entries: List<KeytaoPreparedSearchEntry>,
+) {
+    companion object {
+        val EMPTY = KeytaoPreparedSearchIndex(emptyList())
+
+        fun build(rawEntries: List<KeytaoSearchIndexEntry>): KeytaoPreparedSearchIndex {
+            val seen = HashSet<String>(rawEntries.size)
+            val prepared = ArrayList<KeytaoPreparedSearchEntry>(rawEntries.size)
+            var order = 0
+            for (entry in rawEntries) {
+                if (entry.text.isBlank() || !seen.add(entry.text)) continue
+                val words = ArrayList<String>(entry.keywords.size)
+                for (kw in entry.keywords) {
+                    val lowered = kw.trim().lowercase(Locale.ROOT)
+                    if (lowered.isNotEmpty()) words.add(lowered)
+                }
+                val tabWords = ArrayList<String>(entry.tabLabels.size)
+                for (tl in entry.tabLabels) {
+                    val lowered = tl.trim().lowercase(Locale.ROOT)
+                    if (lowered.isNotEmpty()) tabWords.add(lowered)
+                }
+                val names = KeytaoUnifiedSearch.extractNames(words)
+                prepared.add(
+                    KeytaoPreparedSearchEntry(
+                        text = entry.text,
+                        lowerText = entry.text.lowercase(Locale.ROOT),
+                        words = words,
+                        tabWords = tabWords,
+                        names = names,
+                        dataOrder = order++,
+                    ),
+                )
+            }
+            return KeytaoPreparedSearchIndex(prepared)
+        }
+    }
+}
 
 internal data class KeytaoSearchOrigin(
     val navigation: KeyboardNavigationState,
@@ -546,118 +595,224 @@ internal object KeytaoUnifiedSearch {
     const val DEFAULT_RESULT_LIMIT = 40
     private val whitespaceSplitter = Regex("\\s+")
 
+    internal fun hasHan(word: String): Boolean {
+        var i = 0
+        while (i < word.length) {
+            val cp = Character.codePointAt(word, i)
+            if (cp > 0x2E7F) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
+    private fun hasTwoConsecutiveLatinLetters(word: String): Boolean {
+        var prevLatin = false
+        for (i in word.indices) {
+            val c = word[i]
+            val isLatin = c in 'a'..'z'
+            if (isLatin && prevLatin) return true
+            prevLatin = isLatin
+        }
+        return false
+    }
+
+    internal fun extractNames(lowercasedWords: List<String>): List<String> {
+        var firstHan: String? = null
+        var firstLatin: String? = null
+        for (w in lowercasedWords) {
+            if (firstHan == null && hasHan(w)) {
+                firstHan = w
+            } else if (firstLatin == null && !hasHan(w) && hasTwoConsecutiveLatinLetters(w)) {
+                firstLatin = w
+            }
+            if (firstHan != null && firstLatin != null) break
+        }
+        return when {
+            firstHan != null && firstLatin != null -> listOf(firstHan, firstLatin)
+            firstHan != null -> listOf(firstHan)
+            firstLatin != null -> listOf(firstLatin)
+            else -> emptyList()
+        }
+    }
+
     fun rank(
         entries: List<KeytaoSearchIndexEntry>,
         query: String,
         recents: List<String>,
         limit: Int = DEFAULT_RESULT_LIMIT,
     ): List<String> {
+        return rankPrepared(KeytaoPreparedSearchIndex.build(entries), query, recents, limit)
+    }
+
+    fun rankPrepared(
+        index: KeytaoPreparedSearchIndex,
+        query: String,
+        recents: List<String>,
+        limit: Int = DEFAULT_RESULT_LIMIT,
+    ): List<String> {
         val count = limit.coerceAtLeast(0)
         if (count == 0) return emptyList()
-        val terms = query.trim().lowercase(Locale.ROOT)
-            .split(whitespaceSplitter)
-            .filter { it.isNotEmpty() }
+        val trimmed = query.trim().lowercase(Locale.ROOT)
+        if (trimmed.isEmpty()) {
+            return recents.asSequence().filter { it.isNotBlank() }.distinct().take(count).toList()
+        }
+        val terms = trimmed.split(whitespaceSplitter).filter { it.isNotEmpty() }
         if (terms.isEmpty()) {
             return recents.asSequence().filter { it.isNotBlank() }.distinct().take(count).toList()
         }
-        val recentOrder = recents.asSequence()
-            .filter { it.isNotBlank() }
-            .distinct()
-            .withIndex()
-            .associate { it.value to it.index }
+        val termAllowsInside = BooleanArray(terms.size) { idx ->
+            val t = terms[idx]
+            hasHan(t) || t.codePointCount(0, t.length) > 1
+        }
+        val recentOrder = if (recents.isEmpty()) {
+            emptyMap()
+        } else {
+            val map = HashMap<String, Int>(recents.size * 2)
+            var idx = 0
+            for (r in recents) {
+                if (r.isNotBlank() && r !in map) {
+                    map[r] = idx++
+                }
+            }
+            map
+        }
 
         data class RankedMatch(
             val text: String,
-            val worstTier: Int,
-            val sumTier: Int,
+            val rank: Int,
             val recentRank: Int,
+            val wordLength: Int,
+            val startsFlag: Int,
             val dataOrder: Int,
         )
 
         val matches = ArrayList<RankedMatch>()
-        val seen = HashSet<String>()
-        for ((order, entry) in entries.withIndex()) {
-            if (entry.text.isBlank() || !seen.add(entry.text)) continue
-            val words = ArrayList<String>(entry.keywords.size + 1)
-            words.add(entry.text.lowercase(Locale.ROOT))
-            for (keyword in entry.keywords) {
-                val trimmed = keyword.trim().lowercase(Locale.ROOT)
-                if (trimmed.isNotEmpty()) words.add(trimmed)
-            }
-            var worstTier = 0
-            var sumTier = 0
+        for (entry in index.entries) {
+            var worstRank = -1
+            var worstLen = 0
+            var worstStarts = 0
             var allMatched = true
-            for (term in terms) {
-                val termTier = bestTermTier(words, term)
-                if (termTier == null) {
+            for (tIdx in terms.indices) {
+                val term = terms[tIdx]
+                val inside = termAllowsInside[tIdx]
+                val packed = bestTermScore(entry, term, inside)
+                if (packed == Long.MAX_VALUE) {
                     allMatched = false
                     break
                 }
-                if (termTier > worstTier) worstTier = termTier
-                sumTier += termTier
+                val r = (packed ushr 32).toInt()
+                val wl = ((packed ushr 1) and 0x7FFF_FFFFL).toInt()
+                val sf = (packed and 1L).toInt()
+                if (worstRank < 0 || r > worstRank ||
+                    (r == worstRank && (wl > worstLen || (wl == worstLen && sf > worstStarts)))
+                ) {
+                    worstRank = r
+                    worstLen = wl
+                    worstStarts = sf
+                }
             }
-            if (allMatched) {
+            if (allMatched && worstRank >= 0) {
                 matches.add(
                     RankedMatch(
                         text = entry.text,
-                        worstTier = worstTier,
-                        sumTier = sumTier,
+                        rank = worstRank,
                         recentRank = recentOrder[entry.text] ?: Int.MAX_VALUE,
-                        dataOrder = order,
+                        wordLength = worstLen,
+                        startsFlag = worstStarts,
+                        dataOrder = entry.dataOrder,
                     ),
                 )
             }
         }
         matches.sortWith(
-            compareBy<RankedMatch> { it.worstTier }
-                .thenBy { it.sumTier }
+            compareBy<RankedMatch> { it.rank }
                 .thenBy { it.recentRank }
+                .thenBy { it.wordLength }
+                .thenBy { it.startsFlag }
                 .thenBy { it.dataOrder },
         )
-        return matches.take(count).map { it.text }
+        val out = ArrayList<String>(min(count, matches.size))
+        for (i in 0 until min(count, matches.size)) {
+            out.add(matches[i].text)
+        }
+        return out
     }
 
-    private fun bestTermTier(normalizedWords: List<String>, term: String): Int? {
-        val allowsContains = term.codePointCount(0, term.length) >= 2
-        var best = Int.MAX_VALUE
-        for (word in normalizedWords) {
-            val tier = when {
-                word == term -> 0
-                word.startsWith(term) -> 1
-                allowsContains && term in word -> 2
-                else -> Int.MAX_VALUE
-            }
-            if (tier < best) {
-                best = tier
-                if (best == 0) return 0
-            }
+    /**
+     * Packs (rank: Int, wordCodePointLen: Int, startsFlag: 0|1) into a Long for
+     * allocation-free comparison in the hot loop. Returns [Long.MAX_VALUE] on miss.
+     */
+    private fun bestTermScore(entry: KeytaoPreparedSearchEntry, term: String, inside: Boolean): Long {
+        var best = Long.MAX_VALUE
+        val names = entry.names
+        if (entry.lowerText == term) {
+            val len = entry.lowerText.codePointCount(0, entry.lowerText.length)
+            best = packScore(0, len, 0)
         }
-        return if (best < Int.MAX_VALUE) best else null
+        for (i in entry.words.indices) {
+            val w = entry.words[i]
+            val starts = w.startsWith(term)
+            val has = starts || (inside && term in w)
+            if (!has) continue
+            val inOwn = w in names
+            val r = when {
+                w == term -> when {
+                    inOwn -> 0
+                    inside && names.any { term in it } -> 1
+                    else -> 2
+                }
+                inOwn -> 3
+                starts -> 4
+                else -> 5
+            }
+            val len = w.codePointCount(0, w.length)
+            val candidate = packScore(r, len, if (starts) 0 else 1)
+            if (candidate < best) best = candidate
+        }
+        for (i in entry.tabWords.indices) {
+            val tw = entry.tabWords[i]
+            val starts = tw.startsWith(term)
+            val has = starts || (inside && term in tw)
+            if (!has) continue
+            val len = tw.codePointCount(0, tw.length)
+            val candidate = packScore(5, len, if (starts) 0 else 1)
+            if (candidate < best) best = candidate
+        }
+        return best
+    }
+
+    private fun packScore(rank: Int, wordLen: Int, startsFlag: Int): Long {
+        return (rank.toLong() shl 32) or ((wordLen.toLong() and 0x7FFF_FFFFL) shl 1) or (startsFlag.toLong() and 1L)
     }
 
     fun buildSymbolSearchEntries(
         tabs: List<Pair<String, List<String>>>,
         keywordMap: Map<String, List<String>>,
     ): List<KeytaoSearchIndexEntry> {
-        val ordered = LinkedHashMap<String, LinkedHashSet<String>>()
+        val ordered = LinkedHashMap<String, Pair<LinkedHashSet<String>, LinkedHashSet<String>>>()
         for ((tabLabel, symbols) in tabs) {
             val cleanTabLabel = tabLabel.trim()
             for (rawSymbol in symbols) {
                 val symbol = rawSymbol.trim()
                 if (symbol.isEmpty()) continue
-                val keywords = ordered.getOrPut(symbol) {
-                    LinkedHashSet<String>().apply {
+                val pair = ordered.getOrPut(symbol) {
+                    val keywords = LinkedHashSet<String>().apply {
                         keywordMap[symbol]?.forEach { kw ->
                             val trimmed = kw.trim()
                             if (trimmed.isNotEmpty()) add(trimmed)
                         }
                     }
+                    keywords to LinkedHashSet()
                 }
-                if (cleanTabLabel.isNotEmpty()) keywords.add(cleanTabLabel)
+                if (cleanTabLabel.isNotEmpty()) pair.second.add(cleanTabLabel)
             }
         }
-        return ordered.entries.map { (symbol, words) ->
-            KeytaoSearchIndexEntry(text = symbol, keywords = words.toList())
+        return ordered.entries.map { (symbol, pair) ->
+            KeytaoSearchIndexEntry(
+                text = symbol,
+                keywords = pair.first.toList(),
+                tabLabels = pair.second.toList(),
+            )
         }
     }
 
@@ -667,5 +822,80 @@ internal object KeytaoUnifiedSearch {
     ): String {
         val first = keywordMap[text]?.firstOrNull { it.isNotBlank() }?.trim()
         return first ?: text
+    }
+
+    /**
+     * Parses a flat JSON object mapping String -> Array<String> while preserving
+     * exact source key order on both Android and JVM (where org.json uses HashMap).
+     */
+    fun parseKeywordJson(raw: String): LinkedHashMap<String, List<String>> {
+        val result = LinkedHashMap<String, List<String>>()
+        val n = raw.length
+        var i = 0
+
+        fun skipWs() {
+            while (i < n && raw[i] <= ' ') i++
+        }
+
+        fun readString(): String? {
+            skipWs()
+            if (i >= n || raw[i] != '"') return null
+            i++
+            val sb = StringBuilder()
+            while (i < n) {
+                val c = raw[i++]
+                if (c == '"') return sb.toString()
+                if (c == '\\' && i < n) {
+                    when (val esc = raw[i++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> if (i + 4 <= n) {
+                            val code = raw.substring(i, i + 4).toIntOrNull(16)
+                            if (code != null) sb.append(code.toChar())
+                            i += 4
+                        }
+                        else -> sb.append(esc)
+                    }
+                } else {
+                    sb.append(c)
+                }
+            }
+            return null
+        }
+
+        skipWs()
+        if (i >= n || raw[i] != '{') return result
+        i++
+        while (i < n) {
+            skipWs()
+            if (i < n && raw[i] == '}') break
+            val key = readString() ?: break
+            skipWs()
+            if (i >= n || raw[i] != ':') break
+            i++
+            skipWs()
+            if (i >= n || raw[i] != '[') break
+            i++
+            val words = ArrayList<String>()
+            while (i < n) {
+                skipWs()
+                if (i < n && raw[i] == ']') {
+                    i++
+                    break
+                }
+                val w = readString() ?: break
+                if (w.isNotBlank()) words.add(w)
+                skipWs()
+                if (i < n && raw[i] == ',') i++
+            }
+            result[key] = words
+            skipWs()
+            if (i < n && raw[i] == ',') i++
+        }
+        return result
     }
 }
