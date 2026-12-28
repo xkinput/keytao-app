@@ -1449,6 +1449,8 @@ void main() {
       'lib/src/ui/mobile_keyboard_preview.dart',
       'lib/src/ui/features/settings/switch_keys.dart',
       'lib/src/ui/features/ai/showcase_specs.dart',
+      // Layout data; the preview painter draws these signs as icons.
+      'lib/src/ui/features/skin/theme_thumbnail.dart',
     };
     final violations = <String>[];
     for (final entity in uiDir.listSync(recursive: true)) {
