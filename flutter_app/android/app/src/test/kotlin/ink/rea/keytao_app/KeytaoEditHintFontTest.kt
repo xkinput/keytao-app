@@ -53,6 +53,92 @@ class KeytaoEditHintFontTest {
     }
 
     @Test
+    fun amend10TypedSignsStayTextAndCustomShiftBackspaceLabelsStayText() {
+        // Key 'x' with long press cut and hint ✂ -> icon.
+        val cutKey = KeySpec(
+            label = "x",
+            value = "x",
+            hint = "✂",
+            action = KeyCommand.input("x"),
+            longPress = KeyCommand.edit("cut"),
+        )
+        assertEquals("\u2702", KeytaoEditIcons.resolveHintGlyph("✂", cutKey))
+
+        // Hint ✂ when a swipe types ✂ (even on a key with edit long press) -> TEXT.
+        val cutKeyTypingScissors = cutKey.copy(swipeUp = KeyCommand.input("✂"))
+        assertNull(KeytaoEditIcons.resolveHintGlyph("✂", cutKeyTypingScissors))
+        assertNull(KeytaoEditIcons.resolveHintGlyph("✂\ufe0f", cutKeyTypingScissors))
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("✂", cutKeyTypingScissors))
+
+        // Hint × or → typed by a swipe on a key with an edit long press -> TEXT.
+        val timesSwipeKey = KeySpec(
+            label = "a",
+            value = "a",
+            hint = "×",
+            action = KeyCommand.input("a"),
+            longPress = KeyCommand.edit("selectAll"),
+            swipeUp = KeyCommand.input("×"),
+        )
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("×", timesSwipeKey))
+
+        val arrowSwipeKey = KeySpec(
+            label = "c",
+            value = "c",
+            hint = "→",
+            action = KeyCommand.input("c"),
+            longPress = KeyCommand.edit("copy"),
+            swipeDown = KeyCommand.directInput("→"),
+        )
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("→", arrowSwipeKey))
+
+        // Hint 🌐 on a key with nextInputMethod -> icon.
+        val globeKey = KeySpec(
+            label = "123",
+            value = "",
+            hint = "🌐",
+            action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers"),
+            longPress = KeyCommand(KeyCommandTypes.NEXT_INPUT_METHOD),
+        )
+        assertEquals(KeytaoTablerIcons.WORLD, KeytaoEditIcons.resolveKeySignGlyph("🌐", globeKey))
+
+        // Custom text label on SHIFT or BACKSPACE stays text; only system signs ⇧ ⇪ ⌫ become icons.
+        val customShiftKey = KeySpec(label = "大写", value = "", action = KeyCommand(KeyCommandTypes.SHIFT))
+        val customBackspaceKey = KeySpec(label = "清空", value = "", action = KeyCommand(KeyCommandTypes.BACKSPACE))
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("大写", customShiftKey, customShiftKey.action))
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("清空", customBackspaceKey, customBackspaceKey.action))
+        assertNull(
+            KeytaoTablerIcons.resolveKeyIconGlyph(
+                label = "大写",
+                command = KeyCommand(KeyCommandTypes.SHIFT),
+                filled = false,
+                shiftLocked = false,
+                enterIcon = false,
+            ),
+        )
+        assertNull(
+            KeytaoTablerIcons.resolveKeyIconGlyph(
+                label = "清空",
+                command = KeyCommand(KeyCommandTypes.BACKSPACE),
+                filled = false,
+                shiftLocked = false,
+                enterIcon = false,
+            ),
+        )
+        assertEquals(
+            KeytaoTablerIcons.ARROW_BIG_UP,
+            KeytaoTablerIcons.resolveKeyIconGlyph("⇧", KeyCommand(KeyCommandTypes.SHIFT), filled = false, shiftLocked = false, enterIcon = false),
+        )
+        assertEquals(
+            KeytaoTablerIcons.ARROW_BIG_UP_LINES,
+            KeytaoTablerIcons.resolveKeyIconGlyph("⇪", KeyCommand(KeyCommandTypes.SHIFT), filled = false, shiftLocked = true, enterIcon = false),
+        )
+        assertEquals(
+            KeytaoTablerIcons.BACKSPACE,
+            KeytaoTablerIcons.resolveKeyIconGlyph("⌫", KeyCommand(KeyCommandTypes.BACKSPACE), filled = false, shiftLocked = false, enterIcon = false),
+        )
+    }
+
+    @Test
     fun allDrawPathsResolveEditIconsAndKeepWordsAsText() {
         val cutCmd = KeyCommand.edit("cut")
         val copyCmd = KeyCommand.edit("copy")

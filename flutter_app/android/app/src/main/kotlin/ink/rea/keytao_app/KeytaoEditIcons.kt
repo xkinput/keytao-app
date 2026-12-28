@@ -57,16 +57,73 @@ internal object KeytaoEditIcons {
         return sb.toString().trim()
     }
 
-    fun keyHasEditAction(key: KeySpec): Boolean {
-        if (key.action.type == KeyCommandTypes.EDIT) return true
-        if (key.asciiAction?.type == KeyCommandTypes.EDIT) return true
-        if (key.longPress?.type == KeyCommandTypes.EDIT) return true
-        if (key.asciiLongPress?.type == KeyCommandTypes.EDIT) return true
-        if (key.swipeUp?.type == KeyCommandTypes.EDIT) return true
-        if (key.swipeDown?.type == KeyCommandTypes.EDIT) return true
-        if (key.alternates.any { it.action.type == KeyCommandTypes.EDIT }) return true
-        if (key.asciiAlternates.any { it.action.type == KeyCommandTypes.EDIT }) return true
+    private val textTypingCommandTypes = setOf(
+        KeyCommandTypes.INPUT,
+        KeyCommandTypes.DIRECT_INPUT,
+        KeyCommandTypes.RIME_INPUT,
+    )
+
+    fun allCommandsOf(key: KeySpec): List<KeyCommand> {
+        val result = ArrayList<KeyCommand>(12)
+        result.add(key.action)
+        key.asciiAction?.let(result::add)
+        key.longPress?.let(result::add)
+        key.asciiLongPress?.let(result::add)
+        key.swipeUp?.let(result::add)
+        key.swipeDown?.let(result::add)
+        key.swipeLeft?.let(result::add)
+        key.swipeRight?.let(result::add)
+        for (alt in key.alternates) result.add(alt.action)
+        for (alt in key.asciiAlternates) result.add(alt.action)
+        return result
+    }
+
+    private fun commandTypesText(command: KeyCommand, cleanedTarget: String): Boolean {
+        if (command.type !in textTypingCommandTypes) return false
+        val value = command.value
+        if (!value.isNullOrEmpty() && stripVariationSelectors(value) == cleanedTarget) return true
+        val fallback = command.fallbackValue
+        if (!fallback.isNullOrEmpty() && stripVariationSelectors(fallback) == cleanedTarget) return true
         return false
+    }
+
+    fun keyHasEditAction(key: KeySpec): Boolean {
+        return allCommandsOf(key).any { it.type == KeyCommandTypes.EDIT }
+    }
+
+    /**
+     * Amendment 10 canonical decision function for ALL key drawing paths (main label,
+     * hints, slots, stack items, press bubble, long-press popup, press FX):
+     * - A sign from section G or H stays TEXT if ANY command of [key] (or [command])
+     *   types exactly that text (comparing without U+FE0E / U+FE0F).
+     * - Otherwise it becomes an icon only when [key] (or [command]) has a command
+     *   that types nothing.
+     * - SHIFT and BACKSPACE keep any own text label; only system signs (⇧ ⇪ ⌫)
+     *   map to icons.
+     */
+    fun resolveKeySignGlyph(
+        text: String?,
+        key: KeySpec,
+        command: KeyCommand? = null,
+        filled: Boolean = false,
+        shiftLocked: Boolean = false,
+        enterIcon: Boolean = false,
+    ): String? {
+        if (text.isNullOrBlank()) return null
+        val cleaned = stripVariationSelectors(text)
+        if (cleaned.isEmpty()) return null
+        if (command?.type == KeyCommandTypes.ENTER && enterIcon && (cleaned == "换行" || cleaned == "Return")) {
+            return KeytaoTablerIcons.CORNER_DOWN_LEFT
+        }
+        val candidateGlyph = editSignCanonicalMap[cleaned]
+            ?: KeytaoTablerIcons.signGlyph(cleaned, filled = filled, shiftLocked = shiftLocked)
+            ?: return null
+        val commands = allCommandsOf(key)
+        if (commands.any { commandTypesText(it, cleaned) }) return null
+        if (command != null && commandTypesText(command, cleaned)) return null
+        val hasNonTypingCommand = commands.any { it.type !in textTypingCommandTypes } ||
+            (command != null && command.type !in textTypingCommandTypes)
+        return if (hasNonTypingCommand) candidateGlyph else null
     }
 
     /**
@@ -85,11 +142,11 @@ internal object KeytaoEditIcons {
     }
 
     fun resolveHintGlyph(hint: String?, key: KeySpec): String? {
-        return resolveGlyph(hint, isEditContext = keyHasEditAction(key), path = KeytaoEditDrawPath.KEY_HINT)
+        return resolveKeySignGlyph(hint, key)
     }
 
     fun resolveSlotGlyph(slotText: String?, key: KeySpec): String? {
-        return resolveGlyph(slotText, isEditContext = keyHasEditAction(key), path = KeytaoEditDrawPath.KEY_SLOT)
+        return resolveKeySignGlyph(slotText, key)
     }
 
     fun resolveLabelGlyph(label: String?, command: KeyCommand): String? {

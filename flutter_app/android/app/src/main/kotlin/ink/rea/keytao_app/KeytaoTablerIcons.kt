@@ -39,6 +39,34 @@ internal object KeytaoTablerIcons {
     private val backspaceSignLabels = setOf("⌫")
     private val shiftSignLabels = setOf("⇧", "⇪")
     private val globeSignLabels = setOf("🌐")
+    private val closeSignLabels = setOf("×")
+    private val refreshSignLabels = setOf("↻")
+    private val chevronDownSignLabels = setOf("▾", "⌄")
+    private val chevronUpSignLabels = setOf("⌃")
+    private val arrowRightSignLabels = setOf("→")
+
+    fun isShiftSign(label: String): Boolean = label.trim() in shiftSignLabels
+
+    fun signGlyph(
+        cleanedSign: String,
+        filled: Boolean = false,
+        shiftLocked: Boolean = false,
+    ): String? = when (cleanedSign) {
+        in backspaceSignLabels -> if (filled) BACKSPACE_FILLED else BACKSPACE
+        in enterSignLabels -> CORNER_DOWN_LEFT
+        "⇧" -> when {
+            shiftLocked -> if (filled) ARROW_BIG_UP_LINES_FILLED else ARROW_BIG_UP_LINES
+            else -> if (filled) ARROW_BIG_UP_FILLED else ARROW_BIG_UP
+        }
+        "⇪" -> if (filled) ARROW_BIG_UP_LINES_FILLED else ARROW_BIG_UP_LINES
+        in globeSignLabels -> WORLD
+        in closeSignLabels -> X
+        in refreshSignLabels -> REFRESH
+        in chevronDownSignLabels -> CHEVRON_DOWN
+        in chevronUpSignLabels -> CHEVRON_UP
+        in arrowRightSignLabels -> ARROW_RIGHT
+        else -> null
+    }
 
     @Volatile
     private var cachedTypeface: Typeface? = null
@@ -76,23 +104,17 @@ internal object KeytaoTablerIcons {
         shiftLocked: Boolean,
         enterIcon: Boolean,
     ): String? {
+        val cleaned = label.trim()
         return when (command.type) {
-            KeyCommandTypes.SHIFT -> when {
-                shiftLocked -> if (filled) ARROW_BIG_UP_LINES_FILLED else ARROW_BIG_UP_LINES
-                else -> if (filled) ARROW_BIG_UP_FILLED else ARROW_BIG_UP
-            }
-            KeyCommandTypes.BACKSPACE -> if (filled) BACKSPACE_FILLED else BACKSPACE
+            KeyCommandTypes.SHIFT -> signGlyph(cleaned, filled, shiftLocked).takeIf { cleaned in shiftSignLabels }
+            KeyCommandTypes.BACKSPACE -> signGlyph(cleaned, filled, shiftLocked).takeIf { cleaned in backspaceSignLabels }
             KeyCommandTypes.ENTER -> CORNER_DOWN_LEFT.takeIf {
-                label in enterSignLabels || (enterIcon && (label == "换行" || label == "Return"))
+                cleaned in enterSignLabels || (enterIcon && (cleaned == "换行" || cleaned == "Return"))
             }
             KeyCommandTypes.NEXT_INPUT_METHOD, KeyCommandTypes.KEYBOARD_PICKER -> WORLD.takeIf {
-                label in globeSignLabels
+                cleaned in globeSignLabels
             }
-            else -> when (label) {
-                in backspaceSignLabels -> if (command.type == KeyCommandTypes.BACKSPACE) BACKSPACE else null
-                in shiftSignLabels -> if (command.type == KeyCommandTypes.SHIFT) ARROW_BIG_UP else null
-                else -> null
-            }
+            else -> null
         }
     }
 

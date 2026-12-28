@@ -6512,9 +6512,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val filled = key.icon == "filled" || (command.type == KeyCommandTypes.SHIFT && isShiftActive())
         val glyph = when (command.type) {
             KeyCommandTypes.MODE -> modeKeyIconGlyph(key, command, isEnglishMode)
-            KeyCommandTypes.EDIT -> KeytaoEditIcons.resolveLabelGlyph(label, command)
-            else -> KeytaoTablerIcons.resolveKeyIconGlyph(
-                label = label,
+            else -> KeytaoEditIcons.resolveKeySignGlyph(
+                text = label,
+                key = key,
                 command = command,
                 filled = filled,
                 shiftLocked = shiftState == KeyboardShiftState.LOCKED,
@@ -6550,7 +6550,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawKeyHint(canvas: Canvas, key: KeySpec, hint: String?, align: HintAlign, keyRect: RectF, style: KeytaoKeyStyle, top: Boolean) {
         if (hint == null || !config.keyHintVisible) return
-        val editGlyph = KeytaoEditIcons.resolveHintGlyph(hint, key)
+        val editGlyph = KeytaoEditIcons.resolveKeySignGlyph(hint, key)
         val drawText = editGlyph ?: hint
         val swipeHint = drawText.length == 1
         if (swipeHint && !style.swipeHintVisible) return
@@ -6600,7 +6600,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val centerHeight = (centerBottom - centerTop).coerceAtLeast(1f)
 
         val mainText = if (!slots.labelSub.isNullOrBlank()) "$label ${slots.labelSub}" else label
-        val mainEditGlyph = KeytaoEditIcons.resolveLabelGlyph(mainText, command)
+        val mainEditGlyph = KeytaoEditIcons.resolveKeySignGlyph(mainText, key, command)
         if (mainEditGlyph != null && iconPaint.typeface != null) {
             val size = minOf(dp(22f) * style.fontScale, content.width() * 0.65f, centerHeight * 0.8f)
             drawIcon(canvas, mainEditGlyph, rect.centerX(), (centerTop + centerBottom) / 2f, size, keyForegroundColor(style, pressProgress))
@@ -6625,7 +6625,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
 
         fun drawSlotText(raw: String, x: Float, centerY: Float, align: Paint.Align, textSizePx: Float) {
-            val editGlyph = KeytaoEditIcons.resolveSlotGlyph(raw, key)
+            val editGlyph = KeytaoEditIcons.resolveKeySignGlyph(raw, key)
             val drawText = editGlyph ?: raw
             val paint = if (editGlyph != null && iconPaint.typeface != null) iconPaint else textPaint
             val previousAlign = paint.textAlign
@@ -6777,7 +6777,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
             val label = stackLabelForMode(item)
             val itemCommand = actionForMode(item)
-            val editGlyph = KeytaoEditIcons.resolveLabelGlyph(label, itemCommand)
+            val itemSpec = KeySpec(
+                label = item.label,
+                value = item.value.orEmpty(),
+                action = itemCommand,
+                asciiAction = item.asciiAction,
+            )
+            val editGlyph = KeytaoEditIcons.resolveKeySignGlyph(label, itemSpec, itemCommand)
             val fgColor = keyForegroundColor(style, itemPressProgress)
             if (editGlyph != null && iconPaint.typeface != null) {
                 val size = minOf(dp(22f) * style.fontScale, keyRect.width() * 0.6f, keyRect.height() * 0.55f)
@@ -7041,7 +7047,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawKeyFeedbackOverlays(canvas: Canvas) {
         for (touch in activeKeyTouches.values) {
-            touch.alternatePanel?.let { drawAlternatePanel(canvas, it) }
+            touch.alternatePanel?.let { drawAlternatePanel(canvas, it, touch.key.spec) }
                 ?: previewContent(touch)?.let { (text, command) -> drawKeyPreview(canvas, touch.key, text, command) }
         }
     }
@@ -7117,7 +7123,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val text = if (command.type == KeyCommandTypes.EDIT) {
             val candidate = if (direction == SwipeDirection.UP) key.spec.hint else displayLabel(key.spec)
-            KeytaoEditIcons.resolvePreviewGlyph(candidate, command) ?: return null
+            KeytaoEditIcons.resolveKeySignGlyph(candidate, key.spec, command) ?: return null
         } else {
             command.value?.takeIf { it.isNotEmpty() } ?: displayLabel(key.spec)
         }
@@ -7149,7 +7155,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val fgColor = (look?.foreground ?: style.pressedForeground).toArgb()
         val fontSizePx = sp(look?.fontSize ?: (keyPreviewTextSizeSp * style.fontScale))
-        val editGlyph = KeytaoEditIcons.resolvePreviewGlyph(text, command)
+        val editGlyph = KeytaoEditIcons.resolveKeySignGlyph(text, key.spec, command)
         if (editGlyph != null && iconPaint.typeface != null) {
             drawIcon(canvas, editGlyph, bubble.centerX(), bubble.centerY(), fontSizePx, fgColor)
         } else {
@@ -7188,7 +7194,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.drawRoundRect(shadowRect, radius, radius, paint)
     }
 
-    private fun drawAlternatePanel(canvas: Canvas, panel: AlternatePanel) {
+    private fun drawAlternatePanel(canvas: Canvas, panel: AlternatePanel, key: KeySpec) {
         val elapsed = (SystemClock.uptimeMillis() - panel.openedAtMs).coerceAtLeast(0L)
         val popupMs = theme.motionPopupEnterMs
         val rawT = if (systemKeyAnimationsEnabled() && popupMs > 0L) {
@@ -7243,14 +7249,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 } else {
                     theme.keyForeground.toArgb()
                 }
-                val iconGlyph = KeytaoEditIcons.resolveAlternateGlyph(option.label, option.command)
-                    ?: KeytaoTablerIcons.resolveKeyIconGlyph(
-                        label = option.label,
-                        command = option.command,
-                        filled = false,
-                        shiftLocked = false,
-                        enterIcon = false,
-                    )
+                val iconGlyph = KeytaoEditIcons.resolveKeySignGlyph(
+                    text = option.label,
+                    key = key,
+                    command = option.command,
+                )
                 if (iconGlyph != null && iconPaint.typeface != null) {
                     val iconSize = minOf(sp(alternatePanelTextSizeSp), itemWidth * 0.65f, item.height() * 0.6f)
                     drawIcon(canvas, iconGlyph, item.centerX(), item.centerY(), iconSize, fgColor)
@@ -7403,7 +7406,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun displayLabel(key: KeySpec): String {
-        if (key.action.type == KeyCommandTypes.SHIFT) {
+        if (key.action.type == KeyCommandTypes.SHIFT && KeytaoTablerIcons.isShiftSign(key.label)) {
             return if (shiftState == KeyboardShiftState.LOCKED) KeytaoTablerIcons.FALLBACK_CAPS_LOCK else key.label
         }
         if (key.action.type == KeyCommandTypes.ENTER) {
@@ -9953,7 +9956,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (fx !== pressFx || touch.pressFxLifecycleGeneration != fx.lifecycleGeneration || candidatePanelExpanded ||
             windowVisibility != VISIBLE || !isShown || width != touch.pressFxWidth || height != touch.pressFxHeight
         ) return
-        val editGlyph = KeytaoEditIcons.resolvePressFxGlyph(touch.key.spec.label, command)
+        val editGlyph = KeytaoEditIcons.resolveKeySignGlyph(touch.key.spec.label, touch.key.spec, command)
         if (!command.isTextInputCommand() && editGlyph == null) return
         val overlay = KeytaoPressOverlay.parse(style.pressOverlay)?.takeIf { it.usesGlyph } ?: return
         val glyph = editGlyph ?: command.value ?: return
