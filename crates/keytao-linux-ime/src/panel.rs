@@ -1921,6 +1921,7 @@ impl PanelRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn render_wayland(
         &mut self,
         state: Option<&ImeState>,
