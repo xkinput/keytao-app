@@ -287,6 +287,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         var icon: KeyTaoToolbarIcon?
         var longPressCommand: KeyTaoKeyCommand?
         var id: String?
+        var accessibilityLabel: String? = nil
+        var accessibilityHint: String? = nil
     }
 
     private struct ToolbarRect {
@@ -3286,6 +3288,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             element.accessibilityIdentifier = keyAccessibilityIdentifier(key.spec)
             if isActiveKey(key.spec) { element.accessibilityTraits.insert(.selected) }
             element.accessibilityLabel = keyAccessibilityLabel(key.spec)
+            if actionForMode(key.spec).type == KeyTaoCommandType.mode {
+                let modeValue = actionForMode(key.spec).value
+                if modeValue == nil || modeValue == "toggle" {
+                    element.accessibilityHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
+                }
+            }
             element.activation = { [weak self] in
                 guard let self, !self.isUnsupportedEditKey(key.spec) else {
                     return false
@@ -3394,7 +3402,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             element.accessibilityTraits = .button
             if toolbar.action.selected { element.accessibilityTraits.insert(.selected) }
             element.accessibilityIdentifier = commandAccessibilityIdentifier(toolbar.action.command, prefix: "keytao-toolbar")
-            element.accessibilityLabel = toolbar.action.label
+            element.accessibilityLabel = toolbar.action.accessibilityLabel ?? toolbar.action.label
+            element.accessibilityHint = toolbar.action.accessibilityHint
             element.activation = { [weak self] in
                 self?.handleToolbarCommand(toolbar.action.command)
                 return self != nil
@@ -5301,10 +5310,18 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         }
         let color = (selected ? toolbar.selectedForeground : toolbar.foreground).uiColor
-        if let secondary = item.action.secondaryLabel, !secondary.isEmpty {
-            drawToolbarPair(primary: item.action.label, secondary: secondary, rect: rect, pressed: selected)
-        } else if let icon = item.action.icon {
+        if let icon = item.action.icon {
             drawToolbarIcon(icon, in: rect, color: color)
+        } else if isIconSizedCharacterToolbarAction(item.action) {
+            let scale = min(rect.width / 44, rect.height / 38)
+            let size = max(12, min(20, 18 * scale))
+            drawText(
+                item.action.label,
+                in: rect,
+                color: color,
+                font: themedFont(size: size, weight: .semiBold),
+                alignment: .center
+            )
         } else {
             drawText(
                 item.action.label,
@@ -5375,34 +5392,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         action.command != Self.emojiSearchFieldCommand
     }
 
-    private func drawToolbarPair(primary: String, secondary: String, rect: CGRect, pressed: Bool) {
-        var primarySize = labelSize
-        var secondarySize = commentSize
-        var primaryFont = themedFont(size: primarySize, weight: theme.font.weight)
-        var secondaryFont = themedFont(size: secondarySize, weight: theme.font.weight)
-        let primaryWidth = primary.size(withAttributes: [.font: primaryFont]).width
-        let secondaryWidth = secondary.size(withAttributes: [.font: secondaryFont]).width
-        let gap: CGFloat = rect.width < 44 ? 3 : 5
-        let total = primaryWidth + secondaryWidth + gap
-        let maxWidth = max(1, rect.width - 10)
-        if total > maxWidth {
-            let scale = max(0.6, maxWidth / total)
-            primarySize *= scale
-            secondarySize *= scale
-            primaryFont = themedFont(size: primarySize, weight: theme.font.weight)
-            secondaryFont = themedFont(size: secondarySize, weight: theme.font.weight)
-        }
-        let fittedPrimaryWidth = primary.size(withAttributes: [.font: primaryFont]).width
-        let fittedSecondaryWidth = secondary.size(withAttributes: [.font: secondaryFont]).width
-        let fittedTotal = fittedPrimaryWidth + fittedSecondaryWidth + gap
-        let y1 = rect.midY - primaryFont.lineHeight / 2
-        let y2 = rect.midY - secondaryFont.lineHeight / 2
-        let x1 = rect.midX - fittedTotal / 2
-        let x2 = x1 + fittedPrimaryWidth + gap
-        let primaryColor = (pressed ? theme.mobile.keyboard.toolbar.selectedForeground : theme.mobile.keyboard.toolbar.foreground).uiColor
-        let secondaryColor = primaryColor.withAlphaComponent(pressed ? 0.85 : 0.68)
-        primary.draw(at: CGPoint(x: x1, y: y1), withAttributes: [.font: primaryFont, .foregroundColor: primaryColor])
-        secondary.draw(at: CGPoint(x: x2, y: y2), withAttributes: [.font: secondaryFont, .foregroundColor: secondaryColor])
+    private func isIconSizedCharacterToolbarAction(_ action: ToolbarAction) -> Bool {
+        action.icon == nil
+            && (action.secondaryLabel?.isEmpty ?? true)
+            && (action.id == "language" || (action.command.type == KeyTaoCommandType.mode && action.label.count == 1))
     }
 
     static let iconFont: UIFont? = {
@@ -7820,14 +7813,12 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func toolbarChipWidth(_ action: ToolbarAction, horizontalPadding: CGFloat = 22, minimumWidth: CGFloat? = nil) -> CGFloat {
-        if action.icon != nil && (action.secondaryLabel?.isEmpty ?? true) {
+        if (action.icon != nil && (action.secondaryLabel?.isEmpty ?? true))
+            || isIconSizedCharacterToolbarAction(action) {
             return minimumWidth ?? 46
         }
         let labelWidth = textWidth(action.label, size: labelSize)
-        let secondaryWidth = action.secondaryLabel.map { textWidth($0, size: commentSize) } ?? 0
-        let inlineGap: CGFloat = secondaryWidth > 0 ? 5 : 0
-        let fallbackMinimum = secondaryWidth > 0 ? 58 : 48
-        return max(labelWidth + secondaryWidth + inlineGap + horizontalPadding, minimumWidth ?? CGFloat(fallbackMinimum))
+        return max(labelWidth + horizontalPadding, minimumWidth ?? 48)
     }
 
     private func activeRows() -> [[KeyTaoKeySpec]] {
@@ -8003,6 +7994,24 @@ final class KeyTaoIOSKeyboardView: UIView {
                 continue
             }
             let label = spec.label.isEmpty ? defaultLabelForToolbarCommand(customAction) : spec.label
+            let a11yLabel: String?
+            let a11yHint: String?
+            if customAction.type == KeyTaoCommandType.mode {
+                switch customAction.value {
+                case "chinese":
+                    a11yLabel = "中文"
+                    a11yHint = nil
+                case "ascii":
+                    a11yLabel = "英文"
+                    a11yHint = nil
+                default:
+                    a11yLabel = isEnglishMode ? "英文" : "中文"
+                    a11yHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
+                }
+            } else {
+                a11yLabel = nil
+                a11yHint = nil
+            }
             result.append(
                 ToolbarAction(
                     label: label,
@@ -8010,7 +8019,9 @@ final class KeyTaoIOSKeyboardView: UIView {
                     selected: isToolbarCommandSelected(customAction),
                     icon: parseToolbarIcon(spec.icon),
                     longPressCommand: spec.longPress,
-                    id: spec.id
+                    id: spec.id,
+                    accessibilityLabel: a11yLabel,
+                    accessibilityHint: a11yHint
                 )
             )
         }
@@ -8091,7 +8102,11 @@ final class KeyTaoIOSKeyboardView: UIView {
             default: return command.value ?? "键盘"
             }
         case KeyTaoCommandType.mode:
-            return isEnglishMode ? "En" : "中"
+            switch command.value {
+            case "chinese": return "中"
+            case "ascii": return "英"
+            default: return isEnglishMode ? "英" : "中"
+            }
         case KeyTaoCommandType.floating:
             return layoutPresentation.displayedMode == .split ? "分栏" : "单手"
         case KeyTaoCommandType.dismissKeyboard:
@@ -8170,21 +8185,13 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func languageToggleAction() -> ToolbarAction {
-        if isEnglishMode {
-            return ToolbarAction(
-                label: "En",
-                command: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: nil, fallbackValue: nil),
-                secondaryLabel: "中",
-                longPressCommand: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols:last", fallbackValue: nil),
-                id: "language"
-            )
-        }
-        return ToolbarAction(
-            label: "中",
+        ToolbarAction(
+            label: isEnglishMode ? "英" : "中",
             command: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: nil, fallbackValue: nil),
-            secondaryLabel: "En",
             longPressCommand: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols:last", fallbackValue: nil),
-            id: "language"
+            id: "language",
+            accessibilityLabel: isEnglishMode ? "英文" : "中文",
+            accessibilityHint: isEnglishMode ? "点按切换到中文" : "点按切换到英文"
         )
     }
 
@@ -9812,6 +9819,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             if shiftState == .off && isTemporaryEnglishActive { return "临时英文输入中" }
             return "上档"
         case KeyTaoCommandType.space: return "空格"
+        case KeyTaoCommandType.mode:
+            switch actionForMode(key).value {
+            case "chinese": return "中文"
+            case "ascii": return "英文"
+            default: return isEnglishMode ? "英文" : "中文"
+            }
         default: return displayLabel(key)
         }
     }

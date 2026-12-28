@@ -467,4 +467,70 @@ if let straddling {
            "touch inside visible clipped rect must still hit panel")
 }
 
+// =========================================================================
+// 4. Language toolbar key: single current-state character, icon width,
+//    no selected state, VoiceOver label/hint, and unclipped emoji button.
+// =========================================================================
+do {
+    var cfg = config
+    cfg.keyboardHeightDp = 238
+    cfg.candidateBarHeightDp = 50
+    cfg.verticalGapDp = 6
+    var zhState = KeyTaoImeState.empty
+    zhState.asciiMode = false
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: zhState)
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    kb.layoutSubviews()
+    let zhElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let rimeBtn = zhElems.first(where: { $0.accessibilityLabel == "Rime" }),
+          let langZh = zhElems.first(where: { $0.accessibilityLabel == "中文" }),
+          let emojiBtn = zhElems.first(where: { $0.accessibilityLabel == "Emoji" }) else {
+        fail("expected Rime, 中文, and Emoji toolbar buttons in Chinese mode")
+    }
+    expect(langZh.accessibilityHint == "点按切换到英文", "Chinese mode language hint must prompt switch to English")
+    expect(!langZh.accessibilityTraits.contains(.selected), "language toggle must not have selected look in Chinese mode")
+    expectNear(langZh.accessibilityFrameInContainerSpace.width, rimeBtn.accessibilityFrameInContainerSpace.width,
+               "language key must have the same width as other toolbar icon keys")
+    expectNear(emojiBtn.accessibilityFrameInContainerSpace.width, rimeBtn.accessibilityFrameInContainerSpace.width,
+               "emoji key must not be cut off at 390pt")
+
+    var enState = KeyTaoImeState.empty
+    enState.asciiMode = true
+    kb.update(state: enState)
+    kb.layoutSubviews()
+    let enElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let langEn = enElems.first(where: { $0.accessibilityLabel == "英文" }) else {
+        fail("expected 英文 toolbar button in English mode")
+    }
+    expect(langEn.accessibilityHint == "点按切换到中文", "English mode language hint must prompt switch to Chinese")
+    expect(!langEn.accessibilityTraits.contains(.selected), "language toggle must not have selected look in English mode")
+    expectNear(langEn.accessibilityFrameInContainerSpace.width, rimeBtn.accessibilityFrameInContainerSpace.width,
+               "English language key must have the same width as other toolbar icon keys")
+    expect(enElems.allSatisfy { ($0.accessibilityLabel ?? "") != "En" }, "En must not appear on language toolbar button")
+
+    // Mode key inside keyboard layout also exposes 中文/英文 + switch hint.
+    var modeRows = KeyTaoIOSImeConfig.fallback.rows
+    modeRows[3][0] = KeyTaoKeySpec(
+        label: "",
+        weight: 1.05,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: nil, fallbackValue: nil)
+    )
+    var modeCfg = cfg
+    modeCfg.rows = modeRows
+    modeCfg.asciiRows = modeRows
+    let modeKb = KeyTaoIOSKeyboardView(engine: engine, config: modeCfg, theme: theme, state: zhState)
+    modeKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    modeKb.layoutSubviews()
+    let modeZhKey = (modeKb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "中文" }
+    expect(modeZhKey?.accessibilityHint == "点按切换到英文", "layout mode key reports 中文 and switch hint")
+    modeKb.update(state: enState)
+    modeKb.layoutSubviews()
+    let modeEnKey = (modeKb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "英文" }
+    expect(modeEnKey?.accessibilityHint == "点按切换到中文", "layout mode key reports 英文 and switch hint in English mode")
+}
+
 print("PASS: RimeSwitchPanelTests")
