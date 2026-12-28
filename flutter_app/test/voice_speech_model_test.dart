@@ -22,23 +22,32 @@ Map<String, dynamic> _baseStatus({
     {'label': 'Google 语音服务', 'component': 'com.google.android.tts/.Svc'},
   ],
   String? preferred,
+  bool? senseVoiceSupported,
   bool senseVoiceInstalled = false,
   bool permissionGranted = true,
 }) {
+  final effectiveSupported = senseVoiceSupported ?? true;
   final usesSenseVoice = preferred == senseVoiceEngineId;
   final systemAvailable = engines.isNotEmpty;
   return {
     'enabled': true,
     'ready':
         permissionGranted &&
-        (usesSenseVoice ? senseVoiceInstalled : systemAvailable),
-    'recognitionAvailable': usesSenseVoice ? senseVoiceInstalled : systemAvailable,
-    'engineInstalled': systemAvailable || senseVoiceInstalled,
-    'engineSelected': usesSenseVoice ? senseVoiceInstalled : systemAvailable,
+        (usesSenseVoice
+            ? effectiveSupported && senseVoiceInstalled
+            : systemAvailable),
+    'recognitionAvailable': usesSenseVoice
+        ? effectiveSupported && senseVoiceInstalled
+        : systemAvailable,
+    'engineInstalled': systemAvailable || (effectiveSupported && senseVoiceInstalled),
+    'engineSelected': usesSenseVoice
+        ? effectiveSupported && senseVoiceInstalled
+        : systemAvailable,
     'usesSystemDefault': preferred == null && systemAvailable,
     'usesSenseVoice': usesSenseVoice,
-    'senseVoiceInstalled': senseVoiceInstalled,
-    'selectionInvalid': false,
+    'senseVoiceSupported': ?senseVoiceSupported,
+    'senseVoiceInstalled': effectiveSupported && senseVoiceInstalled,
+    'selectionInvalid': usesSenseVoice && !effectiveSupported,
     'preferredEngineComponent': preferred,
     'selectedEngineName': usesSenseVoice
         ? senseVoiceEngineName
@@ -293,6 +302,70 @@ void main() {
       await tester.tap(find.text(AppStrings.voiceEngine));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('voice-engine-option-sensevoice')), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
+    'when senseVoiceSupported is false SenseVoice is not offered in chooser, banners, or download row',
+    (tester) async {
+      final (c, _, _) = _createAndroidVoice(
+        voiceStatus: _baseStatus(senseVoiceSupported: false),
+        speechModel: _model('none', availableBytes: 254208320),
+      );
+      await _pumpVoice(tester, c);
+
+      // Download row and 离线模型 section are hidden when unsupported and not installed.
+      expect(find.text('离线模型'), findsNothing);
+      expect(find.byKey(const ValueKey('speech-model-download')), findsNothing);
+
+      // Chooser hides SenseVoice and 离线 group.
+      await tester.tap(find.text(AppStrings.voiceEngine));
+      await tester.pumpAndSettle();
+      expect(find.text('系统'), findsOneWidget);
+      expect(find.text('离线'), findsNothing);
+      expect(find.byKey(const ValueKey('voice-engine-option-sensevoice')), findsNothing);
+      await tester.tap(find.text(AppStrings.cancel));
+      await tester.pumpAndSettle();
+
+      // Without system engines and unsupported ABI, banner does not offer SenseVoice.
+      c.voiceInput = _baseStatus(engines: const [], senseVoiceSupported: false);
+      c.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.text(AppStrings.voiceEngineNotInstalled), findsOneWidget);
+      expect(find.text('下载 SenseVoice'), findsNothing);
+      expect(find.text('使用 SenseVoice'), findsNothing);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
+    'when senseVoiceSupported is false an already installed model can still be deleted without offering update',
+    (tester) async {
+      final (c, api, _) = _createAndroidVoice(
+        voiceStatus: _baseStatus(senseVoiceSupported: false),
+        speechModel: _model(
+          'update',
+          installed: true,
+          availableBytes: 340000000,
+          installedBytes: _kManifestSizeBytes,
+        ),
+      );
+      await _pumpVoice(tester, c);
+
+      expect(find.text('离线模型'), findsOneWidget);
+      expect(find.text('已下载 · 312 MB'), findsOneWidget);
+      expect(find.byKey(const ValueKey('speech-model-update')), findsNothing);
+      expect(find.byKey(const ValueKey('speech-model-delete')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('speech-model-delete')));
+      await tester.pumpAndSettle();
+      expect(
+        api.calls.where((call) => call == 'deleteSpeechModel'),
+        hasLength(1),
+      );
+      // Once deleted, the unsupported 离线模型 section disappears.
+      expect(find.text('离线模型'), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );

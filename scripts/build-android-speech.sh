@@ -65,13 +65,22 @@ build_abi() {
     (
         cd "$PROJECT_DIR"
         touch crates/keytao-speech/src/lib.rs crates/keytao-speech/build.rs 2>/dev/null || true
+        cargo_extra_flags=(--locked)
+        if [ "${KEYTAO_SPEECH_OFFLINE:-0}" = "1" ]; then
+            cargo_extra_flags+=(--offline)
+        fi
         env \
             "CC_${cc_target_key}=$cc_bin" \
             "CXX_${cc_target_key}=$cxx_bin" \
             "AR_${cc_target_key}=$AR" \
             "CARGO_TARGET_${cargo_env_target}_LINKER=$cc_bin" \
-            cargo rustc -p keytao-speech --release --offline --target "$rust_target" \
-                --lib -- --crate-type cdylib
+            cargo rustc -p keytao-speech --release "${cargo_extra_flags[@]}" --target "$rust_target" \
+                --lib -- --crate-type cdylib \
+                -C link-arg=-Wl,--start-group \
+                -C link-arg=-lc++_static \
+                -C link-arg=-lc++abi \
+                -C link-arg=-Wl,--end-group \
+                -C link-arg=-Wl,--no-undefined
     )
 
     local target_dir="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}"
@@ -88,13 +97,22 @@ build_abi() {
     bytes="$(stat -c '%s' "$staged" 2>/dev/null || stat -f '%z' "$staged")"
     echo "    staged: $staged ($bytes bytes / $(awk "BEGIN { printf \"%.2f MiB\", $bytes / 1048576 }"))"
 
+    local nm_bin="$TOOLCHAIN_BIN/llvm-nm"
+    if "$nm_bin" -D -u "$staged" | grep -qE '(^|[[:space:]])(_Z|__cxa_throw|__cxa_begin_catch)'; then
+        echo "ERROR: $staged has unresolved C++ ABI symbols" >&2
+        "$nm_bin" -D -u "$staged" | grep -E '(^|[[:space:]])(_Z|__cxa_throw|__cxa_begin_catch)' >&2
+        exit 1
+    fi
     if [ "$abi" = "arm64-v8a" ] || [ "$abi" = "x86_64" ]; then
-        if ! "$READELF" -l "$staged" | grep -E 'LOAD' | grep -q '0x4000'; then
-            echo "ERROR: $staged is not 16 KB page-aligned" >&2
-            "$READELF" -l "$staged" >&2
+        if ! "$READELF" -lW "$staged" | awk '
+            $1 == "LOAD" { count++; if ($NF !~ /^0x0*4000$/) bad = 1 }
+            END { exit !count || bad }
+        '; then
+            echo "ERROR: $staged is not 16 KB page-aligned on every LOAD segment" >&2
+            "$READELF" -lW "$staged" >&2
             exit 1
         fi
-        echo "    16 KB LOAD alignment verified (0x4000)"
+        echo "    16 KB LOAD alignment verified (0x4000 on every LOAD segment)"
     fi
 }
 

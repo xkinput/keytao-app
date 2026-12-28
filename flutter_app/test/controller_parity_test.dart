@@ -2318,6 +2318,36 @@ void main() {
   );
 
   test(
+    'manually picking another voice engine during SenseVoice download clears selectWhenDone',
+    () async {
+      final gate = Completer<SpeechModelStatusDto>();
+      core.speechModelDownloadGate = gate;
+
+      final downloadFuture = controller.downloadSpeechModel(selectWhenDone: true);
+      await settle();
+      expect(controller.speechModelBusy, isTrue);
+
+      // User manually picks a system engine while the model is downloading.
+      expect(await controller.setVoiceEngine('com.google.android.tts/.Svc'), isTrue);
+      expect(android.selectedVoiceEngines, ['com.google.android.tts/.Svc']);
+
+      // Download finishes -> must NOT override the user's manual engine choice with SenseVoice.
+      gate.complete(
+        SpeechModelStatusDto(
+          id: 'sensevoice-small',
+          kind: 'ready',
+          installed: true,
+          done: BigInt.zero,
+          total: BigInt.zero,
+        ),
+      );
+      expect(await downloadFuture, isTrue);
+      expect(android.selectedVoiceEngines, ['com.google.android.tts/.Svc']);
+      expect(controller.voiceInput?['usesSenseVoice'], isNot(true));
+    },
+  );
+
+  test(
     'each of the four desktop shortcut saves refreshes the other shortcut lists',
     () async {
       controller.dispose();
