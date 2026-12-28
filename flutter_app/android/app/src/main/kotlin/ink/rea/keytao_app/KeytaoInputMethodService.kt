@@ -967,6 +967,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         return KeytaoThemeResolver.resolve(this)
     }
 
+    private fun updatePresentedTheme(theme: KeytaoImeTheme) {
+        keyboardView?.updateTheme(theme)
+        keyboardHost?.updateTheme(theme)
+    }
+
     private fun applyKeyboardPresentation(config: KeytaoAndroidImeConfig) {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         baseKeyboardConfig = config
@@ -1778,7 +1783,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     if (serviceDestroyed) return@post
                     if (applied) {
                         KeytaoThemeResolver.invalidate()
-                        keyboardView?.updateTheme(resolvePresentationTheme())
+                        updatePresentedTheme(resolvePresentationTheme())
                         keyboardView?.markCurrentTheme(value)
                     } else {
                         showRimePanelError("切换主题失败")
@@ -1835,7 +1840,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 "",
             )
             KeytaoThemeResolver.invalidate()
-            keyboardView?.updateTheme(resolvePresentationTheme())
+            updatePresentedTheme(resolvePresentationTheme())
             if (!configWritten || !themeWritten) {
                 keyboardView?.showMessage("键盘内设置恢复失败", durationMs = 2500L)
             }
@@ -1864,7 +1869,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         KeytaoThemeResolver.invalidate()
-        keyboardView?.updateTheme(resolvePresentationTheme())
+        updatePresentedTheme(resolvePresentationTheme())
     }
 
     private fun settingPatch(key: String, value: String): Any? = when (key) {
@@ -3658,7 +3663,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             val config = if (recovered && KeytaoAndroidPaths.isUserRootResolved()) {
                 runCatching { KeytaoAndroidImeConfig.load(this) }.getOrNull()
             } else null
-            val theme = if (recovered) runCatching { KeytaoThemeResolver.resolve(this) }.getOrNull() else null
+            val themeStale = KeytaoAndroidPaths.isUserRootResolved() &&
+                KeytaoThemeResolver.isStale(this, reloadStamp = signature)
+            val theme = if (shouldRefreshThemeOnAvailability(recovered, stampChanged, themeStale)) {
+                runCatching { KeytaoThemeResolver.resolve(this, reloadStamp = signature) }.getOrNull()
+            } else null
             mainHandler.post {
                 availabilityRefreshPending = false
                 if (reloadStampRefreshPending) {
@@ -3678,7 +3687,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         offerCurrentClipboardSuggestionOnShow()
                     }
                 }
-                theme?.let { keyboardView?.updateTheme(it) }
+                theme?.let { nextTheme ->
+                    if (shouldApplyLiveTheme(recovered, keyboardView?.hasTheme(nextTheme) == true)) {
+                        updatePresentedTheme(nextTheme)
+                    }
+                }
                 if (config != null && theme != null) presentationLoadedWithoutRoot = false
                 showDeploymentHint()
                 val schemeWorkFinished = optionsView != null && optionsView === keyboardView &&
