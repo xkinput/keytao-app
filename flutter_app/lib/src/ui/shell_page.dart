@@ -40,30 +40,41 @@ class ShellPage extends StatelessWidget {
     final notices = PageNotices.any(controller, quota: quota, updates: updates)
         ? PageNotices(controller: controller, quota: quota, updates: updates)
         : null;
+    final compact = WidthClass.of(context) == WidthClass.compact;
+    final width = MediaQuery.sizeOf(context).width;
+    final scaler = MediaQuery.textScalerOf(context);
+    final tight = compact && width < scaler.scale(260);
+    final star = _star(context, iconOnly: width < scaler.scale(360));
+    final phoneIcons = [
+      AppIconButton(
+        AppIcons.search,
+        key: const ValueKey('phone-search-button'),
+        label: '搜索',
+        onPress: () => showAppSearch(context, controller),
+      ),
+      AppIconButton(
+        AppIcons.user,
+        label: accountLabel(controller),
+        badge: controller.accountUser == null ? const AccountAiDot() : null,
+        onPress: () => showAccountDialog(context, controller),
+      ),
+    ];
     return PageScaffold(
       key: PageStorageKey(page.id),
       title: page.heading,
       onBack: onBack,
       actions: onBack != null
           ? const []
+          : compact && tight
+          ? [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [star, ...phoneIcons],
+              ),
+            ]
           : [
-              _star(context),
-              if (WidthClass.of(context) == WidthClass.compact) ...[
-                AppIconButton(
-                  AppIcons.search,
-                  key: const ValueKey('phone-search-button'),
-                  label: '搜索',
-                  onPress: () => showAppSearch(context, controller),
-                ),
-                AppIconButton(
-                  AppIcons.user,
-                  label: accountLabel(controller),
-                  badge: controller.accountUser == null
-                      ? const AccountAiDot()
-                      : null,
-                  onPress: () => showAccountDialog(context, controller),
-                ),
-              ],
+              star,
+              if (compact) ...phoneIcons,
             ],
       banner: notices == null
           ? null
@@ -82,12 +93,12 @@ class ShellPage extends StatelessWidget {
     );
   }
 
-  Widget _star(BuildContext context) {
+  Widget _star(BuildContext context, {required bool iconOnly}) {
     const label = '在 GitHub 为 KeyTao App 点 Star';
     final star = AppPalette.of(context).star;
     final phone = WidthClass.of(context) == WidthClass.compact;
     void open() => controller.open(repositoryUrl);
-    if (MediaQuery.sizeOf(context).width < 360) {
+    if (iconOnly) {
       return AppIconButton(
         AppIcons.star,
         label: label,

@@ -284,7 +284,8 @@ class _PageScaffoldState extends State<PageScaffold> {
     final shown = 1 - _collapse.value;
     final palette = AppPalette.of(context), scrolled = _scrolled.value;
     final last = widget.actions.lastOrNull;
-    final icon = last is AppIconButton || last is AppMenuButton;
+    final tail = last is Row ? last.children.lastOrNull : last;
+    final icon = tail is AppIconButton || tail is AppMenuButton;
     return SizedBox(
       height: top + bar * shown + foot,
       child: GlassSurface(
