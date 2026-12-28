@@ -1957,6 +1957,28 @@ func testCoordinatorIntegration() {
           "Defect D2: late recorder callback after stopAudioCapture must be ignored")
     check(!coordinator.isHandlingSession)
 
+    // Also verify after Esc cancel (without starting a new dictation) a late callback is dropped
+    // immediately at the token check with zero backend/recorder/poll side effects (Defect D2).
+    engineChoice = .senseVoice
+    now = 1530.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    let tokenD2Esc = recorder.activeToken!
+    let lateEndedD2Esc = recorder.onEnded!
+    let lateCompletionD2Esc = recorder.onCompletion!
+    check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client1))
+    _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape))
+    let stopCountAfterEsc = recorder.stopCount
+    let ffiViewsAfterEsc = senseFFI.viewJSONCalls
+    let ffiCancelsAfterEsc = senseFFI.cancelCount
+    lateEndedD2Esc(tokenD2Esc, .error(hasInputDevice: false))
+    lateCompletionD2Esc(tokenD2Esc, .failed)
+    check(recorder.stopCount == stopCountAfterEsc
+          && senseFFI.viewJSONCalls == ffiViewsAfterEsc
+          && senseFFI.cancelCount == ffiCancelsAfterEsc,
+          "Defect D2: late callback after stopAudioCapture must be dropped by captureToken with zero side effects")
+    engineChoice = .system
+
     // 8c. Defect D4: notifyFocusOrClientChanged cancels on controller/client/isActive change & clears swallowed keys!
     now = 1540.0
     let otherController = FakeTextClientController()
