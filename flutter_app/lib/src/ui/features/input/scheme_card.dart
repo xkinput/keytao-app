@@ -7,6 +7,7 @@ import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../schema_logo.dart' show SchemaLogo;
+import '../search/search_reveal.dart' show SearchMark;
 import 'scheme_view.dart';
 
 /// A package of the library: a full card with a pointer, a compact card on
@@ -31,20 +32,25 @@ class SchemeCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final view = this.view(context);
     final touch = AppDensity.of(context).isTouch;
-    return _PackageMenu(
-      key: ValueKey('scheme-package-${view.schemeKey}'),
-      controller: controller,
-      view: view,
-      touch: touch,
-      read: () => this.view(context),
-      builder: (context, {required more, required openSheet}) => touch
-          ? _SchemeCompactCard(
-              controller: controller,
-              view: view,
-              singleColumn: singleColumn,
-              onOpenSheet: openSheet,
-            )
-          : _SchemeBox(controller: controller, view: view, more: more),
+    return SearchMark(
+      targetId: 'scheme:${view.schemeKey}',
+      radius: AppRadius.lg,
+      inset: EdgeInsets.zero,
+      child: _PackageMenu(
+        key: ValueKey('scheme-package-${view.schemeKey}'),
+        controller: controller,
+        view: view,
+        touch: touch,
+        read: () => this.view(context),
+        builder: (context, {required more, required openSheet}) => touch
+            ? _SchemeCompactCard(
+                controller: controller,
+                view: view,
+                singleColumn: singleColumn,
+                onOpenSheet: openSheet,
+              )
+            : _SchemeBox(controller: controller, view: view, more: more),
+      ),
     );
   }
 }

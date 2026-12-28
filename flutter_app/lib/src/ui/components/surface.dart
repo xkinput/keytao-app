@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
+import '../features/search/search_reveal.dart' show SearchMark;
 
 /// The one painter behind cards, buttons, thumbs, menus and glass.
 ///
@@ -728,7 +729,7 @@ class AppCard extends StatelessWidget {
           ),
       ],
     );
-    return Semantics(
+    final card = Semantics(
       container: true,
       child: Container(
         padding: const EdgeInsets.all(AppSpace.s16),
@@ -744,6 +745,13 @@ class AppCard extends StatelessWidget {
             ? column
             : PaletteScope(palette: palette.onTint, child: column),
       ),
+    );
+    if (title == null) return card;
+    return SearchMark(
+      label: title,
+      radius: hero ? AppRadius.xl : AppRadius.lg,
+      inset: EdgeInsets.zero,
+      child: card,
     );
   }
 }

@@ -4,6 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icons.dart';
+import '../features/search/search_reveal.dart' show SearchPageScope;
 import '../theme/breakpoints.dart';
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
@@ -115,7 +116,9 @@ class _PageScaffoldState extends State<PageScaffold> {
     var inset = MediaQuery.paddingOf(context);
     // The keyboard covers the bottom navigation.
     if (keyboard > 0) inset = inset.copyWith(bottom: 0);
-    return _SilentBelow(
+    return SearchPageScope(
+      page: widget.title,
+      child: _SilentBelow(
       child: SafeArea(
         top: false,
         bottom: false,
@@ -182,6 +185,7 @@ class _PageScaffoldState extends State<PageScaffold> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -280,7 +284,8 @@ class _PageScaffoldState extends State<PageScaffold> {
     final shown = 1 - _collapse.value;
     final palette = AppPalette.of(context), scrolled = _scrolled.value;
     final last = widget.actions.lastOrNull;
-    final icon = last is AppIconButton || last is AppMenuButton;
+    final tail = last is Row ? last.children.lastOrNull : last;
+    final icon = tail is AppIconButton || tail is AppMenuButton;
     return SizedBox(
       height: top + bar * shown + foot,
       child: GlassSurface(

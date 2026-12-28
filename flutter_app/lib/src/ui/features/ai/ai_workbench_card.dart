@@ -9,6 +9,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import 'plans.dart';
 
 typedef _TransformSignature = ({
@@ -600,10 +601,14 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       blockedNotice: blockedNotice,
     );
 
-    return Semantics(
-      container: true,
-      child: Container(
-        key: const ValueKey('ai-transform-workbench'),
+    return SearchMark(
+      label: 'AI 润色与翻译工作台',
+      radius: AppRadius.lg,
+      inset: EdgeInsets.zero,
+      child: Semantics(
+        container: true,
+        child: Container(
+          key: const ValueKey('ai-transform-workbench'),
         padding: const EdgeInsets.all(AppSpace.s16),
         decoration: AppDecoration(
           color: palette.surfaceFill,
@@ -643,6 +648,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
             );
           },
         ),
+      ),
       ),
     );
   }
