@@ -144,6 +144,7 @@ struct ConfigStub { var hostMarkedTextEnabled = true }
 final class KeyboardViewStub {
     var isEmojiSearching = false
     func appendEmojiSearchText(_ text: String) -> Bool { false }
+    func applyEmojiSearchReplacement(deleteBefore: Int, replaceOriginal: String?, committed: String) -> Bool { false }
     func update(state: KeyTaoImeState) {}
     func showSwitchHint(_ message: String) {}
 }

@@ -20,7 +20,8 @@ fi
 # A declaration that is missing but still called fails the compile below.
 {
     printf 'import Foundation\nextension MarkedTextHarness {\n'
-    for decl in 'private var hostMarkedTextEnabled: Bool {' 'private func withHostTextMutation<' \
+    for decl in 'private var hostMarkedTextEnabled: Bool {' 'private var isHostTextProxyLockedBySearch: Bool {' \
+        'private func withHostTextMutation<' \
         'private func insertHostText(' 'private func updateHostMarkedText(' 'private func clearHostMarkedText(' \
         'private func apply(_ state: KeyTaoImeState)' 'private func updateKeyboardState(' 'private func inputContextIsCurrent(' \
         'private func scheduleHostMarkedText(' 'private func flushPendingHostInsert('; do
