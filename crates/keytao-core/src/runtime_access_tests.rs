@@ -1815,3 +1815,87 @@ fn numpad_decimal_keeps_ascii_period_instead_of_chinese_full_stop() {
     runtime_log::flush_blocking(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn panel_switch_tap_preserves_pending_app_request_until_applied() {
+    let Some((runtime, dir)) =
+        native_fixture("panel_switch_tap_preserves_pending_app_request_until_applied")
+    else {
+        return;
+    };
+    let primary_path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let primary = std::fs::read_to_string(&primary_path).unwrap().replace(
+        "engine:\n",
+        "  - name: mars\n    reset: 1\n    states: [普通, 火星文]\nengine:\n",
+    );
+    std::fs::write(&primary_path, &primary).unwrap();
+    let other_id = "other_schema";
+    std::fs::write(
+        dir.join(format!("{other_id}.schema.yaml")),
+        primary
+            .replace(smoke_fixture::SCHEMA_ID, other_id)
+            .replace("KeyTao Smoke", "Other Schema"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{other_id}.dict.yaml")),
+        std::fs::read_to_string(dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID)))
+            .unwrap()
+            .replace(smoke_fixture::SCHEMA_ID, other_id),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("default.custom.yaml"),
+        format!(
+            "patch:\n  schema_list:\n    - schema: {}\n    - schema: {other_id}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    runtime.reload().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    assert_eq!(
+        session.current_schema().unwrap().id,
+        smoke_fixture::SCHEMA_ID
+    );
+    assert!(session.get_option("mars"));
+
+    // App requests switching to `other_schema` with `mars: false`.
+    request_schema(&dir, other_id).unwrap();
+    schema_switch_request::merge(&dir, [("mars".into(), false)]).unwrap();
+
+    // Hold the read barrier (simulating another session busy / deferred apply)
+    // so `with_engine_access_inner` skips applying the pending App request.
+    let barrier = PROCESS_RIME.reload_barrier.read().unwrap();
+    session
+        .set_schema_switch_options(&[("full_shape".into(), true)])
+        .unwrap();
+
+    // The App's pending request must remain pending with its schema_id and
+    // newer option intact, plus the panel's tapped option merged in.
+    let pending = schema_switch_request::pending_for_process(&dir)
+        .unwrap()
+        .expect("pending App switch request must not be acknowledged by a panel tap");
+    assert_eq!(pending.schema_id.as_deref(), Some(other_id));
+    assert_eq!(pending.options.get("mars"), Some(&false));
+    assert_eq!(pending.options.get("full_shape"), Some(&true));
+
+    drop(barrier);
+    *lock_ignore_poison(&PROCESS_RIME.lua_retry_after) = None;
+
+    // Once the barrier is free and Lua retry window has passed, the next access
+    // applies both the App's schema & option and the panel's tapped option, and
+    // acknowledges the request.
+    assert_eq!(session.current_schema().unwrap().id, other_id);
+    assert!(!session.get_option("mars"));
+    assert!(session.get_option("full_shape"));
+    assert!(schema_switch_request::pending_for_process(&dir)
+        .unwrap()
+        .is_none());
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}

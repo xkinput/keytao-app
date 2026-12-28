@@ -199,6 +199,51 @@ pub(crate) fn acknowledge(root: &Path, generation: u64) -> Result<(), String> {
     crate::lock_ignore_poison(&PROCESS_SWITCH_STATE).acknowledge(root, generation)
 }
 
+fn filter_panel_updates(updates: &[(String, bool)]) -> Vec<(String, bool)> {
+    updates
+        .iter()
+        .filter(|(name, _)| !name.is_empty() && name != "ascii_mode")
+        .cloned()
+        .collect()
+}
+
+fn read_panel_carry_forward(
+    before: &SchemaSwitchRequest,
+    applied: u64,
+    mut read_option: impl FnMut(&str) -> bool,
+) -> Option<Vec<(String, bool)>> {
+    (before.generation <= applied).then(|| {
+        before
+            .options
+            .keys()
+            .filter(|name| !name.is_empty() && name.as_str() != "ascii_mode")
+            .map(|name| (name.clone(), read_option(name)))
+            .collect()
+    })
+}
+
+/// Record options toggled from a mobile switch panel.
+///
+/// Leaves `ascii_mode` out of both tapped and carried options, preserves any
+/// pending request (including one written concurrently by another process),
+/// and acknowledges only a generation known to contain exclusively this
+/// engine's applied state.
+pub(crate) fn record_panel_options(
+    root: &Path,
+    updates: &[(String, bool)],
+    read_option: impl FnMut(&str) -> bool,
+) -> Result<bool, String> {
+    let updates = filter_panel_updates(updates);
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    let applied = crate::lock_ignore_poison(&PROCESS_SWITCH_STATE).applied(root)?;
+    let before = read_at(root)?;
+    let carry_forward = read_panel_carry_forward(&before, applied, read_option);
+    crate::lock_ignore_poison(&PROCESS_SWITCH_STATE)
+        .commit_panel_options(root, &before, carry_forward, updates)
+}
+
 impl ProcessSwitchState {
     fn applied(&mut self, root: &Path) -> Result<u64, String> {
         let generation = match self.generations.entry(root.to_path_buf()) {
@@ -251,6 +296,51 @@ impl ProcessSwitchState {
         let applied = self.generations.entry(root.to_path_buf()).or_default();
         *applied = (*applied).max(generation);
         Ok(())
+    }
+
+    fn commit_panel_options(
+        &mut self,
+        root: &Path,
+        before: &SchemaSwitchRequest,
+        carry_forward: Option<Vec<(String, bool)>>,
+        updates: Vec<(String, bool)>,
+    ) -> Result<bool, String> {
+        let applied = self.applied(root)?;
+        let mut current = read_at(root)?;
+        if let Some(carry_forward) =
+            carry_forward.filter(|_| current.generation <= applied && &current == before)
+        {
+            current.schema_id = None;
+            current.options = carry_forward.into_iter().chain(updates).collect();
+            save_request(root, &mut current)?;
+            self.request = None;
+            if read_at(root).ok().as_ref() == Some(&current) {
+                self.acknowledge(root, current.generation)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        current.options.extend(updates);
+        save_request(root, &mut current)?;
+        self.request = None;
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    fn record_panel_options(
+        &mut self,
+        root: &Path,
+        updates: &[(String, bool)],
+        read_option: impl FnMut(&str) -> bool,
+    ) -> Result<bool, String> {
+        let updates = filter_panel_updates(updates);
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let applied = self.applied(root)?;
+        let before = read_at(root)?;
+        let carry_forward = read_panel_carry_forward(&before, applied, read_option);
+        self.commit_panel_options(root, &before, carry_forward, updates)
     }
 }
 
@@ -553,6 +643,104 @@ mod tests {
 
         process.acknowledge(&other, 1).unwrap();
         assert!(process.pending(&other).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn panel_switch_race_between_read_and_save_keeps_app_request_unacknowledged() {
+        let root = std::env::temp_dir().join(format!("keytao-panel-race-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(SCHEMA_SWITCH_REQUEST_FILE),
+            br#"{"generation":1,"options":{"mars":true}}"#,
+        )
+        .unwrap();
+        let mut process = ProcessSwitchState::default();
+        process.acknowledge(&root, 1).unwrap();
+        assert!(process.pending(&root).unwrap().is_none());
+
+        // Simulate another process (iOS App) writing a new schema + option request
+        // between the panel reading the current request and saving its update.
+        let acknowledged = process
+            .record_panel_options(&root, &[("s2t".into(), true)], |name| {
+                assert_eq!(name, "mars");
+                std::fs::write(
+                    root.join(SCHEMA_SWITCH_REQUEST_FILE),
+                    br#"{"generation":2,"options":{"mars":false},"schema_id":"second"}"#,
+                )
+                .unwrap();
+                true
+            })
+            .unwrap();
+        assert!(!acknowledged);
+        let pending = process
+            .pending(&root)
+            .unwrap()
+            .expect("concurrent App request must remain pending");
+        assert_eq!(pending.generation, 3);
+        assert_eq!(pending.schema_id.as_deref(), Some("second"));
+        assert_eq!(pending.options.get("mars"), Some(&false));
+        assert_eq!(pending.options.get("s2t"), Some(&true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn panel_switch_omits_ascii_mode_and_preserves_pending_even_if_another_host_acked() {
+        let root = std::env::temp_dir().join(format!("keytao-panel-ascii-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(SCHEMA_SWITCH_REQUEST_FILE),
+            br#"{"generation":1,"options":{"ascii_mode":true,"mars":true},"schema_id":"first"}"#,
+        )
+        .unwrap();
+        let mut process = ProcessSwitchState::default();
+        process.acknowledge(&root, 1).unwrap();
+
+        // Pure ascii_mode tap leaves the request file untouched.
+        let acknowledged = process
+            .record_panel_options(&root, &[("ascii_mode".into(), false)], |_| unreachable!())
+            .unwrap();
+        assert!(!acknowledged);
+        assert_eq!(read_at(&root).unwrap().generation, 1);
+
+        // Non-pending tap drops ascii_mode from carried + tapped options, clears applied
+        // schema_id, and acknowledges its own generation.
+        let acknowledged = process
+            .record_panel_options(&root, &[("ascii_mode".into(), true), ("s2t".into(), true)], |name| {
+                assert_eq!(name, "mars");
+                false
+            })
+            .unwrap();
+        assert!(acknowledged);
+        let saved = read_at(&root).unwrap();
+        assert_eq!(saved.generation, 2);
+        assert_eq!(saved.schema_id, None);
+        assert_eq!(saved.options.get("mars"), Some(&false));
+        assert_eq!(saved.options.get("s2t"), Some(&true));
+        assert!(!saved.options.contains_key("ascii_mode"));
+        assert!(process.pending(&root).unwrap().is_none());
+
+        // Another host acknowledges generation 3, while this process is still at 2.
+        std::fs::write(
+            root.join(SCHEMA_SWITCH_REQUEST_FILE),
+            br#"{"generation":3,"options":{"mars":true},"schema_id":"second"}"#,
+        )
+        .unwrap();
+        ProcessSwitchState::default().acknowledge(&root, 3).unwrap();
+        let acknowledged = process
+            .record_panel_options(&root, &[("s2hk".into(), true)], |_| {
+                panic!("pending request must not carry forward old engine values")
+            })
+            .unwrap();
+        assert!(!acknowledged);
+        let pending = process
+            .pending(&root)
+            .unwrap()
+            .expect("request pending for this process must stay pending");
+        assert_eq!(pending.generation, 4);
+        assert_eq!(pending.schema_id.as_deref(), Some("second"));
+        assert_eq!(pending.options.get("mars"), Some(&true));
+        assert_eq!(pending.options.get("s2hk"), Some(&true));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

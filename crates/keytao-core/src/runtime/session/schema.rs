@@ -247,27 +247,11 @@ impl ImeRuntimeSession {
                     if ime_host && !PROCESS_RIME.using_libjd() {
                         engine.persist_switch_options(&applied);
                         let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
-                        if let Ok(previous) = schema_switch_request::read_at(&schema_root) {
-                            let carry_forward = previous
-                                .options
-                                .into_keys()
-                                .filter(|name| !name.is_empty())
-                                .map(|name| {
-                                    let enabled = if name == "ascii_mode" {
-                                        engine.is_ascii_mode()
-                                    } else {
-                                        engine.get_option(&name)
-                                    };
-                                    (name, enabled)
-                                });
-                            if let Ok(generation) = schema_switch_request::merge(
-                                &schema_root,
-                                carry_forward.chain(applied.clone()),
-                            ) {
-                                let _ =
-                                    schema_switch_request::acknowledge(&schema_root, generation);
-                            }
-                        }
+                        let _ = schema_switch_request::record_panel_options(
+                            &schema_root,
+                            &applied,
+                            |name| engine.get_option(name),
+                        );
                     }
                     let mut state = state.unwrap_or_else(|| engine.state());
                     mode.apply_to_state(&mut state);

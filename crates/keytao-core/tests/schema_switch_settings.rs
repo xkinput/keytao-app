@@ -788,3 +788,67 @@ fn panel_radio_switch_updates_candidates_immediately_and_survives_english_snapsh
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn panel_switch_never_records_ascii_mode_in_request_file() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture("switch-panel-no-ascii-mode");
+    let session = runtime.create_session().unwrap();
+    assert!(!session.is_ascii_mode());
+
+    // 1. Tapping ascii_mode from the panel switches the engine and lets librime
+    // handle switcher/save_options, without recording ascii_mode in the request file.
+    session
+        .set_schema_switch_options(&[("ascii_mode".into(), true)])
+        .unwrap();
+    assert!(session.is_ascii_mode());
+    let request = read_schema_switch_request(&dir).unwrap();
+    assert!(
+        !request.options.contains_key("ascii_mode"),
+        "panel tap must not record ascii_mode in request file: {request:?}"
+    );
+
+    // 2. Even if an earlier acknowledged request contained ascii_mode, tapping
+    // another switch from the panel must not carry ascii_mode into the request file.
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "ascii_mode", 1).unwrap();
+    assert!(session.is_ascii_mode());
+    assert!(read_schema_switch_request(&dir)
+        .unwrap()
+        .options
+        .contains_key("ascii_mode"));
+
+    session
+        .set_schema_switch_options(&[("mars".into(), false)])
+        .unwrap();
+    assert!(!session.get_option("mars"));
+    assert!(session.is_ascii_mode());
+    let request = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(request.options.get("mars"), Some(&false));
+    assert!(
+        !request.options.contains_key("ascii_mode"),
+        "panel tap must not carry ascii_mode in request file: {request:?}"
+    );
+
+    // 3. Tapping ascii_mode together with another option switches both on the
+    // engine but only writes the non-ascii_mode option to the request file.
+    session
+        .set_schema_switch_options(&[("ascii_mode".into(), true), ("mars".into(), true)])
+        .unwrap();
+    assert!(session.is_ascii_mode());
+    assert!(session.get_option("mars"));
+    let request = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(request.options.get("mars"), Some(&true));
+    assert!(
+        !request.options.contains_key("ascii_mode"),
+        "combined panel tap must leave ascii_mode out of request file: {request:?}"
+    );
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    let user_yaml = std::fs::read_to_string(dir.join("user.yaml")).unwrap_or_default();
+    assert!(
+        user_yaml.contains("ascii_mode: true"),
+        "librime save_options should still record ascii_mode in user.yaml: {user_yaml}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
