@@ -696,6 +696,7 @@ fn preserved_during_migration(name: &str) -> bool {
             | "themes"
             | "theme-backgrounds"
             | crate::grammar_models::MODELS_DIR
+            | keytao_core::speech_models::SPEECH_MODELS_DIR
             | "keyboard.yaml"
             | "keyboard.yaml.bak"
             | ".keyboard.seed"
@@ -892,6 +893,9 @@ mod tests {
             state: Mutex::new(AppState::default()),
             prediction_auth_root: Mutex::default(),
             download_cancel: tokio::sync::watch::channel(0).0,
+            speech_download_cancel: tokio::sync::watch::channel(0).0,
+            speech_download_progress: Mutex::new(None),
+            speech_model_lock: tokio::sync::Mutex::new(()),
             app_update_package: tokio::sync::Mutex::new(None),
             pending_package: Mutex::new(()),
             user_words: Mutex::new(crate::user_words::UserWordsState::default()),

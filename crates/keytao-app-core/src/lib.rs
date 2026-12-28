@@ -62,6 +62,7 @@ pub mod user_words;
 mod remove_filter;
 mod grammar_hint;
 pub mod grammar_models;
+pub mod speech_models;
 mod candidate_page_size;
 mod managed_custom;
 pub mod runtime_materialize;
@@ -123,6 +124,9 @@ pub struct Core {
     state: Mutex<AppState>,
     prediction_auth_root: Mutex<Option<PathBuf>>,
     download_cancel: tokio::sync::watch::Sender<u64>,
+    speech_download_cancel: tokio::sync::watch::Sender<u64>,
+    speech_download_progress: Mutex<Option<(u64, u64)>>,
+    pub(crate) speech_model_lock: tokio::sync::Mutex<()>,
     app_update_package: tokio::sync::Mutex<Option<update::VerifiedPackage>>,
     pub(crate) pending_package: Mutex<()>,
     pub(crate) user_words: Mutex<user_words::UserWordsState>,
@@ -181,6 +185,9 @@ impl Core {
             state: Mutex::new(state),
             prediction_auth_root: Mutex::default(),
             download_cancel,
+            speech_download_cancel: tokio::sync::watch::channel(0).0,
+            speech_download_progress: Mutex::new(None),
+            speech_model_lock: tokio::sync::Mutex::new(()),
             app_update_package: tokio::sync::Mutex::new(None),
             pending_package: Mutex::new(()),
             user_words: Mutex::new(user_words::UserWordsState::default()),
@@ -204,6 +211,7 @@ impl Core {
         }
         update::prune_app_update_cache(&core);
         download::prune_stale_download_scratch(&core);
+        speech_models::prune_stale_files(&core, None);
         packages::package_logos::prune_package_logo_cache(&core);
         Ok(core)
     }
@@ -222,6 +230,31 @@ impl Core {
 
     pub fn cancel_download(&self) {
         self.download_cancel.send_modify(|generation| *generation += 1);
+    }
+
+    pub fn cancel_speech_download(&self) {
+        self.speech_download_cancel
+            .send_modify(|generation| *generation += 1);
+    }
+
+    pub(crate) fn subscribe_speech_download_cancel(&self) -> tokio::sync::watch::Receiver<u64> {
+        let mut rx = self.speech_download_cancel.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+
+    pub(crate) fn speech_download_progress(&self) -> Option<(u64, u64)> {
+        *self
+            .speech_download_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn set_speech_download_progress(&self, progress: Option<(u64, u64)>) {
+        *self
+            .speech_download_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = progress;
     }
 
     pub fn state(&self) -> AppState {

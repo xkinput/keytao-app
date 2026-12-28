@@ -117,6 +117,31 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeAiTrans
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSpeechModelPath(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    data_dir: JString<'_>,
+    model_id: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeSpeechModelPath", std::ptr::null_mut(), || {
+        let Some(data_dir) = optional_jni_path(&mut env, data_dir).filter(|path| path.is_absolute())
+        else {
+            return std::ptr::null_mut();
+        };
+        let Some(model_id) = optional_jni_text(&mut env, model_id) else {
+            return std::ptr::null_mut();
+        };
+        let models_root = keytao_core::speech_models::android_models_dir(&data_dir);
+        let Some(installed) = keytao_core::speech_models::read_installed(&models_root, &model_id)
+        else {
+            return std::ptr::null_mut();
+        };
+        jni_string(&mut env, &installed.model_path.to_string_lossy())
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeClaimLuaAction(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,
