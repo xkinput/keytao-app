@@ -23,10 +23,11 @@ use std::{
 
 use keytao_ime_ipc::{Request, VoicePhase, VoiceView};
 use voice_runtime::{
-    execute_voice_commit_request, finish_voice_commit_session, sync_voice_window_with,
-    DetachedWindowSlot, ManagedVoiceTransport, PipeRequestError, PreWriteCheck, ReattachOutcome,
-    SessionWriteOutcome, VoiceCommitHost, VoicePipeBackend, VoiceSyncHost, VoiceTransport,
-    VoiceWindowDesired, VoiceWorker, MAX_VOICE_WINDOW_SYNC_PASSES,
+    execute_voice_commit_request, finish_voice_commit_session, on_edit_session_guard_exit_with,
+    sync_voice_window_from_message_with, sync_voice_window_with, DetachedWindowSlot,
+    ManagedVoiceTransport, PipeRequestError, PreWriteCheck, ReattachOutcome, SessionWriteOutcome,
+    VoiceCommitHost, VoicePipeBackend, VoiceSyncHost, VoiceTransport, VoiceWindowDesired,
+    VoiceWorker, MAX_VOICE_WINDOW_SYNC_CONTINUATIONS, MAX_VOICE_WINDOW_SYNC_PASSES,
 };
 use voice_state::{
     FieldMatch, FieldSnapshot, VoiceClientAction, VoiceController, VoiceRpcResult,
@@ -98,7 +99,9 @@ struct FakeSyncState {
     composing: bool,
     dpi_gen: usize,
     in_edit_session: bool,
+    edit_session_depth: usize,
     post_sync_count: usize,
+    queued_sync_messages: usize,
     destroyed_windows: usize,
     mailbox: VecDeque<(u64, VoiceRpcResult)>,
     worker_cancels: usize,
@@ -116,7 +119,9 @@ impl Default for FakeSyncState {
             composing: false,
             dpi_gen: 1,
             in_edit_session: false,
+            edit_session_depth: 0,
             post_sync_count: 0,
+            queued_sync_messages: 0,
             destroyed_windows: 0,
             mailbox: VecDeque::new(),
             worker_cancels: 0,
@@ -195,6 +200,34 @@ impl FakeSyncHost {
         if !actions.is_empty() {
             self.run_actions(actions, true);
         }
+    }
+
+    fn enter_edit_session(&self) {
+        let mut st = self.state.borrow_mut();
+        st.edit_session_depth += 1;
+        st.in_edit_session = true;
+    }
+
+    fn exit_edit_session(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.edit_session_depth = st.edit_session_depth.saturating_sub(1);
+            st.in_edit_session = st.edit_session_depth > 0;
+        }
+        on_edit_session_guard_exit_with(self);
+    }
+
+    fn pump_one_sync_message(&self) -> bool {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.queued_sync_messages == 0 {
+                return false;
+            }
+            st.queued_sync_messages -= 1;
+            st.slot.on_sync_message_received();
+        }
+        sync_voice_window_from_message_with(self);
+        true
     }
 
     fn drain_mailbox(&self, sync_now: bool) {
@@ -322,10 +355,40 @@ impl VoiceSyncHost for FakeSyncHost {
         self.state.borrow().slot.is_dirty()
     }
 
-    fn defer_sync_via_message(&self) {
+    fn mark_sync_needed_in_edit_session(&self) {
+        self.state
+            .borrow_mut()
+            .slot
+            .mark_sync_needed_in_edit_session();
+    }
+
+    fn take_sync_needed_after_edit(&self) -> bool {
+        self.state.borrow_mut().slot.take_sync_needed_after_edit()
+    }
+
+    fn reset_sync_continuations(&self) {
+        self.state.borrow_mut().slot.reset_sync_continuations();
+    }
+
+    fn consume_sync_continuation(&self) -> bool {
+        self.state.borrow_mut().slot.consume_sync_continuation()
+    }
+
+    fn post_sync_message_once(&self) {
         let mut st = self.state.borrow_mut();
-        st.slot.mark_dirty();
+        if st.in_edit_session {
+            st.slot.mark_sync_needed_in_edit_session();
+            return;
+        }
+        if !st.slot.try_mark_sync_message_posted() {
+            return;
+        }
         st.post_sync_count += 1;
+        st.queued_sync_messages += 1;
+        assert!(
+            st.queued_sync_messages <= 1,
+            "at most one VOICE_SYNC_WINDOW_MESSAGE may be in the queue"
+        );
     }
 }
 
@@ -684,9 +747,9 @@ fn anim_tick_reads_state_and_stops_when_nothing_is_to_be_shown() {
 fn edit_session_defers_all_window_calls_to_posted_message() {
     let host = FakeSyncHost::new();
     let t0 = Instant::now();
+    host.enter_edit_session();
     {
         let mut st = host.state.borrow_mut();
-        st.in_edit_session = true;
         let _ = st.ctrl.on_toggle(1, false);
         let _ = st.ctrl.on_rpc_result(
             1,
@@ -712,13 +775,18 @@ fn edit_session_defers_all_window_calls_to_posted_message() {
             "must perform ZERO window calls while inside DoEditSession: {:?}",
             st.window_calls
         );
-        assert_eq!(st.post_sync_count, 1);
+        assert_eq!(st.post_sync_count, 0);
+        assert_eq!(st.queued_sync_messages, 0);
         assert!(st.slot.is_dirty());
     }
 
-    // Document lock is gone -> posted VOICE_SYNC_WINDOW_MESSAGE runs sync_voice_window.
-    host.state.borrow_mut().in_edit_session = false;
-    sync_voice_window_with(&host);
+    // Last guard exits -> posts VOICE_SYNC_WINDOW_MESSAGE once.
+    host.exit_edit_session();
+    assert_eq!(host.state.borrow().post_sync_count, 1);
+    assert_eq!(host.state.borrow().queued_sync_messages, 1);
+
+    // Pumped VOICE_SYNC_WINDOW_MESSAGE runs sync_voice_window outside the lock.
+    assert!(host.pump_one_sync_message());
     let st = host.state.borrow();
     let win = st.slot.as_ref().unwrap();
     assert!(win.visible);
@@ -727,6 +795,103 @@ fn edit_session_defers_all_window_calls_to_posted_message() {
         win.displayed_view.as_ref().map(|v| v.text.as_str()),
         Some("锁内不碰窗口")
     );
+}
+
+#[test]
+fn voice_sync_never_posts_in_edit_session_and_caps_continuations_at_4() {
+    let host = FakeSyncHost::new();
+    let t0 = Instant::now();
+    // 1. Pre-queued VOICE_SYNC_WINDOW_MESSAGE pumped inside a nested COM modal
+    // loop during nested edit sessions must NEVER re-post while any guard is set,
+    // and must post ONCE only when the outermost guard ends.
+    host.post_sync_message_once();
+    // Second request while one is already queued keeps at most 1 in the queue.
+    host.post_sync_message_once();
+    assert_eq!(host.state.borrow().queued_sync_messages, 1);
+    assert_eq!(host.state.borrow().post_sync_count, 1);
+
+    host.enter_edit_session();
+    host.enter_edit_session();
+    {
+        let mut st = host.state.borrow_mut();
+        let _ = st.ctrl.on_toggle(1, false);
+        let _ = st.ctrl.on_rpc_result(
+            1,
+            VoiceRpcResult::View(VoiceView {
+                epoch: 2,
+                dictation: 1,
+                phase: VoicePhase::Listening,
+                text: "嵌套消息泵".into(),
+                level: 0.5,
+                finished_id: None,
+                finished: None,
+            }),
+            FieldSnapshot::same(1),
+            false,
+            t0,
+        );
+    }
+    // Nested COM pump dispatches the pre-queued message during DoEditSession:
+    // must NOT re-post (queue drains to 0, no 100% CPU spin loop).
+    assert!(host.pump_one_sync_message());
+    assert_eq!(host.state.borrow().queued_sync_messages, 0);
+    assert_eq!(host.state.borrow().post_sync_count, 1);
+    // Additional sync requests during DoEditSession still post nothing.
+    sync_voice_window_with(&host);
+    host.post_sync_message_once();
+    assert_eq!(host.state.borrow().queued_sync_messages, 0);
+    assert_eq!(host.state.borrow().post_sync_count, 1);
+
+    // Inner guard exits: outer guard is still active -> still 0 posts!
+    host.exit_edit_session();
+    assert_eq!(host.state.borrow().queued_sync_messages, 0);
+    assert_eq!(host.state.borrow().post_sync_count, 1);
+
+    // Last guard exits: posts ONCE!
+    host.exit_edit_session();
+    assert_eq!(host.state.borrow().queued_sync_messages, 1);
+    assert_eq!(host.state.borrow().post_sync_count, 2);
+
+    // 2. Persistent reentrant dirty-marker: after 8 passes, at most 4 posted
+    // continuations run, then syncing stops until the next real event / timer tick.
+    host.state.borrow_mut().post_sync_count = 0;
+    host.state.borrow_mut().repeating_hook = Some((
+        WindowCall::UploadAndShow,
+        Box::new(|state| {
+            state.borrow_mut().slot.mark_display_dirty();
+        }),
+    ));
+    // Initial real event runs 8 passes and posts continuation #1.
+    assert!(host.pump_one_sync_message());
+    // Clear the first message, now drive a fresh real event from continuation count 0.
+    host.state.borrow_mut().queued_sync_messages = 0;
+    host.state.borrow_mut().slot.on_sync_message_received();
+    host.state.borrow_mut().post_sync_count = 0;
+    host.state.borrow_mut().slot.as_ref().unwrap();
+    let renders_before = host.state.borrow().slot.as_ref().unwrap().render_count;
+
+    sync_voice_window_with(&host);
+    let mut pumped = 0usize;
+    while host.pump_one_sync_message() {
+        pumped += 1;
+        assert!(pumped <= 10, "continuation loop must terminate");
+    }
+    assert_eq!(pumped, usize::from(MAX_VOICE_WINDOW_SYNC_CONTINUATIONS));
+    assert_eq!(
+        host.state.borrow().post_sync_count,
+        usize::from(MAX_VOICE_WINDOW_SYNC_CONTINUATIONS)
+    );
+    assert_eq!(host.state.borrow().queued_sync_messages, 0);
+    assert_eq!(
+        host.state.borrow().slot.as_ref().unwrap().render_count - renders_before,
+        MAX_VOICE_WINDOW_SYNC_PASSES * (1 + usize::from(MAX_VOICE_WINDOW_SYNC_CONTINUATIONS))
+    );
+
+    // Next real event / timer tick resets the continuation budget and runs again.
+    host.state.borrow_mut().repeating_hook = None;
+    host.state.borrow_mut().slot.mark_anim_tick();
+    sync_voice_window_with(&host);
+    assert!(!host.state.borrow().slot.is_dirty());
 }
 
 // ── 2. Stop at EACH step of opening + connection_id increment on reconnect ───

@@ -2335,7 +2335,10 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
         // A failed PostMessage may reach this fallback from DoEditSession.
         // Keep the queued work until the document lock has been released;
         // accessibility and window calls can synchronously reenter the host.
-        if st.ime_write_session_active || st.caret_probe_session_in_progress {
+        if st.ime_write_session_active
+            || st.caret_probe_session_in_progress
+            || st.voice_edit_session_active
+        {
             st.windows_dirty = true;
             return;
         }

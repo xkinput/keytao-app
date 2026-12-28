@@ -2208,11 +2208,14 @@ impl ImeWriteSessionGuard {
         if !self.active {
             return;
         }
-        let mut st = self.state.borrow_mut();
-        st.ime_write_session_active = self.previous.is_some();
-        (st.composition_in_flight, st.composition_clear_pending) =
-            self.previous.unwrap_or((None, false));
+        {
+            let mut st = self.state.borrow_mut();
+            st.ime_write_session_active = self.previous.is_some();
+            (st.composition_in_flight, st.composition_clear_pending) =
+                self.previous.unwrap_or((None, false));
+        }
         self.active = false;
+        crate::voice_win::on_edit_session_guard_exit(&self.state);
     }
 }
 
@@ -2247,6 +2250,7 @@ impl CaretProbeSessionGuard {
 impl Drop for CaretProbeSessionGuard {
     fn drop(&mut self) {
         self.state.borrow_mut().caret_probe_session_in_progress = false;
+        crate::voice_win::on_edit_session_guard_exit(&self.state);
     }
 }
 
@@ -2358,7 +2362,23 @@ impl VoiceEditSessionGuard {
 
 impl Drop for VoiceEditSessionGuard {
     fn drop(&mut self) {
-        self.state.borrow_mut().voice_edit_session_active = self.previous;
+        let post_ime_ui = {
+            let mut st = self.state.borrow_mut();
+            st.voice_edit_session_active = self.previous;
+            !(st.ime_write_session_active
+                || st.caret_probe_session_in_progress
+                || st.voice_edit_session_active)
+                && st.windows_dirty
+        };
+        crate::voice_win::on_edit_session_guard_exit(&self.state);
+        if post_ime_ui {
+            let _ = self
+                .state
+                .borrow()
+                .candidate_win
+                .as_ref()
+                .is_some_and(crate::candidate_win::CandidateWindow::post_pending_ime_ui);
+        }
     }
 }
 
@@ -2389,22 +2409,13 @@ pub(crate) fn probe_caret_for_voice(shared_state: &SharedState, context: &ITfCon
                 top: probe.line_top.unwrap_or(y - 20),
                 owner_hwnd: probe.owner_hwnd,
             };
-            let should_post = {
-                let mut st = state_for_session.borrow_mut();
-                if st.input_generation != expected_generation {
-                    false
-                } else {
-                    st.last_caret = Some(caret);
-                    if st.voice.is_active() {
-                        st.voice_win.mark_dirty();
-                        true
-                    } else {
-                        false
-                    }
+            let mut st = state_for_session.borrow_mut();
+            if st.input_generation == expected_generation {
+                st.last_caret = Some(caret);
+                if st.voice.is_active() {
+                    st.voice_win.mark_sync_needed_in_edit_session();
+                    st.voice_win.reset_sync_continuations();
                 }
-            };
-            if should_post {
-                crate::voice_win::post_sync_voice_window(&state_for_session);
             }
         }
         Ok(())

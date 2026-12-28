@@ -16,6 +16,7 @@ use crate::voice_state::VoiceRpcResult;
 
 const MAX_MAILBOX_ITEMS: usize = 16;
 pub(crate) const MAX_VOICE_WINDOW_SYNC_PASSES: usize = 8;
+pub(crate) const MAX_VOICE_WINDOW_SYNC_CONTINUATIONS: u8 = 4;
 
 // ── Pipe opening & cancellation seam ─────────────────────────────────────────
 
@@ -441,6 +442,9 @@ pub(crate) struct DetachedWindowSlot<W> {
     display_dirty: bool,
     anim_tick_pending: bool,
     result_pending: bool,
+    sync_needed_after_edit: bool,
+    sync_message_posted: bool,
+    sync_continuations: u8,
 }
 
 impl<W> Default for DetachedWindowSlot<W> {
@@ -453,6 +457,9 @@ impl<W> Default for DetachedWindowSlot<W> {
             display_dirty: false,
             anim_tick_pending: false,
             result_pending: false,
+            sync_needed_after_edit: false,
+            sync_message_posted: false,
+            sync_continuations: 0,
         }
     }
 }
@@ -485,8 +492,48 @@ impl<W> DetachedWindowSlot<W> {
         self.anim_tick_pending = true;
     }
 
+    pub(crate) fn mark_sync_needed_in_edit_session(&mut self) {
+        self.dirty = true;
+        self.sync_needed_after_edit = true;
+    }
+
+    pub(crate) fn take_sync_needed_after_edit(&mut self) -> bool {
+        std::mem::take(&mut self.sync_needed_after_edit)
+    }
+
+    pub(crate) fn try_mark_sync_message_posted(&mut self) -> bool {
+        if self.sync_message_posted {
+            false
+        } else {
+            self.sync_message_posted = true;
+            true
+        }
+    }
+
+    pub(crate) fn clear_sync_message_posted(&mut self) {
+        self.sync_message_posted = false;
+    }
+
+    pub(crate) fn on_sync_message_received(&mut self) {
+        self.sync_message_posted = false;
+    }
+
+    pub(crate) fn reset_sync_continuations(&mut self) {
+        self.sync_continuations = 0;
+    }
+
+    pub(crate) fn consume_sync_continuation(&mut self) -> bool {
+        if self.sync_continuations < MAX_VOICE_WINDOW_SYNC_CONTINUATIONS {
+            self.sync_continuations += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn take_sync_flags(&mut self) -> (bool, bool) {
         self.dirty = false;
+        self.sync_needed_after_edit = false;
         (
             std::mem::take(&mut self.display_dirty),
             std::mem::take(&mut self.anim_tick_pending),
@@ -537,6 +584,9 @@ impl<W> DetachedWindowSlot<W> {
         self.display_dirty = false;
         self.anim_tick_pending = false;
         self.result_pending = false;
+        self.sync_needed_after_edit = false;
+        self.sync_message_posted = false;
+        self.sync_continuations = 0;
         self.window.take()
     }
 
@@ -564,19 +614,47 @@ pub(crate) trait VoiceSyncHost {
     fn destroy_window(&self, window: Self::Window);
     fn drain_results(&self);
     fn needs_another_pass(&self) -> bool;
-    fn defer_sync_via_message(&self);
+    fn mark_sync_needed_in_edit_session(&self);
+    fn take_sync_needed_after_edit(&self) -> bool;
+    fn reset_sync_continuations(&self);
+    fn consume_sync_continuation(&self) -> bool;
+    fn post_sync_message_once(&self);
 }
 
-/// Single state-driven sync loop for `VoiceWindow`.
+/// Single state-driven sync loop for `VoiceWindow` invoked by real events and
+/// timer ticks (resets the continuation budget).
 ///
-/// Never executes window operations while a TSF edit session is active. When a
-/// synchronous Win32 callback marks the slot dirty while the window is
-/// detached, the outer call observes the dirty mark right after reattaching and
-/// loops around (up to `MAX_VOICE_WINDOW_SYNC_PASSES`, then posts a message to
-/// continue asynchronously).
+/// Never executes window operations or posts `VOICE_SYNC_WINDOW_MESSAGE` while
+/// an edit session flag is set; instead remembers that a sync is needed and
+/// lets `on_edit_session_guard_exit_with` post once when the last guard ends.
 pub(crate) fn sync_voice_window_with(host: &impl VoiceSyncHost) {
+    sync_voice_window_inner(host, false);
+}
+
+/// Continuation entry point invoked when `VOICE_SYNC_WINDOW_MESSAGE` arrives.
+/// Preserves the consecutive continuation count so at most
+/// `MAX_VOICE_WINDOW_SYNC_CONTINUATIONS` continuations run after
+/// `MAX_VOICE_WINDOW_SYNC_PASSES` passes before waiting for the next real
+/// event or timer tick.
+pub(crate) fn sync_voice_window_from_message_with(host: &impl VoiceSyncHost) {
+    sync_voice_window_inner(host, true);
+}
+
+/// Called when any edit session guard ends. When the last guard clears and a
+/// voice sync was requested while the lock was held, posts at most one
+/// `VOICE_SYNC_WINDOW_MESSAGE`.
+pub(crate) fn on_edit_session_guard_exit_with(host: &impl VoiceSyncHost) {
+    if !host.in_edit_session() && host.take_sync_needed_after_edit() {
+        host.post_sync_message_once();
+    }
+}
+
+fn sync_voice_window_inner(host: &impl VoiceSyncHost, from_message: bool) {
+    if !from_message {
+        host.reset_sync_continuations();
+    }
     if host.in_edit_session() {
-        host.defer_sync_via_message();
+        host.mark_sync_needed_in_edit_session();
         return;
     }
     for pass in 0..MAX_VOICE_WINDOW_SYNC_PASSES {
@@ -598,15 +676,18 @@ pub(crate) fn sync_voice_window_with(host: &impl VoiceSyncHost) {
                 }
                 if host.in_edit_session() {
                     if dirty || host.needs_another_pass() {
-                        host.defer_sync_via_message();
+                        host.mark_sync_needed_in_edit_session();
                     }
                     return;
                 }
                 if !dirty && !host.needs_another_pass() {
+                    host.reset_sync_continuations();
                     return;
                 }
                 if pass + 1 == MAX_VOICE_WINDOW_SYNC_PASSES {
-                    host.defer_sync_via_message();
+                    if host.consume_sync_continuation() {
+                        host.post_sync_message_once();
+                    }
                     return;
                 }
             }

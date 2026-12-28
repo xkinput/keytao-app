@@ -70,6 +70,7 @@ use crate::{
         CaretPosition, SharedState, TsfState, WeakState,
     },
     voice_runtime::{
+        on_edit_session_guard_exit_with, sync_voice_window_from_message_with,
         sync_voice_window_with, ReattachOutcome, VoiceSyncHost, VoiceWindowDesired, VoiceWorker,
     },
     voice_state::{
@@ -134,10 +135,11 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if let Some(state) = window_target(hwnd).and_then(|t| t.state.upgrade()) {
                 if let Ok(mut st) = state.try_borrow_mut() {
                     st.voice_win.mark_display_dirty();
+                    st.voice_win.reset_sync_continuations();
                 }
+                post_sync_voice_window(&state);
             }
             let _ = PostMessageW(hwnd, CLEAR_HOST_BACKDROP_MESSAGE, WPARAM(0), LPARAM(0));
-            let _ = PostMessageW(hwnd, VOICE_SYNC_WINDOW_MESSAGE, WPARAM(0), LPARAM(0));
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             if let Some(state) = window_target(hwnd).and_then(|t| t.state.upgrade()) {
@@ -157,7 +159,8 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         VOICE_SYNC_WINDOW_MESSAGE => {
             if let Some(state) = window_target(hwnd).and_then(|t| t.state.upgrade()) {
-                sync_voice_window(&state);
+                state.borrow_mut().voice_win.on_sync_message_received();
+                sync_voice_window_from_message(&state);
             }
             return LRESULT(0);
         }
@@ -240,30 +243,52 @@ unsafe fn voice_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn post_window_message(hwnd_raw: isize, msg: u32) {
+fn post_window_message(hwnd_raw: isize, msg: u32) -> bool {
     if hwnd_raw == 0 {
-        return;
+        return false;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
-        if IsWindow(hwnd).as_bool() {
-            let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
-        }
+        IsWindow(hwnd).as_bool() && PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0)).is_ok()
     }
 }
 
 fn post_rpc_result_hwnd(hwnd_raw: isize) {
-    post_window_message(hwnd_raw, VOICE_RPC_RESULT_MESSAGE);
+    let _ = post_window_message(hwnd_raw, VOICE_RPC_RESULT_MESSAGE);
 }
 
-/// Posted continuation used when a voice state/caret update happens inside a
-/// TSF `DoEditSession` or after `MAX_VOICE_WINDOW_SYNC_PASSES`.
+fn edit_session_active(st: &TsfState) -> bool {
+    st.ime_write_session_active
+        || st.caret_probe_session_in_progress
+        || st.voice_edit_session_active
+}
+
+/// Posts at most one `VOICE_SYNC_WINDOW_MESSAGE` when no edit session flag is
+/// set. If an edit session is active, remembers that sync is needed so the
+/// last exiting edit session guard posts once.
 pub(crate) fn post_sync_voice_window(shared_state: &SharedState) {
-    let hwnd_raw = shared_state
-        .borrow()
-        .voice_result_hwnd
-        .load(Ordering::Acquire);
-    post_window_message(hwnd_raw, VOICE_SYNC_WINDOW_MESSAGE);
+    let hwnd_raw = {
+        let mut st = shared_state.borrow_mut();
+        if edit_session_active(&st) {
+            st.voice_win.mark_sync_needed_in_edit_session();
+            return;
+        }
+        if !st.voice_win.try_mark_sync_message_posted() {
+            return;
+        }
+        st.voice_result_hwnd.load(Ordering::Acquire)
+    };
+    if !post_window_message(hwnd_raw, VOICE_SYNC_WINDOW_MESSAGE) {
+        shared_state
+            .borrow_mut()
+            .voice_win
+            .clear_sync_message_posted();
+        let _ = shared_state
+            .borrow()
+            .candidate_win
+            .as_ref()
+            .is_some_and(crate::candidate_win::CandidateWindow::post_pending_ime_ui);
+    }
 }
 
 struct FadeOutSnapshot {
@@ -951,10 +976,7 @@ impl VoiceSyncHost for TsfVoiceSyncHost<'_> {
     type Caret = CaretPosition;
 
     fn in_edit_session(&self) -> bool {
-        let st = self.shared_state.borrow();
-        st.ime_write_session_active
-            || st.caret_probe_session_in_progress
-            || st.voice_edit_session_active
+        edit_session_active(&self.shared_state.borrow())
     }
 
     fn begin_sync_pass(&self) -> Option<(u64, VoiceWindow, VoiceWindowDesired<CaretPosition>)> {
@@ -1006,8 +1028,35 @@ impl VoiceSyncHost for TsfVoiceSyncHost<'_> {
         self.shared_state.borrow().voice_win.is_dirty()
     }
 
-    fn defer_sync_via_message(&self) {
-        self.shared_state.borrow_mut().voice_win.mark_dirty();
+    fn mark_sync_needed_in_edit_session(&self) {
+        self.shared_state
+            .borrow_mut()
+            .voice_win
+            .mark_sync_needed_in_edit_session();
+    }
+
+    fn take_sync_needed_after_edit(&self) -> bool {
+        self.shared_state
+            .borrow_mut()
+            .voice_win
+            .take_sync_needed_after_edit()
+    }
+
+    fn reset_sync_continuations(&self) {
+        self.shared_state
+            .borrow_mut()
+            .voice_win
+            .reset_sync_continuations();
+    }
+
+    fn consume_sync_continuation(&self) -> bool {
+        self.shared_state
+            .borrow_mut()
+            .voice_win
+            .consume_sync_continuation()
+    }
+
+    fn post_sync_message_once(&self) {
         post_sync_voice_window(self.shared_state);
     }
 }
@@ -1018,6 +1067,16 @@ impl VoiceSyncHost for TsfVoiceSyncHost<'_> {
 pub(crate) fn sync_voice_window(shared_state: &SharedState) {
     let host = TsfVoiceSyncHost { shared_state };
     sync_voice_window_with(&host);
+}
+
+fn sync_voice_window_from_message(shared_state: &SharedState) {
+    let host = TsfVoiceSyncHost { shared_state };
+    sync_voice_window_from_message_with(&host);
+}
+
+pub(crate) fn on_edit_session_guard_exit(shared_state: &SharedState) {
+    let host = TsfVoiceSyncHost { shared_state };
+    on_edit_session_guard_exit_with(&host);
 }
 
 pub(crate) fn sync_voice_window_if_dirty(shared_state: &SharedState) {
