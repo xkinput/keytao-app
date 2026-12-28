@@ -1,6 +1,8 @@
 package ink.rea.keytao_app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -122,10 +124,11 @@ class KeytaoRowLayoutTest {
             KeyHitBox(0f, 0f, 30f, 40f),
             KeyHitBox(70f, 0f, 100f, 40f),
         )
-        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(15f, 20f, boxes))
-        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(45f, 20f, boxes))
-        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(55f, 20f, boxes))
-        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(85f, 20f, boxes))
+        val surface = KeyTouchSurface(0f, 0f, 100f, 40f)
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(15f, 20f, boxes, surface))
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(45f, 20f, boxes, surface))
+        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(55f, 20f, boxes, surface))
+        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(85f, 20f, boxes, surface))
     }
 
     @Test
@@ -137,10 +140,11 @@ class KeytaoRowLayoutTest {
             KeyHitBox(46f, 10f, 86f, 50f),
             KeyHitBox(80f, 56f, 120f, 96f),
         )
+        val surface = KeyTouchSurface(0f, 0f, 120f, 100f)
         // Tap inside row 1's gapLeft blank directly below row 0's first key: must hit row 1's key (index 2).
-        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(20f, 76f, boxes))
+        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(20f, 76f, boxes, surface))
         // Tap above row 0 (y=4 < row0.top=10) directly above row 1's rightmost key: must hit row 0 (index 1).
-        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(110f, 4f, boxes))
+        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(110f, 4f, boxes, surface))
     }
 
     @Test
@@ -154,96 +158,191 @@ class KeytaoRowLayoutTest {
             KeyHitBox(0f, 46f, 40f, 86f),
             KeyHitBox(46f, 46f, 86f, 86f),
         )
+        val surface = KeyTouchSurface(0f, 0f, 132f, 86f)
         // Row gap between [7] and [4] at x=20, y=42: must stay with [7] (not jump to spanning Enter).
-        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(20f, 42f, boxes))
-        assertEquals(3, KeytaoRowLayout.findNearestKeyIndex(20f, 44f, boxes))
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(20f, 42f, boxes, surface))
+        assertEquals(3, KeytaoRowLayout.findNearestKeyIndex(20f, 44f, boxes, surface))
         // Column gap between [5] and spanning [Enter] splits evenly.
-        assertEquals(4, KeytaoRowLayout.findNearestKeyIndex(88f, 66f, boxes))
-        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(90f, 66f, boxes))
+        assertEquals(4, KeytaoRowLayout.findNearestKeyIndex(88f, 66f, boxes, surface))
+        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(90f, 66f, boxes, surface))
     }
 
     @Test
     fun `release and hold stay accepted inside touch area and cap slop, and cancel when slid away`() {
-        // Surface y=50..200; row 0 y=60..100 (space above row 0 = 50..60); row 1 y=106..146
+        // Drawn keyboard surface x=0..106, y=50..200; outer margin 10px on left and right.
         val boxes = listOf(
             KeyHitBox(10f, 60f, 50f, 100f),   // 0: key '1'
             KeyHitBox(56f, 60f, 96f, 100f),   // 1: key '2'
             KeyHitBox(10f, 106f, 50f, 146f),  // 2: key '4'
             KeyHitBox(56f, 106f, 96f, 146f),  // 3: key '5'
         )
-        val surfaceTop = 50f
-        val surfaceBottom = 200f
+        val surface = KeyTouchSurface(0f, 50f, 106f, 200f)
         val capSlop = 8f
 
         // Tap in exact column gap between '1' and '2' (x=52, y=80) snaps to '1' and accepts release + hold.
-        val colGapKey = KeytaoRowLayout.findNearestKeyIndex(52f, 80f, boxes)!!
+        val colGapKey = KeytaoRowLayout.findNearestKeyIndex(52f, 80f, boxes, surface)!!
         assertEquals(0, colGapKey)
-        assertTrue(KeytaoRowLayout.isInKeyTouchArea(colGapKey, 52.5f, 80f, boxes, surfaceTop, surfaceBottom, 0f))
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(colGapKey, 52.5f, 80f, boxes, surface, 0f))
         assertTrue(
             KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = colGapKey, x = 52f, y = 80f, downX = 52f, downY = 80f,
                 originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
-                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                boxes = boxes, surface = surface,
                 capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
             ),
         )
 
         // Tap in row gap between '1' and '4' (x=30, y=102) snaps to '1' and accepts release.
-        val rowGapKey = KeytaoRowLayout.findNearestKeyIndex(30f, 102f, boxes)!!
+        val rowGapKey = KeytaoRowLayout.findNearestKeyIndex(30f, 102f, boxes, surface)!!
         assertEquals(0, rowGapKey)
         assertTrue(
             KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = rowGapKey, x = 30f, y = 102f, downX = 30f, downY = 102f,
                 originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
-                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                boxes = boxes, surface = surface,
                 capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
             ),
         )
 
         // Tap above row 0 (x=30, y=54) snaps to '1' and accepts release + hold.
-        val aboveRow0Key = KeytaoRowLayout.findNearestKeyIndex(30f, 54f, boxes)!!
+        val aboveRow0Key = KeytaoRowLayout.findNearestKeyIndex(30f, 54f, boxes, surface)!!
         assertEquals(0, aboveRow0Key)
-        assertTrue(KeytaoRowLayout.isInKeyTouchArea(aboveRow0Key, 30f, 55f, boxes, surfaceTop, surfaceBottom, 0f))
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(aboveRow0Key, 30f, 55f, boxes, surface, 0f))
         assertTrue(
             KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = aboveRow0Key, x = 30f, y = 54f, downX = 30f, downY = 54f,
                 originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
-                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                boxes = boxes, surface = surface,
                 capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
             ),
         )
+
+        // Outer keys own the outer margin strips up to the edges of the view (0 and width - eps).
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(0f, 80f, boxes, surface))
+        assertEquals(1, KeytaoRowLayout.findNearestKeyIndex(105.9f, 80f, boxes, surface))
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(0, 0f, 80f, boxes, surface, capSlop))
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(1, 105.9f, 80f, boxes, surface, capSlop))
 
         // Tap on '1' and drift within cap slop (x=57, y=80: inside '2' by 1px, within 8px of '1') -> accepted.
         assertTrue(
             KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = 0, x = 57f, y = 80f, downX = 48f, downY = 80f,
                 originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
-                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                boxes = boxes, surface = surface,
                 capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
             ),
         )
 
         // Tap on '1' and slide far away onto '2' (x=80, y=80) without retargeting -> cancelled!
-        assertTrue(
-            !KeytaoRowLayout.shouldAcceptKeyRelease(
+        assertFalse(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = 0, x = 80f, y = 80f, downX = 30f, downY = 80f,
                 originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
-                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                boxes = boxes, surface = surface,
                 capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
             ),
         )
         // Hold move onto '2' (x=80, y=80) cancels long press / repeat.
-        assertTrue(!KeytaoRowLayout.isInKeyTouchArea(0, 80f, 80f, boxes, surfaceTop, surfaceBottom, 0f))
+        assertFalse(KeytaoRowLayout.isInKeyTouchArea(0, 80f, 80f, boxes, surface, 0f))
 
-        // Slide above bar (y=40 < surfaceTop, > capSlop above row 0) -> cancelled!
+        // Outside all four sides of the drawn keyboard: no key, hold/repeat stops, release cancels
+        // even with cap slop or Backspace hold tolerance (14dp > outer margin).
+        val backspaceHoldTol = 14f
+        val outsidePoints = listOf(
+            Triple(0, -1f, 80f),       // left of view
+            Triple(1, 106f, 80f),      // right edge (exclusive)
+            Triple(1, 200f, 80f),      // far right (floating/one-handed slide-off)
+            Triple(0, 30f, 49.5f),     // above surfaceTop
+            Triple(2, 30f, 200f),      // below surfaceBottom (exclusive)
+            Triple(3, 80f, 220f),      // far below drawn keyboard
+        )
+        for ((keyIndex, ox, oy) in outsidePoints) {
+            assertNull("outside ($ox,$oy) must return null key", KeytaoRowLayout.findNearestKeyIndex(ox, oy, boxes, surface))
+            assertFalse(
+                "outside ($ox,$oy) must stop long press / repeat even with hold tolerance",
+                KeytaoRowLayout.isInKeyTouchArea(keyIndex, ox, oy, boxes, surface, backspaceHoldTol),
+            )
+            assertFalse(
+                "outside ($ox,$oy) must cancel tap release",
+                KeytaoRowLayout.shouldAcceptKeyRelease(
+                    pressedKeyIndex = keyIndex, x = ox, y = oy, downX = 30f, downY = 80f,
+                    originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
+                    boxes = boxes, surface = surface,
+                    capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
+                ),
+            )
+        }
+
+        // Slide out off right edge then slide back into key '2': outside cancels, back in accepts.
+        assertFalse(KeytaoRowLayout.isInKeyTouchArea(1, 140f, 80f, boxes, surface, capSlop))
+        assertTrue(KeytaoRowLayout.isInKeyTouchArea(1, 76f, 80f, boxes, surface, capSlop))
         assertTrue(
-            !KeytaoRowLayout.shouldAcceptKeyRelease(
-                pressedKeyIndex = 0, x = 30f, y = 40f, downX = 30f, downY = 80f,
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 1, x = 76f, y = 80f, downX = 76f, downY = 80f,
                 originKeyWidthPx = 40f, swipeDirection = SwipeDirection.TAP, composingSpace = false,
-                boxes = boxes, surfaceTop = surfaceTop, surfaceBottom = surfaceBottom,
+                boxes = boxes, surface = surface,
                 capSlopPx = capSlop, minVerticalSwipeHorizontalLimitPx = 16f,
             ),
         )
+    }
+
+    @Test
+    fun `alternatives popup, page tabs, and bottom row never hit outside the drawn keyboard`() {
+        val viewWidth = 320f
+        val keyboardBottom = 260f
+
+        // 1. Popup of alternatives: selection band clamped to [0, viewWidth) x [0, keyboardBottom).
+        val altBounds = KeytaoRowLayout.alternateSelectionBounds(
+            panelTop = 40f,
+            panelBottom = 84f,
+            keyBottom = 250f,
+            viewWidth = viewWidth,
+            keyboardBottom = keyboardBottom,
+            topPadPx = 56f,
+            bottomPadPx = 88f,
+        )
+        assertEquals(0f, altBounds.left, 0.001f)
+        assertEquals(0f, altBounds.top, 0.001f)
+        assertEquals(viewWidth, altBounds.right, 0.001f)
+        assertEquals(keyboardBottom, altBounds.bottom, 0.001f)
+        val tracker = AlternateSelectionTracker(startX = 120f, movementThreshold = 8f)
+        // Inside selects cleanly; outside all 4 sides returns null; sliding back inside restores selection.
+        assertEquals(0, tracker.selectedIndex(120f, altBounds.contains(120f, 60f), panelLeft = 80f, itemWidth = 40f, itemCount = 3))
+        assertNull(tracker.selectedIndex(-1f, altBounds.contains(-1f, 60f), panelLeft = 80f, itemWidth = 40f, itemCount = 3))
+        assertNull(tracker.selectedIndex(viewWidth, altBounds.contains(viewWidth, 60f), panelLeft = 80f, itemWidth = 40f, itemCount = 3))
+        assertNull(tracker.selectedIndex(120f, altBounds.contains(120f, -1f), panelLeft = 80f, itemWidth = 40f, itemCount = 3))
+        assertNull(tracker.selectedIndex(120f, altBounds.contains(120f, keyboardBottom), panelLeft = 80f, itemWidth = 40f, itemCount = 3))
+        assertEquals(2, tracker.selectedIndex(180f, altBounds.contains(180f, 60f), panelLeft = 80f, itemWidth = 40f, itemCount = 3))
+
+        // 2. Page tabs zone: outer tabs/actions own up to 0 and viewWidth, outside all 4 sides returns null.
+        val tabBoxes = listOf(
+            KeyHitBox(6f, 6f, 44f, 44f),
+            KeyHitBox(48f, 6f, 120f, 44f),
+            KeyHitBox(276f, 6f, 314f, 44f),
+        )
+        val tabSurface = KeyTouchSurface(0f, 0f, viewWidth, 50f)
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(0f, 25f, tabBoxes, tabSurface))
+        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(viewWidth - 0.5f, 25f, tabBoxes, tabSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(-1f, 25f, tabBoxes, tabSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(viewWidth, 25f, tabBoxes, tabSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(25f, -1f, tabBoxes, tabSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(25f, 50f, tabBoxes, tabSurface))
+
+        // 3. Bottom row zone (footer): outer keys own up to view edges; outside all 4 sides returns null & stops Backspace repeat.
+        val footerBoxes = listOf(
+            KeyHitBox(6f, 210f, 54f, 254f),   // ABC
+            KeyHitBox(220f, 210f, 264f, 254f), // Backspace
+            KeyHitBox(268f, 210f, 314f, 254f), // Enter
+        )
+        val footerSurface = KeyTouchSurface(0f, 204f, viewWidth, keyboardBottom)
+        assertEquals(0, KeytaoRowLayout.findNearestKeyIndex(0f, 230f, footerBoxes, footerSurface))
+        assertEquals(2, KeytaoRowLayout.findNearestKeyIndex(viewWidth - 0.5f, 230f, footerBoxes, footerSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(-1f, 230f, footerBoxes, footerSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(viewWidth, 230f, footerBoxes, footerSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(240f, 203f, footerBoxes, footerSurface))
+        assertNull(KeytaoRowLayout.findNearestKeyIndex(240f, keyboardBottom, footerBoxes, footerSurface))
+        assertFalse(KeytaoRowLayout.isInKeyTouchArea(1, 240f, keyboardBottom, footerBoxes, footerSurface, capSlopPx = 14f))
+        assertFalse(KeytaoRowLayout.isInKeyTouchArea(2, viewWidth + 10f, 230f, footerBoxes, footerSurface, capSlopPx = 14f))
     }
 
     @Test

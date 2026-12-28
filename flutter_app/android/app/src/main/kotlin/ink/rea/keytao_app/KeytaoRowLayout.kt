@@ -29,6 +29,16 @@ internal data class KeyHitBox(
         x >= left - slop && x < right + slop && y >= top - slop && y < bottom + slop
 }
 
+internal data class KeyTouchSurface(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    fun contains(x: Float, y: Float): Boolean =
+        right > left && bottom > top && x >= left && x < right && y >= top && y < bottom
+}
+
 internal object KeytaoRowLayout {
     const val MIN_BAR_INSET_DP = 4f
     const val MIN_BAR_CONTROL_HEIGHT_DP = 30f
@@ -172,8 +182,9 @@ internal object KeytaoRowLayout {
         x: Float,
         y: Float,
         boxes: List<KeyHitBox>,
+        surface: KeyTouchSurface,
     ): Int? {
-        if (boxes.isEmpty()) return null
+        if (boxes.isEmpty() || !surface.contains(x, y)) return null
         for (index in boxes.indices) {
             if (boxes[index].contains(x, y)) return index
         }
@@ -238,18 +249,17 @@ internal object KeytaoRowLayout {
         x: Float,
         y: Float,
         boxes: List<KeyHitBox>,
-        surfaceTop: Float,
-        surfaceBottom: Float,
+        surface: KeyTouchSurface,
         capSlopPx: Float = 0f,
     ): Boolean {
+        if (!surface.contains(x, y)) return false
         val box = boxes.getOrNull(keyIndex) ?: return false
         if (capSlopPx > 0f) {
             if (box.containsExpanded(x, y, capSlopPx)) return true
         } else if (box.contains(x, y)) {
             return true
         }
-        if (y < surfaceTop || y >= surfaceBottom) return false
-        return findNearestKeyIndex(x, y, boxes) == keyIndex
+        return findNearestKeyIndex(x, y, boxes, surface) == keyIndex
     }
 
     fun shouldAcceptKeyRelease(
@@ -262,13 +272,12 @@ internal object KeytaoRowLayout {
         swipeDirection: SwipeDirection,
         composingSpace: Boolean,
         boxes: List<KeyHitBox>,
-        surfaceTop: Float,
-        surfaceBottom: Float,
+        surface: KeyTouchSurface,
         capSlopPx: Float,
         minVerticalSwipeHorizontalLimitPx: Float,
     ): Boolean {
         if (composingSpace) return true
-        if (isInKeyTouchArea(pressedKeyIndex, x, y, boxes, surfaceTop, surfaceBottom, capSlopPx)) {
+        if (isInKeyTouchArea(pressedKeyIndex, x, y, boxes, surface, capSlopPx)) {
             return true
         }
         return when (swipeDirection) {
@@ -281,6 +290,25 @@ internal object KeytaoRowLayout {
                 minHorizontalLimitPx = minVerticalSwipeHorizontalLimitPx,
             )
         }
+    }
+
+    fun alternateSelectionBounds(
+        panelTop: Float,
+        panelBottom: Float,
+        keyBottom: Float,
+        viewWidth: Float,
+        keyboardBottom: Float,
+        topPadPx: Float,
+        bottomPadPx: Float,
+    ): KeyTouchSurface {
+        val top = (panelTop - topPadPx).coerceAtLeast(0f)
+        val bottom = (maxOf(panelBottom, keyBottom) + bottomPadPx).coerceAtMost(keyboardBottom)
+        return KeyTouchSurface(
+            left = 0f,
+            top = top,
+            right = viewWidth.coerceAtLeast(0f),
+            bottom = bottom.coerceAtLeast(top),
+        )
     }
 
     private inline fun nearestHorizontally(
