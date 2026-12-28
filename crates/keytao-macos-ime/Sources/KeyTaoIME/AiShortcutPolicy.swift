@@ -117,6 +117,26 @@ struct KeyTaoAiShortcuts: Decodable, Equatable {
         return "\(base) (\(display))"
     }
 
+    func applyMenuTitles(
+        to menu: NSMenu,
+        assistantAction: Selector,
+        liveTranslateAction: Selector,
+        livePolishAction: Selector
+    ) {
+        for item in menu.items {
+            switch item.action {
+            case assistantAction:
+                item.title = menuTitle(base: "AI 润色与翻译", binding: assistant)
+            case liveTranslateAction:
+                item.title = menuTitle(base: "边输边译", binding: liveTranslate)
+            case livePolishAction:
+                item.title = menuTitle(base: "边输边润色", binding: livePolish)
+            default:
+                break
+            }
+        }
+    }
+
     private static func matches(
         _ binding: KeyTaoAiShortcutBinding,
         defaultKeyCode: Int,
@@ -219,9 +239,40 @@ final class KeyTaoAiShortcutsStore {
         return shortcuts
     }
 
-    func update(_ next: KeyTaoAiShortcuts) {
+    @discardableResult
+    func update(_ next: KeyTaoAiShortcuts) -> Bool {
         lock.lock()
+        let changed = shortcuts != next
         shortcuts = next
         lock.unlock()
+        return changed
+    }
+}
+
+struct KeyTaoSchemaChangeTracker {
+    private(set) var lastSchemaId: String?
+    private var sawPackageSwitcher = false
+
+    /// Records an observed schema ID from `KeyTaoImeState`.
+    /// Ignores empty IDs and the synthetic package-switcher menu schema.
+    /// Returns `true` when the active schema switched so AI shortcuts and
+    /// menus are reloaded just like after a reload request.
+    mutating func observe(schemaId: String, isPackageSwitcher: Bool) -> Bool {
+        if isPackageSwitcher || schemaId == ".keytao_packages" {
+            sawPackageSwitcher = true
+            return false
+        }
+        guard !schemaId.isEmpty else {
+            return false
+        }
+        let changed: Bool
+        if let previous = lastSchemaId {
+            changed = previous != schemaId
+        } else {
+            changed = sawPackageSwitcher
+        }
+        lastSchemaId = schemaId
+        sawPackageSwitcher = false
+        return changed
     }
 }

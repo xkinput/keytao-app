@@ -29,6 +29,7 @@ final class KeyTaoInputController: IMKInputController {
     private static weak var aiLiveController: KeyTaoInputController?
     private static var keyHandlingDepth = 0
     private static var shuttingDown = false
+    private static var schemaChangeTracker = KeyTaoSchemaChangeTracker()
 
     private var session: UnsafeMutableRawPointer?
     private var candidatePanel: CandidatePanel?
@@ -55,6 +56,7 @@ final class KeyTaoInputController: IMKInputController {
     private var keyPanelQueries: PanelQueries?
     private var panelQueryRevision: UInt64 = 0
     private var reloadObserver: NSObjectProtocol?
+    private var aiShortcutsObserver: NSObjectProtocol?
     private var stateObserver: NSObjectProtocol?
     private var deploymentObserver: NSObjectProtocol?
     private var showingDeploymentHint = false
@@ -124,6 +126,13 @@ final class KeyTaoInputController: IMKInputController {
         ) { [weak self] _ in
             self?.runtimeDidReload()
         }
+        aiShortcutsObserver = NotificationCenter.default.addObserver(
+            forName: KeyTaoRuntime.aiShortcutsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateCachedInputMenuTitles()
+        }
         stateObserver = NotificationCenter.default.addObserver(
             forName: KeyTaoRuntime.stateDidChangeNotification,
             object: nil,
@@ -145,6 +154,9 @@ final class KeyTaoInputController: IMKInputController {
         chordReleaseTimer?.invalidate()
         if let reloadObserver {
             NotificationCenter.default.removeObserver(reloadObserver)
+        }
+        if let aiShortcutsObserver {
+            NotificationCenter.default.removeObserver(aiShortcutsObserver)
         }
         if let stateObserver {
             NotificationCenter.default.removeObserver(stateObserver)
@@ -534,6 +546,12 @@ final class KeyTaoInputController: IMKInputController {
     private func apply(_ state: KeyTaoImeState, to sender: Any?, theme: ImeTheme = ImeThemeManager.shared.theme()) {
         // Every engine call funnels here; Lua may have just written a request file.
         KeyTaoRuntime.shared.requestClaims()
+        if Self.schemaChangeTracker.observe(
+            schemaId: state.schemaId,
+            isPackageSwitcher: state.isPackageSwitcher
+        ) {
+            KeyTaoRuntime.shared.requestAiShortcutsRefresh()
+        }
         let client = sender as? IMKTextInput
         let generation = inputContextGeneration.current
         let didCommit = !state.committed.isEmpty
@@ -1366,6 +1384,7 @@ final class KeyTaoInputController: IMKInputController {
     }
 
     private func runtimeDidReload() {
+        updateCachedInputMenuTitles()
         clearPendingSyntheticKeys()
         pendingCorrectionToken &+= 1
         let generation = invalidateInputContext()
@@ -1895,6 +1914,16 @@ final class KeyTaoInputController: IMKInputController {
     }
 
     private var cachedInputMenu: NSMenu?
+
+    private func updateCachedInputMenuTitles() {
+        guard let menu = cachedInputMenu else { return }
+        KeyTaoAiShortcutsStore.shared.current.applyMenuTitles(
+            to: menu,
+            assistantAction: #selector(openAiAssistant(_:)),
+            liveTranslateAction: #selector(toggleLiveTranslate(_:)),
+            livePolishAction: #selector(toggleLivePolish(_:))
+        )
+    }
 
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "KeyTao")
