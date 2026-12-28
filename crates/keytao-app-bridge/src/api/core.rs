@@ -2800,6 +2800,87 @@ pub async fn set_schema_model_parameters(
     )
 }
 
+#[flutter_rust_bridge::frb]
+pub struct SpeechModelStatusDto {
+    pub id: String,
+    pub kind: String,
+    pub installed: bool,
+    pub done: u64,
+    pub total: u64,
+    pub version: Option<String>,
+    pub size: Option<u64>,
+    pub installed_version: Option<String>,
+    pub installed_size: Option<u64>,
+    pub available_version: Option<String>,
+    pub available_size: Option<u64>,
+    pub model_path: Option<String>,
+}
+
+fn speech_model_status_dto(
+    status: keytao_app_core::speech_models::SpeechModelStatus,
+) -> SpeechModelStatusDto {
+    use keytao_app_core::speech_models::SpeechModelState;
+    let (kind, done, total, version, size) = match status.state {
+        SpeechModelState::None => ("none".into(), 0, 0, None, None),
+        SpeechModelState::Downloading { done, total } => {
+            ("downloading".into(), done, total, None, None)
+        }
+        SpeechModelState::Ready { version, size } => {
+            ("ready".into(), 0, 0, Some(version), Some(size))
+        }
+        SpeechModelState::Update { version, size } => {
+            ("update".into(), 0, 0, Some(version), Some(size))
+        }
+    };
+    SpeechModelStatusDto {
+        id: status.id,
+        kind,
+        installed: status.installed,
+        done,
+        total,
+        version,
+        size,
+        installed_version: status.installed_version,
+        installed_size: status.installed_size,
+        available_version: status.available_version,
+        available_size: status.available_size,
+        model_path: status.model_path,
+    }
+}
+
+pub async fn speech_model_status(check_remote: bool) -> Result<SpeechModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::speech_models::status(&state.core, user_root.as_deref(), check_remote)
+        .await
+        .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub async fn download_speech_model() -> Result<SpeechModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::speech_models::download(&state.core, user_root.as_deref())
+        .await
+        .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub fn cancel_speech_model_download() -> Result<(), String> {
+    let state = runtime::state()?;
+    keytao_app_core::speech_models::cancel(&state.core);
+    Ok(())
+}
+
+pub async fn delete_speech_model() -> Result<SpeechModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::speech_models::delete(&state.core, user_root.as_deref())
+        .await
+        .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
 pub fn rime_ice_status() -> Result<AddonStatusDto, String> {
     let state = runtime::state()?;
     runtime::dto(
