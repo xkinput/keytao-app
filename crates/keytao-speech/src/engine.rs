@@ -7,7 +7,8 @@ use std::time::SystemTime;
 use memmap2::Mmap;
 
 use crate::audio::{
-    MIN_TRANSCRIBE_SAMPLES, has_audible_signal, join_segments, split_long_audio,
+    FRAME_SAMPLES, MIN_TRANSCRIBE_SAMPLES, SAMPLE_RATE, has_audible_signal,
+    is_speech_like_frame_with_ratio, join_segments, rms_level, split_long_audio,
 };
 use crate::error::Error;
 use crate::gguf::{ModelInfo, parse_model_header_from_file};
@@ -53,6 +54,127 @@ pub(crate) struct KeytaoSvDecodeStats {
     pub speech_event_prob: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct KeytaoSvFrameToken {
+    pub frame: i32,
+    pub token_id: i32,
+    pub prob: f32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ContentDecodeStats {
+    pub total_audio_frames: i32,
+    pub blank_frames: i32,
+    pub written_tokens: i32,
+    pub mean_token_prob: f32,
+    pub first_content_frame: Option<i32>,
+    pub last_content_frame: Option<i32>,
+    pub lang_id: i32,
+    pub nospeech_prob: f32,
+}
+
+pub(crate) fn is_punctuation_char(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ','
+            | '?'
+            | '!'
+            | ':'
+            | ';'
+            | '-'
+            | '—'
+            | '–'
+            | '…'
+            | '"'
+            | '\''
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '。'
+            | '，'
+            | '？'
+            | '！'
+            | '、'
+            | '：'
+            | '；'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '「'
+            | '」'
+            | '·'
+            | '~'
+            | '～'
+    )
+}
+
+pub(crate) fn is_content_piece(piece: &str) -> bool {
+    if piece.is_empty() || (piece.starts_with("<|") && piece.ends_with("|>")) {
+        return false;
+    }
+    piece
+        .chars()
+        .any(|c| c != '\u{2581}' && !c.is_whitespace() && !is_punctuation_char(c))
+}
+
+pub(crate) fn compute_content_stats(
+    raw: &KeytaoSvDecodeStats,
+    frame_tokens: &[KeytaoSvFrameToken],
+    vocab: &[String],
+) -> ContentDecodeStats {
+    const TOKEN_SPECIAL_START: i32 = 24884;
+    let mut content_frames = 0i32;
+    let mut written_tokens = 0i32;
+    let mut prob_sum = 0.0f64;
+    let mut first_content_frame: Option<i32> = None;
+    let mut last_content_frame: Option<i32> = None;
+
+    for ft in frame_tokens {
+        if ft.token_id <= 2 || ft.token_id >= TOKEN_SPECIAL_START {
+            continue;
+        }
+        let Some(piece) = vocab.get(ft.token_id as usize) else {
+            continue;
+        };
+        if !is_content_piece(piece) {
+            continue;
+        }
+        content_frames += 1;
+        first_content_frame = Some(first_content_frame.map_or(ft.frame, |f| f.min(ft.frame)));
+        last_content_frame = Some(last_content_frame.map_or(ft.frame, |f| f.max(ft.frame)));
+        if ft.prob >= 0.0 {
+            prob_sum += f64::from(ft.prob);
+            written_tokens += 1;
+        }
+    }
+
+    let blank_frames = (raw.total_audio_frames - content_frames).max(0);
+    let mean_token_prob = if written_tokens > 0 {
+        (prob_sum / f64::from(written_tokens)) as f32
+    } else {
+        0.0
+    };
+    ContentDecodeStats {
+        total_audio_frames: raw.total_audio_frames,
+        blank_frames,
+        written_tokens,
+        mean_token_prob,
+        first_content_frame,
+        last_content_frame,
+        lang_id: raw.lang_id,
+        nospeech_prob: raw.nospeech_prob,
+    }
+}
+
 const KEYTAO_SV_OK: i32 = 0;
 const KEYTAO_SV_CANCELLED: i32 = 4;
 
@@ -78,7 +200,7 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> i32;
 
-    fn keytao_sv_transcribe_ids_ex(
+    fn keytao_sv_transcribe_ids_frames(
         handle: *mut KeytaoSvHandle,
         pcm: *const i16,
         n_samples: usize,
@@ -87,6 +209,9 @@ unsafe extern "C" {
         out_ids_cap: usize,
         out_len: *mut usize,
         out_stats: *mut KeytaoSvDecodeStats,
+        out_frames: *mut KeytaoSvFrameToken,
+        out_frames_cap: usize,
+        out_frames_len: *mut usize,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
@@ -258,6 +383,7 @@ pub struct Recognizer {
     handle: *mut KeytaoSvHandle,
     _mmap: Mmap,
     id_scratch: Vec<i32>,
+    frame_scratch: Vec<KeytaoSvFrameToken>,
 }
 
 // SAFETY: `Recognizer` owns its ggml handle and mmap exclusively; `&mut self` is required
@@ -273,6 +399,182 @@ impl Drop for Recognizer {
             }
             self.handle = std::ptr::null_mut();
         }
+    }
+}
+
+/// One SenseVoice LFR frame = 6 STFT hops of 160 samples = 960 samples (60 ms).
+const LFR_FRAME_SAMPLES: usize = 960;
+const LFR_WINDOW_TAIL_SAMPLES: usize = 400;
+
+/// Context margin kept on each side of the detected word span for second-pass decoding (0.40 s).
+const SECOND_PASS_MARGIN_SAMPLES: usize = SAMPLE_RATE * 4 / 10;
+
+/// Maximum cropped span length eligible for second-pass re-decoding (6 s).
+/// Prevents long multi-sentence chunks from incurring a costly redundant full-length second pass.
+const MAX_SECOND_PASS_SPAN_SAMPLES: usize = SAMPLE_RATE * 6;
+
+/// SenseVoiceSmall pinned `<|nospeech|>` language token ID.
+const TOKEN_NOSPEECH: i32 = 24992;
+
+/// Minimum content-token probability for single-token or sparse (`blank_ratio >= 0.90`) outputs.
+/// Measured on Tuning Half (0.40 s span margin):
+///   hard non-speech (plucked music / formant hum, tok=1): <= 0.615 (8/9), 1 outlier at 0.700
+///   real short answers (tok=1): >= 0.654 (ko/en/zh/yue)
+const MIN_CONTENT_PROB_SPARSE: f32 = 0.64;
+
+/// Minimum content-token probability for multi-token dense (`written_tokens >= 2 && blank < 0.90`)
+/// spans (e.g. 20%-volume short cuts in -50/-45 dBFS room noise).
+const MIN_CONTENT_PROB_DENSE: f32 = 0.36;
+
+/// First-pass high-confidence fallback threshold when a tight second-pass crop confuses language
+/// on a single very short syllable (e.g. Cantonese "好。" at p1 = 0.948..0.996 vs non-speech <= 0.915).
+const FIRST_PASS_HIGH_CONF_FALLBACK: f32 = 0.94;
+
+/// Decoded single-segment result carrying metadata used for cross-piece repetition filtering.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SegmentDecode {
+    pub text: String,
+    pub sparse_single_word: Option<String>,
+}
+
+/// Computes the sample slice `[start, end)` around `[first_frame, last_frame]` with `0.40 s` margin
+/// on both sides. Returns `None` if the piece is not substantially longer than the span (< 25% trimmed).
+pub(crate) fn compute_second_pass_span(
+    chunk_len: usize,
+    first_frame: i32,
+    last_frame: i32,
+) -> Option<(usize, usize)> {
+    if chunk_len < MIN_TRANSCRIBE_SAMPLES || first_frame < 0 || last_frame < first_frame {
+        return None;
+    }
+    let mut start = (first_frame as usize * LFR_FRAME_SAMPLES)
+        .saturating_sub(SECOND_PASS_MARGIN_SAMPLES);
+    let mut end = ((last_frame as usize + 1) * LFR_FRAME_SAMPLES
+        + LFR_WINDOW_TAIL_SAMPLES
+        + SECOND_PASS_MARGIN_SAMPLES)
+        .min(chunk_len);
+    if end.saturating_sub(start) < MIN_TRANSCRIBE_SAMPLES {
+        let mid = (start + end) / 2;
+        start = mid.saturating_sub(MIN_TRANSCRIBE_SAMPLES / 2);
+        end = (start + MIN_TRANSCRIBE_SAMPLES).min(chunk_len);
+        start = end.saturating_sub(MIN_TRANSCRIBE_SAMPLES);
+    }
+    let span_len = end.saturating_sub(start);
+    // Only re-decode when the full piece is much longer than the word span plus margins (>= 25% trimmed)
+    // and the word span itself is compact (<= 6 s).
+    if (MIN_TRANSCRIBE_SAMPLES..=MAX_SECOND_PASS_SPAN_SAMPLES).contains(&span_len)
+        && span_len * 4 <= chunk_len * 3
+    {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Returns true when a first-pass result with content tokens is doubtful enough to justify a
+/// second pass on the cropped word span (ordinary clear sentences return false and cost nothing).
+pub(crate) fn is_doubtful_first_pass(stats: &ContentDecodeStats) -> bool {
+    if stats.total_audio_frames <= 0 || stats.written_tokens <= 0 {
+        return false;
+    }
+    let blank_ratio = stats.blank_frames as f32 / stats.total_audio_frames as f32;
+    blank_ratio >= 0.94
+        || stats.mean_token_prob < 0.78
+        || stats.lang_id == TOKEN_NOSPEECH
+        || stats.nospeech_prob >= 0.5
+}
+
+/// Normalizes a single short word (1..=6 non-punctuation chars, no internal spaces) emitted from
+/// a long sparse piece (`>= 5 s`, `blank_ratio >= 0.96`, `mean_token_prob < 0.85`).
+pub(crate) fn sparse_single_word_key(
+    text: &str,
+    chunk_len: usize,
+    pass1_stats: &ContentDecodeStats,
+    final_stats: &ContentDecodeStats,
+) -> Option<String> {
+    if chunk_len < SAMPLE_RATE * 5
+        || final_stats.written_tokens != 1
+        || final_stats.mean_token_prob >= 0.85
+        || pass1_stats.total_audio_frames <= 0
+    {
+        return None;
+    }
+    let br1 = pass1_stats.blank_frames as f32 / pass1_stats.total_audio_frames as f32;
+    if br1 < 0.96 {
+        return None;
+    }
+    let trimmed = text.trim();
+    let mut norm = String::new();
+    for c in trimmed.chars() {
+        if c.is_whitespace() {
+            if !norm.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if is_punctuation_char(c) {
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            norm.push(lc);
+        }
+    }
+    let n_chars = norm.chars().count();
+    if (1..=6).contains(&n_chars) {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
+/// Fallback energy-burst locator used only when Pass 1 emitted zero content tokens on a `>= 3 s`
+/// chunk (e.g. a very quiet 20%-volume monosyllable after 8 s of -45 dBFS room noise).
+/// Returns `None` for steady noise, tones, clicks, or music spanning the full chunk.
+pub(crate) fn find_localized_speech_span(chunk: &[i16]) -> Option<(usize, usize)> {
+    if chunk.len() < SAMPLE_RATE * 3 {
+        return None;
+    }
+    let frames = chunk.as_chunks::<FRAME_SAMPLES>().0;
+    if frames.len() < 150 {
+        return None;
+    }
+    let mut levels: Vec<f32> = frames.iter().map(|f| rms_level(f)).collect();
+    levels.sort_by(|a, b| a.total_cmp(b));
+    let floor = levels[levels.len() * 15 / 100];
+
+    let mut run = 0usize;
+    let mut dip = 0usize;
+    let mut run_start = 0usize;
+    let mut first_burst: Option<usize> = None;
+    let mut last_burst: Option<usize> = None;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        if is_speech_like_frame_with_ratio(frame, floor, 1.8) {
+            if run == 0 {
+                run_start = idx;
+            }
+            run += 1;
+            dip = 0;
+            if run >= 4 {
+                first_burst = Some(first_burst.map_or(run_start, |f| f.min(run_start)));
+                last_burst = Some(idx);
+            }
+        } else if run > 0 && dip == 0 {
+            dip = 1;
+        } else {
+            run = 0;
+            dip = 0;
+        }
+    }
+
+    let (f0, f1) = (first_burst?, last_burst?);
+    let start = (f0 * FRAME_SAMPLES).saturating_sub(SECOND_PASS_MARGIN_SAMPLES);
+    let end = ((f1 + 1) * FRAME_SAMPLES + SECOND_PASS_MARGIN_SAMPLES).min(chunk.len());
+    let span_len = end.saturating_sub(start);
+    if span_len >= MIN_TRANSCRIBE_SAMPLES && span_len * 4 <= chunk.len() * 3 {
+        Some((start, end))
+    } else {
+        None
     }
 }
 
@@ -370,6 +672,7 @@ impl Recognizer {
             handle,
             _mmap: mmap,
             id_scratch: vec![0i32; 2048],
+            frame_scratch: vec![KeytaoSvFrameToken::default(); 1024],
         })
     }
 
@@ -404,26 +707,31 @@ impl Recognizer {
         Ok(())
     }
 
-    pub(crate) fn transcribe_chunk_with_stats(
+    pub(crate) fn transcribe_chunk_with_content_stats(
         &mut self,
         samples: &[i16],
         cancel: &AtomicBool,
-    ) -> Result<(Vec<i32>, KeytaoSvDecodeStats), Error> {
+    ) -> Result<(Vec<i32>, ContentDecodeStats, KeytaoSvDecodeStats), Error> {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
         self.verify_mapping_intact()?;
         if samples.is_empty() {
-            return Ok((Vec::new(), KeytaoSvDecodeStats::default()));
+            return Ok((
+                Vec::new(),
+                ContentDecodeStats::default(),
+                KeytaoSvDecodeStats::default(),
+            ));
         }
         let mut out_len: usize = 0;
+        let mut out_frames_len: usize = 0;
         let mut stats = KeytaoSvDecodeStats::default();
         let mut err_buf = [0 as c_char; 512];
         // SAFETY: AtomicBool has the exact size and alignment of u8/bool; C++ reads it
         // atomically with relaxed ordering.
         let cancel_ptr = (cancel as *const AtomicBool).cast::<u8>();
         let status = unsafe {
-            keytao_sv_transcribe_ids_ex(
+            keytao_sv_transcribe_ids_frames(
                 self.handle,
                 samples.as_ptr(),
                 samples.len(),
@@ -432,6 +740,9 @@ impl Recognizer {
                 self.id_scratch.len(),
                 &mut out_len,
                 &mut stats,
+                self.frame_scratch.as_mut_ptr(),
+                self.frame_scratch.len(),
+                &mut out_frames_len,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -442,7 +753,12 @@ impl Recognizer {
         if status != KEYTAO_SV_OK {
             return Err(Error::Engine(c_err_string(&err_buf)));
         }
-        Ok((self.id_scratch[..out_len].to_vec(), stats))
+        let content = compute_content_stats(
+            &stats,
+            &self.frame_scratch[..out_frames_len],
+            &self.vocab,
+        );
+        Ok((self.id_scratch[..out_len].to_vec(), content, stats))
     }
 
     /// Runs a single <= 30 s chunk through SenseVoice and returns the raw greedy CTC token IDs
@@ -452,7 +768,7 @@ impl Recognizer {
         samples: &[i16],
         cancel: &AtomicBool,
     ) -> Result<Vec<i32>, Error> {
-        let (ids, _stats) = self.transcribe_chunk_with_stats(samples, cancel)?;
+        let (ids, _content, _raw) = self.transcribe_chunk_with_content_stats(samples, cancel)?;
         Ok(ids)
     }
 
@@ -476,63 +792,174 @@ impl Recognizer {
         replaced.trim().to_string()
     }
 
-    /// Evaluates SenseVoice's own language tag (`<|nospeech|>`), blank-frame share, and mean
-    /// written-token probability to reject noise/hum/breathing hallucinations while preserving
-    /// quiet speech and speech over background music, singing, TV, or applause.
+    /// Evaluates SenseVoice's own language tag (`<|nospeech|>`), content-only blank-frame share,
+    /// and content-only mean written-token probability to reject noise/hum/music hallucinations
+    /// while preserving quiet speech and speech over background music, singing, TV, or applause.
+    /// Punctuation tokens count neither for `mean_token_prob` nor as non-blank frames.
     /// Acoustic event tags (`<|BGM|>`, `<|Applause|>`, etc.) do not reject speech.
-    pub(crate) fn accept_decoded_speech(stats: &KeytaoSvDecodeStats, text: &str) -> bool {
-        const TOKEN_NOSPEECH: i32 = 24992;
-
+    pub(crate) fn accept_decoded_speech(stats: &ContentDecodeStats, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
-        let has_content = text.chars().any(|c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '.' | ','
-                        | '?'
-                        | '!'
-                        | ':'
-                        | ';'
-                        | '-'
-                        | '—'
-                        | '…'
-                        | '"'
-                        | '\''
-                        | '('
-                        | ')'
-                        | '。'
-                        | '，'
-                        | '？'
-                        | '！'
-                        | '、'
-                        | '：'
-                        | '；'
-                        | '“'
-                        | '”'
-                        | '‘'
-                        | '’'
-                )
-        });
+        let has_content = text
+            .chars()
+            .any(|c| !c.is_whitespace() && !is_punctuation_char(c));
         if !has_content || stats.written_tokens <= 0 || stats.total_audio_frames <= 0 {
             return false;
         }
         if stats.lang_id == TOKEN_NOSPEECH || stats.nospeech_prob >= 0.5 {
             return false;
         }
-        // Measured gap across 4 samples (clean/music/singing/applause/fan/room noise) vs
-        // pure non-speech (music/singing/hum/white/breathing/clicks/applause):
-        //   non-speech with content: mean_token_prob <= 0.547 (<= 0.479 at >= 3 s, blank >= 0.960)
-        //   audible speech:          mean_token_prob >= 0.696 (blank <= 0.896)
-        if stats.mean_token_prob < 0.62 {
+        let blank_ratio = stats.blank_frames as f32 / stats.total_audio_frames as f32;
+        if stats.written_tokens >= 2 && blank_ratio < 0.90 {
+            return stats.mean_token_prob >= MIN_CONTENT_PROB_DENSE;
+        }
+        if stats.mean_token_prob < MIN_CONTENT_PROB_SPARSE {
             return false;
         }
-        let blank_ratio = stats.blank_frames as f32 / stats.total_audio_frames as f32;
         if blank_ratio >= 0.94 && stats.mean_token_prob < 0.78 {
             return false;
         }
         true
+    }
+
+    /// Decodes a single `<= 30 s` chunk with optional second-pass span re-decoding when Pass 1
+    /// is doubtful (or empty on a long noisy chunk with a localized speech burst).
+    fn decode_single_chunk(
+        &mut self,
+        chunk: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<SegmentDecode, Error> {
+        if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(chunk) {
+            return Ok(SegmentDecode::default());
+        }
+
+        let (ids1, stats1, _raw1) = self.transcribe_chunk_with_content_stats(chunk, cancel)?;
+        let text1 = self.detokenize(&ids1);
+
+        if stats1.written_tokens == 0 {
+            // Pass 1 emitted no content tokens; on long noisy chunks check for a localized
+            // speech burst so a quiet short answer after 3-8 s of room noise is not lost.
+            if let Some((s0, s1)) = find_localized_speech_span(chunk) {
+                let (ids2, stats2, _raw2) =
+                    self.transcribe_chunk_with_content_stats(&chunk[s0..s1], cancel)?;
+                let text2 = self.detokenize(&ids2);
+                if Self::accept_decoded_speech(&stats2, &text2) {
+                    let key = sparse_single_word_key(&text2, chunk.len(), &stats1, &stats2);
+                    return Ok(SegmentDecode {
+                        text: text2,
+                        sparse_single_word: key,
+                    });
+                }
+            }
+            return Ok(SegmentDecode::default());
+        }
+
+        // Fast path: clear ordinary speech never triggers a second pass.
+        if !is_doubtful_first_pass(&stats1) {
+            return Ok(SegmentDecode {
+                text: text1,
+                sparse_single_word: None,
+            });
+        }
+
+        // Doubtful first pass with words: if the piece is much longer than the word span + margins,
+        // re-decode the cropped span and judge/use that second result.
+        // Skip cropping very short (< 2 s) pieces whose Pass 1 already passes the acceptance rule,
+        // so short zero-wait utterances with a 1 s tail are not over-cropped.
+        let p1_accepted = Self::accept_decoded_speech(&stats1, &text1);
+        let allow_second_pass = !p1_accepted || chunk.len() >= SAMPLE_RATE * 2;
+        if allow_second_pass
+            && let (Some(f0), Some(f1)) = (stats1.first_content_frame, stats1.last_content_frame)
+            && let Some((s0, s1)) = compute_second_pass_span(chunk.len(), f0, f1)
+        {
+            let (ids2, stats2, _raw2) =
+                self.transcribe_chunk_with_content_stats(&chunk[s0..s1], cancel)?;
+            let text2 = self.detokenize(&ids2);
+            if Self::accept_decoded_speech(&stats2, &text2) {
+                let key = sparse_single_word_key(&text2, chunk.len(), &stats1, &stats2);
+                return Ok(SegmentDecode {
+                    text: text2,
+                    sparse_single_word: key,
+                });
+            }
+            // Keep Pass 1 if Pass 2 came back empty and Pass 1 passed the rule, or if Pass 1 was
+            // unmistakably high-confidence (>= 0.94, above all non-speech <= 0.915) and tight
+            // cropping caused a short-syllable language flip (e.g. Cantonese "好。").
+            if p1_accepted
+                && (text2.is_empty() || stats1.mean_token_prob >= FIRST_PASS_HIGH_CONF_FALLBACK)
+            {
+                let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
+                return Ok(SegmentDecode {
+                    text: text1,
+                    sparse_single_word: key,
+                });
+            }
+            return Ok(SegmentDecode::default());
+        }
+
+        // Piece is already compact (no second pass needed): judge Pass 1 directly.
+        if p1_accepted {
+            let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
+            Ok(SegmentDecode {
+                text: text1,
+                sparse_single_word: key,
+            })
+        } else {
+            Ok(SegmentDecode::default())
+        }
+    }
+
+    /// Transcribes a segment (possibly > 30 s) and returns both text and whether the entire
+    /// segment reduced to a single sparse short-word candidate (used by `Session` for cross-cut
+    /// repetition suppression).
+    pub(crate) fn transcribe_segment(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<SegmentDecode, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        self.verify_mapping_intact()?;
+        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(samples) {
+            return Ok(SegmentDecode::default());
+        }
+        let chunks = split_long_audio(samples);
+        let mut results: Vec<SegmentDecode> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let seg = self.decode_single_chunk(chunk, cancel)?;
+            if !seg.text.is_empty() {
+                results.push(seg);
+            }
+        }
+        if results.is_empty() {
+            return Ok(SegmentDecode::default());
+        }
+        // Repetitions of one single short word over many long sparse pieces ("The. The. The.")
+        // are a sign of no speech (e.g. 60 s instrumental music).
+        if results.len() >= 2
+            && let Some(first_key) = results[0].sparse_single_word.as_deref()
+            && results
+                .iter()
+                .all(|r| r.sparse_single_word.as_deref() == Some(first_key))
+        {
+            return Ok(SegmentDecode::default());
+        }
+        if results.len() == 1 {
+            return Ok(results.pop().unwrap());
+        }
+        let mut combined = String::new();
+        for r in results {
+            combined = join_segments(&combined, &r.text);
+        }
+        Ok(SegmentDecode {
+            text: combined,
+            sparse_single_word: None,
+        })
     }
 
     /// Transcribes 16 kHz mono PCM16 audio into text with metadata tags removed.
@@ -540,29 +967,7 @@ impl Recognizer {
     /// - Audio shorter than 0.3 s or containing only silence/noise/clicks returns `Ok("")`.
     /// - Audio longer than 30 s is split at the quietest point between 20 s and 30 s and joined.
     pub fn transcribe(&mut self, samples: &[i16], cancel: &AtomicBool) -> Result<String, Error> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        self.verify_mapping_intact()?;
-        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(samples) {
-            return Ok(String::new());
-        }
-        let chunks = split_long_audio(samples);
-        let mut combined = String::new();
-        for chunk in chunks {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(chunk) {
-                continue;
-            }
-            let (ids, stats) = self.transcribe_chunk_with_stats(chunk, cancel)?;
-            let text = self.detokenize(&ids);
-            if Self::accept_decoded_speech(&stats, &text) {
-                combined = join_segments(&combined, &text);
-            }
-        }
-        Ok(combined)
+        Ok(self.transcribe_segment(samples, cancel)?.text)
     }
 }
 
@@ -618,20 +1023,19 @@ mod tests {
 
     #[test]
     fn accept_decoded_speech_ignores_event_tags_and_uses_nospeech_and_certainty() {
-        let base = KeytaoSvDecodeStats {
+        let base = ContentDecodeStats {
             total_audio_frames: 94,
             blank_frames: 80,
             written_tokens: 14,
             mean_token_prob: 0.96,
+            first_content_frame: Some(10),
+            last_content_frame: Some(80),
             lang_id: 24884, // <|zh|>
-            emo_id: 25004,
-            event_id: 24995, // <|BGM|>
             nospeech_prob: 0.001,
-            speech_event_prob: 0.004,
         };
         assert!(
             Recognizer::accept_decoded_speech(&base, "开饭时间早上9点至下午5点。"),
-            "BGM/Applause/event tags must not reject confident speech"
+            "confident speech must be accepted"
         );
 
         let mut nospeech_lang = base;
@@ -642,17 +1046,136 @@ mod tests {
         nospeech_prob.nospeech_prob = 0.55;
         assert!(!Recognizer::accept_decoded_speech(&nospeech_prob, "开饭时间"));
 
-        let mut low_prob = base;
-        low_prob.mean_token_prob = 0.54;
-        assert!(!Recognizer::accept_decoded_speech(&low_prob, "我."));
+        let mut low_prob_single = ContentDecodeStats {
+            total_audio_frames: 15,
+            blank_frames: 14,
+            written_tokens: 1,
+            mean_token_prob: 0.61,
+            first_content_frame: Some(7),
+            last_content_frame: Some(7),
+            lang_id: 24885,
+            nospeech_prob: 0.01,
+        };
+        assert!(!Recognizer::accept_decoded_speech(&low_prob_single, "The."));
+        low_prob_single.mean_token_prob = 0.68;
+        assert!(Recognizer::accept_decoded_speech(&low_prob_single, "No."));
 
         let mut high_blank = base;
         high_blank.blank_frames = 90; // 95.7%
+        high_blank.written_tokens = 1;
         high_blank.mean_token_prob = 0.72;
         assert!(!Recognizer::accept_decoded_speech(&high_blank, "我."));
+
+        let mut multi_token_dense = ContentDecodeStats {
+            total_audio_frames: 24,
+            blank_frames: 21, // 87.5% < 90%
+            written_tokens: 3,
+            mean_token_prob: 0.50,
+            first_content_frame: Some(8),
+            last_content_frame: Some(16),
+            lang_id: 24884,
+            nospeech_prob: 0.0,
+        };
+        assert!(Recognizer::accept_decoded_speech(&multi_token_dense, "开饭时。"));
+        multi_token_dense.mean_token_prob = 0.30;
+        assert!(!Recognizer::accept_decoded_speech(&multi_token_dense, "开饭时。"));
 
         let mut punct_only = base;
         punct_only.mean_token_prob = 0.99;
         assert!(!Recognizer::accept_decoded_speech(&punct_only, "。"));
+    }
+
+    #[test]
+    fn compute_content_stats_excludes_punctuation_from_prob_and_non_blank_frames() {
+        let vocab = vec![
+            "<blank>".to_string(),
+            "<s>".to_string(),
+            "</s>".to_string(),
+            "▁W".to_string(),
+            ",".to_string(),
+            ".".to_string(),
+            "▁The".to_string(),
+        ];
+        // Simulate Round-3 "W,,,." on 83 frames: 1 content token 'W' (prob 0.20) + 4 punct tokens (prob 0.95).
+        let raw = KeytaoSvDecodeStats {
+            total_audio_frames: 83,
+            blank_frames: 78,
+            written_tokens: 5,
+            mean_token_prob: 0.80,
+            lang_id: 24885,
+            emo_id: 25004,
+            event_id: 24993,
+            nospeech_prob: 0.01,
+            speech_event_prob: 0.5,
+        };
+        let frames = vec![
+            KeytaoSvFrameToken { frame: 20, token_id: 3, prob: 0.20 }, // 'W'
+            KeytaoSvFrameToken { frame: 25, token_id: 4, prob: 0.95 }, // ','
+            KeytaoSvFrameToken { frame: 30, token_id: 4, prob: 0.95 }, // ','
+            KeytaoSvFrameToken { frame: 35, token_id: 4, prob: 0.95 }, // ','
+            KeytaoSvFrameToken { frame: 40, token_id: 5, prob: 0.95 }, // '.'
+        ];
+        let stats = compute_content_stats(&raw, &frames, &vocab);
+        assert_eq!(stats.written_tokens, 1, "punctuation must not count as written tokens");
+        assert_eq!(stats.blank_frames, 82, "punctuation frames must count as blank");
+        assert!((stats.mean_token_prob - 0.20).abs() < 1e-5, "punctuation must not inflate prob");
+        assert_eq!(stats.first_content_frame, Some(20));
+        assert_eq!(stats.last_content_frame, Some(20));
+        assert!(!Recognizer::accept_decoded_speech(&stats, "W,,,."));
+    }
+
+    #[test]
+    fn second_pass_span_and_sparse_single_word_rules() {
+        // 6 s chunk with word at frame 85 (~5.1 s): span ~[4.7 s .. 5.6 s] (< 75% of 6 s).
+        let span = compute_second_pass_span(SAMPLE_RATE * 6, 85, 86).expect("long piece crops");
+        assert!(span.0 >= SAMPLE_RATE * 4 && span.1 <= SAMPLE_RATE * 6);
+        assert!(span.1 - span.0 < SAMPLE_RATE * 2);
+
+        // Compact 1.0 s chunk with word in middle: span covers full chunk -> no second pass.
+        assert!(compute_second_pass_span(SAMPLE_RATE, 5, 10).is_none());
+
+        // Ordinary sentence is not doubtful; sparse/low-prob is doubtful.
+        let clear = ContentDecodeStats {
+            total_audio_frames: 80,
+            blank_frames: 65,
+            written_tokens: 15,
+            mean_token_prob: 0.92,
+            first_content_frame: Some(5),
+            last_content_frame: Some(75),
+            lang_id: 24884,
+            nospeech_prob: 0.0,
+        };
+        assert!(!is_doubtful_first_pass(&clear));
+        let sparse = ContentDecodeStats {
+            total_audio_frames: 100,
+            blank_frames: 98,
+            written_tokens: 1,
+            mean_token_prob: 0.85,
+            first_content_frame: Some(50),
+            last_content_frame: Some(50),
+            lang_id: 24885,
+            nospeech_prob: 0.01,
+        };
+        assert!(is_doubtful_first_pass(&sparse));
+
+        // Sparse single short word key catches long-piece "The." at p=0.70, ignores high-conf or multi-word.
+        let p2_low = ContentDecodeStats {
+            total_audio_frames: 15,
+            blank_frames: 14,
+            written_tokens: 1,
+            mean_token_prob: 0.70,
+            first_content_frame: Some(7),
+            last_content_frame: Some(7),
+            lang_id: 24885,
+            nospeech_prob: 0.02,
+        };
+        assert_eq!(
+            sparse_single_word_key("The.", SAMPLE_RATE * 15, &sparse, &p2_low).as_deref(),
+            Some("the")
+        );
+        let mut p2_high = p2_low;
+        p2_high.mean_token_prob = 0.95;
+        assert!(sparse_single_word_key("好。", SAMPLE_RATE * 15, &sparse, &p2_high).is_none());
+        assert!(sparse_single_word_key("The.", SAMPLE_RATE * 2, &sparse, &p2_low).is_none());
     }
 }

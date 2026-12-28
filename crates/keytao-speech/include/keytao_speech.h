@@ -50,11 +50,21 @@ char * keytao_speech_transcribe(
     char * err_buf,
     size_t err_cap);
 
-/* Starts a streaming dictation session on the recognizer handle. Returns 0 on success. */
+/* Starts a streaming dictation session on the recognizer handle. Returns 0 on success.
+ *
+ * Lifetime of `user_data`:
+ * - Without `release` (NULL), `user_data` must live forever (a callback blocked on a caller
+ *   lock can still run after `keytao_speech_cancel` or `keytao_speech_close` returns at 200 ms).
+ * - With `release` (non-NULL), `user_data` must remain valid until `release(user_data)` is
+ *   called. `release` is called exactly once per successful start, after the last callback has
+ *   returned and never while a callback runs, on whichever thread finishes last (close, cancel,
+ *   finish, drop of the recognizer, replaced session, or worker panic). A failed start never
+ *   calls `release`. */
 int32_t keytao_speech_session_start(
     KeytaoSpeechRecognizer * handle,
     KeytaoSpeechUpdateCallback callback,
     void * user_data,
+    void (*release)(void * user_data),
     char * err_buf,
     size_t err_cap);
 
