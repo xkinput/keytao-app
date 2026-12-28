@@ -2,14 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
+import '../../components/preview_stage.dart' show StageDots;
 import '../../keyboard_texture.dart';
 import '../../mobile_keyboard_preview.dart' show themePreviewGradient;
+import '../../theme/palette.dart';
+import 'candidate_panel_preview.dart';
+import 'system_font_picker.dart';
 import 'theme_background_preview.dart';
 
 typedef ThemeLooks = ({Map<String, dynamic> light, Map<String, dynamic> dark});
@@ -24,23 +29,47 @@ class ThemePictures extends ChangeNotifier {
 
   final AppController _controller;
   final _looks = <String, ThemeLooks>{};
+  final _notifiers = <String, ValueNotifier<ThemeLooks?>>{};
   final _fresh = <String>{};
   final _queue = <String>[];
   bool _loading = false;
 
   /// Asks for a theme that is not loaded, or may have changed.
   ThemeLooks? show(String id) {
+    _request(id);
+    return _looks[id];
+  }
+
+  /// Listens only to updates of [id] so loading one theme does not rebuild
+  /// every other card on the page.
+  ValueListenable<ThemeLooks?> watch(String id) {
+    final notifier = _notifiers.putIfAbsent(
+      id,
+      () => ValueNotifier<ThemeLooks?>(_looks[id]),
+    );
+    _request(id);
+    return notifier;
+  }
+
+  void _request(String id) {
     if (!_fresh.contains(id) && !_queue.contains(id)) {
       _queue.add(id);
       if (!_loading) unawaited(_load());
     }
-    return _looks[id];
   }
 
   /// [ids] may look different now. The old picture stays until the new one is
   /// there.
   void changed(Iterable<String> ids) {
-    _fresh.removeAll(ids);
+    var added = false;
+    for (final id in ids) {
+      _fresh.remove(id);
+      if (_notifiers.containsKey(id) && !_queue.contains(id)) {
+        _queue.add(id);
+        added = true;
+      }
+    }
+    if (added && !_loading) unawaited(_load());
     notifyListeners();
   }
 
@@ -56,7 +85,9 @@ class ThemePictures extends ChangeNotifier {
         final source = jsonDecode(theme.json) as Map<String, dynamic>;
         Map<String, dynamic> look(bool dark) =>
             _controller.resolveThemeEditorPreview(source: source, dark: dark);
-        _looks[id] = (light: look(false), dark: look(true));
+        final resolved = (light: look(false), dark: look(true));
+        _looks[id] = resolved;
+        _notifiers[id]?.value = resolved;
         notifyListeners();
       } catch (failure) {
         // The card keeps the colours of the summary.
@@ -67,9 +98,11 @@ class ThemePictures extends ChangeNotifier {
   }
 }
 
-/// A picture of a theme, its light half on the left and its dark half on the
-/// right. 160 by 104, scaled to the width it gets.
-class ThemeThumbnail extends StatelessWidget {
+/// A picture of a theme, 160 by 104, scaled to the width it gets.
+///
+/// Mobile platforms show the phone keyboard (light left, dark right). Desktop
+/// platforms show the horizontal candidate box (light top, dark bottom).
+class ThemeThumbnail extends StatefulWidget {
   const ThemeThumbnail({
     super.key,
     required this.controller,
@@ -81,25 +114,84 @@ class ThemeThumbnail extends StatelessWidget {
   static const ratio = 160 / 104;
 
   @override
+  State<ThemeThumbnail> createState() => _ThemeThumbnailState();
+}
+
+class _ThemeThumbnailState extends State<ThemeThumbnail> {
+  static const _width = 160.0;
+  static const _height = 104.0;
+  static const _halfHeight = _height / 2;
+  static const _boxLeft = 9.0;
+  static const _boxRightClearance = 40.0;
+  static const _boxVerticalInset = 6.0;
+  static const _boxMaxWidth = _width - _boxLeft - _boxRightClearance;
+  static const _boxMaxHeight = _halfHeight - _boxVerticalInset * 2;
+  static const _targetTextHeight = 11.0;
+
+  ThemeLooks? _cachedLooks;
+  ThemeSummaryDto? _cachedTheme;
+  BridgePlatform? _cachedPlatform;
+  String? _cachedUserRoot;
+  Widget? _cachedDesktop;
+
+  Widget _desktopContent(ThemeLooks? looks) {
+    final platform = widget.controller.info.platform;
+    final userRoot = widget.controller.info.userRoot;
+    if (_cachedDesktop != null &&
+        identical(_cachedLooks, looks) &&
+        _cachedTheme == widget.theme &&
+        _cachedPlatform == platform &&
+        _cachedUserRoot == userRoot) {
+      return _cachedDesktop!;
+    }
+    _cachedLooks = looks;
+    _cachedTheme = widget.theme;
+    _cachedPlatform = platform;
+    _cachedUserRoot = userRoot;
+    return _cachedDesktop = ExcludeSemantics(
+      child: Column(
+        key: const ValueKey('theme-thumb-candidate'),
+        children: [
+          _candidateHalf(looks?.light, widget.theme.light, dark: false),
+          _candidateHalf(looks?.dark, widget.theme.dark, dark: true),
+        ],
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final pictures = ThemePictures.of(controller);
-    return ListenableBuilder(
-      listenable: pictures,
-      builder: (context, _) {
-        final looks = pictures.show(theme.id);
+    final pictures = ThemePictures.of(widget.controller);
+    final mobile = widget.controller.isMobile;
+    return ValueListenableBuilder<ThemeLooks?>(
+      valueListenable: pictures.watch(widget.theme.id),
+      builder: (context, looks, _) {
         return RepaintBoundary(
           child: AspectRatio(
-            aspectRatio: ratio,
+            aspectRatio: ThemeThumbnail.ratio,
             child: FittedBox(
               child: SizedBox(
-                width: 160,
-                height: 104,
-                child: Row(
-                  children: [
-                    _half(context, looks?.light, theme.light, dark: false),
-                    _half(context, looks?.dark, theme.dark, dark: true),
-                  ],
-                ),
+                width: _width,
+                height: _height,
+                child: mobile
+                    ? Row(
+                        key: const ValueKey('theme-thumb-keyboard'),
+                        children: [
+                          _keyboardHalf(
+                            context,
+                            looks?.light,
+                            widget.theme.light,
+                            dark: false,
+                          ),
+                          _keyboardHalf(
+                            context,
+                            looks?.dark,
+                            widget.theme.dark,
+                            dark: true,
+                          ),
+                        ],
+                      )
+                    : _desktopContent(looks),
               ),
             ),
           ),
@@ -108,7 +200,86 @@ class ThemeThumbnail extends StatelessWidget {
     );
   }
 
-  Widget _half(
+  Widget _candidateHalf(
+    Map<String, dynamic>? look,
+    ThemePreviewColorsDto colors, {
+    required bool dark,
+  }) {
+    final palette = AppPalette.resolve(
+      dark ? Brightness.dark : Brightness.light,
+      glass: false,
+    );
+    return SizedBox(
+      width: _width,
+      height: _halfHeight,
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ColoredBox(color: palette.stageFill),
+            CustomPaint(painter: StageDots(palette.dots)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                _boxLeft,
+                _boxVerticalInset,
+                _boxRightClearance,
+                _boxVerticalInset,
+              ),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: look == null
+                    ? CustomPaint(
+                        key: const ValueKey('theme-thumb-candidate-summary'),
+                        size: const Size(106, 28),
+                        painter: _CandidateSummaryPainter(colors),
+                      )
+                    : _scaledCandidateBox(look),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _scaledCandidateBox(Map<String, dynamic> look) {
+    final fontSize =
+        ((look['font'] as Map?)?['size'] as num?)?.toDouble() ?? 16.0;
+    final targetScale = (_targetTextHeight / fontSize.clamp(10.0, 36.0)).clamp(
+      0.25,
+      1.0,
+    );
+    return SizedBox(
+      width: _boxMaxWidth,
+      height: _boxMaxHeight,
+      child: FittedBox(
+        fit: BoxFit.contain,
+        alignment: Alignment.centerLeft,
+        child: SizedBox(
+          width: _boxMaxWidth / targetScale,
+          height: _boxMaxHeight / targetScale,
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: CandidatePanelPreview(
+                theme: look,
+                userRoot: widget.controller.info.userRoot,
+                fontCatalog: SystemFontCatalog.forController(widget.controller),
+                orientation: PanelOrientationDto.horizontal,
+                showPreedit: false,
+                showNavigation: false,
+                candidateCount: 3,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _keyboardHalf(
     BuildContext context,
     Map<String, dynamic>? look,
     ThemePreviewColorsDto colors, {
@@ -126,7 +297,7 @@ class ThemeThumbnail extends StatelessWidget {
             ColoredBox(color: base),
             if (ground != null)
               ?themePreviewImage(
-                controller.info.userRoot,
+                widget.controller.info.userRoot,
                 keyboard!['backgroundImage'],
                 ground,
               ),
@@ -145,6 +316,59 @@ class ThemeThumbnail extends StatelessWidget {
       ),
     );
   }
+}
+
+class _CandidateSummaryPainter extends CustomPainter {
+  const _CandidateSummaryPainter(this.colors);
+  final ThemePreviewColorsDto colors;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bg = _hex(colors.background);
+    final fg = _hex(colors.foreground);
+    final accent = _hex(colors.accent);
+    final outer = RRect.fromRectAndRadius(
+      Offset.zero & size,
+      const Radius.circular(7),
+    );
+    canvas.drawRRect(outer, Paint()..color = bg);
+    canvas.drawRRect(
+      outer.deflate(0.5),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = fg.withValues(alpha: 0.16),
+    );
+    const pad = 4.0;
+    const gap = 4.0;
+    final itemW = (size.width - pad * 2 - gap * 2) / 3;
+    final itemH = size.height - pad * 2;
+    for (var i = 0; i < 3; i++) {
+      final left = pad + i * (itemW + gap);
+      final rect = Rect.fromLTWH(left, pad, itemW, itemH);
+      if (i == 0) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(rect, const Radius.circular(4.5)),
+          Paint()..color = accent.withValues(alpha: 0.24),
+        );
+      }
+      final barColor = (i == 0 ? accent : fg).withValues(alpha: i == 0 ? 0.9 : 0.55);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(
+            center: rect.center,
+            width: itemW * 0.62,
+            height: 6,
+          ),
+          const Radius.circular(3),
+        ),
+        Paint()..color = barColor,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CandidateSummaryPainter old) => colors != old.colors;
 }
 
 Color _rgba(Object? value) => switch (value) {
