@@ -19,19 +19,15 @@ use keytao_theme::font_resolution::metadata::{
 #[cfg(feature = "font-import")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "font-import")]
+use std::{fmt::Write as _, io::Write};
 use std::{
-    collections::HashSet,
-    fmt::Write as _,
-    io::Write,
-};
-use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
     },
 };
 #[cfg(feature = "font-import")]
@@ -178,7 +174,9 @@ pub fn import_fonts_at(
     cleanup_trashed_fonts_unlocked(&fonts_dir);
 
     let mut imported = Vec::<String>::new();
+    let mut seen_imported = HashSet::<String>::new();
     let mut imported_aliases = Vec::<String>::new();
+    let mut seen_aliases = HashSet::<String>::new();
     let mut failed = Vec::<FontImportFailure>::new();
 
     for path in paths {
@@ -186,18 +184,12 @@ pub fn import_fonts_at(
         match import_single_font(&fonts_dir, path) {
             Ok((families, aliases)) => {
                 for family in families {
-                    if !imported
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(&family))
-                    {
+                    if seen_imported.insert(family.to_ascii_lowercase()) {
                         imported.push(family);
                     }
                 }
                 for alias in aliases {
-                    if !imported_aliases
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(&alias))
-                    {
+                    if seen_aliases.insert(alias.to_ascii_lowercase()) {
                         imported_aliases.push(alias);
                     }
                 }
@@ -260,6 +252,7 @@ fn delete_imported_font_with_remover(
 
     let mut matched_files = Vec::new();
     let mut matched_aliases = vec![target.to_owned()];
+    let mut seen_matched = HashSet::from([target.to_ascii_lowercase()]);
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -271,26 +264,22 @@ fn delete_imported_font_with_remover(
             continue;
         };
         let mut file_aliases = Vec::new();
+        let mut seen_file_aliases = HashSet::new();
+        let mut seen_name_ptrs = HashSet::new();
         for face in &parsed.faces {
-            for alias in &face.families {
-                if !file_aliases
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(alias))
-                {
+            if !seen_name_ptrs.insert(Arc::as_ptr(&face.names) as usize) {
+                continue;
+            }
+            for alias in &face.names.families {
+                if seen_file_aliases.insert(alias.to_ascii_lowercase()) {
                     file_aliases.push(alias.clone());
                 }
             }
         }
-        if file_aliases
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(target))
-        {
+        if seen_file_aliases.contains(&target.to_ascii_lowercase()) {
             matched_files.push(path);
             for alias in file_aliases {
-                if !matched_aliases
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
-                {
+                if seen_matched.insert(alias.to_ascii_lowercase()) {
                     matched_aliases.push(alias);
                 }
             }
@@ -359,6 +348,7 @@ pub(crate) fn scan_imported_font_families(
     fonts_dir: &Path,
 ) -> BTreeMap<String, ImportedFontCatalogEntry> {
     let mut families = BTreeMap::<String, ImportedFontCatalogEntry>::new();
+    let mut entry_aliases = BTreeMap::<String, HashSet<String>>::new();
     let Ok(entries) = fs::read_dir(fonts_dir) else {
         return families;
     };
@@ -382,20 +372,21 @@ pub(crate) fn scan_imported_font_families(
         let Ok(parsed) = parse_font_metadata_from_file(&path) else {
             continue;
         };
+        let mut merged_name_ptrs = HashSet::<(String, usize)>::new();
         for face in parsed.faces {
-            let primary_family = face.primary_family;
-            let display_name = face.display_name;
+            let primary_family = &face.names.primary_family;
+            let display_name = &face.names.display_name;
             let weight = face.weight;
             let normal_style = face.normal_style;
             let mapped_weight = theme_weight(weight);
 
             let key = families
                 .keys()
-                .find(|existing| existing.eq_ignore_ascii_case(&primary_family))
+                .find(|existing| existing.eq_ignore_ascii_case(primary_family))
                 .cloned()
                 .unwrap_or_else(|| primary_family.clone());
 
-            let entry = families.entry(key).or_insert_with(|| ImportedFontCatalogEntry {
+            let entry = families.entry(key.clone()).or_insert_with(|| ImportedFontCatalogEntry {
                 info: SystemFontFamily {
                     family: primary_family.clone(),
                     display_name: display_name.clone(),
@@ -410,15 +401,14 @@ pub(crate) fn scan_imported_font_families(
             });
 
             if entry.info.display_name == entry.info.family && display_name != primary_family {
-                entry.info.display_name = display_name;
+                entry.info.display_name = display_name.clone();
             }
-            for alias in face.families {
-                if !entry
-                    .all_names
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
-                {
-                    entry.all_names.push(alias);
+            if merged_name_ptrs.insert((key.clone(), Arc::as_ptr(&face.names) as usize)) {
+                let seen = entry_aliases.entry(key).or_default();
+                for alias in &face.names.families {
+                    if seen.insert(alias.to_ascii_lowercase()) {
+                        entry.all_names.push(alias.clone());
+                    }
                 }
             }
             if !entry
@@ -646,23 +636,23 @@ fn decode_and_validate_font(raw_bytes: &[u8]) -> Result<ValidatedFont, &'static 
         }
     }
 
+    let mut seen_primary = HashSet::new();
+    let mut seen_all = HashSet::new();
+    let mut seen_name_ptrs = HashSet::new();
     for meta in &parsed.faces {
         if !meta.has_valid_head
             || !(MIN_UNITS_PER_EM..=MAX_UNITS_PER_EM).contains(&meta.units_per_em)
         {
             return Err(REASON_CORRUPT);
         }
-        if !primary_families
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&meta.primary_family))
-        {
-            primary_families.push(meta.primary_family.clone());
+        if !seen_name_ptrs.insert(Arc::as_ptr(&meta.names) as usize) {
+            continue;
         }
-        for name in &meta.families {
-            if !all_family_names
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(name))
-            {
+        if seen_primary.insert(meta.names.primary_family.to_ascii_lowercase()) {
+            primary_families.push(meta.names.primary_family.clone());
+        }
+        for name in &meta.names.families {
+            if seen_all.insert(name.to_ascii_lowercase()) {
                 all_family_names.push(name.clone());
             }
         }
@@ -2354,8 +2344,8 @@ mod tests {
         assert!(ttf_parser::fonts_in_collection(&beta_bytes).is_none());
         let alpha_meta = parse_font_metadata_from_bytes(&alpha_bytes).unwrap();
         let beta_meta = parse_font_metadata_from_bytes(&beta_bytes).unwrap();
-        assert_eq!(alpha_meta.faces[0].primary_family, "AlphaOnlyLatin");
-        assert_eq!(beta_meta.faces[0].primary_family, "BetaOnlyLatin");
+        assert_eq!(alpha_meta.faces[0].names.primary_family, "AlphaOnlyLatin");
+        assert_eq!(beta_meta.faces[0].names.primary_family, "BetaOnlyLatin");
     }
 
     #[test]
@@ -3072,5 +3062,118 @@ mod tests {
             Some("VisibleCollectionFam")
         );
         assert!(resolved_mixed.font.effective_file.is_some());
+    }
+
+    #[test]
+    fn hostile_5460_name_128_face_ttc_imports_and_resolves_within_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+
+        // Build a 128-face TTC sharing one name table with 5,460 distinct 100-char names.
+        let num_names = 5_460usize;
+        let name_chars = 100usize;
+        let storage_chars = name_chars + num_names;
+        let mut string_data = Vec::with_capacity(storage_chars * 2);
+        let mut state: u32 = 0x1234_5678;
+        let mut chars = Vec::with_capacity(storage_chars);
+        for _ in 0..storage_chars {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let ch = (b'A' + ((state >> 24) % 26) as u8) as char;
+            chars.push(ch);
+            string_data.extend_from_slice(&(ch as u16).to_be_bytes());
+        }
+        let first_family: String = chars[..name_chars].iter().collect();
+
+        let header_len = 6 + num_names * 12;
+        let mut hostile_name = Vec::with_capacity(header_len + string_data.len());
+        hostile_name.extend_from_slice(&0u16.to_be_bytes());
+        hostile_name.extend_from_slice(&(num_names as u16).to_be_bytes());
+        hostile_name.extend_from_slice(&(header_len as u16).to_be_bytes());
+        let byte_len = (name_chars * 2) as u16;
+        for i in 0..num_names {
+            let byte_off = (i * 2) as u16;
+            hostile_name.extend_from_slice(&3u16.to_be_bytes());
+            hostile_name.extend_from_slice(&1u16.to_be_bytes());
+            hostile_name.extend_from_slice(&0x0409u16.to_be_bytes());
+            hostile_name.extend_from_slice(&1u16.to_be_bytes());
+            hostile_name.extend_from_slice(&byte_len.to_be_bytes());
+            hostile_name.extend_from_slice(&byte_off.to_be_bytes());
+        }
+        hostile_name.extend_from_slice(&string_data);
+
+        let mut shared_tables = build_minimal_ttf_tables("Placeholder", 400, false, true);
+        for (tag, data) in &mut shared_tables {
+            if tag == b"name" {
+                *data = hostile_name.clone();
+            }
+        }
+        let num_faces = 128usize;
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&(num_faces as u32).to_be_bytes());
+        let offsets_pos = ttc.len();
+        ttc.resize(offsets_pos + num_faces * 4, 0);
+        let count = shared_tables.len() as u16;
+        let selector = (u16::BITS - 1 - count.leading_zeros()) as u16;
+        let search_range = (1u16 << selector) * 16;
+        let range_shift = count * 16 - search_range;
+        let mut dir_starts = Vec::with_capacity(num_faces);
+        for i in 0..num_faces {
+            let face_off = ttc.len() as u32;
+            ttc[offsets_pos + i * 4..offsets_pos + (i + 1) * 4]
+                .copy_from_slice(&face_off.to_be_bytes());
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&count.to_be_bytes());
+            ttc.extend_from_slice(&search_range.to_be_bytes());
+            ttc.extend_from_slice(&selector.to_be_bytes());
+            ttc.extend_from_slice(&range_shift.to_be_bytes());
+            dir_starts.push(ttc.len());
+            ttc.resize(ttc.len() + shared_tables.len() * 16, 0);
+        }
+        let mut table_locs = Vec::with_capacity(shared_tables.len());
+        for (tag, data) in &shared_tables {
+            let offset = ttc.len() as u32;
+            let len = data.len() as u32;
+            let sum = sfnt_checksum(data);
+            ttc.extend_from_slice(data);
+            while ttc.len() % 4 != 0 {
+                ttc.push(0);
+            }
+            table_locs.push((*tag, sum, offset, len));
+        }
+        for dir_start in dir_starts {
+            for (idx, (tag, sum, offset, len)) in table_locs.iter().enumerate() {
+                let entry = dir_start + idx * 16;
+                ttc[entry..entry + 4].copy_from_slice(tag);
+                ttc[entry + 4..entry + 8].copy_from_slice(&sum.to_be_bytes());
+                ttc[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+                ttc[entry + 12..entry + 16].copy_from_slice(&len.to_be_bytes());
+            }
+        }
+
+        let hostile_path = src.join("hostile_names.ttc");
+        fs::write(&hostile_path, &ttc).unwrap();
+
+        let started = std::time::Instant::now();
+        let res = import_fonts_at(&theme_path, &[hostile_path], || Ok(())).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "importing hostile 5460-name TTC took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(res.failed.is_empty(), "expected usable import, got {:?}", res.failed);
+        assert_eq!(res.imported, vec![first_family.clone()]);
+
+        fs::write(&theme_path, format!("font:\n  family: \"{first_family}\"\n")).unwrap();
+        let resolved = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&theme_path),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(resolved.font.effective_family.as_deref(), Some(first_family.as_str()));
+        assert!(resolved.font.effective_file.is_some());
     }
 }

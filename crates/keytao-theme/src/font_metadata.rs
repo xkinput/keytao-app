@@ -10,6 +10,7 @@ use std::{
     fs,
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 
 pub const MAX_FONT_FILE_BYTES: u64 = 100 * 1024 * 1024;
@@ -19,6 +20,13 @@ pub const MAX_FACES_PER_FILE: u32 = 128;
 pub const MAX_TABLES_PER_FACE: u16 = 256;
 pub const MAX_NAME_TABLE_BYTES: u32 = 1024 * 1024;
 pub const MAX_FAMILY_NAME_CHARS: usize = 100;
+/// Maximum distinct family names kept per face (largest observed across real
+/// fonts on this computer: 32). Names above this bound are ignored so a hostile
+/// `name` table cannot grow memory or CPU while keeping the font usable.
+pub const MAX_FAMILY_NAMES_PER_FACE: usize = 128;
+/// Maximum distinct family names kept in total across all faces in one file
+/// (largest observed across real font collections on this computer: 140).
+pub const MAX_FAMILY_NAMES_PER_FILE: usize = 512;
 pub const MIN_UNITS_PER_EM: u16 = 16;
 pub const MAX_UNITS_PER_EM: u16 = 16_384;
 
@@ -70,11 +78,16 @@ pub enum FontMetadataError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedFaceMetadata {
-    pub index: u32,
+pub struct ParsedFaceNames {
     pub primary_family: String,
     pub display_name: String,
     pub families: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedFaceMetadata {
+    pub index: u32,
+    pub names: Arc<ParsedFaceNames>,
     pub weight: u16,
     pub normal_style: bool,
     pub units_per_em: u16,
@@ -261,9 +274,13 @@ fn parse_font_metadata_from_reader<R: Read + Seek>(
         return Err(FontMetadataError::Corrupt);
     };
 
-    // Cache decoded shared tables by (offset, length) across faces in a TTC.
-    let mut name_cache: HashMap<(u32, u32), Result<ParsedNameTable, FontMetadataError>> =
-        HashMap::new();
+    // Cache decoded shared tables by (offset, length) across faces in a TTC so
+    // faces sharing a `name` table share one `Arc<ParsedFaceNames>` without copying.
+    let mut name_cache: HashMap<
+        (u32, u32),
+        Result<Option<Arc<ParsedFaceNames>>, FontMetadataError>,
+    > = HashMap::new();
+    let mut file_seen_names: HashSet<String> = HashSet::new();
     let mut os2_cache: HashMap<(u32, u32), Option<(u16, bool)>> = HashMap::new();
     let mut head_cache: HashMap<(u32, u32), Option<HeadInfo>> = HashMap::new();
     let mut post_cache: HashMap<(u32, u32), bool> = HashMap::new();
@@ -339,13 +356,43 @@ fn parse_font_metadata_from_reader<R: Read + Seek>(
             Some(cached) => cached.clone(),
             None => {
                 let raw = pr.read_exact_at(name_span.offset as u64, name_span.length as usize)?;
-                let parsed = parse_name_table(&raw);
+                let parsed = parse_name_table(&raw).map(|table| {
+                    let mut kept = Vec::new();
+                    for name in table.families {
+                        let key = name.to_ascii_lowercase();
+                        if file_seen_names.contains(&key) {
+                            kept.push(name);
+                        } else if file_seen_names.len() < MAX_FAMILY_NAMES_PER_FILE {
+                            file_seen_names.insert(key);
+                            kept.push(name);
+                        }
+                    }
+                    if kept.is_empty() {
+                        return None;
+                    }
+                    let display_is_primary = table.display_name == table.primary_family;
+                    let primary_family = if kept[0].eq_ignore_ascii_case(&table.primary_family) {
+                        table.primary_family
+                    } else {
+                        kept[0].clone()
+                    };
+                    let display_name = if display_is_primary {
+                        primary_family.clone()
+                    } else {
+                        table.display_name
+                    };
+                    Some(Arc::new(ParsedFaceNames {
+                        primary_family,
+                        display_name,
+                        families: kept,
+                    }))
+                });
                 name_cache.insert((name_span.offset, name_span.length), parsed.clone());
                 parsed
             }
         };
         let parsed_name = match parsed_name {
-            Ok(parsed) => Some(parsed),
+            Ok(parsed) => parsed,
             Err(FontMetadataError::NoUsableFamilyName) if is_collection => {
                 saw_no_usable_name = true;
                 None
@@ -419,9 +466,7 @@ fn parse_font_metadata_from_reader<R: Read + Seek>(
 
         faces.push(ParsedFaceMetadata {
             index: index as u32,
-            primary_family: parsed_name.primary_family,
-            display_name: parsed_name.display_name,
-            families: parsed_name.families,
+            names: parsed_name,
             weight,
             normal_style,
             units_per_em: head_info.map_or(0, |h| h.units_per_em),
@@ -602,70 +647,104 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
         });
     }
 
-    let collect_target = |target_id: u16| -> Vec<(String, bool)> {
-        let mut names = Vec::<(String, bool)>::new();
+    let collect_target = |target_id: u16| -> Vec<String> {
+        let mut families = Vec::new();
+        let mut seen = HashSet::new();
+        let mut has_en_us = false;
+        // Prefer the first valid Unicode en-US record so primary_family stays
+        // English even when many other locales precede it in a hostile table.
         for rec in &records {
+            if rec.name_id != target_id || !rec.is_unicode() || !rec.is_english_us() {
+                continue;
+            }
+            if let Some(decoded) = rec.decode().and_then(|s| sanitize_family_name(&s)) {
+                seen.insert(decoded.to_ascii_lowercase());
+                families.push(decoded);
+                has_en_us = true;
+                break;
+            }
+        }
+        for rec in &records {
+            if families.len() >= MAX_FAMILY_NAMES_PER_FACE {
+                break;
+            }
             if rec.name_id != target_id || !rec.is_unicode() {
                 continue;
             }
             if let Some(decoded) = rec.decode().and_then(|s| sanitize_family_name(&s)) {
-                names.push((decoded, rec.is_english_us()));
+                let key = decoded.to_ascii_lowercase();
+                if seen.insert(key) {
+                    families.push(decoded);
+                }
             }
         }
-        if !names.iter().any(|(_, en_us)| *en_us) {
+        if !has_en_us {
             for rec in &records {
                 if rec.name_id != target_id || !rec.is_mac_roman() {
                     continue;
                 }
                 if let Some(decoded) = rec.decode().and_then(|s| sanitize_family_name(&s)) {
-                    names.push((decoded, rec.is_english_us()));
+                    let key = decoded.to_ascii_lowercase();
+                    if rec.is_english_us() {
+                        if let Some(pos) = families
+                            .iter()
+                            .position(|existing| existing.eq_ignore_ascii_case(&decoded))
+                        {
+                            families.swap(0, pos);
+                        } else {
+                            if families.len() >= MAX_FAMILY_NAMES_PER_FACE {
+                                families.pop();
+                            }
+                            families.insert(0, decoded);
+                        }
+                    } else if families.len() < MAX_FAMILY_NAMES_PER_FACE && seen.insert(key) {
+                        families.push(decoded);
+                    }
                     break;
                 }
             }
         }
-        names
+        families
     };
 
-    let mut collected = collect_target(NAME_ID_TYPOGRAPHIC_FAMILY);
-    if collected.is_empty() {
-        collected = collect_target(NAME_ID_FAMILY);
+    let mut families = collect_target(NAME_ID_TYPOGRAPHIC_FAMILY);
+    if families.is_empty() {
+        families = collect_target(NAME_ID_FAMILY);
     }
-    if collected.is_empty() {
+    if families.is_empty() {
         return Err(FontMetadataError::NoUsableFamilyName);
     }
-    if let Some(en_idx) = collected.iter().position(|(_, en_us)| *en_us) {
-        if en_idx != 0 {
-            collected.swap(0, en_idx);
-        }
-    }
 
-    let primary_family = collected[0].0.clone();
-    let mut families = Vec::new();
-    for (name, _) in collected {
-        if !families
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+    let primary_family = families[0].clone();
+
+    let mut best_chinese: Option<((u8, u8), String)> = None;
+    for rec in &records {
+        let Some(lang_rank) = rec.chinese_rank() else {
+            continue;
+        };
+        let name_rank = if rec.name_id == NAME_ID_TYPOGRAPHIC_FAMILY {
+            0u8
+        } else {
+            1u8
+        };
+        let rank = (lang_rank, name_rank);
+        if best_chinese
+            .as_ref()
+            .is_some_and(|(best_rank, _)| rank >= *best_rank)
         {
-            families.push(name);
+            continue;
+        }
+        if let Some(value) = rec.decode().and_then(|s| sanitize_family_name(&s)) {
+            best_chinese = Some((rank, value));
+            if rank == (0, 0) {
+                break;
+            }
         }
     }
 
-    let best_chinese = records
-        .iter()
-        .filter_map(|rec| {
-            let lang_rank = rec.chinese_rank()?;
-            let name_rank = if rec.name_id == NAME_ID_TYPOGRAPHIC_FAMILY {
-                0u8
-            } else {
-                1u8
-            };
-            let value = rec.decode().and_then(|s| sanitize_family_name(&s))?;
-            Some(((lang_rank, name_rank), value))
-        })
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, value)| value);
-
-    let display_name = best_chinese.unwrap_or_else(|| primary_family.clone());
+    let display_name = best_chinese
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| primary_family.clone());
 
     Ok(ParsedNameTable {
         primary_family,
@@ -677,6 +756,133 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_multi_name_table(names: &[String]) -> Vec<u8> {
+        let mut string_data = Vec::new();
+        let mut entries = Vec::with_capacity(names.len());
+        for text in names {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (len, offset) in entries {
+            table.extend_from_slice(&3u16.to_be_bytes());
+            table.extend_from_slice(&1u16.to_be_bytes());
+            table.extend_from_slice(&0x0409u16.to_be_bytes());
+            table.extend_from_slice(&NAME_ID_FAMILY.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
+
+    fn pack_ttc_with_name_tables(name_tables: &[Vec<u8>], face_name_indices: &[usize]) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&SFNT_HEAD_MAGIC.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+
+        let num_faces = face_name_indices.len();
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&(num_faces as u32).to_be_bytes());
+        let offsets_pos = ttc.len();
+        ttc.resize(offsets_pos + num_faces * 4, 0);
+
+        let mut dir_starts = Vec::with_capacity(num_faces);
+        for i in 0..num_faces {
+            let face_off = ttc.len() as u32;
+            ttc[offsets_pos + i * 4..offsets_pos + (i + 1) * 4]
+                .copy_from_slice(&face_off.to_be_bytes());
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&2u16.to_be_bytes());
+            ttc.extend_from_slice(&32u16.to_be_bytes());
+            ttc.extend_from_slice(&1u16.to_be_bytes());
+            ttc.extend_from_slice(&0u16.to_be_bytes());
+            dir_starts.push(ttc.len());
+            ttc.resize(ttc.len() + 32, 0);
+        }
+
+        let head_off = ttc.len() as u32;
+        ttc.extend_from_slice(&head);
+        while ttc.len() % 4 != 0 {
+            ttc.push(0);
+        }
+
+        let mut name_locs = Vec::with_capacity(name_tables.len());
+        for table in name_tables {
+            let off = ttc.len() as u32;
+            ttc.extend_from_slice(table);
+            while ttc.len() % 4 != 0 {
+                ttc.push(0);
+            }
+            name_locs.push((off, table.len() as u32));
+        }
+
+        for (face_idx, &name_idx) in face_name_indices.iter().enumerate() {
+            let dir = dir_starts[face_idx];
+            ttc[dir..dir + 4].copy_from_slice(b"head");
+            ttc[dir + 8..dir + 12].copy_from_slice(&head_off.to_be_bytes());
+            ttc[dir + 12..dir + 16].copy_from_slice(&(head.len() as u32).to_be_bytes());
+
+            let (name_off, name_len) = name_locs[name_idx];
+            ttc[dir + 16..dir + 20].copy_from_slice(b"name");
+            ttc[dir + 24..dir + 28].copy_from_slice(&name_off.to_be_bytes());
+            ttc[dir + 28..dir + 32].copy_from_slice(&name_len.to_be_bytes());
+        }
+        ttc
+    }
+
+    #[test]
+    fn family_names_are_bounded_per_face_and_per_file_and_shared_tables_do_not_copy() {
+        // 1) Shared name table with 500 distinct names across 16 faces:
+        //    per-face names are capped, font stays usable, and faces share storage.
+        let shared_names: Vec<String> = (0..500).map(|i| format!("SharedFamily{i:04}")).collect();
+        let shared_ttc = pack_ttc_with_name_tables(&[build_multi_name_table(&shared_names)], &[0; 16]);
+        let parsed = parse_font_metadata_from_bytes(&shared_ttc).expect("shared hostile name table remains usable");
+        assert_eq!(parsed.faces.len(), 16);
+        assert_eq!(parsed.faces[0].names.families.len(), MAX_FAMILY_NAMES_PER_FACE);
+        assert_eq!(parsed.faces[0].names.families[0], "SharedFamily0000");
+        assert!(
+            Arc::ptr_eq(&parsed.faces[0].names, &parsed.faces[1].names),
+            "faces sharing one name table must not keep separate copies"
+        );
+
+        // 2) Distinct name tables across 10 faces (80 names each = 800 total):
+        //    total distinct names across the file are bounded at MAX_FAMILY_NAMES_PER_FILE.
+        let tables: Vec<Vec<u8>> = (0..10)
+            .map(|f| {
+                let names: Vec<String> = (0..80)
+                    .map(|i| format!("DistinctF{f:02}N{i:03}"))
+                    .collect();
+                build_multi_name_table(&names)
+            })
+            .collect();
+        let face_indices: Vec<usize> = (0..10).collect();
+        let distinct_ttc = pack_ttc_with_name_tables(&tables, &face_indices);
+        let parsed = parse_font_metadata_from_bytes(&distinct_ttc).expect("distinct multi-name TTC remains usable");
+        let total_distinct: HashSet<String> = parsed
+            .faces
+            .iter()
+            .flat_map(|face| face.names.families.iter().map(|n| n.to_ascii_lowercase()))
+            .collect();
+        assert_eq!(
+            total_distinct.len(),
+            MAX_FAMILY_NAMES_PER_FILE,
+            "total family names per file must be bounded at MAX_FAMILY_NAMES_PER_FILE"
+        );
+        assert!(total_distinct.contains("distinctf00n000"));
+    }
 
     #[test]
     fn max_font_file_bytes_is_100_mib() {

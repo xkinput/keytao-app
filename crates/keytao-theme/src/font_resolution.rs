@@ -145,8 +145,8 @@ struct DirEntryStamp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UserFontFace {
-    families: Vec<String>,
-    file: PathBuf,
+    names: Arc<metadata::ParsedFaceNames>,
+    file: Arc<Path>,
     index: u32,
     weight: u16,
     normal_style: bool,
@@ -281,12 +281,13 @@ fn parse_single_user_font(dir: &Path, stamp: &DirEntryStamp) -> Vec<UserFontFace
     };
     #[cfg(test)]
     USER_FONT_BYTES_READ.with(|c| c.set(c.get() + parsed.bytes_read));
+    let shared_path: Arc<Path> = Arc::from(path.as_path());
     parsed
         .faces
         .into_iter()
         .map(|face| UserFontFace {
-            families: face.families,
-            file: path.clone(),
+            names: face.names,
+            file: Arc::clone(&shared_path),
             index: face.index,
             weight: face.weight,
             normal_style: face.normal_style,
@@ -350,7 +351,8 @@ fn find_imported_face(choice: &str, imported: &[UserFontFace]) -> Option<Resolve
     let face = imported
         .iter()
         .filter(|face| {
-            face.families
+            face.names
+                .families
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(choice))
         })
@@ -371,6 +373,7 @@ fn find_imported_face(choice: &str, imported: &[UserFontFace]) -> Option<Resolve
                 ))
         })?;
     let family = face
+        .names
         .families
         .iter()
         .find(|name| name.eq_ignore_ascii_case(choice))?
