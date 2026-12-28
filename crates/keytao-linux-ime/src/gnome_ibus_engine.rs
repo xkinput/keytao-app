@@ -627,6 +627,8 @@ impl IBusEngine {
     }
 
     async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         tracing::debug!("IBus Engine: Enable");
         self.deployment.reset().await;
         self.register_mode_property(&ctxt).await;

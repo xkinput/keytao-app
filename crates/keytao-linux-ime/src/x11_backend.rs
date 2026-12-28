@@ -985,7 +985,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             crate::ai_actions::LinuxPhysicalKey::new(u32::from(xev.detail), base_sym);
 
         // ascii_composer needs modifier releases; chord_composer needs printable ones.
-        let is_repeat = match xev.response_type & 0x7f {
+        match xev.response_type & 0x7f {
             X_KEY_PRESS => {
                 if let Some(menu) = self.word_menu.take() {
                     self.draw_composition(&user_ic.user_data.session.peek_state());
@@ -998,16 +998,15 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                         return Ok(true);
                     }
                 }
+                if user_ic
+                    .user_data
+                    .swallowed_ai_keys
+                    .on_press(physical_key, Some(xev.time))
+                {
+                    return Ok(true);
+                }
                 if user_ic.user_data.control_alt_tap.press(keysym, mods) {
                     return Ok(false);
-                }
-                if is_shift_key(keysym) {
-                    false
-                } else {
-                    user_ic
-                        .user_data
-                        .swallowed_ai_keys
-                        .on_press(physical_key, Some(xev.time))
                 }
             }
             X_KEY_RELEASE => {
@@ -1128,31 +1127,20 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             );
             let keysym =
                 key_policy::candidate_arrow_key(keysym, effective_mods, &before_state, panel);
-            let dispatch_mods = if is_repeat {
-                effective_mods | keytao_core::RIME_REPEAT_MASK
-            } else {
-                effective_mods
-            };
             user_ic
                 .user_data
                 .session
-                .process_key_result(keysym, dispatch_mods)
+                .process_key_result(keysym, effective_mods)
         };
         let Some(result) = result else {
             return Ok(false);
         };
-        if result.state.ai_action.is_some()
-            || (is_repeat
-                && result.accepted
-                && key_policy::is_configured_ai_shortcut(keysym, effective_mods, &result.state))
-        {
+        if let Some(action) = result.state.ai_action {
             user_ic
                 .user_data
                 .swallowed_ai_keys
                 .record_swallowed(physical_key);
-            if let Some(action) = result.state.ai_action {
-                crate::ai_actions::launch_ai_action(action);
-            }
+            crate::ai_actions::launch_ai_action(action);
             return Ok(true);
         }
 
