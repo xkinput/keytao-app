@@ -19,11 +19,13 @@ use keytao_theme::font_resolution::metadata::{
 #[cfg(feature = "font-import")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "font-import")]
-use std::{fmt::Write as _, io::Write};
+use std::{
+    fmt::Write as _,
+    io::{Read, Write},
+};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -3341,5 +3343,112 @@ mod tests {
             decode_woff2_with_limit(&lying_woff2, 200 * 1024 * 1024),
             Err(REASON_TOO_LARGE)
         );
+    }
+
+    #[test]
+    fn imported_alias_hiding_system_family_is_not_listed_twice_and_agrees_with_preview_and_theme() {
+        let system_only = list_system_font_families_in(None).unwrap();
+        let Some(existing) = system_only.iter().find(|f| !f.imported) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+        let fonts_dir = user_fonts_dir(&theme_path);
+
+        // Build an imported font whose en-US primary is CustomAliasShadowPrimary
+        // and whose secondary zh-CN alias matches the system family name.
+        let mut tables = build_minimal_ttf_tables("CustomAliasShadowPrimary", 400, false, true);
+        let records: [(u16, u16, &str); 3] = [
+            (0x0409, 1, "CustomAliasShadowPrimary"),
+            (0x0804, 1, existing.family.as_str()),
+            (0x0409, 2, "Regular"),
+        ];
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for (lang, id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((lang, id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut name_table = Vec::with_capacity(header_len + string_data.len());
+        name_table.extend_from_slice(&0u16.to_be_bytes());
+        name_table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (lang, id, len, offset) in entries {
+            name_table.extend_from_slice(&3u16.to_be_bytes());
+            name_table.extend_from_slice(&1u16.to_be_bytes());
+            name_table.extend_from_slice(&lang.to_be_bytes());
+            name_table.extend_from_slice(&id.to_be_bytes());
+            name_table.extend_from_slice(&len.to_be_bytes());
+            name_table.extend_from_slice(&offset.to_be_bytes());
+        }
+        name_table.extend_from_slice(&string_data);
+        for (tag, data) in &mut tables {
+            if tag == b"name" {
+                *data = name_table.clone();
+            }
+        }
+        let font_bytes = pack_sfnt(*b"\x00\x01\x00\x00", &tables);
+        let custom = src.join("alias_shadow.ttf");
+        fs::write(&custom, &font_bytes).unwrap();
+
+        let imported = import_fonts_at(&theme_path, &[custom], || Ok(())).unwrap();
+        assert!(imported.failed.is_empty());
+        assert_eq!(imported.imported, vec!["CustomAliasShadowPrimary"]);
+
+        // 1) List must include the imported primary and must NOT also list the shadowed system family.
+        let merged = list_system_font_families_in(Some(&fonts_dir)).unwrap();
+        assert!(
+            merged
+                .iter()
+                .any(|f| f.imported && f.family == "CustomAliasShadowPrimary"),
+            "imported primary family must be listed"
+        );
+        assert!(
+            !merged
+                .iter()
+                .any(|f| !f.imported && f.family.eq_ignore_ascii_case(&existing.family)),
+            "system family {:?} hidden by imported alias must not also appear in list",
+            existing.family
+        );
+
+        // 2) Preview and theme must agree on the imported file for both primary and alias.
+        let preview_primary =
+            system_font_path_in(Some(&fonts_dir), "CustomAliasShadowPrimary").unwrap();
+        let preview_alias = system_font_path_in(Some(&fonts_dir), &existing.family).unwrap();
+        assert_eq!(preview_primary, preview_alias);
+        assert!(Path::new(&preview_alias).starts_with(&fonts_dir));
+
+        let bytes_primary =
+            load_system_font_bytes_in(Some(&fonts_dir), "CustomAliasShadowPrimary".to_owned())
+                .unwrap();
+        let bytes_alias =
+            load_system_font_bytes_in(Some(&fonts_dir), existing.family.clone()).unwrap();
+        assert_eq!(bytes_primary, bytes_alias);
+
+        for choice in ["CustomAliasShadowPrimary", existing.family.as_str()] {
+            fs::write(
+                &theme_path,
+                format!("font:\n  family: {}\n", serde_json::to_string(choice).unwrap()),
+            )
+            .unwrap();
+            let resolved = resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&theme_path),
+                EffectiveColorScheme::Light,
+            );
+            assert_eq!(
+                resolved.font.effective_file.as_deref(),
+                Some(preview_primary.as_str()),
+                "theme resolution for {choice:?} must agree with preview"
+            );
+        }
     }
 }

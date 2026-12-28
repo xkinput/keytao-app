@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -163,15 +163,28 @@ fn find_imported_entry(
     let imported = crate::user_fonts::scan_imported_font_families(dir);
     imported
         .values()
-        .find(|entry| entry.info.family == family)
-        .or_else(|| {
-            imported.values().find(|entry| {
-                entry.info.family.eq_ignore_ascii_case(family)
-                    || entry
-                        .all_names
-                        .iter()
-                        .any(|alias| alias.eq_ignore_ascii_case(family))
-            })
+        .filter(|entry| {
+            entry.info.family.eq_ignore_ascii_case(family)
+                || entry
+                    .all_names
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(family))
+        })
+        .min_by(|left, right| {
+            (
+                !left.preview_normal_style,
+                left.preview_weight.abs_diff(400),
+                left.preview_weight,
+                &left.preview_file,
+                left.preview_index,
+            )
+                .cmp(&(
+                    !right.preview_normal_style,
+                    right.preview_weight.abs_diff(400),
+                    right.preview_weight,
+                    &right.preview_file,
+                    right.preview_index,
+                ))
         })
         .cloned()
 }
@@ -189,10 +202,16 @@ pub fn list_system_font_families_in(fonts_dir: Option<&Path>) -> Result<Vec<Syst
 
     if let Some(dir) = fonts_dir {
         let imported = crate::user_fonts::scan_imported_font_families(dir);
-        for entry in imported.into_values() {
-            families.retain(|existing| !existing.family.eq_ignore_ascii_case(&entry.info.family));
-            families.push(entry.info);
-        }
+        let imported_names: HashSet<String> = imported
+            .values()
+            .flat_map(|entry| {
+                std::iter::once(entry.info.family.as_str())
+                    .chain(entry.all_names.iter().map(String::as_str))
+            })
+            .map(str::to_ascii_lowercase)
+            .collect();
+        families.retain(|existing| !imported_names.contains(&existing.family.to_ascii_lowercase()));
+        families.extend(imported.into_values().map(|entry| entry.info));
     }
 
     families.sort_by(|left, right| {
