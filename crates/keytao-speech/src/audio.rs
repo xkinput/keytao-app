@@ -13,9 +13,21 @@ pub const CUT_WINDOW_START_SAMPLES: usize = SAMPLE_RATE * 20; // 320_000
 /// Frame size used for speech-activity & energy calculations (20 ms = 320 samples).
 pub const FRAME_SAMPLES: usize = SAMPLE_RATE / 50; // 320
 
-/// Minimum frame RMS (normalized to 0..1) to count as potentially speech-like.
-/// Quiet background hiss (e.g. <= -44 dBFS, RMS ~0.006) stays below this.
-pub const SPEECH_FRAME_RMS_MIN: f32 = 0.012;
+/// Very low absolute floor (normalized RMS, ~ -64.4 dBFS) so quiet speech down to 2%
+/// passes while digital silence stays rejected. Steady noise is rejected relative to the
+/// tracked noise floor and by SenseVoice's own no-speech / confidence filter.
+pub const SPEECH_FRAME_RMS_MIN: f32 = 0.0006;
+
+/// Multiplier above the tracked noise floor required for a frame to trigger speech onset.
+pub const NOISE_FLOOR_RATIO: f32 = 1.65;
+
+/// Lower multiplier used while already inside an utterance (hysteresis) so quiet trailing
+/// syllables stay inside the utterance instead of triggering a premature pause cut.
+pub const NOISE_FLOOR_HOLD_RATIO: f32 = 1.18;
+
+/// Upper cap for the tracked noise floor so steady noise/hum up to RMS 0.06 raises the
+/// floor above itself while loud sustained speech tones (> 0.12 RMS) remain active.
+pub const NOISE_FLOOR_MAX: f32 = 0.072;
 
 /// Minimum sustained active frames (each 20 ms) required within a window to distinguish
 /// real speech from isolated impulsive keyboard clicks (10-40 ms).
@@ -35,14 +47,74 @@ pub fn rms_level(samples: &[i16]) -> f32 {
     rms.clamp(0.0, 1.0)
 }
 
+/// Returns true if any 20 ms frame exceeds `SPEECH_FRAME_RMS_MIN`, skipping pure digital
+/// silence without dropping quiet speech over music or steady background noise.
+pub(crate) fn has_audible_signal(samples: &[i16]) -> bool {
+    samples
+        .chunks(FRAME_SAMPLES)
+        .any(|frame| rms_level(frame) >= SPEECH_FRAME_RMS_MIN)
+}
+
+/// Returns true when a 20 ms frame is a periodic vocal/harmonic tone in ~82..800 Hz
+/// (such as a held vowel), while returning false for broadband noise (white/fan/breathing)
+/// and 50/60 Hz mains hum (whose periods exceed 266 samples).
+pub(crate) fn is_tonal_voice_frame(frame: &[i16]) -> bool {
+    const WIN: usize = 120;
+    const MAX_LAG: usize = 196; // 16000 / 196 = 81.6 Hz (above 50/60 Hz mains hum)
+    if frame.len() < WIN + MAX_LAG {
+        return false;
+    }
+    let mean = frame.iter().map(|&s| f32::from(s)).sum::<f32>() / frame.len() as f32;
+    let mut x = [0.0f32; FRAME_SAMPLES];
+    for (dst, &s) in x.iter_mut().zip(frame.iter()) {
+        *dst = f32::from(s) - mean;
+    }
+    let e0: f32 = x[..WIN].iter().map(|&v| v * v).sum();
+    if e0 < 1.0 {
+        return false;
+    }
+    let mut saw_zero_crossing = false;
+    let mut lag = 2usize;
+    while lag <= MAX_LAG {
+        let mut dot = 0.0f32;
+        let mut e1 = 0.0f32;
+        for i in 0..WIN {
+            let a = x[i];
+            let b = x[i + lag];
+            dot += a * b;
+            e1 += b * b;
+        }
+        if e1 > 1.0 {
+            let r = dot / (e0 * e1).sqrt();
+            if r <= 0.0 {
+                saw_zero_crossing = true;
+            } else if saw_zero_crossing && r >= 0.65 {
+                return true;
+            }
+        }
+        lag += 2;
+    }
+    false
+}
+
 /// Returns true if a single 20 ms frame looks like a speech-bearing frame rather than
-/// silence, steady quiet room noise, or an isolated sharp click transient.
+/// silence, steady noise at or near the tracked floor, or an isolated sharp click transient.
 pub fn is_speech_like_frame(frame: &[i16], noise_floor: f32) -> bool {
+    is_speech_like_frame_with_ratio(frame, noise_floor, NOISE_FLOOR_RATIO)
+}
+
+/// Same as [`is_speech_like_frame`] with an explicit noise-floor multiplier (used for
+/// onset vs in-utterance hold hysteresis).
+pub(crate) fn is_speech_like_frame_with_ratio(
+    frame: &[i16],
+    noise_floor: f32,
+    ratio: f32,
+) -> bool {
     if frame.is_empty() {
         return false;
     }
     let rms = rms_level(frame);
-    let threshold = SPEECH_FRAME_RMS_MIN.max(noise_floor * 2.5);
+    let threshold = SPEECH_FRAME_RMS_MIN.max(noise_floor * ratio);
     if rms < threshold {
         return false;
     }
@@ -69,8 +141,8 @@ pub fn is_speech_like_frame(frame: &[i16], noise_floor: f32) -> bool {
     true
 }
 
-/// Returns true when the audio clip contains sustained speech-like energy (not just silence,
-/// quiet steady noise, or isolated keyboard clicks).
+/// Returns true when the audio clip contains sustained speech-like energy above its
+/// ambient noise floor (rejecting silence, steady noise/hum, and isolated keyboard clicks).
 pub fn contains_speech(samples: &[i16]) -> bool {
     if samples.len() < MIN_TRANSCRIBE_SAMPLES {
         return false;
@@ -85,12 +157,13 @@ pub fn contains_speech(samples: &[i16]) -> bool {
         return false;
     }
 
-    // Estimate ambient floor from the 20th percentile of frame RMS, capped at quiet-room
-    // noise levels so continuous speech with no silent gaps is never treated as noise.
+    // Estimate ambient floor from the 15th percentile of frame RMS, capped at NOISE_FLOOR_MAX
+    // so steady noise/hum up to RMS 0.06 raises the floor above itself while quiet speech
+    // (which has leading/inter-syllable valleys) and loud sustained speech pass cleanly.
     let mut sorted = frames.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let p20 = sorted[sorted.len() / 5];
-    let noise_floor = p20.min(0.008);
+    let p15 = sorted[sorted.len() * 15 / 100];
+    let noise_floor = p15.min(NOISE_FLOOR_MAX);
 
     // Count longest run of active frames allowing 1-frame (20 ms) micro-dips inside speech.
     let mut active_run = 0usize;

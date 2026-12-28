@@ -153,30 +153,38 @@ extern "C" bool llamafile_sgemm(
     const void * B, int64_t ldb,
     void * C, int64_t ldc,
     int Atype, int Btype, int Ctype) {
+    try {
 #if defined(KEYTAO_SV_DISPATCH_ARM64_DOTPROD)
-    if (has_arm64_dotprod()) {
-        return keytao_llamafile_sgemm_dotprod(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
-    }
-    return keytao_llamafile_sgemm_base(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
+        if (has_arm64_dotprod()) {
+            return keytao_llamafile_sgemm_dotprod(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
+        }
+        return keytao_llamafile_sgemm_base(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
 #elif defined(KEYTAO_SV_DISPATCH_X86_AVX2)
-    if (has_x86_avx2()) {
-        return keytao_llamafile_sgemm_avx2(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
-    }
-    return keytao_llamafile_sgemm_base(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
+        if (has_x86_avx2()) {
+            return keytao_llamafile_sgemm_avx2(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
+        }
+        return keytao_llamafile_sgemm_base(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
 #endif
+    } catch (...) {
+        return false;
+    }
 }
 #endif
 
 extern "C" const char * keytao_sv_simd_variant(void) {
+    try {
 #if defined(KEYTAO_SV_DISPATCH_ARM64_DOTPROD)
-    return has_arm64_dotprod() ? "arm64-dotprod-runtime" : "arm64-base-runtime";
+        return has_arm64_dotprod() ? "arm64-dotprod-runtime" : "arm64-base-runtime";
 #elif defined(KEYTAO_SV_DISPATCH_X86_AVX2)
-    return has_x86_avx2() ? "x86_64-avx2-runtime" : "x86_64-base-runtime";
+        return has_x86_avx2() ? "x86_64-avx2-runtime" : "x86_64-base-runtime";
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    return "arm64-dotprod-static";
+        return "arm64-dotprod-static";
 #elif defined(__ARM_NEON)
-    return "arm-neon-static";
+        return "arm-neon-static";
 #else
-    return "generic";
+        return "generic";
 #endif
+    } catch (...) {
+        return "unknown";
+    }
 }

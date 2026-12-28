@@ -1,26 +1,25 @@
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 use crate::audio::{
-    FRAME_SAMPLES, SAMPLE_RATE, calm_open_text, find_quietest_cut, is_speech_like_frame,
-    join_segments, rms_level,
+    FRAME_SAMPLES, MIN_TRANSCRIBE_SAMPLES, NOISE_FLOOR_HOLD_RATIO, NOISE_FLOOR_MAX,
+    NOISE_FLOOR_RATIO, SAMPLE_RATE, SPEECH_FRAME_RMS_MIN, calm_open_text, find_quietest_cut,
+    is_speech_like_frame_with_ratio, is_tonal_voice_frame, join_segments, rms_level,
 };
-use crate::engine::Recognizer;
+use crate::engine::{Recognizer, SegmentDecode};
 use crate::error::Error;
+
+/// Pre-roll kept before speech onset for live passes only (200 ms).
+/// Full contiguous audio remains in `open_pcm` for cuts and finish so no sound is ever lost.
+const LIVE_PRE_ROLL_SAMPLES: usize = SAMPLE_RATE / 5; // 3200
 
 /// Minimum new samples in the open buffer before starting another live recognition pass (300 ms).
 const LIVE_STEP_SAMPLES: usize = SAMPLE_RATE * 3 / 10; // 4800
 
-/// Pause length after speech that triggers a permanent cut into `fixed` (600 ms).
-const PAUSE_CUT_SAMPLES: usize = SAMPLE_RATE * 6 / 10; // 9600
-
-/// Trailing pause context kept on a cut segment so final syllables decode cleanly (200 ms).
-const CUT_TAIL_CONTEXT_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
-
-/// Pre-roll kept before speech onset so initial consonants are never clipped (200 ms).
-const PRE_ROLL_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
+/// Pause length after speech that triggers a permanent cut into `fixed` (~660 ms).
+const PAUSE_CUT_SAMPLES: usize = SAMPLE_RATE * 66 / 100; // 10_560
 
 /// Maximum open utterance length before forcing a quietest-place cut (15 s).
 const MAX_OPEN_SAMPLES: usize = SAMPLE_RATE * 15; // 240_000
@@ -28,14 +27,21 @@ const MAX_OPEN_SAMPLES: usize = SAMPLE_RATE * 15; // 240_000
 /// Lower bound of the quietest-place cut window when open exceeds 15 s (10 s).
 const MAX_OPEN_CUT_MIN_SAMPLES: usize = SAMPLE_RATE * 10; // 160_000
 
+/// Uninterrupted sub-floor silence beyond which only the middle is omitted, keeping 0.5 s per side.
+const LONG_QUIET_SAMPLES: usize = SAMPLE_RATE * 3; // 48_000
+const LONG_QUIET_EDGE_SAMPLES: usize = SAMPLE_RATE / 2; // 8_000
+
 /// Maximum pushed audio interval between status updates even when text has not changed (200 ms).
 const UPDATE_CADENCE_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
 
-/// Consecutive speech-like 20 ms frames required to confirm speech onset / resume after a pause.
+/// Consecutive speech-like 20 ms frames required to confirm speech onset after silence.
 /// Rejects isolated 20-40 ms keyboard clicks while catching all real syllables (>= 80 ms).
 const ONSET_FRAMES: usize = 4; // 80 ms
 
-/// Minimum trailing silence before requiring full `ONSET_FRAMES` confirmation again.
+/// Consecutive speech-like 20 ms frames required to resume after a mid-utterance pause.
+const RESUME_FRAMES: usize = 3; // 60 ms
+
+/// Minimum trailing silence before requiring `RESUME_FRAMES` confirmation again.
 const PAUSE_CONFIRM_GATE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
 
 /// Live status snapshot emitted by a streaming [`Session`].
@@ -54,10 +60,20 @@ pub struct Update {
     pub silence_ms: u32,
 }
 
+/// Maximum time `cancel` / `close` waits for a currently running update callback before
+/// returning anyway so callers holding a lock also taken by the callback can never hang.
+const CANCEL_CALLBACK_WAIT_MAX: Duration = Duration::from_millis(200);
+
+/// Soft capacity cap kept on reusable worker buffers during a session (2 s = 64 KB).
+const WORKER_BUF_SHRINK_CAP: usize = SAMPLE_RATE * 2;
+
 struct SharedState {
     incoming: Vec<i16>,
     finishing: bool,
     cancelled: bool,
+    closed_for_poll: bool,
+    in_callback: bool,
+    callback_thread: Option<ThreadId>,
     worker_done: bool,
     latest_update: Option<Update>,
     update_seq: u64,
@@ -65,29 +81,126 @@ struct SharedState {
     recognizer: Option<Recognizer>,
 }
 
-/// Streaming dictation session running recognition on one dedicated worker thread.
-pub struct Session {
+/// Lock-free / short-lock control handle for an active [`Session`], safe to clone across threads
+/// and safe to use from inside an update callback.
+#[derive(Clone)]
+pub(crate) struct SessionControl {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     cancel_flag: Arc<AtomicBool>,
     live_abort: Arc<AtomicBool>,
+    worker_tid: ThreadId,
+}
+
+impl SessionControl {
+    pub(crate) fn push(&self, samples: &[i16]) {
+        if samples.is_empty() || self.cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.finishing || st.cancelled || st.worker_done {
+            return;
+        }
+        st.incoming.extend_from_slice(samples);
+        cv.notify_one();
+    }
+
+    /// Cancels the session and waits for a currently executing callback at most 200 ms,
+    /// without waiting for a recognition pass and without deadlocking if called from inside
+    /// the callback itself or while holding a lock that the callback also acquires.
+    /// Returns `true` if no callback is running on another thread when returning, or `false`
+    /// if the 200 ms limit elapsed while a callback was still executing.
+    pub(crate) fn cancel(&self) -> bool {
+        self.cancel_flag.store(true, Ordering::Release);
+        self.live_abort.store(true, Ordering::Release);
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        st.closed_for_poll = true;
+        st.latest_update = None;
+        cv.notify_all();
+        let me = thread::current().id();
+        let deadline = Instant::now() + CANCEL_CALLBACK_WAIT_MAX;
+        while st.in_callback && st.callback_thread != Some(me) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next_st, wait_res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        !st.in_callback || st.callback_thread == Some(me)
+    }
+
+    pub(crate) fn is_worker_thread(&self) -> bool {
+        thread::current().id() == self.worker_tid
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+}
+
+/// Cloneable, thread-safe handle to cancel a [`Session`] (including an in-flight `finish()`)
+/// from another thread. Waits for a running update callback at most 200 ms, then returns.
+/// Calling `cancel()` after the session has already ended does nothing.
+#[derive(Clone)]
+pub struct CancelHandle(SessionControl);
+
+impl CancelHandle {
+    /// Cancels the associated session (stopping active inference within < 100 ms) and waits
+    /// for a currently running update callback at most 200 ms, then returns.
+    /// Does nothing if the session has already ended.
+    pub fn cancel(&self) {
+        let _ = self.0.cancel();
+    }
+}
+
+/// Streaming dictation session running recognition on one dedicated worker thread.
+pub struct Session {
+    control: SessionControl,
     worker: Option<JoinHandle<()>>,
     last_polled_seq: u64,
     cached_recognizer: Option<Recognizer>,
+    cached_final: Option<Result<String, bool>>,
 }
 
-/// Pure-Rust frame-level speech/pause tracker shared by cuts and `Update::{heard, silence_ms}`.
+/// Recent stationary window for fast adaptation to quiet background noise after speech (240 ms).
+const QUIET_FLOOR_WINDOW_FRAMES: usize = 12;
+
+/// Sliding window length for upward noise-floor adaptation to loud steady noise (~0.8 s).
+const FLOOR_WINDOW_FRAMES: usize = 40;
+
+/// Minimum frames collected before the sliding window can raise the floor for loud noise (~0.5 s).
+const FLOOR_RAISE_MIN_FRAMES: usize = 25;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CutSegment {
+    pub(crate) pcm: Vec<i16>,
+    pub(crate) live_start: usize,
+}
+
+/// Pure-Rust frame-level speech/pause tracker for `heard`, pause counting, and cut placement.
+/// Never drops speech audio: segments handed to the model are contiguous (end of one == start
+/// of the next), omitting only the middle of > 3 s stretches of sub-floor silence.
 pub(crate) struct SpeechTracker {
     frame_buf: Vec<i16>,
-    pre_roll: VecDeque<i16>,
-    pending_onset: Vec<i16>,
     onset_frames: usize,
     noise_floor: f32,
-    noise_frames: u32,
+    non_tonal_run: usize,
+    rms_ring: [f32; FLOOR_WINDOW_FRAMES],
+    rms_ring_pos: usize,
+    rms_ring_len: usize,
 
     pub(crate) open_pcm: Vec<i16>,
-    pub(crate) in_utterance: bool,
+    pub(crate) live_start: usize,
+    pub(crate) speech_in_open: bool,
     utterance_silence_samples: usize,
+    silent_run_samples: usize,
     session_silence_samples: u64,
+    total_ingested_samples: u64,
     pub(crate) heard: bool,
     pub(crate) last_level: f32,
     pub(crate) samples_since_emit: usize,
@@ -98,15 +211,19 @@ impl SpeechTracker {
     pub(crate) fn new() -> Self {
         Self {
             frame_buf: Vec::with_capacity(FRAME_SAMPLES),
-            pre_roll: VecDeque::with_capacity(PRE_ROLL_SAMPLES + FRAME_SAMPLES),
-            pending_onset: Vec::with_capacity(FRAME_SAMPLES * ONSET_FRAMES),
             onset_frames: 0,
-            noise_floor: 0.002,
-            noise_frames: 0,
+            noise_floor: 0.0015,
+            non_tonal_run: 0,
+            rms_ring: [0.0; FLOOR_WINDOW_FRAMES],
+            rms_ring_pos: 0,
+            rms_ring_len: 0,
             open_pcm: Vec::new(),
-            in_utterance: false,
+            live_start: 0,
+            speech_in_open: false,
             utterance_silence_samples: 0,
+            silent_run_samples: 0,
             session_silence_samples: 0,
+            total_ingested_samples: 0,
             heard: false,
             last_level: 0.0,
             samples_since_emit: 0,
@@ -119,16 +236,90 @@ impl SpeechTracker {
         u32::try_from(ms).unwrap_or(u32::MAX)
     }
 
-    fn push_pre_roll(&mut self, samples: &[i16]) {
-        for &s in samples {
-            if self.pre_roll.len() >= PRE_ROLL_SAMPLES {
-                self.pre_roll.pop_front();
+    pub(crate) fn total_ms(&self) -> u32 {
+        let ms = self.total_ingested_samples.saturating_mul(1000) / (SAMPLE_RATE as u64);
+        u32::try_from(ms).unwrap_or(u32::MAX)
+    }
+
+    fn update_noise_floor(&mut self, level: f32, active: bool, tonal: bool) {
+        if tonal {
+            // Held vowels / vocal tones must not inflate the ambient noise floor.
+            self.non_tonal_run = 0;
+            return;
+        }
+        self.non_tonal_run = self.non_tonal_run.saturating_add(1);
+        self.rms_ring[self.rms_ring_pos] = level;
+        self.rms_ring_pos = (self.rms_ring_pos + 1) % FLOOR_WINDOW_FRAMES;
+        if self.rms_ring_len < FLOOR_WINDOW_FRAMES {
+            self.rms_ring_len += 1;
+        }
+
+        if !active {
+            if level < self.noise_floor {
+                // Fast release when audio drops to quiet room or silence (~150 ms).
+                self.noise_floor = self.noise_floor * 0.80 + level * 0.20;
+            } else {
+                self.noise_floor = self.noise_floor * 0.94 + level * 0.06;
             }
-            self.pre_roll.push_back(s);
+        }
+
+        // Fast adaptation to quiet steady background noise (e.g. room hiss after speech ends).
+        if self.non_tonal_run >= QUIET_FLOOR_WINDOW_FRAMES
+            && self.rms_ring_len >= QUIET_FLOOR_WINDOW_FRAMES
+        {
+            let mut recent = [0.0f32; QUIET_FLOOR_WINDOW_FRAMES];
+            for (k, slot) in recent.iter_mut().enumerate() {
+                let idx = (self.rms_ring_pos + FLOOR_WINDOW_FRAMES - 1 - k) % FLOOR_WINDOW_FRAMES;
+                *slot = self.rms_ring[idx];
+            }
+            recent.sort_by(|a, b| a.total_cmp(b));
+            let p15 = recent[QUIET_FLOOR_WINDOW_FRAMES * 15 / 100];
+            let p50 = recent[QUIET_FLOOR_WINDOW_FRAMES / 2];
+            let p90 = recent[QUIET_FLOOR_WINDOW_FRAMES * 90 / 100];
+            if p50 > self.noise_floor && p15 <= 0.008 && p90 <= p15 * 1.35 {
+                self.noise_floor = self.noise_floor * 0.45 + p50 * 0.55;
+            }
+        }
+
+        // Steady loud non-tonal noise (white noise / fan / 50-60 Hz hum up to RMS 0.06)
+        // raises the tracked floor within ~1 s so mid-session noise does not hold dictation open.
+        if self.non_tonal_run >= FLOOR_RAISE_MIN_FRAMES
+            && self.rms_ring_len >= FLOOR_RAISE_MIN_FRAMES
+        {
+            let n = self.non_tonal_run.min(self.rms_ring_len);
+            let mut tmp = [0.0f32; FLOOR_WINDOW_FRAMES];
+            for (k, slot) in tmp[..n].iter_mut().enumerate() {
+                let idx = (self.rms_ring_pos + FLOOR_WINDOW_FRAMES - 1 - k) % FLOOR_WINDOW_FRAMES;
+                *slot = self.rms_ring[idx];
+            }
+            tmp[..n].sort_by(|a, b| a.total_cmp(b));
+            let p15 = tmp[n * 15 / 100];
+            let p50 = tmp[n / 2];
+            let p90 = tmp[n * 90 / 100];
+            if p50 > self.noise_floor && p90 <= p15 * 1.6 {
+                self.noise_floor = self.noise_floor * 0.78 + p50 * 0.22;
+            }
+        }
+
+        self.noise_floor = self.noise_floor.clamp(0.0001, NOISE_FLOOR_MAX);
+    }
+
+    fn compress_long_quiet(&mut self) {
+        if self.silent_run_samples <= LONG_QUIET_SAMPLES {
+            return;
+        }
+        let run_start = self.open_pcm.len().saturating_sub(self.silent_run_samples);
+        let keep_left = run_start + LONG_QUIET_EDGE_SAMPLES;
+        let keep_right = self.open_pcm.len().saturating_sub(LONG_QUIET_EDGE_SAMPLES);
+        if keep_right > keep_left {
+            let dropped = keep_right - keep_left;
+            self.open_pcm.drain(keep_left..keep_right);
+            self.silent_run_samples -= dropped;
+            self.last_live_len = self.last_live_len.min(self.open_pcm.len());
         }
     }
 
-    pub(crate) fn ingest(&mut self, samples: &[i16], cuts_out: &mut Vec<Vec<i16>>) {
+    pub(crate) fn ingest(&mut self, samples: &[i16], cuts_out: &mut Vec<CutSegment>) {
         let mut idx = 0usize;
         while idx < samples.len() {
             let need = FRAME_SAMPLES - self.frame_buf.len();
@@ -152,110 +343,112 @@ impl SpeechTracker {
         let partial = std::mem::take(&mut self.frame_buf);
         self.last_level = rms_level(&partial);
         self.samples_since_emit += partial.len();
-        if self.in_utterance {
-            self.open_pcm.extend_from_slice(&partial);
-        }
+        self.total_ingested_samples += partial.len() as u64;
+        self.open_pcm.extend_from_slice(&partial);
         self.session_silence_samples += partial.len() as u64;
     }
 
-    fn process_frame(&mut self, frame: &[i16; FRAME_SAMPLES], cuts_out: &mut Vec<Vec<i16>>) {
+    fn process_frame(&mut self, frame: &[i16; FRAME_SAMPLES], cuts_out: &mut Vec<CutSegment>) {
         let level = rms_level(frame);
         self.last_level = level;
         self.samples_since_emit += FRAME_SAMPLES;
-
-        let active = is_speech_like_frame(frame, self.noise_floor);
-
-        if !active {
-            if self.noise_frames < 10 {
-                self.noise_floor = (self.noise_floor * self.noise_frames as f32 + level)
-                    / (self.noise_frames as f32 + 1.0);
-                self.noise_frames += 1;
-            } else {
-                self.noise_floor = self.noise_floor * 0.96 + level * 0.04;
-            }
-            self.noise_floor = self.noise_floor.clamp(0.0005, 0.008);
-        }
-
-        if !self.in_utterance {
-            if active {
-                self.pending_onset.extend_from_slice(frame);
-                self.onset_frames += 1;
-                self.session_silence_samples += FRAME_SAMPLES as u64;
-
-                if self.onset_frames >= ONSET_FRAMES {
-                    self.heard = true;
-                    self.in_utterance = true;
-                    self.utterance_silence_samples = 0;
-                    self.session_silence_samples = 0;
-                    self.last_live_len = 0;
-
-                    self.open_pcm.clear();
-                    self.open_pcm
-                        .reserve(self.pre_roll.len() + self.pending_onset.len());
-                    self.open_pcm.extend(self.pre_roll.drain(..));
-                    self.open_pcm.extend_from_slice(&self.pending_onset);
-                    self.pending_onset.clear();
-                    self.onset_frames = 0;
-                }
-            } else {
-                if !self.pending_onset.is_empty() {
-                    let rejected = std::mem::take(&mut self.pending_onset);
-                    self.push_pre_roll(&rejected);
-                    self.onset_frames = 0;
-                }
-                self.push_pre_roll(frame);
-                self.session_silence_samples += FRAME_SAMPLES as u64;
-            }
-            return;
-        }
-
-        // Inside an active utterance.
+        self.total_ingested_samples += FRAME_SAMPLES as u64;
         self.open_pcm.extend_from_slice(frame);
 
-        if active {
-            if self.utterance_silence_samples < PAUSE_CONFIRM_GATE_SAMPLES {
-                self.utterance_silence_samples = 0;
-                self.session_silence_samples = 0;
-                self.onset_frames = 0;
-            } else {
+        let ratio = if self.speech_in_open {
+            NOISE_FLOOR_HOLD_RATIO
+        } else {
+            NOISE_FLOOR_RATIO
+        };
+        let active = is_speech_like_frame_with_ratio(frame, self.noise_floor, ratio);
+        let tonal = active && is_tonal_voice_frame(frame);
+        self.update_noise_floor(level, active, tonal);
+
+        if level < SPEECH_FRAME_RMS_MIN {
+            self.silent_run_samples += FRAME_SAMPLES;
+        } else {
+            self.silent_run_samples = 0;
+        }
+
+        if !self.speech_in_open {
+            if active {
                 self.onset_frames += 1;
-                self.utterance_silence_samples += FRAME_SAMPLES;
                 self.session_silence_samples += FRAME_SAMPLES as u64;
                 if self.onset_frames >= ONSET_FRAMES {
+                    self.heard = true;
+                    self.speech_in_open = true;
                     self.utterance_silence_samples = 0;
                     self.session_silence_samples = 0;
                     self.onset_frames = 0;
+                    // Skip leading silence/room noise in live passes (keeping 200 ms pre-roll)
+                    // while retaining contiguous audio in `open_pcm` for final/cut passes.
+                    self.live_start = self
+                        .open_pcm
+                        .len()
+                        .saturating_sub(ONSET_FRAMES * FRAME_SAMPLES + LIVE_PRE_ROLL_SAMPLES);
+                    self.last_live_len = self.live_start;
                 }
+            } else {
+                self.onset_frames = 0;
+                self.session_silence_samples += FRAME_SAMPLES as u64;
+                self.compress_long_quiet();
             }
         } else {
-            self.onset_frames = 0;
-            self.utterance_silence_samples += FRAME_SAMPLES;
-            self.session_silence_samples += FRAME_SAMPLES as u64;
-        }
-
-        // 600 ms post-speech pause cut.
-        if self.utterance_silence_samples >= PAUSE_CUT_SAMPLES {
-            let trim_tail = self
-                .utterance_silence_samples
-                .saturating_sub(CUT_TAIL_CONTEXT_SAMPLES);
-            let cut_end = self.open_pcm.len().saturating_sub(trim_tail);
-            let cut_seg = self.open_pcm[..cut_end].to_vec();
-            let tail_start = self.open_pcm.len().saturating_sub(PRE_ROLL_SAMPLES);
-            self.pre_roll.clear();
-            self.pre_roll.extend(&self.open_pcm[tail_start..]);
-
-            self.open_pcm.clear();
-            self.in_utterance = false;
-            self.utterance_silence_samples = 0;
-            self.onset_frames = 0;
-            self.last_live_len = 0;
-            if !cut_seg.is_empty() {
-                cuts_out.push(cut_seg);
+            if active {
+                if self.utterance_silence_samples < PAUSE_CONFIRM_GATE_SAMPLES {
+                    self.utterance_silence_samples = 0;
+                    self.session_silence_samples = 0;
+                    self.onset_frames = 0;
+                } else {
+                    self.onset_frames += 1;
+                    self.utterance_silence_samples += FRAME_SAMPLES;
+                    self.session_silence_samples += FRAME_SAMPLES as u64;
+                    if self.onset_frames >= RESUME_FRAMES {
+                        self.utterance_silence_samples = 0;
+                        self.session_silence_samples = 0;
+                        self.onset_frames = 0;
+                    }
+                }
+            } else {
+                self.onset_frames = 0;
+                self.utterance_silence_samples += FRAME_SAMPLES;
+                self.session_silence_samples += FRAME_SAMPLES as u64;
             }
-            return;
+
+            // 600 ms post-speech pause cut at the quietest place near the cut (contiguous).
+            // Never fire a pause cut while active speech frames are arriving (avoids slicing
+            // the start of a resumed word during the 3-frame resume confirmation window).
+            if !active && self.utterance_silence_samples >= PAUSE_CUT_SAMPLES {
+                let pause_start = self
+                    .open_pcm
+                    .len()
+                    .saturating_sub(self.utterance_silence_samples);
+                let search_start = (pause_start + SAMPLE_RATE / 5).min(self.open_pcm.len());
+                let cut = find_quietest_cut(&self.open_pcm, search_start, self.open_pcm.len())
+                    .clamp(pause_start.max(1), self.open_pcm.len());
+                let cut_live_start = self.live_start.min(cut);
+                let cut_seg = self.open_pcm[..cut].to_vec();
+                self.open_pcm.drain(..cut);
+                if self.open_pcm.capacity() > SAMPLE_RATE * 6 {
+                    self.open_pcm.shrink_to(SAMPLE_RATE * 4);
+                }
+                self.speech_in_open = false;
+                self.utterance_silence_samples = 0;
+                self.onset_frames = 0;
+                self.live_start = 0;
+                self.last_live_len = 0;
+                self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
+                if !cut_seg.is_empty() {
+                    cuts_out.push(CutSegment {
+                        pcm: cut_seg,
+                        live_start: cut_live_start,
+                    });
+                }
+                return;
+            }
         }
 
-        // 15 s maximum open length cut at quietest window in [10 s, 15 s].
+        // 15 s maximum open length cut at quietest window in [10 s, 15 s] (contiguous).
         if self.open_pcm.len() >= MAX_OPEN_SAMPLES {
             let cut = find_quietest_cut(
                 &self.open_pcm,
@@ -263,13 +456,19 @@ impl SpeechTracker {
                 MAX_OPEN_SAMPLES,
             )
             .clamp(MAX_OPEN_CUT_MIN_SAMPLES, self.open_pcm.len());
+            let cut_live_start = self.live_start.min(cut);
             let cut_seg = self.open_pcm[..cut].to_vec();
             self.open_pcm.drain(..cut);
             self.utterance_silence_samples =
                 self.utterance_silence_samples.min(self.open_pcm.len());
+            self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
+            self.live_start = self.live_start.saturating_sub(cut);
             self.last_live_len = 0;
             if !cut_seg.is_empty() {
-                cuts_out.push(cut_seg);
+                cuts_out.push(CutSegment {
+                    pcm: cut_seg,
+                    live_start: cut_live_start,
+                });
             }
         }
     }
@@ -292,13 +491,16 @@ impl Session {
 
     fn start_internal(
         recognizer: Recognizer,
-        mut callback: Option<Box<dyn FnMut(Update) + Send + 'static>>,
+        callback: Option<Box<dyn FnMut(Update) + Send + 'static>>,
     ) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedState {
                 incoming: Vec::new(),
                 finishing: false,
                 cancelled: false,
+                closed_for_poll: false,
+                in_callback: false,
+                callback_thread: None,
                 worker_done: false,
                 latest_update: None,
                 update_seq: 0,
@@ -317,39 +519,54 @@ impl Session {
         let worker = thread::Builder::new()
             .name("keytao-speech-session".into())
             .spawn(move || {
-                worker_loop(recognizer, shared_w, cancel_w, live_w, &mut callback);
+                let _exit_guard = WorkerExitGuard {
+                    shared: Arc::clone(&shared_w),
+                };
+                worker_loop(recognizer, shared_w, cancel_w, live_w, callback);
             })
             .expect("failed to spawn keytao-speech worker thread");
 
-        Self {
+        let worker_tid = worker.thread().id();
+        let control = SessionControl {
             shared,
             cancel_flag,
             live_abort,
+            worker_tid,
+        };
+
+        Self {
+            control,
             worker: Some(worker),
             last_polled_seq: 0,
             cached_recognizer: None,
+            cached_final: None,
         }
+    }
+
+    pub(crate) fn control(&self) -> SessionControl {
+        self.control.clone()
+    }
+
+    /// Returns a cloneable [`CancelHandle`] that can cancel this session (including an in-flight
+    /// [`Session::finish`]) from another thread.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle(self.control.clone())
     }
 
     /// Pushes 16 kHz mono PCM16 samples from the recording thread.
     /// Cheap and never blocks on inference.
     pub fn push(&self, samples: &[i16]) {
-        if samples.is_empty() || self.cancel_flag.load(Ordering::Relaxed) {
-            return;
-        }
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        if st.finishing || st.cancelled || st.worker_done {
-            return;
-        }
-        st.incoming.extend_from_slice(samples);
-        cv.notify_one();
+        self.control.push(samples);
     }
 
     /// Returns the newest [`Update`] if one has arrived since the previous `poll()`.
+    /// Returns `None` after `cancel()` or `finish()` has returned.
     pub fn poll(&mut self) -> Option<Update> {
-        let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap();
+        let (lock, _) = &*self.control.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled || st.closed_for_poll {
+            return None;
+        }
         if st.update_seq > self.last_polled_seq {
             self.last_polled_seq = st.update_seq;
             st.latest_update.clone()
@@ -359,36 +576,55 @@ impl Session {
     }
 
     /// Signals end-of-audio, finishes recognizing any remaining open utterance within one run,
-    /// and returns the complete final text.
+    /// and returns the complete final text. Calling `finish()` again returns the same text.
     pub fn finish(&mut self) -> Result<String, Error> {
+        if let Some(ref cached) = self.cached_final {
+            return match cached {
+                Ok(text) => Ok(text.clone()),
+                Err(true) => Err(Error::Cancelled),
+                Err(false) => Ok(String::new()),
+            };
+        }
         // Abort any stale in-flight live hypothesis pass so the single final pass starts
         // immediately (< 5 ms), guaranteeing `finish` completes within one run.
-        self.live_abort.store(true, Ordering::Relaxed);
+        self.control.live_abort.store(true, Ordering::Release);
         {
-            let (lock, cv) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            let (lock, cv) = &*self.control.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.finishing = true;
-            cv.notify_one();
+            cv.notify_all();
         }
         self.join_worker();
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let (lock, _) = &*self.control.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed_for_poll = true;
+        st.latest_update = None;
         if self.cached_recognizer.is_none() {
             self.cached_recognizer = st.recognizer.take();
         }
-        st.final_result
-            .take()
-            .unwrap_or_else(|| Ok(String::new()))
+        match st.final_result.take() {
+            Some(Ok(text)) => {
+                self.cached_final = Some(Ok(text.clone()));
+                Ok(text)
+            }
+            Some(Err(Error::Cancelled)) => {
+                self.cached_final = Some(Err(true));
+                Err(Error::Cancelled)
+            }
+            Some(Err(e)) => Err(e),
+            None => {
+                self.cached_final = Some(Ok(String::new()));
+                Ok(String::new())
+            }
+        }
     }
 
     /// Cancels any active computation (stopping within < 100 ms) and stops the session.
+    /// Waits for a currently executing callback at most 200 ms, then returns without
+    /// waiting for an active recognition pass. A caller holding a lock that its callback
+    /// also takes can receive one late update and must compare the session.
     pub fn cancel(&self) {
-        self.cancel_flag.store(true, Ordering::Relaxed);
-        self.live_abort.store(true, Ordering::Relaxed);
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        st.cancelled = true;
-        cv.notify_one();
+        let _ = self.control.cancel();
     }
 
     /// Stops the session (cancelling if not yet finished) and returns the underlying
@@ -396,8 +632,8 @@ impl Session {
     pub fn into_recognizer(mut self) -> Recognizer {
         if self.worker.is_some() {
             let need_cancel = {
-                let (lock, _) = &*self.shared;
-                let st = lock.lock().unwrap();
+                let (lock, _) = &*self.control.shared;
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 !st.finishing && !st.worker_done
             };
             if need_cancel {
@@ -408,15 +644,49 @@ impl Session {
         if let Some(rec) = self.cached_recognizer.take() {
             return rec;
         }
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let (lock, _) = &*self.control.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.recognizer
             .take()
             .expect("recognizer missing after worker exit")
     }
 
     fn join_worker(&mut self) {
-        if let Some(handle) = self.worker.take() {
+        if let Some(handle) = self.worker.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    fn cancel_and_close_bounded(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        let cb_done = self.control.cancel();
+        if !cb_done || handle.thread().id() == thread::current().id() {
+            // Detach: callback is still blocked (likely on a lock held by this caller)
+            // or we are dropping from inside the worker thread itself.
+            return;
+        }
+        // Wait at most 200 ms for the worker to exit so normal closes reclaim resources
+        // synchronously while never hanging unconditionally.
+        let (lock, cv) = &*self.control.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + CANCEL_CALLBACK_WAIT_MAX;
+        while !st.worker_done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let (next_st, wait_res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let done = st.worker_done;
+        drop(st);
+        if done {
             let _ = handle.join();
         }
     }
@@ -425,63 +695,188 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.worker.is_some() {
-            self.cancel();
-            self.join_worker();
+            self.cancel_and_close_bounded();
         }
+    }
+}
+
+struct WorkerExitGuard {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.incoming = Vec::new();
+        st.worker_done = true;
+        cv.notify_all();
+    }
+}
+
+struct CallbackGuard<'a> {
+    shared: &'a (Mutex<SharedState>, Condvar),
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_callback = false;
+        st.callback_thread = None;
+        cv.notify_all();
     }
 }
 
 fn emit_update(
     shared: &(Mutex<SharedState>, Condvar),
+    cancel_flag: &AtomicBool,
     callback: &mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
     update: Update,
-) {
+) -> bool {
+    let has_cb = callback.is_some();
     {
         let (lock, _) = shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled || cancel_flag.load(Ordering::Acquire) {
+            return false;
+        }
         st.latest_update = Some(update.clone());
         st.update_seq = st.update_seq.wrapping_add(1);
+        if has_cb {
+            st.in_callback = true;
+            st.callback_thread = Some(thread::current().id());
+        }
     }
     if let Some(cb) = callback.as_mut() {
+        let _guard = CallbackGuard { shared };
         cb(update);
+    }
+    true
+}
+
+struct RepeatGuard {
+    key: Option<String>,
+    count: usize,
+    has_other_speech: bool,
+}
+
+impl RepeatGuard {
+    fn new() -> Self {
+        Self {
+            key: None,
+            count: 0,
+            has_other_speech: false,
+        }
+    }
+
+    /// Applies a finalized segment to `fixed` and `confirmed_heard`.
+    /// Suppresses repeated identical single short words coming from long sparse non-speech
+    /// pieces (e.g. "The. The. The." over 60 s music) without dropping real speech.
+    fn apply(&mut self, seg: SegmentDecode, fixed: &mut String, confirmed_heard: &mut bool) {
+        if seg.text.is_empty() {
+            return;
+        }
+        if let Some(key) = seg.sparse_single_word
+            && !self.has_other_speech
+        {
+            if self.key.as_deref() == Some(key.as_str()) {
+                self.count += 1;
+                // Repeated identical sparse single word across >= 2 long pieces -> no speech.
+                fixed.clear();
+                *confirmed_heard = false;
+                return;
+            } else if self.key.is_none() {
+                self.key = Some(key);
+                self.count = 1;
+                *confirmed_heard = true;
+                *fixed = join_segments(fixed, &seg.text);
+                return;
+            }
+        }
+        self.has_other_speech = true;
+        self.key = None;
+        self.count = 0;
+        *confirmed_heard = true;
+        *fixed = join_segments(fixed, &seg.text);
     }
 }
 
 struct WorkerTextState<'a> {
     fixed: &'a mut String,
     open_text: &'a mut String,
+    confirmed_heard: &'a mut bool,
+    repeat_guard: &'a mut RepeatGuard,
     tracker: &'a mut SpeechTracker,
     shared: &'a (Mutex<SharedState>, Condvar),
     callback: &'a mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
 }
 
+fn reported_silence_ms(confirmed_heard: bool, tracker: &SpeechTracker) -> u32 {
+    if confirmed_heard {
+        tracker.silence_ms()
+    } else {
+        tracker.total_ms()
+    }
+}
+
+fn decode_cut_or_tail(
+    recognizer: &mut Recognizer,
+    pcm: &[i16],
+    live_start: usize,
+    had_open_text: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<SegmentDecode, Error> {
+    let mut seg = recognizer.transcribe_segment(pcm, cancel_flag)?;
+    // If full-piece decode returned empty despite leading quiet/noise before confirmed onset
+    // (especially when the live pass on `&pcm[live_start..]` already showed words to the user),
+    // decode from `live_start` so live text and final text agree and short answers are not lost.
+    if seg.text.is_empty()
+        && live_start > 0
+        && (had_open_text || live_start >= SAMPLE_RATE)
+        && pcm.len().saturating_sub(live_start) >= MIN_TRANSCRIBE_SAMPLES
+    {
+        seg = recognizer.transcribe_segment(&pcm[live_start..], cancel_flag)?;
+    }
+    Ok(seg)
+}
+
 fn process_cuts(
     recognizer: &mut Recognizer,
-    cuts: &mut Vec<Vec<i16>>,
+    cuts: &mut Vec<CutSegment>,
     cancel_flag: &AtomicBool,
     ws: &mut WorkerTextState<'_>,
 ) -> Result<(), Error> {
     for cut_seg in cuts.drain(..) {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let seg_text = recognizer.transcribe_segment(&cut_seg, cancel_flag)?;
-        if !seg_text.is_empty() {
-            *ws.fixed = join_segments(ws.fixed, &seg_text);
-        }
+        let had_open = !ws.open_text.is_empty();
+        let seg = decode_cut_or_tail(
+            recognizer,
+            &cut_seg.pcm,
+            cut_seg.live_start,
+            had_open,
+            cancel_flag,
+        )?;
+        ws.repeat_guard
+            .apply(seg, ws.fixed, ws.confirmed_heard);
         ws.open_text.clear();
         ws.tracker.samples_since_emit = 0;
-        emit_update(
+        if !emit_update(
             ws.shared,
+            cancel_flag,
             ws.callback,
             Update {
                 fixed: ws.fixed.clone(),
                 open: String::new(),
                 level: ws.tracker.last_level,
-                heard: ws.tracker.heard,
-                silence_ms: ws.tracker.silence_ms(),
+                heard: *ws.confirmed_heard,
+                silence_ms: reported_silence_ms(*ws.confirmed_heard, ws.tracker),
             },
-        );
+        ) {
+            return Err(Error::Cancelled);
+        }
     }
     Ok(())
 }
@@ -491,28 +886,36 @@ fn worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     cancel_flag: Arc<AtomicBool>,
     live_abort: Arc<AtomicBool>,
-    callback: &mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
+    mut callback: Option<Box<dyn FnMut(Update) + Send + 'static>>,
 ) {
     let mut tracker = SpeechTracker::new();
     let mut fixed = String::new();
     let mut open_text = String::new();
-    let mut pending_cuts: Vec<Vec<i16>> = Vec::new();
+    let mut confirmed_heard = false;
+    let mut repeat_guard = RepeatGuard::new();
+    let mut pending_cuts: Vec<CutSegment> = Vec::new();
     let mut local_in: Vec<i16> = Vec::new();
 
     let final_res: Result<String, Error> = loop {
         let (finishing, cancelled) = {
             let (lock, cv) = &*shared;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.incoming.is_empty() && !st.finishing && !st.cancelled {
-                st = cv.wait(st).unwrap();
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::swap(&mut local_in, &mut st.incoming);
-            (st.finishing, st.cancelled)
+            if st.cancelled {
+                (st.finishing, true)
+            } else {
+                std::mem::swap(&mut local_in, &mut st.incoming);
+                (st.finishing, false)
+            }
         };
 
-        if cancelled || cancel_flag.load(Ordering::Relaxed) {
+        if cancelled || cancel_flag.load(Ordering::Acquire) {
             break Err(Error::Cancelled);
         }
+
+        let mut ran_cuts = false;
 
         // Ingest incoming audio in slices of <= 200 ms so periodic status updates
         // (`heard`, `silence_ms`, `level`) are emitted at least every 200 ms of pushed sound
@@ -520,17 +923,24 @@ fn worker_loop(
         let mut had_err: Option<Error> = None;
         let mut offset = 0usize;
         while offset < local_in.len() {
+            if cancel_flag.load(Ordering::Acquire) {
+                had_err = Some(Error::Cancelled);
+                break;
+            }
             let step = (local_in.len() - offset).min(UPDATE_CADENCE_SAMPLES);
             tracker.ingest(&local_in[offset..offset + step], &mut pending_cuts);
             offset += step;
 
             if !pending_cuts.is_empty() {
+                ran_cuts = true;
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
+                    confirmed_heard: &mut confirmed_heard,
+                    repeat_guard: &mut repeat_guard,
                     tracker: &mut tracker,
                     shared: &shared,
-                    callback,
+                    callback: &mut callback,
                 };
                 if let Err(e) = process_cuts(
                     &mut recognizer,
@@ -543,20 +953,27 @@ fn worker_loop(
                 }
             } else if tracker.samples_since_emit >= UPDATE_CADENCE_SAMPLES && offset < local_in.len() {
                 tracker.samples_since_emit = 0;
-                emit_update(
+                if !emit_update(
                     &shared,
-                    callback,
+                    &cancel_flag,
+                    &mut callback,
                     Update {
                         fixed: fixed.clone(),
                         open: open_text.clone(),
                         level: tracker.last_level,
-                        heard: tracker.heard,
-                        silence_ms: tracker.silence_ms(),
+                        heard: confirmed_heard,
+                        silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                     },
-                );
+                ) {
+                    had_err = Some(Error::Cancelled);
+                    break;
+                }
             }
         }
         local_in.clear();
+        if local_in.capacity() > WORKER_BUF_SHRINK_CAP {
+            local_in.shrink_to(WORKER_BUF_SHRINK_CAP);
+        }
         if let Some(e) = had_err {
             break Err(e);
         }
@@ -565,8 +982,8 @@ fn worker_loop(
             // Drain any remaining samples that arrived during cut processing.
             {
                 let (lock, _) = &*shared;
-                let mut st = lock.lock().unwrap();
-                if st.cancelled {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if st.cancelled || cancel_flag.load(Ordering::Acquire) {
                     break Err(Error::Cancelled);
                 }
                 std::mem::swap(&mut local_in, &mut st.incoming);
@@ -579,9 +996,11 @@ fn worker_loop(
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
+                    confirmed_heard: &mut confirmed_heard,
+                    repeat_guard: &mut repeat_guard,
                     tracker: &mut tracker,
                     shared: &shared,
-                    callback,
+                    callback: &mut callback,
                 };
                 if let Err(e) = process_cuts(
                     &mut recognizer,
@@ -593,60 +1012,90 @@ fn worker_loop(
                 }
             }
             tracker.flush_partial();
-            if tracker.in_utterance && !tracker.open_pcm.is_empty() {
-                match recognizer.transcribe_segment(&tracker.open_pcm, &cancel_flag) {
-                    Ok(tail_text) => {
-                        if !tail_text.is_empty() {
-                            fixed = join_segments(&fixed, &tail_text);
-                        }
+            if !tracker.open_pcm.is_empty() {
+                let had_open = !open_text.is_empty();
+                let tail_live_start = tracker.live_start.min(tracker.open_pcm.len());
+                match decode_cut_or_tail(
+                    &mut recognizer,
+                    &tracker.open_pcm,
+                    tail_live_start,
+                    had_open,
+                    &cancel_flag,
+                ) {
+                    Ok(seg) => {
+                        repeat_guard.apply(seg, &mut fixed, &mut confirmed_heard);
                     }
                     Err(e) => break Err(e),
                 }
                 tracker.open_pcm.clear();
+                tracker.live_start = 0;
                 open_text.clear();
             }
-            emit_update(
+            let _ = emit_update(
                 &shared,
-                callback,
+                &cancel_flag,
+                &mut callback,
                 Update {
                     fixed: fixed.clone(),
                     open: String::new(),
                     level: tracker.last_level,
-                    heard: tracker.heard,
-                    silence_ms: tracker.silence_ms(),
+                    heard: confirmed_heard,
+                    silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                 },
             );
             break Ok(fixed.clone());
         }
 
+        // Check whether audio is arriving faster than we can run live passes.
+        // When falling behind, skip live hypothesis passes first so cuts and ingestion
+        // keep up without ever dropping any audio.
+        let (queued_backlog, pending_finish, pending_cancel) = {
+            let (lock, _) = &*shared;
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (st.incoming.len(), st.finishing, st.cancelled)
+        };
+        if pending_cancel || cancel_flag.load(Ordering::Acquire) {
+            break Err(Error::Cancelled);
+        }
+        let falling_behind = pending_finish
+            || queued_backlog >= UPDATE_CADENCE_SAMPLES
+            || (ran_cuts && queued_backlog > 0);
+
         // Live pass: start when >= 300 ms of new speech audio accumulated; never queue.
+        // Skip leading silence before `live_start` to keep live CPU low without dropping audio
+        // from `open_pcm`.
         let mut emitted = false;
         let new_open = tracker.open_pcm.len().saturating_sub(tracker.last_live_len);
-        if tracker.in_utterance && new_open >= LIVE_STEP_SAMPLES {
+        if !falling_behind && tracker.speech_in_open && new_open >= LIVE_STEP_SAMPLES {
             let run_len = tracker.open_pcm.len();
-            match recognizer.transcribe_segment(&tracker.open_pcm, &live_abort) {
+            let live_slice = &tracker.open_pcm[tracker.live_start.min(run_len)..];
+            match recognizer.transcribe(live_slice, &live_abort) {
                 Ok(raw_text) => {
                     tracker.last_live_len = run_len;
                     let calm = calm_open_text(&raw_text);
                     if !calm.is_empty() {
+                        confirmed_heard = true;
                         open_text = calm;
                     }
                     tracker.samples_since_emit = 0;
                     emitted = true;
-                    emit_update(
+                    if !emit_update(
                         &shared,
-                        callback,
+                        &cancel_flag,
+                        &mut callback,
                         Update {
                             fixed: fixed.clone(),
                             open: open_text.clone(),
                             level: tracker.last_level,
-                            heard: tracker.heard,
-                            silence_ms: tracker.silence_ms(),
+                            heard: confirmed_heard,
+                            silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                         },
-                    );
+                    ) {
+                        break Err(Error::Cancelled);
+                    }
                 }
                 Err(Error::Cancelled) => {
-                    if cancel_flag.load(Ordering::Relaxed) {
+                    if cancel_flag.load(Ordering::Acquire) {
                         break Err(Error::Cancelled);
                     }
                     // Aborted by `finish()` so we immediately loop around to the single final pass.
@@ -659,22 +1108,33 @@ fn worker_loop(
         // Periodic status update at least every 200 ms of pushed audio even when text is unchanged.
         if !emitted && tracker.samples_since_emit >= UPDATE_CADENCE_SAMPLES {
             tracker.samples_since_emit = 0;
-            emit_update(
+            if !emit_update(
                 &shared,
-                callback,
+                &cancel_flag,
+                &mut callback,
                 Update {
                     fixed: fixed.clone(),
                     open: open_text.clone(),
                     level: tracker.last_level,
-                    heard: tracker.heard,
-                    silence_ms: tracker.silence_ms(),
+                    heard: confirmed_heard,
+                    silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                 },
-            );
+            ) {
+                break Err(Error::Cancelled);
+            }
         }
     };
 
+    // Release all session-local audio buffers and drop the callback (invoking any C user_data
+    // release hook after the last callback has returned) before marking the worker done.
+    drop(tracker);
+    drop(pending_cuts);
+    drop(local_in);
+    drop(callback);
+
     let (lock, cv) = &*shared;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    st.incoming = Vec::new();
     st.final_result = Some(final_res);
     st.recognizer = Some(recognizer);
     st.worker_done = true;
@@ -813,5 +1273,220 @@ mod tests {
         }
         assert!(!cuts.is_empty(), "continuous speech > 15 s must force a cut");
         assert!(tr.open_pcm.len() < MAX_OPEN_SAMPLES);
+    }
+
+    #[test]
+    fn tracker_segments_are_contiguous_without_dropping_sound() {
+        // Construct a sequence with leading quiet, speech, 0.8 s pause, quiet speech, and tail.
+        // Every sample must appear in exact contiguous order across cuts + remaining open_pcm.
+        let mut input = Vec::new();
+        let mut tag = 1i16;
+        // 0.4 s quiet (tagged with small unique values in -10..10)
+        for _ in 0..(SAMPLE_RATE * 4 / 10) {
+            input.push(tag % 7);
+            tag = tag.wrapping_add(1);
+        }
+        // 1.0 s speech tone
+        input.extend(make_sine(1.0, 300.0, 0.25));
+        // 0.8 s pause (triggers 600 ms pause cut)
+        input.extend(vec![0i16; SAMPLE_RATE * 8 / 10]);
+        // 1.0 s second speech tone
+        input.extend(make_sine(1.0, 340.0, 0.20));
+        // 0.3 s tail + partial non-frame-aligned 123 samples
+        input.extend(vec![2i16; SAMPLE_RATE * 3 / 10 + 123]);
+
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        for chunk in input.chunks(500) {
+            tr.ingest(chunk, &mut cuts);
+        }
+        tr.flush_partial();
+
+        assert!(!cuts.is_empty(), "expected at least one pause cut");
+        let mut reconstructed = Vec::with_capacity(input.len());
+        for seg in &cuts {
+            reconstructed.extend_from_slice(&seg.pcm);
+        }
+        reconstructed.extend_from_slice(&tr.open_pcm);
+        assert_eq!(
+            reconstructed, input,
+            "session segments must be strictly contiguous from sample 0 to end"
+        );
+    }
+
+    #[test]
+    fn tracker_live_start_skips_leading_silence_while_preserving_open_pcm() {
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        // 2.0 s of -53 dBFS quiet room noise followed by 0.8 s speech tone.
+        let mut input = make_quiet_noise(2.0, 0.004);
+        input.extend(make_sine(0.8, 320.0, 0.25));
+        for chunk in input.chunks(FRAME_SAMPLES) {
+            tr.ingest(chunk, &mut cuts);
+        }
+        assert!(tr.speech_in_open);
+        assert!(cuts.is_empty());
+        assert_eq!(tr.open_pcm.len(), input.len(), "open_pcm must stay full and contiguous");
+        // live_start skips most of the 2.0 s leading room noise while keeping 200 ms pre-roll.
+        assert!(
+            tr.live_start >= SAMPLE_RATE * 15 / 10 && tr.live_start <= SAMPLE_RATE * 19 / 10,
+            "expected live_start near 1.8 s, got {} samples",
+            tr.live_start
+        );
+    }
+
+    #[test]
+    fn tracker_long_quiet_omits_middle_keeping_half_second_edges() {
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        // 5.0 s of sub-floor silence (> 3 s): only middle omitted, keeping 0.5 s on each side.
+        let quiet = vec![0i16; SAMPLE_RATE * 5];
+        for chunk in quiet.chunks(FRAME_SAMPLES) {
+            tr.ingest(chunk, &mut cuts);
+        }
+        assert!(cuts.is_empty());
+        assert!(
+            tr.open_pcm.len() >= LONG_QUIET_EDGE_SAMPLES * 2
+                && tr.open_pcm.len() <= LONG_QUIET_SAMPLES,
+            "expected compressed quiet in [1.0 s, 3.0 s], got {} samples",
+            tr.open_pcm.len()
+        );
+    }
+
+    #[test]
+    fn tracker_long_vowel_holds_open_and_mid_session_steady_noise_ends_dictation() {
+        // 1. A 3.0 s sustained harmonic vowel at RMS 0.05 must keep silence_ms == 0 the whole time
+        //    and only cross 2000 ms at ~2.0..2.4 s AFTER the vowel stops.
+        let n_vowel = SAMPLE_RATE * 3;
+        let vowel: Vec<i16> = (0..n_vowel)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let p = 2.0 * std::f32::consts::PI * 180.0 * t;
+                let s = p.sin() + 0.7 * (2.0 * p).sin() + 0.5 * (3.0 * p).sin();
+                (s * 0.03 * 32767.0) as i16
+            })
+            .collect();
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        for (idx, chunk) in vowel.chunks(FRAME_SAMPLES).enumerate() {
+            tr.ingest(chunk, &mut cuts);
+            if idx >= ONSET_FRAMES {
+                assert_eq!(
+                    tr.silence_ms(),
+                    0,
+                    "long vowel must not count pause while tone holds (frame {idx})"
+                );
+            }
+        }
+        assert!(tr.heard);
+        let tail = vec![0i16; SAMPLE_RATE * 3];
+        let mut reached_at_ms = None;
+        for (idx, chunk) in tail.chunks(FRAME_SAMPLES).enumerate() {
+            tr.ingest(chunk, &mut cuts);
+            if reached_at_ms.is_none() && tr.silence_ms() >= 2000 {
+                reached_at_ms = Some((idx + 1) * 20);
+            }
+        }
+        let at = reached_at_ms.unwrap_or(0);
+        assert!(
+            (2000..=2400).contains(&at),
+            "pause after long vowel must reach 2000 ms in 2000..=2400 ms, got {at} ms"
+        );
+
+        // 2. Steady noise (white noise & 50 Hz hum at RMS 0.04) beginning after speech must
+        //    raise the floor and reach silence_ms >= 2000 within 3.5 s (never stay open forever).
+        let speech = make_sine(1.0, 320.0, 0.25);
+        let white_loud = make_quiet_noise(4.0, 0.04 * 3.0f32.sqrt());
+        let hum50 = make_sine(4.0, 50.0, 0.04 * 2.0f32.sqrt());
+        for (label, noise) in [("white@0.04", white_loud), ("hum50@0.04", hum50)] {
+            let mut tr2 = SpeechTracker::new();
+            let mut cuts2 = Vec::new();
+            for chunk in speech.chunks(FRAME_SAMPLES) {
+                tr2.ingest(chunk, &mut cuts2);
+            }
+            assert!(tr2.heard);
+            let mut hit_ms = None;
+            for (idx, chunk) in noise.chunks(FRAME_SAMPLES).enumerate() {
+                tr2.ingest(chunk, &mut cuts2);
+                if hit_ms.is_none() && tr2.silence_ms() >= 2000 {
+                    hit_ms = Some((idx + 1) * 20);
+                }
+            }
+            let hit = hit_ms.unwrap_or(0);
+            assert!(
+                (2000..=3500).contains(&hit),
+                "{label}: mid-session steady noise must end dictation within 3.5 s, got {hit} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_returns_within_200ms_when_callback_waits_on_caller_lock() {
+        use std::time::{Duration, Instant};
+
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                incoming: Vec::new(),
+                finishing: false,
+                cancelled: false,
+                closed_for_poll: false,
+                in_callback: false,
+                callback_thread: None,
+                worker_done: false,
+                latest_update: None,
+                update_seq: 0,
+                final_result: None,
+                recognizer: None,
+            }),
+            Condvar::new(),
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let live_abort = Arc::new(AtomicBool::new(false));
+        let ui_lock = Arc::new(Mutex::new(()));
+        let entered_cb = Arc::new(AtomicBool::new(false));
+
+        // Main thread locks ui_lock BEFORE spawning worker so the callback is guaranteed to block.
+        let ui_guard = ui_lock.lock().unwrap();
+
+        let shared_w = Arc::clone(&shared);
+        let ui_w = Arc::clone(&ui_lock);
+        let entered_w = Arc::clone(&entered_cb);
+        let worker = thread::spawn(move || {
+            {
+                let (lock, _) = &*shared_w;
+                let mut st = lock.lock().unwrap();
+                st.in_callback = true;
+                st.callback_thread = Some(thread::current().id());
+            }
+            let _guard = CallbackGuard { shared: &shared_w };
+            entered_w.store(true, Ordering::Release);
+            // Simulate UI callback waiting on a lock held by the caller of cancel().
+            let _ui = ui_w.lock().unwrap();
+        });
+
+        let ctrl = SessionControl {
+            shared,
+            cancel_flag,
+            live_abort,
+            worker_tid: worker.thread().id(),
+        };
+
+        let wait0 = Instant::now();
+        while !entered_cb.load(Ordering::Acquire) {
+            assert!(wait0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(10));
+
+        let t0 = Instant::now();
+        ctrl.cancel();
+        let dt = t0.elapsed();
+        drop(ui_guard);
+        worker.join().unwrap();
+
+        assert!(
+            dt >= Duration::from_millis(180) && dt < Duration::from_millis(500),
+            "cancel must wait at most ~200 ms for a blocked callback, took {dt:?}"
+        );
     }
 }

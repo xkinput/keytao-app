@@ -74,7 +74,12 @@ build_abi() {
                 --lib -- --crate-type cdylib
     )
 
-    local built="$PROJECT_DIR/target/$rust_target/release/libkeytao_speech.so"
+    local target_dir="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}"
+    case "$target_dir" in
+        /*) ;;
+        *) target_dir="$PROJECT_DIR/$target_dir" ;;
+    esac
+    local built="$target_dir/$rust_target/release/libkeytao_speech.so"
     local staged="$stage_dir/libkeytao_speech.so"
     cp "$built" "$staged"
     "$STRIP" --strip-unneeded "$staged"

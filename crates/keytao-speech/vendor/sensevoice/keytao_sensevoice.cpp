@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -389,6 +391,20 @@ bool check_tensor_type(int32_t raw_type, ggml_type & out) {
     }
 }
 
+struct GgmlContextGuard {
+    ggml_context * ctx = nullptr;
+    ggml_backend_t backend = nullptr;
+
+    ~GgmlContextGuard() {
+        if (backend) {
+            ggml_backend_cpu_set_abort_callback(backend, nullptr, nullptr);
+        }
+        if (ctx) {
+            ggml_free(ctx);
+        }
+    }
+};
+
 } // namespace
 
 struct KeytaoSvHandle {
@@ -434,31 +450,40 @@ extern "C" int32_t keytao_sv_compute_fbank(
     float * out,
     size_t out_cap,
     int32_t * out_frames) {
-    if (!out_frames) {
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    const int T = num_stft_frames(n_samples);
-    if (T < 1) {
-        *out_frames = 0;
+    try {
+        if (!out_frames) {
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        if (n_samples > static_cast<size_t>(SHIFT) * 1000000u) {
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        const int T = num_stft_frames(n_samples);
+        if (T < 1) {
+            *out_frames = 0;
+            return KEYTAO_SV_OK;
+        }
+        const int Tl = (T + LFR_N - 1) / LFR_N;
+        *out_frames = Tl;
+        if (!out) {
+            return KEYTAO_SV_OK;
+        }
+        if (!pcm || out_cap < static_cast<size_t>(Tl) * FBANK_DIM) {
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        std::vector<float> scratch;
+        std::vector<float> fb;
+        int t_actual = 0;
+        compute_fbank_into(pcm, n_samples, scratch, fb, t_actual);
+        *out_frames = t_actual;
+        if (!fb.empty()) {
+            std::memcpy(out, fb.data(), fb.size() * sizeof(float));
+        }
         return KEYTAO_SV_OK;
+    } catch (const std::bad_alloc &) {
+        return KEYTAO_SV_ERR_ALLOC;
+    } catch (...) {
+        return KEYTAO_SV_ERR_COMPUTE;
     }
-    const int Tl = (T + LFR_N - 1) / LFR_N;
-    *out_frames = Tl;
-    if (!out) {
-        return KEYTAO_SV_OK;
-    }
-    if (!pcm || out_cap < static_cast<size_t>(Tl) * FBANK_DIM) {
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    std::vector<float> scratch;
-    std::vector<float> fb;
-    int t_actual = 0;
-    compute_fbank_into(pcm, n_samples, scratch, fb, t_actual);
-    *out_frames = t_actual;
-    if (!fb.empty()) {
-        std::memcpy(out, fb.data(), fb.size() * sizeof(float));
-    }
-    return KEYTAO_SV_OK;
 }
 
 extern "C" int32_t keytao_sv_open(
@@ -472,181 +497,438 @@ extern "C" int32_t keytao_sv_open(
     KeytaoSvHandle ** out_handle,
     char * err_buf,
     size_t err_cap) {
-    if (!mmap_base || mmap_len == 0 || !cfg || !tensors || n_tensors == 0 || !out_handle) {
-        set_err(err_buf, err_cap, "null or empty argument to keytao_sv_open");
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    if (cfg->input_size != FBANK_DIM || cfg->output_size <= 0 || cfg->n_head <= 0 ||
-        (cfg->output_size % cfg->n_head) != 0 || cfg->num_blocks < 1 || cfg->tp_blocks < 0 ||
-        cfg->kernel_size <= 0 || (cfg->kernel_size % 2) != 1 || cfg->vocab_size <= 0 ||
-        cfg->blank_id < 0 || cfg->blank_id >= cfg->vocab_size || cfg->n_threads < 1) {
-        set_err(err_buf, err_cap, "invalid SenseVoice model configuration");
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    if (n_query_tokens > 0 && !query_tokens) {
-        set_err(err_buf, err_cap, "query_tokens pointer is null");
-        return KEYTAO_SV_ERR_INVALID;
-    }
-
-    auto * h = new (std::nothrow) KeytaoSvHandle();
-    if (!h) {
-        set_err(err_buf, err_cap, "failed to allocate recognizer handle");
-        return KEYTAO_SV_ERR_ALLOC;
-    }
-    h->cfg = *cfg;
-    h->query_tokens.assign(query_tokens, query_tokens + n_query_tokens);
-
-    const size_t ctx_size = n_tensors * ggml_tensor_overhead() + 4096;
-    ggml_init_params wp { ctx_size, nullptr, true };
-    h->ctx_w = ggml_init(wp);
-    if (!h->ctx_w) {
-        set_err(err_buf, err_cap, "failed to initialize weight metadata context");
-        delete h;
-        return KEYTAO_SV_ERR_ALLOC;
-    }
-
-    std::unordered_map<std::string, ggml_tensor *> by_name;
-    by_name.reserve(n_tensors * 2);
-
-    for (size_t i = 0; i < n_tensors; ++i) {
-        const KeytaoSvTensorDesc & td = tensors[i];
-        if (!td.name || td.n_dims < 1 || td.n_dims > 4) {
-            set_err(err_buf, err_cap, "invalid tensor descriptor at index %zu", i);
-            delete h;
+    try {
+        if (out_handle) {
+            *out_handle = nullptr;
+        }
+        if (!mmap_base || mmap_len == 0 || !cfg || !tensors || n_tensors == 0 || !out_handle) {
+            set_err(err_buf, err_cap, "null or empty argument to keytao_sv_open");
             return KEYTAO_SV_ERR_INVALID;
         }
-        ggml_type gtype {};
-        if (!check_tensor_type(td.ggml_type, gtype)) {
-            set_err(err_buf, err_cap, "unsupported tensor type %d for %s", td.ggml_type, td.name);
-            delete h;
+        if (n_tensors > 4096) {
+            set_err(err_buf, err_cap, "tensor count %zu exceeds limit", n_tensors);
             return KEYTAO_SV_ERR_INVALID;
         }
-        for (int d = 0; d < td.n_dims; ++d) {
-            if (td.ne[d] <= 0) {
-                set_err(err_buf, err_cap, "non-positive dimension for tensor %s", td.name);
-                delete h;
+        if (cfg->input_size != FBANK_DIM || cfg->output_size != 512 || cfg->n_head != 4 ||
+            cfg->num_blocks != 50 || cfg->tp_blocks != 20 || cfg->kernel_size != 11 ||
+            cfg->vocab_size != 25055 || cfg->blank_id != 0 || cfg->n_threads < 1) {
+            set_err(err_buf, err_cap, "invalid SenseVoice model configuration");
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        if (n_query_tokens > 0 && !query_tokens) {
+            set_err(err_buf, err_cap, "query_tokens pointer is null");
+            return KEYTAO_SV_ERR_INVALID;
+        }
+
+        std::unique_ptr<KeytaoSvHandle> h(new (std::nothrow) KeytaoSvHandle());
+        if (!h) {
+            set_err(err_buf, err_cap, "failed to allocate recognizer handle");
+            return KEYTAO_SV_ERR_ALLOC;
+        }
+        h->cfg = *cfg;
+        h->query_tokens.assign(query_tokens, query_tokens + n_query_tokens);
+
+        const size_t ctx_size = n_tensors * ggml_tensor_overhead() + 4096;
+        ggml_init_params wp { ctx_size, nullptr, true };
+        h->ctx_w = ggml_init(wp);
+        if (!h->ctx_w) {
+            set_err(err_buf, err_cap, "failed to initialize weight metadata context");
+            return KEYTAO_SV_ERR_ALLOC;
+        }
+
+        std::unordered_map<std::string, ggml_tensor *> by_name;
+        by_name.reserve(n_tensors * 2);
+
+        for (size_t i = 0; i < n_tensors; ++i) {
+            const KeytaoSvTensorDesc & td = tensors[i];
+            if (!td.name || td.n_dims < 1 || td.n_dims > 4) {
+                set_err(err_buf, err_cap, "invalid tensor descriptor at index %zu", i);
+                return KEYTAO_SV_ERR_INVALID;
+            }
+            ggml_type gtype {};
+            if (!check_tensor_type(td.ggml_type, gtype)) {
+                set_err(err_buf, err_cap, "unsupported tensor type %d for %s", td.ggml_type, td.name);
+                return KEYTAO_SV_ERR_INVALID;
+            }
+            for (int d = 0; d < td.n_dims; ++d) {
+                if (td.ne[d] <= 0) {
+                    set_err(err_buf, err_cap, "non-positive dimension for tensor %s", td.name);
+                    return KEYTAO_SV_ERR_INVALID;
+                }
+            }
+            ggml_tensor * t = ggml_new_tensor(h->ctx_w, gtype, td.n_dims, td.ne);
+            if (!t) {
+                set_err(err_buf, err_cap, "failed to create tensor %s", td.name);
+                return KEYTAO_SV_ERR_ALLOC;
+            }
+            const size_t nbytes = ggml_nbytes(t);
+            if (td.data_offset > mmap_len || nbytes > mmap_len - td.data_offset) {
+                set_err(err_buf, err_cap, "tensor %s exceeds mapped model bounds", td.name);
+                return KEYTAO_SV_ERR_INVALID;
+            }
+            // Zero-copy pointer into the caller's read-only mmap region.
+            t->data = const_cast<uint8_t *>(mmap_base + td.data_offset);
+            by_name[td.name] = t;
+        }
+
+        auto check_layer_f32_non_weights = [&](const SanmLayerWeights & lw, const char * label) -> bool {
+            if (lw.norm1_w->type != GGML_TYPE_F32 || lw.norm1_b->type != GGML_TYPE_F32 ||
+                lw.qkv_b->type != GGML_TYPE_F32 || lw.fsmn_w->type != GGML_TYPE_F32 ||
+                lw.out_b->type != GGML_TYPE_F32 || lw.norm2_w->type != GGML_TYPE_F32 ||
+                lw.norm2_b->type != GGML_TYPE_F32 || lw.ff1_b->type != GGML_TYPE_F32 ||
+                lw.ff2_b->type != GGML_TYPE_F32) {
+                set_err(err_buf, err_cap, "non-F32 norm/bias/fsmn tensor in %s", label);
+                return false;
+            }
+            return true;
+        };
+
+        if (!resolve_layer(by_name, "encoder.encoders0.0.", h->enc0, err_buf, err_cap) ||
+            !check_layer_f32_non_weights(h->enc0, "encoder.encoders0.0")) {
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        h->encoders.resize(static_cast<size_t>(cfg->num_blocks - 1));
+        for (int i = 0; i < cfg->num_blocks - 1; ++i) {
+            const std::string pfx = "encoder.encoders." + std::to_string(i) + ".";
+            if (!resolve_layer(by_name, pfx, h->encoders[static_cast<size_t>(i)], err_buf, err_cap) ||
+                !check_layer_f32_non_weights(h->encoders[static_cast<size_t>(i)], pfx.c_str())) {
                 return KEYTAO_SV_ERR_INVALID;
             }
         }
-        ggml_tensor * t = ggml_new_tensor(h->ctx_w, gtype, td.n_dims, td.ne);
-        if (!t) {
-            set_err(err_buf, err_cap, "failed to create tensor %s", td.name);
-            delete h;
+        h->tp_encoders.resize(static_cast<size_t>(cfg->tp_blocks));
+        for (int i = 0; i < cfg->tp_blocks; ++i) {
+            const std::string pfx = "encoder.tp_encoders." + std::to_string(i) + ".";
+            if (!resolve_layer(by_name, pfx, h->tp_encoders[static_cast<size_t>(i)], err_buf, err_cap) ||
+                !check_layer_f32_non_weights(h->tp_encoders[static_cast<size_t>(i)], pfx.c_str())) {
+                return KEYTAO_SV_ERR_INVALID;
+            }
+        }
+
+        auto require_tensor = [&](const char * name) -> ggml_tensor * {
+            auto it = by_name.find(name);
+            if (it == by_name.end()) {
+                set_err(err_buf, err_cap, "missing required tensor: %s", name);
+                return nullptr;
+            }
+            return it->second;
+        };
+
+        h->after_norm_w = require_tensor("encoder.after_norm.weight");
+        h->after_norm_b = require_tensor("encoder.after_norm.bias");
+        h->tp_norm_w = require_tensor("encoder.tp_norm.weight");
+        h->tp_norm_b = require_tensor("encoder.tp_norm.bias");
+        h->ctc_w = require_tensor("ctc.ctc_lo.weight");
+        h->ctc_b = require_tensor("ctc.ctc_lo.bias");
+        ggml_tensor * embed = require_tensor("embed.weight");
+        if (!h->after_norm_w || !h->after_norm_b || !h->tp_norm_w || !h->tp_norm_b ||
+            !h->ctc_w || !h->ctc_b || !embed) {
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        if (h->after_norm_w->type != GGML_TYPE_F32 || h->after_norm_b->type != GGML_TYPE_F32 ||
+            h->tp_norm_w->type != GGML_TYPE_F32 || h->tp_norm_b->type != GGML_TYPE_F32 ||
+            h->ctc_b->type != GGML_TYPE_F32 || embed->type != GGML_TYPE_F32) {
+            set_err(err_buf, err_cap, "non-F32 norm/bias/embed tensor");
+            return KEYTAO_SV_ERR_INVALID;
+        }
+
+        if (embed->ne[0] != FBANK_DIM || embed->ne[1] != 16) {
+            set_err(err_buf, err_cap, "unexpected embed.weight shape");
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        for (int32_t qid : h->query_tokens) {
+            if (qid < 0 || qid >= embed->ne[1]) {
+                set_err(err_buf, err_cap, "query token id %d out of embed range", qid);
+                return KEYTAO_SV_ERR_INVALID;
+            }
+        }
+        const size_t n_embed = static_cast<size_t>(ggml_nelements(embed));
+        h->embed_f32.resize(n_embed);
+        std::memcpy(h->embed_f32.data(), embed->data, n_embed * sizeof(float));
+
+        h->backend = ggml_backend_cpu_init();
+        if (!h->backend) {
+            set_err(err_buf, err_cap, "failed to initialize ggml CPU backend");
             return KEYTAO_SV_ERR_ALLOC;
         }
-        const size_t nbytes = ggml_nbytes(t);
-        if (td.data_offset > mmap_len || nbytes > mmap_len - td.data_offset) {
-            set_err(err_buf, err_cap, "tensor %s exceeds mapped model bounds", td.name);
-            delete h;
-            return KEYTAO_SV_ERR_INVALID;
-        }
-        // Zero-copy pointer into the caller's read-only mmap region.
-        t->data = const_cast<uint8_t *>(mmap_base + td.data_offset);
-        by_name[td.name] = t;
-    }
+        ggml_backend_cpu_set_n_threads(h->backend, cfg->n_threads);
 
-    if (!resolve_layer(by_name, "encoder.encoders0.0.", h->enc0, err_buf, err_cap)) {
-        delete h;
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    h->encoders.resize(static_cast<size_t>(cfg->num_blocks - 1));
-    for (int i = 0; i < cfg->num_blocks - 1; ++i) {
-        if (!resolve_layer(
-                by_name,
-                "encoder.encoders." + std::to_string(i) + ".",
-                h->encoders[static_cast<size_t>(i)],
-                err_buf,
-                err_cap)) {
-            delete h;
-            return KEYTAO_SV_ERR_INVALID;
+        h->gallocr = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        if (!h->gallocr) {
+            set_err(err_buf, err_cap, "failed to allocate ggml graph allocator");
+            return KEYTAO_SV_ERR_ALLOC;
         }
-    }
-    h->tp_encoders.resize(static_cast<size_t>(cfg->tp_blocks));
-    for (int i = 0; i < cfg->tp_blocks; ++i) {
-        if (!resolve_layer(
-                by_name,
-                "encoder.tp_encoders." + std::to_string(i) + ".",
-                h->tp_encoders[static_cast<size_t>(i)],
-                err_buf,
-                err_cap)) {
-            delete h;
-            return KEYTAO_SV_ERR_INVALID;
-        }
-    }
 
-    auto require_tensor = [&](const char * name) -> ggml_tensor * {
-        auto it = by_name.find(name);
-        if (it == by_name.end()) {
-            set_err(err_buf, err_cap, "missing required tensor: %s", name);
-            return nullptr;
-        }
-        return it->second;
-    };
+        h->graph_meta_buf.resize(GRAPH_META_BYTES / sizeof(AlignedBlock));
 
-    h->after_norm_w = require_tensor("encoder.after_norm.weight");
-    h->after_norm_b = require_tensor("encoder.after_norm.bias");
-    h->tp_norm_w = require_tensor("encoder.tp_norm.weight");
-    h->tp_norm_b = require_tensor("encoder.tp_norm.bias");
-    h->ctc_w = require_tensor("ctc.ctc_lo.weight");
-    h->ctc_b = require_tensor("ctc.ctc_lo.bias");
-    ggml_tensor * embed = require_tensor("embed.weight");
-    if (!h->after_norm_w || !h->after_norm_b || !h->tp_norm_w || !h->tp_norm_b ||
-        !h->ctc_w || !h->ctc_b || !embed) {
-        delete h;
-        return KEYTAO_SV_ERR_INVALID;
-    }
+        install_quiet_ggml_log();
 
-    if (embed->ne[0] != FBANK_DIM || embed->ne[1] <= 0) {
-        set_err(err_buf, err_cap, "unexpected embed.weight shape");
-        delete h;
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    for (int32_t qid : h->query_tokens) {
-        if (qid < 0 || qid >= embed->ne[1]) {
-            set_err(err_buf, err_cap, "query token id %d out of embed range", qid);
-            delete h;
-            return KEYTAO_SV_ERR_INVALID;
-        }
-    }
-    const size_t n_embed = static_cast<size_t>(ggml_nelements(embed));
-    h->embed_f32.resize(n_embed);
-    if (embed->type == GGML_TYPE_F32) {
-        std::memcpy(h->embed_f32.data(), embed->data, n_embed * sizeof(float));
-    } else if (embed->type == GGML_TYPE_F16) {
-        ggml_fp16_to_fp32_row(
-            static_cast<const ggml_fp16_t *>(embed->data),
-            h->embed_f32.data(),
-            static_cast<int64_t>(n_embed));
-    } else {
-        set_err(err_buf, err_cap, "embed.weight must be F32 or F16");
-        delete h;
-        return KEYTAO_SV_ERR_INVALID;
-    }
+        // Warm up fbank lookup tables once on open.
+        (void)fbank_tables();
 
-    h->backend = ggml_backend_cpu_init();
-    if (!h->backend) {
-        set_err(err_buf, err_cap, "failed to initialize ggml CPU backend");
-        delete h;
+        *out_handle = h.release();
+        return KEYTAO_SV_OK;
+    } catch (const std::bad_alloc &) {
+        set_err(err_buf, err_cap, "out of memory in keytao_sv_open");
         return KEYTAO_SV_ERR_ALLOC;
+    } catch (const std::exception & e) {
+        set_err(err_buf, err_cap, "C++ exception in keytao_sv_open: %s", e.what());
+        return KEYTAO_SV_ERR_COMPUTE;
+    } catch (...) {
+        set_err(err_buf, err_cap, "unknown C++ exception in keytao_sv_open");
+        return KEYTAO_SV_ERR_COMPUTE;
     }
-    ggml_backend_cpu_set_n_threads(h->backend, cfg->n_threads);
+}
 
-    h->gallocr = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
-    if (!h->gallocr) {
-        set_err(err_buf, err_cap, "failed to allocate ggml graph allocator");
-        delete h;
+extern "C" int32_t keytao_sv_transcribe_ids_frames(
+    KeytaoSvHandle * handle,
+    const int16_t * pcm,
+    size_t n_samples,
+    const uint8_t * cancel_flag,
+    int32_t * out_ids,
+    size_t out_ids_cap,
+    size_t * out_len,
+    KeytaoSvDecodeStats * out_stats,
+    KeytaoSvFrameToken * out_frames,
+    size_t out_frames_cap,
+    size_t * out_frames_len,
+    char * err_buf,
+    size_t err_cap) {
+    try {
+        if (out_stats) {
+            std::memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->lang_id = -1;
+            out_stats->emo_id = -1;
+            out_stats->event_id = -1;
+        }
+        if (out_frames_len) {
+            *out_frames_len = 0;
+        }
+        if (!handle || !out_len) {
+            set_err(err_buf, err_cap, "invalid arguments to keytao_sv_transcribe_ids");
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        *out_len = 0;
+
+        if (is_cancelled(cancel_flag)) {
+            return KEYTAO_SV_CANCELLED;
+        }
+        if (!pcm || n_samples == 0) {
+            return KEYTAO_SV_OK;
+        }
+
+        int T = 0;
+        compute_fbank_into(pcm, n_samples, handle->feat_scratch, handle->fbank_buf, T);
+        if (T < 1) {
+            return KEYTAO_SV_OK;
+        }
+        if (is_cancelled(cancel_flag)) {
+            return KEYTAO_SV_CANCELLED;
+        }
+
+        const int nq = static_cast<int>(handle->query_tokens.size());
+        const int N = nq + T;
+        if (N > MAX_ENCODER_FRAMES) {
+            set_err(err_buf, err_cap, "chunk exceeds maximum encoder frames (%d > %d)", N, MAX_ENCODER_FRAMES);
+            return KEYTAO_SV_ERR_INVALID;
+        }
+
+        const int F = FBANK_DIM;
+        const int D = handle->cfg.output_size;
+        const int V = handle->cfg.vocab_size;
+
+        handle->input_buf.resize(static_cast<size_t>(N) * F);
+        for (int i = 0; i < nq; ++i) {
+            std::memcpy(
+                handle->input_buf.data() + static_cast<size_t>(i) * F,
+                handle->embed_f32.data() + static_cast<size_t>(handle->query_tokens[static_cast<size_t>(i)]) * F,
+                static_cast<size_t>(F) * sizeof(float));
+        }
+        std::memcpy(
+            handle->input_buf.data() + static_cast<size_t>(nq) * F,
+            handle->fbank_buf.data(),
+            static_cast<size_t>(T) * F * sizeof(float));
+
+        const float sc = std::sqrtf(static_cast<float>(D));
+        for (float & v : handle->input_buf) {
+            v *= sc;
+        }
+        add_posenc(handle->input_buf, N, F);
+
+        if (is_cancelled(cancel_flag)) {
+            return KEYTAO_SV_CANCELLED;
+        }
+
+        ggml_init_params cp {
+            handle->graph_meta_buf.size() * sizeof(AlignedBlock),
+            handle->graph_meta_buf.data(),
+            true,
+        };
+        GgmlContextGuard ctx_guard;
+        ctx_guard.ctx = ggml_init(cp);
+        if (!ctx_guard.ctx) {
+            set_err(err_buf, err_cap, "failed to initialize per-run graph context");
+            return KEYTAO_SV_ERR_ALLOC;
+        }
+        ggml_context * c = ctx_guard.ctx;
+
+        ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, F, N);
+        ggml_set_input(x);
+        ggml_tensor * h = sanm_layer(c, handle->cfg, handle->enc0, x, N, false);
+        for (const SanmLayerWeights & lw : handle->encoders) {
+            h = sanm_layer(c, handle->cfg, lw, h, N, true);
+        }
+        h = lnorm(c, h, handle->after_norm_w, handle->after_norm_b);
+        for (const SanmLayerWeights & lw : handle->tp_encoders) {
+            h = sanm_layer(c, handle->cfg, lw, h, N, true);
+        }
+        h = lnorm(c, h, handle->tp_norm_w, handle->tp_norm_b);
+        ggml_tensor * logits = lin(c, handle->ctc_w, handle->ctc_b, h);
+        ggml_set_output(logits);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(c, GRAPH_MAX_NODES, false);
+        ggml_build_forward_expand(gf, logits);
+
+        if (!ggml_gallocr_alloc_graph(handle->gallocr, gf)) {
+            set_err(err_buf, err_cap, "failed to allocate compute graph buffers");
+            return KEYTAO_SV_ERR_ALLOC;
+        }
+
+        ggml_backend_tensor_set(x, handle->input_buf.data(), 0, ggml_nbytes(x));
+        ctx_guard.backend = handle->backend;
+        ggml_backend_cpu_set_abort_callback(
+            handle->backend,
+            cancel_flag ? ggml_cancel_callback : nullptr,
+            const_cast<uint8_t *>(cancel_flag));
+
+        const enum ggml_status status = ggml_backend_graph_compute(handle->backend, gf);
+
+        if (status == GGML_STATUS_ABORTED || is_cancelled(cancel_flag)) {
+            return KEYTAO_SV_CANCELLED;
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            set_err(err_buf, err_cap, "ggml graph compute failed (status=%d)", static_cast<int>(status));
+            return KEYTAO_SV_ERR_COMPUTE;
+        }
+
+        auto softmax_prob = [V](const float * col, float best, int target) -> float {
+            double sum_exp = 0.0;
+            for (int v = 0; v < V; ++v) {
+                sum_exp += std::exp(static_cast<double>(col[v] - best));
+            }
+            if (sum_exp <= 0.0) {
+                return 0.0f;
+            }
+            return static_cast<float>(std::exp(static_cast<double>(col[target] - best)) / sum_exp);
+        };
+
+        // SenseVoiceSmall pinned special tag token IDs in sv.vocab.
+        constexpr int TOKEN_NOSPEECH = 24992;
+        constexpr int TOKEN_SPEECH_EVENT = 24993;
+        constexpr int TOKEN_SPECIAL_START = 24884;
+
+        const float * lg = static_cast<const float *>(logits->data);
+        size_t count = 0;
+        size_t frame_tok_count = 0;
+        int prev = -1;
+        int blank_frames = 0;
+        int written_tokens = 0;
+        double prob_sum = 0.0;
+
+        for (int n = 0; n < N; ++n) {
+            const float * col = lg + static_cast<size_t>(n) * V;
+            int am = 0;
+            float best = col[0];
+            for (int v = 1; v < V; ++v) {
+                if (col[v] > best) {
+                    best = col[v];
+                    am = v;
+                }
+            }
+            if (out_stats) {
+                if (n == 0) {
+                    out_stats->lang_id = am;
+                    out_stats->nospeech_prob = softmax_prob(col, best, TOKEN_NOSPEECH);
+                } else if (n == 1) {
+                    out_stats->emo_id = am;
+                } else if (n == 2) {
+                    out_stats->event_id = am;
+                    out_stats->speech_event_prob = softmax_prob(col, best, TOKEN_SPEECH_EVENT);
+                } else if (n >= nq) {
+                    if (am == handle->cfg.blank_id) {
+                        ++blank_frames;
+                    }
+                }
+            }
+            const bool is_new = (am != prev && am != handle->cfg.blank_id);
+            float tok_prob = -1.0f;
+            if (is_new) {
+                if (out_ids && count < out_ids_cap) {
+                    out_ids[count] = am;
+                }
+                ++count;
+                if (n >= nq && am < TOKEN_SPECIAL_START && am > 2) {
+                    tok_prob = softmax_prob(col, best, am);
+                    if (out_stats) {
+                        prob_sum += static_cast<double>(tok_prob);
+                        ++written_tokens;
+                    }
+                }
+            }
+            if (out_frames && n >= nq && am != handle->cfg.blank_id) {
+                if (frame_tok_count < out_frames_cap) {
+                    out_frames[frame_tok_count].frame = n - nq;
+                    out_frames[frame_tok_count].token_id = am;
+                    out_frames[frame_tok_count].prob = tok_prob;
+                }
+                ++frame_tok_count;
+            }
+            prev = am;
+        }
+
+        if (out_stats) {
+            out_stats->total_audio_frames = T;
+            out_stats->blank_frames = blank_frames;
+            out_stats->written_tokens = written_tokens;
+            out_stats->mean_token_prob = written_tokens > 0
+                ? static_cast<float>(prob_sum / static_cast<double>(written_tokens))
+                : 0.0f;
+        }
+        if (out_frames_len) {
+            *out_frames_len = frame_tok_count < out_frames_cap ? frame_tok_count : out_frames_cap;
+        }
+
+        *out_len = count;
+        if (out_ids && count > out_ids_cap) {
+            set_err(err_buf, err_cap, "output token buffer too small (%zu > %zu)", count, out_ids_cap);
+            return KEYTAO_SV_ERR_INVALID;
+        }
+        return KEYTAO_SV_OK;
+    } catch (const std::bad_alloc &) {
+        set_err(err_buf, err_cap, "out of memory in keytao_sv_transcribe_ids");
         return KEYTAO_SV_ERR_ALLOC;
+    } catch (const std::exception & e) {
+        set_err(err_buf, err_cap, "C++ exception in keytao_sv_transcribe_ids: %s", e.what());
+        return KEYTAO_SV_ERR_COMPUTE;
+    } catch (...) {
+        set_err(err_buf, err_cap, "unknown C++ exception in keytao_sv_transcribe_ids");
+        return KEYTAO_SV_ERR_COMPUTE;
     }
+}
 
-    h->graph_meta_buf.resize(GRAPH_META_BYTES / sizeof(AlignedBlock));
-
-    install_quiet_ggml_log();
-
-    // Warm up fbank lookup tables once on open.
-    (void)fbank_tables();
-
-    *out_handle = h;
-    return KEYTAO_SV_OK;
+extern "C" int32_t keytao_sv_transcribe_ids_ex(
+    KeytaoSvHandle * handle,
+    const int16_t * pcm,
+    size_t n_samples,
+    const uint8_t * cancel_flag,
+    int32_t * out_ids,
+    size_t out_ids_cap,
+    size_t * out_len,
+    KeytaoSvDecodeStats * out_stats,
+    char * err_buf,
+    size_t err_cap) {
+    return keytao_sv_transcribe_ids_frames(
+        handle, pcm, n_samples, cancel_flag, out_ids, out_ids_cap, out_len, out_stats,
+        nullptr, 0, nullptr, err_buf, err_cap);
 }
 
 extern "C" int32_t keytao_sv_transcribe_ids(
@@ -659,145 +941,13 @@ extern "C" int32_t keytao_sv_transcribe_ids(
     size_t * out_len,
     char * err_buf,
     size_t err_cap) {
-    if (!handle || !out_len) {
-        set_err(err_buf, err_cap, "invalid arguments to keytao_sv_transcribe_ids");
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    *out_len = 0;
-
-    if (is_cancelled(cancel_flag)) {
-        return KEYTAO_SV_CANCELLED;
-    }
-    if (!pcm || n_samples == 0) {
-        return KEYTAO_SV_OK;
-    }
-
-    int T = 0;
-    compute_fbank_into(pcm, n_samples, handle->feat_scratch, handle->fbank_buf, T);
-    if (T < 1) {
-        return KEYTAO_SV_OK;
-    }
-    if (is_cancelled(cancel_flag)) {
-        return KEYTAO_SV_CANCELLED;
-    }
-
-    const int nq = static_cast<int>(handle->query_tokens.size());
-    const int N = nq + T;
-    if (N > MAX_ENCODER_FRAMES) {
-        set_err(err_buf, err_cap, "chunk exceeds maximum encoder frames (%d > %d)", N, MAX_ENCODER_FRAMES);
-        return KEYTAO_SV_ERR_INVALID;
-    }
-
-    const int F = FBANK_DIM;
-    const int D = handle->cfg.output_size;
-    const int V = handle->cfg.vocab_size;
-
-    handle->input_buf.resize(static_cast<size_t>(N) * F);
-    for (int i = 0; i < nq; ++i) {
-        std::memcpy(
-            handle->input_buf.data() + static_cast<size_t>(i) * F,
-            handle->embed_f32.data() + static_cast<size_t>(handle->query_tokens[static_cast<size_t>(i)]) * F,
-            static_cast<size_t>(F) * sizeof(float));
-    }
-    std::memcpy(
-        handle->input_buf.data() + static_cast<size_t>(nq) * F,
-        handle->fbank_buf.data(),
-        static_cast<size_t>(T) * F * sizeof(float));
-
-    const float sc = std::sqrtf(static_cast<float>(D));
-    for (float & v : handle->input_buf) {
-        v *= sc;
-    }
-    add_posenc(handle->input_buf, N, F);
-
-    if (is_cancelled(cancel_flag)) {
-        return KEYTAO_SV_CANCELLED;
-    }
-
-    ggml_init_params cp {
-        handle->graph_meta_buf.size() * sizeof(AlignedBlock),
-        handle->graph_meta_buf.data(),
-        true,
-    };
-    ggml_context * c = ggml_init(cp);
-    if (!c) {
-        set_err(err_buf, err_cap, "failed to initialize per-run graph context");
-        return KEYTAO_SV_ERR_ALLOC;
-    }
-
-    ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, F, N);
-    ggml_set_input(x);
-    ggml_tensor * h = sanm_layer(c, handle->cfg, handle->enc0, x, N, false);
-    for (const SanmLayerWeights & lw : handle->encoders) {
-        h = sanm_layer(c, handle->cfg, lw, h, N, true);
-    }
-    h = lnorm(c, h, handle->after_norm_w, handle->after_norm_b);
-    for (const SanmLayerWeights & lw : handle->tp_encoders) {
-        h = sanm_layer(c, handle->cfg, lw, h, N, true);
-    }
-    h = lnorm(c, h, handle->tp_norm_w, handle->tp_norm_b);
-    ggml_tensor * logits = lin(c, handle->ctc_w, handle->ctc_b, h);
-    ggml_set_output(logits);
-
-    ggml_cgraph * gf = ggml_new_graph_custom(c, GRAPH_MAX_NODES, false);
-    ggml_build_forward_expand(gf, logits);
-
-    if (!ggml_gallocr_alloc_graph(handle->gallocr, gf)) {
-        ggml_free(c);
-        set_err(err_buf, err_cap, "failed to allocate compute graph buffers");
-        return KEYTAO_SV_ERR_ALLOC;
-    }
-
-    ggml_backend_tensor_set(x, handle->input_buf.data(), 0, ggml_nbytes(x));
-    ggml_backend_cpu_set_abort_callback(
-        handle->backend,
-        cancel_flag ? ggml_cancel_callback : nullptr,
-        const_cast<uint8_t *>(cancel_flag));
-
-    const enum ggml_status status = ggml_backend_graph_compute(handle->backend, gf);
-    ggml_backend_cpu_set_abort_callback(handle->backend, nullptr, nullptr);
-
-    if (status == GGML_STATUS_ABORTED || is_cancelled(cancel_flag)) {
-        ggml_free(c);
-        return KEYTAO_SV_CANCELLED;
-    }
-    if (status != GGML_STATUS_SUCCESS) {
-        ggml_free(c);
-        set_err(err_buf, err_cap, "ggml graph compute failed (status=%d)", static_cast<int>(status));
-        return KEYTAO_SV_ERR_COMPUTE;
-    }
-
-    const float * lg = static_cast<const float *>(logits->data);
-    size_t count = 0;
-    int prev = -1;
-    for (int n = 0; n < N; ++n) {
-        const float * col = lg + static_cast<size_t>(n) * V;
-        int am = 0;
-        float best = col[0];
-        for (int v = 1; v < V; ++v) {
-            if (col[v] > best) {
-                best = col[v];
-                am = v;
-            }
-        }
-        if (am != prev && am != handle->cfg.blank_id) {
-            if (out_ids && count < out_ids_cap) {
-                out_ids[count] = am;
-            }
-            ++count;
-        }
-        prev = am;
-    }
-
-    ggml_free(c);
-    *out_len = count;
-    if (out_ids && count > out_ids_cap) {
-        set_err(err_buf, err_cap, "output token buffer too small (%zu > %zu)", count, out_ids_cap);
-        return KEYTAO_SV_ERR_INVALID;
-    }
-    return KEYTAO_SV_OK;
+    return keytao_sv_transcribe_ids_ex(
+        handle, pcm, n_samples, cancel_flag, out_ids, out_ids_cap, out_len, nullptr, err_buf, err_cap);
 }
 
 extern "C" void keytao_sv_close(KeytaoSvHandle * handle) {
-    delete handle;
+    try {
+        delete handle;
+    } catch (...) {
+    }
 }

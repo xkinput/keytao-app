@@ -10,16 +10,35 @@ pub const STRUCTURE_ID: &str = "sensevoice-small-1";
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
-const MAX_STRING_BYTES: u64 = 64 * 1024;
-const MAX_KV_COUNT: u64 = 4096;
-const MAX_TENSOR_COUNT: u64 = 4096;
-const MAX_ARRAY_LEN: u64 = 200_000;
-const EXPECTED_INPUT_SIZE: u32 = 560;
+const MAX_STRING_BYTES: u64 = 1024 * 1024;
+const MAX_KV_COUNT: u64 = 10_000;
+const MAX_TENSOR_COUNT: u64 = 100_000;
+const MAX_ARRAY_LEN: u64 = 1_000_000;
+
+// Pinned sensevoice-small-1 structure parameters matching sensevoice-small-q8.gguf.
+const EXPECTED_ARCHITECTURE: &str = "sensevoice-small";
+const EXPECTED_LFR_M: u32 = 7;
+const EXPECTED_LFR_N: u32 = 6;
+const EXPECTED_NMEL: u32 = 80;
+const EXPECTED_INPUT_SIZE: u32 = EXPECTED_LFR_M * EXPECTED_NMEL; // 560
+const EXPECTED_OUTPUT_SIZE: u32 = 512;
+const EXPECTED_ATTENTION_HEADS: u32 = 4;
+const EXPECTED_NUM_BLOCKS: u32 = 50;
+const EXPECTED_TP_BLOCKS: u32 = 20;
+const EXPECTED_KERNEL_SIZE: u32 = 11;
+const EXPECTED_VOCAB_SIZE: u32 = 25055;
+const EXPECTED_BLANK_ID: u32 = 0;
+const EXPECTED_QUERY_TOKENS_LEN: usize = 4;
+const EXPECTED_EMBED_ROWS: u64 = 16;
 
 // ggml_type numeric values matching vendor/ggml/include/ggml.h
 pub(crate) const GGML_TYPE_F32: u32 = 0;
 pub(crate) const GGML_TYPE_F16: u32 = 1;
 pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
+
+const ALLOWED_F32_ONLY: &[u32] = &[GGML_TYPE_F32];
+const ALLOWED_MATRIX_F16_F32: &[u32] = &[GGML_TYPE_F16, GGML_TYPE_F32];
+const ALLOWED_MATRIX_Q8_F16_F32: &[u32] = &[GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32];
 
 /// Metadata extracted from a validated SenseVoice GGUF model header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +125,18 @@ fn eof_as_invalid(err: std::io::Error) -> Error {
     }
 }
 
-fn read_string<R: Read + Seek>(r: &mut R, file_size: u64) -> Result<String, Error> {
+fn validate_string_bytes(buf: &[u8]) -> Result<&str, Error> {
+    if buf.contains(&0) {
+        return Err(Error::InvalidModel("NUL byte in GGUF string".into()));
+    }
+    std::str::from_utf8(buf).map_err(|_| Error::InvalidModel("non-UTF-8 string in GGUF header".into()))
+}
+
+fn read_string_into<R: Read + Seek>(
+    r: &mut R,
+    file_size: u64,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
     let len = read_u64(r)?;
     if len > MAX_STRING_BYTES {
         return Err(Error::InvalidModel(format!(
@@ -121,9 +151,17 @@ fn read_string<R: Read + Seek>(r: &mut R, file_size: u64) -> Result<String, Erro
     {
         return Err(Error::InvalidModel("truncated GGUF string".into()));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf).map_err(eof_as_invalid)?;
-    String::from_utf8(buf).map_err(|_| Error::InvalidModel("non-UTF-8 string in GGUF header".into()))
+    buf.resize(len as usize, 0);
+    r.read_exact(buf).map_err(eof_as_invalid)?;
+    let _ = validate_string_bytes(buf)?;
+    Ok(())
+}
+
+fn read_string<R: Read + Seek>(r: &mut R, file_size: u64) -> Result<String, Error> {
+    let mut buf = Vec::new();
+    read_string_into(r, file_size, &mut buf)?;
+    // SAFETY: validate_string_bytes already verified UTF-8.
+    Ok(String::from_utf8(buf).expect("validated UTF-8"))
 }
 
 fn skip_value<R: Read + Seek>(
@@ -229,10 +267,10 @@ fn read_kv_value<R: Read + Seek>(
             }
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
-            if elem_type != 5 || count == 0 || count > 16 {
-                return Err(Error::InvalidModel(
-                    "sv.query_tokens must be a non-empty i32 array (<= 16)".into(),
-                ));
+            if elem_type != 5 || count != EXPECTED_QUERY_TOKENS_LEN as u64 {
+                return Err(Error::InvalidModel(format!(
+                    "sv.query_tokens must be an i32 array of length {EXPECTED_QUERY_TOKENS_LEN}"
+                )));
             }
             let mut vals = Vec::with_capacity(count as usize);
             for _ in 0..count {
@@ -246,10 +284,10 @@ fn read_kv_value<R: Read + Seek>(
             }
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
-            if elem_type != 8 || count == 0 || count > MAX_ARRAY_LEN {
-                return Err(Error::InvalidModel(
-                    "sv.vocab must be a non-empty string array".into(),
-                ));
+            if elem_type != 8 || count != u64::from(EXPECTED_VOCAB_SIZE) {
+                return Err(Error::InvalidModel(format!(
+                    "sv.vocab must be a string array of length {EXPECTED_VOCAB_SIZE}"
+                )));
             }
             if need_vocab {
                 let mut vocab = Vec::with_capacity(count as usize);
@@ -258,16 +296,16 @@ fn read_kv_value<R: Read + Seek>(
                 }
                 Ok(KvValue::StrArray(vocab))
             } else {
+                let mut scratch = Vec::new();
                 for _ in 0..count {
-                    let len = read_u64(r)?;
-                    if len > MAX_STRING_BYTES {
-                        return Err(Error::InvalidModel("vocab token exceeds string limit".into()));
-                    }
-                    skip_bytes(r, len, file_size)?;
+                    read_string_into(r, file_size, &mut scratch)?;
                 }
                 Ok(KvValue::U32(count as u32))
             }
         }
+        _ if key.starts_with("sv.") => Err(Error::InvalidModel(format!(
+            "unexpected SenseVoice metadata key {key}"
+        ))),
         _ => {
             skip_value(r, vtype, file_size, 0)?;
             Ok(KvValue::Ignored)
@@ -326,54 +364,81 @@ fn align_up(value: u64, alignment: u64) -> Result<u64, Error> {
     }
 }
 
-fn check_layer_tensors(
-    by_name: &HashMap<&str, &ParsedTensor>,
-    prefix: &str,
-    in_dim: u64,
-    d_model: u64,
-    kernel_size: u64,
-) -> Result<(), Error> {
-    let check_2d = |suffix: &str, e0: u64, e1: u64| -> Result<(), Error> {
-        let full = format!("{prefix}{suffix}");
-        let t = by_name
-            .get(full.as_str())
-            .ok_or_else(|| Error::InvalidModel(format!("missing tensor {full}")))?;
-        if t.dims.as_slice() != [e0, e1] {
-            return Err(Error::InvalidModel(format!(
-                "unexpected shape for {full}: {:?}, expected [{e0}, {e1}]",
-                t.dims
-            )));
-        }
-        Ok(())
-    };
-    let check_1d = |suffix: &str, e0: u64| -> Result<(), Error> {
-        let full = format!("{prefix}{suffix}");
-        let t = by_name
-            .get(full.as_str())
-            .ok_or_else(|| Error::InvalidModel(format!("missing tensor {full}")))?;
-        if t.dims.as_slice() != [e0] {
-            return Err(Error::InvalidModel(format!(
-                "unexpected shape for {full}: {:?}, expected [{e0}]",
-                t.dims
-            )));
-        }
-        Ok(())
+struct ExpectedTensor {
+    name: String,
+    dims: &'static [u64],
+    allowed_types: &'static [u32],
+}
+
+fn expected_sensevoice_tensors() -> Vec<ExpectedTensor> {
+    const D_IN: u64 = EXPECTED_INPUT_SIZE as u64; // 560
+    const D_MODEL: u64 = EXPECTED_OUTPUT_SIZE as u64; // 512
+    const D_3MODEL: u64 = 3 * D_MODEL; // 1536
+    const D_4MODEL: u64 = 4 * D_MODEL; // 2048
+    const K: u64 = EXPECTED_KERNEL_SIZE as u64; // 11
+    const V: u64 = EXPECTED_VOCAB_SIZE as u64; // 25055
+
+    let mut table = Vec::with_capacity(919);
+    let mut push = |name: String, dims: &'static [u64], allowed_types: &'static [u32]| {
+        table.push(ExpectedTensor {
+            name,
+            dims,
+            allowed_types,
+        });
     };
 
-    check_1d("norm1.weight", in_dim)?;
-    check_1d("norm1.bias", in_dim)?;
-    check_2d("self_attn.linear_q_k_v.weight", in_dim, 3 * d_model)?;
-    check_1d("self_attn.linear_q_k_v.bias", 3 * d_model)?;
-    check_2d("self_attn.fsmn_block.weight", d_model, kernel_size)?;
-    check_2d("self_attn.linear_out.weight", d_model, d_model)?;
-    check_1d("self_attn.linear_out.bias", d_model)?;
-    check_1d("norm2.weight", d_model)?;
-    check_1d("norm2.bias", d_model)?;
-    check_2d("feed_forward.w_1.weight", d_model, 4 * d_model)?;
-    check_1d("feed_forward.w_1.bias", 4 * d_model)?;
-    check_2d("feed_forward.w_2.weight", 4 * d_model, d_model)?;
-    check_1d("feed_forward.w_2.bias", d_model)?;
-    Ok(())
+    push("cmvn.shift".into(), &[1], ALLOWED_F32_ONLY);
+    push("cmvn.scale".into(), &[D_IN], ALLOWED_F32_ONLY);
+    push("encoder.after_norm.weight".into(), &[D_MODEL], ALLOWED_F32_ONLY);
+    push("encoder.after_norm.bias".into(), &[D_MODEL], ALLOWED_F32_ONLY);
+    push("encoder.tp_norm.weight".into(), &[D_MODEL], ALLOWED_F32_ONLY);
+    push("encoder.tp_norm.bias".into(), &[D_MODEL], ALLOWED_F32_ONLY);
+    push("ctc.ctc_lo.weight".into(), &[D_MODEL, V], ALLOWED_MATRIX_Q8_F16_F32);
+    push("ctc.ctc_lo.bias".into(), &[V], ALLOWED_F32_ONLY);
+    push("embed.weight".into(), &[D_IN, EXPECTED_EMBED_ROWS], ALLOWED_F32_ONLY);
+
+    let mut add_block = |prefix: &str, first_block: bool| {
+        let (in_dims, qkv_dims, qkv_types): (&'static [u64], &'static [u64], &'static [u32]) =
+            if first_block {
+                (&[D_IN], &[D_IN, D_3MODEL], ALLOWED_MATRIX_F16_F32)
+            } else {
+                (&[D_MODEL], &[D_MODEL, D_3MODEL], ALLOWED_MATRIX_Q8_F16_F32)
+            };
+        push(format!("{prefix}.norm1.weight"), in_dims, ALLOWED_F32_ONLY);
+        push(format!("{prefix}.norm1.bias"), in_dims, ALLOWED_F32_ONLY);
+        push(format!("{prefix}.self_attn.linear_q_k_v.weight"), qkv_dims, qkv_types);
+        push(format!("{prefix}.self_attn.linear_q_k_v.bias"), &[D_3MODEL], ALLOWED_F32_ONLY);
+        push(format!("{prefix}.self_attn.fsmn_block.weight"), &[D_MODEL, K], ALLOWED_F32_ONLY);
+        push(
+            format!("{prefix}.self_attn.linear_out.weight"),
+            &[D_MODEL, D_MODEL],
+            ALLOWED_MATRIX_Q8_F16_F32,
+        );
+        push(format!("{prefix}.self_attn.linear_out.bias"), &[D_MODEL], ALLOWED_F32_ONLY);
+        push(format!("{prefix}.norm2.weight"), &[D_MODEL], ALLOWED_F32_ONLY);
+        push(format!("{prefix}.norm2.bias"), &[D_MODEL], ALLOWED_F32_ONLY);
+        push(
+            format!("{prefix}.feed_forward.w_1.weight"),
+            &[D_MODEL, D_4MODEL],
+            ALLOWED_MATRIX_Q8_F16_F32,
+        );
+        push(format!("{prefix}.feed_forward.w_1.bias"), &[D_4MODEL], ALLOWED_F32_ONLY);
+        push(
+            format!("{prefix}.feed_forward.w_2.weight"),
+            &[D_4MODEL, D_MODEL],
+            ALLOWED_MATRIX_Q8_F16_F32,
+        );
+        push(format!("{prefix}.feed_forward.w_2.bias"), &[D_MODEL], ALLOWED_F32_ONLY);
+    };
+
+    add_block("encoder.encoders0.0", true);
+    for i in 0..(EXPECTED_NUM_BLOCKS - 1) {
+        add_block(&format!("encoder.encoders.{i}"), false);
+    }
+    for i in 0..EXPECTED_TP_BLOCKS {
+        add_block(&format!("encoder.tp_encoders.{i}"), false);
+    }
+    table
 }
 
 /// Validates a SenseVoice GGUF model by reading only its header and checking tensor bounds.
@@ -473,8 +538,14 @@ pub(crate) fn parse_model_header_from_file(
 
     let architecture = architecture
         .ok_or_else(|| Error::InvalidModel("missing general.architecture metadata".into()))?;
-    if architecture != "sensevoice-small" && architecture != STRUCTURE_ID {
+    if architecture != EXPECTED_ARCHITECTURE {
         return Err(Error::UnsupportedStructure(architecture));
+    }
+
+    if alignment == 0 || !alignment.is_power_of_two() {
+        return Err(Error::InvalidModel(format!(
+            "invalid GGUF alignment {alignment}"
+        )));
     }
 
     let input_size = input_size.ok_or_else(|| Error::InvalidModel("missing sv.input_size".into()))?;
@@ -492,26 +563,36 @@ pub(crate) fn parse_model_header_from_file(
         query_tokens.ok_or_else(|| Error::InvalidModel("missing sv.query_tokens".into()))?;
     let vocab_len = vocab_len.ok_or_else(|| Error::InvalidModel("missing sv.vocab".into()))?;
 
-    if input_size != EXPECTED_INPUT_SIZE {
+    // Pin every sensevoice-small-1 structure parameter to the exact values of the real file.
+    if input_size != EXPECTED_INPUT_SIZE
+        || output_size != EXPECTED_OUTPUT_SIZE
+        || attention_heads != EXPECTED_ATTENTION_HEADS
+        || num_blocks != EXPECTED_NUM_BLOCKS
+        || tp_blocks != EXPECTED_TP_BLOCKS
+        || kernel_size != EXPECTED_KERNEL_SIZE
+        || vocab_size != EXPECTED_VOCAB_SIZE
+        || blank_id != EXPECTED_BLANK_ID
+        || vocab_len != EXPECTED_VOCAB_SIZE
+        || query_tokens.len() != EXPECTED_QUERY_TOKENS_LEN
+    {
         return Err(Error::UnsupportedStructure(format!(
-            "sv.input_size={input_size} (expected {EXPECTED_INPUT_SIZE})"
+            "sensevoice-small parameters do not match {STRUCTURE_ID} (lfr={EXPECTED_LFR_M}/{EXPECTED_LFR_N}, mel={EXPECTED_NMEL}, in={input_size}, out={output_size}, heads={attention_heads}, blocks={num_blocks}+{tp_blocks}, k={kernel_size}, vocab={vocab_size}, blank={blank_id})"
         )));
     }
-    if output_size == 0
-        || attention_heads == 0
-        || output_size % attention_heads != 0
-        || num_blocks == 0
-        || num_blocks > 128
-        || tp_blocks > 128
-        || kernel_size == 0
-        || kernel_size % 2 != 1
-        || vocab_size == 0
-        || blank_id >= vocab_size
-        || vocab_len != vocab_size
-    {
-        return Err(Error::InvalidModel(
-            "SenseVoice hyperparameters are inconsistent or out of range".into(),
-        ));
+    for &qid in &query_tokens {
+        if qid < 0 || (qid as u64) >= EXPECTED_EMBED_ROWS {
+            return Err(Error::InvalidModel(format!(
+                "query token id {qid} out of range for embed.weight rows {EXPECTED_EMBED_ROWS}"
+            )));
+        }
+    }
+
+    let expected_table = expected_sensevoice_tensors();
+    if n_tensors != expected_table.len() as u64 {
+        return Err(Error::InvalidModel(format!(
+            "unexpected tensor count {n_tensors} (expected {})",
+            expected_table.len()
+        )));
     }
 
     struct RawTensor {
@@ -560,7 +641,7 @@ pub(crate) fn parse_model_header_from_file(
     }
 
     let mut tensors = Vec::with_capacity(raw_tensors.len());
-    let mut max_aligned_end = data_offset;
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(raw_tensors.len());
     for rt in raw_tensors {
         if rt.rel_offset % alignment != 0 {
             return Err(Error::InvalidModel(format!(
@@ -580,10 +661,7 @@ pub(crate) fn parse_model_header_from_file(
                 rt.name, end, file_size
             )));
         }
-        let aligned_end = align_up(end, alignment)?;
-        if aligned_end > max_aligned_end {
-            max_aligned_end = aligned_end;
-        }
+        ranges.push((abs_offset, end));
         tensors.push(ParsedTensor {
             name: rt.name,
             ggml_type: rt.ggml_type,
@@ -591,81 +669,40 @@ pub(crate) fn parse_model_header_from_file(
             abs_offset,
         });
     }
-    if max_aligned_end > file_size {
-        return Err(Error::InvalidModel(format!(
-            "truncated model file: aligned tensor data ends at {max_aligned_end} > file size {file_size}"
-        )));
+
+    // Verify tensor byte ranges do not overlap.
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    for w in ranges.windows(2) {
+        if w[0].1 > w[1].0 {
+            return Err(Error::InvalidModel(format!(
+                "overlapping tensor ranges: [{}..{}) and [{}..{})",
+                w[0].0, w[0].1, w[1].0, w[1].1
+            )));
+        }
     }
 
-    // Validate all required tensors and their shapes for sensevoice-small-1.
+    // Validate every tensor against the exact sensevoice-small-1 table (name, shape, allowed types).
     let by_name: HashMap<&str, &ParsedTensor> =
         tensors.iter().map(|t| (t.name.as_str(), t)).collect();
-    let d_model = u64::from(output_size);
-    let in_dim = u64::from(input_size);
-    let k = u64::from(kernel_size);
-    let v = u64::from(vocab_size);
-
-    check_layer_tensors(&by_name, "encoder.encoders0.0.", in_dim, d_model, k)?;
-    for i in 0..(num_blocks - 1) {
-        check_layer_tensors(
-            &by_name,
-            &format!("encoder.encoders.{i}."),
-            d_model,
-            d_model,
-            k,
-        )?;
-    }
-    for i in 0..tp_blocks {
-        check_layer_tensors(
-            &by_name,
-            &format!("encoder.tp_encoders.{i}."),
-            d_model,
-            d_model,
-            k,
-        )?;
-    }
-
-    for &(name, expected) in &[
-        ("encoder.after_norm.weight", [d_model].as_slice()),
-        ("encoder.after_norm.bias", [d_model].as_slice()),
-        ("encoder.tp_norm.weight", [d_model].as_slice()),
-        ("encoder.tp_norm.bias", [d_model].as_slice()),
-        ("ctc.ctc_lo.weight", [d_model, v].as_slice()),
-        ("ctc.ctc_lo.bias", [v].as_slice()),
-    ] {
+    for spec in &expected_table {
         let t = by_name
-            .get(name)
-            .ok_or_else(|| Error::InvalidModel(format!("missing tensor {name}")))?;
-        if t.dims.as_slice() != expected {
+            .get(spec.name.as_str())
+            .ok_or_else(|| Error::InvalidModel(format!("missing tensor {}", spec.name)))?;
+        if t.dims.as_slice() != spec.dims {
             return Err(Error::InvalidModel(format!(
-                "unexpected shape for {name}: {:?}, expected {expected:?}",
-                t.dims
+                "unexpected shape for {}: {:?}, expected {:?}",
+                spec.name, t.dims, spec.dims
+            )));
+        }
+        if !spec.allowed_types.contains(&t.ggml_type) {
+            return Err(Error::InvalidModel(format!(
+                "unsupported ggml_type {} for {} (allowed: {:?})",
+                t.ggml_type, spec.name, spec.allowed_types
             )));
         }
     }
-
-    let embed = by_name
-        .get("embed.weight")
-        .ok_or_else(|| Error::InvalidModel("missing tensor embed.weight".into()))?;
-    if embed.dims.len() != 2 || embed.dims[0] != in_dim || embed.dims[1] == 0 {
-        return Err(Error::InvalidModel(format!(
-            "unexpected shape for embed.weight: {:?}",
-            embed.dims
-        )));
-    }
-    if embed.ggml_type != GGML_TYPE_F32 && embed.ggml_type != GGML_TYPE_F16 {
-        return Err(Error::InvalidModel(
-            "embed.weight must be F32 or F16".into(),
-        ));
-    }
-    for &qid in &query_tokens {
-        if qid < 0 || (qid as u64) >= embed.dims[1] {
-            return Err(Error::InvalidModel(format!(
-                "query token id {qid} out of range for embed.weight rows {}",
-                embed.dims[1]
-            )));
-        }
-    }
+    // Because tensors.len() == expected_table.len() and all names are unique, every
+    // tensor in the file matched one entry in expected_table (no unexpected tensors).
 
     // Consume unused helper to keep warning-free without dead_code suppression.
     let _ = read_u8::<&[u8]>;
@@ -689,4 +726,477 @@ pub(crate) fn parse_model_header_from_file(
         vocab,
         tensors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    struct SyntheticSpec {
+        architecture: String,
+        input_size: u32,
+        output_size: u32,
+        attention_heads: u32,
+        num_blocks: u32,
+        tp_blocks: u32,
+        kernel_size: u32,
+        vocab_size: u32,
+        blank_id: u32,
+        query_tokens: Vec<i32>,
+        bad_vocab_bytes: Option<(usize, Vec<u8>)>,
+        extra_sv_kv: Option<(String, u32)>,
+        alignment: Option<u32>,
+        embed_rows: u64,
+        type_overrides: Vec<(String, u32)>,
+        rename_tensor: Option<(String, String)>,
+        extra_tensor: Option<(String, Vec<u64>, u32)>,
+        overlap_all_zero: bool,
+        partial_overlap: bool,
+        unaligned_first: bool,
+        truncate_by: u64,
+    }
+
+    impl Default for SyntheticSpec {
+        fn default() -> Self {
+            Self {
+                architecture: "sensevoice-small".into(),
+                input_size: 560,
+                output_size: 512,
+                attention_heads: 4,
+                num_blocks: 50,
+                tp_blocks: 20,
+                kernel_size: 11,
+                vocab_size: 25055,
+                blank_id: 0,
+                query_tokens: vec![0, 1, 2, 14],
+                bad_vocab_bytes: None,
+                extra_sv_kv: None,
+                alignment: None,
+                embed_rows: 16,
+                type_overrides: Vec::new(),
+                rename_tensor: None,
+                extra_tensor: None,
+                overlap_all_zero: false,
+                partial_overlap: false,
+                unaligned_first: false,
+                truncate_by: 0,
+            }
+        }
+    }
+
+    fn write_gguf_str(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    fn build_synthetic_gguf(spec: &SyntheticSpec) -> NamedTempFile {
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
+            ("cmvn.shift".into(), vec![1], GGML_TYPE_F32),
+            ("cmvn.scale".into(), vec![u64::from(spec.input_size)], GGML_TYPE_F32),
+            ("encoder.after_norm.weight".into(), vec![u64::from(spec.output_size)], GGML_TYPE_F32),
+            ("encoder.after_norm.bias".into(), vec![u64::from(spec.output_size)], GGML_TYPE_F32),
+            ("encoder.tp_norm.weight".into(), vec![u64::from(spec.output_size)], GGML_TYPE_F32),
+            ("encoder.tp_norm.bias".into(), vec![u64::from(spec.output_size)], GGML_TYPE_F32),
+            (
+                "ctc.ctc_lo.weight".into(),
+                vec![u64::from(spec.output_size), u64::from(spec.vocab_size)],
+                GGML_TYPE_Q8_0,
+            ),
+            ("ctc.ctc_lo.bias".into(), vec![u64::from(spec.vocab_size)], GGML_TYPE_F32),
+            (
+                "embed.weight".into(),
+                vec![u64::from(spec.input_size), spec.embed_rows],
+                GGML_TYPE_F32,
+            ),
+        ];
+
+        let mut add_block = |prefix: &str, in_dim: u64, qkv_type: u32| {
+            let d = u64::from(spec.output_size);
+            let k = u64::from(spec.kernel_size);
+            tensors.push((format!("{prefix}.self_attn.linear_out.weight"), vec![d, d], GGML_TYPE_Q8_0));
+            tensors.push((format!("{prefix}.self_attn.linear_out.bias"), vec![d], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.self_attn.linear_q_k_v.weight"), vec![in_dim, 3 * d], qkv_type));
+            tensors.push((format!("{prefix}.self_attn.linear_q_k_v.bias"), vec![3 * d], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.self_attn.fsmn_block.weight"), vec![d, k], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.feed_forward.w_1.weight"), vec![d, 4 * d], GGML_TYPE_Q8_0));
+            tensors.push((format!("{prefix}.feed_forward.w_1.bias"), vec![4 * d], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.feed_forward.w_2.weight"), vec![4 * d, d], GGML_TYPE_Q8_0));
+            tensors.push((format!("{prefix}.feed_forward.w_2.bias"), vec![d], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.norm1.weight"), vec![in_dim], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.norm1.bias"), vec![in_dim], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.norm2.weight"), vec![d], GGML_TYPE_F32));
+            tensors.push((format!("{prefix}.norm2.bias"), vec![d], GGML_TYPE_F32));
+        };
+
+        add_block("encoder.encoders0.0", u64::from(spec.input_size), GGML_TYPE_F32);
+        for i in 0..spec.num_blocks.saturating_sub(1) {
+            add_block(&format!("encoder.encoders.{i}"), u64::from(spec.output_size), GGML_TYPE_Q8_0);
+        }
+        for i in 0..spec.tp_blocks {
+            add_block(&format!("encoder.tp_encoders.{i}"), u64::from(spec.output_size), GGML_TYPE_Q8_0);
+        }
+
+        for (target, new_type) in &spec.type_overrides {
+            for t in &mut tensors {
+                if &t.0 == target {
+                    t.2 = *new_type;
+                }
+            }
+        }
+        if let Some((ref old, ref new_name)) = spec.rename_tensor {
+            for t in &mut tensors {
+                if &t.0 == old {
+                    t.0 = new_name.clone();
+                }
+            }
+        }
+        if let Some(ref extra) = spec.extra_tensor {
+            tensors.push(extra.clone());
+        }
+
+        let mut kv_count = 11u64;
+        if spec.extra_sv_kv.is_some() {
+            kv_count += 1;
+        }
+        if spec.alignment.is_some() {
+            kv_count += 1;
+        }
+
+        let mut buf = Vec::with_capacity(256 * 1024);
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+
+        // general.architecture
+        write_gguf_str(&mut buf, b"general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(&mut buf, spec.architecture.as_bytes());
+
+        if let Some(al) = spec.alignment {
+            write_gguf_str(&mut buf, b"general.alignment");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&al.to_le_bytes());
+        }
+
+        for (k, v) in [
+            ("sv.input_size", spec.input_size),
+            ("sv.output_size", spec.output_size),
+            ("sv.attention_heads", spec.attention_heads),
+            ("sv.num_blocks", spec.num_blocks),
+            ("sv.tp_blocks", spec.tp_blocks),
+            ("sv.kernel_size", spec.kernel_size),
+            ("sv.vocab_size", spec.vocab_size),
+            ("sv.blank_id", spec.blank_id),
+        ] {
+            write_gguf_str(&mut buf, k.as_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some((ref k, v)) = spec.extra_sv_kv {
+            write_gguf_str(&mut buf, k.as_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // sv.query_tokens
+        write_gguf_str(&mut buf, b"sv.query_tokens");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&(spec.query_tokens.len() as u64).to_le_bytes());
+        for &q in &spec.query_tokens {
+            buf.extend_from_slice(&q.to_le_bytes());
+        }
+
+        // sv.vocab
+        write_gguf_str(&mut buf, b"sv.vocab");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(spec.vocab_size as u64).to_le_bytes());
+        for i in 0..(spec.vocab_size as usize) {
+            if let Some((idx, ref bytes)) = spec.bad_vocab_bytes
+                && i == idx
+            {
+                write_gguf_str(&mut buf, bytes);
+            } else {
+                write_gguf_str(&mut buf, b"a");
+            }
+        }
+
+        let align = u64::from(spec.alignment.unwrap_or(32)).max(1);
+        let mut next_off = 0u64;
+        let mut max_end = 0u64;
+        for (idx, (name, dims, gtype)) in tensors.iter().enumerate() {
+            write_gguf_str(&mut buf, name.as_bytes());
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&gtype.to_le_bytes());
+            let nb = tensor_nbytes(*gtype, dims).unwrap_or(4);
+            let rel_off = if spec.overlap_all_zero {
+                0
+            } else if spec.partial_overlap && idx == 2 {
+                // cmvn.scale starts at 32 with size 2240 (ends at 2272); put idx 2 at 64 (aligned, overlapping!).
+                64
+            } else if spec.unaligned_first && idx == 1 {
+                16
+            } else {
+                next_off
+            };
+            buf.extend_from_slice(&rel_off.to_le_bytes());
+            let end = rel_off.saturating_add(nb);
+            max_end = max_end.max(end);
+            let rem = end % align;
+            next_off = if rem == 0 { end } else { end + (align - rem) };
+        }
+
+        let header_end = buf.len() as u64;
+        let data_off = {
+            let rem = header_end % align;
+            if rem == 0 { header_end } else { header_end + (align - rem) }
+        };
+        let total_size = data_off.saturating_add(max_end).saturating_sub(spec.truncate_by);
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&buf).unwrap();
+        file.as_file().set_len(total_size).unwrap();
+        file
+    }
+
+    #[test]
+    fn header_mutation_table_matches_exact_sensevoice_small_1() {
+        // Baseline valid synthetic file must pass both check_model and full parse.
+        let valid = build_synthetic_gguf(&SyntheticSpec::default());
+        let info = check_model(valid.path()).expect("baseline synthetic model must pass");
+        assert_eq!(info.structure_id, STRUCTURE_ID);
+        assert_eq!(info.tensor_count, 919);
+
+        // Allowed matrix weight types (Q8_0, F16, F32; encoders0.0 qkv F16/F32).
+        let allowed_matrix_variants = SyntheticSpec {
+            type_overrides: vec![
+                ("encoder.encoders0.0.self_attn.linear_q_k_v.weight".into(), GGML_TYPE_F16),
+                ("encoder.encoders0.0.self_attn.linear_out.weight".into(), GGML_TYPE_F16),
+                ("encoder.encoders.0.feed_forward.w_1.weight".into(), GGML_TYPE_F32),
+                ("ctc.ctc_lo.weight".into(), GGML_TYPE_F16),
+            ],
+            ..Default::default()
+        };
+        let f_ok = build_synthetic_gguf(&allowed_matrix_variants);
+        assert!(check_model(f_ok.path()).is_ok(), "allowed matrix weight types must pass");
+
+        // Reviewer mutations that MUST ALL be rejected by check_model AND parse_model_header(need_vocab=true).
+        let bad_cases: Vec<(&str, SyntheticSpec)> = vec![
+            (
+                "norm1.weight F16",
+                SyntheticSpec {
+                    type_overrides: vec![("encoder.encoders0.0.norm1.weight".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "encoders.0 norm1.weight Q8_0",
+                SyntheticSpec {
+                    type_overrides: vec![("encoder.encoders.0.norm1.weight".into(), GGML_TYPE_Q8_0)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "norm1.bias F16",
+                SyntheticSpec {
+                    type_overrides: vec![("encoder.encoders0.0.norm1.bias".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "fsmn_block.weight F16",
+                SyntheticSpec {
+                    type_overrides: vec![("encoder.encoders0.0.self_attn.fsmn_block.weight".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "ctc.ctc_lo.bias F16",
+                SyntheticSpec {
+                    type_overrides: vec![("ctc.ctc_lo.bias".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "embed.weight F16",
+                SyntheticSpec {
+                    type_overrides: vec![("embed.weight".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "cmvn.scale F16",
+                SyntheticSpec {
+                    type_overrides: vec![("cmvn.scale".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "after_norm.weight F16",
+                SyntheticSpec {
+                    type_overrides: vec![("encoder.after_norm.weight".into(), GGML_TYPE_F16)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "encoders0.0 qkv Q8_0",
+                SyntheticSpec {
+                    type_overrides: vec![("encoder.encoders0.0.self_attn.linear_q_k_v.weight".into(), GGML_TYPE_Q8_0)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "kernel_size=501",
+                SyntheticSpec {
+                    kernel_size: 501,
+                    ..Default::default()
+                },
+            ),
+            (
+                "embed.weight rows=50_000_000",
+                SyntheticSpec {
+                    embed_rows: 50_000_000,
+                    ..Default::default()
+                },
+            ),
+            (
+                "output_size=256",
+                SyntheticSpec {
+                    output_size: 256,
+                    ..Default::default()
+                },
+            ),
+            (
+                "num_blocks=49",
+                SyntheticSpec {
+                    num_blocks: 49,
+                    ..Default::default()
+                },
+            ),
+            (
+                "tp_blocks=19",
+                SyntheticSpec {
+                    tp_blocks: 19,
+                    ..Default::default()
+                },
+            ),
+            (
+                "attention_heads=8",
+                SyntheticSpec {
+                    attention_heads: 8,
+                    ..Default::default()
+                },
+            ),
+            (
+                "vocab_size=25054",
+                SyntheticSpec {
+                    vocab_size: 25054,
+                    ..Default::default()
+                },
+            ),
+            (
+                "blank_id=1",
+                SyntheticSpec {
+                    blank_id: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "query_tokens wrong len",
+                SyntheticSpec {
+                    query_tokens: vec![0, 1, 2],
+                    ..Default::default()
+                },
+            ),
+            (
+                "query_tokens out of range",
+                SyntheticSpec {
+                    query_tokens: vec![0, 1, 2, 16],
+                    ..Default::default()
+                },
+            ),
+            (
+                "all tensors overlapping at 0",
+                SyntheticSpec {
+                    overlap_all_zero: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "partial tensor overlap",
+                SyntheticSpec {
+                    partial_overlap: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unaligned tensor offset",
+                SyntheticSpec {
+                    unaligned_first: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "truncated 1 byte",
+                SyntheticSpec {
+                    truncate_by: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "invalid UTF-8 in sv.vocab[0]",
+                SyntheticSpec {
+                    bad_vocab_bytes: Some((0, vec![0xFF, 0xFE])),
+                    ..Default::default()
+                },
+            ),
+            (
+                "NUL byte in sv.vocab[5]",
+                SyntheticSpec {
+                    bad_vocab_bytes: Some((5, b"ab\0c".to_vec())),
+                    ..Default::default()
+                },
+            ),
+            (
+                "NUL byte in tensor name",
+                SyntheticSpec {
+                    rename_tensor: Some(("cmvn.shift".into(), "cmvn\0shift".into())),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unexpected extra tensor",
+                SyntheticSpec {
+                    extra_tensor: Some(("extra.weight".into(), vec![4], GGML_TYPE_F32)),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unexpected sv.* metadata key",
+                SyntheticSpec {
+                    extra_sv_kv: Some(("sv.unknown".into(), 1)),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, spec) in &bad_cases {
+            let f = build_synthetic_gguf(spec);
+            assert!(
+                check_model(f.path()).is_err(),
+                "case '{label}' must be rejected by check_model"
+            );
+            assert!(
+                parse_model_header(f.path(), true).is_err(),
+                "case '{label}' must be rejected by parse_model_header(true)"
+            );
+        }
+    }
 }

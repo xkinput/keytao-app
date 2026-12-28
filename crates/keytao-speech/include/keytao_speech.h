@@ -50,11 +50,21 @@ char * keytao_speech_transcribe(
     char * err_buf,
     size_t err_cap);
 
-/* Starts a streaming dictation session on the recognizer handle. Returns 0 on success. */
+/* Starts a streaming dictation session on the recognizer handle. Returns 0 on success.
+ *
+ * Lifetime of `user_data`:
+ * - Without `release` (NULL), `user_data` must live forever (a callback blocked on a caller
+ *   lock can still run after `keytao_speech_cancel` or `keytao_speech_close` returns at 200 ms).
+ * - With `release` (non-NULL), `user_data` must remain valid until `release(user_data)` is
+ *   called. `release` is called exactly once per successful start, after the last callback has
+ *   returned and never while a callback runs, on whichever thread finishes last (close, cancel,
+ *   finish, drop of the recognizer, replaced session, or worker panic). A failed start never
+ *   calls `release`. */
 int32_t keytao_speech_session_start(
     KeytaoSpeechRecognizer * handle,
     KeytaoSpeechUpdateCallback callback,
     void * user_data,
+    void (*release)(void * user_data),
     char * err_buf,
     size_t err_cap);
 
@@ -70,10 +80,16 @@ char * keytao_speech_session_finish(
     char * err_buf,
     size_t err_cap);
 
-/* Cancels any active transcribe call or streaming session (stops within <100 ms). */
+/* Cancels any active transcribe call or streaming session (stops within <100 ms).
+ * Waits for a currently running update callback at most 200 ms, then returns without hanging.
+ * A caller that holds a lock which its callback also takes can receive one late update and
+ * must compare the session. */
 void keytao_speech_cancel(KeytaoSpeechRecognizer * handle);
 
-/* Closes and frees the recognizer handle. */
+/* Closes and frees the recognizer handle.
+ * Waits for a currently running update callback at most 200 ms, then returns without hanging.
+ * A caller that holds a lock which its callback also takes can receive one late update and
+ * must compare the session. */
 void keytao_speech_close(KeytaoSpeechRecognizer * handle);
 
 #ifdef __cplusplus
