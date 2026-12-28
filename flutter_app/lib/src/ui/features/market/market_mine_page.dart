@@ -42,6 +42,7 @@ class _MarketMinePageState extends State<MarketMinePage> {
 
   List<MarketItemDto> _items = const [];
   final _loadedPreviews = <String, MarketLoadedItemDto>{};
+  final _fallbackPreviews = <String, MarketLoadedItemDto>{};
   final _loadingPreviews = <String>{};
   final _failedPreviews = <String>{};
   final _previewQueue = <MarketItemDto>[];
@@ -180,6 +181,7 @@ class _MarketMinePageState extends State<MarketMinePage> {
       if (!mounted) return;
       setState(() {
         _loadedPreviews[key] = loaded;
+        _fallbackPreviews[item.id] = loaded;
         _loadingPreviews.remove(key);
       });
     } catch (_) {
@@ -207,12 +209,15 @@ class _MarketMinePageState extends State<MarketMinePage> {
       builder: (_) => _EditMineDialog(controller: _controller, item: item),
     );
     if (updated == null || !mounted) return;
+    final newKey = _previewKey(updated);
     setState(() {
       _items = [
         for (final entry in _items)
           if (entry.id == updated.id) updated else entry,
       ];
+      _failedPreviews.remove(newKey);
     });
+    _enqueuePreviews([updated]);
     notifyMarketCatalogChanged(_controller);
     showToast(context, '已更新');
   }
@@ -385,7 +390,9 @@ class _MarketMinePageState extends State<MarketMinePage> {
                 key: ValueKey('market-mine-card-${item.id}'),
                 controller: _controller,
                 item: item,
-                loaded: _loadedPreviews[_previewKey(item)],
+                loaded:
+                    _loadedPreviews[_previewKey(item)] ??
+                    _fallbackPreviews[item.id],
                 loadingPreview: _loadingPreviews.contains(_previewKey(item)),
                 withdrawing: _withdrawingId == item.id,
                 busy: _withdrawingId != null,
@@ -440,6 +447,7 @@ class _MineCard extends StatelessWidget {
     );
     final thumb = Container(
       width: thumbWidth,
+      height: thumbWidth / ThemeThumbnail.ratio,
       decoration: AppDecoration(
         color: palette.stageFill,
         border: palette.line,
@@ -473,19 +481,19 @@ class _MineCard extends StatelessWidget {
             ),
           ],
         ),
-        Wrap(
-          children: [
-            Text(
-              '${item.kind == MarketKindDto.theme ? '主题' : '键盘'} ·\u00A0',
-              style: AppType.caption.copyWith(color: palette.muted),
-            ),
-            Text(
-              formatMarketDate(item.publishedAt),
-              style: AppType.caption
-                  .merge(AppType.tabular)
-                  .copyWith(color: palette.muted),
-            ),
-          ],
+        Text.rich(
+          TextSpan(
+            style: AppType.caption.copyWith(color: palette.muted),
+            children: [
+              TextSpan(
+                text: '${item.kind == MarketKindDto.theme ? '主题' : '键盘'} · ',
+              ),
+              TextSpan(
+                text: formatMarketDate(item.publishedAt),
+                style: AppType.tabular,
+              ),
+            ],
+          ),
         ),
         if (item.description.isNotEmpty)
           Text(

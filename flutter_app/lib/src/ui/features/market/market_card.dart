@@ -109,7 +109,7 @@ class MarketItemAction extends StatelessWidget {
         rank: inDetail ? ButtonRank.primary : ButtonRank.secondary,
         block: block,
         busy: state.applyingId == item.id,
-        onPress: state.applyingId == null ? onUse : null,
+        onPress: state.canUseItem(item) ? onUse : null,
       );
     }
 

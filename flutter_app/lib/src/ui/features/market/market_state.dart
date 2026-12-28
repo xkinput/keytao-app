@@ -20,7 +20,7 @@ import '../../../rust/api/market.dart'
 import '../../../rust/api/types.dart';
 import '../skin/theme_thumbnail.dart' show ThemeLooks;
 import 'market_share_support.dart'
-    show decodePreviewTheme, marketCatalogRevision;
+    show classifyMarketError, decodePreviewTheme, marketCatalogRevision;
 
 /// Loading status of a single market item's rendered preview.
 enum MarketPreviewStatus { idle, loading, ready, broken, needsUpdate }
@@ -117,12 +117,14 @@ class MarketState extends ChangeNotifier {
       LinkedHashMap<String, MarketPreviewEntry>();
   final Set<String> _brokenPreviews = {};
   final Map<String, ValueNotifier<MarketPreviewEntry>> _previewNotifiers = {};
-  final Set<String> _mountedIds = {};
+  final Map<String, int> _previewWatchers = {};
   final Set<String> _priorityIds = {};
   final List<MarketItemDto> _previewQueue = [];
   final Set<String> _inFlightPreviews = {};
   bool _pumpScheduled = false;
   int _peakConcurrentPreviews = 0;
+
+  bool _hasWatchers(String itemId) => (_previewWatchers[itemId] ?? 0) > 0;
 
   MarketKindDto get kind => _kind;
   String get query => _query;
@@ -161,6 +163,15 @@ class MarketState extends ChangeNotifier {
       return false;
     }
     return true;
+  }
+
+  /// Whether pressing 「使用」 for [item] can start immediately without waiting
+  /// on an unrelated library operation.
+  bool canUseItem(MarketItemDto item) {
+    if (_applyingId != null) return false;
+    return item.kind == MarketKindDto.theme
+        ? controller.canSaveTheme
+        : !controller.busy;
   }
 
   bool isActive(MarketItemDto item) {
@@ -211,6 +222,7 @@ class MarketState extends ChangeNotifier {
       notifier.dispose();
     }
     _previewNotifiers.clear();
+    _previewWatchers.clear();
     super.dispose();
   }
 
@@ -323,9 +335,10 @@ class MarketState extends ChangeNotifier {
     ]);
     // Re-queue mounted cards whose previews were still idle due to offline state.
     for (final item in visibleItems) {
-      if (_mountedIds.contains(item.id) &&
+      final cached = _previewCache[item.id];
+      if (_hasWatchers(item.id) &&
           !needsAppUpdate(item) &&
-          !_previewCache.containsKey(item.id)) {
+          (cached == null || cached.contentHash != item.contentHash)) {
         _enqueuePreview(item);
       }
     }
@@ -368,7 +381,7 @@ class MarketState extends ChangeNotifier {
         _offline = true;
         _error = null;
       } else {
-        _error = errorText(failure);
+        _error = classifyMarketError(failure).message;
       }
     } finally {
       if (!_disposed && seq == _listSeq) {
@@ -413,7 +426,7 @@ class MarketState extends ChangeNotifier {
         _offline = true;
         _loadMoreError = '当前离线，加载更多失败';
       } else {
-        _loadMoreError = errorText(failure);
+        _loadMoreError = classifyMarketError(failure).message;
       }
     } finally {
       if (!_disposed && seq == _listSeq) {
@@ -432,7 +445,7 @@ class MarketState extends ChangeNotifier {
   // ---------- Lazy preview loading (max 4 concurrent, LRU cap 40) ----------
 
   ValueListenable<MarketPreviewEntry> watchPreview(MarketItemDto item) {
-    _mountedIds.add(item.id);
+    _previewWatchers[item.id] = (_previewWatchers[item.id] ?? 0) + 1;
     if (needsAppUpdate(item)) {
       return _notifierFor(item.id, const MarketPreviewEntry.needsUpdate());
     }
@@ -466,7 +479,12 @@ class MarketState extends ChangeNotifier {
   }
 
   void releasePreview(String itemId) {
-    _mountedIds.remove(itemId);
+    final remaining = (_previewWatchers[itemId] ?? 0) - 1;
+    if (remaining > 0) {
+      _previewWatchers[itemId] = remaining;
+      return;
+    }
+    _previewWatchers.remove(itemId);
     _previewQueue.removeWhere((item) => item.id == itemId);
     if (!_previewCache.containsKey(itemId) &&
         !_inFlightPreviews.contains(itemId) &&
@@ -518,7 +536,7 @@ class MarketState extends ChangeNotifier {
     while (_inFlightPreviews.length < maxConcurrentPreviews &&
         _previewQueue.isNotEmpty) {
       final item = _previewQueue.removeAt(0);
-      if (!_mountedIds.contains(item.id) && !_priorityIds.contains(item.id)) {
+      if (!_hasWatchers(item.id) && !_priorityIds.contains(item.id)) {
         continue;
       }
       if (needsAppUpdate(item) || _inFlightPreviews.contains(item.id)) {
@@ -610,14 +628,14 @@ class MarketState extends ChangeNotifier {
     while (_previewCache.length >= maxCachedPreviews) {
       String? victim;
       for (final key in _previewCache.keys) {
-        if (!_mountedIds.contains(key)) {
+        if (!_hasWatchers(key)) {
           victim = key;
           break;
         }
       }
       victim ??= _previewCache.keys.first;
       _previewCache.remove(victim);
-      if (!_mountedIds.contains(victim) && !_inFlightPreviews.contains(victim)) {
+      if (!_hasWatchers(victim) && !_inFlightPreviews.contains(victim)) {
         _previewNotifiers.remove(victim)?.dispose();
       }
     }
@@ -633,6 +651,36 @@ class MarketState extends ChangeNotifier {
 
   // ---------- Download, Use, Report, Block ----------
 
+  bool _isLibraryReady(MarketKindDto kind) => kind == MarketKindDto.theme
+      ? controller.canSaveTheme
+      : !controller.busy;
+
+  /// Waits for [controller]'s theme/keyboard library to become idle before
+  /// saving or applying, so pressing 「使用」 never throws `StateError('操作中')`.
+  Future<bool> _waitForLibraryReady(MarketKindDto kind) async {
+    if (_disposed) return false;
+    if (_isLibraryReady(kind)) return true;
+    final ready = Completer<bool>();
+    void check() {
+      if (ready.isCompleted) return;
+      if (_disposed) {
+        ready.complete(false);
+      } else if (_isLibraryReady(kind)) {
+        ready.complete(true);
+      }
+    }
+
+    controller.addListener(check);
+    addListener(check);
+    try {
+      check();
+      return await ready.future;
+    } finally {
+      controller.removeListener(check);
+      removeListener(check);
+    }
+  }
+
   Future<MarketInstallResultDto?> download(MarketItemDto item) async {
     if (needsAppUpdate(item) || _downloads.containsKey(item.id) || _offline) {
       return null;
@@ -643,6 +691,26 @@ class MarketState extends ChangeNotifier {
     try {
       final result = await market.marketInstall(item: item);
       if (_disposed) return result;
+      // Keep the button in the downloading state until the local theme or
+      // keyboard library has finished refreshing and can accept 「使用」.
+      if (result.disposition != 'alreadyInstalled') {
+        if (item.kind == MarketKindDto.theme) {
+          if (await _waitForLibraryReady(MarketKindDto.theme)) {
+            try {
+              await controller.themeLibraryAction(
+                () async {},
+                libraryChanged: true,
+              );
+            } catch (_) {}
+          }
+        } else {
+          await _refreshKeyboardsQuietly();
+        }
+      } else if (item.kind == MarketKindDto.keyboard &&
+          !controller.keyboards.any((k) => k.id == result.localId)) {
+        await _refreshKeyboardsQuietly();
+      }
+      if (_disposed) return result;
       _installed[item.id] = InstalledMarketItemDto(
         kind: item.kind,
         localId: result.localId,
@@ -650,29 +718,12 @@ class MarketState extends ChangeNotifier {
       );
       _downloads.remove(item.id);
       _notify();
-      // Let 皮肤与键盘 / 键盘方案 reflect a newly written local copy.
-      if (result.disposition != 'alreadyInstalled') {
-        if (item.kind == MarketKindDto.theme) {
-          if (controller.canSaveTheme) {
-            unawaited(
-              controller
-                  .themeLibraryAction(() async {}, libraryChanged: true)
-                  .catchError((_) {}),
-            );
-          }
-        } else {
-          unawaited(_refreshKeyboardsQuietly());
-        }
-      } else if (item.kind == MarketKindDto.keyboard &&
-          !controller.keyboards.any((k) => k.id == result.localId)) {
-        unawaited(_refreshKeyboardsQuietly());
-      }
       return result;
     } catch (failure) {
       if (_disposed) rethrow;
       _downloads.remove(item.id);
       if (_isOfflineError(failure)) _offline = true;
-      _downloadErrors[item.id] = errorText(failure);
+      _downloadErrors[item.id] = classifyMarketError(failure).message;
       _notify();
       rethrow;
     }
@@ -680,14 +731,14 @@ class MarketState extends ChangeNotifier {
 
   Future<void> _refreshKeyboardsQuietly() async {
     try {
-      if (!controller.busy) {
-        await controller.run(() async {
+      while (!_disposed) {
+        if (!await _waitForLibraryReady(MarketKindDto.keyboard)) return;
+        final ran = await controller.run(() async {
           try {
             controller.keyboards = await core.getKeyboardLibrary();
           } catch (_) {}
         });
-      } else {
-        controller.keyboards = await core.getKeyboardLibrary();
+        if (ran || !controller.busy) return;
       }
     } catch (_) {}
   }
@@ -702,19 +753,32 @@ class MarketState extends ChangeNotifier {
     _notify();
     try {
       if (item.kind == MarketKindDto.theme) {
-        await controller.themeLibraryAction(
-          () => core.applyTheme(id: rec.localId),
-          refresh: true,
-          appliedThemeId: rec.localId,
-        );
-        _cachedActiveThemeId = rec.localId;
-      } else {
-        final ok = await controller.applyKeyboardProfile(rec.localId);
-        if (!ok) {
-          throw StateError(controller.error ?? '切换键盘失败');
+        while (!_disposed) {
+          if (!await _waitForLibraryReady(MarketKindDto.theme)) return false;
+          if (!controller.canSaveTheme) continue;
+          await controller.themeLibraryAction(
+            () => core.applyTheme(id: rec.localId),
+            refresh: true,
+            appliedThemeId: rec.localId,
+          );
+          _cachedActiveThemeId = rec.localId;
+          return true;
         }
+        return false;
+      } else {
+        while (!_disposed) {
+          if (!await _waitForLibraryReady(MarketKindDto.keyboard)) return false;
+          final ok = await controller.applyKeyboardProfile(rec.localId);
+          if (ok) return true;
+          if (_disposed) return false;
+          if (controller.error != null) {
+            throw StateError(controller.error!);
+          }
+          if (controller.busy) continue;
+          throw StateError('切换键盘失败');
+        }
+        return false;
       }
-      return true;
     } catch (_) {
       // If the local copy was deleted outside the market, re-sync so the card
       // reverts to 未安装 / 下载.

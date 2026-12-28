@@ -84,9 +84,9 @@ Future<void> downloadMarketItem(
             : '已下载「$label」',
       );
     }
-  } catch (_) {
+  } catch (failure) {
     if (context.mounted) {
-      showToast(context, '下载失败：${item.name}');
+      showToast(context, classifyMarketError(failure).message);
     }
   }
 }
@@ -103,7 +103,7 @@ Future<void> useMarketItem(
     }
   } catch (failure) {
     if (context.mounted) {
-      showToast(context, errorText(failure));
+      showToast(context, classifyMarketError(failure).message);
     }
   }
 }
@@ -134,7 +134,7 @@ Future<void> _blockAuthor(
     onBlocked();
   } catch (failure) {
     if (context.mounted) {
-      showToast(context, errorText(failure));
+      showToast(context, classifyMarketError(failure).message);
     }
   }
 }
@@ -599,7 +599,7 @@ class _MarketReportDialogState extends State<_MarketReportDialog> {
       if (!mounted) return;
       setState(() {
         _submitting = false;
-        _error = errorText(failure);
+        _error = classifyMarketError(failure).message;
       });
     }
   }
@@ -690,7 +690,7 @@ class _BlockedAuthorsDialogState extends State<_BlockedAuthorsDialog> {
         Navigator.pop(context);
       }
     } catch (failure) {
-      if (mounted) showToast(context, errorText(failure));
+      if (mounted) showToast(context, classifyMarketError(failure).message);
     } finally {
       if (mounted) setState(() => _unblocking = null);
     }

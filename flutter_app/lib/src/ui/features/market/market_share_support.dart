@@ -101,6 +101,27 @@ class MarketUiError {
   final bool isLimitReached;
 }
 
+const _genericMarketFailure = '操作失败，请稍后重试';
+
+bool _looksLikeRawObjectText(String text) =>
+    text.startsWith('Instance of ') ||
+    text.startsWith('Exception:') ||
+    text.startsWith('Error:') ||
+    text.startsWith('Bad state:') ||
+    text.startsWith('FormatException') ||
+    text.startsWith('RangeError') ||
+    text.startsWith('StateError') ||
+    text.startsWith('TypeError') ||
+    text.startsWith('ArgumentError');
+
+String _safeUserMessage(String? raw, String fallback) {
+  final trimmed = raw?.trim() ?? '';
+  if (trimmed.isEmpty || _looksLikeRawObjectText(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
 MarketUiError classifyMarketError(Object failure) {
   if (failure is MarketErrorDto) {
     final raw = failure.message.trim();
@@ -108,25 +129,26 @@ MarketUiError classifyMarketError(Object failure) {
       case MarketErrorCodeDto.textRejected:
         return MarketUiError(
           code: failure.code,
-          message: raw.isNotEmpty ? raw : '名称或介绍包含不允许的内容，请修改后重试',
+          message: _safeUserMessage(raw, '名称或介绍包含不允许的内容，请修改后重试'),
           atField: true,
         );
       case MarketErrorCodeDto.limitReached:
         return MarketUiError(
           code: failure.code,
-          message: raw.isNotEmpty
-              ? raw
-              : '已达到 30 项分享上限，请先在「我的分享」中撤下部分内容',
+          message: _safeUserMessage(
+            raw,
+            '已达到 30 项分享上限，请先在「我的分享」中撤下部分内容',
+          ),
           isLimitReached: true,
         );
       case MarketErrorCodeDto.offline:
         return MarketUiError(
           code: failure.code,
-          message: raw.isNotEmpty ? raw : '当前离线，请检查网络连接后重试',
+          message: _safeUserMessage(raw, '当前离线，请检查网络连接后重试'),
           isOffline: true,
         );
       case MarketErrorCodeDto.rateLimited:
-        final base = raw.isNotEmpty ? raw : '操作过于频繁，请稍后再试';
+        final base = _safeUserMessage(raw, '操作过于频繁，请稍后再试');
         final waitSecs = failure.retryAfterSecs;
         final text = waitSecs != null && waitSecs > 0
             ? '${base.replaceFirst(RegExp(r'[。！!]+$'), '')}，请等待 ${formatMarketWaitTime(waitSecs)}后重试'
@@ -135,17 +157,52 @@ MarketUiError classifyMarketError(Object failure) {
       case MarketErrorCodeDto.unauthorized:
         return MarketUiError(
           code: failure.code,
-          message: raw.isNotEmpty ? raw : '登录已失效，请重新登录',
+          message: _safeUserMessage(raw, '登录已失效，请重新登录'),
           isUnauthorized: true,
         );
-      default:
+      case MarketErrorCodeDto.forbidden:
         return MarketUiError(
           code: failure.code,
-          message: raw.isNotEmpty ? raw : errorText(failure),
+          message: _safeUserMessage(raw, '没有操作权限'),
+        );
+      case MarketErrorCodeDto.notFound:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '该内容不存在或已下架'),
+        );
+      case MarketErrorCodeDto.invalid:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '内容无效，请检查后重试'),
+        );
+      case MarketErrorCodeDto.tooLarge:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '内容体积超出限制'),
+        );
+      case MarketErrorCodeDto.unavailable:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '市场服务暂时不可用，请稍后重试'),
+        );
+      case MarketErrorCodeDto.needsAppUpdate:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '需要更新 App 后再使用'),
         );
     }
   }
-  return MarketUiError(message: errorText(failure));
+  if (failure is PlatformException) {
+    return MarketUiError(
+      message: _safeUserMessage(failure.message, _genericMarketFailure),
+    );
+  }
+  if (failure is StateError) {
+    return MarketUiError(
+      message: _safeUserMessage(failure.message, _genericMarketFailure),
+    );
+  }
+  return const MarketUiError(message: _genericMarketFailure);
 }
 
 /// Label + tabular character counter header paired with an [AppTextField].
