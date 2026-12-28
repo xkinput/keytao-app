@@ -4,6 +4,9 @@ import '../../../../app/controller.dart';
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
 import '../../../shell_frame.dart' show LeaveGuard;
+import '../../search/search_match.dart'
+    show matchesSearch, themeFieldSearchTexts;
+import '../../search/search_reveal.dart' show SearchReveal;
 import '../pinned_columns.dart';
 import '../storage_missing.dart';
 import '../theme_actions.dart';
@@ -79,9 +82,10 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
   final _open = {false: 0, true: 1};
 
   late final _draft = ThemeDraft(widget.controller);
+  late final _reveal = SearchReveal.of(widget.controller);
   List<ThemeCategory> get _categories => themeCategories(mobile: _draft.mobile);
   ThemeCategory get _category => _categories[_open[_draft.mobile]!];
-  String get _query => _search.text.trim().toLowerCase();
+  String get _query => _search.text.trim();
 
   late int _failures;
 
@@ -90,14 +94,43 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     super.initState();
     _failures = _draft.failures;
     _draft.addListener(_showFailure);
+    _reveal.enterThemeEditor();
+    _reveal.addListener(_onReveal);
+    _applyReveal(fromInit: true);
   }
 
   @override
   void dispose() {
+    _reveal.removeListener(_onReveal);
+    _reveal.leaveThemeEditor();
     _draft.dispose();
     _search.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  void _onReveal() => _applyReveal();
+
+  void _applyReveal({bool fromInit = false}) {
+    final target = _reveal.revealedThemeField;
+    if (target == null) return;
+    final categories = themeCategories(mobile: target.mobile);
+    var catIndex = _open[target.mobile] ?? 0;
+    for (final (index, category) in categories.indexed) {
+      if (category.fields.any(
+        (field) =>
+            field.path == target.path || field.paths.contains(target.path),
+      )) {
+        catIndex = index;
+        break;
+      }
+    }
+    _draft.showPlatform(mobile: target.mobile);
+    _open[target.mobile] = catIndex;
+    _draft.open(null);
+    _search.clear();
+    _reveal.clearRevealedThemeField();
+    if (!fromInit && mounted) setState(() {});
   }
 
   void _show(ThemeCategory category) {
@@ -244,6 +277,13 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
         icon: AppIcons.search,
         controller: _search,
         textInputAction: TextInputAction.search,
+        trailing: _search.text.isEmpty
+            ? null
+            : AppIconButton(
+                AppIcons.x,
+                label: '清除搜索',
+                onPress: _search.clear,
+              ),
       ),
       if (loaded)
         _stack(_fields(), AppSpace.s24)
@@ -476,7 +516,23 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     }
     return _query.isEmpty
         ? category == _category
-        : '${category.label} ${field.label}'.toLowerCase().contains(_query);
+        : matchesSearch(_query, themeFieldSearchTexts(category, field));
+  }
+
+  int _otherHalfCount() {
+    if (_query.isEmpty) return 0;
+    var count = 0;
+    for (final category in themeCategories(mobile: !_draft.mobile)) {
+      for (final field in category.fields) {
+        if (field.onlyWith case final other?) {
+          if ((_draft.value(other) as String? ?? 'none') == 'none') continue;
+        }
+        if (matchesSearch(_query, themeFieldSearchTexts(category, field))) {
+          count++;
+        }
+      }
+    }
+    return count;
   }
 
   List<Widget> _fields() {
@@ -489,7 +545,9 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
             case final fields when fields.isNotEmpty)
           ThemeFieldGrid(
             draft: _draft,
+            category: category,
             title: category.label,
+            query: _query,
             trailing: switch (category.tool) {
               PreviewTool.demo => AppButton(
                 '试按预览',
@@ -509,7 +567,26 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
             focus: _focus,
           ),
     ];
-    if (groups.isNotEmpty) return groups;
+    final otherCount = _otherHalfCount();
+    final otherRow = otherCount == 0
+        ? null
+        : SettingGroup(
+            key: const ValueKey('theme-search-other-half'),
+            children: [
+              SettingTile.action(
+                icon: _draft.mobile
+                    ? AppIcons.layoutSidebar
+                    : AppIcons.deviceMobile,
+                label: '${_draft.mobile ? '电脑端' : '移动端'}还有 $otherCount 项',
+                accent: true,
+                onPress: () {
+                  _draft.showPlatform(mobile: !_draft.mobile);
+                  _toTop();
+                },
+              ),
+            ],
+          );
+    if (groups.isNotEmpty) return [...groups, ?otherRow];
     return [
       AppCard(
         children: [
@@ -520,6 +597,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
           ),
         ],
       ),
+      ?otherRow,
     ];
   }
 }
