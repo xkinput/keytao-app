@@ -1,0 +1,5 @@
+Upstream: https://github.com/ggml-org/llama.cpp
+Commit: 8086439a4cea94c71a5dfb8fe4ad1546aebd640f
+License: MIT (see LICENSE in this directory)
+Scope: Minimal CPU-only ggml sources (unchanged from upstream).
+Verify: python3 crates/keytao-speech/vendor/sync-vendor.py --check
