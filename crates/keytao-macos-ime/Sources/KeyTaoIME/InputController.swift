@@ -19,7 +19,7 @@ private let chordModifiers: NSEvent.ModifierFlags = [.command, .control, .option
 
 /// KeyTao's IMKInputController subclass.
 /// macOS creates one controller per client context and routes key events here.
-final class KeyTaoInputController: IMKInputController {
+final class KeyTaoInputController: IMKInputController, VoiceTextClientController {
 
     private static let syntheticCorrectionEventTag: Int64 = 0x4B544352 // "KTCR"
     private static var backspaceReplacementHostCache: [String: Bool] = [:]
@@ -100,6 +100,7 @@ final class KeyTaoInputController: IMKInputController {
     static var canTerminateForRelaunch: Bool { keyHandlingDepth == 0 }
 
     static func prepareForShutdown() {
+        guard !shuttingDown else { return }
         shuttingDown = true
         VoiceDictationCoordinator.shared.cancelForShutdown()
         for controller in controllers.allObjects {
@@ -241,6 +242,7 @@ final class KeyTaoInputController: IMKInputController {
                   }),
                   KeyTaoExecutableUpdateGuard.shared.hasChanged else { return }
             NSLog("KeyTao: executable replaced; exiting for relaunch")
+            Self.prepareForShutdown()
             NSApp.terminate(nil)
         }
     }
@@ -518,6 +520,7 @@ final class KeyTaoInputController: IMKInputController {
         guard shouldEndComposition else {
             hideCandidates()
             hideModeIndicator()
+            VoiceDictationCoordinator.shared.notifyCompositionChanged(controller: self)
             return
         }
         endComposition(commit: true, client: (sender as? IMKTextInput) ?? activeClient)
@@ -1513,48 +1516,53 @@ final class KeyTaoInputController: IMKInputController {
 
     // MARK: Voice dictation bridge
 
-    func prepareForVoiceDictation(client: IMKTextInput) -> Bool {
+    private func liveVoiceClient() -> IMKTextInput? {
+        self.client() ?? activeClient
+    }
+
+    func prepareForVoiceDictation(client: AnyObject) -> Bool {
+        guard let imkClient = client as? IMKTextInput else { return false }
         guard !IsSecureEventInputEnabled() else { return false }
         if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
-            commitComposition(client)
+            commitComposition(imkClient)
         }
-        return isActive && activeClient === client && !hasMarkedText
+        return isActive && liveVoiceClient() === imkClient && !hasMarkedText
     }
 
-    func commitCompositionForVoice(client: IMKTextInput) {
+    func commitCompositionForVoice(client: AnyObject) {
+        guard let imkClient = client as? IMKTextInput else { return }
         if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
-            commitComposition(client)
+            commitComposition(imkClient)
         }
     }
 
-    func insertVoiceText(_ text: String, into client: IMKTextInput) -> Bool {
-        guard !text.isEmpty,
+    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool {
+        guard let imkClient = client as? IMKTextInput,
+              !text.isEmpty,
               !IsSecureEventInputEnabled(),
               isActive,
-              activeClient === client,
+              liveVoiceClient() === imkClient,
               !hasComposition,
               !hasMarkedText else {
             return false
         }
-        let generation = inputContextGeneration.current
         invalidatePanelQueries()
         keytao_clear_prediction_context()
-        return inputContextGeneration.perform(generation) {
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-        }
+        // Rule 2: `IMKTextInput.insertText` has no refusal return value; once called
+        // after pre-write checks pass, the text counts as written even if the host
+        // synchronously invalidates context or re-enters `commitComposition`.
+        imkClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        return true
     }
 
-    func voiceContextSnapshot(expectedClient: IMKTextInput?) -> VoiceDictationCoordinator.ContextSnapshot? {
-        guard let client = activeClient ?? self.client() else { return nil }
-        if let expectedClient, expectedClient !== client {
-            return nil
-        }
-        let hostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let level = panelLevel(for: client) ?? .popUpMenu
-        let caret = cursorRect(for: client)
-        return VoiceDictationCoordinator.ContextSnapshot(
-            controller: self,
-            client: client,
+    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot {
+        let currentClient = liveVoiceClient()
+        let hostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let matchedClient = (currentClient === expectedClient) ? currentClient : nil
+        let level = matchedClient.flatMap { panelLevel(for: $0) } ?? .popUpMenu
+        let caret = matchedClient.flatMap { cursorRect(for: $0) }
+        return VoiceContextSnapshot(
+            client: currentClient,
             hostPID: hostPID,
             isActive: isActive,
             hasComposition: hasComposition,

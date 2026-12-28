@@ -2,65 +2,276 @@ import Carbon
 import Cocoa
 import InputMethodKit
 
+/// Lightweight key event value so `VoiceDictationCoordinator` can be tested
+/// directly without synthesising `CGEvent` / `NSEvent`.
+struct VoiceKeyEvent {
+    let keyCode: UInt16
+    let isARepeat: Bool
+    let aiKeyEvent: KeyTaoAiKeyEvent
+    let modifierFlags: NSEvent.ModifierFlags
+
+    init(_ event: NSEvent) {
+        self.keyCode = event.keyCode
+        self.isARepeat = event.isARepeat
+        self.aiKeyEvent = KeyTaoAiKeyEvent(event)
+        self.modifierFlags = event.modifierFlags
+    }
+
+    init(
+        isKeyDown: Bool = true,
+        keyCode: UInt16,
+        isARepeat: Bool = false,
+        modifierFlags: NSEvent.ModifierFlags = [],
+        characters: String? = nil,
+        charactersIgnoringModifiers: String? = nil
+    ) {
+        self.keyCode = keyCode
+        self.isARepeat = isARepeat
+        self.modifierFlags = modifierFlags
+        self.aiKeyEvent = KeyTaoAiKeyEvent(
+            isKeyDown: isKeyDown,
+            keyCode: keyCode,
+            modifierFlags: modifierFlags,
+            characters: characters,
+            charactersIgnoringModifiers: charactersIgnoringModifiers
+        )
+    }
+}
+
+/// Snapshot of the owning text field at the time of a poll or pre-write check.
+struct VoiceContextSnapshot {
+    let client: AnyObject?
+    let hostPID: Int32?
+    let isActive: Bool
+    let hasComposition: Bool
+    let hasMarkedText: Bool
+    let windowLevel: NSWindow.Level
+    let cursorRect: NSRect?
+}
+
+/// Seam implemented by `KeyTaoInputController` (and fakes in `test-voice.sh`).
+protocol VoiceTextClientController: AnyObject {
+    func prepareForVoiceDictation(client: AnyObject) -> Bool
+    func commitCompositionForVoice(client: AnyObject)
+    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool
+    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot
+}
+
+/// Seam observing macOS sleep, screen lock, and fast user switching only while
+/// a dictation is running (Amendment Rule 10).
+protocol VoiceSystemEventsObserving: AnyObject {
+    func startObserving(onCancelEvent: @escaping () -> Void)
+    func stopObserving()
+}
+
+final class SystemVoiceEventsObserver: VoiceSystemEventsObserving {
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var screenLockObserver: NSObjectProtocol?
+
+    deinit {
+        stopObserving()
+    }
+
+    func startObserving(onCancelEvent: @escaping () -> Void) {
+        guard workspaceObservers.isEmpty && screenLockObserver == nil else { return }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [
+            wsCenter.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { _ in onCancelEvent() },
+            wsCenter.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in onCancelEvent() },
+        ]
+        screenLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { _ in onCancelEvent() }
+    }
+
+    func stopObserving() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        if let screenLockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenLockObserver)
+            self.screenLockObserver = nil
+        }
+    }
+}
+
 /// Process-wide macOS dictation coordinator shared by `KeyTaoInputController`.
 ///
 /// Lazy by design: before the first voice shortcut, no helper process, audio
-/// engine, poll timer, or floating panel exists. After the bar hides and any
-/// pending commit settles, the poll timer stops and the microphone is released.
+/// queue, system observer, poll timer, or floating panel exists. After the bar
+/// hides and any pending commit settles, the poll timer stops, the panel is
+/// released after its fade, system observers are removed, and the microphone is
+/// released.
 final class VoiceDictationCoordinator {
     static let shared = VoiceDictationCoordinator()
 
-    struct ContextSnapshot {
-        let controller: KeyTaoInputController
-        let client: IMKTextInput
-        let hostPID: Int32
-        let isActive: Bool
-        let hasComposition: Bool
-        let hasMarkedText: Bool
-        let windowLevel: NSWindow.Level
-        let cursorRect: NSRect?
+    /// Runtime hooks wired at app startup so `VoiceDictationCoordinator.swift`
+    /// compiles cleanly in tests without linking `EngineInit.swift`.
+    private static var runtimeRefreshEngineChoice: () -> KeyTaoVoiceEngine = {
+        KeyTaoVoiceEngineStore.shared.current
+    }
+    private static var runtimeOpenAppAction: (URL) -> Void = { url in
+        NSWorkspace.shared.open(url)
+    }
+
+    static func configureRuntimeHooks(
+        refreshEngineChoice: @escaping () -> KeyTaoVoiceEngine,
+        openAppAction: @escaping (URL) -> Void
+    ) {
+        runtimeRefreshEngineChoice = refreshEngineChoice
+        runtimeOpenAppAction = openAppAction
     }
 
     private let permissionChecker: VoicePermissionChecking
-    private var systemBackend: SystemVoiceEngine?
-    private var senseVoiceBackend: SenseVoiceEngine?
+    private let systemEvents: VoiceSystemEventsObserving
+    private let clock: () -> TimeInterval
+    private let isSecureInput: () -> Bool
+    private let frontmostHostPID: () -> Int32?
+    private let currentProcessPID: Int32
+    private let shortcutsProvider: () -> KeyTaoAiShortcuts
+    private let engineChoiceProvider: (_ refreshFromDisk: Bool) -> KeyTaoVoiceEngine
+    private let helperAvailableProvider: () -> Bool
+    private let recorderFactory: () -> VoiceAudioCapturing
+    private let systemBackendFactory: () -> VoiceRecognitionBackend
+    private let senseVoiceBackendFactory: () -> VoiceRecognitionBackend
+    private let barPanelFactory: () -> VoiceBarPresenting
+    private let themeProvider: () -> ImeTheme
+    private let reduceMotionProvider: () -> Bool
+    private let openURL: (URL) -> Void
+    private let openAppAction: (URL) -> Void
+    private let autoScheduleTimer: Bool
+
+    private var systemBackend: VoiceRecognitionBackend?
+    private var senseVoiceBackend: VoiceRecognitionBackend?
     private var activeBackend: VoiceRecognitionBackend?
-    private var recorder: VoiceAudioRecorder?
-    private var barPanel: VoiceBarPanel?
+    private var recorder: VoiceAudioCapturing?
+    private var barPanel: VoiceBarPresenting?
     private var pollTimer: Timer?
     private var policy = VoiceSessionPolicy()
     private var recordingActive = false
+    private var observingSystemEvents = false
+    private var captureToken: UInt64 = 0
 
-    private weak var ownerController: KeyTaoInputController?
-    private weak var ownerClient: IMKTextInput?
+    private var isInPollTick = false
+    private var needsRepoll = false
+
+    private weak var ownerController: VoiceTextClientController?
+    /// Strongly retained from shortcut until dictation/pending commit ends (Rule 3: prevents ABA).
+    private var ownerClient: AnyObject?
     private var ownerHostPID: Int32 = 0
+    private weak var swallowedKeyController: VoiceTextClientController?
 
-    private init(permissionChecker: VoicePermissionChecking = SystemVoicePermissionChecker()) {
+    init(
+        permissionChecker: VoicePermissionChecking = SystemVoicePermissionChecker(),
+        systemEvents: VoiceSystemEventsObserving = SystemVoiceEventsObserver(),
+        clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        isSecureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() },
+        frontmostHostPID: @escaping () -> Int32? = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        },
+        currentProcessPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+        shortcutsProvider: @escaping () -> KeyTaoAiShortcuts = {
+            KeyTaoAiShortcutsStore.shared.current
+        },
+        engineChoiceProvider: ((_ refreshFromDisk: Bool) -> KeyTaoVoiceEngine)? = nil,
+        helperAvailableProvider: @escaping () -> Bool = {
+            VoiceHelperLocator.resolvedHelperPath() != nil
+        },
+        recorderFactory: @escaping () -> VoiceAudioCapturing = { VoiceAudioRecorder() },
+        systemBackendFactory: @escaping () -> VoiceRecognitionBackend = { SystemVoiceEngine() },
+        senseVoiceBackendFactory: @escaping () -> VoiceRecognitionBackend = { SenseVoiceEngine() },
+        barPanelFactory: @escaping () -> VoiceBarPresenting = { VoiceBarPanel() },
+        themeProvider: @escaping () -> ImeTheme = { ImeThemeManager.shared.theme() },
+        reduceMotionProvider: @escaping () -> Bool = {
+            NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        },
+        openURL: @escaping (URL) -> Void = { url in NSWorkspace.shared.open(url) },
+        openAppAction: ((URL) -> Void)? = nil,
+        autoScheduleTimer: Bool = true
+    ) {
         self.permissionChecker = permissionChecker
+        self.systemEvents = systemEvents
+        self.clock = clock
+        self.isSecureInput = isSecureInput
+        self.frontmostHostPID = frontmostHostPID
+        self.currentProcessPID = currentProcessPID
+        self.shortcutsProvider = shortcutsProvider
+        self.engineChoiceProvider = engineChoiceProvider ?? { refresh in
+            refresh ? Self.runtimeRefreshEngineChoice() : KeyTaoVoiceEngineStore.shared.current
+        }
+        self.helperAvailableProvider = helperAvailableProvider
+        self.recorderFactory = recorderFactory
+        self.systemBackendFactory = systemBackendFactory
+        self.senseVoiceBackendFactory = senseVoiceBackendFactory
+        self.barPanelFactory = barPanelFactory
+        self.themeProvider = themeProvider
+        self.reduceMotionProvider = reduceMotionProvider
+        self.openURL = openURL
+        self.openAppAction = openAppAction ?? { url in Self.runtimeOpenAppAction(url) }
+        self.autoScheduleTimer = autoScheduleTimer
     }
 
     var isHandlingSession: Bool {
         currentEffectivePhase() != .hidden || policy.hasPendingCommit
     }
 
-    /// Evaluates a keyDown event from `KeyTaoInputController`.
-    /// Returns `true` if the event was consumed (voice shortcut or Esc during dictation).
+    var hasBarPanelAllocated: Bool {
+        barPanel != nil
+    }
+
+    var isRecordingAudio: Bool {
+        recordingActive
+    }
+
+    var isObservingSystemEvents: Bool {
+        observingSystemEvents
+    }
+
+    /// Evaluates a keyDown `NSEvent` from `KeyTaoInputController`.
     func handleKeyDown(
         _ event: NSEvent,
-        controller: KeyTaoInputController,
-        client: IMKTextInput?
+        controller: VoiceTextClientController,
+        client: AnyObject?
     ) -> Bool {
-        let shortcuts = KeyTaoAiShortcutsStore.shared.current
-        let isVoiceShortcut = shortcuts.matchesVoice(event)
-        let isEscape = Int(event.keyCode) == kVK_Escape
-        let isSecure = IsSecureEventInputEnabled()
+        handleKeyDown(VoiceKeyEvent(event), controller: controller, client: client)
+    }
 
-        // Fast path when idle and not the voice shortcut: touch nothing.
-        if !isVoiceShortcut && !isHandlingSession {
+    /// Evaluates a keyDown event. Returns `true` if consumed (voice shortcut, Esc during
+    /// dictation, or repeats of an already-swallowed key in this field).
+    func handleKeyDown(
+        _ event: VoiceKeyEvent,
+        controller: VoiceTextClientController,
+        client: AnyObject?
+    ) -> Bool {
+        let shortcuts = shortcutsProvider()
+        let isVoiceShortcut = shortcuts.matchesVoice(event.aiKeyEvent)
+        let isSwallowedRepeat = event.isARepeat && policy.isKeySwallowed(event.keyCode)
+
+        // Fast path when idle and not the voice shortcut: touch nothing (do not call
+        // `IsSecureEventInputEnabled()` or touch audio/disk/timers on ordinary typing).
+        if !isVoiceShortcut && !isHandlingSession && !isSwallowedRepeat {
             return false
         }
 
-        let engineChoice = currentEngineChoice(refreshFromDisk: isVoiceShortcut)
+        // Rule 5: Esc means plain Esc without Shift/Control/Option/Command modifiers.
+        let isEscape = Int(event.keyCode) == kVK_Escape
+            && KeyTaoAiShortcuts.exactRimeModifiers(from: event.modifierFlags) == 0
+        // Rule 4: ask password/secure-input state freshly.
+        let isSecure = isSecureInput()
+
+        let engineChoice = engineChoiceProvider(isVoiceShortcut)
         let voiceAvailable = isVoiceAvailable(for: engineChoice)
         let phase = currentEffectivePhase()
 
@@ -82,13 +293,18 @@ final class VoiceDictationCoordinator {
             return false
 
         case .swallow:
+            swallowedKeyController = controller
             return true
 
         case .cancelVoice:
+            if !isSecure {
+                swallowedKeyController = controller
+            }
             cancelAll(animated: true)
             return !isSecure
 
         case .toggleVoice:
+            swallowedKeyController = controller
             guard let client else { return true }
             toggle(controller: controller, client: client, engineChoice: engineChoice)
             return true
@@ -97,45 +313,78 @@ final class VoiceDictationCoordinator {
 
     /// Swallows the matching keyUp for a swallowed voice shortcut or Esc.
     func handleKeyUp(_ event: NSEvent) -> Bool {
-        policy.handleKeyUp(keyCode: event.keyCode)
+        handleKeyUp(keyCode: event.keyCode)
     }
 
-    /// Cancels dictation if the active controller/client/focus/security changed.
+    func handleKeyUp(keyCode: UInt16) -> Bool {
+        let swallowed = policy.handleKeyUp(keyCode: keyCode)
+        if !policy.hasSwallowedKeys {
+            swallowedKeyController = nil
+        }
+        return swallowed
+    }
+
+    /// Cancels dictation if the active controller/client/focus/security changed,
+    /// and clears swallowed keys whenever focus leaves the field.
     func notifyFocusOrClientChanged(
-        controller: KeyTaoInputController?,
-        client: IMKTextInput?,
+        controller: VoiceTextClientController?,
+        client: AnyObject?,
         isActive: Bool
     ) {
+        if !isActive || (swallowedKeyController != nil && swallowedKeyController !== controller) {
+            policy.clearSwallowedKeys()
+            swallowedKeyController = nil
+        }
         guard isHandlingSession else { return }
         if controller !== ownerController {
+            policy.clearSwallowedKeys()
+            swallowedKeyController = nil
             cancelAll(animated: false)
             return
         }
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let clientID = client.map { ObjectIdentifier($0 as AnyObject) }
-        if policy.shouldCancelForContextChange(
+        let now = clock()
+        let decision = policy.evaluateContext(
+            now: now,
             isActive: isActive,
-            currentClientID: clientID,
-            currentHostPID: frontPID,
-            isSecureInput: IsSecureEventInputEnabled()
-        ) {
+            currentClient: client,
+            currentHostPID: frontmostHostPID(),
+            isSecureInput: isSecureInput()
+        )
+        if decision == .cancel {
+            policy.clearSwallowedKeys()
+            swallowedKeyController = nil
             cancelAll(animated: false)
         }
     }
 
     /// Called by `KeyTaoInputController` whenever its composition state changes.
-    func notifyCompositionChanged(controller: KeyTaoInputController) {
+    func notifyCompositionChanged(controller: VoiceTextClientController) {
         guard isHandlingSession, controller === ownerController else { return }
         pollTick()
     }
 
-    func cancelForDeactivate(controller: KeyTaoInputController) {
+    func cancelForDeactivate(controller: VoiceTextClientController) {
+        if swallowedKeyController === controller || ownerController === controller {
+            policy.clearSwallowedKeys()
+            swallowedKeyController = nil
+        }
         guard isHandlingSession, ownerController === controller else { return }
         cancelAll(animated: false)
     }
 
     func cancelForShutdown() {
-        cancelAll(animated: false)
+        policy.clearSwallowedKeys()
+        swallowedKeyController = nil
+        let now = clock()
+        stopAudioCapture(waitUntilDisposed: true)
+        stopSystemObservers()
+        activeBackend?.cancel(now: now)
+        policy.resetSession()
+        ownerController = nil
+        ownerClient = nil
+        ownerHostPID = 0
+        hideBarPanel(animated: false, releaseAfterHide: true)
+        stopPolling()
         systemBackend?.shutdown()
         senseVoiceBackend?.shutdown()
         systemBackend = nil
@@ -147,11 +396,68 @@ final class VoiceDictationCoordinator {
     // MARK: - Toggle & Session Lifecycle
 
     private func toggle(
-        controller: KeyTaoInputController,
-        client: IMKTextInput,
+        controller: VoiceTextClientController,
+        client: AnyObject,
         engineChoice: KeyTaoVoiceEngine
     ) {
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = clock()
+
+        // Rule 6: fetch any finished-but-uncollected text BEFORE toggling and write it first.
+        if let finished = activeBackend?.takeText(), !finished.isEmpty {
+            if ownerController === controller && ownerClient === client {
+                policy.enqueuePendingCommit(text: finished, now: now)
+            }
+        }
+        if policy.hasPendingCommit {
+            if ownerController === controller && ownerClient === client {
+                guard !isSecureInput() else {
+                    cancelAll(animated: false)
+                    return
+                }
+                if !controller.prepareForVoiceDictation(client: client) {
+                    return
+                }
+                let snap = controller.voiceContextSnapshot(expectedClient: client)
+                let secure = isSecureInput()
+                let decision = policy.evaluateContext(
+                    now: now,
+                    isActive: snap.isActive,
+                    currentClient: snap.client,
+                    currentHostPID: snap.hostPID ?? frontmostHostPID(),
+                    isSecureInput: secure
+                )
+                if decision == .cancel {
+                    cancelAll(animated: false)
+                    return
+                }
+                if decision == .valid,
+                   snap.client === client,
+                   !secure,
+                   !snap.hasComposition,
+                   !snap.hasMarkedText {
+                    let action = policy.nextPendingCommitAction(
+                        now: now,
+                        hasComposition: false,
+                        canWriteField: true
+                    )
+                    if case let .writeText(text) = action {
+                        let written = controller.insertVoiceText(text, into: client)
+                        policy.recordWriteOutcome(written: written, now: now)
+                        if !written {
+                            ensurePolling()
+                            return
+                        }
+                    }
+                } else {
+                    ensurePolling()
+                    return
+                }
+            } else {
+                // Rule 3: never write previous field's finished text into a different field.
+                cancelAll(animated: false)
+            }
+        }
+
         let phase = currentEffectivePhase()
 
         // If already dictating on this client, toggle ends listening (or is a no-op during Converting).
@@ -163,40 +469,41 @@ final class VoiceDictationCoordinator {
                 return
             }
             if phase == .listening {
-                stopAudioCapture()
+                stopAudioCapture(waitUntilDisposed: false)
                 backend.toggle(now: now)
                 pollTick()
             }
             return
         }
 
-        // Starting a new dictation: verify host and commit any open composition first.
-        guard let host = NSWorkspace.shared.frontmostApplication,
-              host.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+        // Starting a new dictation: fresh password check, verify host, commit open composition.
+        guard !isSecureInput() else { return }
+        guard let hostPID = frontmostHostPID(), hostPID != currentProcessPID else {
             return
         }
         if !controller.prepareForVoiceDictation(client: client) {
             return
         }
 
-        // Clear any stale error and bind ownership to this exact field/client/host.
+        // Clear any stale error and bind ownership strongly to this exact client/host.
         policy.clearLocalError()
         activeBackend?.dismissError(now: now)
         ownerController = controller
         ownerClient = client
-        ownerHostPID = host.processIdentifier
-        policy.setOwner(VoiceSessionPolicy.Owner(
-            clientID: ObjectIdentifier(client as AnyObject),
-            hostPID: host.processIdentifier
-        ))
+        ownerHostPID = hostPID
+        policy.setOwner(VoiceSessionPolicy.Owner(client: client, hostPID: hostPID))
 
         // Check permissions before starting audio or showing the bar.
         switch permissionChecker.checkAndRequest(for: engineChoice) {
         case .requestMicrophone, .requestSpeechRecognition:
             // Contract: first time only asks the system; no bar is shown.
+            // TCC dialog steals focus so keyUp may never arrive -> clear swallowed keys.
+            policy.clearSwallowedKeys()
+            swallowedKeyController = nil
             policy.setOwner(nil)
             ownerController = nil
             ownerClient = nil
+            ownerHostPID = 0
             return
 
         case let .deny(kind):
@@ -216,8 +523,8 @@ final class VoiceDictationCoordinator {
         }
         activeBackend = backend
 
-        // For SenseVoice, let the backend check whether a model is installed before touching the mic.
         if engineChoice == .senseVoice {
+            // Let SenseVoice check whether a model is installed before touching the mic.
             backend.toggle(now: now)
             let postToggle = backend.view(now: now)
             if postToggle.phase.isError {
@@ -225,12 +532,14 @@ final class VoiceDictationCoordinator {
                 pollTick()
                 return
             }
-            startAudioCapture(for: backend)
+            startAudioCapture(for: backend, now: now)
+            ensureSystemObservers()
             ensurePolling()
             pollTick()
         } else {
             // System recognizer: verify input device first, then start recognizer and audio.
-            guard VoiceAudioRecorder.hasDefaultInputDevice() else {
+            let rec = ensureRecorder()
+            guard rec.hasDefaultInputDevice() else {
                 policy.setLocalError(.noMicrophone, now: now)
                 ensurePolling()
                 pollTick()
@@ -243,79 +552,124 @@ final class VoiceDictationCoordinator {
                 pollTick()
                 return
             }
-            startAudioCapture(for: backend)
+            startAudioCapture(for: backend, now: now)
+            ensureSystemObservers()
             ensurePolling()
             pollTick()
         }
     }
 
-    private func startAudioCapture(for backend: VoiceRecognitionBackend) {
-        let rec = recorder ?? VoiceAudioRecorder()
-        recorder = rec
+    private func ensureRecorder() -> VoiceAudioCapturing {
+        if let recorder { return recorder }
+        let created = recorderFactory()
+        recorder = created
+        return created
+    }
+
+    private func startAudioCapture(for backend: VoiceRecognitionBackend, now: TimeInterval) {
+        let rec = ensureRecorder()
+        captureToken &+= 1
+        let token = captureToken
         recordingActive = true
 
         rec.start(
-            onAudio: { [weak backend] samples, level in
+            token: token,
+            now: now,
+            onAudio: { [weak backend] sampleToken, samples, level in
+                guard sampleToken == token else { return }
                 backend?.pushAudio(samples: samples, level: level)
             },
-            onDeviceEnded: { [weak self, weak backend] hasInputDevice in
-                DispatchQueue.main.async {
-                    guard let self, let backend, self.activeBackend === backend else { return }
-                    self.recordingActive = false
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if !hasInputDevice && backend.kind == .senseVoice && backend.view(now: now).text.isEmpty {
-                        backend.cancel(now: now)
-                        self.policy.setLocalError(.noMicrophone, now: now)
+            onEnded: { [weak self, weak backend] endedToken, reason in
+                guard let self, let backend,
+                      endedToken == self.captureToken,
+                      self.activeBackend === backend else { return }
+                self.recordingActive = false
+                let ts = self.clock()
+                switch reason {
+                case let .deviceChanged(hasInputDevice):
+                    if !hasInputDevice && backend.kind == .senseVoice && backend.view(now: ts).text.isEmpty {
+                        backend.cancel(now: ts)
+                        self.policy.setLocalError(.noMicrophone, now: ts)
                     } else {
-                        backend.handleDeviceChange(hasInputDevice: hasInputDevice, now: now)
+                        backend.handleDeviceChange(hasInputDevice: hasInputDevice, now: ts)
                     }
-                    self.pollTick()
+                case let .error(hasInputDevice), let .noDataTimeout(hasInputDevice):
+                    let hadText = !backend.view(now: ts).text.isEmpty
+                    backend.handleRecorderError(hasInputDevice: hasInputDevice, now: ts)
+                    if !hadText && backend.kind == .senseVoice {
+                        self.policy.setLocalError(hasInputDevice ? .failed : .noMicrophone, now: ts)
+                    }
                 }
+                self.pollTick()
             },
-            completion: { [weak self, weak backend] result in
-                guard let self, let backend, self.activeBackend === backend else { return }
+            completion: { [weak self, weak backend] completionToken, result in
+                guard let self, let backend,
+                      completionToken == self.captureToken,
+                      self.activeBackend === backend else { return }
                 guard result != .started else { return }
                 self.recordingActive = false
-                let now = ProcessInfo.processInfo.systemUptime
-                backend.cancel(now: now)
-                self.policy.setLocalError(result == .noMicrophone ? .noMicrophone : .failed, now: now)
+                let ts = self.clock()
+                let hadText = !backend.view(now: ts).text.isEmpty
+                backend.handleRecorderError(hasInputDevice: result != .noMicrophone, now: ts)
+                if !hadText && backend.kind == .senseVoice {
+                    self.policy.setLocalError(result == .noMicrophone ? .noMicrophone : .failed, now: ts)
+                }
                 self.pollTick()
             }
         )
     }
 
-    private func stopAudioCapture() {
+    private func stopAudioCapture(waitUntilDisposed: Bool) {
+        // Invalidate capture token immediately so any queued recorder callback is stale (Rule 7).
+        captureToken &+= 1
         guard recordingActive || recorder != nil else { return }
         recordingActive = false
-        recorder?.stop()
+        recorder?.stop(waitUntilDisposed: waitUntilDisposed)
+    }
+
+    private func ensureSystemObservers() {
+        guard !observingSystemEvents else { return }
+        observingSystemEvents = true
+        systemEvents.startObserving { [weak self] in
+            guard let self, self.isHandlingSession else { return }
+            self.cancelAll(animated: false)
+        }
+    }
+
+    private func stopSystemObservers() {
+        guard observingSystemEvents else { return }
+        observingSystemEvents = false
+        systemEvents.stopObserving()
     }
 
     private func dismissErrorNow() {
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = clock()
         policy.clearLocalError()
         activeBackend?.dismissError(now: now)
-        barPanel?.hide(animated: true)
+        hideBarPanel(animated: true, releaseAfterHide: true)
         if !policy.hasPendingCommit {
+            stopSystemObservers()
             stopPollingAndClearOwner()
         }
     }
 
     private func cancelAll(animated: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        stopAudioCapture()
+        let now = clock()
+        stopAudioCapture(waitUntilDisposed: false)
+        stopSystemObservers()
         activeBackend?.cancel(now: now)
         policy.resetSession()
         ownerController = nil
         ownerClient = nil
         ownerHostPID = 0
-        barPanel?.hide(animated: animated)
+        hideBarPanel(animated: animated, releaseAfterHide: true)
         stopPolling()
     }
 
     // MARK: - Polling & Rendering
 
     private func ensurePolling() {
-        guard pollTimer == nil else { return }
+        guard autoScheduleTimer, pollTimer == nil else { return }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.pollTick()
         }
@@ -336,35 +690,66 @@ final class VoiceDictationCoordinator {
         ownerHostPID = 0
     }
 
-    private func pollTick() {
-        let now = ProcessInfo.processInfo.systemUptime
+    /// Drives one poll cycle. Reentrancy-safe: if a host/IMKit callback invokes
+    /// `notifyCompositionChanged` while `pollTick()` is running, it coalesces into
+    /// a clean follow-up iteration after the external call returns.
+    func pollTick() {
+        if isInPollTick {
+            needsRepoll = true
+            return
+        }
+        isInPollTick = true
+        defer { isInPollTick = false }
+
+        var iterations = 0
+        repeat {
+            needsRepoll = false
+            iterations += 1
+            performPollTick()
+        } while needsRepoll && iterations < 4
+    }
+
+    private func performPollTick() {
+        let now = clock()
         policy.tickLocalError(now: now)
+        if recordingActive {
+            recorder?.tick(now: now)
+        }
         activeBackend?.tick(now: now)
 
-        guard let controller = ownerController,
-              let snapshot = controller.voiceContextSnapshot(expectedClient: ownerClient) else {
+        guard let controller = ownerController, let expectedClient = ownerClient else {
             cancelAll(animated: false)
             return
         }
 
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let clientID = ObjectIdentifier(snapshot.client as AnyObject)
-        if policy.shouldCancelForContextChange(
+        let snapshot = controller.voiceContextSnapshot(expectedClient: expectedClient)
+        let secure = isSecureInput()
+        let hostPID = snapshot.hostPID ?? frontmostHostPID()
+        let contextDecision = policy.evaluateContext(
+            now: now,
             isActive: snapshot.isActive,
-            currentClientID: clientID,
-            currentHostPID: frontPID,
-            isSecureInput: IsSecureEventInputEnabled()
-        ) {
+            currentClient: snapshot.client,
+            currentHostPID: hostPID,
+            isSecureInput: secure
+        )
+        if contextDecision == .cancel {
             cancelAll(animated: false)
             return
         }
+
+        let canWriteField = (contextDecision == .valid)
+            && (snapshot.client === expectedClient)
+            && !secure
 
         let backendView = activeBackend?.view(now: now) ?? .hidden
         let view = policy.effectiveView(backendView: backendView)
 
         // Release the microphone as soon as we leave `.listening` (orange dot goes away).
         if recordingActive && view.phase != .listening {
-            stopAudioCapture()
+            stopAudioCapture(waitUntilDisposed: false)
+        }
+        if !view.phase.isDictating {
+            stopSystemObservers()
         }
 
         // Collect finished dictation text at most once and queue for delivery.
@@ -372,42 +757,73 @@ final class VoiceDictationCoordinator {
             policy.enqueuePendingCommit(text: finishedText, now: now)
         }
 
-        // Deliver pending text if composition is closed (or after 10 s with composition commit).
-        if policy.hasPendingCommit {
-            _ = policy.processPendingCommit(
+        // Rules 1 & 2: two separate steps; policy never invokes closures while mutating.
+        let hasBlockingComposition = snapshot.hasComposition || snapshot.hasMarkedText
+        let commitAction = policy.nextPendingCommitAction(
+            now: now,
+            hasComposition: hasBlockingComposition,
+            canWriteField: canWriteField
+        )
+        switch commitAction {
+        case .none:
+            break
+        case .commitComposition:
+            // Step (a): commit composition alone; do not touch voice text.
+            controller.commitCompositionForVoice(client: expectedClient)
+            if needsRepoll {
+                return
+            }
+        case let .writeText(text):
+            // Step (b): fresh field, password, and composition check right before write (Rules 2, 3, 4).
+            let freshSecure = isSecureInput()
+            let freshSnap = controller.voiceContextSnapshot(expectedClient: expectedClient)
+            let freshHostPID = freshSnap.hostPID ?? frontmostHostPID()
+            let freshDecision = policy.evaluateContext(
                 now: now,
-                hasComposition: snapshot.hasComposition || snapshot.hasMarkedText,
-                commitComposition: {
-                    controller.commitCompositionForVoice(client: snapshot.client)
-                },
-                insertText: { text in
-                    controller.insertVoiceText(text, into: snapshot.client)
-                }
+                isActive: freshSnap.isActive,
+                currentClient: freshSnap.client,
+                currentHostPID: freshHostPID,
+                isSecureInput: freshSecure
             )
+            if freshDecision == .cancel {
+                cancelAll(animated: false)
+                return
+            }
+            if freshDecision == .valid,
+               freshSnap.client === expectedClient,
+               !freshSecure,
+               !freshSnap.hasComposition,
+               !freshSnap.hasMarkedText {
+                let written = controller.insertVoiceText(text, into: expectedClient)
+                policy.recordWriteOutcome(written: written, now: now)
+            }
         }
 
-        // Show or hide the bar (hidden whenever a composition is open).
-        if VoiceSessionPolicy.shouldShowBar(phase: view.phase, hasComposition: snapshot.hasComposition) {
+        // Show or hide the bar (hidden whenever a composition OR marked text is open).
+        let barHiddenByComposition = snapshot.hasComposition || snapshot.hasMarkedText
+        if VoiceSessionPolicy.shouldShowBar(phase: view.phase, hasComposition: barHiddenByComposition) {
             let panel = ensureBarPanel()
             panel.update(
                 view: view,
-                theme: ImeThemeManager.shared.theme(),
+                theme: themeProvider(),
                 windowLevel: snapshot.windowLevel,
-                near: snapshot.cursorRect
+                near: snapshot.cursorRect,
+                reduceMotion: reduceMotionProvider()
             )
         } else {
-            barPanel?.hide(animated: view.phase == .hidden)
+            hideBarPanel(animated: view.phase == .hidden, releaseAfterHide: view.phase == .hidden)
         }
 
         if view.phase == .hidden && !policy.hasPendingCommit {
-            stopAudioCapture()
+            stopAudioCapture(waitUntilDisposed: false)
+            stopSystemObservers()
             stopPollingAndClearOwner()
         }
     }
 
-    private func ensureBarPanel() -> VoiceBarPanel {
+    private func ensureBarPanel() -> VoiceBarPresenting {
         if let barPanel { return barPanel }
-        let panel = VoiceBarPanel()
+        let panel = barPanelFactory()
         panel.onButtonAction = { [weak self] action in
             self?.handleBarButtonAction(action)
         }
@@ -415,37 +831,36 @@ final class VoiceDictationCoordinator {
         return panel
     }
 
+    private func hideBarPanel(animated: Bool, releaseAfterHide: Bool) {
+        guard let panel = barPanel else { return }
+        panel.hide(animated: animated) { [weak self, weak panel] in
+            guard let self, let panel, releaseAfterHide, self.barPanel === panel else { return }
+            self.barPanel = nil
+        }
+    }
+
     private func handleBarButtonAction(_ action: VoiceBarButtonAction) {
         switch action {
         case .openSettings:
             let url = policy.permissionKindForSettings.systemSettingsURL
             dismissErrorNow()
-            NSWorkspace.shared.open(url)
+            openURL(url)
         case .openModelDownload:
             dismissErrorNow()
             if let url = URL(string: VoiceBarMetrics.voiceModelDownloadURI) {
-                KeyTaoRuntime.openAppAction(url)
+                openAppAction(url)
             }
         }
     }
 
     // MARK: - Engine Selection
 
-    private func currentEngineChoice(refreshFromDisk: Bool) -> KeyTaoVoiceEngine {
-        if refreshFromDisk {
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let userDir = resolveUserDataDir(home: home)
-            return KeyTaoVoiceEngineStore.shared.refresh(userDir: userDir)
-        }
-        return KeyTaoVoiceEngineStore.shared.current
-    }
-
     private func isVoiceAvailable(for choice: KeyTaoVoiceEngine) -> Bool {
         switch choice {
         case .system:
             return true
         case .senseVoice:
-            return VoiceHelperLocator.resolvedHelperPath() != nil
+            return helperAvailableProvider()
         }
     }
 
@@ -453,19 +868,19 @@ final class VoiceDictationCoordinator {
         switch choice {
         case .system:
             if let systemBackend { return systemBackend }
-            let created = SystemVoiceEngine()
+            let created = systemBackendFactory()
             systemBackend = created
             return created
         case .senseVoice:
             if let senseVoiceBackend { return senseVoiceBackend }
-            let created = SenseVoiceEngine()
+            let created = senseVoiceBackendFactory()
             senseVoiceBackend = created
             return created
         }
     }
 
     private func currentEffectivePhase() -> VoicePhase {
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = clock()
         let backendView = activeBackend?.view(now: now) ?? .hidden
         return policy.effectiveView(backendView: backendView).phase
     }
