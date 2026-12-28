@@ -5726,6 +5726,24 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  bool get _hasExplicitThemeChoice {
+    final ui = uiSettings;
+    if (ui == null) return activeThemeId != null;
+    if (!ui.themeExists) return false;
+    final path = ui.themePath;
+    if (path == null || path.isEmpty) return activeThemeId != null;
+    try {
+      final file = File(path);
+      if (!file.existsSync()) return false;
+      return RegExp(
+        r'^themeId\s*:\s*\S',
+        multiLine: true,
+      ).hasMatch(file.readAsStringSync());
+    } catch (_) {
+      return activeThemeId != null;
+    }
+  }
+
   Map<String, dynamic> _schemeSettingsSnapshot() {
     final input = androidSettings;
     final ui = uiSettings;
@@ -5778,13 +5796,17 @@ class AppController extends ChangeNotifier {
         },
       if (ui != null)
         'ime_ui': {
-          if (activeThemeId case final String id when id.isNotEmpty)
-            'theme_id': id,
+          if (_hasExplicitThemeChoice &&
+              activeThemeId != null &&
+              activeThemeId!.isNotEmpty)
+            'theme_id': activeThemeId,
           'color_scheme': ui.colorScheme.name,
-          if (ui.accentColorOverride != null)
-            'accent_color': ui.accentColorOverride,
-          'corner_radius': ui.cornerRadius,
-          'background_color': ui.backgroundColor,
+          if (ui.themePath == null || _hasExplicitThemeChoice) ...{
+            if (ui.accentColorOverride != null)
+              'accent_color': ui.accentColorOverride,
+            'corner_radius': ui.cornerRadius,
+            'background_color': ui.backgroundColor,
+          },
           if (!isMobile) ...{
             'orientation': ui.orientation.name,
             'font_size': ui.fontSize,
@@ -8101,6 +8123,9 @@ class AppController extends ChangeNotifier {
       await themeLibraryAction(
         () async {
           await save();
+          if (uiSettings?.themePath != null) {
+            await _refreshActiveThemeId();
+          }
           await _persistSchemeSettings();
         },
         syncSchemeSettings: false,

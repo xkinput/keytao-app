@@ -219,15 +219,21 @@ class ModeHintBadge extends StatelessWidget {
     Color color(String key) => _rgbaColor(hint[key] as Map<String, dynamic>);
     final size = metric('fontSize');
     final background = color('background');
-    final gradient = themePreviewGradient(hint);
-    final image = themePreviewPanelBackdrop(
-      userRoot,
-      theme['panel']['backgroundImage'],
-      background,
-      theme['panel']['material'],
-      gradient: gradient,
-      fit: BoxFit.none,
+    final panelBackground = _rgbaColor(
+      theme['panel']['background'] as Map<String, dynamic>,
     );
+    final followsPanel = background == panelBackground;
+    final gradient = themePreviewGradient(hint);
+    final image = followsPanel
+        ? themePreviewPanelBackdrop(
+            userRoot,
+            theme['panel']['backgroundImage'],
+            background,
+            theme['panel']['material'],
+            gradient: gradient,
+            fit: BoxFit.none,
+          )
+        : null;
     final shadow = hint['shadowStyle'] as Map<String, dynamic>?;
     final radius = BorderRadius.circular(metric('cornerRadius'));
     final borderWidth = metric('borderWidth');

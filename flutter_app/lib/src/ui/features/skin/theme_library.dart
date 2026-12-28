@@ -15,40 +15,9 @@ import 'theme_actions.dart';
 import 'theme_cards.dart';
 import 'theme_thumbnail.dart';
 
-/// Where a theme comes from.
-enum _Group {
-  system('KeyTao 与系统'),
-  builtIn('内置'),
-  image('图片'),
-  own('我的');
-
-  const _Group(this.label);
-  final String label;
-
-  /// The default of the App and the looks that follow a system.
-  static const _systemThemes = {
-    'keytao.standard',
-    'keytao.material-you',
-    'keytao.system',
-    'keytao.ios',
-    'keytao.macos',
-    'keytao.android',
-    'keytao.windows',
-    'keytao.gnome',
-    'keytao.kde',
-  };
-
-  static _Group of(ThemeSummaryDto theme) => !theme.builtIn
-      ? own
-      : _systemThemes.contains(theme.id)
-      ? system
-      : theme.category == 'image'
-      ? image
-      : builtIn;
-}
-
 /// Group name shown in search breadcrumbs (`皮肤与键盘 › <category>`).
-String themeGroupLabel(ThemeSummaryDto theme) => _Group.of(theme).label;
+String themeGroupLabel(ThemeSummaryDto theme) =>
+    theme.category == 'solid' ? '纯色' : '定制';
 
 /// 输入主题: every theme of the input method and the current one.
 class ThemeLibrarySection extends StatefulWidget {
@@ -73,7 +42,6 @@ class ThemeLibrarySection extends StatefulWidget {
 class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   List<ThemeSummaryDto> _themes = [];
   List<ThemeSummaryDto> _hiddenThemes = [];
-  _Group? _group;
   String? _lastCurrentId;
   final _forkedFrom = <String, String>{};
   late int _revision;
@@ -124,12 +92,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   void _revealChanged() {
     final targetId = _reveal.revealedThemeId;
     if (targetId == null || !mounted || !_loaded) return;
-    final found = _themes.where((theme) => theme.id == targetId).firstOrNull;
-    if (found == null) return;
-    final group = _Group.of(found);
-    if (_group != group) {
-      setState(() => _group = group);
-    } else {
+    if (_themes.any((theme) => theme.id == targetId)) {
       setState(() {});
     }
   }
@@ -190,17 +153,6 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         if (isFreshFork) {
           _forkedFrom[current.id] = previous;
         }
-        if (_group == null ||
-            (current != null && current.id != _lastCurrentId && !isFreshFork)) {
-          _group = current == null ? _Group.system : _Group.of(current);
-        }
-        final revealId = _reveal.revealedThemeId;
-        if (revealId != null) {
-          final target = visible
-              .where((theme) => theme.id == revealId)
-              .firstOrNull;
-          if (target != null) _group = _Group.of(target);
-        }
         _lastCurrentId = current?.id;
         _loaded = true;
       });
@@ -257,7 +209,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
       () => core.duplicateTheme(id: theme.id),
       libraryChanged: true,
     );
-    _notice('已复制 ${theme.name}（已加入「我的」）');
+    _notice('已复制 ${theme.name}（已加入「定制」）');
   });
 
   Future<void> _rename(ThemeSummaryDto theme) => _perform(
@@ -268,7 +220,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     if (!_enabled) return;
     final remaining = _themes.where((other) => other.id != theme.id);
     final fallback =
-        remaining.where((other) => other.id == 'keytao.standard').firstOrNull ??
+        remaining.where((other) => other.id == 'keytao.blank').firstOrNull ??
         remaining.firstOrNull;
     if (theme.builtIn && theme.current && fallback == null) return;
     final confirmed = await confirm(
@@ -296,21 +248,24 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
               }
             }
           } else {
-            if (theme.current &&
-                _hiddenThemes.any((other) => other.id == 'keytao.standard')) {
-              await _controller.setThemePresetHidden(
-                'keytao.standard',
-                hidden: false,
-              );
-            }
             await core.deleteTheme(id: theme.id);
+            if (theme.current && _hiddenThemes.isNotEmpty) {
+              final nextCurrent = (await core.getThemeLibrary())
+                  .where((other) => other.current)
+                  .firstOrNull;
+              if (nextCurrent != null &&
+                  _hiddenThemes.any((other) => other.id == nextCurrent.id)) {
+                await _controller.setThemePresetHidden(
+                  nextCurrent.id,
+                  hidden: false,
+                );
+              }
+            }
           }
         },
         refresh: theme.current,
         libraryChanged: true,
-        appliedThemeId: theme.current
-            ? (theme.builtIn ? fallback?.id : 'keytao.standard')
-            : null,
+        appliedThemeId: theme.current && theme.builtIn ? fallback?.id : null,
       );
       _notice('${theme.builtIn ? '已移出' : '已删除'} ${theme.name}');
     });
@@ -369,7 +324,6 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
       refresh: true,
     );
     if (!mounted) return;
-    setState(() => _group = _Group.own);
     final status = switch (result.disposition) {
       'alreadyInstalled' => '已安装，内容相同，已跳过',
       'copied' => '已另存为副本',
@@ -561,15 +515,10 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         if (!_ready)
           StorageMissing(controller: _controller)
         else if (!_loaded && _error == null) ...[
-          Segmented<_Group>(
-            key: const ValueKey('theme-groups'),
-            label: '主题分组',
-            full: true,
-            options: {for (final group in _Group.values) group: group.label},
-            value: _group ?? _Group.system,
-            onChanged: null,
-          ),
-          _cards(8, (_, _) => const ThemeCardSkeleton(), height: 112),
+          _groupHeading('纯色'),
+          _cards(3, (_, _) => const ThemeCardSkeleton(), height: 112),
+          _groupHeading('定制', topGap: AppSpace.s8),
+          _cards(6, (_, _) => const ThemeCardSkeleton(), height: 112),
         ]
         else if (_loaded)
           ..._library(),
@@ -577,54 +526,74 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     );
   }
 
+  Widget _groupHeading(String label, {double topGap = 0}) => Padding(
+    padding: EdgeInsets.only(top: topGap),
+    child: Semantics(
+      header: true,
+      child: Text(label, style: AppType.strong),
+    ),
+  );
+
   List<Widget> _library() {
-    final group = _group ?? _Group.system;
-    List<ThemeSummaryDto> themesOf(_Group group) => [
+    final solid = [
       for (final theme in _themes)
-        if (_Group.of(theme) == group) theme,
+        if (theme.category == 'solid') theme,
     ];
-    final themes = themesOf(group);
+    final custom = [
+      for (final theme in _themes)
+        if (theme.category != 'solid' && theme.builtIn) theme,
+      for (final theme in _themes)
+        if (theme.category != 'solid' && !theme.builtIn) theme,
+    ];
     final revealId = _reveal.revealedThemeId;
-    final revealIndex = revealId == null
-        ? -1
-        : themes.indexWhere((theme) => theme.id == revealId);
-    return [
-      Segmented<_Group>(
-        key: const ValueKey('theme-groups'),
-        label: '主题分组',
-        full: true,
-        options: {
-          for (final group in _Group.values)
-            group: '${group.label} ${themesOf(group).length}',
-        },
-        value: group,
-        onChanged: (group) {
-          _reveal.clearRevealedTheme();
-          setState(() => _group = group);
-        },
-      ),
-      if (themes.isEmpty)
-        _empty(group)
-      else
-        KeyedSubtree(
-          key: ValueKey(group),
-          child: _cards(
-            themes.length,
-            (_, index) => ThemeCard(
-              key: ValueKey('theme-${themes[index].id}'),
-              controller: _controller,
-              theme: themes[index],
-              working: _applyingId == themes[index].id,
-              base: themes[index].id == _forkedFrom[_current?.id],
-              menu: _cardMenu(themes[index]),
-              onApply: _canSave && !themes[index].current
-                  ? () => _apply(themes[index])
-                  : null,
+
+    List<Widget> section(
+      String id,
+      String label,
+      List<ThemeSummaryDto> themes, {
+      double topGap = 0,
+    }) {
+      final revealIndex = revealId == null
+          ? -1
+          : themes.indexWhere((theme) => theme.id == revealId);
+      return [
+        _groupHeading(label, topGap: topGap),
+        if (themes.isEmpty)
+          AppCard(
+            children: [
+              EmptyState(
+                icon: AppIcons.palette,
+                title: '暂无$label主题',
+                description: '移出的主题可以从右上角菜单恢复。',
+              ),
+            ],
+          )
+        else
+          KeyedSubtree(
+            key: ValueKey('theme-group-$id'),
+            child: _cards(
+              themes.length,
+              (_, index) => ThemeCard(
+                key: ValueKey('theme-${themes[index].id}'),
+                controller: _controller,
+                theme: themes[index],
+                working: _applyingId == themes[index].id,
+                base: themes[index].id == _forkedFrom[_current?.id],
+                menu: _cardMenu(themes[index]),
+                onApply: _canSave && !themes[index].current
+                    ? () => _apply(themes[index])
+                    : null,
+              ),
+              current: themes.indexWhere((theme) => theme.current),
+              revealIndex: revealIndex,
             ),
-            current: themes.indexWhere((theme) => theme.current),
-            revealIndex: revealIndex,
           ),
-        ),
+      ];
+    }
+
+    return [
+      ...section('solid', '纯色', solid),
+      ...section('custom', '定制', custom, topGap: AppSpace.s8),
     ];
   }
 
@@ -652,27 +621,4 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
           whole: !widget.quickSwitch,
           card: card,
         );
-
-  Widget _empty(_Group group) {
-    final own = group == _Group.own, current = _current;
-    return AppCard(
-      children: [
-        EmptyState(
-          icon: AppIcons.palette,
-          title: own
-              ? '还没有自己的主题'
-              : '暂无${group == _Group.image ? '图片' : '内置'}主题',
-          description: own ? '复制、编辑或导入的主题会出现在这里' : '移出的主题可以从右上角菜单恢复。',
-          actions: [
-            if (own && current != null)
-              AppButton(
-                '复制当前主题',
-                icon: AppIcons.copy,
-                onPress: _canSave ? () => _duplicate(current) : null,
-              ),
-          ],
-        ),
-      ],
-    );
-  }
 }

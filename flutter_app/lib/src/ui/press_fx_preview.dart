@@ -54,8 +54,9 @@ class _PressFx {
     this.overlay,
     this.neighbors,
     this.duration,
-    this.color,
-  );
+    this.color, {
+    this.sinkDepth = 1,
+  });
 
   static _PressFx? parse(
     Map<String, dynamic> style,
@@ -79,6 +80,14 @@ class _PressFx {
             ].every((name) => color[name] is int)
         ? rgba(color)
         : null;
+    final shadowBlur = (style['shadowBlur'] as num?)?.toDouble() ?? 0.0;
+    final shadowOffsetY = math.max(
+      0.0,
+      (style['shadowOffsetY'] as num?)?.toDouble() ?? 0.0,
+    );
+    final sinkDepth = shadowBlur == 0 && shadowOffsetY > 0
+        ? math.max(1.0, shadowOffsetY)
+        : 1.0;
     return _PressFx(
       read(_PressBody.values, 'pressEffect', _PressBody.sink),
       read(_PressOverlay.values, 'pressOverlay', _PressOverlay.none),
@@ -87,6 +96,7 @@ class _PressFx {
           ? duration.toDouble().clamp(0, 200)
           : 80,
       parsedColor ?? fallbackColor,
+      sinkDepth: sinkDepth,
     );
   }
 
@@ -95,6 +105,7 @@ class _PressFx {
   final _PressNeighbors neighbors;
   final double duration;
   final Color? color;
+  final double sinkDepth;
 
   double lifetime(double multiplier) => (duration * multiplier).clamp(120, 600);
 }
@@ -225,6 +236,7 @@ class _PressFrame {
   final double now;
 
   _PressBody get body => stroke.body;
+  double get sinkAmount => body == _PressBody.sink ? stroke.amount(now) : 0.0;
   bool get swapFill => switch (body) {
     _PressBody.none ||
     _PressBody.sink ||
@@ -324,7 +336,7 @@ class _PressFrame {
     final amount = stroke.amount(now);
     double cap(double scale, double size) => math.min(scale, 1 + 12 / size);
     final (x, y, dy) = switch (body) {
-      _PressBody.sink => (1.0, 1.0, amount),
+      _PressBody.sink => (1.0, 1.0, stroke.fx.sinkDepth * amount),
       _PressBody.scale => (1 - .08 * amount, 1 - .08 * amount, 0.0),
       _PressBody.bounce => (1 - .10 * amount, 1 - .10 * amount, 0.0),
       _PressBody.jelly => (

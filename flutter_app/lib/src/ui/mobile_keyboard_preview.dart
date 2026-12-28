@@ -456,6 +456,7 @@ class MobileKeyboardPreview extends StatelessWidget {
   ({List<BoxShadow> layers, bool legacy}) _keyShadows(
     Map<String, dynamic> style, {
     bool pressed = false,
+    double sinkAmount = 0.0,
     BoxShadow? extra,
   }) {
     final color = _color(
@@ -468,7 +469,13 @@ class MobileKeyboardPreview extends StatelessWidget {
     final dx = number('shadowOffsetX');
     final offset = math.max(0.0, _metric(style, 'shadowOffsetY'));
     final blur = number('shadowBlur');
-    final hasShadow = (dx != 0 || offset != 0 || blur != 0) && color.a != 0;
+    final hardSink = sinkAmount > 0 && blur == 0 && offset > 0;
+    final effectiveDx = hardSink ? dx * (1 - sinkAmount) : dx;
+    final effectiveOffset = hardSink ? offset * (1 - sinkAmount) : offset;
+    final hasShadow =
+        (!hardSink || sinkAmount < 0.999) &&
+        (effectiveDx != 0 || effectiveOffset != 0 || blur != 0) &&
+        color.a != 0;
     final highlightValue = style['highlightColor'] as Map<String, dynamic>?;
     final highlightColor = highlightValue == null
         ? null
@@ -494,13 +501,17 @@ class MobileKeyboardPreview extends StatelessWidget {
       layers: [
         ?highlight,
         if (hasShadow)
-          BoxShadow(color: color, offset: Offset(dx, offset), blurRadius: blur),
+          BoxShadow(
+            color: color,
+            offset: Offset(effectiveDx, effectiveOffset),
+            blurRadius: blur,
+          ),
         ?extra,
       ],
       legacy:
           extra == null &&
           highlight == null &&
-          (!hasShadow || blur == 0 && dx == 0),
+          (!hasShadow || blur == 0 && effectiveDx == 0),
     );
   }
 
@@ -1248,19 +1259,25 @@ class MobileKeyboardPreview extends StatelessWidget {
           focusRow: layerRow,
           focusCol: layerCol,
         );
+        final insetExtra = math.max(
+          0.0,
+          math.min(_metric(style, 'cornerRadius'), width / 2) - 8.0,
+        );
+        final hintX = 5.0 + insetExtra * 0.45;
+        final hintY = 3.0 + insetExtra * 0.18;
         return Positioned(
           left: switch (align) {
             'right' => null,
             'center' => 0,
-            _ => 4,
+            _ => hintX,
           },
           right: switch (align) {
             'left' => null,
             'center' => 0,
-            _ => 4,
+            _ => hintX,
           },
-          top: top ? 2 : null,
-          bottom: top ? null : 2,
+          top: top ? hintY : null,
+          bottom: top ? null : hintY,
           child: align == 'center' ? Center(child: child) : child,
         );
       }
@@ -1564,6 +1581,7 @@ class MobileKeyboardPreview extends StatelessWidget {
                 shadows: _keyShadows(
                   style,
                   pressed: pressed || (frame?.swapFill ?? touchPressed),
+                  sinkAmount: frame?.sinkAmount ?? 0.0,
                   extra: frame?.shadow,
                 ),
                 ripple: frame?.ripple(_color(style, 'pressedBackground')),
