@@ -74,6 +74,8 @@ fn update_settings(
     update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), CoreError>,
     activate: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
+    let _settings_lock = keytao_core::english_mode::lock_ime_settings(root, "input engine settings")
+        .map_err(CoreError::Other)?;
     let (path, previous) = engine_settings(root)?;
     let settings = previous
         .as_deref()
@@ -83,6 +85,7 @@ fn update_settings(
     let mut updated = settings.clone();
     update(&mut updated)?;
     if updated == settings {
+        drop(_settings_lock);
         return activate();
     }
     crate::scheme_files::write_file_atomic(&path, &serde_json::to_vec_pretty(&updated)?)?;

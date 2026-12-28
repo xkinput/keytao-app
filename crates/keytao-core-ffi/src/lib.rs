@@ -3322,6 +3322,7 @@ light:
             AiShortcutPlatform::MacOs,
             AiShortcutAction::Assistant,
             &AiShortcut::parse("F8").unwrap(),
+            true,
         )
         .unwrap();
         write_ai_shortcut(
@@ -3329,12 +3330,14 @@ light:
             AiShortcutPlatform::MacOs,
             AiShortcutAction::LivePolish,
             &AiShortcut::Disabled,
+            true,
         )
         .unwrap();
         write_voice_hotkey(
             &dir,
             AiShortcutPlatform::MacOs,
             &AiShortcut::parse("F9").unwrap(),
+            true,
         )
         .unwrap();
         write_switcher_hotkey(&dir, &SwitcherHotkey::parse("Control+Alt+t").unwrap()).unwrap();
@@ -3351,7 +3354,7 @@ light:
         assert_eq!(updated["voice"]["key"], 0xffc6);
         assert_eq!(updated["voice"]["modifiers"], 0);
 
-        write_voice_hotkey(&dir, AiShortcutPlatform::MacOs, &AiShortcut::Disabled).unwrap();
+        write_voice_hotkey(&dir, AiShortcutPlatform::MacOs, &AiShortcut::Disabled, true).unwrap();
         let disabled_voice = read_json();
         assert!(disabled_voice["voice"].is_null());
 

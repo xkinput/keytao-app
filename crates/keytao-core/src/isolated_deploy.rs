@@ -1387,7 +1387,11 @@ fn excluded_input(name: &str, shared: bool, top_level: bool) -> bool {
     (!shared_source && reserved_package_input_component(name, top_level))
         || matches!(
             lower.as_str(),
-            "user.yaml" | "installation.yaml" | "app-state.json" | "auth-tokens.json"
+            "user.yaml"
+                | "installation.yaml"
+                | "app-state.json"
+                | "auth-tokens.json"
+                | crate::english_mode::SETTINGS_LOCK_FILE
         )
         || name == PREVIOUS_BUILD
 }

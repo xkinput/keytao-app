@@ -35,26 +35,14 @@ fn update_ime_settings(
     key: &str,
     value: Option<serde_json::Value>,
 ) -> Result<(), String> {
-    let path = crate::packages::safe_path(root, SETTINGS_FILE)?;
-    let mut config: serde_json::Value = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => return Err(error.to_string()),
-    };
-    let object = config
-        .as_object_mut()
-        .ok_or("IME settings must be an object")?;
-    if let Some(value) = value {
-        object.insert(key.into(), value);
-    } else {
-        object.remove(key);
-    }
-    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    write_file_atomic(
-        &path,
-        &serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    let _ = crate::packages::safe_path(root, SETTINGS_FILE)?;
+    keytao_core::english_mode::update_ime_settings_json(root, "IME settings", |object| {
+        if let Some(value) = value {
+            object.insert(key.into(), value);
+        } else {
+            object.remove(key);
+        }
+    })
 }
 
 const CLOUD_PREDICTION_SETTING: &str = "cloudPrediction";
@@ -1058,6 +1046,30 @@ pub fn get_desktop_switcher_hotkey(
     result.map_err(CoreError::Other)
 }
 
+fn desktop_voice_supported_for_platform(
+    platform: keytao_core::ai_shortcuts::AiShortcutPlatform,
+) -> bool {
+    match platform {
+        keytao_core::ai_shortcuts::AiShortcutPlatform::Windows => {
+            #[cfg(target_os = "windows")]
+            {
+                crate::ime_status::windows::supports_voice_helper()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                true
+            }
+        }
+        keytao_core::ai_shortcuts::AiShortcutPlatform::Linux
+        | keytao_core::ai_shortcuts::AiShortcutPlatform::MacOs => true,
+        keytao_core::ai_shortcuts::AiShortcutPlatform::Unsupported => false,
+    }
+}
+
+fn current_desktop_voice_supported() -> bool {
+    desktop_voice_supported_for_platform(keytao_core::ai_shortcuts::AiShortcutPlatform::current())
+}
+
 pub async fn set_desktop_switcher_hotkey(
     host: impl ImeHost,
     key: String,
@@ -1065,20 +1077,18 @@ pub async fn set_desktop_switcher_hotkey(
     let result: Result<_, String> = async {
         tokio::task::spawn_blocking(move || {
             use keytao_core::switcher_model::{
-                SwitcherHotkey, read_schema_switcher_hotkeys, write_switcher_hotkey,
+                SwitcherHotkey, read_schema_switcher_hotkeys, write_switcher_hotkey_checked,
             };
             #[cfg(target_os = "windows")]
             use keytao_core::english_mode::{EnglishMode, read_english_mode};
             let root = host.user_root()?;
             let parsed = SwitcherHotkey::parse(&key)?;
-            if let SwitcherHotkey::Shortcut { shortcut, .. } = &parsed {
-                keytao_core::ai_shortcuts::check_shortcut_conflict_with_ai(
-                    &root,
-                    keytao_core::ai_shortcuts::AiShortcutPlatform::current(),
-                    *shortcut,
-                )?;
-            }
-            let saved = write_switcher_hotkey(&root, &parsed)?;
+            let saved = write_switcher_hotkey_checked(
+                &root,
+                &parsed,
+                keytao_core::ai_shortcuts::AiShortcutPlatform::current(),
+                current_desktop_voice_supported(),
+            )?;
             #[cfg(target_os = "windows")]
             host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
             host.write_reload_stamp(&root)?;
@@ -1106,9 +1116,10 @@ impl DesktopAiShortcuts {
     fn from_effective(
         shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
         blocked: &[keytao_core::SchemaShortcut],
+        voice_supported: bool,
     ) -> Self {
         use keytao_core::ai_shortcuts::AiShortcutAction;
-        let bindings = shortcuts.effective_bindings(blocked);
+        let bindings = shortcuts.effective_bindings_with_voice(blocked, voice_supported);
         let value_for = |action| {
             bindings
                 .iter()
@@ -1129,7 +1140,11 @@ pub fn get_desktop_ai_shortcuts(host: impl ImeHost) -> Result<DesktopAiShortcuts
         let root = host.user_root()?;
         let shortcuts = keytao_core::ai_shortcuts::read_ai_shortcuts(&root);
         let blocked = keytao_core::ai_shortcuts::blocked_shortcuts_for_root(&root);
-        Ok(DesktopAiShortcuts::from_effective(&shortcuts, &blocked))
+        Ok(DesktopAiShortcuts::from_effective(
+            &shortcuts,
+            &blocked,
+            current_desktop_voice_supported(),
+        ))
     })();
     result.map_err(CoreError::Other)
 }
@@ -1150,12 +1165,23 @@ pub async fn set_desktop_ai_shortcut(
             let root = host.user_root()?;
             let action = AiShortcutAction::from_id(&action)?;
             let parsed = AiShortcut::parse(&key)?;
-            let saved = write_ai_shortcut(&root, AiShortcutPlatform::current(), action, &parsed)?;
+            let voice_supported = current_desktop_voice_supported();
+            let saved = write_ai_shortcut(
+                &root,
+                AiShortcutPlatform::current(),
+                action,
+                &parsed,
+                voice_supported,
+            )?;
             #[cfg(target_os = "windows")]
             host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
             host.write_reload_stamp(&root)?;
             let blocked = blocked_shortcuts_for_root(&root);
-            Ok(DesktopAiShortcuts::from_effective(&saved, &blocked))
+            Ok(DesktopAiShortcuts::from_effective(
+                &saved,
+                &blocked,
+                voice_supported,
+            ))
         })
         .await
         .map_err(|e| format!("保存 AI 快捷键失败：{e}"))?
@@ -1192,7 +1218,7 @@ fn read_desktop_voice_settings_for_platform(
     shortcuts.voice = read_voice_hotkey(root);
     let blocked = blocked_shortcuts_for_root(root);
     let hotkey = shortcuts
-        .effective_voice_binding(&blocked)
+        .effective_voice_binding_with_voice(&blocked, desktop_voice_supported_for_platform(platform))
         .map(|(spec, _)| spec)
         .unwrap_or_else(|| "disabled".into());
     let engine = read_voice_engine_for_platform(root, platform)
@@ -1226,15 +1252,17 @@ pub async fn set_desktop_voice_hotkey_for_platform(
 ) -> Result<DesktopVoiceSettings, CoreError> {
     let result: Result<_, String> = async {
         tokio::task::spawn_blocking(move || {
-            use keytao_core::ai_shortcuts::{
-                AiShortcut, check_voice_conflict_for_root, write_voice_hotkey,
-            };
+            use keytao_core::ai_shortcuts::{AiShortcut, write_voice_hotkey};
             #[cfg(target_os = "windows")]
             use keytao_core::english_mode::{EnglishMode, read_english_mode};
             let root = host.user_root()?;
-            let parsed = AiShortcut::parse(&key)?;
-            check_voice_conflict_for_root(&root, platform, &parsed)?;
-            write_voice_hotkey(&root, platform, &parsed)?;
+            let parsed = AiShortcut::parse_voice(&key)?;
+            write_voice_hotkey(
+                &root,
+                platform,
+                &parsed,
+                desktop_voice_supported_for_platform(platform),
+            )?;
             #[cfg(target_os = "windows")]
             host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
             host.write_reload_stamp(&root)?;
@@ -4160,6 +4188,18 @@ mod tests {
             .await
             .is_err()
         );
+
+        // Voice hotkey parse errors mention 语音 instead of AI.
+        let parse_err = set_desktop_voice_hotkey_for_platform(
+            host.clone(),
+            AiShortcutPlatform::MacOs,
+            "a".into(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(parse_err.contains("语音"), "{parse_err}");
+        assert!(!parse_err.contains("AI"), "{parse_err}");
 
         // Voice hotkey conflicts with active AI default and switcher are rejected.
         let stamps_before = stamps.load(Ordering::SeqCst);
