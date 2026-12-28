@@ -9,18 +9,20 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart' show Slider;
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/ai/showcase_scenes.dart';
 import 'package:keytao/src/ui/features/ai/showcase_specs.dart';
 import 'package:keytao/src/ui/features/input/scheme_filters.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
+import 'package:keytao/src/ui/features/library/learning_page.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/editor/theme_editor_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/system_font_picker.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
@@ -47,8 +49,77 @@ final _userRoot = (Directory('/tmp/keytao-readme-shots')..createSync()).path;
 final _logoPath = File('assets/logo.png').absolute.path;
 const _boundaryKey = ValueKey('readme-capture');
 
+const _sampleTryOutText = '今天下午三点开会，记得带上材料。';
+const _samplePhoneTryOutText = '明天上午十点开会';
 const _sampleAiInput = '明天开会改到下午三点，麻烦提前把材料发我看下';
 const _sampleAiPolish = '明天的会改到下午三点了，麻烦提前把材料发给我看一下。';
+
+const _learningSentence = [
+  ('夜色', 'yese'),
+  ('落下', 'llxs'),
+  ('来', 'lh'),
+  ('时', 'ek'),
+  ('，', ''),
+  ('桌前', 'flqm'),
+  ('只', 'fko'),
+  ('剩下', 'erxs'),
+  ('屏幕', 'pgmj'),
+  ('的', 'd'),
+  ('光', 'gx'),
+  ('和', 'h'),
+  ('键盘', 'jmpf'),
+  ('轻微', 'qgww'),
+  ('的', 'd'),
+  ('回声', 'hberi'),
+  ('。', ''),
+];
+
+const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
+  'y': [
+    {'label': '1', 'text': '一', 'comment': ''},
+    {'label': '2', 'text': '也', 'comment': ''},
+    {'label': '3', 'text': '夜色', 'comment': '~ese'},
+  ],
+  'ye': [
+    {'label': '1', 'text': '也', 'comment': ''},
+    {'label': '2', 'text': '夜', 'comment': ''},
+    {'label': '3', 'text': '夜色', 'comment': '~se'},
+  ],
+  'yes': [
+    {'label': '1', 'text': '夜色', 'comment': '~e'},
+    {'label': '2', 'text': '也是', 'comment': ''},
+  ],
+  'l': [
+    {'label': '1', 'text': '了', 'comment': ''},
+    {'label': '2', 'text': '来', 'comment': '~h'},
+    {'label': '3', 'text': '落下', 'comment': '~lxs'},
+  ],
+  'll': [
+    {'label': '1', 'text': '浏览', 'comment': ''},
+    {'label': '2', 'text': '落下', 'comment': '~xs'},
+  ],
+  'llx': [
+    {'label': '1', 'text': '落下', 'comment': '~s'},
+    {'label': '2', 'text': '路线', 'comment': ''},
+  ],
+  'e': [
+    {'label': '1', 'text': '而', 'comment': ''},
+    {'label': '2', 'text': '时', 'comment': '~k'},
+  ],
+  'f': [
+    {'label': '1', 'text': '发', 'comment': ''},
+    {'label': '2', 'text': '桌前', 'comment': '~lqm'},
+    {'label': '3', 'text': '只', 'comment': '~ko'},
+  ],
+  'fl': [
+    {'label': '1', 'text': '分类', 'comment': ''},
+    {'label': '2', 'text': '桌前', 'comment': '~qm'},
+    {'label': '3', 'text': '风力', 'comment': ''},
+  ],
+  'flq': [
+    {'label': '1', 'text': '桌前', 'comment': '~m'},
+  ],
+};
 
 const _sampleAdoption = <String, dynamic>{
   'today': {
@@ -98,21 +169,104 @@ const _sampleAdoption = <String, dynamic>{
   },
 };
 
-SkinCore _createSkinCore() {
-  final core = SkinCore()..current = 'keytao.standard';
-  final standard = core.find('keytao.standard');
-  for (final look in const ['light', 'dark']) {
-    final key = standard.looks[look]['mobile']['keyboard']['key'] as Map;
-    key['fontScale'] = 1.0;
-    key['pressEffectColor'] = standard.looks[look]['ui']['accentColor'];
-    standard.looks[look]['mobile']['keyboard']['backgroundTextureColor'] = {
-      'red': look == 'dark' ? 238 : 22,
-      'green': look == 'dark' ? 242 : 29,
-      'blue': look == 'dark' ? 252 : 46,
-      'alpha': 36,
-    };
+class _ReadmeCore extends SkinCore {
+  _ReadmeCore({String initialTheme = 'keytao.standard'}) {
+    current = initialTheme;
+    final standard = this.find('keytao.standard');
+    for (final look in const ['light', 'dark']) {
+      final key = standard.looks[look]['mobile']['keyboard']['key'] as Map;
+      key['fontScale'] = 1.0;
+      key['pressEffectColor'] = standard.looks[look]['ui']['accentColor'];
+      standard.looks[look]['mobile']['keyboard']['backgroundTextureColor'] = {
+        'red': look == 'dark' ? 238 : 22,
+        'green': look == 'dark' ? 242 : 29,
+        'blue': look == 'dark' ? 252 : 46,
+        'alpha': 36,
+      };
+    }
   }
-  return core;
+
+  String _learningPreedit = '';
+
+  @override
+  Map<String, dynamic> resolve(Map<String, dynamic> source, bool dark) {
+    final look = super.resolve(source, dark);
+    (look['font'] as Map)['effectiveFamily'] ??= '.AppleSystemUIFont';
+    return look;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    final named = invocation.namedArguments;
+    switch (invocation.memberName) {
+      case #crateApiCoreLearningRuntimeInfo:
+        return Future.value(
+          jsonEncode({
+            'activeSchemaId': 'keytao',
+            'activeSchemaName': '键道6',
+            'schemas': const [
+              {'id': 'keytao', 'name': '键道6'},
+              {'id': 'xmjd', 'name': '星猫键道·顶功'},
+              {'id': 'txjx', 'name': '天行键'},
+              {'id': 'rime_ice', 'name': '雾凇拼音'},
+            ],
+          }),
+        );
+      case #crateApiCorePlanLearningSentence:
+        return Future.value(
+          jsonEncode({
+            'schemaId': 'keytao',
+            'schemaName': '键道6',
+            'segments': [
+              for (final (text, code) in _learningSentence)
+                {
+                  'text': text,
+                  'learnable': code.isNotEmpty,
+                  'primaryCode': code,
+                  'codes': [if (code.isNotEmpty) code],
+                  'isPhrase': text.length > 1,
+                  'missing': false,
+                },
+            ],
+          }),
+        );
+      case #crateApiCoreLearningResetSession:
+        _learningPreedit = '';
+        return Future.value(
+          jsonEncode({
+            'available': true,
+            'preedit': '',
+            'candidates': const <Object>[],
+          }),
+        );
+      case #crateApiCoreLearningCloseSession:
+        _learningPreedit = '';
+        return Future<void>.value();
+      case #crateApiCoreLearningProcessKey:
+        final keycode = named[#keycode] as int? ?? 0;
+        if (keycode == 0xff08) {
+          if (_learningPreedit.isNotEmpty) {
+            _learningPreedit = _learningPreedit.substring(
+              0,
+              _learningPreedit.length - 1,
+            );
+          }
+        } else if (keycode >= 32 && keycode < 127) {
+          _learningPreedit += String.fromCharCode(keycode);
+        }
+        final candidates =
+            _learningCandidatesByPrefix[_learningPreedit] ??
+            const <Map<String, String>>[];
+        return Future.value(
+          jsonEncode({
+            'available': true,
+            'preedit': _learningPreedit,
+            'candidates': candidates,
+          }),
+        );
+    }
+    return super.noSuchMethod(invocation);
+  }
 }
 
 class _ReadmeController extends SkinController with KeyboardCalls {
@@ -261,7 +415,6 @@ class _ReadmeController extends SkinController with KeyboardCalls {
           weights: const ['regular', 'medium', 'semibold', 'bold'],
         ),
     ];
-    // Populate keyboard documents for the layout editor.
     for (final keyboard in keyboards) {
       final layout =
           jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
@@ -492,11 +645,12 @@ Future<void> _captureAppStill(
   required Size logicalSize,
   required double pixelRatio,
   required AppPage page,
+  String initialTheme = 'keytao.standard',
   bool withAi = false,
   void Function(_ReadmeController c)? prepare,
   Future<void> Function(_ReadmeController c)? afterOpen,
 }) async {
-  final core = _createSkinCore();
+  final core = _ReadmeCore(initialTheme: initialTheme);
   RustLib.initMock(api: core);
   final controller = _ReadmeController(platform, core, withAi: withAi);
   prepare?.call(controller);
@@ -536,7 +690,9 @@ void main() {
 
   group('readme stills', () {
     for (final brightness in Brightness.values) {
-      testWidgets('desktop & library (${brightness.name})', (tester) async {
+      testWidgets('desktop, library & learning (${brightness.name})', (
+        tester,
+      ) async {
         debugDisableShadows = false;
         addTearDown(() => debugDisableShadows = true);
         addTearDown(tester.view.reset);
@@ -558,13 +714,13 @@ void main() {
           afterOpen: (_) async {
             final input = find.byKey(const ValueKey('workbench-trial-input'));
             if (input.evaluate().isNotEmpty) {
-              await tester.enterText(input, '一套输入法，五个系统保持一致体验');
+              await tester.enterText(input, _sampleTryOutText);
               await _settle(tester, 4);
             }
           },
         );
 
-        // 2. library (1280x800, 2x) — clean scroll to 方案库
+        // 2. library (1280x800, 2x)
         await _captureAppStill(
           tester,
           name: 'library',
@@ -594,6 +750,30 @@ void main() {
             }
           },
         );
+
+        // 3. learning (1280x800, 2x) — in the middle of a sentence, next key marked
+        await _captureAppStill(
+          tester,
+          name: 'learning',
+          brightness: brightness,
+          platform: BridgePlatform.macOs,
+          logicalSize: const Size(1280, 800),
+          pixelRatio: 2,
+          page: AppPage.library,
+          afterOpen: (c) async {
+            final ctx = tester.element(find.byType(PageScaffold).last);
+            unawaited(showLearningPage(ctx, controller: c));
+            await _settle(tester, 8);
+            // Type first four words ("夜色" yese, "落下" llxs, "来" lh, "时" ek)
+            // plus "fl" of "桌前" (flqm) so the page sits mid-sentence with live
+            // Rime candidates and next keys Q -> M -> F -> K -> O highlighted.
+            for (final ch in 'yesellxslhekfl'.split('')) {
+              await tester.tap(find.byKey(ValueKey('learning-key-$ch')));
+              await tester.pump(const Duration(milliseconds: 50));
+            }
+            await _settle(tester, 6);
+          },
+        );
       }, skip: !shotsEnabled || !_shouldRun('stills'));
 
       testWidgets('phone, keyboard & candidate (${brightness.name})', (
@@ -608,7 +788,7 @@ void main() {
         );
         _installChannelMocks(tester);
 
-        // 3. phone (390x844, 3x)
+        // 4. phone (390x844, 3x)
         await _captureAppStill(
           tester,
           name: 'phone',
@@ -620,15 +800,15 @@ void main() {
           afterOpen: (_) async {
             final input = find.byKey(const ValueKey('workbench-trial-input'));
             if (input.evaluate().isNotEmpty) {
-              await tester.enterText(input, '测试输入');
+              await tester.enterText(input, _samplePhoneTryOutText);
               await _settle(tester, 4);
             }
           },
         );
 
-        // 4. keyboard alone (390 wide, 3x)
+        // 5. keyboard alone (390 wide, 3x)
         {
-          final core = _createSkinCore();
+          final core = _ReadmeCore();
           RustLib.initMock(api: core);
           final c = _ReadmeController(BridgePlatform.ios, core);
           try {
@@ -695,9 +875,10 @@ void main() {
           }
         }
 
-        // 5. candidate alone (content size, 3x)
+        // 6. candidate alone (content size, 3x) with generous shadow padding and
+        // distinct candidates so the Hero does not repeat the in-page preview.
         {
-          final core = _createSkinCore();
+          final core = _ReadmeCore();
           RustLib.initMock(api: core);
           final c = _ReadmeController(BridgePlatform.macOs, core);
           try {
@@ -715,7 +896,6 @@ void main() {
               core.find('keytao.standard').source,
               brightness == Brightness.dark,
             );
-            (theme['font'] as Map)['effectiveFamily'] ??= '.AppleSystemUIFont';
             await tester.pumpWidget(
               KeyTaoTheme(
                 platform: BridgePlatform.macOs,
@@ -728,7 +908,7 @@ void main() {
                     child: RepaintBoundary(
                       key: _boundaryKey,
                       child: Padding(
-                        padding: const EdgeInsets.all(20),
+                        padding: const EdgeInsets.fromLTRB(36, 26, 36, 48),
                         child: UnconstrainedBox(
                           child: CandidatePanelPreview(
                             userRoot: _userRoot,
@@ -737,9 +917,16 @@ void main() {
                             orientation: PanelOrientationDto.horizontal,
                             maxPanelWidth: 680,
                             showPreedit: true,
-                            preedit: 'v',
+                            preedit: 'jd',
                             candidateCount: 6,
-                            candidates: c.candidatePreviewCandidates,
+                            candidates: const [
+                              (text: '键道', comment: ''),
+                              (text: '简单', comment: ''),
+                              (text: '节点', comment: ''),
+                              (text: '角度', comment: '~a'),
+                              (text: '阶段', comment: '~d'),
+                              (text: '街道', comment: '~g'),
+                            ],
                           ),
                         ),
                       ),
@@ -770,7 +957,8 @@ void main() {
         );
         _installChannelMocks(tester);
 
-        // 6. skin (1280x800, 2x) — show built-in colorful theme library
+        // 7. skin (1280x800, 2x) — 图片 tab with 深海潮汐 active so both
+        // previews and the card grid showcase colour & illustrated backgrounds.
         await _captureAppStill(
           tester,
           name: 'skin',
@@ -779,17 +967,19 @@ void main() {
           logicalSize: const Size(1280, 800),
           pixelRatio: 2,
           page: AppPage.skin,
+          initialTheme: 'keytao.art-tide',
           prepare: (c) => openSkin(c, SkinTab.theme),
           afterOpen: (_) async {
-            final builtInTab = find.textContaining(RegExp(r'^内置 \d'));
-            if (builtInTab.evaluate().isNotEmpty) {
-              await tester.tap(builtInTab.last, warnIfMissed: false);
+            final imageTab = find.textContaining(RegExp(r'^图片 \d'));
+            if (imageTab.evaluate().isNotEmpty) {
+              await tester.tap(imageTab.last, warnIfMissed: false);
               await _settle(tester, 8);
             }
           },
         );
 
-        // 7. editor-desktop (1280x800, 2x)
+        // 8. editor-desktop (1280x800, 2x) — colourful theme (樱梅) with a full
+        // category (动效与特效) open.
         await _captureAppStill(
           tester,
           name: 'editor-desktop',
@@ -798,12 +988,11 @@ void main() {
           logicalSize: const Size(1280, 800),
           pixelRatio: 2,
           page: AppPage.skin,
+          initialTheme: 'keytao.sakura-plum',
           prepare: (c) => openSkin(c, SkinTab.theme),
           afterOpen: (_) async {
             await tester.tap(find.bySemanticsLabel('编辑主题').last);
             await _settle(tester, 8);
-            // Switch editor preview to mobile keyboard on PC to demonstrate
-            // cross-platform editing preview.
             final mobileBtn = find.text('移动端');
             if (mobileBtn.evaluate().isNotEmpty) {
               await tester.tap(mobileBtn.last, warnIfMissed: false);
@@ -816,15 +1005,15 @@ void main() {
                 await _settle(tester, 8);
               }
             }
-            final bgCategory = find.text('全局与按键');
-            if (bgCategory.evaluate().isNotEmpty) {
-              await tester.tap(bgCategory.last, warnIfMissed: false);
+            final motionCategory = find.text('动效与特效');
+            if (motionCategory.evaluate().isNotEmpty) {
+              await tester.tap(motionCategory.last, warnIfMissed: false);
               await _settle(tester, 6);
             }
           },
         );
 
-        // 8. editor-phone (390x844, 3x)
+        // 9. editor-phone (390x844, 3x)
         await _captureAppStill(
           tester,
           name: 'editor-phone',
@@ -850,7 +1039,7 @@ void main() {
           },
         );
 
-        // 9. layout-editor (1280x800, 2x) — one key selected
+        // 10. layout-editor (1280x800, 2x) — one key selected
         await _captureAppStill(
           tester,
           name: 'layout-editor',
@@ -874,7 +1063,7 @@ void main() {
           },
         );
 
-        // 10. ai (1280x800, 2x) — signed-in Pro, prediction ON, workbench result
+        // 11. ai (1280x800, 2x)
         await _captureAppStill(
           tester,
           name: 'ai',
@@ -975,6 +1164,7 @@ void main() {
   });
 
   group('readme animations', () {
+    // 1. press-effects: keyboard fills ~600 of 720 px across 4 real themes (light & dark)
     testWidgets('press-effects animation frames', (tester) async {
       debugDisableShadows = false;
       addTearDown(() => debugDisableShadows = true);
@@ -985,11 +1175,11 @@ void main() {
       );
       _installChannelMocks(tester);
 
-      final core = _createSkinCore();
+      final core = _ReadmeCore();
       RustLib.initMock(api: core);
       final c = _ReadmeController(BridgePlatform.ios, core);
       try {
-        const size = Size(720, 408);
+        const size = Size(720, 444);
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         tester.view
           ..devicePixelRatio = 1.0
@@ -1003,6 +1193,9 @@ void main() {
 
         const combos = [
           (
+            themeId: 'keytao.standard',
+            themeName: 'KeyTao 默认',
+            dark: false,
             body: 'bounce',
             bodyLabel: '回弹',
             overlay: 'ring',
@@ -1012,36 +1205,43 @@ void main() {
             accent: '#2563EB',
           ),
           (
+            themeId: 'keytao.sakura-plum',
+            themeName: '樱梅',
+            dark: false,
             body: 'jelly',
             bodyLabel: '果冻',
             overlay: 'confetti',
             overlayLabel: '彩纸',
             neighbors: 'domino',
             neighborsLabel: '多米诺',
-            accent: '#E11D48',
+            accent: '#DB2777',
           ),
           (
+            themeId: 'keytao.neon',
+            themeName: '霓虹',
+            dark: true,
             body: 'glow',
             bodyLabel: '光晕',
             overlay: 'stars',
             overlayLabel: '星星',
             neighbors: 'shrink',
             neighborsLabel: '收缩',
-            accent: '#7C3AED',
+            accent: '#22D3EE',
           ),
           (
+            themeId: 'keytao.qinghua',
+            themeName: '青花瓷',
+            dark: false,
             body: 'ripple',
             bodyLabel: '涟漪',
             overlay: 'wave',
             overlayLabel: '波纹',
             neighbors: 'shake',
             neighborsLabel: '晃动',
-            accent: '#0D9488',
+            accent: '#1D4ED8',
           ),
         ];
 
-        // Typing "shur" ("输入") across central keys so neighbors & bursts
-        // remain well inside the keyboard frame.
         const strokes = [
           (
             key: (1, 1), // s
@@ -1088,12 +1288,16 @@ void main() {
         final state = ValueNotifier<_PressDemoState>(
           _PressDemoState(
             comboIndex: 0,
+            themeName: combos[0].themeName,
+            dark: combos[0].dark,
             bodyLabel: combos[0].bodyLabel,
             overlayLabel: combos[0].overlayLabel,
             neighborsLabel: combos[0].neighborsLabel,
             accent: combos[0].accent,
             theme: _themeWithPressFx(
               core,
+              themeId: combos[0].themeId,
+              dark: combos[0].dark,
               body: combos[0].body,
               overlay: combos[0].overlay,
               neighbors: combos[0].neighbors,
@@ -1146,6 +1350,8 @@ void main() {
           final combo = combos[ci];
           final theme = _themeWithPressFx(
             core,
+            themeId: combo.themeId,
+            dark: combo.dark,
             body: combo.body,
             overlay: combo.overlay,
             neighbors: combo.neighbors,
@@ -1156,6 +1362,8 @@ void main() {
             nonce++;
             state.value = _PressDemoState(
               comboIndex: ci,
+              themeName: combo.themeName,
+              dark: combo.dark,
               bodyLabel: combo.bodyLabel,
               overlayLabel: combo.overlayLabel,
               neighborsLabel: combo.neighborsLabel,
@@ -1165,9 +1373,7 @@ void main() {
               demoNonce: nonce,
               focusedKey: stroke.key,
             );
-            // Trigger didUpdateWidget + post-frame demoPress.
             await tester.pump();
-            // 9 frames x 40ms = 360ms per key; last key of combo settles 14 frames (560ms).
             final ticks = si == strokes.length - 1 ? 14 : 9;
             for (var t = 0; t < ticks; t++) {
               await tester.pump(step);
@@ -1177,7 +1383,6 @@ void main() {
         }
 
         expect(tester.takeException(), isNull);
-        // Prove animations actually moved across frames.
         // ignore: avoid_print
         print(
           'press-effects: captured $frameIndex frames, ${hashes.length} distinct',
@@ -1190,6 +1395,8 @@ void main() {
       }
     }, skip: !shotsEnabled || !_shouldRun('press-effects'));
 
+    // 2. theme-editing: record the REAL ThemeEditorPage with a pointer dot driving
+    // real controls (强调色, 圆角, 按键圆角, 按键底色, switch to PC, 背景图).
     testWidgets('theme-editing animation frames', (tester) async {
       debugDisableShadows = false;
       addTearDown(() => debugDisableShadows = true);
@@ -1200,11 +1407,13 @@ void main() {
       );
       _installChannelMocks(tester);
 
-      final core = _createSkinCore();
+      final core = _ReadmeCore(initialTheme: 'keytao.standard');
       RustLib.initMock(api: core);
       final c = _ReadmeController(BridgePlatform.macOs, core);
+      final pointer = ValueNotifier<_PointerState>(const _PointerState());
+      addTearDown(pointer.dispose);
       try {
-        const size = Size(740, 476);
+        const size = Size(980, 660);
         debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
         tester.view
           ..devicePixelRatio = 1.0
@@ -1216,316 +1425,157 @@ void main() {
           );
         await _precacheCommonImages(tester);
 
-        final baseSource =
-            jsonDecode(jsonEncode(core.find('keytao.standard').source))
-                as Map<String, dynamic>;
-
-        Map<String, dynamic> buildResolved(_ThemeEditFrame f) {
-          final src = jsonDecode(jsonEncode(baseSource)) as Map<String, dynamic>;
-          final common = Map<String, dynamic>.from(
-            (src['common'] as Map?) ?? const {},
-          );
-          common['accentColor'] = f.accent;
-          common['cornerRadius'] = f.radius;
-          src['common'] = common;
-          final look = core.resolve(src, false);
-
-          // Corner radius on both PC panel/candidate and mobile keys.
-          (look['panel'] as Map)['cornerRadius'] = f.radius;
-          (look['candidate'] as Map)['cornerRadius'] = (f.radius * 0.65).clamp(
-            2.0,
-            16.0,
-          );
-          final kb = (look['mobile'] as Map)['keyboard'] as Map;
-          final key = kb['key'] as Map;
-          key['cornerRadius'] = (f.radius * 0.6).clamp(2.0, 18.0);
-
-          // Key shadow depth & blur.
-          key['shadowOffsetY'] = f.shadowOffsetY;
-          key['shadowBlur'] = f.shadowBlur;
-          key['shadowColor'] = {
-            'red': 15,
-            'green': 23,
-            'blue': 42,
-            'alpha': f.shadowAlpha,
-          };
-
-          // Font size on both PC candidates and mobile keys.
-          final font = look['font'] as Map;
-          font['effectiveFamily'] ??= '.AppleSystemUIFont';
-          final basePcSize = (font['size'] as num).toDouble();
-          final scale = f.fontSize / basePcSize;
-          font['size'] = f.fontSize;
-          font['labelSize'] = ((font['labelSize'] as num) * scale).toDouble();
-          font['commentSize'] = ((font['commentSize'] as num) * scale)
-              .toDouble();
-          font['preeditSize'] = ((font['preeditSize'] as num) * scale)
-              .toDouble();
-          key['fontScale'] = f.keyFontScale;
-          ((look['mobile'] as Map)['candidateBar'] as Map)['fontScale'] =
-              f.keyFontScale;
-
-          // Background picture on both desktop panel and mobile keyboard.
-          if (f.backgroundId != null) {
-            (look['panel'] as Map)['backgroundImage'] = f.backgroundId;
-            (look['panel'] as Map)['background'] = {
-              'red': 255,
-              'green': 255,
-              'blue': 255,
-              'alpha': 220,
-            };
-            kb['backgroundImage'] = f.backgroundId;
-            kb['backgroundOpacity'] = 0.88;
-            kb['background'] = {
-              'red': 240,
-              'green': 246,
-              'blue': 255,
-              'alpha': 235,
-            };
-            key['background'] = {
-              'red': 255,
-              'green': 255,
-              'blue': 255,
-              'alpha': 218,
-            };
-          }
-          return look;
-        }
-
-        // Build smooth keyframe timeline covering all 5 edits from MANIFEST.md.
-        final frames = <_ThemeEditFrame>[];
-
-        void hold(_ThemeEditFrame f, int count) {
-          for (var i = 0; i < count; i++) {
-            frames.add(f);
-          }
-        }
-
-        void tween(_ThemeEditFrame a, _ThemeEditFrame b, int count) {
-          for (var i = 1; i <= count; i++) {
-            final t = _smoothstep(i / count);
-            frames.add(
-              _ThemeEditFrame(
-                stepIndex: b.stepIndex,
-                label: b.label,
-                detail: b.detail,
-                accent: _lerpHex(a.accent, b.accent, t),
-                radius: _lerpDouble(a.radius, b.radius, t),
-                shadowOffsetY: _lerpDouble(a.shadowOffsetY, b.shadowOffsetY, t),
-                shadowBlur: _lerpDouble(a.shadowBlur, b.shadowBlur, t),
-                shadowAlpha: _lerpDouble(
-                  a.shadowAlpha.toDouble(),
-                  b.shadowAlpha.toDouble(),
-                  t,
-                ).round(),
-                fontSize: _lerpDouble(a.fontSize, b.fontSize, t),
-                keyFontScale: _lerpDouble(a.keyFontScale, b.keyFontScale, t),
-                backgroundId: t >= 0.5 ? b.backgroundId : a.backgroundId,
-                sliderValue: _lerpDouble(a.sliderValue, b.sliderValue, t),
-              ),
-            );
-          }
-        }
-
-        const start = _ThemeEditFrame(
-          stepIndex: 0,
-          label: '强调色',
-          detail: '#2563EB · 默认蓝',
-          accent: '#2563EB',
-          radius: 12,
-          shadowOffsetY: 1,
-          shadowBlur: 1,
-          shadowAlpha: 38,
-          fontSize: 17,
-          keyFontScale: 1.0,
-          backgroundId: null,
-          sliderValue: 0.25,
-        );
-        const accentTeal = _ThemeEditFrame(
-          stepIndex: 0,
-          label: '强调色',
-          detail: '#0F766E · 青瓷绿',
-          accent: '#0F766E',
-          radius: 12,
-          shadowOffsetY: 1,
-          shadowBlur: 1,
-          shadowAlpha: 38,
-          fontSize: 17,
-          keyFontScale: 1.0,
-          backgroundId: null,
-          sliderValue: 0.55,
-        );
-        const accentRose = _ThemeEditFrame(
-          stepIndex: 0,
-          label: '强调色',
-          detail: '#DB2777 · 樱莓红',
-          accent: '#DB2777',
-          radius: 12,
-          shadowOffsetY: 1,
-          shadowBlur: 1,
-          shadowAlpha: 38,
-          fontSize: 17,
-          keyFontScale: 1.0,
-          backgroundId: null,
-          sliderValue: 0.85,
-        );
-        const radiusBig = _ThemeEditFrame(
-          stepIndex: 1,
-          label: '圆角',
-          detail: '24 px',
-          accent: '#DB2777',
-          radius: 24,
-          shadowOffsetY: 1,
-          shadowBlur: 1,
-          shadowAlpha: 38,
-          fontSize: 17,
-          keyFontScale: 1.0,
-          backgroundId: null,
-          sliderValue: 0.9,
-        );
-        const radiusMid = _ThemeEditFrame(
-          stepIndex: 1,
-          label: '圆角',
-          detail: '14 px',
-          accent: '#DB2777',
-          radius: 14,
-          shadowOffsetY: 1,
-          shadowBlur: 1,
-          shadowAlpha: 38,
-          fontSize: 17,
-          keyFontScale: 1.0,
-          backgroundId: null,
-          sliderValue: 0.5,
-        );
-        const shadowDeep = _ThemeEditFrame(
-          stepIndex: 2,
-          label: '按键阴影',
-          detail: '偏移 4 px · 模糊 8 px',
-          accent: '#DB2777',
-          radius: 14,
-          shadowOffsetY: 4,
-          shadowBlur: 8,
-          shadowAlpha: 135,
-          fontSize: 17,
-          keyFontScale: 1.0,
-          backgroundId: null,
-          sliderValue: 0.92,
-        );
-        const fontLarge = _ThemeEditFrame(
-          stepIndex: 3,
-          label: '字号',
-          detail: '22 号 · 键帽 122%',
-          accent: '#DB2777',
-          radius: 14,
-          shadowOffsetY: 3.5,
-          shadowBlur: 6,
-          shadowAlpha: 110,
-          fontSize: 22,
-          keyFontScale: 1.22,
-          backgroundId: null,
-          sliderValue: 0.85,
-        );
-        const fontSettle = _ThemeEditFrame(
-          stepIndex: 3,
-          label: '字号',
-          detail: '18 号 · 键帽 106%',
-          accent: '#0F766E',
-          radius: 14,
-          shadowOffsetY: 3.0,
-          shadowBlur: 5,
-          shadowAlpha: 95,
-          fontSize: 18,
-          keyFontScale: 1.06,
-          backgroundId: null,
-          sliderValue: 0.48,
-        );
-        const bgDune = _ThemeEditFrame(
-          stepIndex: 4,
-          label: '背景图',
-          detail: '沙丘 · 双端同步生效',
-          accent: '#B45309',
-          radius: 14,
-          shadowOffsetY: 2.5,
-          shadowBlur: 5,
-          shadowAlpha: 85,
-          fontSize: 18,
-          keyFontScale: 1.06,
-          backgroundId: 'dune-light',
-          sliderValue: 0.7,
-        );
-        const bgInk = _ThemeEditFrame(
-          stepIndex: 4,
-          label: '背景图',
-          detail: '雾山 · 双端同步生效',
-          accent: '#2563EB',
-          radius: 14,
-          shadowOffsetY: 2.5,
-          shadowBlur: 5,
-          shadowAlpha: 85,
-          fontSize: 18,
-          keyFontScale: 1.06,
-          backgroundId: 'ink-mist',
-          sliderValue: 1.0,
-        );
-
-        hold(start, 8);
-        tween(start, accentTeal, 12);
-        hold(accentTeal, 7);
-        tween(accentTeal, accentRose, 12);
-        hold(accentRose, 6);
-        tween(accentRose, radiusBig, 14);
-        hold(radiusBig, 8);
-        tween(radiusBig, radiusMid, 10);
-        tween(radiusMid, shadowDeep, 14);
-        hold(shadowDeep, 10);
-        tween(shadowDeep, fontLarge, 14);
-        hold(fontLarge, 9);
-        tween(fontLarge, fontSettle, 10);
-        hold(bgDune, 16);
-        hold(bgInk, 18);
-
-        final current = ValueNotifier<_ThemeEditFrame>(frames.first);
-        addTearDown(current.dispose);
-
         await tester.pumpWidget(
-          KeyTaoTheme(
-            platform: BridgePlatform.macOs,
-            scheme: UiColorSchemeDto.light,
-            home: RepaintBoundary(
-              key: _boundaryKey,
-              child: ValueListenableBuilder<_ThemeEditFrame>(
-                valueListenable: current,
-                builder: (context, f, _) => _ThemeEditingStage(
-                  controller: c,
-                  frame: f,
-                  resolvedTheme: buildResolved(f),
+          RepaintBoundary(
+            key: _boundaryKey,
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: _PointerOverlay(
+                pointer: pointer,
+                child: Container(
+                  width: size.width,
+                  height: size.height,
+                  padding: const EdgeInsets.all(12),
+                  color: const Color(0xFF1B2333),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(20),
+                    child: ColoredBox(
+                      color: const Color(0xFFF3F6FB),
+                      child: KeyTaoTheme(
+                        platform: BridgePlatform.macOs,
+                        scheme: UiColorSchemeDto.light,
+                        home: ThemeEditorPage(controller: c),
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
         );
-        await _settle(tester, 4);
+        await _settle(tester, 8);
 
+        // Start on 移动端 -> 全局与按键 so all key controls are right in view.
+        await tester.tap(find.text('移动端').last, warnIfMissed: false);
+        await _settle(tester, 8);
+        await tester.tap(find.text('全局与按键').last, warnIfMissed: false);
+        await _settle(tester, 6);
+
+        const step = Duration(milliseconds: 40); // 25 fps
         final outDir = Directory('$_outRoot/demo/theme-editing');
         if (outDir.existsSync()) outDir.deleteSync(recursive: true);
         outDir.createSync(recursive: true);
 
         final hashes = <int>{};
-        for (var i = 0; i < frames.length; i++) {
-          current.value = frames[i];
-          await tester.pump(const Duration(milliseconds: 40));
-          final bytes = await _capturePngBytes(tester, pixelRatio: 1.0);
-          hashes.add(_fnv1a64(bytes));
-          final name = 'frame_${i.toString().padLeft(4, '0')}.png';
-          File('${outDir.path}/$name').writeAsBytesSync(bytes, flush: true);
+        var frameIndex = 0;
+
+        Future<void> capture({int count = 1}) async {
+          for (var i = 0; i < count; i++) {
+            await tester.pump(step);
+            final bytes = await _capturePngBytes(tester, pixelRatio: 1.0);
+            hashes.add(_fnv1a64(bytes));
+            final name = 'frame_${frameIndex.toString().padLeft(4, '0')}.png';
+            File('${outDir.path}/$name').writeAsBytesSync(bytes, flush: true);
+            frameIndex++;
+          }
         }
+
+        Future<void> glideTo(Offset target, {int frames = 8}) async {
+          final start = pointer.value.pos ?? target + const Offset(40, 30);
+          for (var i = 1; i <= frames; i++) {
+            final t = _smoothstep(i / frames);
+            pointer.value = _PointerState(
+              pos: Offset.lerp(start, target, t),
+              pressed: false,
+            );
+            await capture();
+          }
+        }
+
+        Future<void> clickFinder(Finder finder, {int hold = 2}) async {
+          final center = tester.getCenter(finder);
+          await glideTo(center, frames: 7);
+          pointer.value = _PointerState(pos: center, pressed: true);
+          await capture(count: 2);
+          await tester.tap(finder, warnIfMissed: false);
+          await tester.pump(step);
+          pointer.value = _PointerState(pos: center, pressed: false);
+          await capture(count: hold);
+        }
+
+        Future<void> pickRealColor(String label, String hex) async {
+          final tile = find.text(label).last;
+          await clickFinder(tile, hold: 4);
+          final input = find.descendant(
+            of: find.byKey(const ValueKey('theme-color-popup')),
+            matching: find.byType(EditableText),
+          );
+          await tester.enterText(input, hex);
+          await tester.pump(step);
+          await capture(count: 4);
+          await clickFinder(find.text('应用').last, hold: 6);
+        }
+
+        Future<void> dragSlider(String label, double endFraction) async {
+          final slider = find.descendant(
+            of: sliderOf(label),
+            matching: find.byType(Slider),
+          );
+          final box = tester.getRect(slider);
+          final trackLeft = box.left + 12;
+          final trackWidth = box.width - 24;
+          final startPos = Offset(trackLeft + trackWidth * 0.35, box.center.dy);
+          final endPos = Offset(
+            trackLeft + trackWidth * endFraction,
+            box.center.dy,
+          );
+          await glideTo(startPos, frames: 7);
+          pointer.value = _PointerState(pos: startPos, pressed: true);
+          final gesture = await tester.startGesture(startPos);
+          await capture(count: 2);
+          const steps = 10;
+          for (var i = 1; i <= steps; i++) {
+            final t = _smoothstep(i / steps);
+            final next = Offset.lerp(startPos, endPos, t)!;
+            await gesture.moveTo(next);
+            pointer.value = _PointerState(pos: next, pressed: true);
+            await capture();
+          }
+          await gesture.up();
+          pointer.value = _PointerState(pos: endPos, pressed: false);
+          await capture(count: 5);
+        }
+
+        // Initial resting frames
+        await capture(count: 6);
+
+        // Step 1: Change 强调色 -> bright rose #DB2777
+        await pickRealColor('强调色', '#DB2777');
+
+        // Step 2: Drag 圆角 & 按键圆角 far so both keyboard keys & PC panel round visibly
+        await dragSlider('圆角', 0.92);
+        await dragSlider('按键圆角', 0.90);
+
+        // Step 3: Change 按键底色 -> warm blush #FCE7F3FF
+        await pickRealColor('按键底色', '#FCE7F3FF');
+
+        // Step 4: Switch to PC — candidate panel immediately shares the rose accent & big radius
+        // and 背景与材质 is already the active PC category.
+        await clickFinder(find.text('PC').last, hold: 10);
+
+        // Step 5: Set a background picture (沙丘 then 雾山) in 背景与材质
+        await clickFinder(find.text('沙丘').last, hold: 12);
+        await clickFinder(find.text('雾山').last, hold: 14);
+
+        pointer.value = const _PointerState();
+        await capture(count: 6);
 
         expect(tester.takeException(), isNull);
         // ignore: avoid_print
         print(
-          'theme-editing: captured ${frames.length} frames, ${hashes.length} distinct',
+          'theme-editing: captured $frameIndex frames, ${hashes.length} distinct',
         );
-        expect(hashes.length, greaterThan(45));
+        expect(hashes.length, greaterThan(60));
         await _cleanupWidgetTree(tester);
       } finally {
         c.dispose();
@@ -1533,6 +1583,7 @@ void main() {
       }
     }, skip: !shotsEnabled || !_shouldRun('theme-editing'));
 
+    // 3. ai: clean 4 large words on left (联想, 纠错, 边输边译, 润色), real ShowcaseDemoScene on right
     testWidgets('ai animation frames', (tester) async {
       debugDisableShadows = false;
       addTearDown(() => debugDisableShadows = true);
@@ -1543,11 +1594,11 @@ void main() {
       );
       _installChannelMocks(tester);
 
-      final core = _createSkinCore();
+      final core = _ReadmeCore();
       RustLib.initMock(api: core);
       final c = _ReadmeController(BridgePlatform.ios, core, withAi: true);
       try {
-        const size = Size(720, 436);
+        const size = Size(720, 428);
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         tester.view
           ..devicePixelRatio = 1.0
@@ -1563,12 +1614,11 @@ void main() {
         ShowcaseFeatureSpec pick(ShowcaseDemoKind kind) =>
             allMobile.firstWhere((f) => f.demo == kind);
 
-        // Order from MANIFEST.md: 联想, 纠错, 翻译 (边输边译), 润色
         final sequence = [
-          (tag: '联想', spec: pick(ShowcaseDemoKind.mobilePredict)),
-          (tag: '纠错', spec: pick(ShowcaseDemoKind.mobileCorrection)),
-          (tag: '翻译', spec: pick(ShowcaseDemoKind.mobileLiveTranslate)),
-          (tag: '润色', spec: pick(ShowcaseDemoKind.mobileTransform)),
+          (label: '联想', spec: pick(ShowcaseDemoKind.mobilePredict)),
+          (label: '纠错', spec: pick(ShowcaseDemoKind.mobileCorrection)),
+          (label: '边输边译', spec: pick(ShowcaseDemoKind.mobileLiveTranslate)),
+          (label: '润色', spec: pick(ShowcaseDemoKind.mobileTransform)),
         ];
 
         final resolvedTheme = core.resolve(
@@ -1608,7 +1658,7 @@ void main() {
 
         final hashes = <int>{};
         var frameIndex = 0;
-        const stepFrames = [10, 12, 14, 14]; // 50 frames (2.0s) per feature
+        const stepFrames = [10, 12, 14, 14];
 
         for (var fi = 0; fi < sequence.length; fi++) {
           for (var si = 0; si < 4; si++) {
@@ -1623,9 +1673,7 @@ void main() {
               final bytes = await _capturePngBytes(tester, pixelRatio: 1.0);
               hashes.add(_fnv1a64(bytes));
               final name = 'frame_${frameIndex.toString().padLeft(4, '0')}.png';
-              File(
-                '${outDir.path}/$name',
-              ).writeAsBytesSync(bytes, flush: true);
+              File('${outDir.path}/$name').writeAsBytesSync(bytes, flush: true);
               frameIndex++;
             }
           }
@@ -1633,9 +1681,7 @@ void main() {
 
         expect(tester.takeException(), isNull);
         // ignore: avoid_print
-        print(
-          'ai: captured $frameIndex frames, ${hashes.length} distinct',
-        );
+        print('ai: captured $frameIndex frames, ${hashes.length} distinct');
         expect(hashes.length, greaterThan(80));
         await _cleanupWidgetTree(tester);
       } finally {
@@ -1643,23 +1689,135 @@ void main() {
         RustLib.dispose();
       }
     }, skip: !shotsEnabled || !_shouldRun('ai'));
+
+    // 4. learning: record the REAL LearningPage typing words, hitting one wrong
+    // key with its red hint ("按键偏了，请按 L"), recovering, and finishing words.
+    testWidgets('learning animation frames', (tester) async {
+      debugDisableShadows = false;
+      addTearDown(() => debugDisableShadows = true);
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      _installChannelMocks(tester);
+
+      final core = _ReadmeCore();
+      RustLib.initMock(api: core);
+      final c = _ReadmeController(BridgePlatform.macOs, core);
+      try {
+        const size = Size(980, 710);
+        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+        tester.view
+          ..devicePixelRatio = 1.0
+          ..physicalSize = size;
+        tester.platformDispatcher
+          ..platformBrightnessTestValue = Brightness.light
+          ..accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+            disableAnimations: false,
+          );
+        await _precacheCommonImages(tester);
+
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: _boundaryKey,
+            child: Container(
+              width: size.width,
+              height: size.height,
+              padding: const EdgeInsets.all(12),
+              color: const Color(0xFF1B2333),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: ColoredBox(
+                  color: const Color(0xFFF3F6FB),
+                  child: KeyTaoTheme(
+                    platform: BridgePlatform.macOs,
+                    scheme: UiColorSchemeDto.light,
+                    home: LearningPage(controller: c),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester, 8);
+
+        const step = Duration(milliseconds: 40); // 25 fps
+        final outDir = Directory('$_outRoot/demo/learning');
+        if (outDir.existsSync()) outDir.deleteSync(recursive: true);
+        outDir.createSync(recursive: true);
+
+        final hashes = <int>{};
+        var frameIndex = 0;
+
+        Future<void> capture({int count = 1}) async {
+          for (var i = 0; i < count; i++) {
+            await tester.pump(step);
+            final bytes = await _capturePngBytes(tester, pixelRatio: 1.0);
+            hashes.add(_fnv1a64(bytes));
+            final name = 'frame_${frameIndex.toString().padLeft(4, '0')}.png';
+            File('${outDir.path}/$name').writeAsBytesSync(bytes, flush: true);
+            frameIndex++;
+          }
+        }
+
+        Future<void> pressKey(String ch, {int afterFrames = 7}) async {
+          await tester.tap(find.byKey(ValueKey('learning-key-$ch')));
+          await capture(count: afterFrames);
+        }
+
+        // Hold initial state (word 1 "夜色" yese ready)
+        await capture(count: 10);
+
+        // Type "夜色" (y, e, s, e) -> completes word 1!
+        await pressKey('y', afterFrames: 8);
+        await pressKey('e', afterFrames: 8);
+        await pressKey('s', afterFrames: 8);
+        await pressKey('e', afterFrames: 12);
+
+        // Word 2 "落下" (l, l, x, s): press l, then WRONG key k (shows red key & "按键偏了，请按 L")!
+        await pressKey('l', afterFrames: 8);
+        await pressKey('k', afterFrames: 8); // wrong key! red lasts 360ms (9 frames)
+        // Recover with l, x, s -> completes word 2!
+        await pressKey('l', afterFrames: 8);
+        await pressKey('x', afterFrames: 8);
+        await pressKey('s', afterFrames: 12);
+
+        // Word 3 "来" (l, h) -> completes word 3!
+        await pressKey('l', afterFrames: 8);
+        await pressKey('h', afterFrames: 12);
+
+        // Word 4 "时" (e, k) -> completes word 4!
+        await pressKey('e', afterFrames: 8);
+        await pressKey('k', afterFrames: 14);
+
+        expect(tester.takeException(), isNull);
+        // ignore: avoid_print
+        print(
+          'learning: captured $frameIndex frames, ${hashes.length} distinct',
+        );
+        expect(hashes.length, greaterThan(20));
+        await _cleanupWidgetTree(tester);
+      } finally {
+        c.dispose();
+        RustLib.dispose();
+      }
+    }, skip: !shotsEnabled || !_shouldRun('learning'));
   });
 }
 
 Map<String, dynamic> _themeWithPressFx(
   SkinCore core, {
+  required String themeId,
+  required bool dark,
   required String body,
   required String overlay,
   required String neighbors,
   required String accent,
 }) {
   final src =
-      jsonDecode(jsonEncode(core.find('keytao.standard').source))
-          as Map<String, dynamic>;
-  final common = Map<String, dynamic>.from((src['common'] as Map?) ?? const {});
-  common['accentColor'] = accent;
-  src['common'] = common;
-  final resolved = core.resolve(src, false);
+      jsonDecode(jsonEncode(core.find(themeId).source)) as Map<String, dynamic>;
+  final resolved = core.resolve(src, dark);
   final key = ((resolved['mobile'] as Map)['keyboard'] as Map)['key'] as Map;
   key['pressEffect'] = body;
   key['pressOverlay'] = overlay;
@@ -1680,18 +1838,6 @@ Map<String, int> _hexRgba(String hex) {
 }
 
 double _smoothstep(double t) => t * t * (3 - 2 * t);
-double _lerpDouble(double a, double b, double t) => a + (b - a) * t;
-
-String _lerpHex(String a, String b, double t) {
-  final ca = _hexRgba(a);
-  final cb = _hexRgba(b);
-  int mix(String k) =>
-      (ca[k]! + (cb[k]! - ca[k]!) * t).round().clamp(0, 255);
-  return '#${mix('red').toRadixString(16).padLeft(2, '0')}'
-          '${mix('green').toRadixString(16).padLeft(2, '0')}'
-          '${mix('blue').toRadixString(16).padLeft(2, '0')}'
-      .toUpperCase();
-}
 
 // ---------------------------------------------------------------------------
 // Hero composition (1140 x 720 logical -> 2280 x 1440 @ 2x)
@@ -1745,7 +1891,6 @@ class _HeroStage extends StatelessWidget {
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          // Subtle ambient glow behind the desktop and phone windows.
           Positioned(
             left: 160,
             top: -120,
@@ -1782,15 +1927,15 @@ class _HeroStage extends StatelessWidget {
 
           // Header wordmark (readable at 840 px GitHub width, no version number).
           Positioned(
-            left: 52,
-            top: 34,
-            right: 52,
+            left: 48,
+            top: 28,
+            right: 48,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Container(
-                  width: 58,
-                  height: 58,
+                  width: 56,
+                  height: 56,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(14),
                     boxShadow: [
@@ -1810,7 +1955,7 @@ class _HeroStage extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 18),
+                const SizedBox(width: 16),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
@@ -1841,12 +1986,13 @@ class _HeroStage extends StatelessWidget {
             ),
           ),
 
-          // Main desktop window (straight, crisp shadow & subtle border).
+          // Main desktop window raised slightly so the floating candidate panel
+          // hangs cleanly at the lower edge without covering the sidebar account row.
           Positioned(
-            left: 52,
-            top: 132,
-            width: 848,
-            height: 530,
+            left: 48,
+            top: 116,
+            width: 824,
+            height: 515,
             child: Container(
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(16),
@@ -1872,8 +2018,8 @@ class _HeroStage extends StatelessWidget {
 
           // Phone overlapping the desktop window on the right.
           Positioned(
-            right: 48,
-            top: 108,
+            right: 44,
+            top: 96,
             width: 266,
             height: 576,
             child: Container(
@@ -1903,11 +2049,12 @@ class _HeroStage extends StatelessWidget {
             ),
           ),
 
-          // Desktop candidate panel floating cleanly in front.
+          // Larger candidate panel hanging cleanly below the desktop window's
+          // bottom edge, leaving the left sidebar account row & first card clear.
           Positioned(
-            left: 112,
-            bottom: 30,
-            height: 112,
+            left: 204,
+            bottom: 0,
+            height: 158,
             child: Image(
               image: candidate,
               fit: BoxFit.contain,
@@ -1921,12 +2068,72 @@ class _HeroStage extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// Animation 1: Press effects stage (720 x 408)
+// Pointer overlay for real ThemeEditorPage animation
+// ---------------------------------------------------------------------------
+
+class _PointerState {
+  const _PointerState({this.pos, this.pressed = false});
+  final Offset? pos;
+  final bool pressed;
+}
+
+class _PointerOverlay extends StatelessWidget {
+  const _PointerOverlay({required this.pointer, required this.child});
+  final ValueNotifier<_PointerState> pointer;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    children: [
+      child,
+      ValueListenableBuilder<_PointerState>(
+        valueListenable: pointer,
+        builder: (_, p, _) {
+          final pos = p.pos;
+          if (pos == null) return const SizedBox.shrink();
+          final r = p.pressed ? 11.0 : 14.0;
+          return Positioned(
+            left: pos.dx - r,
+            top: pos.dy - r,
+            child: IgnorePointer(
+              child: Container(
+                width: r * 2,
+                height: r * 2,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: p.pressed
+                      ? const Color(0xCCDB2777)
+                      : const Color(0xAA0F172A),
+                  border: Border.all(
+                    color: const Color(0xFFFFFFFF),
+                    width: 2.5,
+                  ),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x55000000),
+                      blurRadius: 8,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    ],
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Animation 1: Press effects stage (720 x 444, keyboard ~600 px wide)
 // ---------------------------------------------------------------------------
 
 class _PressDemoState {
   const _PressDemoState({
     required this.comboIndex,
+    required this.themeName,
+    required this.dark,
     required this.bodyLabel,
     required this.overlayLabel,
     required this.neighborsLabel,
@@ -1938,6 +2145,8 @@ class _PressDemoState {
   });
 
   final int comboIndex;
+  final String themeName;
+  final bool dark;
   final String bodyLabel;
   final String overlayLabel;
   final String neighborsLabel;
@@ -1964,27 +2173,45 @@ class _PressFxStage extends StatelessWidget {
     final accent = Color(
       int.parse(state.accent.substring(1), radix: 16) | 0xFF000000,
     );
+    final dark = state.dark;
+    final cardBg = dark ? const Color(0xFF0F172A) : const Color(0xFFF4F7FC);
+    final cardBorder = dark ? const Color(0xFF28354E) : const Color(0xFFD6E0EE);
+    final chipBg = dark ? const Color(0xFF1E293B) : const Color(0xFFFFFFFF);
+    final mutedText = dark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    final dotInactive = dark
+        ? const Color(0xFF334155)
+        : const Color(0xFFCBD5E1);
+
     return Container(
       width: 720,
-      height: 408,
+      height: 444,
       padding: const EdgeInsets.all(10),
       color: const Color(0xFF1B2333),
       child: Container(
         decoration: BoxDecoration(
-          color: const Color(0xFFF4F7FC),
+          color: cardBg,
           borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: const Color(0xFFD6E0EE)),
+          border: Border.all(color: cardBorder),
         ),
-        padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 14),
         child: Column(
           children: [
             Row(
               children: [
-                _fxChip('键帽特效', state.bodyLabel, accent),
-                const SizedBox(width: 8),
-                _fxChip('叠加特效', state.overlayLabel, accent),
-                const SizedBox(width: 8),
-                _fxChip('邻键特效', state.neighborsLabel, accent),
+                _fxChip('键帽', state.bodyLabel, accent, chipBg, mutedText),
+                const SizedBox(width: 7),
+                _fxChip('叠加', state.overlayLabel, accent, chipBg, mutedText),
+                const SizedBox(width: 7),
+                _fxChip('邻键', state.neighborsLabel, accent, chipBg, mutedText),
+                const SizedBox(width: 10),
+                Text(
+                  state.themeName,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: mutedText,
+                  ),
+                ),
                 const Spacer(),
                 Row(
                   spacing: 6,
@@ -1994,9 +2221,7 @@ class _PressFxStage extends StatelessWidget {
                         width: i == state.comboIndex ? 18 : 7,
                         height: 7,
                         decoration: BoxDecoration(
-                          color: i == state.comboIndex
-                              ? accent
-                              : const Color(0xFFCBD5E1),
+                          color: i == state.comboIndex ? accent : dotInactive,
                           borderRadius: BorderRadius.circular(99),
                         ),
                       ),
@@ -2007,46 +2232,54 @@ class _PressFxStage extends StatelessWidget {
             const SizedBox(height: 12),
             Expanded(
               child: Center(
-                child: Container(
-                  width: 390,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x220F172A),
-                        blurRadius: 24,
-                        offset: Offset(0, 10),
+                child: SizedBox(
+                  width: 604,
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    child: Container(
+                      width: 390,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        boxShadow: [
+                          BoxShadow(
+                            color: dark
+                                ? const Color(0x66000000)
+                                : const Color(0x220F172A),
+                            blurRadius: 24,
+                            offset: const Offset(0, 10),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: MediaQuery(
-                      data: MediaQuery.of(context).copyWith(
-                        size: const Size(390, 844),
-                        disableAnimations: false,
-                      ),
-                      child: CandidatePanelPreview(
-                        userRoot: _userRoot,
-                        fontCatalog: SystemFontCatalog.forController(
-                          controller,
-                        ),
-                        theme: state.theme,
-                        orientation: PanelOrientationDto.horizontal,
-                        showPreedit: false,
-                        candidateCount: 5,
-                        candidates: state.candidates,
-                        keyboard: true,
-                        showKeyboardCandidates: true,
-                        editorPreview: true,
-                        pressFxDemoNonce: state.demoNonce,
-                        focusedPreviewKey: state.focusedKey,
-                        keyboardSettings: controller.androidSettings,
-                        spaceVoiceAvailable: false,
-                        keyboardSchemeName: '键道6',
-                        keyboardLogo: SchemaLogo(
-                          controller: controller,
-                          size: 28,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: MediaQuery(
+                          data: MediaQuery.of(context).copyWith(
+                            size: const Size(390, 844),
+                            disableAnimations: false,
+                          ),
+                          child: CandidatePanelPreview(
+                            userRoot: _userRoot,
+                            fontCatalog: SystemFontCatalog.forController(
+                              controller,
+                            ),
+                            theme: state.theme,
+                            orientation: PanelOrientationDto.horizontal,
+                            showPreedit: false,
+                            candidateCount: 5,
+                            candidates: state.candidates,
+                            keyboard: true,
+                            showKeyboardCandidates: true,
+                            editorPreview: true,
+                            pressFxDemoNonce: state.demoNonce,
+                            focusedPreviewKey: state.focusedKey,
+                            keyboardSettings: controller.androidSettings,
+                            spaceVoiceAvailable: false,
+                            keyboardSchemeName: '键道6',
+                            keyboardLogo: SchemaLogo(
+                              controller: controller,
+                              size: 28,
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -2060,28 +2293,34 @@ class _PressFxStage extends StatelessWidget {
     );
   }
 
-  Widget _fxChip(String label, String value, Color accent) => Container(
+  Widget _fxChip(
+    String label,
+    String value,
+    Color accent,
+    Color bg,
+    Color muted,
+  ) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
     decoration: BoxDecoration(
-      color: const Color(0xFFFFFFFF),
+      color: bg,
       borderRadius: BorderRadius.circular(8),
-      border: Border.all(color: accent.withValues(alpha: 0.28)),
+      border: Border.all(color: accent.withValues(alpha: 0.35)),
     ),
     child: Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
           '$label ',
-          style: const TextStyle(
-            fontSize: 12,
+          style: TextStyle(
+            fontSize: 12.5,
             fontWeight: FontWeight.w500,
-            color: Color(0xFF64748B),
+            color: muted,
           ),
         ),
         Text(
           value,
           style: TextStyle(
-            fontSize: 12.5,
+            fontSize: 13,
             fontWeight: FontWeight.w700,
             color: accent,
           ),
@@ -2092,269 +2331,7 @@ class _PressFxStage extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// Animation 2: Theme editing stage (740 x 476)
-// ---------------------------------------------------------------------------
-
-class _ThemeEditFrame {
-  const _ThemeEditFrame({
-    required this.stepIndex,
-    required this.label,
-    required this.detail,
-    required this.accent,
-    required this.radius,
-    required this.shadowOffsetY,
-    required this.shadowBlur,
-    required this.shadowAlpha,
-    required this.fontSize,
-    required this.keyFontScale,
-    required this.backgroundId,
-    required this.sliderValue,
-  });
-
-  final int stepIndex;
-  final String label;
-  final String detail;
-  final String accent;
-  final double radius;
-  final double shadowOffsetY;
-  final double shadowBlur;
-  final int shadowAlpha;
-  final double fontSize;
-  final double keyFontScale;
-  final String? backgroundId;
-  final double sliderValue;
-}
-
-class _ThemeEditingStage extends StatelessWidget {
-  const _ThemeEditingStage({
-    required this.controller,
-    required this.frame,
-    required this.resolvedTheme,
-  });
-
-  final _ReadmeController controller;
-  final _ThemeEditFrame frame;
-  final Map<String, dynamic> resolvedTheme;
-
-  static const _steps = ['强调色', '圆角', '按键阴影', '字号', '背景图'];
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = Color(
-      int.parse(frame.accent.substring(1), radix: 16) | 0xFF000000,
-    );
-    return Container(
-      width: 740,
-      height: 476,
-      padding: const EdgeInsets.all(10),
-      color: const Color(0xFF1B2333),
-      child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xFFF4F7FC),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: const Color(0xFFD6E0EE)),
-        ),
-        padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Step pills + active control bar
-            Row(
-              children: [
-                for (var i = 0; i < _steps.length; i++) ...[
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: i == frame.stepIndex
-                          ? accent
-                          : const Color(0xFFFFFFFF),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: i == frame.stepIndex
-                            ? accent
-                            : const Color(0xFFDCE4F0),
-                      ),
-                    ),
-                    child: Text(
-                      _steps[i],
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: i == frame.stepIndex
-                            ? const Color(0xFFFFFFFF)
-                            : const Color(0xFF475569),
-                      ),
-                    ),
-                  ),
-                  if (i < _steps.length - 1) const SizedBox(width: 6),
-                ],
-                const Spacer(),
-                Container(
-                  width: 12,
-                  height: 12,
-                  decoration: BoxDecoration(
-                    color: accent,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  frame.detail,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF1E293B),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            // Mini slider bar reflecting live edit progress
-            SizedBox(
-              height: 4,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(99),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    const ColoredBox(color: Color(0xFFE2E8F0)),
-                    FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: frame.sliderValue.clamp(0.05, 1.0),
-                      child: ColoredBox(color: accent),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            // Desktop candidate preview
-            Container(
-              height: 92,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: const Color(0xFFFFFFFF),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFFE2E8F0)),
-              ),
-              child: Row(
-                children: [
-                  const SizedBox(
-                    width: 64,
-                    child: Text(
-                      'PC 候选',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFF64748B),
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: Center(
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: CandidatePanelPreview(
-                          userRoot: _userRoot,
-                          fontCatalog: SystemFontCatalog.forController(
-                            controller,
-                          ),
-                          theme: resolvedTheme,
-                          orientation: PanelOrientationDto.horizontal,
-                          maxPanelWidth: 560,
-                          showPreedit: true,
-                          preedit: 'v',
-                          candidateCount: 5,
-                          candidates: controller.candidatePreviewCandidates,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            // Mobile keyboard preview
-            Expanded(
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFFFFF),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                ),
-                child: Row(
-                  children: [
-                    const SizedBox(
-                      width: 64,
-                      child: Text(
-                        '手机键盘',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Color(0xFF64748B),
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: Center(
-                        child: FittedBox(
-                          fit: BoxFit.contain,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: SizedBox(
-                              width: 390,
-                              child: MediaQuery(
-                                data: MediaQuery.of(
-                                  context,
-                                ).copyWith(size: const Size(390, 844)),
-                                child: CandidatePanelPreview(
-                                  userRoot: _userRoot,
-                                  fontCatalog: SystemFontCatalog.forController(
-                                    controller,
-                                  ),
-                                  theme: resolvedTheme,
-                                  orientation: PanelOrientationDto.horizontal,
-                                  showPreedit: false,
-                                  candidateCount: 5,
-                                  candidates:
-                                      controller.candidatePreviewCandidates,
-                                  keyboard: true,
-                                  showKeyboardCandidates: true,
-                                  editorPreview: true,
-                                  keyboardSettings: controller.androidSettings,
-                                  spaceVoiceAvailable: false,
-                                  keyboardSchemeName: '键道6',
-                                  keyboardLogo: SchemaLogo(
-                                    controller: controller,
-                                    size: 28,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Animation 3: AI four functions stage (720 x 436)
+// Animation 3: AI four functions stage (720 x 428) — only 4 large words on left
 // ---------------------------------------------------------------------------
 
 class _AiAnimState {
@@ -2378,7 +2355,7 @@ class _AiShowcaseStage extends StatelessWidget {
   });
 
   final _ReadmeController controller;
-  final List<({String tag, ShowcaseFeatureSpec spec})> sequence;
+  final List<({String label, ShowcaseFeatureSpec spec})> sequence;
   final _AiAnimState state;
   final Map<String, dynamic> resolvedTheme;
 
@@ -2394,7 +2371,7 @@ class _AiShowcaseStage extends StatelessWidget {
 
     return Container(
       width: 720,
-      height: 436,
+      height: 428,
       padding: const EdgeInsets.all(10),
       color: const Color(0xFF1B2333),
       child: Container(
@@ -2403,64 +2380,33 @@ class _AiShowcaseStage extends StatelessWidget {
           borderRadius: BorderRadius.circular(18),
           border: Border.all(color: const Color(0xFFD6E0EE)),
         ),
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
         child: Row(
-          spacing: 16,
+          spacing: 20,
           children: [
-            // Left: 4-function menu + step progress
+            // Left: only four large, crisp words (联想, 纠错, 边输边译, 润色)
             Expanded(
               child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 12,
                 children: [
-                  Row(
-                    spacing: 8,
-                    children: [
-                      Icon(
-                        AppIcons.sparkles,
-                        size: 18,
-                        color: palette.accentUi,
-                      ),
-                      const Text(
-                        'KeyTao AI 输入助手',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF0F172A),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  for (var i = 0; i < sequence.length; i++) ...[
-                    _featureRow(
+                  for (var i = 0; i < sequence.length; i++)
+                    _featureWord(
                       context,
-                      tag: sequence[i].tag,
-                      spec: sequence[i].spec,
+                      label: sequence[i].label,
                       selected: i == state.featureIndex,
                       step: state.step,
                       progress: state.progress,
                     ),
-                    if (i < sequence.length - 1) const SizedBox(height: 8),
-                  ],
-                  const Spacer(),
-                  Text(
-                    active.spec.stepLabels[state.step],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: palette.accentUi,
-                    ),
-                  ),
                 ],
               ),
             ),
-            // Right: real ShowcaseDemoScene (390 x 386) scaled slightly to fit 376px height
+            // Right: real ShowcaseDemoScene (390 x 386)
             Center(
               child: SizedBox(
-                width: 378,
-                height: 374,
+                width: 390,
+                height: 386,
                 child: FittedBox(
                   fit: BoxFit.contain,
                   child: ShowcaseDemoScene(
@@ -2479,86 +2425,66 @@ class _AiShowcaseStage extends StatelessWidget {
     );
   }
 
-  Widget _featureRow(
+  Widget _featureWord(
     BuildContext context, {
-    required String tag,
-    required ShowcaseFeatureSpec spec,
+    required String label,
     required bool selected,
     required int step,
     required double progress,
   }) {
     final palette = AppPalette.of(context);
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(18, 15, 18, 15),
       decoration: BoxDecoration(
-        color: selected ? const Color(0xFFFFFFFF) : const Color(0x88FFFFFF),
-        borderRadius: BorderRadius.circular(12),
+        color: selected ? const Color(0xFFFFFFFF) : const Color(0x66FFFFFF),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(
           color: selected
-              ? palette.accentUi.withValues(alpha: 0.45)
+              ? palette.accentUi.withValues(alpha: 0.55)
               : const Color(0xFFE2E8F0),
-          width: selected ? 1.4 : 1,
+          width: selected ? 1.6 : 1,
         ),
         boxShadow: selected
             ? const [
                 BoxShadow(
-                  color: Color(0x120F172A),
-                  blurRadius: 12,
+                  color: Color(0x140F172A),
+                  blurRadius: 14,
                   offset: Offset(0, 4),
                 ),
               ]
             : null,
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 6,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
         children: [
           Row(
-            spacing: 8,
+            spacing: 10,
             children: [
-              Icon(
-                spec.icon,
-                size: 16,
-                color: selected ? palette.accentUi : const Color(0xFF64748B),
-              ),
-              Expanded(
-                child: Text(
-                  spec.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected
-                        ? const Color(0xFF0F172A)
-                        : const Color(0xFF475569),
-                  ),
-                ),
-              ),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                width: 4,
+                height: 22,
                 decoration: BoxDecoration(
-                  color: selected
-                      ? palette.accentUi.withValues(alpha: 0.12)
-                      : const Color(0xFFE2E8F0),
-                  borderRadius: BorderRadius.circular(5),
+                  color: selected ? palette.accentUi : const Color(0x00000000),
+                  borderRadius: BorderRadius.circular(99),
                 ),
-                child: Text(
-                  tag,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: selected
-                        ? palette.accentUi
-                        : const Color(0xFF64748B),
-                  ),
+              ),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 22,
+                  height: 1.2,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected
+                      ? const Color(0xFF0F172A)
+                      : const Color(0xFF64748B),
                 ),
               ),
             ],
           ),
           if (selected)
             Row(
-              spacing: 4,
+              spacing: 5,
               children: [
                 for (var s = 0; s < 4; s++)
                   Expanded(

@@ -33,6 +33,7 @@ STILLS=(
   editor-phone
   layout-editor
   library
+  learning
   ai
 )
 for name in "${STILLS[@]}"; do
@@ -40,7 +41,11 @@ for name in "${STILLS[@]}"; do
     src="$RAW_DIR/stills/${name}-${mode}.png"
     dst="$SHOWCASE_DIR/${name}-${mode}.webp"
     if [ -f "$src" ]; then
-      cwebp -quiet -q 88 -m 6 "$src" -o "$dst"
+      if [ "$name" = "candidate" ]; then
+        cwebp -quiet -q 90 -alpha_q 100 -m 6 "$src" -o "$dst"
+      else
+        cwebp -quiet -q 88 -m 6 "$src" -o "$dst"
+      fi
     fi
   done
 done
@@ -55,7 +60,7 @@ for hero in showcase showcase-dark; do
 done
 
 echo "==> Encoding animations to GIF and poster WebP"
-DEMOS=(press-effects theme-editing ai)
+DEMOS=(press-effects theme-editing ai learning)
 FPS=25
 for name in "${DEMOS[@]}"; do
   frame_dir="$RAW_DIR/demo/${name}"
@@ -63,16 +68,34 @@ for name in "${DEMOS[@]}"; do
     continue
   fi
   first_frame="$frame_dir/frame_0000.png"
-  if [ -f "$first_frame" ]; then
-    cwebp -quiet -q 88 -m 6 "$first_frame" -o "$DEMO_DIR/${name}.webp"
+  # Scale wide recordings (960px) down to <= 760px wide while keeping native 720px demos crisp.
+  scale_filter=""
+  if [ "$name" = "theme-editing" ] || [ "$name" = "learning" ]; then
+    scale_filter="scale=760:-2:flags=lanczos,"
+    if [ -f "$first_frame" ]; then
+      scaled_poster="$RAW_DIR/demo/${name}-poster.png"
+      magick "$first_frame" -resize 760x "$scaled_poster"
+      cwebp -quiet -q 88 -m 6 "$scaled_poster" -o "$DEMO_DIR/${name}.webp"
+      rm -f "$scaled_poster"
+    fi
+  else
+    if [ -f "$first_frame" ]; then
+      cwebp -quiet -q 88 -m 6 "$first_frame" -o "$DEMO_DIR/${name}.webp"
+    fi
   fi
   palette="$RAW_DIR/demo/${name}-palette.png"
   out_gif="$DEMO_DIR/${name}.gif"
+  max_colors=256
+  dither="sierra2_4a"
+  if [ "$name" = "theme-editing" ] || [ "$name" = "learning" ]; then
+    max_colors=192
+    dither="bayer:bayer_scale=3"
+  fi
   ffmpeg -v error -y -framerate "$FPS" -i "$frame_dir/frame_%04d.png" \
-    -vf "palettegen=max_colors=256:stats_mode=diff" \
+    -vf "${scale_filter}palettegen=max_colors=${max_colors}:stats_mode=diff" \
     "$palette"
   ffmpeg -v error -y -framerate "$FPS" -i "$frame_dir/frame_%04d.png" -i "$palette" \
-    -lavfi "paletteuse=dither=sierra2_4a:diff_mode=rectangle" \
+    -lavfi "${scale_filter}paletteuse=dither=${dither}:diff_mode=rectangle" \
     -loop 0 "$out_gif"
   rm -f "$palette"
 done
