@@ -31,6 +31,8 @@ mod tray;
 mod upgrade_deploy;
 #[cfg(any(target_os = "linux", test))]
 mod voice;
+#[cfg(any(target_os = "linux", test))]
+mod voice_painter;
 #[cfg(target_os = "linux")]
 mod wayland_backend;
 #[cfg(target_os = "linux")]

@@ -38,14 +38,16 @@ use crate::panel_hit::{
 };
 use x11rb::{
     connection::Connection as _,
+    properties::WmHints,
     protocol::{
         randr::ConnectionExt as _,
         xproto::{
-            ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask,
-            ImageFormat, Screen, VisualClass, WindowClass,
+            AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, ImageFormat, PropMode, Screen, VisualClass, WindowClass,
         },
     },
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 const FONT_PROBE_SIZE: f32 = 22.0;
@@ -779,6 +781,7 @@ pub struct PanelRenderer {
     base_source: FontSource,
     symbol_faces: Vec<Face>,
     background: PanelBackground,
+    voice_background: crate::voice_painter::VoiceBarBackground,
     weight_faces: RefCell<HashMap<u16, WeightFaces>>,
     glyph_cache: RefCell<HashMap<(char, u32, u16), Option<GlyphLayout>>>,
     font_family: String,
@@ -801,6 +804,25 @@ pub struct WaylandPanel {
     pub logical_height: u32,
     pub hit_areas: PanelHitAreas,
     pub box_rects: Vec<PanelRect>,
+}
+
+pub struct RenderedVoiceBar {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub body_rect: PanelRect,
+    pub buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
+    pub shadow_inset: i32,
+}
+
+pub struct WaylandVoiceBar {
+    pub pixels: Vec<u8>,
+    pub raster_width: u32,
+    pub width: u32,
+    pub height: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
 }
 
 pub struct RenderedPanel {
@@ -987,6 +1009,25 @@ pub enum OverlayPanelMessage {
         text: &'static str,
         anchor: CursorAnchor,
     },
+    VoiceShow {
+        owner: crate::voice::FieldId,
+        frame: crate::voice::VoiceBarFrame,
+        anchor: CursorAnchor,
+    },
+    VoiceMove {
+        anchor: CursorAnchor,
+    },
+    VoiceButtonPress {
+        button: u8,
+        x: i16,
+        y: i16,
+    },
+    VoiceButtonRelease {
+        button: u8,
+        x: i16,
+        y: i16,
+    },
+    VoiceHide,
     Hide,
 }
 
@@ -996,6 +1037,8 @@ pub struct X11OverlayPanel {
     panel_win: u32,
     gc: u32,
     depth: u8,
+    visual: u32,
+    colormap: u32,
     supports_alpha: bool,
     shape_opcode: Option<u8>,
     screen_width: i32,
@@ -1010,6 +1053,16 @@ pub struct X11OverlayPanel {
     hit_areas: PanelHitAreas,
     pointer: PanelPointerState,
     card_entrance: CardEntrance,
+    voice_win: Option<u32>,
+    voice_win_shared: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    voice_gc: Option<u32>,
+    voice_visible: bool,
+    voice_owner: Option<crate::voice::FieldId>,
+    voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
+    voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
+    voice_last_body_size: (f32, f32),
+    voice_last_inset: i32,
+    voice_last_offset_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1192,6 +1245,66 @@ pub(crate) fn apply_x11_panel_shape<C: x11rb::connection::RequestConnection>(
             send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_BOUNDING, window, &full);
         }
     }
+}
+
+pub(crate) fn apply_x11_voice_shape<C: x11rb::connection::RequestConnection>(
+    conn: &C,
+    shape_opcode: Option<u8>,
+    window: u32,
+    supports_alpha: bool,
+    button_rects: &[PanelRect],
+    body_rect: PanelRect,
+) {
+    let Some(opcode) = shape_opcode else {
+        return;
+    };
+    // No input region outside interactive buttons: an empty slice makes the
+    // entire voice bar click-through.
+    send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_INPUT, window, button_rects);
+    if !supports_alpha && body_rect.width > 0.0 && body_rect.height > 0.0 {
+        send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_BOUNDING, window, &[body_rect]);
+    }
+}
+
+pub(crate) fn place_x11_voice_bar(
+    caret_origin: (i32, i32),
+    caret_height: i32,
+    body_size: (f32, f32),
+    shadow_inset: i32,
+    offset_y_logical: f32,
+    scale: f32,
+    monitor: MonitorRect,
+    screen_margin: i32,
+) -> (i32, i32) {
+    let margin = screen_margin.max(0) as f32;
+    let work_w = (monitor.width as f32 - margin * 2.0).max(body_size.0.max(1.0));
+    let work_h = (monitor.height as f32 - margin * 2.0).max(body_size.1.max(1.0));
+    let work_area = keytao_theme::voice_bar::Rect::new(
+        monitor.x as f32 + margin,
+        monitor.y as f32 + margin,
+        work_w,
+        work_h,
+    );
+    let caret = keytao_theme::voice_bar::Rect::new(
+        caret_origin.0 as f32,
+        caret_origin.1 as f32,
+        1.0,
+        caret_height.max(1) as f32,
+    );
+    let pos = keytao_theme::voice_bar::place_voice_bar(
+        caret,
+        keytao_theme::voice_bar::Size {
+            width: body_size.0,
+            height: body_size.1,
+        },
+        work_area,
+        scale,
+    );
+    let slide = (offset_y_logical * scale).round() as i32;
+    (
+        pos.x.round() as i32 - shadow_inset,
+        pos.y.round() as i32 - shadow_inset + slide,
+    )
 }
 
 pub(crate) fn x11_shadow_supported(depth: u8, compositor_owner: u32) -> bool {
@@ -1475,6 +1588,8 @@ impl X11OverlayPanel {
             panel_win,
             gc,
             depth,
+            visual,
+            colormap,
             supports_alpha,
             shape_opcode,
             screen_width,
@@ -1489,6 +1604,16 @@ impl X11OverlayPanel {
             pointer: PanelPointerState::default(),
             card_entrance: CardEntrance::default(),
             renderer,
+            voice_win: None,
+            voice_win_shared: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            voice_gc: None,
+            voice_visible: false,
+            voice_owner: None,
+            voice_buttons: Vec::new(),
+            voice_pressed: None,
+            voice_last_body_size: (0.0, 0.0),
+            voice_last_inset: 0,
+            voice_last_offset_y: 0.0,
         })
     }
 
@@ -1734,10 +1859,181 @@ impl X11OverlayPanel {
             self.visible = false;
         }
     }
+
+    fn ensure_voice_window(&mut self) -> Option<(u32, u32)> {
+        if let (Some(win), Some(gc)) = (self.voice_win, self.voice_gc) {
+            return Some((win, gc));
+        }
+        let win = self.conn.generate_id().ok()?;
+        self.conn
+            .create_window(
+                self.depth,
+                win,
+                self.root,
+                0,
+                0,
+                160,
+                38,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                self.visual,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(0)
+                    .border_pixel(0)
+                    .colormap(self.colormap)
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .ok()?;
+        WmHints {
+            input: Some(false),
+            ..WmHints::new()
+        }
+        .set(self.conn.as_ref(), win)
+        .ok();
+        let class = b"keytao-voice\0keytao-voice\0";
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                win,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                class,
+            )
+            .ok();
+        let gc = self.conn.generate_id().ok()?;
+        self.conn.create_gc(gc, win, &Default::default()).ok()?;
+        self.voice_win = Some(win);
+        self.voice_gc = Some(gc);
+        self.voice_win_shared
+            .store(win, std::sync::atomic::Ordering::Release);
+        Some((win, gc))
+    }
+
+    fn voice_origin(&self, anchor: CursorAnchor) -> (i32, i32) {
+        let monitor = self.monitor_for_anchor(anchor);
+        let caret_h = effective_caret_height(anchor.height, self.renderer.scale);
+        place_x11_voice_bar(
+            (anchor.x, anchor.y),
+            caret_h,
+            self.voice_last_body_size,
+            self.voice_last_inset,
+            self.voice_last_offset_y,
+            self.renderer.scale,
+            monitor,
+            self.renderer.screen_margin(),
+        )
+    }
+
+    pub fn show_voice(
+        &mut self,
+        owner: crate::voice::FieldId,
+        frame: &crate::voice::VoiceBarFrame,
+        anchor: CursorAnchor,
+    ) {
+        let rendered = self.renderer.render_voice_bar(frame);
+        if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
+            self.hide_voice();
+            return;
+        }
+        let Some((win, gc)) = self.ensure_voice_window() else {
+            return;
+        };
+        self.voice_owner = Some(owner);
+        self.voice_last_body_size = (rendered.body_rect.width, rendered.body_rect.height);
+        self.voice_last_inset = rendered.shadow_inset;
+        self.voice_last_offset_y = frame.offset_y;
+        self.voice_buttons = rendered.buttons;
+        let button_rects: Vec<PanelRect> = self.voice_buttons.iter().map(|(r, _)| *r).collect();
+        let (x, y) = self.voice_origin(anchor);
+        self.conn
+            .configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(rendered.width)
+                    .height(rendered.height),
+            )
+            .ok();
+        apply_x11_voice_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            win,
+            self.supports_alpha,
+            &button_rects,
+            rendered.body_rect,
+        );
+        if !self.voice_visible {
+            self.conn.map_window(win).ok();
+            self.voice_visible = true;
+        }
+        self.conn
+            .put_image(
+                ImageFormat::Z_PIXMAP,
+                win,
+                gc,
+                rendered.width as u16,
+                rendered.height as u16,
+                0,
+                0,
+                0,
+                self.depth,
+                &rendered.pixels,
+            )
+            .ok();
+        self.conn.flush().ok();
+    }
+
+    pub fn reposition_voice(&mut self, anchor: CursorAnchor) {
+        if !self.voice_visible {
+            return;
+        }
+        let Some(win) = self.voice_win else {
+            return;
+        };
+        let (x, y) = self.voice_origin(anchor);
+        self.conn
+            .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
+            .ok();
+        self.conn.flush().ok();
+    }
+
+    pub fn voice_button_at(
+        &self,
+        x: i16,
+        y: i16,
+    ) -> Option<keytao_theme::voice_bar::VoiceBarButtonAction> {
+        let fx = x as f32;
+        let fy = y as f32;
+        self.voice_buttons.iter().find_map(|(r, action)| {
+            (fx >= r.x && fx <= r.x + r.width && fy >= r.y && fy <= r.y + r.height)
+                .then_some(*action)
+        })
+    }
+
+    pub fn hide_voice(&mut self) {
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
+        self.voice_owner = None;
+        if self.voice_visible {
+            if let Some(win) = self.voice_win {
+                self.conn.unmap_window(win).ok();
+                self.conn.flush().ok();
+            }
+            self.voice_visible = false;
+        }
+    }
 }
 
 impl Drop for X11OverlayPanel {
     fn drop(&mut self) {
+        if let Some(win) = self.voice_win {
+            self.conn.destroy_window(win).ok();
+        }
+        if let Some(gc) = self.voice_gc {
+            self.conn.free_gc(gc).ok();
+        }
         self.conn.destroy_window(self.panel_win).ok();
         self.conn.free_gc(self.gc).ok();
         self.conn.flush().ok();
@@ -1755,22 +2051,53 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
         }
         if let Some(panel) = panel.as_ref() {
             let conn = panel.conn.clone();
+            let panel_win = panel.panel_win;
+            let voice_win_shared = panel.voice_win_shared.clone();
             thread::spawn(move || {
                 while let Ok(event) = conn.wait_for_event() {
+                    let voice_win = voice_win_shared.load(std::sync::atomic::Ordering::Acquire);
                     match event {
-                        x11rb::protocol::Event::DestroyNotify(_) => break,
-                        x11rb::protocol::Event::MotionNotify(event) => {
+                        x11rb::protocol::Event::DestroyNotify(ev) if ev.window == panel_win => {
+                            break;
+                        }
+                        x11rb::protocol::Event::MotionNotify(event)
+                            if event.event == panel_win =>
+                        {
                             let Some(tx) = tx.upgrade() else { break };
                             let _ = tx.send(OverlayPanelMessage::PointerMotion {
                                 x: event.event_x,
                                 y: event.event_y,
                             });
                         }
-                        x11rb::protocol::Event::LeaveNotify(_) => {
+                        x11rb::protocol::Event::LeaveNotify(event)
+                            if event.event == panel_win =>
+                        {
                             let Some(tx) = tx.upgrade() else { break };
                             let _ = tx.send(OverlayPanelMessage::PointerLeave);
                         }
-                        x11rb::protocol::Event::ButtonPress(event) => {
+                        x11rb::protocol::Event::ButtonPress(event)
+                            if voice_win != 0 && event.event == voice_win =>
+                        {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::VoiceButtonPress {
+                                button: event.detail,
+                                x: event.event_x,
+                                y: event.event_y,
+                            });
+                        }
+                        x11rb::protocol::Event::ButtonRelease(event)
+                            if voice_win != 0 && event.event == voice_win =>
+                        {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::VoiceButtonRelease {
+                                button: event.detail,
+                                x: event.event_x,
+                                y: event.event_y,
+                            });
+                        }
+                        x11rb::protocol::Event::ButtonPress(event)
+                            if event.event == panel_win =>
+                        {
                             let Some(tx) = tx.upgrade() else { break };
                             let _ = tx.send(OverlayPanelMessage::ButtonPress {
                                 button: event.detail,
@@ -1778,7 +2105,9 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                                 y: event.event_y,
                             });
                         }
-                        x11rb::protocol::Event::ButtonRelease(event) => {
+                        x11rb::protocol::Event::ButtonRelease(event)
+                            if event.event == panel_win =>
+                        {
                             let Some(tx) = tx.upgrade() else { break };
                             let _ = tx.send(OverlayPanelMessage::Button {
                                 button: event.detail,
@@ -1873,6 +2202,11 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         | OverlayPanelMessage::PointerMotion { .. }
                         | OverlayPanelMessage::PointerLeave
                         | OverlayPanelMessage::Move { .. }
+                        | OverlayPanelMessage::VoiceShow { .. }
+                        | OverlayPanelMessage::VoiceMove { .. }
+                        | OverlayPanelMessage::VoiceButtonPress { .. }
+                        | OverlayPanelMessage::VoiceButtonRelease { .. }
+                        | OverlayPanelMessage::VoiceHide
                 ) {
                     if let Some((_, _, slot, _)) = composition.as_ref() {
                         slot.lock()
@@ -1973,6 +2307,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         if let Some((_, _, _, stored_anchor)) = composition.as_mut() {
                             *stored_anchor = anchor;
                         }
+                        panel.reposition_voice(anchor);
                         if panel.reposition(anchor) {
                             if let Some((state, _, slot, _)) = composition.as_ref() {
                                 let menu_display = slot
@@ -1983,6 +2318,39 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                                 panel.show(menu_display.as_ref().unwrap_or(state), anchor);
                             }
                         }
+                    }
+                    OverlayPanelMessage::VoiceShow {
+                        owner,
+                        frame,
+                        anchor,
+                    } => {
+                        panel.show_voice(owner, &frame, anchor);
+                    }
+                    OverlayPanelMessage::VoiceMove { anchor } => {
+                        panel.reposition_voice(anchor);
+                    }
+                    OverlayPanelMessage::VoiceButtonPress { button, x, y } => {
+                        if button == 1 {
+                            panel.voice_pressed = panel.voice_button_at(x, y);
+                        }
+                    }
+                    OverlayPanelMessage::VoiceButtonRelease { button, x, y } => {
+                        if button == 1 {
+                            let hit = panel.voice_button_at(x, y);
+                            if let (Some(pressed), Some(released)) = (panel.voice_pressed.take(), hit)
+                            {
+                                if pressed == released {
+                                    crate::voice::launch_button_action(released);
+                                    if let Some(owner) = panel.voice_owner {
+                                        crate::voice::global().dismiss_error(owner);
+                                    }
+                                    panel.hide_voice();
+                                }
+                            }
+                        }
+                    }
+                    OverlayPanelMessage::VoiceHide => {
+                        panel.hide_voice();
                     }
                     OverlayPanelMessage::ModeHint { ascii_mode, anchor } => {
                         composition = None;
@@ -2034,6 +2402,7 @@ impl PanelRenderer {
             base_source: source,
             symbol_faces,
             background: PanelBackground::default(),
+            voice_background: crate::voice_painter::VoiceBarBackground::default(),
             weight_faces: RefCell::default(),
             glyph_cache: RefCell::default(),
             font_family: String::new(),
@@ -2200,6 +2569,136 @@ impl PanelRenderer {
             logical_height,
             hit_areas,
             box_rects,
+        }
+    }
+
+    /// Render the floating voice bar to a BGRA buffer for X11/XIM/X11OverlayPanel
+    /// (includes the panel's normal Gaussian shadow when `supports_alpha`).
+    pub fn render_voice_bar(&mut self, frame: &crate::voice::VoiceBarFrame) -> RenderedVoiceBar {
+        let theme = self.theme_resolver.current();
+        self.render_voice_bar_themed(frame, &theme, true)
+    }
+
+    fn render_voice_bar_themed(
+        &mut self,
+        frame: &crate::voice::VoiceBarFrame,
+        theme: &ResolvedImeTheme,
+        allow_shadow: bool,
+    ) -> RenderedVoiceBar {
+        self.update_theme_font_with_weight(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+            theme.font.weight,
+        );
+        let mut voice_bg = std::mem::take(&mut self.voice_background);
+        let painted = crate::voice_painter::paint_voice_bar(
+            frame,
+            theme,
+            self.scale,
+            self.supports_alpha,
+            allow_shadow,
+            &mut voice_bg,
+            self,
+        );
+        self.voice_background = voice_bg;
+        let Some(painted) = painted else {
+            return RenderedVoiceBar {
+                pixels: Vec::new(),
+                width: 0,
+                height: 0,
+                body_rect: PanelRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                },
+                buttons: Vec::new(),
+                shadow_inset: 0,
+            };
+        };
+        let (pixels, width, height, body_rect, buttons, shadow_inset) = painted.into_bgra();
+        RenderedVoiceBar {
+            pixels,
+            width,
+            height,
+            body_rect: PanelRect {
+                x: body_rect.x,
+                y: body_rect.y,
+                width: body_rect.width,
+                height: body_rect.height,
+            },
+            buttons: buttons
+                .into_iter()
+                .map(|(r, action)| {
+                    (
+                        PanelRect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            height: r.height,
+                        },
+                        action,
+                    )
+                })
+                .collect(),
+            shadow_inset,
+        }
+    }
+
+    /// Render the floating voice bar to a Wayland SHM BGRA buffer, scaling
+    /// button hit rectangles into surface-local logical coordinates.
+    pub fn render_wayland_voice_bar(
+        &mut self,
+        frame: &crate::voice::VoiceBarFrame,
+        scale: f32,
+        theme: &ResolvedImeTheme,
+    ) -> WaylandVoiceBar {
+        let scale = crate::panel_scale::sanitize_scale(scale);
+        if self.scale != scale {
+            self.scale = scale;
+            self.glyph_cache.get_mut().clear();
+        }
+        // Wayland input-popup / input-panel surfaces anchor (0, 0) directly to
+        // the text-input caret without window-geometry offsets, matching
+        // `render_wayland_with_entrance`.
+        let rendered = self.render_voice_bar_themed(frame, theme, false);
+        if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
+            return WaylandVoiceBar {
+                pixels: Vec::new(),
+                raster_width: 0,
+                width: 0,
+                height: 0,
+                logical_width: 0,
+                logical_height: 0,
+                buttons: Vec::new(),
+            };
+        }
+        let logical_width = (rendered.width as f64 / scale as f64).ceil().max(1.0) as u32;
+        let logical_height = (rendered.height as f64 / scale as f64).ceil().max(1.0) as u32;
+        let buffer_width = crate::panel_scale::logical_to_physical(logical_width, scale);
+        let buffer_height = crate::panel_scale::logical_to_physical(logical_height, scale);
+        let x_scale = logical_width as f32 / buffer_width as f32;
+        let y_scale = logical_height as f32 / buffer_height as f32;
+        let buttons = rendered
+            .buttons
+            .into_iter()
+            .map(|(mut r, action)| {
+                r.x *= x_scale;
+                r.y *= y_scale;
+                r.width *= x_scale;
+                r.height *= y_scale;
+                (r, action)
+            })
+            .collect();
+        WaylandVoiceBar {
+            pixels: rendered.pixels,
+            raster_width: rendered.width,
+            width: buffer_width,
+            height: buffer_height,
+            logical_width,
+            logical_height,
+            buttons,
         }
     }
 
@@ -4651,6 +5150,115 @@ impl PanelRenderer {
             .get(&font_weight_css(self.theme_weight))
             .and_then(|entry| entry.theme_face.as_ref())
             .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    }
+}
+
+impl crate::voice_painter::VoiceTextBackend for PanelRenderer {
+    fn measure_text(
+        &self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+    ) -> keytao_theme::voice_bar::Size {
+        keytao_theme::voice_bar::Size {
+            width: self.text_width_weighted(text, font_size, weight),
+            height: font_size * 1.2,
+        }
+    }
+
+    fn ink_bounds(&self, text: &str, font_size: f32, weight: FontWeight) -> (f32, f32, f32, f32) {
+        self.text_bounds_weighted(text, font_size, weight)
+    }
+
+    fn draw_text_clipped(
+        &self,
+        pm: &mut Pixmap,
+        text: &str,
+        mut x: f32,
+        baseline: f32,
+        color: RgbaColor,
+        font_size: f32,
+        weight: FontWeight,
+        clip_left: f32,
+        clip_right: f32,
+        fade_left: f32,
+    ) {
+        for ch in text.chars() {
+            if is_zero_width_selector(ch) {
+                continue;
+            }
+            if ch == '\u{200A}' {
+                x += (font_size * 0.12).max(1.0);
+                continue;
+            }
+            let Some(layout) = self.layout_glyph(ch, font_size, weight) else {
+                x += font_size * 0.5;
+                continue;
+            };
+            let pitch = layout.pitch.unsigned_abs() as usize;
+            let buffer = &layout.bitmap;
+            let gx = (x + layout.left).round() as i32;
+            let gy = (baseline - layout.top).round() as i32;
+
+            for row in 0..layout.rows {
+                let scaled_row = (row as f32 / layout.scale).floor() as usize;
+                let source_row = if layout.pitch >= 0 {
+                    scaled_row.min(layout.bitmap_rows - 1)
+                } else {
+                    layout.bitmap_rows - scaled_row.min(layout.bitmap_rows - 1) - 1
+                };
+                for col in 0..layout.width {
+                    let source_col = (col as f32 / layout.scale).floor() as usize;
+                    let source_col = source_col.min(layout.bitmap_width - 1);
+                    let px = gx + col as i32;
+                    let py = gy + row as i32;
+                    match layout.pixel_mode {
+                        Some(PixelMode::Bgra) => {
+                            let offset = source_row * pitch + source_col * 4;
+                            if offset + 3 >= buffer.len() {
+                                continue;
+                            }
+                            let fx = px as f32 + 0.5;
+                            if fx < clip_left || fx >= clip_right {
+                                continue;
+                            }
+                            let fade = if fade_left > 0.0 && fx < clip_left + fade_left {
+                                ((fx - clip_left) / fade_left).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            blend_premultiplied_pixel(
+                                pm,
+                                px,
+                                py,
+                                buffer[offset + 2],
+                                buffer[offset + 1],
+                                buffer[offset],
+                                buffer[offset + 3],
+                                (color.alpha as f32 / 255.0) * fade,
+                            );
+                        }
+                        _ => {
+                            let offset = source_row * pitch + source_col;
+                            if offset >= buffer.len() {
+                                continue;
+                            }
+                            crate::voice_painter::blend_clipped_glyph_pixel(
+                                pm,
+                                px,
+                                py,
+                                color,
+                                buffer[offset],
+                                clip_left,
+                                clip_right,
+                                fade_left,
+                            );
+                        }
+                    }
+                }
+            }
+            x += layout.advance;
+        }
     }
 }
 
