@@ -30,8 +30,9 @@ use crate::{
     ibus_shared::is_shift_key,
     panel::{
         apply_x11_panel_shape, load_font, query_x11_shape_opcode, state_prefers_above_anchor,
-        x11_monitor_rect_for_point, x11_panel_position_with_options, x11_panel_visual,
-        CardEntrance, PanelPointerState, PanelRenderer, RenderedPanel,
+        x11_available_panel_body_height, x11_monitor_rect_for_point,
+        x11_panel_position_with_options, x11_panel_visual, CardEntrance, PanelPointerState,
+        PanelRenderer, RenderedPanel,
     },
     panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
@@ -174,6 +175,34 @@ impl PanelOwner {
 
 // ── Main handler type ─────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredictionUpdateAction {
+    Redraw,
+    Hide,
+    None,
+}
+
+fn prediction_update_action(state: &ImeState, panel_visible: bool) -> PredictionUpdateAction {
+    if state.prediction || state.cloud_start.is_some() || state.prediction_loading {
+        PredictionUpdateAction::Redraw
+    } else if panel_visible {
+        if state.preedit.is_empty() && state.candidates.is_empty() {
+            PredictionUpdateAction::Hide
+        } else {
+            PredictionUpdateAction::Redraw
+        }
+    } else {
+        PredictionUpdateAction::None
+    }
+}
+
+/// Convert XIM baseline anchor `(x, y)` into top-left caret origin `(x, y - line_height)`
+/// so placing a panel or correction above clears the entire text line.
+fn xim_caret_rect(anchor: (i32, i32), line_height: i32) -> ((i32, i32), i32) {
+    let h = line_height.max(1);
+    ((anchor.0, anchor.1 - h), h)
+}
+
 type MyServer = X11rbServer<Arc<XCBConnection>>;
 
 struct KeyTaoHandler {
@@ -203,6 +232,7 @@ struct KeyTaoHandler {
     /// Root coordinates the panel was last anchored at, used to place the mode
     /// hint when there is no composition to derive a spot from.
     last_anchor: (i32, i32),
+    last_line_height: i32,
     /// Bumped on every librime reload, so per-context state drawn from the
     /// previous dictionaries can be recognised and dropped.
     reload_epoch: u64,
@@ -303,6 +333,9 @@ impl KeyTaoHandler {
                 (Vec::new(), 1)
             });
 
+        let last_line_height = renderer
+            .as_ref()
+            .map_or(24, PanelRenderer::fallback_line_height);
         Self {
             engine,
             deployment: crate::engine::DeploymentHint::default(),
@@ -325,6 +358,7 @@ impl KeyTaoHandler {
             ascii_mode: false,
             mode_hint_until: None,
             last_anchor: (0, 0),
+            last_line_height,
             reload_epoch: 0,
             panel_hit_areas: PanelHitAreas::default(),
             panel_words: Vec::new(),
@@ -345,10 +379,10 @@ impl KeyTaoHandler {
             return;
         };
         let state = owner.session.peek_state();
-        if state.prediction || state.cloud_start.is_some() || state.prediction_loading {
-            self.draw_composition(&state);
-        } else if self.panel_visible && state.preedit.is_empty() && state.candidates.is_empty() {
-            self.hide_panel();
+        match prediction_update_action(&state, self.panel_visible) {
+            PredictionUpdateAction::Redraw => self.draw_composition(&state),
+            PredictionUpdateAction::Hide => self.hide_panel(),
+            PredictionUpdateAction::None => {}
         }
     }
 
@@ -367,7 +401,8 @@ impl KeyTaoHandler {
         };
         let state = owner.session.peek_state();
         if state.prediction_loading {
-            self.draw_composition(&state);
+            // Preserve in-progress pointer hover/press across 50 ms loading ticks.
+            self.draw_candidates(&state);
         }
     }
 
@@ -421,32 +456,43 @@ impl KeyTaoHandler {
         pixels: &[u8],
         w: u32,
         h: u32,
-        x: i32,
-        y: i32,
+        anchor: (i32, i32),
+        centered: bool,
         inset: i32,
         native_offset_x: i32,
         prefer_above: bool,
         box_rects: &[PanelRect],
     ) {
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || pixels.is_empty() {
+            self.hide_panel();
             return;
         }
         let margin = self
             .renderer
             .as_ref()
             .map_or(0, PanelRenderer::screen_margin);
+        if let Some(renderer) = self.renderer.as_ref() {
+            self.last_line_height = renderer.fallback_line_height();
+        }
         let monitor = x11_monitor_rect_for_point(
             self.conn.as_ref(),
             self.root,
-            (x, y),
+            anchor,
             (self.screen_width, self.screen_height),
         );
+        let anchor_x = if centered {
+            anchor.0 - (w as i32 - inset * 2) / 2
+        } else {
+            anchor.0
+        };
+        let (caret_origin, caret_height) =
+            xim_caret_rect((anchor_x, anchor.1), self.last_line_height);
         let (x, y) = x11_panel_position_with_options(
-            (x, y),
-            0,
+            caret_origin,
+            caret_height,
             (w, h),
             inset,
-            native_offset_x,
+            if centered { 0 } else { native_offset_x },
             prefer_above,
             monitor,
             margin,
@@ -593,9 +639,31 @@ impl KeyTaoHandler {
         } else {
             state
         };
+        let anchor = self.last_anchor;
+        let monitor = x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
+            anchor,
+            (self.screen_width, self.screen_height),
+        );
+        let line_height = renderer.fallback_line_height();
+        self.last_line_height = line_height;
+        let (caret_origin, caret_height) = xim_caret_rect(anchor, line_height);
+        let available_body_height = x11_available_panel_body_height(
+            caret_origin.1,
+            caret_origin.1 + caret_height,
+            monitor,
+            PANEL_CARET_GAP,
+            renderer.panel_shadow_inset(),
+        );
         let now = Instant::now();
-        self.card_entrance.update(state, true, now);
-        let entrance = self.card_entrance.sample(renderer.scale(), now);
+        let entrance = if self.supports_alpha {
+            self.card_entrance.update(state, true, true, now);
+            self.card_entrance.sample(renderer.scale(), now)
+        } else {
+            self.card_entrance.clear();
+            None
+        };
         let RenderedPanel {
             pixels,
             width: w,
@@ -606,12 +674,12 @@ impl KeyTaoHandler {
             native_offset_x,
         } = renderer.render_panel_with_pointer(
             state,
-            self.screen_width as f32,
+            monitor.width as f32,
+            Some(available_body_height),
             self.pointer,
             entrance,
         );
         self.panel_hit_areas = hit_areas;
-        let (root_x, root_y) = self.last_anchor;
         // The panel now holds a composition, so the hint deadline must not be
         // allowed to unmap it later on.
         self.mode_hint_until = None;
@@ -619,8 +687,8 @@ impl KeyTaoHandler {
             &pixels,
             w,
             h,
-            root_x,
-            root_y,
+            anchor,
+            false,
             inset,
             native_offset_x,
             state_prefers_above_anchor(state),
@@ -728,18 +796,8 @@ impl KeyTaoHandler {
         self.pointer.clear();
         self.card_entrance.clear();
         self.last_drawn_state = None;
-        let (x, y) = self.last_anchor;
-        self.draw_panel(
-            &pixels,
-            w,
-            h,
-            x - (w as i32 - inset * 2) / 2,
-            y,
-            inset,
-            0,
-            false,
-            &[],
-        );
+        let anchor = self.last_anchor;
+        self.draw_panel(&pixels, w, h, anchor, true, inset, 0, false, &[]);
         self.mode_hint_until = Some(Instant::now() + duration);
     }
 
@@ -755,8 +813,8 @@ impl KeyTaoHandler {
         self.pointer.clear();
         self.card_entrance.clear();
         self.last_drawn_state = None;
-        let (x, y) = self.last_anchor;
-        self.draw_panel(&pixels, w, h, x, y, inset, 0, false, &[]);
+        let anchor = self.last_anchor;
+        self.draw_panel(&pixels, w, h, anchor, false, inset, 0, false, &[]);
         self.conn.flush().ok();
     }
 
@@ -841,7 +899,7 @@ impl KeyTaoHandler {
             }
             None => -1,
         };
-        if self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
+        if self.panel_visible && self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
             timeout = 16;
         }
         if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
@@ -1447,5 +1505,56 @@ mod tests {
         assert_eq!(keysym_at_level_with_numlock(KP_MAP, 91, 2, 91, false, false), 0xff9f);
         assert_eq!(keysym_at_level_with_numlock(KP_MAP, 91, 2, 91, false, true), 0xffae);
         assert_eq!(keysym_at_level_with_numlock(KP_MAP, 91, 2, 91, true, true), 0xff9f);
+    }
+
+    #[test]
+    fn prediction_clear_while_composing_redraws_native_panel() {
+        use super::{prediction_update_action, PredictionUpdateAction};
+        let mut native = keytao_core::ImeState::empty();
+        native.preedit = "nihk".into();
+        native.candidates = vec![keytao_core::Candidate {
+            text: "你好".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            prediction_update_action(&native, true),
+            PredictionUpdateAction::Redraw
+        );
+        assert_eq!(
+            prediction_update_action(&native, false),
+            PredictionUpdateAction::None
+        );
+        assert_eq!(
+            prediction_update_action(&keytao_core::ImeState::empty(), true),
+            PredictionUpdateAction::Hide
+        );
+    }
+
+    #[test]
+    fn xim_baseline_caret_clears_line_height_when_placed_above() {
+        use super::xim_caret_rect;
+        use crate::panel::{x11_panel_position_with_options, MonitorRect};
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Baseline at y = 300 with 24 px line height covers [276..300].
+        let (origin, height) = xim_caret_rect((400, 300), 24);
+        assert_eq!((origin, height), ((400, 276), 24));
+        let (_, wy) = x11_panel_position_with_options(
+            origin,
+            height,
+            (240, 108),
+            24,
+            0,
+            true,
+            monitor,
+            8,
+            4,
+        );
+        let visible_bottom = wy + 108 - 24;
+        assert_eq!(visible_bottom, 276 - 4);
     }
 }

@@ -645,11 +645,7 @@ fn load_symbol_fonts() -> Vec<FontSource> {
 }
 
 fn clamp_panel_scale(scale: f32) -> f32 {
-    if scale.is_finite() {
-        scale.clamp(0.75, 4.0)
-    } else {
-        1.0
-    }
+    crate::panel_scale::sanitize_scale(scale)
 }
 
 fn parse_scale_value(value: &str) -> Option<f32> {
@@ -845,6 +841,19 @@ impl PanelPointerState {
         self.visual_pair() != before
     }
 
+    /// Re-evaluate hover and pressed after the panel moves beneath a resting
+    /// pointer: any press whose target moved out from under the pointer is
+    /// cleared so it cannot linger or resurrect later.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn reposition(&mut self, next: Option<PanelClick>) -> bool {
+        let before = self.visual_pair();
+        self.hovered = next;
+        if self.pressed.is_some() && self.pressed != next {
+            self.pressed = None;
+        }
+        self.visual_pair() != before
+    }
+
     pub fn leave(&mut self) -> bool {
         let before = self.visual_pair();
         self.hovered = None;
@@ -953,9 +962,9 @@ fn state_shows_card(state: &ImeState) -> bool {
             .is_some_and(|start| state.candidates.len() > start)
 }
 
-fn state_shows_native(state: &ImeState) -> bool {
+fn state_shows_native(state: &ImeState, include_preedit: bool) -> bool {
     !state.prediction
-        && (!state.preedit.is_empty()
+        && ((include_preedit && !state.preedit.is_empty())
             || state
                 .cloud_start
                 .map_or(!state.candidates.is_empty(), |start| {
@@ -981,9 +990,15 @@ impl CardEntrance {
     /// Start the 180 ms slide/fade entrance only when the AI card appears above
     /// a visible native panel (Rule 11). Linux offers this crate no cross-desktop
     /// reduced-motion preference.
-    pub(crate) fn update(&mut self, state: &ImeState, visible: bool, now: Instant) {
+    pub(crate) fn update(
+        &mut self,
+        state: &ImeState,
+        visible: bool,
+        include_preedit: bool,
+        now: Instant,
+    ) {
         let has_card = state_shows_card(state);
-        let has_native = state_shows_native(state);
+        let has_native = state_shows_native(state, include_preedit);
         if visible && has_card && has_native {
             if !self.had_card || !self.was_visible {
                 self.started = Some(now);
@@ -1012,8 +1027,20 @@ impl CardEntrance {
         }
     }
 
+    pub(crate) fn expire_if_finished(&mut self, now: Instant) {
+        if !self.is_active_at(now) {
+            self.started = None;
+        }
+    }
+
+    pub(crate) fn is_active_at(&self, now: Instant) -> bool {
+        self.started.is_some_and(|started| {
+            ai_card::entrance(now.saturating_duration_since(started), 1.0).is_some()
+        })
+    }
+
     pub(crate) fn is_active(&self) -> bool {
-        self.started.is_some()
+        self.is_active_at(Instant::now())
     }
 }
 
@@ -1174,6 +1201,20 @@ pub(crate) fn x11_monitor_rect_for_point<C: x11rb::connection::Connection>(
     select_monitor_rect(&monitors, point, fallback)
 }
 
+/// Maximum vertical body height that keeps an X11 panel on the larger side of
+/// the caret line inside `monitor` without clamping back over the caret.
+pub(crate) fn x11_available_panel_body_height(
+    caret_top: i32,
+    caret_bottom: i32,
+    monitor: MonitorRect,
+    caret_gap: i32,
+    shadow_inset: i32,
+) -> f32 {
+    let below_body = (monitor.y + monitor.height) - caret_bottom - caret_gap - shadow_inset;
+    let above_body = caret_top - monitor.y - caret_gap - shadow_inset;
+    below_body.max(above_body).max(64) as f32
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn x11_panel_position_with_options(
     caret_origin: (i32, i32),
@@ -1195,13 +1236,19 @@ pub(crate) fn x11_panel_position_with_options(
     let caret_bottom = caret_origin.1 + caret_height.max(0);
     let below_y = caret_bottom + caret_gap - inset;
     let above_y = caret_top - caret_gap - size.1 as i32 + inset;
+    let fits_below = below_y + size.1 as i32 <= mon_bottom;
+    let fits_above = above_y >= min_y;
     let y = if prefer_above {
-        if above_y >= min_y {
+        if fits_above {
             above_y
-        } else {
+        } else if fits_below || (mon_bottom - caret_bottom) >= (caret_top - min_y) {
             below_y
+        } else {
+            above_y
         }
-    } else if below_y + size.1 as i32 > mon_bottom {
+    } else if fits_below {
+        below_y
+    } else if fits_above || (caret_top - min_y) > (mon_bottom - caret_bottom) {
         above_y
     } else {
         below_y
@@ -1426,14 +1473,30 @@ impl X11OverlayPanel {
             return;
         }
         let monitor = self.monitor_for_anchor(anchor);
+        let include_preedit = !theme.ui.effective_embedded_composition();
+        let caret_height = effective_caret_height(anchor.height, self.renderer.scale);
+        let shadow_inset = self.renderer.shadow_inset(&theme, theme.panel.shadow);
+        let available_body_height = x11_available_panel_body_height(
+            anchor.y,
+            anchor.y + caret_height,
+            monitor,
+            self.caret_gap(),
+            shadow_inset,
+        );
         let now = Instant::now();
-        self.card_entrance.update(state, true, now);
-        let entrance = self.card_entrance.sample(self.renderer.scale, now);
-        let rendered = self.renderer.render_panel(
+        let entrance = if self.supports_alpha {
+            self.card_entrance.update(state, true, include_preedit, now);
+            self.card_entrance.sample(self.renderer.scale, now)
+        } else {
+            self.card_entrance.clear();
+            None
+        };
+        let rendered = self.renderer.render_panel_in_bounds(
             state,
             monitor.width as f32,
+            Some(available_body_height),
             &theme,
-            !theme.ui.effective_embedded_composition(),
+            include_preedit,
             true,
             false,
             self.pointer,
@@ -1508,9 +1571,9 @@ impl X11OverlayPanel {
         self.show_hint_pixels(&pixels, w, h, anchor);
     }
 
-    pub fn reposition(&mut self, anchor: CursorAnchor) {
+    pub fn reposition(&mut self, anchor: CursorAnchor) -> bool {
         if !self.visible || self.last_window_size.0 == 0 || self.last_window_size.1 == 0 {
-            return;
+            return false;
         }
         let (x, y) = self.window_origin(
             anchor,
@@ -1524,6 +1587,23 @@ impl X11OverlayPanel {
             .configure_window(self.panel_win, &ConfigureWindowAux::new().x(x).y(y))
             .ok();
         self.conn.flush().ok();
+        let new_hit = self
+            .conn
+            .query_pointer(self.panel_win)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|reply| {
+                reply.same_screen
+                    && reply.win_x >= 0
+                    && reply.win_y >= 0
+                    && (reply.win_x as u32) < self.last_window_size.0
+                    && (reply.win_y as u32) < self.last_window_size.1
+            })
+            .and_then(|reply| {
+                self.hit_areas
+                    .click_at(reply.win_x.into(), reply.win_y.into())
+            });
+        self.pointer.reposition(new_hit)
     }
 
     fn show_hint_pixels(&mut self, pixels: &[u8], w: u32, h: u32, anchor: CursorAnchor) {
@@ -1824,7 +1904,16 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         if let Some((_, _, _, stored_anchor)) = composition.as_mut() {
                             *stored_anchor = anchor;
                         }
-                        panel.reposition(anchor);
+                        if panel.reposition(anchor) {
+                            if let Some((state, _, slot, _)) = composition.as_ref() {
+                                let menu_display = slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_ref()
+                                    .map(|active| active.display());
+                                panel.show(menu_display.as_ref().unwrap_or(state), anchor);
+                            }
+                        }
                     }
                     OverlayPanelMessage::ModeHint { ascii_mode, anchor } => {
                         composition = None;
@@ -1907,6 +1996,16 @@ impl PanelRenderer {
         self.scale
     }
 
+    pub(crate) fn fallback_line_height(&self) -> i32 {
+        let font_size = self.theme_resolver.current().font.size;
+        ((font_size * 1.4).max(20.0) * self.scale).round().max(1.0) as i32
+    }
+
+    pub(crate) fn panel_shadow_inset(&self) -> i32 {
+        let theme = self.theme_resolver.current();
+        self.shadow_inset(&theme, theme.panel.shadow)
+    }
+
     pub fn hint_shadow_inset(&self) -> i32 {
         let theme = self.theme_resolver.current();
         self.shadow_inset(&theme, theme.mode_hint.shadow)
@@ -1957,6 +2056,7 @@ impl PanelRenderer {
         pointer: PanelPointerState,
         card_entrance: Option<(f32, f32)>,
     ) -> WaylandPanel {
+        let scale = crate::panel_scale::sanitize_scale(scale);
         if self.scale != scale {
             self.scale = scale;
             self.glyph_cache.get_mut().clear();
@@ -1992,6 +2092,18 @@ impl PanelRenderer {
                 self.render_text_hint_with_shadow(&model.text, theme, false);
             (pixels, width, height, PanelHitAreas::default(), Vec::new())
         };
+        if width == 0 || height == 0 || pixels.is_empty() {
+            return WaylandPanel {
+                pixels: Vec::new(),
+                raster_width: 0,
+                width: 0,
+                height: 0,
+                logical_width: 0,
+                logical_height: 0,
+                hit_areas: PanelHitAreas::default(),
+                box_rects: Vec::new(),
+            };
+        }
         let logical_width = (width as f64 / scale as f64).ceil().max(1.0) as u32;
         let logical_height = (height as f64 / scale as f64).ceil().max(1.0) as u32;
         let buffer_width = crate::panel_scale::logical_to_physical(logical_width, scale);
@@ -2036,7 +2148,13 @@ impl PanelRenderer {
         state: &ImeState,
         screen_width: f32,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
-        let rendered = self.render_panel_with_pointer(state, screen_width, PanelPointerState::default(), None);
+        let rendered = self.render_panel_with_pointer(
+            state,
+            screen_width,
+            None,
+            PanelPointerState::default(),
+            None,
+        );
         (rendered.pixels, rendered.width, rendered.height, rendered.hit_areas)
     }
 
@@ -2044,13 +2162,15 @@ impl PanelRenderer {
         &mut self,
         state: &ImeState,
         screen_width: f32,
+        available_body_height: Option<f32>,
         pointer: PanelPointerState,
         card_entrance: Option<(f32, f32)>,
     ) -> RenderedPanel {
         let theme = self.theme_resolver.current();
-        self.render_panel(
+        self.render_panel_in_bounds(
             state,
             screen_width,
+            available_body_height,
             &theme,
             true,
             true,
@@ -2734,6 +2854,32 @@ impl PanelRenderer {
         pointer: PanelPointerState,
         card_entrance: Option<(f32, f32)>,
     ) -> RenderedPanel {
+        self.render_panel_in_bounds(
+            state,
+            screen_width,
+            None,
+            theme,
+            include_preedit,
+            allow_shadow,
+            align_left_when_wider,
+            pointer,
+            card_entrance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel_in_bounds(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        available_body_height: Option<f32>,
+        theme: &keytao_theme::ResolvedImeTheme,
+        include_preedit: bool,
+        allow_shadow: bool,
+        align_left_when_wider: bool,
+        pointer: PanelPointerState,
+        card_entrance: Option<(f32, f32)>,
+    ) -> RenderedPanel {
         let theme = scaled_candidate_panel(theme);
         self.update_theme_font_with_weight(
             theme.font.effective_family.as_deref(),
@@ -3060,7 +3206,12 @@ impl PanelRenderer {
             let width_f = self
                 .s(theme.panel.min_width)
                 .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
-            let max_native_h = (self.s(theme.panel.max_height) - card_reserved_height).max(1.0);
+            let max_native_h = (self.s(theme.panel.max_height) - card_reserved_height)
+                .max(1.0)
+                .min(
+                    available_body_height
+                        .map_or(f32::INFINITY, |avail| (avail - card_reserved_height).max(1.0)),
+                );
             let height_f = (content_height + panel_pad_top + panel_pad_bottom).min(max_native_h);
 
             let Some(mut pm) =
@@ -3089,7 +3240,7 @@ impl PanelRenderer {
             let mut y = panel_pad_top;
             if let Some(preedit) = model.preedit.as_ref() {
                 let preedit_top = y + (header_row_height - preedit_size) * 0.5;
-                let baseline = self.centered_line_baseline(y, header_row_height, preedit_size);
+                let baseline = (preedit_top + preedit_size - 0.5 * self.scale).round();
                 if theme.ui.hide_candidate_panel {
                     draw_rounded_rect(
                         &mut pm,
@@ -3253,13 +3404,23 @@ impl PanelRenderer {
         let content_w = placement.width.ceil().max(1.0) as u32;
         let content_h = placement.height.ceil().max(1.0) as u32;
         let inset = shadow.map_or(0, |s| (s.margin * self.scale).ceil() as u32);
-        let total_w = (content_w + inset * 2).min(MAX_PIXMAP_WIDTH);
-        let total_h = (content_h + inset * 2).min(MAX_PIXMAP_HEIGHT);
+        let total_w = content_w
+            .saturating_add(inset.saturating_mul(2))
+            .min(MAX_PIXMAP_WIDTH);
+        let total_h = content_h
+            .saturating_add(inset.saturating_mul(2))
+            .min(MAX_PIXMAP_HEIGHT);
         let Some(mut canvas) = Pixmap::new(total_w, total_h) else {
             return RenderedPanel::empty();
         };
 
-        let (card_slide_y, card_opacity) = card_entrance.unwrap_or((0.0, 1.0));
+        // Without a compositor (24-bit X11), do not slide or alpha-fade the card
+        // inside a static XShape bounding box (which would expose a black strip).
+        let (card_slide_y, card_opacity) = if self.supports_alpha {
+            card_entrance.unwrap_or((0.0, 1.0))
+        } else {
+            (0.0, 1.0)
+        };
         let inset_f = inset as f32;
         let native_pos = native_box.as_ref().map(|(pm, radius, _)| {
             (
@@ -4920,9 +5081,21 @@ mod x11_shadow_tests {
             text: "明天见".into(),
             ..keytao_core::Candidate::default()
         }];
-        entrance.update(&suggestions, true, t0);
+        entrance.update(&suggestions, true, true, t0);
         assert!(!entrance.is_active());
         assert_eq!(entrance.sample(2.0, t0), None);
+
+        // Card alone with Wayland embedded preedit (include_preedit=false) does not animate.
+        let mut embedded_card_only = keytao_core::ImeState::empty();
+        embedded_card_only.preedit = "nihk".into();
+        embedded_card_only.cloud_start = Some(0);
+        embedded_card_only.candidates = vec![keytao_core::Candidate {
+            text: "你好世界".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        entrance.clear();
+        entrance.update(&embedded_card_only, true, false, t0);
+        assert!(!entrance.is_active());
 
         // Native panel appears, then AI card arrives above it -> starts 180 ms animation.
         let mut native_only = keytao_core::ImeState::empty();
@@ -4932,7 +5105,7 @@ mod x11_shadow_tests {
             ..keytao_core::Candidate::default()
         }];
         entrance.clear();
-        entrance.update(&native_only, true, t0);
+        entrance.update(&native_only, true, true, t0);
         assert!(!entrance.is_active());
 
         let mut with_card = native_only.clone();
@@ -4941,7 +5114,7 @@ mod x11_shadow_tests {
             text: "你好世界".into(),
             ..keytao_core::Candidate::default()
         });
-        entrance.update(&with_card, true, t0);
+        entrance.update(&with_card, true, true, t0);
         assert!(entrance.is_active());
         let start = entrance.sample(2.0, t0).expect("initial frame");
         assert!(start.0 > 0.0 && start.1 < 0.05);
@@ -4956,6 +5129,55 @@ mod x11_shadow_tests {
             None
         );
         assert!(!entrance.is_active());
+    }
+
+    #[test]
+    fn card_entrance_expires_after_180ms_even_without_sample() {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(250))
+            .unwrap();
+        let mut entrance = CardEntrance::default();
+        let mut state = keytao_core::ImeState::empty();
+        state.preedit = "nihk".into();
+        state.cloud_start = Some(1);
+        state.candidates = vec![
+            keytao_core::Candidate {
+                text: "你好".into(),
+                ..keytao_core::Candidate::default()
+            },
+            keytao_core::Candidate {
+                text: "你好世界".into(),
+                ..keytao_core::Candidate::default()
+            },
+        ];
+        entrance.update(&state, true, true, past);
+        // Even if SHM slots stayed busy and sample() was never called, is_active()
+        // must become false after 180 ms so the event loop never spins at 60 Hz.
+        assert!(!entrance.is_active());
+    }
+
+    #[test]
+    fn pointer_reposition_updates_hover_and_clears_stale_press() {
+        use super::{PanelClick, PanelPointerState};
+        let mut pointer = PanelPointerState::default();
+        assert!(pointer.press(Some(PanelClick::Candidate(0))));
+        assert_eq!(pointer.hovered, Some(PanelClick::Candidate(0)));
+        assert_eq!(pointer.pressed, Some(PanelClick::Candidate(0)));
+
+        // Moving to the same hit keeps the press intact (no spurious redraw).
+        assert!(!pointer.reposition(Some(PanelClick::Candidate(0))));
+        assert_eq!(pointer.pressed, Some(PanelClick::Candidate(0)));
+
+        // Moving the panel so a different item sits under the resting pointer
+        // updates hover and clears the stale press.
+        assert!(pointer.reposition(Some(PanelClick::Candidate(1))));
+        assert_eq!(pointer.hovered, Some(PanelClick::Candidate(1)));
+        assert_eq!(pointer.pressed, None);
+
+        // Moving the panel completely away clears hover too.
+        assert!(pointer.reposition(None));
+        assert_eq!(pointer.hovered, None);
+        assert_eq!(pointer.pressed, None);
     }
 }
 
@@ -7080,5 +7302,168 @@ mod tests {
         )
         .expect("wrap root image");
         pixmap.save_png(out_path).expect("save Xvfb screen PNG");
+    }
+
+    #[test]
+    fn review_f6_n1_n2_f4_regressions() {
+        let Some(source) = load_font() else {
+            eprintln!("skipping review regression tests: no CJK font found");
+            return;
+        };
+        let mut renderer = PanelRenderer::with_scale(source.clone(), 2.0).unwrap();
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.ui.embedded_composition = false;
+        let mut state = ImeState::empty();
+        state.preedit = "nihk".into();
+        state.cloud_start = Some(1);
+        state.candidates = vec![
+            Candidate {
+                text: "你好".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "你好世界".into(),
+                ..Candidate::default()
+            },
+        ];
+
+        // F6: zero and extreme scales are clamped safely without u32::MAX or panic.
+        let zero_wl = renderer.render_wayland(
+            Some(&state),
+            false,
+            0.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert!(
+            zero_wl.width > 0 && zero_wl.width <= 4096 && zero_wl.logical_width <= 4096,
+            "zero scale produced unsafe buffer {}x{} (logical {}x{})",
+            zero_wl.width,
+            zero_wl.height,
+            zero_wl.logical_width,
+            zero_wl.logical_height
+        );
+        let huge_wl = renderer.render_wayland(
+            Some(&state),
+            false,
+            10_000.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert!(
+            huge_wl.width > 0 && huge_wl.width <= 16_384 && huge_wl.height <= 16_384,
+            "huge scale produced unsafe buffer {}x{}",
+            huge_wl.width,
+            huge_wl.height
+        );
+
+        // N1: empty render (prediction=true, preedit non-empty, no candidates) returns 0x0.
+        let mut empty_pred = ImeState::empty();
+        empty_pred.prediction = true;
+        empty_pred.preedit = "x".into();
+        let empty_wl = renderer.render_wayland(
+            Some(&empty_pred),
+            false,
+            2.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert_eq!(
+            (empty_wl.width, empty_wl.height, empty_wl.logical_width),
+            (0, 0, 0),
+            "empty render must return 0x0 so Wayland hides the surface"
+        );
+
+        // N2: non-composited X11 entrance must not expose a [0,0,0,0] strip inside card box.
+        let mut non_comp = PanelRenderer::new_x11(source.clone(), false).unwrap();
+        let rendered = non_comp.render_panel(
+            &state,
+            1920.0,
+            &theme,
+            true,
+            true,
+            false,
+            PanelPointerState::default(),
+            Some((12.0, 0.0)),
+        );
+        assert_eq!(rendered.box_rects.len(), 2);
+        let card = rendered.box_rects[1];
+        let probe_x = (card.x + card.width * 0.5) as usize;
+        let probe_y = (card.y + 3.0) as usize;
+        let px_idx = (probe_y * rendered.width as usize + probe_x) * 4;
+        assert!(
+            rendered.pixels[px_idx + 3] > 200,
+            "non-composited card top strip must not be transparent/black: {:?}",
+            &rendered.pixels[px_idx..px_idx + 4]
+        );
+
+        // F4: tall vertical list + AI card on 1920x1080@2x with caret at y=500, h=40
+        // must not cover the caret line [500, 540].
+        let mut vert_theme = theme.clone();
+        vert_theme.panel.orientation = PanelOrientation::Vertical;
+        let mut tall = ImeState::empty();
+        tall.preedit = "nihk".into();
+        tall.cloud_start = Some(8);
+        for i in 0..8 {
+            tall.candidates.push(Candidate {
+                text: format!("候选词{i}"),
+                ..Candidate::default()
+            });
+        }
+        tall.candidates.push(Candidate {
+            text: "你好世界欢迎来到键道输入法".into(),
+            ..Candidate::default()
+        });
+        let mut r2 = PanelRenderer::with_scale(source, 2.0).unwrap();
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let avail_body = x11_available_panel_body_height(
+            500,
+            540,
+            monitor,
+            8,
+            r2.panel_shadow_inset(),
+        );
+        let out = r2.render_panel_in_bounds(
+            &tall,
+            monitor.width as f32,
+            Some(avail_body),
+            &vert_theme,
+            true,
+            true,
+            false,
+            PanelPointerState::default(),
+            None,
+        );
+        let (wx, wy) = x11_panel_position_with_options(
+            (400, 500),
+            40,
+            (out.width, out.height),
+            out.shadow_inset,
+            out.native_offset_x,
+            false,
+            monitor,
+            r2.screen_margin(),
+            8,
+        );
+        let body_top = wy + out.shadow_inset;
+        let body_bottom = wy + out.height as i32 - out.shadow_inset;
+        let covers_caret = body_top < 540 && body_bottom > 500;
+        assert!(
+            !covers_caret,
+            "panel body [{body_top}..{body_bottom}] at x={wx} covers caret [500..540] (total_h={} inset={})",
+            out.height,
+            out.shadow_inset
+        );
     }
 }

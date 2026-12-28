@@ -5,6 +5,8 @@
 pub struct SurroundingText {
     current: Option<Snapshot>,
     pending: Option<Snapshot>,
+    has_selection: bool,
+    pending_selection: bool,
 }
 
 struct Snapshot {
@@ -18,14 +20,26 @@ impl SurroundingText {
     /// cannot safely reproduce their native deletion behavior here.
     pub fn stage(&mut self, text: String, cursor: u32, anchor: u32) {
         self.current = None;
+        self.has_selection = false;
         let cursor = cursor as usize;
+        let anchor = anchor as usize;
+        self.pending_selection = cursor != anchor;
         self.pending =
-            (cursor == anchor as usize && cursor <= text.len() && text.is_char_boundary(cursor))
+            (cursor == anchor && cursor <= text.len() && text.is_char_boundary(cursor))
                 .then_some(Snapshot { text, cursor });
     }
 
     pub fn done(&mut self) {
         self.current = self.pending.take();
+        self.has_selection = std::mem::take(&mut self.pending_selection);
+    }
+
+    /// Apply a non-double-buffered surrounding-text update immediately
+    /// (used by `zwp_input_method_context_v1` on KDE/KWin).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set(&mut self, text: String, cursor: u32, anchor: u32) {
+        self.stage(text, cursor, anchor);
+        self.done();
     }
 
     /// Focus changes and our own edits invalidate both buffers. Never guess
@@ -33,14 +47,48 @@ impl SurroundingText {
     pub fn invalidate(&mut self) {
         self.current = None;
         self.pending = None;
+        self.has_selection = false;
+        self.pending_selection = false;
     }
 
     /// Verify that the authoritative surrounding text immediately before the
-    /// cursor ends with `expected`. Returns `None` when the host has not
-    /// provided a valid collapsed snapshot.
+    /// cursor ends with `expected`. Returns `Some(false)` when there is an
+    /// active non-empty selection or the text differs, and `None` when the
+    /// host has not provided a snapshot.
     pub fn matches_before_cursor(&self, expected: &str) -> Option<bool> {
+        if self.has_selection {
+            return Some(false);
+        }
         let snapshot = self.current.as_ref()?;
         Some(snapshot.text[..snapshot.cursor].ends_with(expected))
+    }
+
+    /// True when the host's surrounding text proves this correction's target is
+    /// no longer immediately before a collapsed caret.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn is_stale_replacement(
+        &self,
+        replace: Option<&str>,
+        replace_tail: Option<&str>,
+    ) -> bool {
+        let Some(expected) = replace_tail
+            .filter(|s| !s.is_empty())
+            .or_else(|| replace.filter(|s| !s.is_empty()))
+        else {
+            return false;
+        };
+        self.matches_before_cursor(expected) == Some(false)
+    }
+
+    /// Re-check right before deleting surrounding text to accept a correction.
+    /// Returns false when `replace_original` is missing or the surrounding text
+    /// before the caret differs (or has an active selection).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn allows_inline_replacement(&self, replace_original: Option<&str>) -> bool {
+        let Some(orig) = replace_original.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.matches_before_cursor(orig) != Some(false)
     }
 
     /// Consume one authoritative snapshot. Repeats must wait for a new one;
@@ -174,5 +222,13 @@ mod tests {
         let mut state = snapshot("中", 3);
         state.done();
         assert_eq!(state.take_delete(true), None);
+    }
+
+    #[test]
+    fn selection_rejects_inline_correction_match() {
+        let mut state = SurroundingText::default();
+        state.stage("格试".into(), 6, 3);
+        state.done();
+        assert_eq!(state.matches_before_cursor("格试"), Some(false));
     }
 }

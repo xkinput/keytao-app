@@ -61,10 +61,11 @@ use crate::{
     panel::{load_font, CardEntrance, PanelPointerState, PanelRenderer, WaylandPanel},
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
+    surrounding::SurroundingText,
     wayland_common::{
-        deadline_active, key_repeats, key_sym, mode_hint_deadline, poll_timeout_ms,
-        preedit_cursor_bytes, take_expired_deadline, KeyRepeat, WaylandPanelBuffers,
-        WaylandPanelScale,
+        deadline_active, key_repeats, key_sym, mode_hint_deadline, panel_poll_timeout_ms,
+        poll_timeout_ms, preedit_cursor_bytes, strip_stale_corrections, take_expired_deadline,
+        KeyRepeat, WaylandPanelBuffers, WaylandPanelScale,
     },
 };
 
@@ -129,6 +130,7 @@ struct App {
     /// Serial of the last `wl_keyboard::key`; `context.key` has to echo that
     /// one back, not the `commit_state` serial.
     last_key_serial: u32,
+    surrounding_text: SurroundingText,
     /// Keys whose press was handed to the client, so their release can be too.
     forwarded_keys: HashSet<u32>,
     key_repeat: KeyRepeat,
@@ -185,6 +187,7 @@ impl App {
             mods: 0,
             last_key_time: 0,
             last_key_serial: 0,
+            surrounding_text: SurroundingText::default(),
             forwarded_keys: HashSet::new(),
             key_repeat: KeyRepeat::default(),
             ascii_mode: false,
@@ -236,6 +239,7 @@ impl App {
         self.serial = 0;
         self.last_key_serial = 0;
         self.last_key_time = 0;
+        self.surrounding_text.invalidate();
         self.mods = 0;
         self.xkb_keymap = None;
         self.xkb_state = None;
@@ -266,17 +270,14 @@ impl App {
 
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let mut timeout = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
-        if self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
-            timeout = 16;
-        }
-        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
-            timeout = 50;
-        }
-        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
-            timeout = 250;
-        }
-        timeout
+        let base = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
+        panel_poll_timeout_ms(
+            base,
+            self.panel_visible && self.card_entrance.is_active(),
+            self.panel_buffers.available_slot().is_some(),
+            self.is_prediction_loading(),
+            self.deployment_text.is_some(),
+        )
     }
 
     fn refresh_deployment_hint(
@@ -320,7 +321,8 @@ impl App {
         if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
             return;
         }
-        let state = self.session.peek_state();
+        let mut state = self.session.peek_state();
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         if state.prediction
             || state.cloud_start.is_some()
             || state.prediction_loading
@@ -451,16 +453,17 @@ impl App {
         }
         let Some(slot) = self.panel_buffers.available_slot() else {
             self.panel_redraw_pending = true;
-            self.panel_hit_areas = PanelHitAreas::default();
-            self.panel_pointer.clear();
+            self.card_entrance.expire_if_finished(Instant::now());
             return;
         };
         self.panel_redraw_pending = false;
         let scale = self.panel_scale.scale(surface);
         let now = Instant::now();
+        let include_preedit = !theme.ui.effective_embedded_composition();
         let entrance = if text_hint.is_none() {
             if let Some(state) = state {
-                self.card_entrance.update(state, true, now);
+                self.card_entrance
+                    .update(state, true, include_preedit, now);
                 self.card_entrance.sample(scale, now)
             } else {
                 self.card_entrance.clear();
@@ -489,7 +492,8 @@ impl App {
             self.panel_pointer,
             entrance,
         );
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || pixels.is_empty() {
+            self.hide_panel_popup();
             return;
         }
         let buffer = match self
@@ -531,11 +535,12 @@ impl App {
         self.panel_hit_areas = hit_areas;
     }
 
-    fn show_panel(&mut self, state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
+    fn show_panel(&mut self, mut state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
         self.word_menu = None;
         // The content changes, so a press or hover on what was drawn before
         // must not carry over to what is drawn now.
         self.panel_pointer.clear();
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -586,34 +591,54 @@ impl App {
         tracing::info!("IME mode changed: {}", if ascii_mode { "EN" } else { "CN" });
     }
 
-    fn commit_state_to_context(&self, state: &ImeState, theme: &ResolvedImeTheme) {
+    fn commit_state_to_context(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
+        let allow_inline_replacement = state.delete_before > 0
+            && self
+                .surrounding_text
+                .allows_inline_replacement(state.replace_original.as_deref());
+        if state
+            .committed
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || !state.preedit.is_empty()
+            || self
+                .ime_state
+                .as_ref()
+                .is_some_and(|old| !old.preedit.is_empty())
+        {
+            self.surrounding_text.invalidate();
+        }
         let Some(ctx) = &self.context else { return };
         if let Some(committed) = &state.committed {
-            if state.delete_before > 0 {
-                if let Some(original) = state
-                    .replace_original
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    let (del_suffix, ins_suffix) =
-                        crate::surrounding::minimal_inline_replacement(original, committed);
-                    if !del_suffix.is_empty() {
-                        let before_bytes = del_suffix.len();
-                        ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+            if !committed.is_empty() {
+                if state.delete_before > 0 {
+                    if !allow_inline_replacement {
+                        tracing::debug!("KDE inline correction skipped: surrounding text mismatch");
+                    } else if let Some(original) = state
+                        .replace_original
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (del_suffix, ins_suffix) =
+                            crate::surrounding::minimal_inline_replacement(original, committed);
+                        if !del_suffix.is_empty() {
+                            let before_bytes = del_suffix.len();
+                            ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                        }
+                        if !ins_suffix.is_empty() {
+                            tracing::debug!(
+                                "KDE commit_string (correction): del={}B ins={} chars",
+                                del_suffix.len(),
+                                ins_suffix.chars().count()
+                            );
+                            ctx.commit_string(self.serial, ins_suffix.to_owned());
+                        }
                     }
-                    if !ins_suffix.is_empty() {
-                        tracing::debug!(
-                            "KDE commit_string (correction): del={}B ins={} chars",
-                            del_suffix.len(),
-                            ins_suffix.chars().count()
-                        );
-                        ctx.commit_string(self.serial, ins_suffix.to_owned());
-                    }
+                } else {
+                    tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
+                    tracing::trace!("KDE commit_string: {committed:?}");
+                    ctx.commit_string(self.serial, committed.clone());
                 }
-            } else {
-                tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
-                tracing::trace!("KDE commit_string: {committed:?}");
-                ctx.commit_string(self.serial, committed.clone());
             }
         }
         let has_floating_panel = self.kimpanel.is_some()
@@ -1049,13 +1074,27 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
         event: zwp_input_method_context_v1::Event,
         _: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         // Old context events must not reset the replacement's composition.
         if !state.context.as_ref().is_some_and(|live| live == proxy) {
             return;
         }
         match event {
+            zwp_input_method_context_v1::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.surrounding_text.set(text, cursor, anchor);
+                if let Some(mut shown) = state.ime_state.clone() {
+                    if strip_stale_corrections(&mut shown, &state.surrounding_text) {
+                        let theme = state.theme_resolver.current();
+                        state.update_kimpanel(&shown, &theme);
+                        state.show_panel(shown, &theme, qh);
+                    }
+                }
+            }
             zwp_input_method_context_v1::Event::CommitState { serial } => {
                 state.serial = serial;
             }
@@ -1066,6 +1105,7 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
             zwp_input_method_context_v1::Event::Reset => {
                 state.deployment.reset();
                 state.deployment_text = None;
+                state.surrounding_text.invalidate();
                 if let Some(kimpanel) = &state.kimpanel {
                     kimpanel.show_deployment_hint(None);
                 }
@@ -1511,7 +1551,9 @@ fn run_event_loop(
             app.fire_key_repeat(&qh);
         }
 
-        if app.card_entrance.is_active() || app.is_prediction_loading() {
+        if (app.card_entrance.is_active() || app.is_prediction_loading())
+            && app.panel_buffers.available_slot().is_some()
+        {
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }

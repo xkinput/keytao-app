@@ -72,9 +72,9 @@ use crate::{
     reload_bus,
     surrounding::SurroundingText,
     wayland_common::{
-        deadline_active, key_repeats, key_sym, mode_hint_deadline, poll_timeout_ms,
-        preedit_cursor_bytes, take_expired_deadline, tempfile, KeyRepeat, WaylandPanelBuffers,
-        WaylandPanelScale,
+        deadline_active, key_repeats, key_sym, mode_hint_deadline, panel_poll_timeout_ms,
+        poll_timeout_ms, preedit_cursor_bytes, strip_stale_corrections, take_expired_deadline,
+        tempfile, KeyRepeat, WaylandPanelBuffers, WaylandPanelScale,
     },
 };
 
@@ -361,16 +361,17 @@ impl App {
         }
         let Some(slot) = self.panel_buffers.available_slot() else {
             self.panel_redraw_pending = true;
-            self.panel_hit_areas = PanelHitAreas::default();
-            self.panel_pointer.clear();
+            self.card_entrance.expire_if_finished(Instant::now());
             return;
         };
         self.panel_redraw_pending = false;
         let scale = self.panel_scale.scale(surface);
         let now = Instant::now();
+        let include_preedit = !theme.ui.effective_embedded_composition();
         let entrance = if text_hint.is_none() {
             if let Some(state) = state {
-                self.card_entrance.update(state, true, now);
+                self.card_entrance
+                    .update(state, true, include_preedit, now);
                 self.card_entrance.sample(scale, now)
             } else {
                 self.card_entrance.clear();
@@ -399,7 +400,8 @@ impl App {
             self.panel_pointer,
             entrance,
         );
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || pixels.is_empty() {
+            self.hide_panel_popup();
             return;
         }
         let buffer = match self
@@ -440,11 +442,12 @@ impl App {
         self.panel_hit_areas = hit_areas;
     }
 
-    fn show_panel(&mut self, state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
+    fn show_panel(&mut self, mut state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
         self.word_menu = None;
         // The content changes, so a press or hover on what was drawn before
         // must not carry over to what is drawn now.
         self.panel_pointer.clear();
+        strip_stale_corrections(&mut state, &self.surrounding_text);
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -496,11 +499,10 @@ impl App {
     /// `zwp_input_method_v2.commit` prescribes.  Every path that produces a
     /// state goes through here so none of them can forget the preedit.
     fn apply_state_to_input_method(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
-        let surrounding_mismatch = state.delete_before > 0
-            && state
-                .replace_original
-                .as_deref()
-                .is_some_and(|orig| self.surrounding_text.matches_before_cursor(orig) == Some(false));
+        let allow_inline_replacement = state.delete_before > 0
+            && self
+                .surrounding_text
+                .allows_inline_replacement(state.replace_original.as_deref());
         if state
             .committed
             .as_deref()
@@ -517,7 +519,7 @@ impl App {
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
                 if state.delete_before > 0 {
-                    if surrounding_mismatch {
+                    if !allow_inline_replacement {
                         tracing::debug!("Wayland inline correction skipped: surrounding text mismatch");
                     } else if let Some(original) = state
                         .replace_original
@@ -602,21 +604,18 @@ impl App {
 
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let mut timeout = poll_timeout_ms([
+        let base = poll_timeout_ms([
             self.mode_hint_until,
             self.deactivate_deadline,
             self.key_repeat.next_deadline(),
         ]);
-        if self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
-            timeout = 16;
-        }
-        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
-            timeout = 50;
-        }
-        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
-            timeout = 250;
-        }
-        timeout
+        panel_poll_timeout_ms(
+            base,
+            self.panel_visible && self.card_entrance.is_active(),
+            self.panel_buffers.available_slot().is_some(),
+            self.is_prediction_loading(),
+            self.deployment_text.is_some(),
+        )
     }
 
     fn refresh_deployment_hint(
@@ -1198,6 +1197,14 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 // current, in the order the protocol lists them.
                 state.serial = state.serial.wrapping_add(1);
                 state.surrounding_text.done();
+                if state.panel_visible {
+                    if let Some(mut shown) = state.ime_state.clone() {
+                        if strip_stale_corrections(&mut shown, &state.surrounding_text) {
+                            let theme = state.theme_resolver.current();
+                            state.show_panel(shown, &theme, qh);
+                        }
+                    }
+                }
                 let next_active = state.pending_active.take();
                 match next_active {
                     Some(true) => {
@@ -1381,6 +1388,8 @@ impl Dispatch<ZwpInputPopupSurfaceV2, ()> for App {
             let show_mode_hint = deadline_active(state.mode_hint_until);
             if state.panel_surface.is_some() && (has_content || show_mode_hint) {
                 tracing::debug!("rerender_panel_after_rectangle");
+                state.pointer_pos = None;
+                state.panel_pointer.clear();
                 state.redraw_panel(qh);
             }
         }
@@ -1742,7 +1751,9 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             app.fire_key_repeat(&qh);
         }
 
-        if app.card_entrance.is_active() || app.is_prediction_loading() {
+        if (app.card_entrance.is_active() || app.is_prediction_loading())
+            && app.panel_buffers.available_slot().is_some()
+        {
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }

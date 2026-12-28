@@ -1,5 +1,17 @@
 //! Pure scale selection and logical-to-physical pixel conversion.
 
+pub const MIN_PANEL_SCALE: f32 = 0.5;
+pub const MAX_PANEL_SCALE: f32 = 8.0;
+
+/// Single scale sanitizer shared by X11, Wayland, and renderer entry points.
+pub fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(MIN_PANEL_SCALE, MAX_PANEL_SCALE)
+    } else {
+        1.0
+    }
+}
+
 pub fn select_scale(
     override_scale: Option<f32>,
     fractional_scale: Option<f32>,
@@ -16,15 +28,11 @@ pub fn select_scale(
                 .map(|scale| scale as f32)
         })
         .unwrap_or(1.0);
-    if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    }
+    sanitize_scale(scale)
 }
 
 pub fn logical_to_physical(logical_size: u32, scale: f32) -> u32 {
-    let scale = select_scale(Some(scale), None, None, []);
+    let scale = sanitize_scale(scale);
     (logical_size as f64 * scale as f64).round() as u32
 }
 
@@ -57,5 +65,14 @@ mod tests {
         assert_eq!(logical_to_physical(0, 1.25), 0);
         assert_eq!(logical_to_physical(101, f32::NAN), 101);
         assert_eq!(logical_to_physical(101, 0.0), 101);
+    }
+
+    #[test]
+    fn scale_selection_clamps_extreme_values_to_safe_bounds() {
+        assert_eq!(select_scale(None, None, Some(10_000), []), 8.0);
+        assert_eq!(select_scale(None, Some(1e9), None, []), 8.0);
+        assert_eq!(select_scale(None, Some(0.01), None, []), 0.5);
+        assert_eq!(select_scale(Some(99.0), None, None, []), 8.0);
+        assert_eq!(logical_to_physical(100, 10_000.0), 800);
     }
 }

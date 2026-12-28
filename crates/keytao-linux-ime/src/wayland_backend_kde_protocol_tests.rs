@@ -382,3 +382,43 @@ fn a_closed_wayland_socket_returns_an_error_instead_of_waiting_or_spinning() {
         .expect("closed socket must wake the backend");
     assert!(result.is_err(), "disconnect must reach the recovery path");
 }
+
+#[test]
+fn stale_correction_is_neither_shown_nor_deleted_on_kde() {
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0000;
+    compositor.activate(context_id);
+    compositor.requests();
+
+    // Send zwp_input_method_context_v1::Event::SurroundingText (opcode 0):
+    // text = "格式文本" (12 UTF-8 bytes + NUL = 13 -> padded to 16), cursor = 12, anchor = 12.
+    let text = "格式文本";
+    let mut args = vec![(text.len() + 1) as u32];
+    let mut padded = text.as_bytes().to_vec();
+    padded.push(0);
+    while padded.len() % 4 != 0 {
+        padded.push(0);
+    }
+    for chunk in padded.chunks_exact(4) {
+        args.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+    }
+    args.push(text.len() as u32);
+    args.push(text.len() as u32);
+    compositor.event(context_id, 0, &args);
+    compositor.dispatch();
+
+    // Stale correction targeting "格试文本" when surrounding text is already "格式文本".
+    let mut stale_commit = ImeState::empty();
+    stale_commit.prediction = true;
+    stale_commit.committed = Some("格式文本".into());
+    stale_commit.delete_before = 4;
+    stale_commit.replace_original = Some("格试文本".into());
+    let theme = ResolvedImeTheme::default();
+    compositor.app.commit_state_to_context(&stale_commit, &theme);
+    let requests = compositor.requests();
+    // Must not send delete_surrounding_text (opcode 5) or commit_string (opcode 1) for stale text.
+    assert!(
+        !requests.iter().any(|&(id, op)| id == context_id && (op == 1 || op == 5)),
+        "stale correction must not delete or commit on mismatch, got requests={requests:?}"
+    );
+}

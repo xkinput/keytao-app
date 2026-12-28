@@ -591,6 +591,58 @@ pub fn poll_timeout_ms(deadlines: impl IntoIterator<Item = Option<Instant>>) -> 
     (next - now).as_millis().min(i32::MAX as u128) as i32
 }
 
+/// Combine base deadlines with panel animation/loading/deployment timers.
+/// When no SHM buffer slot is free, animations and loading ticks do not arm
+/// short poll timeouts because the compositor's `wl_buffer::Release` event
+/// wakes the loop as soon as a slot becomes writable.
+pub fn panel_poll_timeout_ms(
+    base_timeout_ms: i32,
+    entrance_active: bool,
+    has_free_slot: bool,
+    prediction_loading: bool,
+    deployment_active: bool,
+) -> i32 {
+    let mut timeout = base_timeout_ms;
+    if entrance_active && has_free_slot && (timeout < 0 || timeout > 16) {
+        timeout = 16;
+    }
+    if prediction_loading && has_free_slot && (timeout < 0 || timeout > 50) {
+        timeout = 50;
+    }
+    if deployment_active && (timeout < 0 || timeout > 250) {
+        timeout = 250;
+    }
+    timeout
+}
+
+/// Strip post-commit inline-correction candidates whose target text is no longer
+/// immediately before the caret. Returns true if any stale candidate was removed.
+pub fn strip_stale_corrections(
+    state: &mut keytao_core::ImeState,
+    surrounding: &crate::surrounding::SurroundingText,
+) -> bool {
+    if !state.prediction {
+        return false;
+    }
+    let before = state.candidates.len();
+    state.candidates.retain(|candidate| {
+        !surrounding.is_stale_replacement(
+            candidate.replace.as_deref(),
+            candidate.replace_tail.as_deref(),
+        )
+    });
+    if state.candidates.len() == before {
+        return false;
+    }
+    if state.candidates.is_empty() {
+        state.prediction = false;
+        state.highlighted_candidate_index = 0;
+    } else if state.highlighted_candidate_index >= state.candidates.len() {
+        state.highlighted_candidate_index = 0;
+    }
+    true
+}
+
 pub fn tempfile(flags: libc::c_uint) -> std::io::Result<File> {
     let fd = unsafe { libc::memfd_create(c"keytao-shm".as_ptr(), flags) };
     if fd < 0 {
@@ -601,7 +653,10 @@ pub fn tempfile(flags: libc::c_uint) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_panel_pixels, panel_buffer_offset, preedit_cursor_bytes, repeat_timings};
+    use super::{
+        copy_panel_pixels, panel_buffer_offset, panel_poll_timeout_ms, preedit_cursor_bytes,
+        repeat_timings, strip_stale_corrections,
+    };
     use std::time::Duration;
 
     #[test]
@@ -641,5 +696,43 @@ mod tests {
             output,
             [1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn busy_shm_slots_never_arm_16ms_entrance_poll_spin() {
+        assert_eq!(panel_poll_timeout_ms(-1, true, true, false, false), 16);
+        assert_eq!(panel_poll_timeout_ms(-1, true, false, false, false), -1);
+        assert_eq!(panel_poll_timeout_ms(-1, false, true, false, false), -1);
+        assert_eq!(panel_poll_timeout_ms(-1, false, false, true, false), -1);
+        assert_eq!(panel_poll_timeout_ms(-1, false, true, true, false), 50);
+    }
+
+    #[test]
+    fn strip_stale_corrections_drops_mismatched_and_keeps_matching() {
+        let mut surrounding = crate::surrounding::SurroundingText::default();
+        surrounding.set("格式文本".into(), 12, 12);
+
+        let mut stale = keytao_core::ImeState::empty();
+        stale.prediction = true;
+        stale.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            replace_tail: Some("格试文本".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        assert!(strip_stale_corrections(&mut stale, &surrounding));
+        assert!(stale.candidates.is_empty());
+        assert!(!stale.prediction);
+
+        let mut fresh = keytao_core::ImeState::empty();
+        fresh.prediction = true;
+        fresh.candidates = vec![keytao_core::Candidate {
+            text: "格式化".into(),
+            replace: Some("格式".into()),
+            replace_tail: Some("格式文本".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        assert!(!strip_stale_corrections(&mut fresh, &surrounding));
+        assert_eq!(fresh.candidates.len(), 1);
     }
 }
