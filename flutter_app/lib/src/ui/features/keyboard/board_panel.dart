@@ -18,8 +18,8 @@ class BoardSizes extends StatelessWidget {
     children: [
       for (final (field, label, start, min, max) in const [
         ('height', '键盘高度', 238, 160.0, 420.0),
-        ('horizontalGap', '水平间距', 4, 0.0, 20.0),
-        ('verticalGap', '垂直间距', 6, 0.0, 20.0),
+        ('verticalGap', '行间距', 6, 0.0, 20.0),
+        ('horizontalGap', '列间距', 4, 0.0, 20.0),
         ('outerInset', '外边距', 6, 0.0, 24.0),
       ])
         SettingTile.stacked(

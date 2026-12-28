@@ -13,10 +13,21 @@ import 'view_fixture.dart';
 const _wanxiangAndEdgeSwitches = [
   SchemaSwitchDto(
     schemaId: 'wanxiang',
+    name: 'ascii_mode',
+    states: ['中文', '英文'],
+    options: [],
+    value: 0,
+    title: '中英文',
+    toggle: false,
+  ),
+  SchemaSwitchDto(
+    schemaId: 'wanxiang',
     name: 'emoji',
     states: ['💀', '😄'],
     options: [],
     value: 1,
+    title: '表情',
+    toggle: true,
   ),
   SchemaSwitchDto(
     schemaId: 'wanxiang',
@@ -24,6 +35,8 @@ const _wanxiangAndEdgeSwitches = [
     states: ['关闭预测', '上下文调频', '弹出预测'],
     options: ['user_predict_off', 'user_predict_reorder', 'user_predict_post'],
     value: 1,
+    title: '输入预测',
+    toggle: false,
   ),
   SchemaSwitchDto(
     schemaId: 'wanxiang',
@@ -31,6 +44,8 @@ const _wanxiangAndEdgeSwitches = [
     states: ['简体', '通繁', '港繁', '臺繁'],
     options: ['s2s', 's2t', 's2hk', 's2tw'],
     value: 1,
+    title: '简繁',
+    toggle: false,
   ),
   SchemaSwitchDto(
     schemaId: 'wanxiang',
@@ -44,6 +59,8 @@ const _wanxiangAndEdgeSwitches = [
       'chaifen_hint',
     ],
     value: 2,
+    title: '候选注释',
+    toggle: false,
   ),
   SchemaSwitchDto(
     schemaId: 'wanxiang',
@@ -51,6 +68,8 @@ const _wanxiangAndEdgeSwitches = [
     states: ['关闭长标签候选辅助提示', '仅首字展示长标签辅助提示', '全词展示长标签辅助与声调提示'],
     options: ['long_a', 'long_b', 'long_c'],
     value: 0,
+    title: '辅助提示',
+    toggle: false,
   ),
   SchemaSwitchDto(
     schemaId: 'wanxiang',
@@ -58,6 +77,17 @@ const _wanxiangAndEdgeSwitches = [
     states: ['仅此一项'],
     options: ['only_one'],
     value: 0,
+    title: '仅此一项',
+    toggle: false,
+  ),
+  SchemaSwitchDto(
+    schemaId: 'wanxiang',
+    name: 'english',
+    states: ['英文关', '英文开'],
+    options: [],
+    value: 1,
+    title: '英文候选',
+    toggle: true,
   ),
 ];
 
@@ -80,6 +110,8 @@ class _SwitchController extends ViewController {
                 states: item.states,
                 options: item.options,
                 value: value,
+                title: item.title,
+                toggle: item.toggle,
               )
             : item,
     ];
@@ -160,14 +192,30 @@ void main() {
             findsNothing,
           );
           expect(find.text('简体 / 通繁 / 港繁 / 臺繁'), findsNothing);
-          // Accessible group names stay intact for screen readers.
+          // Titles show above every choice and toggles come before choices.
+          for (final title in const [
+            '表情',
+            '英文候选',
+            '中英文',
+            '输入预测',
+            '简繁',
+            '候选注释',
+            '辅助提示',
+          ]) {
+            expect(find.text(title), findsOneWidget, reason: title);
+          }
           expect(
-            find.bySemanticsLabel('注释关 / 辅助码开 / 带调拼音 / 无调拼音 / 拆分提示'),
-            findsOneWidget,
+            tester.getTopLeft(find.text('英文候选')).dy,
+            lessThan(tester.getTopLeft(find.text('中英文')).dy),
           );
-          expect(find.bySemanticsLabel('简体 / 通繁 / 港繁 / 臺繁'), findsOneWidget);
+          expect(
+            tester.getTopLeft(find.text('表情')).dy,
+            lessThan(tester.getTopLeft(find.text('英文候选')).dy),
+          );
           // Every labelled option of every group is visible at once.
           for (final label in const [
+            '中文',
+            '英文',
             '关闭预测',
             '上下文调频',
             '弹出预测',
@@ -202,8 +250,8 @@ void main() {
               reason: 'cut label: ${paragraph.text.toPlainText()}',
             );
           }
-          // Emoji toggle label renders cleanly.
-          expect(find.text('😄'), findsOneWidget);
+          // Toggle shows its title, not its raw state emoji.
+          expect(find.text('😄'), findsNothing);
           semantics.dispose();
         },
       );
@@ -272,6 +320,8 @@ void main() {
         states: ['仅一态'],
         value: 0,
         options: [],
+        title: '仅一态',
+        toggle: true,
       ),
     ]);
     addTearDown(controller.dispose);
@@ -286,5 +336,37 @@ void main() {
     await tester.tap(find.byType(AppSwitch));
     await settle(tester);
     expect(controller.saved, ['one_label_toggle:1']);
+  });
+
+  testWidgets('falls back to states when title is empty', (tester) async {
+    final controller = _SwitchController(BridgePlatform.ios, const [
+      SchemaSwitchDto(
+        schemaId: 'old',
+        name: 'legacy_toggle',
+        states: ['关', '旧开关'],
+        value: 0,
+        options: [],
+        title: '',
+        toggle: true,
+      ),
+      SchemaSwitchDto(
+        schemaId: 'old',
+        name: 'legacy_choice',
+        states: ['甲', '乙'],
+        value: 0,
+        options: ['a', 'b'],
+        title: '',
+        toggle: false,
+      ),
+    ]);
+    addTearDown(controller.dispose);
+    await _pumpSwitches(
+      tester,
+      controller,
+      width: 390,
+      brightness: Brightness.light,
+    );
+    expect(find.text('旧开关'), findsOneWidget);
+    expect(find.text('甲 / 乙'), findsOneWidget);
   });
 }

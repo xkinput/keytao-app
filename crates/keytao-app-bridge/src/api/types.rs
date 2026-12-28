@@ -362,6 +362,8 @@ pub struct SchemaSwitchDto {
     pub states: Vec<String>,
     pub options: Vec<String>,
     pub value: u32,
+    pub title: String,
+    pub toggle: bool,
 }
 
 impl From<keytao_core::SchemaSwitchSetting> for SchemaSwitchDto {
@@ -372,6 +374,8 @@ impl From<keytao_core::SchemaSwitchSetting> for SchemaSwitchDto {
             states: value.states,
             options: value.options,
             value: value.value as u32,
+            title: value.title,
+            toggle: value.toggle,
         }
     }
 }

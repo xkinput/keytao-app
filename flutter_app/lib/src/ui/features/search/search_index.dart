@@ -266,7 +266,7 @@ List<SearchEntry> buildSearchIndex(
         icon: AppIcons.keyboard,
         name: '键盘方案',
         path: '皮肤与键盘',
-        keywords: const ['键盘方案', '全部键盘', '皮肤与键盘', '布局 导入'],
+        keywords: const ['键盘方案', '全部键盘', '皮肤与键盘', '布局 导入 行间距 列间距 垂直间距 水平间距 留白'],
         open: (context, c) => goSubPage(
           context,
           c,

@@ -11389,12 +11389,16 @@ impl SseDecode for crate::api::types::SchemaSwitchDto {
         let mut var_states = <Vec<String>>::sse_decode(deserializer);
         let mut var_options = <Vec<String>>::sse_decode(deserializer);
         let mut var_value = <u32>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_toggle = <bool>::sse_decode(deserializer);
         return crate::api::types::SchemaSwitchDto {
             schema_id: var_schemaId,
             name: var_name,
             states: var_states,
             options: var_options,
             value: var_value,
+            title: var_title,
+            toggle: var_toggle,
         };
     }
 }
@@ -14385,6 +14389,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::SchemaSwitchDto {
             self.states.into_into_dart().into_dart(),
             self.options.into_into_dart().into_dart(),
             self.value.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.toggle.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -16864,6 +16870,8 @@ impl SseEncode for crate::api::types::SchemaSwitchDto {
         <Vec<String>>::sse_encode(self.states, serializer);
         <Vec<String>>::sse_encode(self.options, serializer);
         <u32>::sse_encode(self.value, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <bool>::sse_encode(self.toggle, serializer);
     }
 }
 
