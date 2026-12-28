@@ -328,8 +328,8 @@ pub(crate) fn finish(id: usize) -> Result<String, Error> {
 
 /// Cancels an active `transcribe`, active streaming session, or waiting `finish`.
 /// Safe to call from inside a callback without deadlocking or joining the worker thread.
-/// When called from another thread, waits for a single running callback to return but not
-/// for an in-flight recognition pass.
+/// When called from another thread, waits for a running callback at most 200 ms, then returns
+/// without waiting for an in-flight recognition pass.
 pub(crate) fn cancel(id: usize) {
     let Some(handle) = table().get(id) else {
         return;
@@ -342,11 +342,12 @@ pub(crate) fn cancel(id: usize) {
         inner.active_session.clone()
     };
     if let Some(ctrl) = control {
-        ctrl.cancel();
+        let _ = ctrl.cancel();
     }
 }
 
-/// Removes `id` from the handle table, cancels any active work, and lets the last user free it.
+/// Removes `id` from the handle table, cancels any active work (waiting at most 200 ms for a
+/// running callback), and lets the last user free it.
 /// Safe to call twice, with an unknown/null ID, concurrently with `finish`, or from a callback.
 pub(crate) fn close(id: usize) {
     let Some(handle) = table().remove(id) else {
@@ -381,10 +382,14 @@ pub(crate) fn close(id: usize) {
         }
     }
 
-    if let Some(ctrl) = control {
-        ctrl.cancel();
+    // If `drop_sess` is Some, dropping it runs `Session::drop` which cancels with a single
+    // 200 ms callback wait cap and detaches rather than hanging if a callback is blocked.
+    // Otherwise (e.g. `finish()` checked out the session), cancel via `control` directly.
+    if drop_sess.is_some() {
+        drop(drop_sess);
+    } else if let Some(ctrl) = control {
+        let _ = ctrl.cancel();
     }
-    drop(drop_sess);
     drop(drop_rec);
 }
 

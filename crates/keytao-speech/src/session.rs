@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 use crate::audio::{
     FRAME_SAMPLES, NOISE_FLOOR_HOLD_RATIO, NOISE_FLOOR_MAX, NOISE_FLOOR_RATIO, SAMPLE_RATE,
@@ -54,6 +55,10 @@ pub struct Update {
     pub silence_ms: u32,
 }
 
+/// Maximum time `cancel` / `close` waits for a currently running update callback before
+/// returning anyway so callers holding a lock also taken by the callback can never hang.
+const CANCEL_CALLBACK_WAIT_MAX: Duration = Duration::from_millis(200);
+
 /// Soft capacity cap kept on reusable worker buffers during a session (2 s = 64 KB).
 const WORKER_BUF_SHRINK_CAP: usize = SAMPLE_RATE * 2;
 
@@ -95,10 +100,12 @@ impl SessionControl {
         cv.notify_one();
     }
 
-    /// Cancels the session and waits for any currently executing callback to finish,
-    /// without waiting for a recognition pass and without deadlocking if called from
-    /// inside the callback itself.
-    pub(crate) fn cancel(&self) {
+    /// Cancels the session and waits for a currently executing callback at most 200 ms,
+    /// without waiting for a recognition pass and without deadlocking if called from inside
+    /// the callback itself or while holding a lock that the callback also acquires.
+    /// Returns `true` if no callback is running on another thread when returning, or `false`
+    /// if the 200 ms limit elapsed while a callback was still executing.
+    pub(crate) fn cancel(&self) -> bool {
         self.cancel_flag.store(true, Ordering::Release);
         self.live_abort.store(true, Ordering::Release);
         let (lock, cv) = &*self.shared;
@@ -108,9 +115,18 @@ impl SessionControl {
         st.latest_update = None;
         cv.notify_all();
         let me = thread::current().id();
+        let deadline = Instant::now() + CANCEL_CALLBACK_WAIT_MAX;
         while st.in_callback && st.callback_thread != Some(me) {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next_st, wait_res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if wait_res.timed_out() {
+                break;
+            }
         }
+        !st.in_callback || st.callback_thread == Some(me)
     }
 
     pub(crate) fn is_worker_thread(&self) -> bool {
@@ -537,10 +553,11 @@ impl Session {
     }
 
     /// Cancels any active computation (stopping within < 100 ms) and stops the session.
-    /// Waits for a currently executing callback to return (if called from another thread),
-    /// but does not wait for an active recognition pass.
+    /// Waits for a currently executing callback at most 200 ms, then returns without
+    /// waiting for an active recognition pass. A caller holding a lock that its callback
+    /// also takes can receive one late update and must compare the session.
     pub fn cancel(&self) {
-        self.control.cancel();
+        let _ = self.control.cancel();
     }
 
     /// Stops the session (cancelling if not yet finished) and returns the underlying
@@ -574,13 +591,44 @@ impl Session {
             let _ = handle.join();
         }
     }
+
+    fn cancel_and_close_bounded(&mut self) {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        let cb_done = self.control.cancel();
+        if !cb_done || handle.thread().id() == thread::current().id() {
+            // Detach: callback is still blocked (likely on a lock held by this caller)
+            // or we are dropping from inside the worker thread itself.
+            return;
+        }
+        // Wait at most 200 ms for the worker to exit so normal closes reclaim resources
+        // synchronously while never hanging unconditionally.
+        let (lock, cv) = &*self.control.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + CANCEL_CALLBACK_WAIT_MAX;
+        while !st.worker_done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let (next_st, wait_res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let done = st.worker_done;
+        drop(st);
+        if done {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         if self.worker.is_some() {
-            self.cancel();
-            self.join_worker();
+            self.cancel_and_close_bounded();
         }
     }
 }
@@ -1056,5 +1104,74 @@ mod tests {
         }
         assert!(!cuts.is_empty(), "continuous speech > 15 s must force a cut");
         assert!(tr.open_pcm.len() < MAX_OPEN_SAMPLES);
+    }
+
+    #[test]
+    fn cancel_returns_within_200ms_when_callback_waits_on_caller_lock() {
+        use std::time::{Duration, Instant};
+
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                incoming: Vec::new(),
+                finishing: false,
+                cancelled: false,
+                closed_for_poll: false,
+                in_callback: false,
+                callback_thread: None,
+                worker_done: false,
+                latest_update: None,
+                update_seq: 0,
+                final_result: None,
+                recognizer: None,
+            }),
+            Condvar::new(),
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let live_abort = Arc::new(AtomicBool::new(false));
+        let ui_lock = Arc::new(Mutex::new(()));
+        let entered_cb = Arc::new(AtomicBool::new(false));
+
+        let shared_w = Arc::clone(&shared);
+        let ui_w = Arc::clone(&ui_lock);
+        let entered_w = Arc::clone(&entered_cb);
+        let worker = thread::spawn(move || {
+            {
+                let (lock, _) = &*shared_w;
+                let mut st = lock.lock().unwrap();
+                st.in_callback = true;
+                st.callback_thread = Some(thread::current().id());
+            }
+            let _guard = CallbackGuard { shared: &shared_w };
+            entered_w.store(true, Ordering::Release);
+            // Simulate UI callback waiting on a lock held by the caller of cancel().
+            let _ui = ui_w.lock().unwrap();
+        });
+
+        let ctrl = SessionControl {
+            shared,
+            cancel_flag,
+            live_abort,
+            worker_tid: worker.thread().id(),
+        };
+
+        // Main thread holds ui_lock while worker enters the callback and blocks on ui_lock.
+        let ui_guard = ui_lock.lock().unwrap();
+        let wait0 = Instant::now();
+        while !entered_cb.load(Ordering::Acquire) {
+            assert!(wait0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(10));
+
+        let t0 = Instant::now();
+        ctrl.cancel();
+        let dt = t0.elapsed();
+        drop(ui_guard);
+        worker.join().unwrap();
+
+        assert!(
+            dt >= Duration::from_millis(180) && dt < Duration::from_millis(500),
+            "cancel must wait at most ~200 ms for a blocked callback, took {dt:?}"
+        );
     }
 }

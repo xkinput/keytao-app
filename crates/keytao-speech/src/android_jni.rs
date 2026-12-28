@@ -16,6 +16,9 @@
 //!     external fun start(handle: Long, listener: SpeechUpdateListener?)
 //!     external fun push(handle: Long, samples: ShortArray, length: Int)
 //!     external fun finish(handle: Long): String
+//!     // `cancel` and `close` wait for a running `onUpdate` callback at most 200 ms, then return.
+//!     // A caller that holds a lock which its callback also takes can get one late update and
+//!     // must compare the session before applying it.
 //!     external fun cancel(handle: Long)
 //!     external fun close(handle: Long)
 //! }

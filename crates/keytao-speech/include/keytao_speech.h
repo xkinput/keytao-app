@@ -70,10 +70,16 @@ char * keytao_speech_session_finish(
     char * err_buf,
     size_t err_cap);
 
-/* Cancels any active transcribe call or streaming session (stops within <100 ms). */
+/* Cancels any active transcribe call or streaming session (stops within <100 ms).
+ * Waits for a currently running update callback at most 200 ms, then returns without hanging.
+ * A caller that holds a lock which its callback also takes can receive one late update and
+ * must compare the session. */
 void keytao_speech_cancel(KeytaoSpeechRecognizer * handle);
 
-/* Closes and frees the recognizer handle. */
+/* Closes and frees the recognizer handle.
+ * Waits for a currently running update callback at most 200 ms, then returns without hanging.
+ * A caller that holds a lock which its callback also takes can receive one late update and
+ * must compare the session. */
 void keytao_speech_close(KeytaoSpeechRecognizer * handle);
 
 #ifdef __cplusplus

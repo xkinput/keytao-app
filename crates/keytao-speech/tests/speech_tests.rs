@@ -1337,6 +1337,78 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         );
         keytao_speech_close(h);
     }
+
+    // 5. UI-lock contention: main thread holds a lock that the callback also takes, then calls
+    //    cancel() or close(). Both must return within ~200 ms (never hang) and allow the single
+    //    in-flight callback to finish once the caller unlocks.
+    struct UiLockState {
+        ui_lock: Mutex<u64>,
+        entered: AtomicBool,
+        completed: std::sync::atomic::AtomicUsize,
+    }
+    unsafe extern "C" fn ui_lock_cb(_u: *const KeytaoSpeechUpdate, ud: *mut c_void) {
+        let st = unsafe { &*(ud as *const UiLockState) };
+        st.entered.store(true, Ordering::Release);
+        let _g = st.ui_lock.lock().unwrap();
+        st.completed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    for test_close in [false, true] {
+        unsafe {
+            let h = keytao_speech_open(c_model.as_ptr(), err.as_mut_ptr(), err.len());
+            assert!(!h.is_null());
+            let st = Box::new(UiLockState {
+                ui_lock: Mutex::new(1),
+                entered: AtomicBool::new(false),
+                completed: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let ud = (&*st as *const UiLockState) as *mut c_void;
+            assert_eq!(
+                keytao_speech_session_start(h, Some(ui_lock_cb), ud, err.as_mut_ptr(), err.len()),
+                0
+            );
+
+            // Lock UI mutex BEFORE pushing audio so the first callback blocks on ui_lock.
+            let guard = st.ui_lock.lock().unwrap();
+            let silence = vec![0i16; SAMPLE_RATE * 2];
+            keytao_speech_session_push(h, silence.as_ptr(), silence.len());
+            let w0 = Instant::now();
+            while !st.entered.load(Ordering::Acquire) {
+                assert!(w0.elapsed() < Duration::from_secs(2), "ui_lock_cb never entered");
+                thread::sleep(Duration::from_millis(2));
+            }
+            thread::sleep(Duration::from_millis(10));
+
+            let t0 = Instant::now();
+            if test_close {
+                keytao_speech_close(h);
+            } else {
+                keytao_speech_cancel(h);
+            }
+            let dt = t0.elapsed();
+            assert!(
+                dt >= Duration::from_millis(180) && dt < Duration::from_millis(500),
+                "test_close={test_close}: expected ~200 ms bounded wait, got {dt:?}"
+            );
+
+            // Release UI lock so the single late callback can finish cleanly; no further updates fire.
+            drop(guard);
+            let w1 = Instant::now();
+            while st.completed.load(Ordering::Acquire) == 0 {
+                assert!(w1.elapsed() < Duration::from_secs(2), "late callback never completed");
+                thread::sleep(Duration::from_millis(2));
+            }
+            thread::sleep(Duration::from_millis(40));
+            assert_eq!(
+                st.completed.load(Ordering::Acquire),
+                1,
+                "test_close={test_close}: at most one late callback may run"
+            );
+            if !test_close {
+                keytao_speech_close(h);
+            }
+        }
+    }
 }
 
 #[test]
