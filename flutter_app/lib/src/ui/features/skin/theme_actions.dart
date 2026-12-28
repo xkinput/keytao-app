@@ -3,9 +3,23 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../rust/api/core.dart' as core;
+import '../../../rust/api/market.dart' show MarketKindDto;
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import '../market/market_share_page.dart';
 import 'theme_thumbnail.dart';
+
+/// Opens 「分享到在线市场」 pre-selected to this own theme.
+Future<void> shareThemeToMarket(
+  BuildContext context,
+  AppController controller,
+  String id,
+) => openMarketShare(
+  context,
+  controller,
+  kind: MarketKindDto.theme,
+  localId: id,
+);
 
 /// Asks for a new name and saves it.
 Future<void> renameTheme(

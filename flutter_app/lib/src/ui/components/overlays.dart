@@ -807,9 +807,19 @@ Future<bool> confirm(
     false;
 
 /// Shows a short message for four seconds. The same message starts again
-/// instead of piling up. It never takes a tap from what is below it.
-void showToast(BuildContext context, String message) =>
-    context.findAncestorStateOfType<_ToastHostState>()?._show(message);
+/// instead of piling up. Without an action it never takes a tap from what is
+/// below it; with [actionLabel] and [onAction] only the toast itself accepts
+/// taps.
+void showToast(
+  BuildContext context,
+  String message, {
+  String? actionLabel,
+  VoidCallback? onAction,
+}) => context.findAncestorStateOfType<_ToastHostState>()?._show(
+  message,
+  actionLabel: actionLabel,
+  onAction: onAction,
+);
 
 /// Holds the toasts above every page and dialog. KeyTaoTheme has one.
 class ToastHost extends StatefulWidget {
@@ -820,9 +830,15 @@ class ToastHost extends StatefulWidget {
   State<ToastHost> createState() => _ToastHostState();
 }
 
+typedef _ToastEntry = ({
+  Timer timer,
+  String? actionLabel,
+  VoidCallback? onAction,
+});
+
 class _ToastHostState extends State<ToastHost> {
   static const _time = Duration(seconds: 4);
-  final _toasts = <String, Timer>{};
+  final _toasts = <String, _ToastEntry>{};
   final _docks = <_ToastDockState>{};
   double _bottom = 0;
   bool _following = false;
@@ -830,8 +846,8 @@ class _ToastHostState extends State<ToastHost> {
   /// A pinned stage, the header and the navigation use the three blurs.
   bool _solid = false;
 
-  void _show(String message) {
-    _toasts.remove(message)?.cancel();
+  void _show(String message, {String? actionLabel, VoidCallback? onAction}) {
+    _toasts.remove(message)?.timer.cancel();
     if (MediaQuery.supportsAnnounceOf(context)) {
       unawaited(
         SemanticsService.sendAnnouncement(
@@ -848,12 +864,23 @@ class _ToastHostState extends State<ToastHost> {
             dock.context.findRenderObject()?.attached == true,
       );
       _bottom = _clearOfDocks();
-      _toasts[message] = Timer(_time, () {
-        if (mounted) setState(() => _toasts.remove(message));
-      });
+      _toasts[message] = (
+        timer: Timer(_time, () {
+          if (mounted) setState(() => _toasts.remove(message));
+        }),
+        actionLabel: actionLabel,
+        onAction: onAction,
+      );
     });
     if (!_following) WidgetsBinding.instance.addPostFrameCallback(_follow);
     _following = true;
+  }
+
+  void _dismiss(String message) {
+    final removed = _toasts.remove(message);
+    if (removed == null) return;
+    removed.timer.cancel();
+    if (mounted) setState(() {});
   }
 
   /// The keyboard and the bars come and go while a toast shows. This checks
@@ -899,8 +926,8 @@ class _ToastHostState extends State<ToastHost> {
 
   @override
   void dispose() {
-    for (final timer in _toasts.values) {
-      timer.cancel();
+    for (final entry in _toasts.values) {
+      entry.timer.cancel();
     }
     super.dispose();
   }
@@ -914,19 +941,29 @@ class _ToastHostState extends State<ToastHost> {
         left: AppSpace.s16,
         right: AppSpace.s16,
         bottom: _bottom,
-        child: IgnorePointer(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            spacing: AppSpace.s8,
-            children: [
-              for (final (index, message) in _toasts.keys.indexed)
-                _Toast(
-                  message,
-                  key: ValueKey(message),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s8,
+          children: [
+            for (final (index, entry) in _toasts.entries.indexed)
+              IgnorePointer(
+                ignoring:
+                    entry.value.actionLabel == null ||
+                    entry.value.onAction == null,
+                child: _Toast(
+                  entry.key,
+                  key: ValueKey(entry.key),
                   solid: _solid || index > 0,
+                  actionLabel: entry.value.actionLabel,
+                  onAction: entry.value.onAction == null
+                      ? null
+                      : () {
+                          _dismiss(entry.key);
+                          entry.value.onAction!();
+                        },
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
       ),
     ],
@@ -934,13 +971,22 @@ class _ToastHostState extends State<ToastHost> {
 }
 
 class _Toast extends StatelessWidget {
-  const _Toast(this.message, {super.key, required this.solid});
+  const _Toast(
+    this.message, {
+    super.key,
+    required this.solid,
+    this.actionLabel,
+    this.onAction,
+  });
   final String message;
   final bool solid;
+  final String? actionLabel;
+  final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
     final own = AppPalette.of(context), palette = solid ? own.opaque : own;
+    final hasAction = actionLabel != null && onAction != null;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: AppMotion.of(context, AppMotion.mid),
@@ -975,18 +1021,42 @@ class _Toast extends StatelessWidget {
             minHeight: AppDensity.of(context).isTouch ? 44 : 40,
             maxWidth: 480,
           ),
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSpace.s16,
-            vertical: AppSpace.s8,
+          padding: EdgeInsets.fromLTRB(
+            AppSpace.s16,
+            AppSpace.s8,
+            hasAction ? AppSpace.s8 : AppSpace.s16,
+            AppSpace.s8,
           ),
           decoration: FloatingSurface.decoration(palette),
-          child: Center(
-            widthFactor: 1,
-            heightFactor: 1,
-            child: Text(
-              message,
-              style: AppType.body.copyWith(color: palette.ink),
-            ),
+          child: PaletteScope(
+            palette: palette,
+            child: hasAction
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: AppSpace.s8,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          message,
+                          style: AppType.body.copyWith(color: palette.ink),
+                        ),
+                      ),
+                      AppButton(
+                        actionLabel!,
+                        rank: ButtonRank.ghost,
+                        small: true,
+                        onPress: onAction,
+                      ),
+                    ],
+                  )
+                : Center(
+                    widthFactor: 1,
+                    heightFactor: 1,
+                    child: Text(
+                      message,
+                      style: AppType.body.copyWith(color: palette.ink),
+                    ),
+                  ),
           ),
         ),
       ),

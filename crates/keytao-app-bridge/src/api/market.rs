@@ -1,0 +1,539 @@
+use crate::{
+    api::{core::theme_library_host, types::KeyboardImportPreviewDto},
+    runtime,
+};
+use keytao_app_core::market::{
+    self, InstalledMarketItem, MarketAuthor, MarketError, MarketErrorCode, MarketInstallResult,
+    MarketItem, MarketItemStatus, MarketKind, MarketListPage, MarketLoadedItem,
+    MarketLoadedKeyboard, MarketLoadedTheme, MarketMineResult, MarketReportReason,
+    MarketSharePreview,
+};
+use std::{collections::HashMap, fmt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketKindDto {
+    Theme,
+    Keyboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketItemStatusDto {
+    Published,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketReportReasonDto {
+    Infringement,
+    Sexual,
+    Violence,
+    Spam,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketErrorCodeDto {
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Invalid,
+    TextRejected,
+    TooLarge,
+    LimitReached,
+    RateLimited,
+    Unavailable,
+    Offline,
+    NeedsAppUpdate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketErrorDto {
+    pub code: MarketErrorCodeDto,
+    pub message: String,
+    pub retry_after_secs: Option<u32>,
+}
+
+impl fmt::Display for MarketErrorDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MarketErrorDto {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketAuthorDto {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketItemDto {
+    pub id: String,
+    pub kind: MarketKindDto,
+    pub name: String,
+    pub description: String,
+    pub author: MarketAuthorDto,
+    pub format_version: u32,
+    pub content_hash: String,
+    pub content_bytes: u64,
+    pub published_at: String,
+    pub status: Option<MarketItemStatusDto>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketListPageDto {
+    pub items: Vec<MarketItemDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketMineResultDto {
+    pub items: Vec<MarketItemDto>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketLoadedItemDto {
+    pub kind: MarketKindDto,
+    pub content_hash: String,
+    pub from_cache: bool,
+    pub light_preview_json: Option<String>,
+    pub dark_preview_json: Option<String>,
+    pub keyboard_preview: Option<KeyboardImportPreviewDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSharePreviewDto {
+    pub kind: MarketKindDto,
+    pub local_id: String,
+    pub default_name: String,
+    pub removed_own_pictures: bool,
+    pub content_bytes: u64,
+    pub light_preview_json: Option<String>,
+    pub dark_preview_json: Option<String>,
+    pub keyboard_preview: Option<KeyboardImportPreviewDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketInstallResultDto {
+    pub item_id: String,
+    pub kind: MarketKindDto,
+    pub local_id: String,
+    pub local_name: String,
+    pub disposition: String,
+    pub content_hash: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledMarketItemDto {
+    pub kind: MarketKindDto,
+    pub local_id: String,
+    pub content_hash: String,
+}
+
+fn runtime_err(message: String) -> MarketErrorDto {
+    MarketErrorDto {
+        code: MarketErrorCodeDto::Invalid,
+        message,
+        retry_after_secs: None,
+    }
+}
+
+impl From<MarketKindDto> for MarketKind {
+    fn from(value: MarketKindDto) -> Self {
+        match value {
+            MarketKindDto::Theme => Self::Theme,
+            MarketKindDto::Keyboard => Self::Keyboard,
+        }
+    }
+}
+
+impl From<MarketKind> for MarketKindDto {
+    fn from(value: MarketKind) -> Self {
+        match value {
+            MarketKind::Theme => Self::Theme,
+            MarketKind::Keyboard => Self::Keyboard,
+        }
+    }
+}
+
+impl From<MarketItemStatusDto> for MarketItemStatus {
+    fn from(value: MarketItemStatusDto) -> Self {
+        match value {
+            MarketItemStatusDto::Published => Self::Published,
+            MarketItemStatusDto::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<MarketItemStatus> for MarketItemStatusDto {
+    fn from(value: MarketItemStatus) -> Self {
+        match value {
+            MarketItemStatus::Published => Self::Published,
+            MarketItemStatus::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<MarketReportReasonDto> for MarketReportReason {
+    fn from(value: MarketReportReasonDto) -> Self {
+        match value {
+            MarketReportReasonDto::Infringement => Self::Infringement,
+            MarketReportReasonDto::Sexual => Self::Sexual,
+            MarketReportReasonDto::Violence => Self::Violence,
+            MarketReportReasonDto::Spam => Self::Spam,
+            MarketReportReasonDto::Other => Self::Other,
+        }
+    }
+}
+
+impl From<MarketErrorCode> for MarketErrorCodeDto {
+    fn from(value: MarketErrorCode) -> Self {
+        match value {
+            MarketErrorCode::Unauthorized => Self::Unauthorized,
+            MarketErrorCode::Forbidden => Self::Forbidden,
+            MarketErrorCode::NotFound => Self::NotFound,
+            MarketErrorCode::Invalid => Self::Invalid,
+            MarketErrorCode::TextRejected => Self::TextRejected,
+            MarketErrorCode::TooLarge => Self::TooLarge,
+            MarketErrorCode::LimitReached => Self::LimitReached,
+            MarketErrorCode::RateLimited => Self::RateLimited,
+            MarketErrorCode::Unavailable => Self::Unavailable,
+            MarketErrorCode::Offline => Self::Offline,
+            MarketErrorCode::NeedsAppUpdate => Self::NeedsAppUpdate,
+        }
+    }
+}
+
+impl From<MarketError> for MarketErrorDto {
+    fn from(value: MarketError) -> Self {
+        Self {
+            code: value.code.into(),
+            message: value.message,
+            retry_after_secs: value.retry_after_secs,
+        }
+    }
+}
+
+impl From<MarketAuthor> for MarketAuthorDto {
+    fn from(value: MarketAuthor) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+        }
+    }
+}
+
+impl From<MarketAuthorDto> for MarketAuthor {
+    fn from(value: MarketAuthorDto) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+        }
+    }
+}
+
+impl From<MarketItem> for MarketItemDto {
+    fn from(value: MarketItem) -> Self {
+        Self {
+            id: value.id,
+            kind: value.kind.into(),
+            name: value.name,
+            description: value.description,
+            author: value.author.into(),
+            format_version: value.format_version,
+            content_hash: value.content_hash,
+            content_bytes: value.content_bytes,
+            published_at: value.published_at,
+            status: value.status.map(Into::into),
+            note: value.note,
+        }
+    }
+}
+
+impl From<MarketItemDto> for MarketItem {
+    fn from(value: MarketItemDto) -> Self {
+        Self {
+            id: value.id,
+            kind: value.kind.into(),
+            name: value.name,
+            description: value.description,
+            author: value.author.into(),
+            format_version: value.format_version,
+            content_hash: value.content_hash,
+            content_bytes: value.content_bytes,
+            published_at: value.published_at,
+            status: value.status.map(Into::into),
+            note: value.note,
+        }
+    }
+}
+
+impl From<MarketListPage> for MarketListPageDto {
+    fn from(value: MarketListPage) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            next_cursor: value.next_cursor,
+        }
+    }
+}
+
+impl From<MarketMineResult> for MarketMineResultDto {
+    fn from(value: MarketMineResult) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<MarketInstallResult> for MarketInstallResultDto {
+    fn from(value: MarketInstallResult) -> Self {
+        Self {
+            item_id: value.item_id,
+            kind: value.kind.into(),
+            local_id: value.local_id,
+            local_name: value.local_name,
+            disposition: value.disposition,
+            content_hash: value.content_hash,
+            warnings: value.warnings,
+        }
+    }
+}
+
+impl From<InstalledMarketItem> for InstalledMarketItemDto {
+    fn from(value: InstalledMarketItem) -> Self {
+        Self {
+            kind: value.kind.into(),
+            local_id: value.local_id,
+            content_hash: value.content_hash,
+        }
+    }
+}
+
+fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, MarketErrorDto> {
+    match item {
+        MarketLoadedItem::Theme(MarketLoadedTheme {
+            light_preview_json,
+            dark_preview_json,
+            content_hash,
+            from_cache,
+        }) => Ok(MarketLoadedItemDto {
+            kind: MarketKindDto::Theme,
+            content_hash,
+            from_cache,
+            light_preview_json: Some(light_preview_json),
+            dark_preview_json: Some(dark_preview_json),
+            keyboard_preview: None,
+        }),
+        MarketLoadedItem::Keyboard(MarketLoadedKeyboard {
+            preview,
+            content_hash,
+            from_cache,
+        }) => Ok(MarketLoadedItemDto {
+            kind: MarketKindDto::Keyboard,
+            content_hash,
+            from_cache,
+            light_preview_json: None,
+            dark_preview_json: None,
+            keyboard_preview: Some(runtime::dto(preview).map_err(runtime_err)?),
+        }),
+    }
+}
+
+fn share_preview_to_dto(
+    preview: MarketSharePreview,
+) -> Result<MarketSharePreviewDto, MarketErrorDto> {
+    Ok(MarketSharePreviewDto {
+        kind: preview.kind.into(),
+        local_id: preview.local_id,
+        default_name: preview.default_name,
+        removed_own_pictures: preview.removed_own_pictures,
+        content_bytes: preview.content_bytes,
+        light_preview_json: preview.light_preview_json,
+        dark_preview_json: preview.dark_preview_json,
+        keyboard_preview: preview
+            .keyboard_preview
+            .map(runtime::dto)
+            .transpose()
+            .map_err(runtime_err)?,
+    })
+}
+
+pub async fn market_list(
+    kind: MarketKindDto,
+    query: Option<String>,
+    cursor: Option<String>,
+) -> Result<MarketListPageDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::list(&core, kind.into(), query.as_deref(), cursor.as_deref())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_get_item(id: String) -> Result<MarketItemDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::get_item(&core, &id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_mine() -> Result<MarketMineResultDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::mine(&core)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_report(
+    id: String,
+    reason: MarketReportReasonDto,
+    detail: Option<String>,
+) -> Result<(), MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::report(&core, &id, reason.into(), detail.as_deref())
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn market_update(
+    id: String,
+    name: Option<String>,
+    description: Option<String>,
+) -> Result<MarketItemDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::update(&core, &id, name.as_deref(), description.as_deref())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_withdraw(id: String) -> Result<(), MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::withdraw(&core, &id).await.map_err(Into::into)
+}
+
+pub async fn market_load(item: MarketItemDto) -> Result<MarketLoadedItemDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    let host = theme_library_host().map_err(runtime_err)?;
+    let loaded = market::load(&core, &host, &item.into())
+        .await
+        .map_err(MarketErrorDto::from)?;
+    loaded_item_to_dto(loaded)
+}
+
+pub fn market_share_preview(
+    kind: MarketKindDto,
+    local_id: String,
+) -> Result<MarketSharePreviewDto, MarketErrorDto> {
+    let host = theme_library_host().map_err(runtime_err)?;
+    let preview =
+        market::share_preview(&host, kind.into(), &local_id).map_err(MarketErrorDto::from)?;
+    share_preview_to_dto(preview)
+}
+
+pub async fn market_share(
+    kind: MarketKindDto,
+    local_id: String,
+    name: String,
+    description: String,
+) -> Result<MarketItemDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    let host = theme_library_host().map_err(runtime_err)?;
+    market::share(&core, &host, kind.into(), &local_id, &name, &description)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_install(
+    item: MarketItemDto,
+) -> Result<MarketInstallResultDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    let host = theme_library_host().map_err(runtime_err)?;
+    market::install(&core, &host, &item.into())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub fn market_installed_items() -> Result<HashMap<String, InstalledMarketItemDto>, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    let host = theme_library_host().map_err(runtime_err)?;
+    market::installed_items(&core, &host)
+        .map(|items| items.into_iter().map(|(k, v)| (k, v.into())).collect())
+        .map_err(Into::into)
+}
+
+pub fn market_blocked_authors() -> Result<Vec<String>, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    Ok(market::blocked_authors(&core))
+}
+
+pub fn market_block_author(author_id: String) -> Result<(), MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::block_author(&core, &author_id).map_err(Into::into)
+}
+
+pub fn market_unblock_author(author_id: String) -> Result<(), MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::unblock_author(&core, &author_id).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn market_item_and_error_dtos_round_trip_all_variants() {
+        let item = MarketItem {
+            id: "mk-42".into(),
+            kind: MarketKind::Theme,
+            name: "Ink".into(),
+            description: "Minimal".into(),
+            author: MarketAuthor {
+                id: "auth-1".into(),
+                name: "键友".into(),
+            },
+            format_version: 3,
+            content_hash: "a".repeat(64),
+            content_bytes: 512,
+            published_at: "2026-12-28T00:00:00Z".into(),
+            status: Some(MarketItemStatus::Hidden),
+            note: Some("审核隐藏".into()),
+        };
+        let dto: MarketItemDto = item.clone().into();
+        let back: MarketItem = dto.into();
+        assert_eq!(back, item);
+
+        for (core_code, dto_code) in [
+            (MarketErrorCode::Unauthorized, MarketErrorCodeDto::Unauthorized),
+            (MarketErrorCode::Forbidden, MarketErrorCodeDto::Forbidden),
+            (MarketErrorCode::NotFound, MarketErrorCodeDto::NotFound),
+            (MarketErrorCode::Invalid, MarketErrorCodeDto::Invalid),
+            (MarketErrorCode::TextRejected, MarketErrorCodeDto::TextRejected),
+            (MarketErrorCode::TooLarge, MarketErrorCodeDto::TooLarge),
+            (MarketErrorCode::LimitReached, MarketErrorCodeDto::LimitReached),
+            (MarketErrorCode::RateLimited, MarketErrorCodeDto::RateLimited),
+            (MarketErrorCode::Unavailable, MarketErrorCodeDto::Unavailable),
+            (MarketErrorCode::Offline, MarketErrorCodeDto::Offline),
+            (MarketErrorCode::NeedsAppUpdate, MarketErrorCodeDto::NeedsAppUpdate),
+        ] {
+            let err = MarketError {
+                code: core_code,
+                message: "测试中文提示".into(),
+                retry_after_secs: Some(12),
+            };
+            let err_dto: MarketErrorDto = err.into();
+            assert_eq!(err_dto.code, dto_code);
+            assert_eq!(err_dto.message, "测试中文提示");
+            assert_eq!(err_dto.retry_after_secs, Some(12));
+        }
+    }
+}

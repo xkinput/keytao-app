@@ -97,7 +97,7 @@ fn linux_editor_platform(
     }
 }
 
-fn theme_path(host: &impl ImeHost) -> Result<PathBuf, String> {
+pub(crate) fn theme_path(host: &impl ImeHost) -> Result<PathBuf, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     return Ok(host.user_root()?.join("theme.yaml"));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

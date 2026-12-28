@@ -117,6 +117,7 @@ const _previews = {
   'MobileKeyboardPreview',
   'CandidatePanelPreview',
   'ThemeThumbnail',
+  'MarketLoadedThumb',
 };
 
 /// Of a page, the glass is its header, its bottom navigation bar, or a surface

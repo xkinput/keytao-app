@@ -20,6 +20,7 @@ abstract final class AppIcons {
   static const book = IconData(0xea39, fontFamily: _family);
   static const books = IconData(0xeff2, fontFamily: _family);
   static const brandGithub = IconData(0xec1c, fontFamily: _family);
+  static const buildingStore = IconData(0xea4e, fontFamily: _family);
   static const calendar = IconData(0xea53, fontFamily: _family);
   static const check = IconData(0xea5e, fontFamily: _family);
   static const chevronDown = IconData(0xea5f, fontFamily: _family);
@@ -33,6 +34,7 @@ abstract final class AppIcons {
   static const clipboard = IconData(0xea6f, fontFamily: _family);
   static const clockHour4 = IconData(0xf319, fontFamily: _family);
   static const cloud = IconData(0xea76, fontFamily: _family);
+  static const cloudOff = IconData(0xed3e, fontFamily: _family);
   static const code = IconData(0xea77, fontFamily: _family);
   static const colorPicker = IconData(0xebe6, fontFamily: _family);
   static const copy = IconData(0xea7a, fontFamily: _family);
@@ -40,6 +42,7 @@ abstract final class AppIcons {
   static const cpu = IconData(0xef8e, fontFamily: _family);
   static const cursorText = IconData(0xee6d, fontFamily: _family);
   static const deviceMobile = IconData(0xea8a, fontFamily: _family);
+  static const devices = IconData(0xeb87, fontFamily: _family);
   static const dots = IconData(0xea95, fontFamily: _family);
   static const download = IconData(0xea96, fontFamily: _family);
   static const externalLink = IconData(0xea99, fontFamily: _family);

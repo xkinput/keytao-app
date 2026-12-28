@@ -2001,7 +2001,7 @@ pub fn set_schema_switch(
     .map_err(|error| error.to_string())
 }
 
-fn theme_library_host() -> Result<crate::host::BridgeHost, String> {
+pub(crate) fn theme_library_host() -> Result<crate::host::BridgeHost, String> {
     let state = runtime::state()?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     state.host.require_default_theme_root()?;

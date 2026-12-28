@@ -43,6 +43,7 @@ class PageScaffold extends StatefulWidget {
     this.gap = AppSpace.s32,
     this.children = const [],
     this.sliver,
+    this.onRefresh,
   });
 
   final String title;
@@ -66,6 +67,9 @@ class PageScaffold extends StatefulWidget {
 
   /// A long list that is built while it scrolls, below [children].
   final Widget? sliver;
+
+  /// Pull-to-refresh callback for touch pages.
+  final Future<void> Function()? onRefresh;
 
   @override
   State<PageScaffold> createState() => _PageScaffoldState();
@@ -140,27 +144,38 @@ class _PageScaffoldState extends State<PageScaffold> {
               );
               // A pinned stage would leave a low window no room for the page.
               final pinned = widget.sticky != null && box.maxHeight >= 600;
+              final scroll = NotificationListener<ScrollMetricsNotification>(
+                onNotification: (note) =>
+                    note.depth == 0 && _sync(note.metrics),
+                child: NotificationListener<ScrollUpdateNotification>(
+                  onNotification: (note) =>
+                      note.depth == 0 &&
+                      _sync(note.metrics, note.scrollDelta ?? 0),
+                  child: CustomScrollView(
+                    physics: widget.onRefresh == null
+                        ? null
+                        : const AlwaysScrollableScrollPhysics(),
+                    slivers: _slivers(
+                      bar: bar,
+                      side: side,
+                      inset: inset,
+                      pinned: pinned,
+                      end: phone ? AppSpace.s32 : AppSpace.s48,
+                    ),
+                  ),
+                ),
+              );
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  NotificationListener<ScrollMetricsNotification>(
-                    onNotification: (note) =>
-                        note.depth == 0 && _sync(note.metrics),
-                    child: NotificationListener<ScrollUpdateNotification>(
-                      onNotification: (note) =>
-                          note.depth == 0 &&
-                          _sync(note.metrics, note.scrollDelta ?? 0),
-                      child: CustomScrollView(
-                        slivers: _slivers(
-                          bar: bar,
-                          side: side,
-                          inset: inset,
-                          pinned: pinned,
-                          end: phone ? AppSpace.s32 : AppSpace.s48,
-                        ),
-                      ),
-                    ),
-                  ),
+                  if (widget.onRefresh case final onRefresh?)
+                    RefreshIndicator(
+                      edgeOffset: inset.top + bar,
+                      onRefresh: onRefresh,
+                      child: scroll,
+                    )
+                  else
+                    scroll,
                   if (!squeezed)
                     Positioned(
                       left: 0,

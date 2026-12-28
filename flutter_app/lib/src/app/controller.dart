@@ -7392,6 +7392,21 @@ class AppController extends ChangeNotifier {
     ];
   }
 
+  int _keyboardLibraryRevision = 0;
+
+  /// Re-reads the keyboard library without acquiring [run]; the newest read
+  /// wins and older results are ignored.
+  Future<void> reloadKeyboardLibrary() async {
+    if (_disposed) return;
+    final revision = ++_keyboardLibraryRevision;
+    try {
+      final library = await core.getKeyboardLibrary();
+      if (_disposed || revision != _keyboardLibraryRevision) return;
+      keyboards = library;
+      _changed();
+    } catch (_) {}
+  }
+
   Future<void> _refreshKeyboardLibrary() async {
     try {
       await _readKeyboardLibrary(_recommendationSchemaKey);
@@ -7667,6 +7682,14 @@ class AppController extends ChangeNotifier {
         }
       }
     } catch (_) {}
+  }
+
+  /// Signals listeners that a theme was added or changed outside
+  /// [themeLibraryAction], without locking or waiting on another action.
+  void notifyThemeLibraryChanged() {
+    if (_disposed) return;
+    themeLibraryRevision++;
+    _changed();
   }
 
   Future<T> themeLibraryAction<T>(
