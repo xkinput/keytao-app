@@ -910,6 +910,7 @@ fn run_dictation<W: Write>(
 
     // Run `sess.finish()` on a worker thread so stdin Cancel / NextStart / EOF and
     // periodic `converting` heartbeats are handled without blocking the main loop.
+    let cancel_handle = sess.cancel_handle();
     drive_finish_wait(
         id,
         &preview,
@@ -930,15 +931,23 @@ fn run_dictation<W: Write>(
                     let rec = sess.into_recognizer();
                     let _ = finish_tx.send((res, Some(rec)));
                 })?;
-            Ok(finish_rx)
+            Ok(FinishTask {
+                rx: finish_rx,
+                cancel: move || cancel_handle.cancel(),
+            })
         },
     )
 }
 
 type FinishWorkerResult = (Result<String, SpeechError>, Option<Recognizer>);
 
+struct FinishTask<C> {
+    rx: Receiver<FinishWorkerResult>,
+    cancel: C,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn drive_finish_wait<W: Write, F>(
+fn drive_finish_wait<W: Write, F, C>(
     id: u64,
     preview: &str,
     no_mic_if_empty: bool,
@@ -952,10 +961,14 @@ fn drive_finish_wait<W: Write, F>(
     spawn_finish: F,
 ) -> DictationOutcome
 where
-    F: FnOnce() -> io::Result<Receiver<FinishWorkerResult>>,
+    F: FnOnce() -> io::Result<FinishTask<C>>,
+    C: FnOnce(),
 {
-    let finish_rx = match spawn_finish() {
-        Ok(rx) => rx,
+    let FinishTask {
+        rx: finish_rx,
+        cancel: cancel_finish,
+    } = match spawn_finish() {
+        Ok(task) => task,
         Err(_) => {
             let send_ok = send_frame(
                 out,
@@ -1001,6 +1014,7 @@ where
                     text: preview.to_string(),
                 },
             ) {
+                cancel_finish();
                 let deadline = Instant::now() + limits.close_timeout;
                 let _ = close_resources_bounded(audio_stream, None, model_path, model_slot, deadline);
                 return DictationOutcome::ExitNow;
@@ -1011,6 +1025,7 @@ where
         match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
             Ok(StdinEvent::Message(ClientMessage::Cancel { id: cid })) if cid == id => {
                 return finish_cancelled_converting(
+                    cancel_finish,
                     audio_stream,
                     finish_rx,
                     model_path,
@@ -1025,6 +1040,7 @@ where
                 mic: nmic,
             })) if nid > id => {
                 return finish_cancelled_converting(
+                    cancel_finish,
                     audio_stream,
                     finish_rx,
                     model_path,
@@ -1039,6 +1055,10 @@ where
             }
             Ok(StdinEvent::Eof | StdinEvent::ProtocolError)
             | Err(RecvTimeoutError::Disconnected) => {
+                cancel_finish();
+                if let Some(stream) = audio_stream.as_ref() {
+                    stream.request_cancel();
+                }
                 return DictationOutcome::ExitNow;
             }
             Ok(StdinEvent::Message(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -1112,7 +1132,8 @@ where
     DictationOutcome::Idle
 }
 
-fn finish_cancelled_converting(
+fn finish_cancelled_converting<C: FnOnce()>(
+    cancel_finish: C,
     mut audio_stream: Option<AudioStream>,
     finish_rx: Receiver<FinishWorkerResult>,
     model_path: &Path,
@@ -1120,6 +1141,7 @@ fn finish_cancelled_converting(
     close_timeout: Duration,
     on_clean: DictationOutcome,
 ) -> DictationOutcome {
+    cancel_finish();
     let deadline = Instant::now() + close_timeout;
     if let Some(stream) = audio_stream.take() {
         stream.request_cancel();
@@ -1517,7 +1539,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(160));
                     let _ = tx.send((Ok("final text".to_string()), None));
                 });
-                Ok(rx)
+                Ok(FinishTask { rx, cancel: || {} })
             },
         );
         assert!(matches!(outcome, DictationOutcome::Idle));
@@ -1564,7 +1586,7 @@ mod tests {
             &mut model_slot,
             DictationLimits::default(),
             &mut last_sent,
-            || Err(io::Error::other("simulated spawn failure")),
+            || -> io::Result<FinishTask<fn()>> { Err(io::Error::other("simulated spawn failure")) },
         );
         assert!(matches!(outcome1, DictationOutcome::Idle));
         assert_eq!(
@@ -1595,7 +1617,7 @@ mod tests {
                     let _keep = tx;
                     panic!("simulated worker crash");
                 });
-                Ok(rx)
+                Ok(FinishTask { rx, cancel: || {} })
             },
         );
         assert!(matches!(outcome2, DictationOutcome::Idle));
@@ -1605,6 +1627,103 @@ mod tests {
                 id: 7,
                 code: ErrorCode::Failed,
             }]
+        );
+    }
+
+    #[test]
+    fn finish_cancel_and_eof_stop_computation_without_leaking_result() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let model_path = PathBuf::from("/fake/cancel-converting.gguf");
+        let mut model_slot = ModelSlot::Empty;
+
+        // 1. Cancel during converting invokes cancel handle immediately, waits for the cancelled
+        //    worker to hand back cleanly, emits zero frames, and returns Idle.
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_w = Arc::clone(&cancelled);
+        let cancelled_cb = Arc::clone(&cancelled);
+        let mut out = Vec::new();
+        let mut last_sent = Instant::now();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let _ = stdin_tx.send(StdinEvent::Message(ClientMessage::Cancel { id: 8 }));
+        });
+        let t0 = Instant::now();
+        let outcome = drive_finish_wait(
+            8,
+            "preview",
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &model_path,
+            &mut model_slot,
+            DictationLimits::default(),
+            &mut last_sent,
+            || {
+                let (tx, rx) = mpsc::sync_channel(1);
+                thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !cancelled_w.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let res = if cancelled_w.load(Ordering::Acquire) {
+                        Err(SpeechError::Cancelled)
+                    } else {
+                        Ok("stale text".into())
+                    };
+                    let _ = tx.send((res, None));
+                });
+                Ok(FinishTask {
+                    rx,
+                    cancel: move || cancelled_cb.store(true, Ordering::Release),
+                })
+            },
+        );
+        let elapsed = t0.elapsed();
+        let _ = sender.join();
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        assert!(cancelled.load(Ordering::Acquire), "cancel handle must be called");
+        assert!(decode_all_frames(&out).is_empty(), "must emit no result after cancel");
+        assert!(elapsed < Duration::from_millis(300), "cancel took {elapsed:?}");
+
+        // 2. Stdin EOF during converting invokes cancel handle and returns ExitNow immediately
+        //    without waiting for a still-running worker.
+        let (stdin_tx2, stdin_rx2) = mpsc::channel::<StdinEvent>();
+        let cancelled2 = Arc::new(AtomicBool::new(false));
+        let cancelled2_cb = Arc::clone(&cancelled2);
+        let mut out2 = Vec::new();
+        let mut last_sent2 = Instant::now();
+        let _ = stdin_tx2.send(StdinEvent::Eof);
+        let t1 = Instant::now();
+        let (_hold_tx, never_rx) = mpsc::sync_channel::<FinishWorkerResult>(1);
+        let outcome2 = drive_finish_wait(
+            9,
+            "preview",
+            false,
+            None,
+            &stdin_rx2,
+            &mut out2,
+            &model_path,
+            &mut model_slot,
+            DictationLimits::default(),
+            &mut last_sent2,
+            move || {
+                Ok(FinishTask {
+                    rx: never_rx,
+                    cancel: move || cancelled2_cb.store(true, Ordering::Release),
+                })
+            },
+        );
+        let eof_elapsed = t1.elapsed();
+        assert!(matches!(outcome2, DictationOutcome::ExitNow));
+        assert!(cancelled2.load(Ordering::Acquire), "EOF must also invoke cancel handle");
+        assert!(decode_all_frames(&out2).is_empty());
+        assert!(
+            eof_elapsed < Duration::from_millis(100),
+            "EOF must not wait for computation, took {eof_elapsed:?}"
         );
     }
 }

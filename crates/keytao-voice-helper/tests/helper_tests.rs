@@ -737,7 +737,7 @@ fn real_model_cancel_while_converting_and_single_model_load() {
     }
 
     // 2. Cancel while Converting: finish a large burst, cancel during Converting, then next start
-    //    must become Ready cleanly within 500 ms without leaking the cancelled text.
+    //    must become Ready cleanly within 300 ms on the same warm helper without leaking text.
     d.toggle(Some(&model));
     assert!(wait_until(Duration::from_secs(5), || {
         d.view().phase == Phase::Listening
@@ -756,11 +756,198 @@ fn real_model_cancel_while_converting_and_single_model_load() {
     }));
     let ready_after_cancel_ms = t_cancel.elapsed().as_millis();
     assert!(
-        ready_after_cancel_ms <= 600,
+        ready_after_cancel_ms < 300,
         "ready after cancel-while-converting took {ready_after_cancel_ms}ms"
+    );
+    assert_eq!(
+        d.helper_pid(),
+        Some(pid),
+        "helper must stay alive and reuse warm recognizer on cancel during converting"
     );
     assert_eq!(d.take_text(), None, "cancelled converting text must not leak");
     d.cancel();
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL and sample zh.wav"]
+fn real_model_cancel_and_exit_during_converting_25s() {
+    let model = PathBuf::from(
+        std::env::var("KEYTAO_SPEECH_MODEL").expect("set KEYTAO_SPEECH_MODEL"),
+    );
+    let wav = model.parent().unwrap().join("zh.wav");
+    let pcm = read_wav_pcm16(&wav);
+    // Active speech slice of zh.wav (~4.5 s), repeated to 25 s (400_000 samples at 16 kHz).
+    let speech_body = &pcm[9_600.min(pcm.len())..81_600.min(pcm.len())];
+    let mut speech_25s = Vec::with_capacity(16_000 * 25);
+    while speech_25s.len() < 16_000 * 25 {
+        let need = (16_000 * 25) - speech_25s.len();
+        speech_25s.extend_from_slice(&speech_body[..need.min(speech_body.len())]);
+    }
+    assert_eq!(speech_25s.len(), 16_000 * 25);
+
+    // 1. Warm up helper & model first so we measure cancel-during-converting, not cold model load.
+    let mut d = Dictation::new(HelperSpec {
+        program: helper_bin(),
+        args: vec![],
+        mic: false,
+    });
+    d.toggle(Some(&model));
+    assert!(wait_until(Duration::from_secs(10), || {
+        d.view().phase == Phase::Listening
+    }));
+    d.push_audio(&pcm);
+    d.toggle(Some(&model));
+    assert!(wait_until(Duration::from_secs(15), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+    let warm_text = d.take_text().expect("warmup recognition text");
+    assert!(!warm_text.is_empty());
+    let pid_before = d.helper_pid().expect("warm helper pid");
+
+    // 2. Start dictation with 25 s of speech, trigger Converting, wait until helper is computing,
+    //    then cancel and immediately start the next dictation.
+    d.toggle(Some(&model));
+    assert!(wait_until(Duration::from_secs(5), || {
+        d.view().phase == Phase::Listening
+    }));
+    d.push_audio(&speech_25s);
+    d.toggle(Some(&model));
+    assert_eq!(d.view().phase, Phase::Converting);
+    // Ensure all audio frames + Finish have been flushed to the helper, then let finish() enter ggml.
+    assert!(wait_until(Duration::from_secs(5), || {
+        d.debug_writer_stats().0 == 0
+    }));
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        d.view().phase,
+        Phase::Converting,
+        "expected helper still Converting 25 s of speech before cancel"
+    );
+
+    let t_cancel = Instant::now();
+    d.cancel();
+    assert_eq!(d.view().phase, Phase::Hidden);
+    d.toggle(Some(&model));
+    assert!(wait_until(Duration::from_secs(10), || {
+        d.view().phase == Phase::Listening
+    }));
+    let cancel_to_ready_ms = t_cancel.elapsed().as_millis();
+    let pid_after = d.helper_pid();
+    println!(
+        "[PROOF cancel-converting 25s] cancel_to_ready={}ms pid_before={} pid_after={:?}",
+        cancel_to_ready_ms, pid_before, pid_after
+    );
+
+    assert_eq!(
+        d.take_text(),
+        None,
+        "no result of the old dictation may arrive after cancel"
+    );
+    assert!(
+        cancel_to_ready_ms < 300,
+        "helper must be ready for next start within 300 ms after cancel during converting, took {cancel_to_ready_ms}ms"
+    );
+    assert_eq!(
+        pid_after,
+        Some(pid_before),
+        "helper must reuse the warm process/model instead of exiting on cancel"
+    );
+
+    // Verify no stale result leaks and the new dictation works cleanly.
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(d.take_text(), None);
+    d.push_audio(&pcm);
+    d.toggle(Some(&model));
+    assert!(wait_until(Duration::from_secs(15), || {
+        d.view().phase == Phase::Hidden && !d.is_active()
+    }));
+    let next_text = d.take_text().expect("new dictation after cancel must succeed");
+    assert_eq!(next_text, warm_text);
+    drop(d);
+
+    // 3. Ending the helper process (stdin EOF) during converting of 25 s of speech must not wait
+    //    for the calculation to finish.
+    let mut child = Command::new(helper_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn helper");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    // Warm up model inside the helper so converting starts computing immediately.
+    keytao_voice::write_client_frame(
+        &mut stdin,
+        &keytao_voice::ClientMessage::Start {
+            id: 1,
+            model: model.to_string_lossy().into_owned(),
+            mic: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        keytao_voice::read_helper_frame(&mut stdout).unwrap(),
+        Some(keytao_voice::HelperMessage::Ready { id: 1 })
+    ));
+    keytao_voice::write_client_frame(&mut stdin, &keytao_voice::ClientMessage::Audio(pcm.clone()))
+        .unwrap();
+    keytao_voice::write_client_frame(&mut stdin, &keytao_voice::ClientMessage::Finish { id: 1 })
+        .unwrap();
+    loop {
+        match keytao_voice::read_helper_frame(&mut stdout).unwrap() {
+            Some(keytao_voice::HelperMessage::Done { id: 1, .. }) => break,
+            Some(_) => continue,
+            None => panic!("helper exited prematurely during warmup"),
+        }
+    }
+
+    keytao_voice::write_client_frame(
+        &mut stdin,
+        &keytao_voice::ClientMessage::Start {
+            id: 2,
+            model: model.to_string_lossy().into_owned(),
+            mic: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        keytao_voice::read_helper_frame(&mut stdout).unwrap(),
+        Some(keytao_voice::HelperMessage::Ready { id: 2 })
+    ));
+    for chunk in speech_25s.chunks(16_000) {
+        keytao_voice::write_client_frame(
+            &mut stdin,
+            &keytao_voice::ClientMessage::Audio(chunk.to_vec()),
+        )
+        .unwrap();
+    }
+    keytao_voice::write_client_frame(&mut stdin, &keytao_voice::ClientMessage::Finish { id: 2 })
+        .unwrap();
+    loop {
+        match keytao_voice::read_helper_frame(&mut stdout).unwrap() {
+            Some(keytao_voice::HelperMessage::Converting { id: 2, .. }) => break,
+            Some(_) => continue,
+            None => panic!("helper exited before Converting"),
+        }
+    }
+    thread::sleep(Duration::from_millis(80));
+
+    let t_eof = Instant::now();
+    drop(stdin);
+    let exited = wait_until(Duration::from_secs(3), || {
+        matches!(child.try_wait(), Ok(Some(_)))
+    });
+    let eof_exit_ms = t_eof.elapsed().as_millis();
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    println!("[PROOF eof-converting 25s] exit={}ms", eof_exit_ms);
+    assert!(exited, "helper did not exit on stdin EOF during converting");
+    assert!(
+        eof_exit_ms < 300,
+        "helper exit on stdin EOF during converting waited too long: {eof_exit_ms}ms"
+    );
 }
 
 #[test]
