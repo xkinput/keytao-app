@@ -5,12 +5,14 @@ export const SENSEVOICE_SMALL_FORMAT = "sensevoice-small-1"
 
 const GGUF_MAGIC = "GGUF"
 const EXPECTED_GGUF_VERSION = 3
+const GGUF_DEFAULT_ALIGNMENT = 32
 const MAX_HEADER_BYTES = 16 * 1024 * 1024
 const MAX_STRING_BYTES = 1 * 1024 * 1024
 const MAX_KV_COUNT = 10_000
 const MAX_TENSOR_COUNT = 100_000
-const MAX_TENSOR_DIMS = 8
+const MAX_TENSOR_DIMS = 4
 const MAX_ARRAY_DEPTH = 4
+const MAX_RETAINED_ARRAY_ELEMENTS = 1024
 const MAX_DIFFS_REPORTED = 12
 
 export const GGUF_VALUE_TYPES = {
@@ -29,26 +31,89 @@ export const GGUF_VALUE_TYPES = {
   FLOAT64: 12,
 }
 
-export const GGML_TYPE_NAMES = {
-  0: "F32",
-  1: "F16",
-  2: "Q4_0",
-  3: "Q4_1",
-  6: "Q5_0",
-  7: "Q5_1",
-  8: "Q8_0",
-  9: "Q8_1",
-  10: "Q2_K",
-  11: "Q3_K",
-  12: "Q4_K",
-  13: "Q5_K",
-  14: "Q6_K",
-  15: "Q8_K",
-  30: "BF16",
+const GGUF_VALUE_TYPE_NAMES = Object.fromEntries(
+  Object.entries(GGUF_VALUE_TYPES).map(([name, id]) => [id, name])
+)
+
+const GGUF_SCALAR_BYTE_SIZES = {
+  [GGUF_VALUE_TYPES.UINT8]: 1,
+  [GGUF_VALUE_TYPES.INT8]: 1,
+  [GGUF_VALUE_TYPES.UINT16]: 2,
+  [GGUF_VALUE_TYPES.INT16]: 2,
+  [GGUF_VALUE_TYPES.UINT32]: 4,
+  [GGUF_VALUE_TYPES.INT32]: 4,
+  [GGUF_VALUE_TYPES.FLOAT32]: 4,
+  [GGUF_VALUE_TYPES.BOOL]: 1,
+  [GGUF_VALUE_TYPES.UINT64]: 8,
+  [GGUF_VALUE_TYPES.INT64]: 8,
+  [GGUF_VALUE_TYPES.FLOAT64]: 8,
 }
+
+function ggufValueTypeName(type) {
+  return GGUF_VALUE_TYPE_NAMES[type] ? `${GGUF_VALUE_TYPE_NAMES[type]} (${type})` : `type_${type}`
+}
+
+export const GGML_TYPE_TRAITS = {
+  0: { name: "F32", blockSize: 1, typeSize: 4 },
+  1: { name: "F16", blockSize: 1, typeSize: 2 },
+  2: { name: "Q4_0", blockSize: 32, typeSize: 18 },
+  3: { name: "Q4_1", blockSize: 32, typeSize: 20 },
+  6: { name: "Q5_0", blockSize: 32, typeSize: 22 },
+  7: { name: "Q5_1", blockSize: 32, typeSize: 24 },
+  8: { name: "Q8_0", blockSize: 32, typeSize: 34 },
+  9: { name: "Q8_1", blockSize: 32, typeSize: 36 },
+  10: { name: "Q2_K", blockSize: 256, typeSize: 84 },
+  11: { name: "Q3_K", blockSize: 256, typeSize: 110 },
+  12: { name: "Q4_K", blockSize: 256, typeSize: 144 },
+  13: { name: "Q5_K", blockSize: 256, typeSize: 176 },
+  14: { name: "Q6_K", blockSize: 256, typeSize: 210 },
+  15: { name: "Q8_K", blockSize: 256, typeSize: 292 },
+  24: { name: "I8", blockSize: 1, typeSize: 1 },
+  25: { name: "I16", blockSize: 1, typeSize: 2 },
+  26: { name: "I32", blockSize: 1, typeSize: 4 },
+  27: { name: "I64", blockSize: 1, typeSize: 8 },
+  28: { name: "F64", blockSize: 1, typeSize: 8 },
+  30: { name: "BF16", blockSize: 1, typeSize: 2 },
+}
+
+export const GGML_TYPE_NAMES = Object.fromEntries(
+  Object.entries(GGML_TYPE_TRAITS).map(([id, trait]) => [id, trait.name])
+)
 
 function ggmlTypeName(type) {
   return GGML_TYPE_NAMES[type] ? `${GGML_TYPE_NAMES[type]} (${type})` : `type_${type}`
+}
+
+function ggmlPad(value, alignment) {
+  const rem = value % alignment
+  return rem === 0n ? value : value + (alignment - rem)
+}
+
+export function computeGgmlTensorByteSize(dims, type) {
+  const traits = GGML_TYPE_TRAITS[type]
+  if (!traits) {
+    return { error: `unsupported ggml type ${ggmlTypeName(type)}` }
+  }
+  if (!Array.isArray(dims) || dims.length > MAX_TENSOR_DIMS) {
+    return { error: `invalid tensor rank ${Array.isArray(dims) ? dims.length : dims}` }
+  }
+  for (const dim of dims) {
+    if (!Number.isSafeInteger(dim) || dim <= 0) {
+      return { error: `invalid tensor dimension ${dim}` }
+    }
+  }
+  const ne0 = dims.length > 0 ? BigInt(dims[0]) : 1n
+  const blockSize = BigInt(traits.blockSize)
+  if (ne0 % blockSize !== 0n) {
+    return {
+      error: `row element count ${ne0} is not a multiple of block size ${traits.blockSize} for ${ggmlTypeName(type)}`,
+    }
+  }
+  let rows = 1n
+  for (let i = 1; i < dims.length; i++) {
+    rows *= BigInt(dims[i])
+  }
+  return { nbytes: (ne0 / blockSize) * BigInt(traits.typeSize) * rows }
 }
 
 export const SENSEVOICE_SMALL_1_METADATA = {
@@ -119,19 +184,27 @@ const SENSEVOICE_SMALL_1_HASH = computeStructureHash({
   version: EXPECTED_GGUF_VERSION,
   architecture: SENSEVOICE_SMALL_1_METADATA.architecture,
   svEntries: [
-    ["sv.attention_heads", SENSEVOICE_SMALL_1_METADATA.attentionHeads],
-    ["sv.blank_id", SENSEVOICE_SMALL_1_METADATA.blankId],
-    ["sv.input_size", SENSEVOICE_SMALL_1_METADATA.inputSize],
-    ["sv.kernel_size", SENSEVOICE_SMALL_1_METADATA.kernelSize],
-    ["sv.num_blocks", SENSEVOICE_SMALL_1_METADATA.numBlocks],
-    ["sv.output_size", SENSEVOICE_SMALL_1_METADATA.outputSize],
-    ["sv.query_tokens", { arrayLength: SENSEVOICE_SMALL_1_METADATA.queryTokensCount }],
-    ["sv.tp_blocks", SENSEVOICE_SMALL_1_METADATA.tpBlocks],
+    ["sv.attention_heads", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.attentionHeads],
+    ["sv.blank_id", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.blankId],
+    ["sv.input_size", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.inputSize],
+    ["sv.kernel_size", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.kernelSize],
+    ["sv.num_blocks", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.numBlocks],
+    ["sv.output_size", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.outputSize],
+    [
+      "sv.query_tokens",
+      GGUF_VALUE_TYPES.ARRAY,
+      {
+        arrayLength: SENSEVOICE_SMALL_1_METADATA.queryTokensCount,
+        elementType: GGUF_VALUE_TYPES.INT32,
+      },
+    ],
+    ["sv.tp_blocks", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.tpBlocks],
     [
       "sv.vocab",
+      GGUF_VALUE_TYPES.ARRAY,
       { arrayLength: SENSEVOICE_SMALL_1_METADATA.vocabSize, elementType: GGUF_VALUE_TYPES.STRING },
     ],
-    ["sv.vocab_size", SENSEVOICE_SMALL_1_METADATA.vocabSize],
+    ["sv.vocab_size", GGUF_VALUE_TYPES.UINT32, SENSEVOICE_SMALL_1_METADATA.vocabSize],
   ],
   tensors: [...EXPECTED_TENSORS.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -250,7 +323,7 @@ class BufferCursor {
   }
 }
 
-function readGgufValue(cursor, valueType, { skipElements = false, depth = 0 } = {}) {
+function readGgufValue(cursor, valueType, { skipElements = false, depth = 0, budget = null } = {}) {
   switch (valueType) {
     case GGUF_VALUE_TYPES.UINT8:
       return cursor.readUInt8("uint8 value")
@@ -291,17 +364,48 @@ function readGgufValue(cursor, valueType, { skipElements = false, depth = 0 } = 
         throw new Error("GGUF nested array exceeds maximum depth")
       }
       const elementType = cursor.readUInt32LE("array element type")
-      const length = cursor.readSafeCount("array length", MAX_HEADER_BYTES)
-      const retain = !skipElements && length <= 64
-      const values = retain ? [] : null
-      for (let i = 0; i < length; i++) {
-        const element = readGgufValue(cursor, elementType, {
-          skipElements: !retain,
-          depth: depth + 1,
-        })
-        if (retain) values.push(element)
+      if (!(elementType in GGUF_VALUE_TYPE_NAMES)) {
+        throw new Error(`Unknown GGUF array element type: ${elementType}`)
       }
-      return { kind: "array", elementType, length, ...(retain ? { values } : {}) }
+      const length = cursor.readSafeCount("array length", MAX_HEADER_BYTES)
+      const retain =
+        !skipElements &&
+        length <= 64 &&
+        budget !== null &&
+        length <= budget.remainingRetainedElements
+      if (retain) {
+        budget.remainingRetainedElements -= length
+      }
+      if (!retain) {
+        const scalarSize = GGUF_SCALAR_BYTE_SIZES[elementType]
+        if (scalarSize !== undefined) {
+          cursor.skip(length * scalarSize, "array scalar elements")
+        } else if (elementType === GGUF_VALUE_TYPES.STRING) {
+          for (let i = 0; i < length; i++) {
+            cursor.skipString("array string element")
+          }
+        } else {
+          for (let i = 0; i < length; i++) {
+            readGgufValue(cursor, elementType, {
+              skipElements: true,
+              depth: depth + 1,
+              budget,
+            })
+          }
+        }
+        return skipElements ? null : { kind: "array", elementType, length }
+      }
+      const values = []
+      for (let i = 0; i < length; i++) {
+        values.push(
+          readGgufValue(cursor, elementType, {
+            skipElements: false,
+            depth: depth + 1,
+            budget,
+          })
+        )
+      }
+      return { kind: "array", elementType, length, values }
     }
     default:
       throw new Error(`Unknown GGUF metadata value type: ${valueType}`)
@@ -315,7 +419,16 @@ export function parseGgufHeader(buffer) {
   const magic = buffer.subarray(0, 4).toString("latin1")
   const version = buffer.readUInt32LE(4)
   if (magic !== GGUF_MAGIC || version !== EXPECTED_GGUF_VERSION) {
-    return { magic, version, tensorCount: 0, kvCount: 0, metadata: {}, tensors: [], headerBytes: 8 }
+    return {
+      magic,
+      version,
+      tensorCount: 0,
+      kvCount: 0,
+      metadata: Object.create(null),
+      tensors: [],
+      headerBytes: 8,
+      fileSize: buffer.length,
+    }
   }
 
   const cursor = new BufferCursor(buffer)
@@ -323,11 +436,15 @@ export function parseGgufHeader(buffer) {
   const tensorCount = cursor.readSafeCount("tensor_count", MAX_TENSOR_COUNT)
   const kvCount = cursor.readSafeCount("metadata_kv_count", MAX_KV_COUNT)
 
-  const metadata = {}
+  const metadata = Object.create(null)
+  const budget = { remainingRetainedElements: MAX_RETAINED_ARRAY_ELEMENTS }
   for (let i = 0; i < kvCount; i++) {
     const key = cursor.readString(`metadata key #${i}`)
+    if (Object.hasOwn(metadata, key)) {
+      throw new Error(`Duplicate GGUF metadata key: ${key}`)
+    }
     const valueType = cursor.readUInt32LE(`metadata type for ${key}`)
-    const value = readGgufValue(cursor, valueType)
+    const value = readGgufValue(cursor, valueType, { budget })
     metadata[key] = { type: valueType, value }
   }
 
@@ -355,6 +472,7 @@ export function parseGgufHeader(buffer) {
     metadata,
     tensors,
     headerBytes: cursor.offset,
+    fileSize: buffer.length,
   }
 }
 
@@ -374,7 +492,8 @@ export function readGgufHeaderFromFile(filePath) {
       }
       const slice = total === readSize ? buf : buf.subarray(0, total)
       try {
-        return parseGgufHeader(slice)
+        const header = parseGgufHeader(slice)
+        return { ...header, fileSize: stat.size }
       } catch (error) {
         if (
           readSize < maxBytes &&
@@ -397,20 +516,7 @@ function summarizeDiffs(diffs) {
   return [...diffs.slice(0, MAX_DIFFS_REPORTED), `... and ${remaining} more difference(s)`]
 }
 
-function isIntegerValueType(type) {
-  return (
-    type === GGUF_VALUE_TYPES.UINT8 ||
-    type === GGUF_VALUE_TYPES.INT8 ||
-    type === GGUF_VALUE_TYPES.UINT16 ||
-    type === GGUF_VALUE_TYPES.INT16 ||
-    type === GGUF_VALUE_TYPES.UINT32 ||
-    type === GGUF_VALUE_TYPES.INT32 ||
-    type === GGUF_VALUE_TYPES.UINT64 ||
-    type === GGUF_VALUE_TYPES.INT64
-  )
-}
-
-export function verifySenseVoiceGgufHeader(header) {
+export function verifySenseVoiceGgufHeader(header, { fileSize } = {}) {
   const diffs = []
 
   if (header.magic !== GGUF_MAGIC) {
@@ -423,11 +529,33 @@ export function verifySenseVoiceGgufHeader(header) {
   }
 
   const meta = header.metadata || {}
-  const arch = meta["general.architecture"]?.value
-  if (arch !== SENSEVOICE_SMALL_1_METADATA.architecture) {
+  const archEntry = meta["general.architecture"]
+  const arch = archEntry?.value
+  if (archEntry?.type !== GGUF_VALUE_TYPES.STRING || arch !== SENSEVOICE_SMALL_1_METADATA.architecture) {
     diffs.push(
       `metadata general.architecture: expected ${JSON.stringify(SENSEVOICE_SMALL_1_METADATA.architecture)}, got ${JSON.stringify(arch)}`
     )
+  }
+
+  let alignment = BigInt(GGUF_DEFAULT_ALIGNMENT)
+  let alignmentValid = true
+  if (Object.hasOwn(meta, "general.alignment")) {
+    const alignEntry = meta["general.alignment"]
+    if (alignEntry?.type !== GGUF_VALUE_TYPES.UINT32) {
+      diffs.push(
+        `metadata general.alignment type: expected ${ggufValueTypeName(GGUF_VALUE_TYPES.UINT32)}, got ${ggufValueTypeName(alignEntry?.type)}`
+      )
+      alignmentValid = false
+    } else if (
+      !Number.isInteger(alignEntry.value) ||
+      alignEntry.value <= 0 ||
+      (BigInt(alignEntry.value) & (BigInt(alignEntry.value) - 1n)) !== 0n
+    ) {
+      diffs.push(`metadata general.alignment: ${alignEntry.value} is not a power of 2`)
+      alignmentValid = false
+    } else {
+      alignment = BigInt(alignEntry.value)
+    }
   }
 
   const expectedScalars = [
@@ -444,8 +572,12 @@ export function verifySenseVoiceGgufHeader(header) {
   for (const [key, expectedVal] of expectedScalars) {
     const entry = meta[key]
     if (!entry) {
-      diffs.push(`missing metadata ${key} (expected ${expectedVal})`)
-    } else if (!isIntegerValueType(entry.type) || entry.value !== expectedVal) {
+      diffs.push(`missing metadata ${key} (expected UINT32 ${expectedVal})`)
+    } else if (entry.type !== GGUF_VALUE_TYPES.UINT32) {
+      diffs.push(
+        `metadata ${key} type: expected ${ggufValueTypeName(GGUF_VALUE_TYPES.UINT32)}, got ${ggufValueTypeName(entry.type)}`
+      )
+    } else if (entry.value !== expectedVal) {
       diffs.push(`metadata ${key}: expected ${expectedVal}, got ${JSON.stringify(entry.value)}`)
     }
   }
@@ -453,13 +585,15 @@ export function verifySenseVoiceGgufHeader(header) {
   const queryTokens = meta["sv.query_tokens"]
   if (!queryTokens) {
     diffs.push(
-      `missing metadata sv.query_tokens (expected array of length ${SENSEVOICE_SMALL_1_METADATA.queryTokensCount})`
+      `missing metadata sv.query_tokens (expected INT32 array of length ${SENSEVOICE_SMALL_1_METADATA.queryTokensCount})`
     )
   } else if (
     queryTokens.type !== GGUF_VALUE_TYPES.ARRAY ||
-    !isIntegerValueType(queryTokens.value?.elementType)
+    queryTokens.value?.elementType !== GGUF_VALUE_TYPES.INT32
   ) {
-    diffs.push(`metadata sv.query_tokens: expected integer array`)
+    diffs.push(
+      `metadata sv.query_tokens: expected ${ggufValueTypeName(GGUF_VALUE_TYPES.INT32)} array`
+    )
   } else if (queryTokens.value.length !== SENSEVOICE_SMALL_1_METADATA.queryTokensCount) {
     diffs.push(
       `metadata sv.query_tokens length: expected ${SENSEVOICE_SMALL_1_METADATA.queryTokensCount}, got ${queryTokens.value.length}`
@@ -531,18 +665,96 @@ export function verifySenseVoiceGgufHeader(header) {
     }
   }
 
+  if (alignmentValid) {
+    let expectedOffset = 0n
+    let unpaddedDataBytes = 0n
+    let layoutCalculable = true
+
+    for (const tensor of header.tensors || []) {
+      const sizeResult = computeGgmlTensorByteSize(tensor.dims, tensor.type)
+      if (sizeResult.error) {
+        diffs.push(`tensor ${tensor.name} byte length: ${sizeResult.error}`)
+        layoutCalculable = false
+        break
+      }
+      if (tensor.offset === undefined || tensor.offset === null) {
+        diffs.push(`tensor ${tensor.name} offset: missing`)
+        layoutCalculable = false
+      } else {
+        const actualOffset = typeof tensor.offset === "bigint" ? tensor.offset : BigInt(tensor.offset)
+        if (actualOffset !== expectedOffset) {
+          diffs.push(
+            `tensor ${tensor.name} offset: expected ${expectedOffset}, got ${actualOffset}`
+          )
+        }
+      }
+      unpaddedDataBytes = expectedOffset + sizeResult.nbytes
+      expectedOffset = ggmlPad(unpaddedDataBytes, alignment)
+    }
+
+    if (layoutCalculable) {
+      const paddedDataBytes = expectedOffset
+      const rawFileSize = fileSize ?? header.fileSize
+      let actualFileSize = null
+      if (typeof rawFileSize === "bigint" && rawFileSize >= 0n) {
+        actualFileSize = rawFileSize
+      } else if (
+        typeof rawFileSize === "number" &&
+        Number.isSafeInteger(rawFileSize) &&
+        rawFileSize >= 0
+      ) {
+        actualFileSize = BigInt(rawFileSize)
+      }
+
+      if (actualFileSize === null) {
+        diffs.push("GGUF file size is missing or invalid")
+      } else if (!Number.isSafeInteger(header.headerBytes) || header.headerBytes < 24) {
+        diffs.push("GGUF header size is missing or invalid")
+      } else {
+        const dataOffset = ggmlPad(BigInt(header.headerBytes), alignment)
+        const minFileSize = dataOffset + unpaddedDataBytes
+        const paddedFileSize = dataOffset + paddedDataBytes
+        if (actualFileSize < dataOffset) {
+          diffs.push(
+            `GGUF file truncated before tensor data section: expected at least ${dataOffset} bytes, got ${actualFileSize}`
+          )
+        } else if (actualFileSize < minFileSize) {
+          diffs.push(
+            `GGUF file truncated: expected at least ${minFileSize} bytes, got ${actualFileSize}`
+          )
+        } else if (actualFileSize !== minFileSize && actualFileSize !== paddedFileSize) {
+          const expectedDesc =
+            minFileSize === paddedFileSize
+              ? `${minFileSize}`
+              : `${minFileSize} or ${paddedFileSize}`
+          diffs.push(
+            `GGUF file size mismatch: expected ${expectedDesc} bytes, got ${actualFileSize}`
+          )
+        }
+      }
+    }
+  }
+
   const svEntries = Object.keys(meta)
     .filter(k => k.startsWith("sv."))
     .sort()
     .map(k => {
       const entry = meta[k]
       if (k === "sv.query_tokens" && entry?.type === GGUF_VALUE_TYPES.ARRAY) {
-        return [k, { arrayLength: entry.value.length }]
+        return [
+          k,
+          entry.type,
+          { arrayLength: entry.value.length, elementType: entry.value.elementType },
+        ]
       }
       if (k === "sv.vocab" && entry?.type === GGUF_VALUE_TYPES.ARRAY) {
-        return [k, { arrayLength: entry.value.length, elementType: entry.value.elementType }]
+        return [
+          k,
+          entry.type,
+          { arrayLength: entry.value.length, elementType: entry.value.elementType },
+        ]
       }
-      return [k, entry?.value ?? null]
+      return [k, entry?.type ?? null, entry?.value ?? null]
     })
 
   const sortedTensors = [...actualTensors.values()]

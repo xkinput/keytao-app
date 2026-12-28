@@ -275,33 +275,142 @@ export function createAwsCliStorage(config) {
   }
 }
 
-export async function downloadUrlToFile(url, destPath, headers = {}) {
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": "KeyTao-CDN-Sync/1.0",
-      ...headers,
-    },
-    redirect: "follow",
+export const DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS = 15 * 60 * 1000
+export const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1000
+
+async function closeWriteStream(stream) {
+  if (!stream || stream.closed) return
+  await new Promise(resolve => {
+    stream.once("close", resolve)
+    stream.once("error", () => {})
+    stream.destroy()
   })
-  if (!response.ok || !response.body) {
-    throw new Error(`HTTP ${response.status} downloading ${url}`)
+}
+
+export async function downloadUrlToFile(
+  url,
+  destPath,
+  headers = {},
+  {
+    totalTimeoutMs = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
+    idleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+    fetchImpl = globalThis.fetch,
+  } = {}
+) {
+  const controller = new AbortController()
+  let abortError = null
+  let reader = null
+  let totalTimer = null
+  let idleTimer = null
+
+  const triggerAbort = error => {
+    if (abortError) return
+    abortError = error
+    controller.abort(error)
+    reader?.cancel?.(error).catch(() => {})
   }
-  await fs.promises.mkdir(path.dirname(destPath), { recursive: true })
-  const fileStream = fs.createWriteStream(destPath)
-  const reader = response.body.getReader()
+
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer)
+    if (idleTimeoutMs > 0 && Number.isFinite(idleTimeoutMs)) {
+      idleTimer = setTimeout(() => {
+        triggerAbort(
+          new Error(`Idle timeout after ${idleTimeoutMs}ms without data downloading ${url}`)
+        )
+      }, idleTimeoutMs)
+    }
+  }
+
+  if (totalTimeoutMs > 0 && Number.isFinite(totalTimeoutMs)) {
+    totalTimer = setTimeout(() => {
+      triggerAbort(new Error(`Timed out after ${totalTimeoutMs}ms downloading ${url}`))
+    }, totalTimeoutMs)
+  }
+  resetIdleTimer()
+
+  let fileStream = null
   try {
+    const response = await fetchImpl(url, {
+      headers: {
+        "User-Agent": "KeyTao-CDN-Sync/1.0",
+        ...headers,
+      },
+      redirect: "follow",
+      signal: controller.signal,
+    })
+    if (!response.ok || !response.body) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new Error(`HTTP ${response.status} downloading ${url}`)
+    }
+    resetIdleTimer()
+    await fs.promises.mkdir(path.dirname(destPath), { recursive: true })
+    fileStream = fs.createWriteStream(destPath)
+    let streamError = null
+    fileStream.on("error", err => {
+      streamError = err
+      triggerAbort(err)
+    })
+    reader = response.body.getReader()
     while (true) {
       const { done, value } = await reader.read()
+      if (abortError) throw abortError
+      if (streamError) throw streamError
       if (done) break
-      if (!fileStream.write(value)) {
-        await new Promise(resolve => fileStream.once("drain", resolve))
+      if (value && value.byteLength > 0) {
+        resetIdleTimer()
+        if (!fileStream.write(value)) {
+          await new Promise((resolve, reject) => {
+            const cleanup = () => {
+              fileStream.off("drain", onDrain)
+              fileStream.off("error", onError)
+              controller.signal.removeEventListener("abort", onAbort)
+            }
+            const onDrain = () => {
+              cleanup()
+              resolve()
+            }
+            const onError = err => {
+              cleanup()
+              reject(err)
+            }
+            const onAbort = () => {
+              cleanup()
+              reject(abortError || new Error(`Aborted downloading ${url}`))
+            }
+            if (controller.signal.aborted) {
+              onAbort()
+              return
+            }
+            fileStream.once("drain", onDrain)
+            fileStream.once("error", onError)
+            controller.signal.addEventListener("abort", onAbort, { once: true })
+          })
+        }
       }
     }
     await new Promise((resolve, reject) => {
-      fileStream.end(err => (err ? reject(err) : resolve()))
+      if (fileStream.closed) {
+        resolve()
+        return
+      }
+      const onClose = () => {
+        fileStream.off("error", onError)
+        resolve()
+      }
+      const onError = err => {
+        fileStream.off("close", onClose)
+        reject(err)
+      }
+      fileStream.once("close", onClose)
+      fileStream.once("error", onError)
+      fileStream.end()
     })
   } catch (error) {
-    fileStream.destroy()
-    throw error
+    await reader?.cancel?.(abortError || error).catch(() => {})
+    await closeWriteStream(fileStream)
+    throw abortError || error
+  } finally {
+    clearTimeout(totalTimer)
+    clearTimeout(idleTimer)
   }
 }

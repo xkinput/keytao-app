@@ -6,6 +6,8 @@ import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import {
   DEFAULT_CDN_BASE_URL,
+  DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
   IMMUTABLE_CACHE_CONTROL,
   MANIFEST_CACHE_CONTROL,
   createAwsCliStorage,
@@ -201,12 +203,42 @@ function buildGithubHeaders(githubToken) {
   return headers
 }
 
-async function fetchJson(fetchImpl, url, headers = {}) {
-  const response = await fetchImpl(url, { headers })
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} fetching ${url}`)
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000
+
+export async function fetchJson(
+  fetchImpl,
+  url,
+  headers = {},
+  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {}
+) {
+  const controller = new AbortController()
+  let timer = null
+  let response = null
+  const timeoutPromise = new Promise((_, reject) => {
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        const error = new Error(`Timed out after ${timeoutMs}ms fetching ${url}`)
+        controller.abort(error)
+        response?.body?.cancel?.().catch(() => {})
+        reject(error)
+      }, timeoutMs)
+    }
+  })
+  try {
+    return await Promise.race([
+      (async () => {
+        response = await fetchImpl(url, { headers, signal: controller.signal })
+        if (!response.ok) {
+          await response.body?.cancel?.().catch(() => {})
+          throw new Error(`HTTP ${response.status} fetching ${url}`)
+        }
+        return await response.json()
+      })(),
+      timeoutPromise,
+    ])
+  } finally {
+    clearTimeout(timer)
   }
-  return response.json()
 }
 
 function findHuggingFaceTreeFile(tree, filePath) {
@@ -368,17 +400,26 @@ export async function syncSchemesCdn({
   includeModels = true,
   pruneOldBlobs = true,
   fetchImpl = globalThis.fetch,
+  fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  downloadTimeoutMs = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
+  downloadIdleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
   downloadImpl = (url, dest) =>
     downloadUrlToFile(
       url,
       dest,
       githubToken && url.includes("github")
         ? { Authorization: `Bearer ${githubToken}` }
-        : {}
+        : {},
+      {
+        totalTimeoutMs: downloadTimeoutMs,
+        idleTimeoutMs: downloadIdleTimeoutMs,
+      }
     ),
   now = () => new Date().toISOString(),
   logger = console,
 }) {
+  const fetchJsonWithTimeout = (url, headers = {}) =>
+    fetchJson(fetchImpl, url, headers, { timeoutMs: fetchTimeoutMs })
   const cdnBaseUrl = (storage.cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
   const ghHeaders = buildGithubHeaders(githubToken)
   const previous = (await storage.getJson(SCHEMES_MANIFEST_KEY)) || {}
@@ -437,8 +478,7 @@ export async function syncSchemesCdn({
     // 1. Built-in KeyTao Family Schemes
     // =========================================================================
     await runStep("scheme:keytao", async () => {
-      const rel = await fetchJson(
-        fetchImpl,
+      const rel = await fetchJsonWithTimeout(
         "https://api.github.com/repos/xkinput/KeyTao/releases/latest",
         ghHeaders
       )
@@ -485,8 +525,7 @@ export async function syncSchemesCdn({
       { id: "snow_jiandao", repo: "rimeinn/rime-snow-pinyin", assetName: "snow-pinyin.zip" },
     ]) {
       await runStep(`scheme:${item.id}`, async () => {
-        const rel = await fetchJson(
-          fetchImpl,
+        const rel = await fetchJsonWithTimeout(
           `https://api.github.com/repos/${item.repo}/releases/latest`,
           ghHeaders
         )
@@ -524,8 +563,7 @@ export async function syncSchemesCdn({
     }
 
     await runStep("scheme:keydo", async () => {
-      const releases = await fetchJson(
-        fetchImpl,
+      const releases = await fetchJsonWithTimeout(
         "https://api.github.com/repos/pingshunhuangalex/rime-keydo/releases?per_page=10",
         ghHeaders
       )
@@ -568,8 +606,7 @@ export async function syncSchemesCdn({
 
     for (const { repo, file, upstreamUrl } of SCHEME_LOGOS) {
       await runStep(`logo:${repo}`, async () => {
-        const info = await fetchJson(
-          fetchImpl,
+        const info = await fetchJsonWithTimeout(
           `https://api.github.com/repos/${repo}/contents/${file}`,
           ghHeaders
         )
@@ -594,8 +631,7 @@ export async function syncSchemesCdn({
     // 2. Built-in Addons (Wanxiang 12 variants, Rime Ice, Frost, Mint, LSSP, EasyEn + LSSP deps)
     // =========================================================================
     await runStep("addon:wanxiang", async () => {
-      const rel = await fetchJson(
-        fetchImpl,
+      const rel = await fetchJsonWithTimeout(
         "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/latest",
         ghHeaders
       )
@@ -657,8 +693,7 @@ export async function syncSchemesCdn({
     })
 
     await runStep("addon:rime_ice", async () => {
-      const releases = await fetchJson(
-        fetchImpl,
+      const releases = await fetchJsonWithTimeout(
         "https://api.github.com/repos/iDvel/rime-ice/releases?per_page=20",
         ghHeaders
       )
@@ -701,8 +736,7 @@ export async function syncSchemesCdn({
     })
 
     await runStep("addon:rime_frost", async () => {
-      const rel = await fetchJson(
-        fetchImpl,
+      const rel = await fetchJsonWithTimeout(
         "https://api.github.com/repos/gaboolic/rime-frost/releases/latest",
         ghHeaders
       )
@@ -735,8 +769,7 @@ export async function syncSchemesCdn({
 
     // Mint Pinyin: preserve untouched codeload main zip so ZIP comment === 40-char commit SHA!
     await runStep("addon:rime_mint", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/Mintimate/oh-my-rime/commits/main",
         ghHeaders
       )
@@ -767,8 +800,7 @@ export async function syncSchemesCdn({
           }
           if (comment !== sha) {
             // Upstream main moved during download; adopt the archive's exact embedded commit SHA
-            const exactCommit = await fetchJson(
-              fetchImpl,
+            const exactCommit = await fetchJsonWithTimeout(
               `https://api.github.com/repos/Mintimate/oh-my-rime/commits/${comment}`,
               ghHeaders
             )
@@ -802,8 +834,7 @@ export async function syncSchemesCdn({
 
     // LSSP Triple Pinyin: must download refs/heads/main so root prefix is rime-triple-pinyin-lssp-main/
     await runStep("addon:triple_pinyin_lssp", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/arsenali/rime-triple-pinyin-lssp/commits/main",
         ghHeaders
       )
@@ -861,8 +892,7 @@ export async function syncSchemesCdn({
     })
 
     await runStep("dep:rime-stroke", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/rime/rime-stroke/commits/master",
         ghHeaders
       )
@@ -884,8 +914,7 @@ export async function syncSchemesCdn({
 
     // Easy English addon (BlindingDark/rime-easy-en)
     await runStep("addon:easy_en", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/BlindingDark/rime-easy-en/commits/master",
         ghHeaders
       )
@@ -926,8 +955,7 @@ export async function syncSchemesCdn({
     // =========================================================================
     if (includeModels) {
       await runStep("models:wanxiang-lts", async () => {
-        const rel = await fetchJson(
-          fetchImpl,
+        const rel = await fetchJsonWithTimeout(
           "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
           ghHeaders
         )
@@ -981,8 +1009,7 @@ export async function syncSchemesCdn({
         },
       ]) {
         await runStep(`model:${spec.id}`, async () => {
-          const commitInfo = await fetchJson(
-            fetchImpl,
+          const commitInfo = await fetchJsonWithTimeout(
             `https://api.github.com/repos/lotem/rime-octagram-data/commits/${spec.branch}`,
             ghHeaders
           )
@@ -1055,8 +1082,7 @@ export async function syncSchemesCdn({
       "User-Agent": "KeyTao-CDN-Sync/1.0",
     }
     await runStep(`model:${SENSEVOICE_MODEL_ID}`, async () => {
-      const ggufTree = await fetchJson(
-        fetchImpl,
+      const ggufTree = await fetchJsonWithTimeout(
         `https://huggingface.co/api/models/${SENSEVOICE_GGUF_REPO}/tree/main?expand=true`,
         hfHeaders
       )
@@ -1084,8 +1110,7 @@ export async function syncSchemesCdn({
       let licenseFile = findHuggingFaceTreeFile(ggufTree, SENSEVOICE_LICENSE_FILE_NAME)
       if (!licenseFile) {
         licenseRepo = SENSEVOICE_LICENSE_REPO
-        const licenseTree = await fetchJson(
-          fetchImpl,
+        const licenseTree = await fetchJsonWithTimeout(
           `https://huggingface.co/api/models/${SENSEVOICE_LICENSE_REPO}/tree/main?expand=true`,
           hfHeaders
         )
@@ -1181,8 +1206,7 @@ export async function syncSchemesCdn({
 
     // Warn if FunAudioLLM publishes another SenseVoice repository; failure changes nothing.
     try {
-      const repos = await fetchJson(
-        fetchImpl,
+      const repos = await fetchJsonWithTimeout(
         "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice",
         hfHeaders
       )
@@ -1206,8 +1230,7 @@ export async function syncSchemesCdn({
     // =========================================================================
     for (const item of RECOMMENDED_GIT_REPOS) {
       await runStep(`git:${item.owner}/${item.repo}`, async () => {
-        const commitInfo = await fetchJson(
-          fetchImpl,
+        const commitInfo = await fetchJsonWithTimeout(
           `https://api.github.com/repos/${item.owner}/${item.repo}/commits/${item.branch}`,
           ghHeaders
         )
