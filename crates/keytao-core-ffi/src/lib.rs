@@ -3372,7 +3372,11 @@ light:
         let runtime = keytao_core::ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
             .with_ime_host();
         runtime.init().unwrap();
-        let session = Box::into_raw(Box::new(runtime.create_session().unwrap())).cast::<c_void>();
+        let session = Box::into_raw(Box::new(SessionHandle::new(
+            runtime.create_session().unwrap(),
+            *read_ignore_poison(&SESSION_EPOCH),
+        )))
+        .cast::<c_void>();
 
         let call = |json: &str| {
             let c = CString::new(json).unwrap();
@@ -3390,7 +3394,7 @@ light:
         assert!(!call(
             r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":"not_a_bool"}]"#
         ));
-        let s_ref = unsafe { &*(session as *const keytao_core::ImeRuntimeSession) };
+        let s_ref = unsafe { &(*(session as *const SessionHandle)).session };
         assert!(s_ref.get_option("s2s"));
         assert!(!s_ref.get_option("s2t"));
 
