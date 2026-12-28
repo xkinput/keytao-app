@@ -5,11 +5,14 @@
 //! dictation ends. It connects beside the dictation on its own background
 //! thread so a missing bus or service never delays start or raises an error.
 //!
-//! Watched signals:
+//! Watched events:
 //! - System bus (`org.freedesktop.login1`):
 //!   - `Manager.PrepareForSleep(true)`
 //!   - Current session `Session.Lock`
-//!   - Current session `PropertiesChanged`: `LockedHint == true` or `Active == false`
+//!   - Current session `PropertiesChanged`: transitions `LockedHint` false → true
+//!     or `Active` true → false relative to the initial baseline (initial values
+//!     alone never cancel; a session found only via `GetUser.Display` is watched
+//!     only when it starts active and unlocked)
 //! - Session bus:
 //!   - `org.freedesktop.ScreenSaver.ActiveChanged(true)`
 //!   - `org.gnome.ScreenSaver.ActiveChanged(true)`
@@ -24,13 +27,56 @@ pub const fn login1_prepare_for_sleep_cancels(going_to_sleep: bool) -> bool {
     going_to_sleep
 }
 
-/// Whether `org.freedesktop.login1.Session` property values (`LockedHint`,
-/// `Active`) must cancel dictation.
-pub const fn login1_session_property_cancels(
-    locked_hint: Option<bool>,
-    active: Option<bool>,
-) -> bool {
-    matches!(locked_hint, Some(true)) || matches!(active, Some(false))
+/// How the `org.freedesktop.login1.Session` object path was discovered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Login1SessionSource {
+    /// Resolved directly via `GetSessionByPID` or `XDG_SESSION_ID` (`GetSession`).
+    Direct,
+    /// Resolved only through `Manager.GetUser(uid)` -> `User.Display`.
+    UserDisplay,
+}
+
+/// Tracks the last known `LockedHint` and `Active` properties of a logind
+/// session so only real transitions (`LockedHint`: false → true, `Active`:
+/// true → false) cancel dictation (Finding 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Login1SessionBaseline {
+    pub locked_hint: Option<bool>,
+    pub active: Option<bool>,
+}
+
+impl Login1SessionBaseline {
+    /// A session found only via `GetUser.Display` is watched only when it is
+    /// active and unlocked at the start; otherwise only sleep and screen saver
+    /// are watched.
+    pub const fn should_watch_session(self, source: Login1SessionSource) -> bool {
+        match source {
+            Login1SessionSource::Direct => true,
+            Login1SessionSource::UserDisplay => {
+                matches!(self.active, Some(true)) && matches!(self.locked_hint, Some(false))
+            }
+        }
+    }
+
+    /// Apply a `PropertiesChanged` update. Never cancels when establishing an
+    /// unknown (`None`) baseline; cancels only on `LockedHint` false → true or
+    /// `Active` true → false.
+    pub fn apply_update(&mut self, locked_hint: Option<bool>, active: Option<bool>) -> bool {
+        let mut cancel = false;
+        if let Some(new_locked) = locked_hint {
+            if self.locked_hint == Some(false) && new_locked {
+                cancel = true;
+            }
+            self.locked_hint = Some(new_locked);
+        }
+        if let Some(new_active) = active {
+            if self.active == Some(true) && !new_active {
+                cancel = true;
+            }
+            self.active = Some(new_active);
+        }
+        cancel
+    }
 }
 
 /// Whether a `ScreenSaver.ActiveChanged(active)` signal must cancel dictation.
@@ -51,7 +97,7 @@ pub fn is_watched_screensaver_interface(interface: &str) -> bool {
 mod linux {
     use super::{
         is_watched_screensaver_interface, login1_prepare_for_sleep_cancels,
-        login1_session_property_cancels, screensaver_active_changed_cancels,
+        screensaver_active_changed_cancels, Login1SessionBaseline, Login1SessionSource,
     };
     use std::{
         collections::HashMap,
@@ -160,18 +206,42 @@ mod linux {
         session_addr: Option<&str>,
         stop_rx: tokio::sync::oneshot::Receiver<()>,
     ) -> Option<&'static str> {
-        let mut system_fut = Box::pin(watch_login1(system_addr));
-        let mut session_fut = Box::pin(watch_screensavers(session_addr));
+        run_watchers_with_ready(system_addr, session_addr, stop_rx, None).await
+    }
+
+    pub(crate) async fn run_watchers_with_ready(
+        system_addr: Option<&str>,
+        session_addr: Option<&str>,
+        stop_rx: tokio::sync::oneshot::Receiver<()>,
+        mut ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Option<&'static str> {
+        let (sys_ready_tx, mut sys_ready_rx) = tokio::sync::oneshot::channel();
+        let (sess_ready_tx, mut sess_ready_rx) = tokio::sync::oneshot::channel();
+        let mut system_fut = Box::pin(watch_login1(system_addr, Some(sys_ready_tx)));
+        let mut session_fut = Box::pin(watch_screensavers(session_addr, Some(sess_ready_tx)));
         let mut system_done = false;
         let mut session_done = false;
+        let mut sys_ready = false;
+        let mut sess_ready = false;
         tokio::pin!(stop_rx);
 
         loop {
+            if (sys_ready || system_done) && (sess_ready || session_done) {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
             if system_done && session_done {
                 return None;
             }
             tokio::select! {
                 _ = &mut stop_rx => return None,
+                _ = &mut sys_ready_rx, if !sys_ready && !system_done => {
+                    sys_ready = true;
+                }
+                _ = &mut sess_ready_rx, if !sess_ready && !session_done => {
+                    sess_ready = true;
+                }
                 res = &mut system_fut, if !system_done => {
                     system_done = true;
                     if let Some(reason) = res {
@@ -212,7 +282,9 @@ mod linux {
         }
     }
 
-    async fn resolve_login1_session_path(conn: &Connection) -> Option<OwnedObjectPath> {
+    async fn resolve_login1_session_path(
+        conn: &Connection,
+    ) -> Option<(OwnedObjectPath, Login1SessionSource)> {
         // 1. Direct cgroup session of this process.
         let pid = std::process::id();
         if let Ok(reply) = conn
@@ -227,7 +299,7 @@ mod linux {
         {
             if let Ok(path) = reply.body().deserialize::<OwnedObjectPath>() {
                 if path.as_str() != "/" {
-                    return Some(path);
+                    return Some((path, Login1SessionSource::Direct));
                 }
             }
         }
@@ -248,7 +320,7 @@ mod linux {
                 {
                     if let Ok(path) = reply.body().deserialize::<OwnedObjectPath>() {
                         if path.as_str() != "/" {
-                            return Some(path);
+                            return Some((path, Login1SessionSource::Direct));
                         }
                     }
                 }
@@ -281,7 +353,7 @@ mod linux {
                     if let Ok(val) = prop_reply.body().deserialize::<OwnedValue>() {
                         if let Ok((_id, path)) = <(String, OwnedObjectPath)>::try_from(val) {
                             if path.as_str() != "/" {
-                                return Some(path);
+                                return Some((path, Login1SessionSource::UserDisplay));
                             }
                         }
                     }
@@ -290,6 +362,27 @@ mod linux {
         }
 
         None
+    }
+
+    async fn subscribe_login1_session(dbus: &DBusProxy<'_>, path: &OwnedObjectPath) {
+        if let Ok(rule) = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(LOGIN1_SESSION_IFACE)
+            .and_then(|b| b.member("Lock"))
+            .and_then(|b| b.path(path.as_ref()))
+            .map(|b| b.build())
+        {
+            let _ = dbus.add_match_rule(rule).await;
+        }
+        if let Ok(rule) = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(DBUS_PROPERTIES_IFACE)
+            .and_then(|b| b.member("PropertiesChanged"))
+            .and_then(|b| b.path(path.as_ref()))
+            .map(|b| b.build())
+        {
+            let _ = dbus.add_match_rule(rule).await;
+        }
     }
 
     async fn read_session_bool_property(
@@ -311,7 +404,10 @@ mod linux {
         bool::try_from(val).ok()
     }
 
-    async fn watch_login1(system_addr: Option<&str>) -> Option<&'static str> {
+    async fn watch_login1(
+        system_addr: Option<&str>,
+        ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Option<&'static str> {
         let conn = connect_bus(system_addr, true).await?;
         let dbus = DBusProxy::new(&conn).await.ok()?;
         let mut stream = MessageStream::from(&conn);
@@ -325,33 +421,35 @@ mod linux {
             let _ = dbus.add_match_rule(rule).await;
         }
 
-        let session_path = resolve_login1_session_path(&conn).await;
-        if let Some(ref path) = session_path {
-            if let Ok(rule) = MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .interface(LOGIN1_SESSION_IFACE)
-                .and_then(|b| b.member("Lock"))
-                .and_then(|b| b.path(path.as_ref()))
-                .map(|b| b.build())
-            {
-                let _ = dbus.add_match_rule(rule).await;
+        let mut baseline = Login1SessionBaseline::default();
+        let mut watched_session: Option<OwnedObjectPath> = None;
+        if let Some((path, source)) = resolve_login1_session_path(&conn).await {
+            match source {
+                Login1SessionSource::Direct => {
+                    subscribe_login1_session(&dbus, &path).await;
+                    // Read initial LockedHint/Active purely as baseline; never
+                    // cancel because of initial values.
+                    baseline = Login1SessionBaseline {
+                        locked_hint: read_session_bool_property(&conn, &path, "LockedHint").await,
+                        active: read_session_bool_property(&conn, &path, "Active").await,
+                    };
+                    watched_session = Some(path);
+                }
+                Login1SessionSource::UserDisplay => {
+                    let initial = Login1SessionBaseline {
+                        locked_hint: read_session_bool_property(&conn, &path, "LockedHint").await,
+                        active: read_session_bool_property(&conn, &path, "Active").await,
+                    };
+                    if initial.should_watch_session(source) {
+                        subscribe_login1_session(&dbus, &path).await;
+                        baseline = initial;
+                        watched_session = Some(path);
+                    }
+                }
             }
-            if let Ok(rule) = MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .interface(DBUS_PROPERTIES_IFACE)
-                .and_then(|b| b.member("PropertiesChanged"))
-                .and_then(|b| b.path(path.as_ref()))
-                .map(|b| b.build())
-            {
-                let _ = dbus.add_match_rule(rule).await;
-            }
-
-            // Catch a lock or VT switch that happened while connecting.
-            let locked = read_session_bool_property(&conn, path, "LockedHint").await;
-            let active = read_session_bool_property(&conn, path, "Active").await;
-            if login1_session_property_cancels(locked, active) {
-                return Some("login1 session locked or inactive");
-            }
+        }
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(());
         }
 
         while let Some(item) = stream.next().await {
@@ -375,14 +473,14 @@ mod linux {
                     return Some("login1 PrepareForSleep");
                 }
             } else if iface == LOGIN1_SESSION_IFACE && member == "Lock" {
-                if session_path
+                if watched_session
                     .as_ref()
                     .is_some_and(|p| header.path() == Some(p))
                 {
                     return Some("login1 Session.Lock");
                 }
             } else if iface == DBUS_PROPERTIES_IFACE && member == "PropertiesChanged" {
-                let Some(ref path) = session_path else {
+                let Some(ref path) = watched_session else {
                     continue;
                 };
                 if header.path() != Some(path) {
@@ -407,7 +505,7 @@ mod linux {
                 if active.is_none() && invalidated.iter().any(|k| k == "Active") {
                     active = read_session_bool_property(&conn, path, "Active").await;
                 }
-                if login1_session_property_cancels(locked, active) {
+                if baseline.apply_update(locked, active) {
                     return Some("login1 Session property change");
                 }
             }
@@ -415,7 +513,10 @@ mod linux {
         None
     }
 
-    async fn watch_screensavers(session_addr: Option<&str>) -> Option<&'static str> {
+    async fn watch_screensavers(
+        session_addr: Option<&str>,
+        ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Option<&'static str> {
         let conn = connect_bus(session_addr, false).await?;
         let dbus = DBusProxy::new(&conn).await.ok()?;
         let mut stream = MessageStream::from(&conn);
@@ -429,6 +530,9 @@ mod linux {
             {
                 let _ = dbus.add_match_rule(rule).await;
             }
+        }
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(());
         }
 
         while let Some(item) = stream.next().await {
@@ -469,15 +573,6 @@ mod tests {
         assert!(login1_prepare_for_sleep_cancels(true));
         assert!(!login1_prepare_for_sleep_cancels(false));
 
-        assert!(login1_session_property_cancels(Some(true), None));
-        assert!(login1_session_property_cancels(Some(true), Some(true)));
-        assert!(login1_session_property_cancels(None, Some(false)));
-        assert!(login1_session_property_cancels(Some(false), Some(false)));
-        assert!(!login1_session_property_cancels(Some(false), Some(true)));
-        assert!(!login1_session_property_cancels(None, Some(true)));
-        assert!(!login1_session_property_cancels(Some(false), None));
-        assert!(!login1_session_property_cancels(None, None));
-
         assert!(screensaver_active_changed_cancels(true));
         assert!(!screensaver_active_changed_cancels(false));
 
@@ -486,9 +581,66 @@ mod tests {
         assert!(!is_watched_screensaver_interface("org.example.Other"));
     }
 
+    #[test]
+    fn only_transitions_cancel_and_user_display_requires_active_unlocked_baseline() {
+        // 1. Stuck LockedHint=true or seat-less Active=false at start: repeated
+        //    values must NEVER cancel; only real false->true / true->false cancel.
+        let mut stuck_locked = Login1SessionBaseline {
+            locked_hint: Some(true),
+            active: Some(false),
+        };
+        assert!(stuck_locked.should_watch_session(Login1SessionSource::Direct));
+        assert!(!stuck_locked.apply_update(Some(true), None));
+        assert!(!stuck_locked.apply_update(None, Some(false)));
+        // Unlocking and becoming active update baseline without cancelling.
+        assert!(!stuck_locked.apply_update(Some(false), Some(true)));
+        // Now false -> true cancels.
+        assert!(stuck_locked.apply_update(Some(true), None));
+        // And true -> false cancels.
+        assert!(stuck_locked.apply_update(None, Some(false)));
+
+        // 2. Unknown baseline: first known value becomes the baseline without cancelling.
+        let mut unknown = Login1SessionBaseline::default();
+        assert!(!unknown.apply_update(Some(true), Some(false)));
+        assert_eq!(unknown.locked_hint, Some(true));
+        assert_eq!(unknown.active, Some(false));
+        assert!(!unknown.apply_update(Some(true), Some(false)));
+        assert!(!unknown.apply_update(Some(false), Some(true)));
+        assert!(unknown.apply_update(Some(true), None));
+
+        // 3. Unknown baseline receiving unlocked/active first -> next flip cancels.
+        let mut unknown2 = Login1SessionBaseline::default();
+        assert!(!unknown2.apply_update(Some(false), Some(true)));
+        assert!(unknown2.apply_update(None, Some(false)));
+
+        // 4. GetUser.Display is watched ONLY when active && unlocked at start.
+        assert!(Login1SessionBaseline {
+            locked_hint: Some(false),
+            active: Some(true),
+        }
+        .should_watch_session(Login1SessionSource::UserDisplay));
+        for (locked, active) in [
+            (Some(true), Some(true)),
+            (Some(false), Some(false)),
+            (Some(true), Some(false)),
+            (None, Some(true)),
+            (Some(false), None),
+            (None, None),
+        ] {
+            assert!(
+                !Login1SessionBaseline {
+                    locked_hint: locked,
+                    active,
+                }
+                .should_watch_session(Login1SessionSource::UserDisplay),
+                "UserDisplay must not be watched for locked={locked:?} active={active:?}"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     mod linux_dbus_tests {
-        use super::super::linux::run_watchers;
+        use super::super::linux::{run_watchers, run_watchers_with_ready};
         use std::{collections::HashMap, process::Stdio, time::Duration};
         use tokio::io::{AsyncBufReadExt, BufReader};
         use zbus::{
@@ -498,34 +650,59 @@ mod tests {
         };
 
         struct FakeLoginManager {
-            session_path: OwnedObjectPath,
+            session_by_pid: Option<OwnedObjectPath>,
+            user_path: Option<OwnedObjectPath>,
         }
 
         #[interface(name = "org.freedesktop.login1.Manager")]
         impl FakeLoginManager {
+            #[zbus(name = "GetSessionByPID")]
             async fn get_session_by_pid(&self, _pid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
-                Ok(self.session_path.clone())
+                self.session_by_pid
+                    .clone()
+                    .ok_or_else(|| zbus::fdo::Error::Failed("no session for pid".into()))
+            }
+
+            async fn get_user(&self, _uid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
+                self.user_path
+                    .clone()
+                    .ok_or_else(|| zbus::fdo::Error::Failed("no user".into()))
             }
 
             #[zbus(signal)]
             async fn prepare_for_sleep(ctxt: &SignalContext<'_>, start: bool) -> zbus::Result<()>;
         }
 
+        struct FakeLoginUser {
+            display_id: String,
+            display_path: OwnedObjectPath,
+        }
+
+        #[interface(name = "org.freedesktop.login1.User")]
+        impl FakeLoginUser {
+            #[zbus(property)]
+            fn display(&self) -> (String, OwnedObjectPath) {
+                (self.display_id.clone(), self.display_path.clone())
+            }
+        }
+
         struct FakeLoginSession {
-            locked_hint: bool,
-            active: bool,
+            locked_hint: Option<bool>,
+            active: Option<bool>,
         }
 
         #[interface(name = "org.freedesktop.login1.Session")]
         impl FakeLoginSession {
             #[zbus(property)]
-            fn locked_hint(&self) -> bool {
+            fn locked_hint(&self) -> zbus::fdo::Result<bool> {
                 self.locked_hint
+                    .ok_or_else(|| zbus::fdo::Error::Failed("unknown LockedHint".into()))
             }
 
             #[zbus(property)]
-            fn active(&self) -> bool {
+            fn active(&self) -> zbus::fdo::Result<bool> {
                 self.active
+                    .ok_or_else(|| zbus::fdo::Error::Failed("unknown Active".into()))
             }
 
             #[zbus(signal)]
@@ -566,6 +743,49 @@ mod tests {
             (daemon, address.trim().to_owned())
         }
 
+        async fn spawn_watcher_until_ready(
+            addr: &str,
+        ) -> (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<Option<&'static str>>,
+        ) {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let addr_owned = addr.to_owned();
+            let task = tokio::spawn(async move {
+                run_watchers_with_ready(
+                    Some(&addr_owned),
+                    Some(&addr_owned),
+                    stop_rx,
+                    Some(ready_tx),
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), ready_rx)
+                .await
+                .expect("watcher ready timeout")
+                .expect("watcher exited before ready");
+            (stop_tx, task)
+        }
+
+        async fn emit_session_prop(
+            sess_ctxt: &SignalContext<'_>,
+            prop_name: &str,
+            prop_val: bool,
+        ) {
+            let val = Value::Bool(prop_val);
+            let mut changed: HashMap<&str, &Value<'_>> = HashMap::new();
+            changed.insert(prop_name, &val);
+            zbus::fdo::Properties::properties_changed(
+                sess_ctxt,
+                "org.freedesktop.login1.Session".try_into().unwrap(),
+                &changed,
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+
         #[tokio::test]
         async fn missing_buses_return_cleanly_without_error_or_delay() {
             let (_tx, rx) = tokio::sync::oneshot::channel();
@@ -590,14 +810,16 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-            let session_path =
-                OwnedObjectPath::from(ObjectPath::try_from("/org/freedesktop/login1/session/_1").unwrap());
+            let session_path = OwnedObjectPath::from(
+                ObjectPath::try_from("/org/freedesktop/login1/session/_1").unwrap(),
+            );
             server
                 .object_server()
                 .at(
                     "/org/freedesktop/login1",
                     FakeLoginManager {
-                        session_path: session_path.clone(),
+                        session_by_pid: Some(session_path.clone()),
+                        user_path: None,
                     },
                 )
                 .await
@@ -607,8 +829,8 @@ mod tests {
                 .at(
                     session_path.as_str(),
                     FakeLoginSession {
-                        locked_hint: false,
-                        active: true,
+                        locked_hint: Some(false),
+                        active: Some(true),
                     },
                 )
                 .await
@@ -640,17 +862,10 @@ mod tests {
 
             // 1. PrepareForSleep(false) ignored; PrepareForSleep(true) cancels.
             {
-                let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                let addr_clone = addr.clone();
-                let task = tokio::spawn(async move {
-                    run_watchers(Some(&addr_clone), Some(&addr_clone), stop_rx).await
-                });
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
                 FakeLoginManager::prepare_for_sleep(&mgr_ctxt, false)
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert!(!task.is_finished(), "PrepareForSleep(false) must not cancel");
                 FakeLoginManager::prepare_for_sleep(&mgr_ctxt, true)
                     .await
                     .unwrap();
@@ -658,64 +873,37 @@ mod tests {
                     .await
                     .expect("PrepareForSleep(true) must cancel")
                     .unwrap();
-                assert!(reason.is_some());
+                assert_eq!(reason, Some("login1 PrepareForSleep"));
             }
 
-            // 2. Session.Lock cancels.
+            // 2. Session.Lock cancels (verifies GetSessionByPID name match too).
             {
-                let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                let addr_clone = addr.clone();
-                let task = tokio::spawn(async move {
-                    run_watchers(Some(&addr_clone), Some(&addr_clone), stop_rx).await
-                });
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
                 FakeLoginSession::lock(&sess_ctxt).await.unwrap();
                 let reason = tokio::time::timeout(Duration::from_secs(2), task)
                     .await
                     .expect("Session.Lock must cancel")
                     .unwrap();
-                assert!(reason.is_some());
+                assert_eq!(reason, Some("login1 Session.Lock"));
             }
 
-            // 3. Session PropertiesChanged LockedHint=true and Active=false each cancel.
+            // 3. Session PropertiesChanged LockedHint false->true and Active true->false cancel.
             for (prop_name, prop_val) in [("LockedHint", true), ("Active", false)] {
-                let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                let addr_clone = addr.clone();
-                let task = tokio::spawn(async move {
-                    run_watchers(Some(&addr_clone), Some(&addr_clone), stop_rx).await
-                });
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let val = Value::Bool(prop_val);
-                let mut changed: HashMap<&str, &Value<'_>> = HashMap::new();
-                changed.insert(prop_name, &val);
-                zbus::fdo::Properties::properties_changed(
-                    &sess_ctxt,
-                    "org.freedesktop.login1.Session".try_into().unwrap(),
-                    &changed,
-                    &[],
-                )
-                .await
-                .unwrap();
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
+                emit_session_prop(&sess_ctxt, prop_name, prop_val).await;
                 let reason = tokio::time::timeout(Duration::from_secs(2), task)
                     .await
                     .unwrap_or_else(|_| panic!("{prop_name}={prop_val} must cancel"))
                     .unwrap();
-                assert!(reason.is_some());
+                assert_eq!(reason, Some("login1 Session property change"));
             }
 
             // 4. org.freedesktop.ScreenSaver and org.gnome.ScreenSaver ActiveChanged(true) cancel.
             {
-                let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                let addr_clone = addr.clone();
-                let task = tokio::spawn(async move {
-                    run_watchers(Some(&addr_clone), Some(&addr_clone), stop_rx).await
-                });
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
                 FakeFreedesktopScreenSaver::active_changed(&fd_ss_ctxt, false)
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert!(!task.is_finished(), "ActiveChanged(false) must not cancel");
                 FakeFreedesktopScreenSaver::active_changed(&fd_ss_ctxt, true)
                     .await
                     .unwrap();
@@ -723,15 +911,10 @@ mod tests {
                     .await
                     .expect("org.freedesktop.ScreenSaver ActiveChanged(true) must cancel")
                     .unwrap();
-                assert!(reason.is_some());
+                assert_eq!(reason, Some("ScreenSaver ActiveChanged"));
             }
             {
-                let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                let addr_clone = addr.clone();
-                let task = tokio::spawn(async move {
-                    run_watchers(Some(&addr_clone), Some(&addr_clone), stop_rx).await
-                });
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
                 FakeGnomeScreenSaver::active_changed(&gnome_ss_ctxt, true)
                     .await
                     .unwrap();
@@ -739,7 +922,169 @@ mod tests {
                     .await
                     .expect("org.gnome.ScreenSaver ActiveChanged(true) must cancel")
                     .unwrap();
-                assert!(reason.is_some());
+                assert_eq!(reason, Some("ScreenSaver ActiveChanged"));
+            }
+        }
+
+        #[tokio::test]
+        async fn baseline_values_never_cancel_and_inactive_user_display_is_not_watched() {
+            let (_daemon, addr) = start_isolated_bus().await;
+            let server = zbus::connection::Builder::address(addr.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let session_path = OwnedObjectPath::from(
+                ObjectPath::try_from("/org/freedesktop/login1/session/_2").unwrap(),
+            );
+            let user_path = OwnedObjectPath::from(
+                ObjectPath::try_from("/org/freedesktop/login1/user/_1000").unwrap(),
+            );
+            server
+                .object_server()
+                .at(
+                    "/org/freedesktop/login1",
+                    FakeLoginManager {
+                        session_by_pid: Some(session_path.clone()),
+                        user_path: Some(user_path.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            // Direct session starts with stuck LockedHint=true and seat-less Active=false.
+            server
+                .object_server()
+                .at(
+                    session_path.as_str(),
+                    FakeLoginSession {
+                        locked_hint: Some(true),
+                        active: Some(false),
+                    },
+                )
+                .await
+                .unwrap();
+            server
+                .object_server()
+                .at(
+                    user_path.as_str(),
+                    FakeLoginUser {
+                        display_id: "2".into(),
+                        display_path: session_path.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            server
+                .object_server()
+                .at("/org/freedesktop/ScreenSaver", FakeFreedesktopScreenSaver)
+                .await
+                .unwrap();
+            server.request_name("org.freedesktop.login1").await.unwrap();
+            server
+                .request_name("org.freedesktop.ScreenSaver")
+                .await
+                .unwrap();
+
+            let mgr_ctxt = SignalContext::new(&server, "/org/freedesktop/login1").unwrap();
+            let sess_ctxt = SignalContext::new(&server, session_path.as_str()).unwrap();
+
+            // 1. Direct session with initial LockedHint=true & Active=false stays alive;
+            //    repeated LockedHint=true / Active=false are ignored; only Lock or a real
+            //    false->true transition cancels.
+            {
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
+                assert!(!task.is_finished(), "initial LockedHint/Active must not cancel");
+                emit_session_prop(&sess_ctxt, "LockedHint", true).await;
+                emit_session_prop(&sess_ctxt, "Active", false).await;
+                emit_session_prop(&sess_ctxt, "LockedHint", false).await;
+                emit_session_prop(&sess_ctxt, "LockedHint", true).await;
+                let reason = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("LockedHint false->true must cancel")
+                    .unwrap();
+                assert_eq!(reason, Some("login1 Session property change"));
+            }
+
+            // 2. Fallback to GetUser.Display when Display is inactive/locked: session Lock
+            //    is ignored and PrepareForSleep(true) is what cancels.
+            {
+                let mgr_iface = server
+                    .object_server()
+                    .interface::<_, FakeLoginManager>("/org/freedesktop/login1")
+                    .await
+                    .unwrap();
+                mgr_iface.get_mut().await.session_by_pid = None;
+            }
+            {
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
+                FakeLoginSession::lock(&sess_ctxt).await.unwrap();
+                emit_session_prop(&sess_ctxt, "LockedHint", false).await;
+                emit_session_prop(&sess_ctxt, "LockedHint", true).await;
+                FakeLoginManager::prepare_for_sleep(&mgr_ctxt, true)
+                    .await
+                    .unwrap();
+                let reason = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("PrepareForSleep(true) must still cancel")
+                    .unwrap();
+                assert_eq!(
+                    reason,
+                    Some("login1 PrepareForSleep"),
+                    "inactive/locked GetUser.Display session must not be watched"
+                );
+            }
+
+            // 3. Fallback to GetUser.Display when Display starts active & unlocked:
+            //    session IS watched and Lock cancels immediately.
+            {
+                let sess_iface = server
+                    .object_server()
+                    .interface::<_, FakeLoginSession>(session_path.as_str())
+                    .await
+                    .unwrap();
+                let mut sess = sess_iface.get_mut().await;
+                sess.locked_hint = Some(false);
+                sess.active = Some(true);
+            }
+            {
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
+                FakeLoginSession::lock(&sess_ctxt).await.unwrap();
+                let reason = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("active+unlocked GetUser.Display Session.Lock must cancel")
+                    .unwrap();
+                assert_eq!(reason, Some("login1 Session.Lock"));
+            }
+
+            // 4. Unknown initial baseline (Properties.Get errors): first known value
+            //    becomes the baseline without cancelling; next true->false cancels.
+            {
+                let mgr_iface = server
+                    .object_server()
+                    .interface::<_, FakeLoginManager>("/org/freedesktop/login1")
+                    .await
+                    .unwrap();
+                mgr_iface.get_mut().await.session_by_pid = Some(session_path.clone());
+                let sess_iface = server
+                    .object_server()
+                    .interface::<_, FakeLoginSession>(session_path.as_str())
+                    .await
+                    .unwrap();
+                let mut sess = sess_iface.get_mut().await;
+                sess.locked_hint = None;
+                sess.active = None;
+            }
+            {
+                let (_stop_tx, task) = spawn_watcher_until_ready(&addr).await;
+                assert!(!task.is_finished(), "unknown baseline must not cancel");
+                emit_session_prop(&sess_ctxt, "LockedHint", true).await;
+                emit_session_prop(&sess_ctxt, "Active", true).await;
+                emit_session_prop(&sess_ctxt, "Active", false).await;
+                let reason = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("Active true->false after unknown baseline must cancel")
+                    .unwrap();
+                assert_eq!(reason, Some("login1 Session property change"));
             }
         }
     }
