@@ -1014,9 +1014,6 @@ pub enum OverlayPanelMessage {
         frame: crate::voice::VoiceBarFrame,
         anchor: CursorAnchor,
     },
-    VoiceMove {
-        anchor: CursorAnchor,
-    },
     VoiceButtonPress {
         button: u8,
         x: i16,
@@ -2203,7 +2200,6 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         | OverlayPanelMessage::PointerLeave
                         | OverlayPanelMessage::Move { .. }
                         | OverlayPanelMessage::VoiceShow { .. }
-                        | OverlayPanelMessage::VoiceMove { .. }
                         | OverlayPanelMessage::VoiceButtonPress { .. }
                         | OverlayPanelMessage::VoiceButtonRelease { .. }
                         | OverlayPanelMessage::VoiceHide
@@ -2325,9 +2321,6 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         anchor,
                     } => {
                         panel.show_voice(owner, &frame, anchor);
-                    }
-                    OverlayPanelMessage::VoiceMove { anchor } => {
-                        panel.reposition_voice(anchor);
                     }
                     OverlayPanelMessage::VoiceButtonPress { button, x, y } => {
                         if button == 1 {
@@ -8502,5 +8495,84 @@ mod tests {
         // Symmetric check above caret: caret at [540..580], above = 540 - 16 - 8 - 0 = 516.
         let avail_above = x11_available_panel_body_height(540, 580, monitor, 8, 0, 16);
         assert_eq!(avail_above, 516.0);
+    }
+
+    #[test]
+    fn x11_voice_shape_restricts_input_region_to_buttons_only() {
+        let empty = encode_x11_shape_rectangles(129, X11_SHAPE_KIND_INPUT, 42, &[]);
+        // 16-byte SHAPE header + 0 rectangles => click-through everywhere.
+        assert_eq!(empty.len(), 16);
+
+        let btn = PanelRect {
+            x: 180.0,
+            y: 6.0,
+            width: 58.0,
+            height: 26.0,
+        };
+        let one = encode_x11_shape_rectangles(129, X11_SHAPE_KIND_INPUT, 42, &[btn]);
+        assert_eq!(one.len(), 16 + 8);
+    }
+
+    #[test]
+    fn place_x11_voice_bar_flips_above_caret_and_clamps_to_monitor_work_area() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        // Normal placement: 8 px below caret (caret bottom = 200 + 24 = 224 => body_y = 232),
+        // minus shadow_inset (10) => window_y = 222.
+        let (x, y) = place_x11_voice_bar((100, 200), 24, (240.0, 38.0), 10, 0.0, 1.0, monitor, 12);
+        assert_eq!((x, y), (90, 222));
+
+        // Near bottom edge: flips 8 px above caret (200 - 8 - 38 = 154, minus inset 10).
+        let (x2, y2) =
+            place_x11_voice_bar((1150, 680), 24, (240.0, 38.0), 10, 0.0, 1.0, monitor, 12);
+        assert_eq!(x2, 1280 - 12 - 240 - 10);
+        assert_eq!(y2, 680 - 8 - 38 - 10);
+    }
+
+    #[test]
+    fn panel_renderer_renders_voice_bar_and_wayland_voice_bar_with_scaled_buttons() {
+        let Some(source) = load_font() else {
+            return;
+        };
+        let Some(mut renderer) = PanelRenderer::new_x11(source, true) else {
+            return;
+        };
+        let theme = renderer.theme_resolver.current();
+        let no_model = crate::voice::VoiceBarFrame {
+            phase: keytao_theme::voice_bar::VoiceBarPhase::NoModel,
+            text: String::new(),
+            level: 0.0,
+            anim_time: Duration::ZERO,
+            opacity: 1.0,
+            offset_y: 0.0,
+            reduce_motion: false,
+        };
+        let x11_rendered = renderer.render_voice_bar(&no_model);
+        assert!(x11_rendered.width > 0 && x11_rendered.height > 0);
+        assert_eq!(x11_rendered.buttons.len(), 1);
+        assert_eq!(
+            x11_rendered.buttons[0].1,
+            keytao_theme::voice_bar::VoiceBarButtonAction::OpenModelDownload
+        );
+
+        let wl_rendered = renderer.render_wayland_voice_bar(&no_model, 2.0, &theme);
+        assert!(wl_rendered.logical_width > 0 && wl_rendered.logical_height > 0);
+        assert_eq!(wl_rendered.buttons.len(), 1);
+        assert!(wl_rendered.buttons[0].0.x < wl_rendered.logical_width as f32);
+
+        let no_perm = crate::voice::VoiceBarFrame {
+            phase: keytao_theme::voice_bar::VoiceBarPhase::NoPermission,
+            text: String::new(),
+            level: 0.0,
+            anim_time: Duration::ZERO,
+            opacity: 1.0,
+            offset_y: 0.0,
+            reduce_motion: false,
+        };
+        assert!(renderer.render_voice_bar(&no_perm).buttons.is_empty());
     }
 }

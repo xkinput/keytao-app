@@ -12,7 +12,7 @@ use keytao_theme::{
     FontWeight, ResolvedImeTheme, RgbaColor,
 };
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+    Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
 
 use crate::voice::{layout_linux_voice_bar, VoiceBarFrame};
@@ -472,7 +472,13 @@ fn fill_rect_rgba(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: RgbaCo
             color.blue,
             color.alpha,
         ));
-        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        pm.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 }
 

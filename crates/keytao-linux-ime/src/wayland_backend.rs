@@ -285,8 +285,9 @@ impl App {
         if let Some(commit) = tick.commit {
             let theme = self.theme_resolver.current();
             if commit.commit_composition_first {
-                let committed = self.session.commit_composition();
-                self.apply_state_to_input_method(&committed, &theme);
+                if let Some(committed) = self.session.commit_composition() {
+                    self.apply_state_to_input_method(&committed, &theme);
+                }
                 self.ime_state = None;
             }
             let ok = if let Some(im) = &self.input_method {

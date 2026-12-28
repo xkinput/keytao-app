@@ -279,8 +279,9 @@ impl App {
         if let Some(commit) = tick.commit {
             let theme = self.theme_resolver.current();
             if commit.commit_composition_first {
-                let committed = self.session.commit_composition();
-                self.commit_state_to_context(&committed, &theme);
+                if let Some(committed) = self.session.commit_composition() {
+                    self.commit_state_to_context(&committed, &theme);
+                }
                 self.clear_kimpanel();
                 self.ime_state = None;
             }

@@ -1161,13 +1161,16 @@ impl KeyTaoHandler {
     fn apply_voice_tick(&mut self, server: &mut MyServer, tick: voice::VoiceTick) {
         self.voice_poll_ms = tick.poll_timeout_ms();
         if let Some(commit) = tick.commit {
-            if let Some(owner) = &self.voice_owner {
-                let ic = owner.input_context();
+            if let Some((ic, field_id, session)) = self
+                .voice_owner
+                .as_ref()
+                .map(|o| (o.input_context(), o.field_id(), o.session.clone()))
+            {
                 if commit.commit_composition_first {
-                    let committed = owner.session.commit_composition();
-                    if let Some(comp_text) = committed
-                        .committed
-                        .as_deref()
+                    if let Some(comp_text) = session
+                        .commit_composition()
+                        .as_ref()
+                        .and_then(|s| s.committed.as_deref())
                         .filter(|t| !t.is_empty())
                     {
                         let _ = server.commit(&ic, comp_text);
@@ -1176,7 +1179,7 @@ impl KeyTaoHandler {
                 }
                 // Never log recognized voice text.
                 let ok = server.commit(&ic, &commit.text).is_ok();
-                voice::global().report_commit_result(owner.field_id(), commit.id, ok);
+                voice::global().report_commit_result(field_id, commit.id, ok);
             }
         }
         if let Some(frame) = tick.bar {

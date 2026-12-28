@@ -106,10 +106,11 @@ impl InputContext {
             let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
             if commit.commit_composition_first {
                 clear_preedit(ctxt, kimpanel_ctxt).await;
-                let committed = self.session.commit_composition();
-                if let Some(comp_text) = committed
-                    .committed
-                    .as_deref()
+                if let Some(comp_text) = self
+                    .session
+                    .commit_composition()
+                    .as_ref()
+                    .and_then(|s| s.committed.as_deref())
                     .filter(|t| !t.is_empty())
                 {
                     let _ = Self::commit_text(ctxt, ibus_text_variant(comp_text)).await;

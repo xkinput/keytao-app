@@ -445,6 +445,9 @@ fn install_reload_watcher(
                     Ok(reloaded) => {
                         gate.commit(requested);
                         reload_bus::set_engine_enabled(enabled);
+                        if !enabled {
+                            voice::global().on_daemon_disabled();
+                        }
                         if reloaded || enabled != was_enabled {
                             tracing::info!(enabled, "input engine changed after stamp change");
                             reload_bus::notify();
@@ -827,8 +830,10 @@ fn main() {
             })
         {
             tracing::error!("{error}; exiting keytao-ime");
+            voice::shutdown_global();
             wait_for_backend_threads(kwin_socket);
         }
+        voice::shutdown_global();
         tracing::info!("keytao-ime stopping; readiness removed");
     }
 }
@@ -840,6 +845,7 @@ pub(crate) fn stop_requested() -> bool {
 
 #[cfg(target_os = "linux")]
 fn wait_for_backend_threads(kwin_socket: bool) -> ! {
+    voice::shutdown_global();
     if kwin_socket {
         // This process owns only KWin's private, single-use WAYLAND_SOCKET.
         // It cannot reconnect through WAYLAND_DISPLAY, and has no IBus/XIM

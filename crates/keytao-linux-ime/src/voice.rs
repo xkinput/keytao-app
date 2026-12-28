@@ -15,7 +15,7 @@ use std::{
 
 use keytao_theme::{
     voice_bar::{
-        self, fade_state, layout_voice_bar, Rect, Size, VoiceBarButtonAction, VoiceBarInput,
+        self, fade_state, layout_voice_bar, Size, VoiceBarButtonAction, VoiceBarInput,
         VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
         VOICE_MODEL_DOWNLOAD_URI,
     },
@@ -275,7 +275,8 @@ pub fn launch_button_action(action: VoiceBarButtonAction) {
 
 /// Return button rectangles in layout coordinates (for X11/Wayland input region
 /// restriction: no input region outside buttons).
-pub fn layout_button_rects(layout: &VoiceBarLayout) -> Vec<Rect> {
+#[cfg(test)]
+pub fn layout_button_rects(layout: &VoiceBarLayout) -> Vec<keytao_theme::voice_bar::Rect> {
     layout
         .items
         .iter()

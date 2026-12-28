@@ -376,10 +376,11 @@ impl IBusEngine {
                     IBUS_ENGINE_PREEDIT_CLEAR,
                 )
                 .await;
-                let committed = self.session.commit_composition();
-                if let Some(comp_text) = committed
-                    .committed
-                    .as_deref()
+                if let Some(comp_text) = self
+                    .session
+                    .commit_composition()
+                    .as_ref()
+                    .and_then(|s| s.committed.as_deref())
                     .filter(|t| !t.is_empty())
                 {
                     let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(comp_text)).await;

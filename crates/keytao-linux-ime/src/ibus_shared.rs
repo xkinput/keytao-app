@@ -279,7 +279,7 @@ impl IbusDeploymentHint {
             }
         };
         if changed {
-            let generation = self.generation.load(Ordering::AcqRel);
+            let generation = self.generation.load(Ordering::Acquire);
             self.publish(self.deployment.hint(), generation).await;
         }
     }
