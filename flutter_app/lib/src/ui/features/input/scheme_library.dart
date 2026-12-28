@@ -165,8 +165,22 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         c.startupStatus != null ||
         (bundled.connectionState == ConnectionState.waiting &&
             !bundled.hasData);
-    final (:cards, :tagOrder, :shown) = _cards(bundled.data ?? const []);
     final touch = AppDensity.of(context).isTouch;
+    final compact = WidthClass.of(context) == WidthClass.compact;
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    final touchMinWidth = (compact ? 152 : 200) * scale;
+    final touchGap = compact ? 10.0 : AppSpace.s16;
+    final touchMaxCols = compact ? 2 : 4;
+    final singleColumn =
+        touch &&
+        ((width + touchGap) / (touchMinWidth + touchGap))
+                .floor()
+                .clamp(1, touchMaxCols) ==
+            1;
+    final (:cards, :tagOrder, :shown) = _cards(
+      bundled.data ?? const [],
+      singleColumn: singleColumn,
+    );
     final target = c.installingSchemeKey;
     final downloading =
         c.canCancelDownload &&
@@ -202,16 +216,14 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         KeyedSubtree(
           key: const ValueKey('scheme-shelf'),
           child: waiting
-              ? _skeleton(touch)
+              ? _skeleton(context, touch)
               : cards.isEmpty
               ? const AppCard(
                   children: [
                     EmptyState(icon: AppIcons.filter, title: '没有符合筛选条件的方案'),
                   ],
                 )
-              : touch
-              ? SettingGroup(children: cards)
-              : _masonry(cards),
+              : _masonry(context, cards, touch: touch),
         ),
         if (bundled.hasError && bundled.connectionState == ConnectionState.done)
           NoticeBanner(
@@ -284,22 +296,39 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     );
   }
 
-  Widget _skeleton(bool touch) => touch
+  Widget _skeleton(BuildContext context, bool touch) => touch
       ? const AppCard(children: [Skeleton(lines: 6)])
-      : _masonry([
+      : _masonry(context, [
           for (var i = 0; i < 3; i++) const AppCard(children: [Skeleton()]),
-        ]);
+        ], touch: false);
 
-  Widget _masonry(List<Widget> cards) => Masonry(
-    minColumnWidth: 280,
-    maxColumns: 3,
-    gap: AppSpace.s16,
-    shortestFirst: true,
-    children: cards,
-  );
+  Widget _masonry(
+    BuildContext context,
+    List<Widget> cards, {
+    required bool touch,
+  }) {
+    if (touch) {
+      final compact = WidthClass.of(context) == WidthClass.compact;
+      final scale = MediaQuery.textScalerOf(context).scale(1);
+      return Masonry(
+        minColumnWidth: (compact ? 152 : 200) * scale,
+        maxColumns: compact ? 2 : 4,
+        gap: compact ? 10 : AppSpace.s16,
+        shortestFirst: true,
+        children: cards,
+      );
+    }
+    return Masonry(
+      minColumnWidth: 258,
+      maxColumns: 4,
+      gap: AppSpace.s16,
+      shortestFirst: true,
+      children: cards,
+    );
+  }
 
   ({List<Widget> cards, List<SchemeLibraryTag> tagOrder, Set<String> shown})
-  _cards(List<BundledSchemeChoice> choices) {
+  _cards(List<BundledSchemeChoice> choices, {bool singleColumn = false}) {
     final c = _c;
     // The two packages of 星猫键道 share a card.
     final xmjd = c.schemeFamily == 'xmjd'
@@ -380,6 +409,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
             key: ValueKey('shelf-scheme-$key'),
             controller: c,
             view: viewOf(key),
+            singleColumn: singleColumn,
           ),
       ],
       tagOrder: tagOrder,

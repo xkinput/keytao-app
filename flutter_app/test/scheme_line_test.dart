@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -83,21 +84,36 @@ void main() {
             await tester.pumpAndSettle();
             final reason = '$width at $scale';
             expect(tester.takeException(), isNull, reason: reason);
-            for (final label in ['部署失败', '可更新', '2026.12.21']) {
+            final cardError = tester.renderObject<RenderParagraph>(
+              find.descendant(
+                of: find.text('部署失败'),
+                matching: find.byType(RichText),
+              ),
+            );
+            expect(
+              cardError.size.width,
+              greaterThanOrEqualTo(
+                cardError.getMaxIntrinsicWidth(double.infinity),
+              ),
+              reason: 'card 部署失败, $reason',
+            );
+            await openSchemeMenu(tester, 'txjx');
+            expect(tester.takeException(), isNull, reason: 'sheet $reason');
+            final sheet = find.byType(DialogPane);
+            for (final label in ['部署失败', '可更新', '2026.12.02 → 2026.12.21']) {
               final text = tester.renderObject<RenderParagraph>(
                 find.descendant(
-                  of: find.text(label),
+                  of: find.descendant(of: sheet, matching: find.text(label)),
                   matching: find.byType(RichText),
                 ),
               );
               expect(
-                text.size.width,
-                greaterThanOrEqualTo(
-                  text.getMaxIntrinsicWidth(double.infinity),
-                ),
-                reason: '$label, $reason',
+                text.didExceedMaxLines,
+                isFalse,
+                reason: 'sheet $label, $reason',
               );
             }
+            await closeMenu(tester);
           }
         }
       });

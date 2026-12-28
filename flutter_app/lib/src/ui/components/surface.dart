@@ -770,32 +770,43 @@ class ActionBar extends StatelessWidget {
 
 /// A square with an icon or a short text that stands for an item.
 class IconTile extends StatelessWidget {
-  const IconTile.icon(IconData this.icon, {super.key}) : label = null;
-  const IconTile.text(String this.label, {super.key}) : icon = null;
+  const IconTile.icon(IconData this.icon, {super.key, this.size = 40})
+    : label = null;
+  const IconTile.text(String this.label, {super.key, this.size = 40})
+    : icon = null;
   final IconData? icon;
   final String? label;
+  final double size;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final tiny = size <= 30;
     return ExcludeSemantics(
       child: Container(
-        width: 40,
-        height: 40,
+        width: size,
+        height: size,
         alignment: Alignment.center,
         decoration: AppDecoration(
           color: palette.tinted ? palette.tint : null,
           gradient: palette.tinted ? null : palette.softFill,
           highlight: palette.highlight,
-          radius: AppRadius.md,
+          radius: tiny ? AppRadius.sm : AppRadius.md,
         ),
         child: icon == null
             ? Text(
                 label!,
                 maxLines: 1,
-                style: AppType.strong.copyWith(color: palette.onAccentSoft),
+                textScaler: size < 40 ? TextScaler.noScaling : null,
+                style: (tiny ? AppType.label : AppType.strong).copyWith(
+                  color: palette.onAccentSoft,
+                ),
               )
-            : Icon(icon, size: AppIconSize.normal, color: palette.onAccentSoft),
+            : Icon(
+                icon,
+                size: tiny ? AppIconSize.small : AppIconSize.normal,
+                color: palette.onAccentSoft,
+              ),
       ),
     );
   }

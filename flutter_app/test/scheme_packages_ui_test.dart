@@ -1215,7 +1215,9 @@ void main() {
     await tester.pumpAndSettle();
     final activate = find
         .byWidgetPredicate(
-          (widget) => widget is AppButton && widget.label == '使用',
+          (widget) =>
+              (widget is AppButton && widget.label == '使用') ||
+              (widget is Pressable && widget.label.startsWith('使用，')),
         )
         .first;
     await Scrollable.ensureVisible(tester.element(activate), alignment: .5);
@@ -2030,8 +2032,12 @@ void main() {
               tester.getTopLeft(find.byKey(ValueKey('shelf-scheme-$key')));
           final a = position(first);
           final b = position(second);
-          expect(b.dx, a.dx);
-          expect(a.dy, lessThan(b.dy), reason: '$first should precede $second');
+          final sameRow = (a.dy - b.dy).abs() < 1;
+          expect(
+            sameRow ? a.dx < b.dx : a.dy < b.dy,
+            isTrue,
+            reason: '$first ($a) should precede $second ($b)',
+          );
         }
 
         expectSchemeBefore('keytao', 'local-custom');

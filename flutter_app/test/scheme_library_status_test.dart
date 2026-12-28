@@ -314,10 +314,13 @@ void main() {
         find.descendant(of: status, matching: find.text(_installFailure)),
         findsOneWidget,
       );
-      final cancel = find.widgetWithText(AppButton, AppStrings.cancel);
+      final cancel = schemeButton('txjx', AppStrings.cancel);
       expect(cancel, findsOneWidget);
-      expect(schemeButton('txjx', AppStrings.cancel), findsOneWidget);
-      expect(tester.widget<AppButton>(cancel).onPress, isNotNull);
+      final widget = tester.widget(cancel);
+      expect(
+        widget is AppButton ? widget.onPress : (widget as Pressable).onPress,
+        isNotNull,
+      );
       await tester.ensureVisible(cancel);
       await tester.pumpAndSettle();
       await tester.tap(cancel);
