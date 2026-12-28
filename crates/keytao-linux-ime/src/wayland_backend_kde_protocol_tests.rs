@@ -123,10 +123,10 @@ impl Compositor {
     fn install_keymap(&mut self) {
         // A self-contained keymap avoids depending on the host's XKB files.
         let keymap = b"xkb_keymap {\n\
-            xkb_keycodes { minimum = 8; maximum = 255; <AC01> = 38; <SPCE> = 65; };\n\
+            xkb_keycodes { minimum = 8; maximum = 255; <AD04> = 27; <AC01> = 38; <SPCE> = 65; };\n\
             xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };\n\
             xkb_compatibility {};\n\
-            xkb_symbols { key <AC01> { [ a ] }; key <SPCE> { [ space ] }; };\n\
+            xkb_symbols { key <AD04> { [ r ] }; key <AC01> { [ a ] }; key <SPCE> { [ space ] }; };\n\
         };\0";
         let mut fd = tempfile(libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING).unwrap();
         fd.write_all(keymap).unwrap();
@@ -666,4 +666,128 @@ fn kde_forwarded_key_and_arrival_orders_and_click() {
     assert!(!reqs.iter().any(|&(id, op)| id == context_id && op == 5));
 
     compositor.engine.set_prediction_provider(None);
+}
+
+#[test]
+fn kde_context_reset_event_cancels_active_voice_dictation() {
+    let dir = smoke_fixture::scratch_dir("kde-voice-b2");
+    let helper_script = dir.join("fake-helper.py");
+    std::fs::write(
+        &helper_script,
+        "import json, struct, sys\n\
+         while True:\n\
+             hdr = sys.stdin.buffer.read(5)\n\
+             if len(hdr) < 5: break\n\
+             kind, n = struct.unpack('<BI', hdr)\n\
+             msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
+             if kind == 1:\n\
+                 out = json.dumps({'id': msg['id']}).encode()\n\
+                 sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
+                 sys.stdout.buffer.flush()\n",
+    )
+    .unwrap();
+    let _voice_guard = crate::voice::install_test_global_voice(
+        Some(keytao_voice::HelperSpec {
+            program: std::path::PathBuf::from("/usr/bin/env"),
+            args: vec![
+                "python3".into(),
+                "-u".into(),
+                helper_script.display().to_string(),
+            ],
+            mic: true,
+        }),
+        Some(std::path::PathBuf::from("/fake/model.gguf")),
+    );
+
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0055;
+    compositor.activate(context_id);
+    compositor.requests();
+
+    let field_before = compositor.app.field_id();
+    assert!(matches!(
+        crate::voice::global().on_voice_toggle(field_before, true, true),
+        crate::voice::ToggleOutcome::Handled(_)
+    ));
+    assert!(crate::voice::global().is_active_for(field_before));
+    compositor.app.voice.voice_bar = Some(crate::voice::VoiceBarFrame {
+        dictation: 1,
+        phase: keytao_theme::voice_bar::VoiceBarPhase::Listening,
+        text: "测试".into(),
+        level: 0.4,
+        anim_time: Duration::from_millis(16),
+        opacity: 1.0,
+        offset_y: 0.0,
+        reduce_motion: true,
+    });
+
+    // B2: Dispatch the real Wayland `zwp_input_method_context_v1::Event::Reset`
+    // (opcode 1) over the socket. It must cancel voice, rotate field_epoch, and
+    // clear voice UI immediately.
+    compositor.event(context_id, 1, &[]);
+    compositor.dispatch();
+
+    assert!(
+        !crate::voice::global().is_active_for(field_before),
+        "KDE Event::Reset must cancel active voice dictation"
+    );
+    assert_ne!(
+        compositor.app.field_id(),
+        field_before,
+        "KDE Event::Reset must rotate field_epoch"
+    );
+    assert!(compositor.app.voice.voice_bar.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn activate_syncs_voice_gate_and_missing_helper_matches_main_with_open_composition() {
+    crate::reload_bus::set_engine_enabled(true);
+    let guard = crate::voice::install_test_global_voice(None, None);
+    let mut compositor = Compositor::new();
+    compositor.activate(0xff00_0060);
+    compositor.install_keymap();
+    compositor.app.session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    compositor.app.session.set_ascii_mode(false);
+    assert!(!compositor.app.session.voice_available());
+
+    // Open composition with 'a' (evdev 30), then press Ctrl+Alt+R (evdev 19).
+    let qh = compositor.queue.handle();
+    compositor
+        .app
+        .handle_key_event(30, wl_keyboard::KeyState::Pressed, &qh);
+    assert!(!compositor.app.session.peek_state().preedit.is_empty());
+
+    compositor.app.mods = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
+    compositor
+        .app
+        .handle_key_event(19, wl_keyboard::KeyState::Pressed, &qh);
+    compositor.app.mods = 0;
+
+    assert!(!crate::voice::global().is_active_for(compositor.app.field_id()));
+    assert!(compositor.app.forwarded_keys.contains(&19));
+    assert!(
+        !compositor.app.session.peek_state().preedit.is_empty(),
+        "helper-missing Ctrl+Alt+R must leave open composition intact like main"
+    );
+
+    // Helper installed -> next activation enables the core voice gate.
+    guard.set_resolvers(
+        Some(keytao_voice::HelperSpec {
+            program: std::path::PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            mic: true,
+        }),
+        None,
+    );
+    compositor.activate(0xff00_0061);
+    assert!(compositor.app.session.voice_available());
+    assert!(compositor.app.session.state().voice_shortcut.is_some());
+
+    // Helper removed -> next activation disables it again.
+    guard.set_resolvers(None, None);
+    compositor.activate(0xff00_0062);
+    assert!(!compositor.app.session.voice_available());
+    assert!(compositor.app.session.state().voice_shortcut.is_none());
 }

@@ -146,9 +146,16 @@ pub fn candidate_panel_layout(
     }
 }
 
+pub fn sync_voice_available(session: &ImeSession, available: bool) {
+    if session.voice_available() != available {
+        session.set_voice_available(available);
+    }
+}
+
 pub fn create_session(engine: &CoreEngine) -> Result<ImeSession, String> {
     let _activity = crate::hot_update::activity();
     let session = Arc::new(engine.create_session()?);
+    session.set_voice_available(crate::voice::global().is_available());
     session.set_state_callback(Some(Arc::new(crate::reload_bus::notify_prediction)));
     crate::hot_update::register_session(&session);
     Ok(session)
@@ -336,6 +343,10 @@ pub fn panel_has_composition(state: &ImeState, ui: &keytao_theme::UiTheme) -> bo
 }
 
 #[cfg(test)]
+#[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
+mod smoke_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::{
         client_preedit, ibus_content_type_policy, ibus_cursor_pos, inline_preedit,
@@ -492,5 +503,43 @@ mod tests {
         });
         assert!(panel_has_composition(&state, &ui));
         assert_eq!(client_preedit(&state, &ui, true), ("", 0));
+    }
+
+    #[test]
+    fn create_session_and_sync_voice_available_follow_helper() {
+        let dir = super::smoke_fixture::scratch_dir("engine-voice-gate");
+        super::smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let engine = super::CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        engine.init().expect("init isolated Rime fixture");
+
+        let guard = crate::voice::install_test_global_voice(None, None);
+        let session = super::create_session(&engine).expect("create session without helper");
+        assert!(!session.voice_available());
+        assert!(session.state().voice_shortcut.is_none());
+
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        super::sync_voice_available(&session, crate::voice::global().is_available());
+        assert!(session.voice_available());
+        assert!(session.state().voice_shortcut.is_some());
+
+        let session2 = super::create_session(&engine).expect("create session with helper");
+        assert!(session2.voice_available());
+
+        guard.set_resolvers(None, None);
+        super::sync_voice_available(&session2, crate::voice::global().is_available());
+        assert!(!session2.voice_available());
+        assert!(session2.state().voice_shortcut.is_none());
+
+        drop(session2);
+        drop(session);
+        let _ = engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

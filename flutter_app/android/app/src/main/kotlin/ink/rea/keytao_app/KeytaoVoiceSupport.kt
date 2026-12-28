@@ -33,6 +33,8 @@ internal data class VoiceInputStatus(
     val engineInstalled: Boolean,
     val engineSelected: Boolean,
     val usesSystemDefault: Boolean,
+    val usesSenseVoice: Boolean = false,
+    val senseVoiceInstalled: Boolean = false,
     val selectionInvalid: Boolean,
     val preferredEngineComponent: String?,
     val selectedEngineName: String?,
@@ -43,7 +45,13 @@ internal data class VoiceInputStatus(
     val engines: List<VoiceEngineInfo>,
 ) {
     val ready: Boolean
-        get() = enabled && recognitionAvailable && engineInstalled && engineSelected && permissionGranted
+        get() = enabled && permissionGranted && (
+            if (usesSenseVoice) {
+                senseVoiceInstalled
+            } else {
+                recognitionAvailable && engineInstalled && engineSelected
+            }
+        )
 
     fun toMap(): Map<String, Any?> = mapOf(
         "enabled" to enabled,
@@ -52,6 +60,8 @@ internal data class VoiceInputStatus(
         "engineInstalled" to engineInstalled,
         "engineSelected" to engineSelected,
         "usesSystemDefault" to usesSystemDefault,
+        "usesSenseVoice" to usesSenseVoice,
+        "senseVoiceInstalled" to senseVoiceInstalled,
         "selectionInvalid" to selectionInvalid,
         "preferredEngineComponent" to preferredEngineComponent,
         "selectedEngineName" to selectedEngineName,
@@ -63,6 +73,8 @@ internal data class VoiceInputStatus(
 }
 
 internal object KeytaoVoiceSupport {
+    const val senseVoiceEngineId = "keytao:sensevoice"
+    private const val senseVoiceEngineName = "SenseVoice"
     private const val disabledFlagFileName = "voice-input-disabled"
     private const val voiceRecognitionServiceSetting = "voice_recognition_service"
     private const val androidXmlNamespace = "http://schemas.android.com/apk/res/android"
@@ -77,15 +89,26 @@ internal object KeytaoVoiceSupport {
         null
     }
 
+    fun isSenseVoiceSelected(context: Context): Boolean =
+        preferredEngine(context) == senseVoiceEngineId
+
+    fun isSenseVoiceInstalled(context: Context): Boolean = runCatching {
+        KeytaoNativeBridge.speechModelPath(KeytaoAndroidPaths.appDataDir(context).absolutePath) != null
+    }.getOrDefault(false)
+
     fun setVoiceEngine(context: Context, component: String?) {
-        val engine = component?.let { name ->
-            queryInstalledEngines(context).firstOrNull { it.component == name }
+        val normalized = component?.trim()?.ifEmpty { null }
+        val value = when (normalized) {
+            null -> ""
+            senseVoiceEngineId -> senseVoiceEngineId
+            else -> queryInstalledEngines(context).firstOrNull { it.component == normalized }?.component
                 ?: throw IllegalArgumentException("语音引擎已不可用，请重新选择")
         }
         val file = engineFile(context)
+        file.parentFile?.mkdirs()
         val temporary = File.createTempFile("voice-engine-", ".tmp", file.parentFile)
         try {
-            temporary.writeText(engine?.component.orEmpty())
+            temporary.writeText(value)
             check(temporary.renameTo(file)) { "无法保存语音引擎" }
         } finally {
             temporary.delete()
@@ -94,6 +117,9 @@ internal object KeytaoVoiceSupport {
 
     fun createRecognizer(context: Context): SpeechRecognizer {
         val name = preferredEngine(context)
+        if (name == senseVoiceEngineId) {
+            throw IllegalStateException("SenseVoice 离线语音引擎不通过系统识别器创建")
+        }
         if (name != null) {
             val component = requireNotNull(ComponentName.unflattenFromString(name)) { "语音引擎已不可用，请重新选择" }
             return SpeechRecognizer.createSpeechRecognizer(context, component)
@@ -124,8 +150,11 @@ internal object KeytaoVoiceSupport {
     fun isRecognitionAvailable(context: Context): Boolean {
         return runCatching {
             val preferred = preferredEngine(context)
-            preferred?.let { canResolveEngine(context, it) }
-                ?: (automaticRecognizer(context, configuredEngine(context)) != null)
+            when {
+                preferred == senseVoiceEngineId -> isSenseVoiceInstalled(context)
+                preferred != null -> canResolveEngine(context, preferred)
+                else -> automaticRecognizer(context, configuredEngine(context)) != null
+            }
         }.getOrDefault(false)
     }
 
@@ -159,8 +188,14 @@ internal object KeytaoVoiceSupport {
         val engines = queryInstalledEngines(context)
         val preferred = preferredEngine(context)
         val configured = configuredEngine(context)
+        val senseVoiceInstalled = isSenseVoiceInstalled(context)
+        val usesSenseVoice = preferred == senseVoiceEngineId
         val automatic = if (preferred == null) automaticRecognizer(context, configured) else null
-        val recognitionAvailable = preferred?.let { canResolveEngine(context, it) } ?: (automatic != null)
+        val recognitionAvailable = when {
+            usesSenseVoice -> senseVoiceInstalled
+            preferred != null -> canResolveEngine(context, preferred)
+            else -> automatic != null
+        }
         val permissionGranted = hasRecordAudioPermission(context)
         return resolveStatus(
             enabled = isVoiceInputEnabled(context),
@@ -171,6 +206,7 @@ internal object KeytaoVoiceSupport {
             permissionGranted = permissionGranted,
             permissionPermanentlyDenied = !permissionGranted && permissionPermanentlyDenied,
             usesOnDeviceRecognizer = automatic == AutomaticRecognizer.ON_DEVICE,
+            senseVoiceInstalled = senseVoiceInstalled,
         )
     }
 
@@ -183,7 +219,28 @@ internal object KeytaoVoiceSupport {
         permissionPermanentlyDenied: Boolean,
         preferredComponent: String? = null,
         usesOnDeviceRecognizer: Boolean = false,
+        senseVoiceInstalled: Boolean = false,
     ): VoiceInputStatus {
+        val usesSenseVoice = preferredComponent == senseVoiceEngineId
+        if (usesSenseVoice) {
+            return VoiceInputStatus(
+                enabled = enabled,
+                recognitionAvailable = senseVoiceInstalled,
+                engineInstalled = engines.isNotEmpty() || senseVoiceInstalled,
+                engineSelected = senseVoiceInstalled,
+                usesSystemDefault = false,
+                usesSenseVoice = true,
+                senseVoiceInstalled = senseVoiceInstalled,
+                selectionInvalid = false,
+                preferredEngineComponent = senseVoiceEngineId,
+                selectedEngineName = senseVoiceEngineName,
+                selectedEngineComponent = senseVoiceEngineId,
+                hasModelSettings = false,
+                permissionGranted = permissionGranted,
+                permissionPermanentlyDenied = !permissionGranted && permissionPermanentlyDenied,
+                engines = engines,
+            )
+        }
         val activeComponent = preferredComponent ?: configuredComponent.takeUnless { usesOnDeviceRecognizer }
         val normalizedConfigured = normalizeComponentName(activeComponent)
         val matched = normalizedConfigured?.let { target ->
@@ -204,6 +261,8 @@ internal object KeytaoVoiceSupport {
             engineInstalled = engines.isNotEmpty() || recognitionAvailable,
             engineSelected = recognitionAvailable,
             usesSystemDefault = usesSystemDefault,
+            usesSenseVoice = false,
+            senseVoiceInstalled = senseVoiceInstalled,
             selectionInvalid = selectionInvalid,
             preferredEngineComponent = preferredComponent,
             selectedEngineName = selectedEngine?.label,

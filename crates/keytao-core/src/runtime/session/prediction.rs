@@ -171,6 +171,8 @@ impl ImeRuntimeSession {
                     state.delete_before = 0;
                     state.replace_original = None;
                     state.switch_hint = None;
+                    state.ai_action = None;
+                    state.voice_toggle = false;
                     context.armed = Some(state);
                 }
             }
@@ -296,6 +298,8 @@ impl ImeRuntimeSession {
         state.highlighted_candidate_index = 0;
         state.page_size = 0;
         state.select_keys = None;
+        state.ai_action = None;
+        state.voice_toggle = false;
         state
     }
 
@@ -482,24 +486,24 @@ impl ImeRuntimeSession {
                             state = engine.highlight_candidate_on_page(index);
                             commits.navigated_native_candidates =
                                 state.highlighted_candidate_index != previous;
-                            mode.apply_to_state(&mut state);
+                            self.apply_mode_to_state(mode, &mut state);
                             return Some(state);
                         }
                         XK_ESCAPE if focused => {
                             commits.skip_composing_request = true;
-                            mode.apply_to_state(&mut state);
+                            self.apply_mode_to_state(mode, &mut state);
                             return Some(state);
                         }
                         _ if keep_focus => {}
                         _ => {
                             drop(pending);
                             state = engine.select_candidate_on_page(native_digit?);
-                            mode.apply_to_state(&mut state);
+                            self.apply_mode_to_state(mode, &mut state);
                             return Some(state);
                         }
                     }
                 }
-                mode.apply_to_state(&mut state);
+                self.apply_mode_to_state(mode, &mut state);
                 overlay.append_to(&mut state, &overlay.state.candidates[start..]);
                 commits.skip_composing_request = true;
                 commits.composing = Some((generation, overlay));
@@ -653,7 +657,7 @@ impl ImeRuntimeSession {
                     .to_owned();
                 let mut state = engine.clear_composition();
                 state.committed = Some(commit);
-                mode.apply_to_state(&mut state);
+                self.apply_mode_to_state(mode, &mut state);
                 Some(state)
             })
             .flatten()?;

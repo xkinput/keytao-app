@@ -280,6 +280,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DesktopSwitcherHotkeyDto dco_decode_desktop_switcher_hotkey_dto(dynamic raw);
 
   @protected
+  DesktopVoiceSettingsDto dco_decode_desktop_voice_settings_dto(dynamic raw);
+
+  @protected
   DictionaryPageDto dco_decode_dictionary_page_dto(dynamic raw);
 
   @protected
@@ -752,6 +755,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SchemeUpdateDto dco_decode_scheme_update_dto(dynamic raw);
 
   @protected
+  SpeechModelStatusDto dco_decode_speech_model_status_dto(dynamic raw);
+
+  @protected
   SystemFontFamilyDto dco_decode_system_font_family_dto(dynamic raw);
 
   @protected
@@ -1116,6 +1122,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DesktopSwitcherHotkeyDto sse_decode_desktop_switcher_hotkey_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DesktopVoiceSettingsDto sse_decode_desktop_voice_settings_dto(
     SseDeserializer deserializer,
   );
 
@@ -1734,6 +1745,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SchemeUpdateDto sse_decode_scheme_update_dto(SseDeserializer deserializer);
 
   @protected
+  SpeechModelStatusDto sse_decode_speech_model_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SystemFontFamilyDto sse_decode_system_font_family_dto(
     SseDeserializer deserializer,
   );
@@ -2206,6 +2222,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_desktop_switcher_hotkey_dto(
     DesktopSwitcherHotkeyDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_desktop_voice_settings_dto(
+    DesktopVoiceSettingsDto self,
     SseSerializer serializer,
   );
 
@@ -2966,6 +2988,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_scheme_update_dto(
     SchemeUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_speech_model_status_dto(
+    SpeechModelStatusDto self,
     SseSerializer serializer,
   );
 

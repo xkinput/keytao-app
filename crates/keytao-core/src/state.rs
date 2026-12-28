@@ -60,6 +60,12 @@ pub struct ImeState {
     /// AI action triggered by this key press, absent in ordinary snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_action: Option<ai_shortcuts::AiShortcutAction>,
+    /// Active desktop voice input shortcut (Windows and Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_shortcut: Option<SchemaShortcut>,
+    /// Voice input toggle triggered by this key press, absent in ordinary snapshots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_toggle: bool,
     /// Configured Control and Alt keysyms that may switch mode on a solo tap.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifier_taps: Vec<u32>,
@@ -250,9 +256,13 @@ pub struct SchemaInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct SchemaSwitch {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
     pub states: Vec<String>,
+    #[serde(default)]
     pub reset: Option<i32>,
 }
 
@@ -260,10 +270,21 @@ impl Serialize for SchemaSwitch {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (title, toggle) = switch_title_and_toggle(self);
+        let display_states = if self.options.is_empty() {
+            let ids: Vec<&str> = self
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .into_iter()
+                .collect();
+            display_switch_states(&ids, &self.states, false)
+        } else {
+            self.states.clone()
+        };
         let mut state = serializer.serialize_struct("SchemaSwitch", 6)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("options", &self.options)?;
-        state.serialize_field("states", &self.states)?;
+        state.serialize_field("states", &display_states)?;
         state.serialize_field("reset", &self.reset)?;
         state.serialize_field("title", &title)?;
         state.serialize_field("toggle", &toggle)?;
@@ -424,6 +445,21 @@ fn lookup_known_switch(ids: &[&str]) -> Option<(&'static str, bool)> {
     })
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))
+}
+
+fn display_switch_states(ids: &[&str], states: &[String], is_radio_group: bool) -> Vec<String> {
+    if !is_radio_group
+        && ids == ["ascii_mode"]
+        && states.len() == 2
+        && !states.iter().any(|state| contains_cjk(state))
+    {
+        return vec!["中文".to_owned(), "英文".to_owned()];
+    }
+    states.to_vec()
+}
+
 fn classify_switch(ids: &[&str], states: &[String], is_radio_group: bool) -> (String, bool) {
     if states.is_empty() {
         return (String::new(), !is_radio_group);
@@ -452,11 +488,63 @@ fn classify_switch(ids: &[&str], states: &[String], is_radio_group: bool) -> (St
             true,
         );
     }
+    // (a) Known option that is a choice: always a choice with the known title,
+    // even when states carry 开/关 or OFF/ON markers (e.g. ascii_mode [ASCII-OFF, ASCII-ON],
+    // simplification [关繁, 开繁], full_shape [关全角, 全角]).
+    if let Some((known_title, false)) = known {
+        return (known_title.to_owned(), false);
+    }
     let off = states[0].as_str();
     let on = states[1].as_str();
-    let off_stem = strip_switch_marker(off, SWITCH_OFF_MARKERS);
-    let on_stem = strip_switch_marker(on, SWITCH_ON_MARKERS);
-    if let (Some(off_stem), Some(on_stem)) = (off_stem, on_stem) {
+    let first_off = strip_switch_marker(off, SWITCH_OFF_MARKERS);
+    let first_on = strip_switch_marker(off, SWITCH_ON_MARKERS);
+    let second_off = strip_switch_marker(on, SWITCH_OFF_MARKERS);
+    let second_on = strip_switch_marker(on, SWITCH_ON_MARKERS);
+
+    // (c) Reversed polarity (first state explicitly ON, or second state explicitly OFF):
+    // never turn into a toggle because ON would disable the feature.
+    // A single-char suffix `开`/`開` on a 2-char word like `展開` is a normal word unless
+    // paired with an explicit OFF marker or a known switch.
+    let standalone_first_on = first_on.is_some_and(|stem| {
+        !(stem.chars().count() == 1
+            && (off.trim().ends_with('开') || off.trim().ends_with('開')))
+    });
+    let reversed = (first_on.is_some() && second_off.is_some())
+        || (second_off.is_some() && first_off.is_none() && second_on.is_none())
+        || (first_on.is_some()
+            && first_off.is_none()
+            && second_on.is_none()
+            && (known.is_some()
+                || first_on == Some(on.trim())
+                || standalone_first_on));
+    if reversed {
+        let title = if let Some((known_title, _)) = known {
+            known_title.to_owned()
+        } else if let (Some(a), Some(b)) = (first_on, second_off) {
+            if a == b && a.chars().any(char::is_alphabetic) {
+                a.to_owned()
+            } else if a.chars().any(char::is_alphabetic) {
+                a.to_owned()
+            } else if b.chars().any(char::is_alphabetic) {
+                b.to_owned()
+            } else {
+                off.to_owned()
+            }
+        } else if let Some(stem) = first_on.or(second_off) {
+            if stem.chars().any(char::is_alphabetic) {
+                stem.to_owned()
+            } else {
+                off.to_owned()
+            }
+        } else {
+            off.to_owned()
+        };
+        return (title, false);
+    }
+
+    // (b) Toggle only when first state is OFF and second state is ON,
+    // or known option is always a toggle and neither state contradicted it.
+    if let (Some(off_stem), Some(on_stem)) = (first_off, second_on) {
         if off_stem == on_stem {
             let title = if let Some((known_title, _)) = known {
                 known_title.to_owned()
@@ -468,8 +556,8 @@ fn classify_switch(ids: &[&str], states: &[String], is_radio_group: bool) -> (St
             return (title, true);
         }
     }
-    if let Some(stem) = on_stem {
-        if off_stem.is_none() && stem == off.trim() {
+    if let Some(stem) = second_on {
+        if first_off.is_none() && stem == off.trim() {
             let title = if let Some((known_title, _)) = known {
                 known_title.to_owned()
             } else if stem.chars().any(char::is_alphabetic) {
@@ -480,14 +568,14 @@ fn classify_switch(ids: &[&str], states: &[String], is_radio_group: bool) -> (St
             return (title, true);
         }
     }
-    if off_stem.is_some() && on_stem.is_none() {
+    if first_off.is_some() && second_on.is_none() {
         let title = known
             .map(|(title, _)| title.to_owned())
             .unwrap_or_else(|| on.to_owned());
         return (title, true);
     }
-    if let Some((known_title, always_toggle)) = known {
-        return (known_title.to_owned(), always_toggle);
+    if let Some((known_title, true)) = known {
+        return (known_title.to_owned(), true);
     }
     (on.to_owned(), true)
 }
@@ -559,7 +647,7 @@ pub(crate) fn visible_switch_entries(
             if switch.options.is_empty() {
                 let name = switch.name.as_ref().filter(|name| !name.is_empty())?.clone();
                 let off = switch.states.first().filter(|state| !state.is_empty())?.clone();
-                let states = match switch.states.get(1).filter(|state| !state.is_empty()) {
+                let raw_states = match switch.states.get(1).filter(|state| !state.is_empty()) {
                     Some(on) => vec![off, on.clone()],
                     None => vec![off],
                 };
@@ -571,7 +659,8 @@ pub(crate) fn visible_switch_entries(
                     .map(usize::from)
                     .unwrap_or(reset);
                 used_names.insert(name.clone());
-                let (title, toggle) = classify_switch(&[name.as_str()], &states, false);
+                let (title, toggle) = classify_switch(&[name.as_str()], &raw_states, false);
+                let states = display_switch_states(&[name.as_str()], &raw_states, false);
                 return Some((
                     raw_index,
                     SchemaSwitchSetting {
@@ -821,6 +910,8 @@ impl ImeState {
             ai_shortcuts: Vec::new(),
             ai_bindings: Vec::new(),
             ai_action: None,
+            voice_shortcut: None,
+            voice_toggle: false,
             modifier_taps: Vec::new(),
             schema_id: String::new(),
             schema_name: String::new(),
@@ -1196,5 +1287,116 @@ mod tests {
         let toggle_json: serde_json::Value = serde_json::to_value(&wanxiang[3]).unwrap();
         assert_eq!(toggle_json["title"], "表情");
         assert_eq!(toggle_json["toggle"], true);
+
+        // Regression (a): known choice options ALWAYS remain choices even with 开/关 or OFF/ON.
+        let melt_eng_ascii = plain("ascii_mode", &["ASCII-OFF", "ASCII-ON"]);
+        let melt_settings = visible_switch_settings("melt_eng", vec![melt_eng_ascii.clone()], |_, _| None);
+        assert_eq!(melt_settings[0].title, "中英文");
+        assert!(!melt_settings[0].toggle);
+        assert_eq!(melt_settings[0].states, vec!["中文", "英文"]);
+        let melt_json: serde_json::Value = serde_json::to_value(&melt_eng_ascii).unwrap();
+        assert_eq!(melt_json["title"], "中英文");
+        assert_eq!(melt_json["toggle"], false);
+        assert_eq!(melt_json["states"], serde_json::json!(["中文", "英文"]));
+        // Option write semantics to librime stay identical (0 -> false, 1 -> true).
+        assert_eq!(
+            switch_option_updates(&melt_eng_ascii, &melt_settings[0], 1).unwrap(),
+            vec![("ascii_mode".into(), true)]
+        );
+        assert_eq!(
+            switch_option_updates(&melt_eng_ascii, &melt_settings[0], 0).unwrap(),
+            vec![("ascii_mode".into(), false)]
+        );
+
+        let en_only_ascii = plain("ascii_mode", &["CN", "EN"]);
+        let en_only_settings = visible_switch_settings("demo", vec![en_only_ascii], |_, _| None);
+        assert_eq!(en_only_settings[0].title, "中英文");
+        assert!(!en_only_settings[0].toggle);
+        assert_eq!(en_only_settings[0].states, vec!["中文", "英文"]);
+
+        assert_eq!(
+            switch_title_and_toggle(&plain("simplification", &["关繁", "开繁"])),
+            ("简繁".into(), false)
+        );
+        assert_eq!(
+            switch_title_and_toggle(&plain("full_shape", &["关全角", "全角"])),
+            ("全半角".into(), false)
+        );
+        assert_eq!(
+            switch_title_and_toggle(&plain("ascii_punct", &["关英标", "开英标"])),
+            ("标点".into(), false)
+        );
+        assert_eq!(
+            switch_title_and_toggle(&plain("extended_charset", &["关扩展", "开扩展"])),
+            ("字集".into(), false)
+        );
+
+        // Regression (c): reversed ON/OFF states (first ON, second OFF, or first ON with unmarked second)
+        // become choices with raw states.
+        for (opt, states, expected_title) in [
+            ("emoji", ["开表情", "关表情"], "表情"),
+            ("emoji", ["开表情", "无表情"], "表情"),
+            ("chaifen", ["拆分开", "拆分关"], "拆分提示"),
+            ("chaifen", ["拆分开", "隐藏"], "拆分提示"),
+            ("english", ["英文开", "英文关"], "英文候选"),
+            ("custom_tip", ["开提示", "关提示"], "提示"),
+            ("custom_on", ["开提示", "无"], "提示"),
+            ("custom_en", ["Emoji ON", "Emoji OFF"], "Emoji"),
+        ] {
+            let sw = plain(opt, &states);
+            let s = &visible_switch_settings("demo", vec![sw], |_, _| None)[0];
+            assert_eq!(s.title, expected_title, "opt={opt} states={states:?}");
+            assert!(!s.toggle, "reversed opt={opt} states={states:?} must not be toggle");
+            assert_eq!(s.states, vec![states[0], states[1]]);
+        }
+
+        // Complete table of all switches across repository schemas and test fixtures.
+        let repo_schemas: &[(&str, &str, Vec<(&str, &[&str], &str, bool, &[&str])>)] = &[
+            (
+                "wanxiang-basic",
+                include_str!("../../keytao-app-core/src/wanxiang-basic.schema.yaml"),
+                vec![
+                    ("ascii_mode", &["中文", "英文"], "中英文", false, &["中文", "英文"]),
+                    ("full_shape", &["半角", "全角"], "全半角", false, &["半角", "全角"]),
+                    ("ascii_punct", &["中标", "英标"], "标点", false, &["中标", "英标"]),
+                ],
+            ),
+            (
+                "caps_lock/keytao",
+                include_str!("../tests/fixtures/caps_lock/keytao.schema.yaml"),
+                vec![("ascii_mode", &["Chinese", "English"], "中英文", false, &["中文", "英文"])],
+            ),
+            (
+                "chord/keytao-bj",
+                include_str!("../tests/fixtures/chord/keytao-bj.schema.yaml"),
+                vec![("ascii_mode", &["Chinese", "English"], "中英文", false, &["中文", "英文"])],
+            ),
+            (
+                "keytao_pinyin_t9",
+                include_str!("../../../flutter_app/assets/keytao_pinyin_t9.schema.yaml"),
+                vec![
+                    ("ascii_mode", &["中文", "西文"], "中英文", false, &["中文", "西文"]),
+                    ("simplification", &["繁體", "简体"], "简繁", false, &["繁體", "简体"]),
+                ],
+            ),
+        ];
+        for (schema_name, yaml_text, expected) in repo_schemas {
+            let parsed: serde_yaml::Value = serde_yaml::from_str(yaml_text).unwrap();
+            let raw_switches: Vec<SchemaSwitch> = parsed
+                .get("switches")
+                .and_then(|v| serde_yaml::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let actual = visible_switch_settings(schema_name, raw_switches, |_, _| None);
+            assert_eq!(actual.len(), expected.len(), "schema {schema_name}");
+            for (got, (exp_opt, _raw_states, exp_title, exp_toggle, exp_states)) in
+                actual.iter().zip(expected.iter())
+            {
+                assert_eq!(got.name, *exp_opt, "schema {schema_name}");
+                assert_eq!(got.title, *exp_title, "schema {schema_name}/{exp_opt}");
+                assert_eq!(got.toggle, *exp_toggle, "schema {schema_name}/{exp_opt}");
+                let exp_vec: Vec<String> = exp_states.iter().map(|s| (*s).to_owned()).collect();
+                assert_eq!(got.states, exp_vec, "schema {schema_name}/{exp_opt}");
+            }
+        }
     }
 }

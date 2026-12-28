@@ -23,6 +23,68 @@ mod server_recovery;
 const WINDOWS_SERVER_EXE: &str = "keytao-windows-ime-server.exe";
 
 #[cfg(any(target_os = "windows", test))]
+const WINDOWS_VOICE_HELPER_EXE: &str = "keytao-voice.exe";
+
+/// Decide whether the desktop voice card should be offered on Windows.
+///
+/// Windows 7 (NT 6.1) ships no `keytao-voice.exe` helper. On Windows 8+ (NT 6.2+),
+/// if a versioned runtime directory is installed, require `keytao-voice.exe` beside
+/// the server; before registration, default to available on Windows 8+.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_voice_helper_supported(
+    os_version: Option<(u32, u32)>,
+    installed_runtime_dir: Option<&std::path::Path>,
+) -> bool {
+    let has_helper = installed_runtime_dir.map(|dir| {
+        std::fs::symlink_metadata(dir.join(WINDOWS_VOICE_HELPER_EXE))
+            .is_ok_and(|meta| meta.is_file())
+    });
+    match os_version {
+        Some((major, minor)) if major > 6 || (major == 6 && minor >= 2) => {
+            has_helper.unwrap_or(true)
+        }
+        Some(_) => false,
+        None => has_helper.unwrap_or(false),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_nt_version() -> Option<(u32, u32)> {
+    use windows::{
+        Win32::System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            SystemInformation::OSVERSIONINFOW,
+        },
+        core::{s, w},
+    };
+
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("RtlGetVersion"))?;
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        if rtl_get_version(&mut info) == 0 {
+            Some((info.dwMajorVersion, info.dwMinorVersion))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn supports_voice_helper() -> bool {
+    windows_voice_helper_supported(
+        windows_nt_version(),
+        server::installed_runtime_dir().as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn find_windows_server_exe(
     root: &std::path::Path,
     native_arm64: bool,
@@ -42,7 +104,37 @@ fn find_windows_server_exe(
 
 #[cfg(test)]
 mod deployment_tests {
-    use super::{WINDOWS_SERVER_EXE, find_windows_server_exe};
+    use super::{
+        WINDOWS_SERVER_EXE, WINDOWS_VOICE_HELPER_EXE, find_windows_server_exe,
+        windows_voice_helper_supported,
+    };
+
+    #[test]
+    fn windows_voice_helper_support_excludes_win7_and_missing_installed_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Windows 7 / Vista never offer voice even if a stray file sits in the runtime.
+        assert!(!windows_voice_helper_supported(Some((6, 1)), None));
+        assert!(!windows_voice_helper_supported(Some((6, 0)), None));
+        std::fs::write(root.join(WINDOWS_VOICE_HELPER_EXE), "").unwrap();
+        assert!(!windows_voice_helper_supported(Some((6, 1)), Some(root)));
+
+        // Windows 8+ with helper installed or before runtime registration offers voice.
+        assert!(windows_voice_helper_supported(Some((6, 2)), None));
+        assert!(windows_voice_helper_supported(Some((10, 0)), Some(root)));
+
+        // Windows 10+ with an installed runtime lacking keytao-voice.exe hides voice.
+        std::fs::remove_file(root.join(WINDOWS_VOICE_HELPER_EXE)).unwrap();
+        assert!(!windows_voice_helper_supported(Some((10, 0)), Some(root)));
+        assert!(windows_voice_helper_supported(Some((10, 0)), None));
+
+        // Unknown OS version fails closed unless the helper file exists.
+        assert!(!windows_voice_helper_supported(None, None));
+        assert!(!windows_voice_helper_supported(None, Some(root)));
+        std::fs::write(root.join(WINDOWS_VOICE_HELPER_EXE), "").unwrap();
+        assert!(windows_voice_helper_supported(None, Some(root)));
+    }
 
     #[test]
     fn installed_server_selection_matches_native_architecture_and_requires_a_binary() {

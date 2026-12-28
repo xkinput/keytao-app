@@ -6,9 +6,10 @@ use keytao_core::{
     DeploymentState, ImeState, InputContextPolicy,
 };
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{atomic::AtomicIsize, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
     core::{Interface, GUID},
@@ -165,6 +166,17 @@ pub struct TsfState {
     pub(crate) deployment_hint: Option<String>,
     pub candidate_win: Option<crate::candidate_win::CandidateWindow>,
     pub mode_hint_win: Option<crate::candidate_win::CandidateWindow>,
+    pub(crate) voice: crate::voice_state::VoiceController,
+    pub(crate) voice_worker: Option<crate::voice_runtime::VoiceWorker>,
+    pub(crate) voice_result_hwnd: Arc<AtomicIsize>,
+    pub(crate) voice_mailbox:
+        Arc<Mutex<VecDeque<(u64, crate::voice_state::VoiceRpcResult)>>>,
+    pub(crate) voice_win: crate::voice_runtime::DetachedWindowSlot<crate::voice_win::VoiceWindow>,
+    /// Strong COM reference to the `ITfContext` where the active dictation
+    /// started, kept alive for the lifetime of the dictation so its address
+    /// cannot be reused and identity is always compared via `IUnknown`.
+    pub(crate) voice_context: Option<ITfContext>,
+    pub(crate) voice_hwnd: Option<isize>,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -246,6 +258,7 @@ pub struct TsfState {
     caret_rearm_pending: bool,
     pub ime_write_session_active: bool,
     pub caret_probe_session_in_progress: bool,
+    pub voice_edit_session_active: bool,
     /// COM identity of the composition temporarily owned by the active write
     /// session while `st.composition` is taken out of shared state.
     pub composition_in_flight: Option<usize>,
@@ -359,6 +372,13 @@ impl TsfState {
             deployment_hint: None,
             candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
             mode_hint_win: Some(crate::candidate_win::CandidateWindow::new_mode_hint()),
+            voice: crate::voice_state::VoiceController::default(),
+            voice_worker: None,
+            voice_result_hwnd: Arc::new(AtomicIsize::new(0)),
+            voice_mailbox: Arc::new(Mutex::new(VecDeque::new())),
+            voice_win: crate::voice_runtime::DetachedWindowSlot::default(),
+            voice_context: None,
+            voice_hwnd: None,
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
@@ -415,6 +435,7 @@ impl TsfState {
             caret_rearm_pending: false,
             ime_write_session_active: false,
             caret_probe_session_in_progress: false,
+            voice_edit_session_active: false,
             composition_in_flight: None,
             composition_clear_pending: false,
             layout_sink: None,
@@ -464,6 +485,7 @@ impl TsfState {
         self.reload_stamp_signature = bundle.reload_stamp_signature;
         self.reload_stamp_path = bundle.reload_stamp_path;
         self.invalidate_reload_stamp_cache();
+        self.voice.reset_unsupported();
         // A fresh session starts with the default policy, so the sensitive
         // policy of the focused context has to be pushed again.
         self.input_policy_applied = None;
@@ -539,6 +561,14 @@ impl TsfState {
     pub(crate) fn adopt_input_context(&mut self, context: &ITfContext) {
         self.input_context_source = Some(context.clone());
         self.input_policy_applied = Some(self.input_context.input_policy());
+    }
+
+    pub(crate) fn supports_voice(&self) -> bool {
+        let engine_supports = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.supports_voice());
+        crate::voice_state::voice_shortcut_enabled(engine_supports, self.voice.is_unsupported())
     }
 
     pub(crate) fn engine_ready(&self) -> bool {
@@ -1643,6 +1673,32 @@ fn apply_external_conversion_mode(shared_state: &SharedState, ascii_mode: bool) 
     }
 }
 
+/// Freshly inspect compartments, input scope, and native Edit/RichEdit
+/// password state for voice shortcut / pre-write checks (Amendment 1 rule 4).
+/// Never relies on a cached `ContextProbe::Clear`.
+pub(crate) fn input_is_blocked_fresh(shared_state: &SharedState, context: &ITfContext) -> bool {
+    let same_context = input_context_matches(shared_state, Some(context));
+    let (thread_mgr, client_id, keyboard_open, previous) = {
+        let st = shared_state.borrow();
+        (
+            st.thread_mgr.clone(),
+            st.client_id,
+            st.keyboard_open,
+            same_context.then_some(st.input_context),
+        )
+    };
+    if !keyboard_open || !crate::input_context::keyboard_is_open(thread_mgr.as_ref()) {
+        return true;
+    }
+    let focus_hwnd = unsafe { GetFocus() };
+    if crate::input_context::is_native_password_window(focus_hwnd) {
+        return true;
+    }
+    let (inspected, _) = inspect_context(thread_mgr.as_ref(), Some(context), client_id);
+    let merged = merge_probe_failed_state(previous, inspected);
+    merged.is_sensitive()
+}
+
 /// True when neither the context nor the system state allows composing.
 pub(crate) fn input_is_blocked(shared_state: &SharedState, context: Option<&ITfContext>) -> bool {
     // OnKeyUp and candidate clicks do not all pass through OnTestKeyDown.
@@ -2279,7 +2335,10 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
         // A failed PostMessage may reach this fallback from DoEditSession.
         // Keep the queued work until the document lock has been released;
         // accessibility and window calls can synchronously reenter the host.
-        if st.ime_write_session_active || st.caret_probe_session_in_progress {
+        if st.ime_write_session_active
+            || st.caret_probe_session_in_progress
+            || st.voice_edit_session_active
+        {
             st.windows_dirty = true;
             return;
         }
@@ -2296,6 +2355,8 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
     crate::key_event_sink::flush_pending_commit_retry(shared_state);
     crate::key_event_sink::flush_pending_ime_apply(shared_state);
     crate::key_event_sink::flush_pending_window_update(shared_state);
+    crate::voice_win::on_composition_state_changed(shared_state);
+    crate::voice_win::sync_voice_window_if_dirty(shared_state);
     if rearm_pending && !hide_pending {
         rearm_caret_reprobe(shared_state);
     }
@@ -2342,6 +2403,7 @@ pub(crate) fn schedule_layout_reposition(shared_state: &SharedState) {
 }
 
 pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
+    crate::voice_win::cancel_voice(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         st.prediction_poll_ticks = 0;
@@ -2363,6 +2425,7 @@ pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
 
 /// Try synchronous cleanup before the host stops pumping edit sessions.
 pub(crate) fn terminate_input_now(shared_state: &SharedState) {
+    crate::voice_win::cancel_voice(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         (st.panel_anchor.take(), st.client_id)

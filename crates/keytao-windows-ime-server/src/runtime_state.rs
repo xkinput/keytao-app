@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
-use keytao_ime_ipc::EngineError;
+use keytao_core::{ImeState, InputContextPolicy, KeyProcessResult};
+use keytao_ime_ipc::{EngineError, Request, Response};
 use parking_lot::{Mutex, MutexGuard};
+
+use crate::voice::{strip_voice_from_response, voice_allowed_for_connection, VoiceManager};
 
 pub(crate) const KEY_WAIT_BUDGET: Duration = Duration::from_millis(150);
 
@@ -53,6 +56,203 @@ pub(crate) fn reload_candidate<E>(
 
 pub(crate) fn lock_for_key<T>(runtime: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     runtime.try_lock_for(KEY_WAIT_BUDGET)
+}
+
+pub(crate) trait ServerSessionEngine {
+    fn set_voice_available(&self, available: bool);
+    fn process_keys(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult>;
+    fn process_enter(&self) -> Option<KeyProcessResult>;
+    fn select_candidate_on_page(&self, index: usize) -> Option<ImeState>;
+    fn change_page(&self, backward: bool) -> Option<ImeState>;
+    fn reset(&self) -> Option<ImeState>;
+    fn state(&self) -> ImeState;
+    fn candidate_word_action(
+        &self,
+        index: usize,
+    ) -> Option<keytao_core::lua_action::LuaActionRequest>;
+    fn set_input_policy(&self, policy: InputContextPolicy) -> Option<ImeState>;
+    fn set_context_ascii_mode(&self, enabled: Option<bool>) -> Option<ImeState>;
+    fn set_english_mode(&self, enabled: bool) -> Result<ImeState, String>;
+    fn key_left_to_application(&self, keysym: u32, mask: u32);
+}
+
+pub(crate) struct ClientSession<E> {
+    pub(crate) id: u64,
+    pub(crate) token_is_appcontainer: Option<bool>,
+    pub(crate) integrity_level: Option<u32>,
+    pub(crate) voice_allowed: bool,
+    pub(crate) engine: Option<E>,
+    pub(crate) generation: Option<u64>,
+    pub(crate) initial_generation: Option<u64>,
+}
+
+impl<E> Default for ClientSession<E> {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            token_is_appcontainer: None,
+            integrity_level: None,
+            voice_allowed: false,
+            engine: None,
+            generation: None,
+            initial_generation: None,
+        }
+    }
+}
+
+impl<E> ClientSession<E> {
+    pub(crate) fn new(
+        id: u64,
+        token_is_appcontainer: Option<bool>,
+        integrity_level: Option<u32>,
+        helper_exists: bool,
+    ) -> Self {
+        Self {
+            id,
+            token_is_appcontainer,
+            integrity_level,
+            voice_allowed: voice_allowed_for_connection(
+                token_is_appcontainer,
+                integrity_level,
+                helper_exists,
+            ),
+            engine: None,
+            generation: None,
+            initial_generation: None,
+        }
+    }
+
+    pub(crate) fn refresh_voice_allowed(&mut self, voice: &VoiceManager)
+    where
+        E: ServerSessionEngine,
+    {
+        let helper_exists = if voice_allowed_for_connection(
+            self.token_is_appcontainer,
+            self.integrity_level,
+            true,
+        ) {
+            voice.helper_exists()
+        } else {
+            false
+        };
+        let allowed = voice_allowed_for_connection(
+            self.token_is_appcontainer,
+            self.integrity_level,
+            helper_exists,
+        );
+        self.voice_allowed = allowed;
+        if let Some(engine) = &self.engine {
+            engine.set_voice_available(allowed);
+        }
+    }
+}
+
+pub(crate) fn dispatch_request<E: ServerSessionEngine>(
+    request: &Request,
+    session: &mut ClientSession<E>,
+    runtime: &Mutex<Runtime<E>>,
+    voice: &Arc<VoiceManager>,
+    create_engine: impl FnOnce() -> Result<(E, u64, String), EngineError>,
+) -> Response {
+    let mut response = match request {
+        // Answered before anything that takes the runtime mutex, including during deployment.
+        Request::VoiceToggle => {
+            session.refresh_voice_allowed(voice);
+            if !session.voice_allowed {
+                Response::Err(EngineError::Unsupported)
+            } else {
+                voice.toggle(session.id)
+            }
+        }
+        Request::VoiceCancel => {
+            if !session.voice_allowed {
+                Response::Err(EngineError::Unsupported)
+            } else {
+                voice.cancel(session.id)
+            }
+        }
+        Request::VoicePoll { ack } => {
+            if !session.voice_allowed {
+                Response::Err(EngineError::Unsupported)
+            } else {
+                voice.poll(session.id, *ack)
+            }
+        }
+        Request::CreateSession => match create_engine() {
+            Ok((engine, generation, schema_id)) => {
+                session.engine = Some(engine);
+                session.refresh_voice_allowed(voice);
+                session.generation = Some(generation);
+                session.initial_generation = Some(generation);
+                Response::Handle { schema_id }
+            }
+            Err(error) => Response::Err(error),
+        },
+        Request::Generation => {
+            // Bind the client's baseline to the session, even if a deploy races its first query.
+            if let Some(generation) = session.initial_generation.take() {
+                return Response::Generation(generation);
+            }
+            let Some(runtime) = runtime.try_lock() else {
+                return Response::Err(EngineError::Busy);
+            };
+            Response::Generation(runtime.generation)
+        }
+        Request::Hello { .. } => Response::HelloErr("connection is already initialized".into()),
+        // Privileged requests are authorized against the authenticated process in serve.
+        Request::Deploy | Request::DeployPackages { .. } => {
+            Response::Deployed(Err("Deploy requires caller authorization".into()))
+        }
+        Request::Shutdown => Response::Err(EngineError::Failed(
+            "Shutdown requires caller authorization".into(),
+        )),
+        Request::Unknown => Response::Err(EngineError::Unsupported),
+        request => {
+            if matches!(request, Request::GetState) {
+                session.refresh_voice_allowed(voice);
+            }
+            let Some(runtime) = lock_for_key(runtime) else {
+                return Response::Err(EngineError::Busy);
+            };
+            if let Some(error) = runtime.key_error(session.generation) {
+                return Response::Err(error);
+            }
+            let Some(engine) = &session.engine else {
+                return Response::Err(EngineError::NotReady);
+            };
+            match request {
+                Request::ProcessKeys { keys } => Response::Key(engine.process_keys(keys)),
+                Request::ProcessEnter => Response::Key(engine.process_enter()),
+                Request::SelectCandidate { index } => {
+                    Response::State(engine.select_candidate_on_page(*index))
+                }
+                Request::ChangePage { backward } => Response::State(engine.change_page(*backward)),
+                Request::Reset => Response::State(engine.reset()),
+                Request::GetState => Response::State(Some(engine.state())),
+                Request::CandidateWordAction { index } => {
+                    Response::CandidateWordAction(engine.candidate_word_action(*index))
+                }
+                Request::SetInputPolicy { policy } => {
+                    Response::State(engine.set_input_policy(*policy))
+                }
+                Request::SetContextAsciiMode { enabled } => {
+                    Response::State(engine.set_context_ascii_mode(*enabled))
+                }
+                Request::SetEnglishMode { enabled } => {
+                    Response::English(engine.set_english_mode(*enabled))
+                }
+                Request::KeyLeftToApplication { keysym, mask } => {
+                    engine.key_left_to_application(*keysym, *mask);
+                    Response::Ok
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    if !session.voice_allowed {
+        strip_voice_from_response(&mut response);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -257,5 +457,297 @@ mod tests {
                 usize::from(expected.is_none())
             );
         }
+    }
+
+    impl ServerSessionEngine for keytao_core::ImeRuntimeSession {
+        fn set_voice_available(&self, available: bool) {
+            keytao_core::ImeRuntimeSession::set_voice_available(self, available);
+        }
+
+        fn process_keys(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
+            self.process_keys_result(keys)
+        }
+
+        fn process_enter(&self) -> Option<KeyProcessResult> {
+            keytao_core::ImeRuntimeSession::process_enter(self)
+        }
+
+        fn select_candidate_on_page(&self, index: usize) -> Option<ImeState> {
+            keytao_core::ImeRuntimeSession::select_candidate_on_page(self, index)
+        }
+
+        fn change_page(&self, backward: bool) -> Option<ImeState> {
+            keytao_core::ImeRuntimeSession::change_page(self, backward)
+        }
+
+        fn reset(&self) -> Option<ImeState> {
+            keytao_core::ImeRuntimeSession::reset(self)
+        }
+
+        fn state(&self) -> ImeState {
+            keytao_core::ImeRuntimeSession::state(self)
+        }
+
+        fn candidate_word_action(
+            &self,
+            index: usize,
+        ) -> Option<keytao_core::lua_action::LuaActionRequest> {
+            keytao_core::ImeRuntimeSession::candidate_word_action(self, index)
+        }
+
+        fn set_input_policy(&self, policy: InputContextPolicy) -> Option<ImeState> {
+            keytao_core::ImeRuntimeSession::set_input_policy(self, policy)
+        }
+
+        fn set_context_ascii_mode(&self, enabled: Option<bool>) -> Option<ImeState> {
+            keytao_core::ImeRuntimeSession::set_context_ascii_mode(self, enabled)
+        }
+
+        fn set_english_mode(&self, enabled: bool) -> Result<ImeState, String> {
+            keytao_core::ImeRuntimeSession::set_english_mode(self, enabled)
+        }
+
+        fn key_left_to_application(&self, keysym: u32, mask: u32) {
+            keytao_core::ImeRuntimeSession::key_left_to_application(self, keysym, mask);
+        }
+    }
+
+    fn write_minimal_rime_fixture(dir: &std::path::Path) {
+        std::fs::write(
+            dir.join("default.yaml"),
+            "config_version: '1'\nschema_list:\n  - schema: keytao\nascii_composer:\n  good_old_caps_lock: false\n  switch_key:\n    Shift_L: commit_code\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao.schema.yaml"),
+            "schema:\n  schema_id: keytao\n  name: KeyTao\n  version: '1'\nswitches:\n  - name: ascii_mode\n    reset: 0\n    states: [Chinese, English]\nengine:\n  processors:\n    - ascii_composer\n    - recognizer\n    - key_binder\n    - speller\n    - punctuator\n    - selector\n    - navigator\n    - express_editor\n  segmentors:\n    - ascii_segmentor\n    - matcher\n    - abc_segmentor\n    - punct_segmentor\n    - fallback_segmentor\n  translators:\n    - table_translator\nascii_composer:\n  __include: default:/ascii_composer\nspeller:\n  alphabet: 'abcdefghijklmnopqrstuvwxyz'\n  initials: 'abcdefghijklmnopqrstuvwxyz'\ntranslator:\n  dictionary: keytao.extended\n  enable_user_dict: false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao.extended.dict.yaml"),
+            "---\nname: keytao.extended\nversion: '1'\nsort: original\nuse_preset_vocabulary: false\n...\n甲\tfjv\n乙\tfjv\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn voice_shortcut_gate_follows_connection_allowance_recreation_and_helper_changes() {
+        use keytao_core::{
+            ai_shortcuts::AiShortcutPlatform, ImeRuntime, RIME_MOD_ALT, RIME_MOD_CONTROL,
+        };
+        use keytao_voice::HelperSpec;
+
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-win-server-voice-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_rime_fixture(&dir);
+        let helper_path = dir.join(crate::voice::VOICE_HELPER_EXE);
+        std::fs::write(&helper_path, b"stub").unwrap();
+
+        let core_runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+            .with_ime_host()
+            .with_ai_shortcut_platform(AiShortcutPlatform::Windows);
+        core_runtime.init().unwrap();
+
+        let voice = VoiceManager::with_config(
+            Some(HelperSpec {
+                program: helper_path.clone(),
+                args: vec![],
+                mic: true,
+            }),
+            crate::voice::SILENT_CLIENT_TIMEOUT,
+            Arc::new(|| None),
+        );
+        let runtime = Mutex::new(Runtime {
+            engine: Some(Arc::new(core_runtime.create_session().unwrap())),
+            generation: 1,
+            ready: true,
+            deploying: false,
+            refreshing: false,
+        });
+        let ctrl_alt_r = Request::ProcessKeys {
+            keys: vec![(u32::from(b'r'), RIME_MOD_CONTROL | RIME_MOD_ALT)],
+        };
+        let make_session = || {
+            let sess = core_runtime.create_session().map_err(EngineError::Failed)?;
+            let schema_id = sess.state().schema_id;
+            Ok((sess, 1, schema_id))
+        };
+
+        // 1. Allowed connection: Control+Alt+R gives voice_toggle, including after recreation.
+        let mut allowed = ClientSession::new(
+            1,
+            Some(false),
+            Some(crate::voice::SECURITY_MANDATORY_MEDIUM_RID),
+            voice.helper_exists(),
+        );
+        assert!(matches!(
+            dispatch_request(&Request::CreateSession, &mut allowed, &runtime, &voice, make_session),
+            Response::Handle { .. }
+        ));
+        let Response::Key(Some(res)) = dispatch_request(
+            &ctrl_alt_r,
+            &mut allowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response for allowed connection");
+        };
+        assert!(res.accepted, "allowed connection must consume Ctrl+Alt+R");
+        assert!(res.state.voice_toggle, "allowed connection must emit voice_toggle");
+        assert!(res.state.voice_shortcut.is_some());
+
+        // Session created anew must also receive voice_available = true.
+        assert!(matches!(
+            dispatch_request(&Request::CreateSession, &mut allowed, &runtime, &voice, make_session),
+            Response::Handle { .. }
+        ));
+        let Response::Key(Some(res_new)) = dispatch_request(
+            &ctrl_alt_r,
+            &mut allowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response after recreating session");
+        };
+        assert!(res_new.accepted && res_new.state.voice_toggle);
+
+        // 2. Helper disappears -> GetState refreshes voice_allowed and updates session gate.
+        std::fs::remove_file(&helper_path).unwrap();
+        let Response::State(Some(state_no_helper)) = dispatch_request(
+            &Request::GetState,
+            &mut allowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected state response");
+        };
+        assert_eq!(state_no_helper.voice_shortcut, None);
+        let Response::Key(Some(after_remove)) = dispatch_request(
+            &ctrl_alt_r,
+            &mut allowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response after helper removal");
+        };
+        assert!(!after_remove.accepted);
+        assert!(!after_remove.state.voice_toggle);
+        assert_eq!(after_remove.state.voice_shortcut, None);
+
+        // Helper reappears -> GetState turns the gate back on.
+        std::fs::write(&helper_path, b"stub").unwrap();
+        let Response::State(Some(state_reappeared)) = dispatch_request(
+            &Request::GetState,
+            &mut allowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected state response");
+        };
+        assert!(state_reappeared.voice_shortcut.is_some());
+        let Response::Key(Some(after_restore)) = dispatch_request(
+            &ctrl_alt_r,
+            &mut allowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response after helper restore");
+        };
+        assert!(after_restore.accepted && after_restore.state.voice_toggle);
+
+        let assert_same_key_result = |actual: &KeyProcessResult, expected: &KeyProcessResult| {
+            assert_eq!(actual.accepted, expected.accepted);
+            assert_eq!(actual.state.preedit, expected.state.preedit);
+            assert_eq!(actual.state.committed, expected.state.committed);
+            assert_eq!(actual.state.voice_toggle, expected.state.voice_toggle);
+            assert_eq!(actual.state.voice_shortcut, expected.state.voice_shortcut);
+            assert_eq!(actual.state.ai_action, expected.state.ai_action);
+            assert_eq!(actual.state.ascii_mode, expected.state.ascii_mode);
+            assert_eq!(actual.state.candidates.len(), expected.state.candidates.len());
+        };
+
+        // 3. Not-allowed connection (AppContainer): passes Ctrl+Alt+R to the program
+        // identically to `main` (default voice_available = false), empty AND open composition.
+        let baseline = core_runtime.create_session().unwrap();
+        let baseline_empty = baseline
+            .process_keys_result(&[(u32::from(b'r'), RIME_MOD_CONTROL | RIME_MOD_ALT)])
+            .unwrap();
+        assert!(!baseline_empty.accepted);
+        assert!(!baseline_empty.state.voice_toggle);
+        assert_eq!(baseline_empty.state.voice_shortcut, None);
+
+        let mut disallowed = ClientSession::new(
+            2,
+            Some(true),
+            Some(crate::voice::SECURITY_MANDATORY_MEDIUM_RID),
+            voice.helper_exists(),
+        );
+        assert!(matches!(
+            dispatch_request(&Request::CreateSession, &mut disallowed, &runtime, &voice, make_session),
+            Response::Handle { .. }
+        ));
+        let Response::Key(Some(disallowed_empty)) = dispatch_request(
+            &ctrl_alt_r,
+            &mut disallowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response for disallowed connection");
+        };
+        assert_same_key_result(&disallowed_empty, &baseline_empty);
+
+        // Open composition on both baseline and disallowed connection.
+        let baseline_open_f = baseline.process_keys_result(&[(u32::from(b'f'), 0)]).unwrap();
+        assert!(!baseline_open_f.state.preedit.is_empty());
+        let baseline_open_r = baseline
+            .process_keys_result(&[(u32::from(b'r'), RIME_MOD_CONTROL | RIME_MOD_ALT)])
+            .unwrap();
+
+        let Response::Key(Some(disallowed_open_f)) = dispatch_request(
+            &Request::ProcessKeys {
+                keys: vec![(u32::from(b'f'), 0)],
+            },
+            &mut disallowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response for opening composition");
+        };
+        assert_same_key_result(&disallowed_open_f, &baseline_open_f);
+        let Response::Key(Some(disallowed_open_r)) = dispatch_request(
+            &ctrl_alt_r,
+            &mut disallowed,
+            &runtime,
+            &voice,
+            || unreachable!(),
+        ) else {
+            panic!("expected key response for Ctrl+Alt+R during open composition");
+        };
+        assert_same_key_result(&disallowed_open_r, &baseline_open_r);
+        assert!(!disallowed_open_r.accepted);
+        assert!(!disallowed_open_r.state.voice_toggle);
+        assert_eq!(disallowed_open_r.state.preedit, baseline_open_r.state.preedit);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

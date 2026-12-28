@@ -696,6 +696,7 @@ fn preserved_during_migration(name: &str) -> bool {
             | "themes"
             | "theme-backgrounds"
             | crate::grammar_models::MODELS_DIR
+            | keytao_core::speech_models::SPEECH_MODELS_DIR
             | "keyboard.yaml"
             | "keyboard.yaml.bak"
             | ".keyboard.seed"
@@ -718,6 +719,7 @@ fn preserved_during_migration(name: &str) -> bool {
             | crate::account::CLOUD_PREDICTION_AUTH
             | keytao_core::RELOAD_STAMP_FILE_NAME
             | keytao_core::english_mode::SETTINGS_FILE
+            | keytao_core::english_mode::SETTINGS_LOCK_FILE
             | crate::account::USER_DICTIONARY
             | "keytao.user.remove.txt"
             | crate::user_words::USER_WORDS_LOCK_FILE
@@ -892,6 +894,9 @@ mod tests {
             state: Mutex::new(AppState::default()),
             prediction_auth_root: Mutex::default(),
             download_cancel: tokio::sync::watch::channel(0).0,
+            speech_download_cancel: tokio::sync::watch::channel(0).0,
+            speech_download_progress: Mutex::new(None),
+            speech_model_lock: tokio::sync::Mutex::new(()),
             app_update_package: tokio::sync::Mutex::new(None),
             pending_package: Mutex::new(()),
             user_words: Mutex::new(crate::user_words::UserWordsState::default()),
@@ -1320,6 +1325,31 @@ mod tests {
         assert!(fs::read_dir(&external).unwrap().next().is_none());
         assert_eq!(fs::read(backup.join("runtime.1/xmjd/example.schema.yaml")).unwrap(), b"old schema");
         assert_eq!(fs::read(backup.join("default.yaml.1")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn migration_preserves_ime_settings_lock_in_root() {
+        let _serial = crate::wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(preserved_during_migration(
+            keytao_core::english_mode::SETTINGS_LOCK_FILE
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let core = fixture(&temp.path().join("data"), "2.0.0");
+        let root = temp.path().join("rime");
+        put(&root, "default.yaml", b"original");
+        let lock_path = root.join(keytao_core::english_mode::SETTINGS_LOCK_FILE);
+        put(&root, keytao_core::english_mode::SETTINGS_LOCK_FILE, b"");
+        start_app(&core, &root).unwrap();
+        assert!(
+            lock_path.is_file(),
+            "IME settings lock file must stay in control root after migration"
+        );
+        assert!(
+            !root
+                .join(MIGRATIONS_DIR)
+                .join(keytao_core::english_mode::SETTINGS_LOCK_FILE)
+                .exists()
+        );
     }
 
     #[test]

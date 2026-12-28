@@ -137,15 +137,15 @@ impl ImeRuntimeSession {
     /// Inspect candidates without waiting for or rebuilding a busy engine.
     pub fn peek_state(&self) -> ImeState {
         if let Some(state) = self.with_package_menu(|menu| menu.state()) {
-            return state;
+            return self.apply_voice_gate_to_cached_state(state);
         }
         if let Some(state) = self.prediction_state() {
-            return state;
+            return self.apply_voice_gate_to_cached_state(state);
         }
         let state =
             self.with_engine_access_mode(false, false, false, |engine, policy, mode, _, _| {
                 let mut state = engine.state();
-                mode.apply_to_state(&mut state);
+                self.apply_mode_to_state(mode, &mut state);
                 self.append_composing_prediction(engine, policy, &mut state);
                 state
             });
@@ -186,19 +186,60 @@ impl ImeRuntimeSession {
         }
         let is_repeat = mask & RIME_REPEAT_MASK != 0;
         let disarm_mask = rime_modifier_mask(mask);
+        let voice_available = self.voice_available();
         self.with_engine_access_mode(false, false, true, |engine, policy, mode, ime_host, _| {
             if !ime_host || !policy.composing {
                 return None;
             }
-            let action = mode.match_ai_shortcut(key, mask, engine.switcher_hotkeys())?;
-            lock_ignore_poison(&self.pending).armed_modifier_tap = None;
+            let matched = mode.match_desktop_shortcut(
+                key,
+                mask,
+                engine.switcher_hotkeys(),
+                voice_available,
+            )?;
+            {
+                let mut pending = lock_ignore_poison(&self.pending);
+                pending.armed_modifier_tap = None;
+                if !is_repeat && matched == ai_shortcuts::DesktopShortcutMatch::Voice {
+                    pending.package_menu = None;
+                    pending.prediction.overlay = None;
+                    pending.prediction.armed = None;
+                }
+            }
             // Disarm any armed solo-Shift/modifier tap in librime / libjd /
             // inline_ascii without mutating composition or committing text.
             let _ = engine.process_key_result(key_policy::XK_VOID_SYMBOL, disarm_mask);
-            let mut state = engine.state();
-            mode.apply_to_state(&mut state);
+            let mut state = match matched {
+                ai_shortcuts::DesktopShortcutMatch::Voice if !is_repeat && engine.is_composing() => {
+                    let raw = engine.raw_input().filter(|raw| !raw.is_empty());
+                    let mut committed_state = engine.commit_composition();
+                    if engine.is_composing() {
+                        let first = committed_state.committed.take();
+                        committed_state = engine.commit_raw_input();
+                        if let Some(mut text) = first {
+                            if let Some(rest) = committed_state.committed.take() {
+                                text.push_str(&rest);
+                            }
+                            committed_state.committed = Some(text);
+                        }
+                    }
+                    if committed_state.committed.is_none() {
+                        committed_state.committed = raw;
+                    }
+                    committed_state
+                }
+                _ => engine.state(),
+            };
+            mode.apply_to_state(&mut state, voice_available);
             if !is_repeat {
-                state.ai_action = Some(action);
+                match matched {
+                    ai_shortcuts::DesktopShortcutMatch::Ai(action) => {
+                        state.ai_action = Some(action);
+                    }
+                    ai_shortcuts::DesktopShortcutMatch::Voice => {
+                        state.voice_toggle = true;
+                    }
+                }
             }
             Some(KeyProcessResult {
                 state,
@@ -323,7 +364,7 @@ impl ImeRuntimeSession {
                 if !policy.composing || state.schema_id == ".default" {
                     return None;
                 }
-                mode.apply_to_state(&mut state);
+                self.apply_mode_to_state(mode, &mut state);
                 let active_schemas = engine.list_schemas();
                 let active_switches = engine.active_switches();
                 let menu = switcher_model::Menu::load(
@@ -552,7 +593,7 @@ impl ImeRuntimeSession {
                 if let Some(mut intercepted) = self.intercept_custom_english_switch_key(
                     engine, mode, keycode, mask, ime_host, input,
                 ) {
-                    mode.apply_to_state(&mut intercepted.state);
+                    self.apply_mode_to_state(mode, &mut intercepted.state);
                     return intercepted;
                 }
             }
@@ -567,7 +608,7 @@ impl ImeRuntimeSession {
                 // user disabled or overrode the switcher hotkey in KeyTao settings
                 // without redeploying `default.custom.yaml`.
                 let mut state = engine.state();
-                mode.apply_to_state(&mut state);
+                self.apply_mode_to_state(mode, &mut state);
                 return KeyProcessResult {
                     state,
                     accepted: false,
@@ -606,7 +647,7 @@ impl ImeRuntimeSession {
                 let mut text = committed_state.committed.take().or(raw).unwrap_or_default();
                 text.push('.');
                 committed_state.committed = Some(text);
-                mode.apply_to_state(&mut committed_state);
+                self.apply_mode_to_state(mode, &mut committed_state);
                 return KeyProcessResult {
                     state: committed_state,
                     accepted: true,
@@ -690,13 +731,13 @@ impl ImeRuntimeSession {
                     crate::rt_log!(Level::Info, "error", "schema_switch_reset", msg = error);
                 }
             }
-            mode.apply_to_state(&mut result.state);
+            self.apply_mode_to_state(mode, &mut result.state);
             result
         } else {
             // A sensitive context never reaches librime: no composition, no
             // candidates and nothing for the user dictionary to learn.
             let mut state = engine.state();
-            mode.apply_to_state(&mut state);
+            self.apply_mode_to_state(mode, &mut state);
             KeyProcessResult {
                 state,
                 accepted: false,
@@ -879,7 +920,7 @@ impl ImeRuntimeSession {
                         accepted: false,
                     }
                 };
-                mode.apply_to_state(&mut result.state);
+                self.apply_mode_to_state(mode, &mut result.state);
                 result
             },
         )
@@ -915,7 +956,7 @@ impl ImeRuntimeSession {
             .with_package_menu(|menu| menu.state())
             .or_else(|| self.prediction_state())
         {
-            return Some(state);
+            return Some(self.apply_voice_gate_to_cached_state(state));
         }
         self.with_engine_access_mode(false, false, false, |engine, policy, mode, _, _| {
             let mut state = if !policy.composing {
@@ -923,7 +964,7 @@ impl ImeRuntimeSession {
             } else {
                 engine.state()
             };
-            mode.apply_to_state(&mut state);
+            self.apply_mode_to_state(mode, &mut state);
             state
         })
     }

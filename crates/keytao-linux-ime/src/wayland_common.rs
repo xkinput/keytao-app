@@ -66,6 +66,13 @@ impl WaylandPanelBuffers {
         }
     }
 
+    #[cfg(test)]
+    pub fn release_all(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.busy = false;
+        }
+    }
+
     pub fn write<D>(
         &mut self,
         slot: usize,

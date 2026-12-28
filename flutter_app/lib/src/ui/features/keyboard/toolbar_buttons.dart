@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart' show IconData;
 
 import '../../app_icons.dart';
+import '../../mobile_keyboard_preview.dart'
+    show iconForKeySign, toolbarActionIconFor, toolbarEditIconFor;
 import 'key_commands.dart';
 
 typedef ToolbarButton = Map<String, dynamic>;
@@ -32,6 +34,7 @@ const _presets = <ToolbarPreset>[
   ),
   (id: 'paste', label: '粘贴', action: {'type': 'edit', 'value': 'paste'}),
   (id: 'copy', label: '复制', action: {'type': 'edit', 'value': 'copy'}),
+  (id: 'cut', label: '剪切', action: {'type': 'edit', 'value': 'cut'}),
   (
     id: 'select_all',
     label: '全选',
@@ -132,10 +135,7 @@ String mobileToolbarSummary(List<ToolbarButton> buttons) {
   if (buttons.isEmpty) return '默认（方案、中英、AI、选择、剪贴板、表情、布局）';
   final enabled = buttons.where(isShown).toList();
   final names = [
-    for (final button in enabled.take(5))
-      _label(button).isNotEmpty
-          ? _label(button)
-          : _builtIn[button['id']]?.$1 ?? '${button['id'] ?? ''}',
+    for (final button in enabled.take(5)) toolbarName(button),
   ];
   final more = enabled.length > 5 ? ' 等 ${enabled.length} 项' : '';
   return '已自定义：${names.join('、')}$more';
@@ -168,12 +168,29 @@ String toolbarName(ToolbarButton button) {
   return action.isEmpty ? idOf(button) : action;
 }
 
+/// Whether the button's action has a built-in toolbar edit icon when unlabelled.
+bool hasEditToolbarIcon(ToolbarButton button) {
+  final action = toolbarCommand(button, 'action');
+  return action?['type'] == 'edit' &&
+      toolbarEditIconFor(action?['value'] as String?) != null;
+}
+
 /// Null for the AI button, which has a symbol of its own.
 IconData? toolbarIcon(ToolbarButton button) {
-  if (!keepsBuiltIn(button) || _label(button).isNotEmpty) {
-    return AppIcons.typography;
+  final label = _label(button);
+  final action = toolbarCommand(button, 'action');
+  final actionType = action?['type'] as String?;
+  final actionValue = action?['value'] as String?;
+  if (label.isNotEmpty) {
+    final signIcon = iconForKeySign(button, label);
+    return signIcon ?? AppIcons.typography;
   }
-  return button['id'] == 'ai' ? null : _builtIn[button['id']]!.$2;
+  if (keepsBuiltIn(button)) {
+    return button['id'] == 'ai' ? null : _builtIn[button['id']]!.$2;
+  }
+  final actionIcon = toolbarActionIconFor(actionType, actionValue);
+  if (actionIcon != null) return actionIcon.icon;
+  return AppIcons.typography;
 }
 
 /// What the name does not say.
@@ -206,14 +223,20 @@ List<ToolbarPreset> toolbarPresets(List<ToolbarButton> buttons) {
   ];
 }
 
-ToolbarButton presetButton(ToolbarPreset preset) => {
-  'id': preset.id,
-  if (preset.action case final action?) ...{
-    'label': preset.label,
-    'action': {...action},
-  },
-  'enabled': true,
-};
+ToolbarButton presetButton(ToolbarPreset preset) {
+  final action = preset.action;
+  final usesEditIcon =
+      action?['type'] == 'edit' &&
+      toolbarEditIconFor(action?['value'] as String?) != null;
+  return {
+    'id': preset.id,
+    if (action != null) ...{
+      if (!usesEditIcon) 'label': preset.label,
+      'action': {...action},
+    },
+    'enabled': true,
+  };
+}
 
 ToolbarButton customButton(List<ToolbarButton> buttons) {
   var index = 1;

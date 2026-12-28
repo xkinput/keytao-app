@@ -156,6 +156,9 @@ class KeyboardThumb extends StatelessWidget {
     required this.keyboard,
   });
 
+  /// Aspect ratio of a keyboard-only thumbnail (160 : 104).
+  static const ratio = 160 / 104;
+
   final AppController controller;
   final Map<String, dynamic> theme;
   final String schemeName;

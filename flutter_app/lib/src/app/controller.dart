@@ -53,6 +53,19 @@ enum AiSubscriptionEntryReason {
   };
 }
 
+enum PendingAppRouteKind { page, voiceSettings }
+
+class PendingAppRoute {
+  const PendingAppRoute.voiceSettings()
+    : kind = PendingAppRouteKind.voiceSettings,
+      page = AppPage.settings;
+
+  const PendingAppRoute.page(this.page) : kind = PendingAppRouteKind.page;
+
+  final PendingAppRouteKind kind;
+  final AppPage page;
+}
+
 class AiWorkbenchRequest {
   const AiWorkbenchRequest({
     required this.translate,
@@ -521,6 +534,7 @@ class AppController extends ChangeNotifier {
   bool get isAndroid => info.platform == BridgePlatform.android;
   bool get isWindows => info.platform == BridgePlatform.windows;
   bool get isLinux => info.platform == BridgePlatform.linux;
+  bool get supportsDesktopVoice => !isMobile && info.desktopVoiceSupported;
   bool get usesIbusSystemPanel =>
       isLinux && ibusSystemPanelDesktop(xdgCurrentDesktop);
   bool get isIos => info.platform == BridgePlatform.ios;
@@ -567,7 +581,58 @@ class AppController extends ChangeNotifier {
     'insert-code-word': 'insert_code_word',
   };
 
+  PendingAppRoute? _pendingRoute;
+  bool _onboardingBlocking = false;
+  int _routeConsumerCount = 0;
+
+  bool get hasPendingRoute => _pendingRoute != null;
+  PendingAppRoute? get pendingRoute => _pendingRoute;
+
+  void setOnboardingBlocking(bool value) {
+    _onboardingBlocking = value;
+  }
+
+  void attachRouteConsumer() {
+    _routeConsumerCount++;
+  }
+
+  void detachRouteConsumer() {
+    if (_routeConsumerCount > 0) _routeConsumerCount--;
+  }
+
+  void requestVoiceSettingsRoute() {
+    _pendingRoute = const PendingAppRoute.voiceSettings();
+    _changed();
+  }
+
+  void requestPageRoute(AppPage page) {
+    if (_onboardingBlocking || _routeConsumerCount > 0 || !bridgeReady) {
+      _pendingRoute = PendingAppRoute.page(page);
+      _changed();
+      return;
+    }
+    _pendingRoute = null;
+    selectPage(page);
+    _changed();
+  }
+
+  PendingAppRoute? takePendingRoute() {
+    final route = _pendingRoute;
+    _pendingRoute = null;
+    return route;
+  }
+
+  bool takeVoiceRouteRequest() {
+    if (_pendingRoute?.kind != PendingAppRouteKind.voiceSettings) return false;
+    _pendingRoute = null;
+    return true;
+  }
+
   bool handleLuaActionUrl(String rawUrl) {
+    if (rawUrl == 'keytao://ime/voice') {
+      requestVoiceSettingsRoute();
+      return true;
+    }
     final uri = Uri.tryParse(rawUrl.trim());
     if (uri == null ||
         uri.scheme.toLowerCase() != 'keytao' ||
@@ -576,7 +641,7 @@ class AppController extends ChangeNotifier {
     }
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
     if (normalizedPath == 'ai') {
-      selectPage(AppPage.ai);
+      requestPageRoute(AppPage.ai);
       return true;
     }
     if (normalizedPath == 'ai-assistant') {
@@ -587,8 +652,7 @@ class AppController extends ChangeNotifier {
         live: liveParam == '1' || liveParam == 'true',
         nonce: ++_aiWorkbenchNonce,
       );
-      selectPage(AppPage.ai);
-      _changed();
+      requestPageRoute(AppPage.ai);
       return true;
     }
     if (normalizedPath == 'ai-subscribe') {
@@ -1078,6 +1142,12 @@ class AppController extends ChangeNotifier {
   core.AddonStatusDto? wanxiang;
   core.WanxiangGrammarStatusDto? wanxiangGrammar;
   core.GrammarModelsOverviewDto? grammarModels;
+  core.SpeechModelStatusDto? speechModel;
+  InstallProgressDto? speechModelProgress;
+  String? speechModelError;
+  bool speechModelBusy = false;
+  bool _speechModelDeleting = false;
+  bool _selectSenseVoiceAfterDownload = false;
   String? _selectedWanxiangVariant;
   String? wanxiangLatestVersion;
   final rimeAddons = Map<String, RimeAddonSlot>.unmodifiable({
@@ -1397,6 +1467,20 @@ class AppController extends ChangeNotifier {
     _desktopAiAssistantHotkey = shortcuts.assistant;
     _desktopAiLiveTranslateHotkey = shortcuts.liveTranslate;
     _desktopAiLivePolishHotkey = shortcuts.livePolish;
+  }
+
+  String? _desktopVoiceHotkey;
+  String? _desktopVoiceEngine;
+  String get desktopVoiceHotkey => _desktopVoiceHotkey ?? 'Control+Alt+r';
+  set desktopVoiceHotkey(String value) => _desktopVoiceHotkey = value;
+  String get desktopVoiceEngine =>
+      _desktopVoiceEngine ??
+      (info.platform == BridgePlatform.macOs ? 'system' : 'sensevoice');
+  set desktopVoiceEngine(String value) => _desktopVoiceEngine = value;
+
+  void _applyDesktopVoiceSettings(core.DesktopVoiceSettingsDto settings) {
+    _desktopVoiceHotkey = settings.hotkey;
+    _desktopVoiceEngine = settings.engine;
   }
   ComponentVersionsDto? versions;
   RuntimeLogSettingsDto? logSettings;
@@ -2087,6 +2171,36 @@ class AppController extends ChangeNotifier {
       isManagingWanxiangGrammar &&
       wanxiangGrammarProgress?.stage.startsWith('wanxiang-grammar-download') ==
           true;
+  bool get isDownloadingSpeechModel =>
+      (speechModelBusy && !_speechModelDeleting) ||
+      speechModel?.kind == 'downloading';
+  bool get canCancelSpeechModelDownload => isDownloadingSpeechModel;
+  bool get isSenseVoiceSelected => !isMobile
+      ? desktopVoiceEngine == 'sensevoice'
+      : voiceInput?['usesSenseVoice'] == true ||
+            voiceInput?['preferredEngineComponent'] == 'keytao:sensevoice';
+  BigInt get speechModelTotalBytes {
+    final total = speechModel?.total ?? BigInt.zero;
+    if (total > BigInt.zero) return total;
+    return speechModel?.availableSize ?? speechModel?.size ?? BigInt.zero;
+  }
+
+  BigInt get speechModelDoneBytes {
+    final progress = speechModelProgress;
+    if (progress != null && progress.stage == 'speech-model-download') {
+      final match = RegExp(r'(\d+)\s*/\s*(\d+)\s*MB').firstMatch(progress.message);
+      if (match != null) {
+        final doneMb = int.tryParse(match.group(1)!);
+        if (doneMb != null) return BigInt.from(doneMb) * BigInt.from(1000000);
+      }
+      final total = speechModelTotalBytes;
+      if (total > BigInt.zero) {
+        return (total * BigInt.from(progress.percent.clamp(0, 100))) ~/
+            BigInt.from(100);
+      }
+    }
+    return speechModel?.done ?? BigInt.zero;
+  }
   String get wanxiangGrammarSize =>
       wanxiangGrammar != null && wanxiangGrammar!.size > BigInt.zero
       ? formatLogBytes(wanxiangGrammar!.size)
@@ -2392,6 +2506,35 @@ class AppController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  static bool _isWindowsImeActionUri(String arg) =>
+      arg == 'keytao://ime/open' || arg == 'keytao://ime/redeploy';
+
+  static bool _isKeyTaoUri(String arg) =>
+      arg.trimLeft().toLowerCase().startsWith('keytao://');
+
+  void _handleExternalAppUrl(String url) {
+    if (!handleLuaActionUrl(url) && _isKeyTaoUri(url)) {
+      debugPrint('Ignored unrecognized keytao:// argument');
+    }
+  }
+
+  List<String> _dispatchAppArgs(Iterable<String> args) {
+    final forwarded = <String>[];
+    for (final arg in args) {
+      if (handleLuaActionUrl(arg)) continue;
+      if (_isWindowsImeActionUri(arg)) {
+        forwarded.add(arg);
+        continue;
+      }
+      if (_isKeyTaoUri(arg)) {
+        debugPrint('Ignored unrecognized keytao:// argument');
+        continue;
+      }
+      forwarded.add(arg);
+    }
+    return forwarded;
+  }
+
   Future<void> connectEvents({List<String> args = const []}) async {
     if (_events != null) return;
     if (isAndroid) {
@@ -2402,7 +2545,7 @@ class AppController extends ChangeNotifier {
     final ready = Completer<void>();
     if (isMobile) {
       void receive(Object? url) {
-        if (url is String && !_disposed) handleLuaActionUrl(url);
+        if (url is String && !_disposed) _handleExternalAppUrl(url);
       }
       _mobileAppLinkChannel.setMethodCallHandler((call) async {
         if (call.method != 'openAppUrl') throw MissingPluginException();
@@ -2422,7 +2565,7 @@ class AppController extends ChangeNotifier {
       _windowChannel.setMethodCallHandler((call) async {
         if (call.method == 'openAppUrl') {
           final url = call.arguments;
-          if (url is String && !_disposed) handleLuaActionUrl(url);
+          if (url is String && !_disposed) _handleExternalAppUrl(url);
           return null;
         }
         throw MissingPluginException();
@@ -2431,7 +2574,7 @@ class AppController extends ChangeNotifier {
         unawaited(() async {
           try {
             final url = await _windowChannel.invokeMethod<String>('takeAppUrl');
-            if (url is String && !_disposed) handleLuaActionUrl(url);
+            if (url is String && !_disposed) _handleExternalAppUrl(url);
           } on MissingPluginException {
             // Older platform hosts do not expose pending window URLs.
           } on PlatformException catch (failure) {
@@ -2448,10 +2591,7 @@ class AppController extends ChangeNotifier {
           throw PlatformException(code: 'invalid_args');
         }
         await ready.future;
-        final forwarded = <String>[];
-        for (final arg in value.cast<String>()) {
-          if (!handleLuaActionUrl(arg)) forwarded.add(arg);
-        }
+        final forwarded = _dispatchAppArgs(value.cast<String>());
         if (forwarded.isNotEmpty) {
           await core.handleAppArgs(args: forwarded);
         }
@@ -2486,7 +2626,7 @@ class AppController extends ChangeNotifier {
             windowsImeError = status.registrationError;
           }
           if (event.kind == BridgeEventKind.windowsImeAction) {
-            selectPage(AppPage.input);
+            requestPageRoute(AppPage.input);
             _windowsActionRequested = true;
           }
           unawaited(_handleWindowsAction());
@@ -2511,12 +2651,11 @@ class AppController extends ChangeNotifier {
       _androidProgress = null;
       rethrow;
     }
-    final remainingArgs = <String>[];
-    for (final arg in args) {
-      if (!handleLuaActionUrl(arg)) remainingArgs.add(arg);
-    }
+    final remainingArgs = _dispatchAppArgs(args);
     if (isWindows) {
-      await core.handleAppArgs(args: remainingArgs);
+      if (remainingArgs.isNotEmpty) {
+        await core.handleAppArgs(args: remainingArgs);
+      }
       _windowsActionRequested = true;
     }
     unawaited(pollPendingLuaAction());
@@ -2573,6 +2712,16 @@ class AppController extends ChangeNotifier {
         appUpdateProgress = value;
         if (changed) _changed();
       }
+      return;
+    }
+    if (value.stage == 'speech-model-download' ||
+        value.stage == 'speech-model-done') {
+      final changed =
+          speechModelProgress?.stage != value.stage ||
+          speechModelProgress?.percent != value.percent ||
+          speechModelProgress?.message != value.message;
+      speechModelProgress = value;
+      if (changed) _changed();
       return;
     }
     final changed = changedFrom(installProgress);
@@ -3140,6 +3289,8 @@ class AppController extends ChangeNotifier {
           final status = await android.voiceInputStatus();
           if (revision == _voiceInputRevision) voiceInput = status;
         }),
+        if (speechModel == null)
+          read(_readLocalSpeechModel),
       ]);
       if (storageReady && _androidStartupMigrationPending) {
         if (_resumeRefreshInFlight) {
@@ -3248,6 +3399,11 @@ class AppController extends ChangeNotifier {
         read(() async {
           _applyDesktopAiShortcuts(await core.getDesktopAiShortcuts());
         }),
+        read(() async {
+          _applyDesktopVoiceSettings(await core.getDesktopVoiceSettings());
+        }),
+        if (supportsDesktopVoice && speechModel == null)
+          read(_readLocalSpeechModel),
       ],
     ]);
     if (!isAndroid || storageReady) {
@@ -3266,6 +3422,8 @@ class AppController extends ChangeNotifier {
       }
     }
     if (refreshPreview) unawaited(refreshCandidatePreview());
+    // The server may be slow or out of reach: nothing waits for its answer.
+    if (isAndroid || supportsDesktopVoice) unawaited(refreshSpeechModelStatus());
   }
 
   Future<void> retryStartup() async {
@@ -7454,6 +7612,7 @@ class AppController extends ChangeNotifier {
 
   Future<bool> refreshVoiceInputStatus() => _runVoiceInputAction(() async {
     voiceInput = await android.voiceInputStatus();
+    unawaited(refreshSpeechModelStatus());
   });
 
   Future<bool> setVoiceInputEnabled(bool enabled) => _runVoiceInputAction(() async {
@@ -7470,6 +7629,110 @@ class AppController extends ChangeNotifier {
 
   Future<bool> openVoiceModelSettings() =>
       _runVoiceInputAction(android.openVoiceModelSettings);
+
+  Future<void> _readLocalSpeechModel() async {
+    try {
+      speechModel = await core.speechModelStatus(checkRemote: false);
+    } catch (_) {
+      // Uninitialized core: keep the previous status.
+    }
+  }
+
+  /// Also asks our server for a newer model. The answer may take long.
+  Future<void> refreshSpeechModelStatus() async {
+    if (_disposed) return;
+    final before = speechModel;
+    final core.SpeechModelStatusDto status;
+    try {
+      status = await core.speechModelStatus(checkRemote: true);
+    } catch (_) {
+      return;
+    }
+    // A download or removal in the meantime knows better than a late answer.
+    if (_disposed || speechModelBusy || !identical(before, speechModel)) return;
+    speechModel = status;
+    _changed();
+  }
+
+  Future<bool> downloadSpeechModel({bool selectWhenDone = false}) async {
+    if (_disposed) return false;
+    if (speechModelBusy) {
+      if (selectWhenDone && !_speechModelDeleting) {
+        _selectSenseVoiceAfterDownload = true;
+      }
+      return false;
+    }
+    speechModelBusy = true;
+    _speechModelDeleting = false;
+    speechModelError = null;
+    speechModelProgress = null;
+    _selectSenseVoiceAfterDownload = selectWhenDone;
+    _changed();
+    try {
+      speechModel = await core.downloadSpeechModel();
+      if (isAndroid && !_disposed) {
+        voiceInput = _selectSenseVoiceAfterDownload
+            ? await android.setVoiceEngine('keytao:sensevoice')
+            : await android.voiceInputStatus();
+      } else if (!isMobile && _selectSenseVoiceAfterDownload && !_disposed) {
+        _applyDesktopVoiceSettings(
+          await core.setDesktopVoiceEngine(engine: 'sensevoice'),
+        );
+      }
+      return true;
+    } catch (failure) {
+      final text = errorText(failure);
+      if (!text.contains('已取消')) {
+        speechModelError = text;
+      }
+      await _readLocalSpeechModel();
+      return false;
+    } finally {
+      speechModelBusy = false;
+      speechModelProgress = null;
+      _selectSenseVoiceAfterDownload = false;
+      _changed();
+    }
+  }
+
+  Future<void> cancelSpeechModelDownload() async {
+    if (!canCancelSpeechModelDownload) return;
+    _selectSenseVoiceAfterDownload = false;
+    try {
+      await core.cancelSpeechModelDownload();
+    } catch (_) {}
+  }
+
+  Future<bool> deleteSpeechModel() async {
+    if (_disposed || speechModelBusy) return false;
+    speechModelBusy = true;
+    _speechModelDeleting = true;
+    speechModelError = null;
+    _changed();
+    try {
+      final wasUsingSenseVoice = isSenseVoiceSelected;
+      speechModel = await core.deleteSpeechModel();
+      if (isAndroid && !_disposed) {
+        voiceInput = wasUsingSenseVoice
+            ? await android.setVoiceEngine(null)
+            : await android.voiceInputStatus();
+      } else if (info.platform == BridgePlatform.macOs &&
+          !_disposed &&
+          wasUsingSenseVoice) {
+        _applyDesktopVoiceSettings(
+          await core.setDesktopVoiceEngine(engine: 'system'),
+        );
+      }
+      return true;
+    } catch (failure) {
+      speechModelError = errorText(failure);
+      return false;
+    } finally {
+      speechModelBusy = false;
+      _speechModelDeleting = false;
+      _changed();
+    }
+  }
 
   Future<bool> _saveAndroid(
     Map<String, Object> patch, {
@@ -8438,11 +8701,20 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> _refreshDesktopVoiceSettings() async {
+    if (isMobile || _disposed) return;
+    try {
+      final settings = await core.getDesktopVoiceSettings();
+      if (!_disposed) _applyDesktopVoiceSettings(settings);
+    } catch (_) {}
+  }
+
   Future<bool> saveDesktopEnglishSwitchKey(String value) => run(() async {
     final saved = await core.setDesktopEnglishSwitchKey(key: value);
     desktopEnglishSwitchKey = saved.key;
     desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
     await _refreshDesktopAiShortcuts();
+    await _refreshDesktopVoiceSettings();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopSwitcherHotkey(String value) => run(() async {
@@ -8450,6 +8722,7 @@ class AppController extends ChangeNotifier {
     desktopSwitcherHotkey = saved.key;
     desktopSchemaSwitcherHotkeys = saved.schemaKeys;
     await _refreshDesktopAiShortcuts();
+    await _refreshDesktopVoiceSettings();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopAiShortcut(String action, String value) =>
@@ -8457,7 +8730,17 @@ class AppController extends ChangeNotifier {
         _applyDesktopAiShortcuts(
           await core.setDesktopAiShortcut(action: action, key: value),
         );
+        await _refreshDesktopVoiceSettings();
       }, waitForDeployment: true);
+  Future<bool> saveDesktopVoiceHotkey(String value) => run(() async {
+    _applyDesktopVoiceSettings(await core.setDesktopVoiceHotkey(key: value));
+    await _refreshDesktopAiShortcuts();
+  }, waitForDeployment: true);
+  Future<bool> saveDesktopVoiceEngine(String engine) => run(() async {
+    _applyDesktopVoiceSettings(
+      await core.setDesktopVoiceEngine(engine: engine),
+    );
+  }, waitForDeployment: true);
 
   Future<bool> open(String value) async {
     if (_disposed) return false;

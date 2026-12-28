@@ -7,6 +7,8 @@ Var PayloadTarget
 Var PayloadDirectory
 Var PayloadBackup
 Var PayloadHadRebootFlag
+Var PayloadFileName
+Var PayloadKillExit
 
 ; Windows permits an image DLL to be renamed on the same volume while hosts
 ; still execute its mapped bytes. Replace the pathname, not the mapped image.
@@ -24,6 +26,10 @@ Var PayloadHadRebootFlag
     Abort "A directory occupies an installed file path: $PayloadTarget"
   ${EndIf}
   ${If} ${FileExists} "$PayloadTarget"
+    ${GetFileName} "$PayloadTarget" $PayloadFileName
+    ${If} $PayloadFileName == "keytao-voice.exe"
+      ExecWait '"$WINDIR\System32\taskkill.exe" /IM keytao-voice.exe /F' $PayloadKillExit
+    ${EndIf}
     ClearErrors
     GetTempFileName $PayloadBackup "$PayloadDirectory"
     ${If} ${Errors}

@@ -205,6 +205,8 @@ public struct KeyTaoKeySpec: Codable, Equatable {
     /// Bottom hint text; display only, never a gesture fallback.
     public var bottomHint: String?
     public var weight: CGFloat?
+    public var gapLeft: CGFloat?
+    public var gapRight: CGFloat?
     public var style: String?
     public var group: String?
     public var slots: KeyTaoKeySlots?
@@ -235,6 +237,8 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         hint: String? = nil,
         bottomHint: String? = nil,
         weight: CGFloat? = nil,
+        gapLeft: CGFloat? = nil,
+        gapRight: CGFloat? = nil,
         style: String? = nil,
         group: String? = nil,
         slots: KeyTaoKeySlots? = nil,
@@ -262,6 +266,8 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         self.hint = hint
         self.bottomHint = bottomHint
         self.weight = weight
+        self.gapLeft = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(gapLeft)
+        self.gapRight = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(gapRight)
         self.style = style
         self.group = group
         self.slots = slots
@@ -281,6 +287,58 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         self.rowSpan = rowSpan
         self.stack = stack
         self.stackItemHeight = stackItemHeight
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label, icon, value, rimeValue, hint, bottomHint, weight, gapLeft, gapRight, style, group,
+             slots, mnemonic, action, swipeUp, swipeDown, swipeLeft, swipeRight, longPress, asciiLongPress,
+             asciiLabel, asciiValue, asciiAction, alternates, asciiAlternates, rowSpan, stack, stackItemHeight, row
+    }
+
+    private static func decodeLossyGap(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> CGFloat? {
+        guard container.contains(key) else { return nil }
+        if (try? container.decodeNil(forKey: key)) == true { return nil }
+        if (try? container.decode(Bool.self, forKey: key)) != nil { return nil }
+        if let value = try? container.decode(Double.self, forKey: key) {
+            return KeyTaoIOSKeyboardSizing.sanitizedKeyGap(CGFloat(value))
+        }
+        return nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try container.decode(String.self, forKey: .label)
+        self.icon = try container.decodeIfPresent(String.self, forKey: .icon)
+        self.value = try container.decodeIfPresent(String.self, forKey: .value)
+        self.rimeValue = try container.decodeIfPresent(String.self, forKey: .rimeValue)
+        self.hint = try container.decodeIfPresent(String.self, forKey: .hint)
+        self.bottomHint = try container.decodeIfPresent(String.self, forKey: .bottomHint)
+        self.weight = try container.decodeIfPresent(CGFloat.self, forKey: .weight)
+        self.gapLeft = Self.decodeLossyGap(from: container, forKey: .gapLeft)
+        self.gapRight = Self.decodeLossyGap(from: container, forKey: .gapRight)
+        self.style = try container.decodeIfPresent(String.self, forKey: .style)
+        self.group = try container.decodeIfPresent(String.self, forKey: .group)
+        self.slots = try container.decodeIfPresent(KeyTaoKeySlots.self, forKey: .slots)
+        self.mnemonic = try container.decodeIfPresent(KeyTaoKeyMnemonic.self, forKey: .mnemonic)
+        self.action = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .action)
+        self.swipeUp = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .swipeUp)
+        self.swipeDown = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .swipeDown)
+        self.swipeLeft = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .swipeLeft)
+        self.swipeRight = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .swipeRight)
+        self.longPress = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .longPress)
+        self.asciiLongPress = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .asciiLongPress)
+        self.asciiLabel = try container.decodeIfPresent(String.self, forKey: .asciiLabel)
+        self.asciiValue = try container.decodeIfPresent(String.self, forKey: .asciiValue)
+        self.asciiAction = try container.decodeIfPresent(KeyTaoKeyCommand.self, forKey: .asciiAction)
+        self.alternates = try container.decodeIfPresent([KeyTaoKeyAlternate].self, forKey: .alternates)
+        self.asciiAlternates = try container.decodeIfPresent([KeyTaoKeyAlternate].self, forKey: .asciiAlternates)
+        self.rowSpan = try container.decodeIfPresent(CGFloat.self, forKey: .rowSpan)
+        self.stack = try container.decodeIfPresent([KeyTaoKeyStackItem].self, forKey: .stack)
+        self.stackItemHeight = try container.decodeIfPresent(CGFloat.self, forKey: .stackItemHeight)
+        self.row = try container.decodeIfPresent(Int.self, forKey: .row)
     }
 }
 
@@ -1186,6 +1244,8 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             row.map { source in
                 var key = source
                 key.row = index
+                key.gapLeft = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(key.gapLeft)
+                key.gapRight = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(key.gapRight)
                 switch key.label {
                 case "，":
                     return key.withAsciiVariant(label: ",", value: ",")

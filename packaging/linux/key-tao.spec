@@ -6,6 +6,7 @@ License: MIT
 URL: https://github.com/xkinput/keytao-app
 Packager: Rea <hi@rea.ink>
 Requires: gtk3, libEGL.so.1()(64bit), libGL.so.1()(64bit), (procps-ng or procps)
+Recommends: pulseaudio-libs
 
 # Preserve Flutter's already-built bundle and its relative library paths.
 %global debug_package %{nil}

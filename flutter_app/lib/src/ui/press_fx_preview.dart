@@ -536,6 +536,7 @@ class _PressFxKeyBinding extends ChangeNotifier {
   _PressFx? fx;
   double radius = 0;
   String? glyph;
+  bool glyphIsEditIcon = false;
   bool plainTap = false;
   int? layerRow;
   int? layerCol;
@@ -548,6 +549,7 @@ class _PressFxKeyBinding extends ChangeNotifier {
     _PressFx? fx,
     double radius = 0,
     String? glyph,
+    bool glyphIsEditIcon = false,
     bool plainTap = false,
     int? layerRow,
     int? layerCol,
@@ -555,6 +557,7 @@ class _PressFxKeyBinding extends ChangeNotifier {
     this.fx = fx;
     this.radius = radius;
     this.glyph = glyph;
+    this.glyphIsEditIcon = glyphIsEditIcon;
     this.plainTap = plainTap;
     this.layerRow = layerRow;
     this.layerCol = layerCol;
@@ -647,7 +650,7 @@ class _PressFxKeyBinding extends ChangeNotifier {
     final stroke = _released;
     if (stroke != null) {
       _released = null;
-      controller.showGlyph(stroke, glyph);
+      controller.showGlyph(stroke, glyph, isEditIcon: glyphIsEditIcon);
     }
   }
 
@@ -761,7 +764,11 @@ class _PressFxController extends ChangeNotifier {
         final raw = active.glyph;
         final demoGlyph =
             raw != null && raw.characters.length == 1 ? raw : '键';
-        showGlyph(stroke, demoGlyph);
+        showGlyph(
+          stroke,
+          demoGlyph,
+          isEditIcon: raw != null && raw == demoGlyph && active.glyphIsEditIcon,
+        );
       }
     });
   }
@@ -820,16 +827,16 @@ class _PressFxController extends ChangeNotifier {
     return stroke;
   }
 
-  void showGlyph(_PressStroke stroke, String glyph) {
+  void showGlyph(_PressStroke stroke, String glyph, {bool isEditIcon = false}) {
     if (stroke.instant || stroke.chord || stroke.fx.color == null) return;
     if (stroke.fx.overlay == _PressOverlay.bubble ||
         (stroke.fx.overlay == _PressOverlay.charFly && barHeight > 0)) {
-      _spawn(stroke, glyph: glyph);
+      _spawn(stroke, glyph: glyph, isEditIcon: isEditIcon);
       _schedule();
     }
   }
 
-  void _spawn(_PressStroke stroke, {String? glyph}) {
+  void _spawn(_PressStroke stroke, {String? glyph, bool isEditIcon = false}) {
     final overlay = stroke.fx.overlay;
     if (overlay == _PressOverlay.none) return;
     if (overlay == _PressOverlay.wave) {
@@ -838,7 +845,7 @@ class _PressFxController extends ChangeNotifier {
     if (_bursts.length == 6) {
       if (_bursts.removeAt(0).overlay == _PressOverlay.wave) _wave = null;
     }
-    _bursts.add(_PressBurst(stroke, _now, glyph));
+    _bursts.add(_PressBurst(stroke, _now, glyph, isEditIcon: isEditIcon));
     notifyListeners();
   }
 
@@ -1113,11 +1120,17 @@ final _fourPointStar = Path()
   ..close();
 
 class _PressBurst {
-  const _PressBurst(this.stroke, this.started, this.glyph);
+  const _PressBurst(
+    this.stroke,
+    this.started,
+    this.glyph, {
+    this.isEditIcon = false,
+  });
 
   final _PressStroke stroke;
   final double started;
   final String? glyph;
+  final bool isEditIcon;
 
   _PressOverlay get overlay => stroke.fx.overlay;
   double get starLife => math.max(120, stroke.fx.lifetime(2.4) - 160);
@@ -1229,6 +1242,7 @@ class _PressOverlayPainter extends CustomPainter {
           center - Offset(0, 40 * t),
           _mix(1, 1.4, t),
           _paint.color,
+          isEditIcon: burst.isEditIcon,
         );
       case _PressOverlay.wave:
         canvas.drawCircle(
@@ -1266,6 +1280,7 @@ class _PressOverlayPainter extends CustomPainter {
           Offset.lerp(center, anchor, _ease(t))!,
           _mix(1, .6, t),
           _paint.color,
+          isEditIcon: burst.isEditIcon,
         );
     }
   }
@@ -1275,12 +1290,14 @@ class _PressOverlayPainter extends CustomPainter {
     String glyph,
     Offset center,
     double scale,
-    Color color,
-  ) {
+    Color color, {
+    bool isEditIcon = false,
+  }) {
+    final baseStyle = controller.font.copyWith(color: color);
     final text = TextPainter(
       text: TextSpan(
         text: glyph,
-        style: controller.font.copyWith(color: color),
+        style: isEditIcon ? editIconStyle(baseStyle) : baseStyle,
       ),
       textDirection: TextDirection.ltr,
       maxLines: 1,

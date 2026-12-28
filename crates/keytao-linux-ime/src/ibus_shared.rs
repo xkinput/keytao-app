@@ -154,6 +154,7 @@ pub struct IbusDeploymentHint {
     overlay: Option<crate::panel::OverlaySender>,
     cursor: Arc<CursorLocation>,
     normal_state: Mutex<Option<PanelComposition>>,
+    voice_aux: Mutex<Option<(String, bool)>>,
     publication: tokio::sync::Mutex<()>,
     reload_task: OnceLock<tokio::task::AbortHandle>,
     prediction_task: OnceLock<tokio::task::AbortHandle>,
@@ -186,6 +187,7 @@ impl IbusDeploymentHint {
             overlay,
             cursor,
             normal_state: Mutex::new(None),
+            voice_aux: Mutex::new(None),
             publication: tokio::sync::Mutex::new(()),
             reload_task: OnceLock::new(),
             prediction_task: OnceLock::new(),
@@ -255,7 +257,31 @@ impl IbusDeploymentHint {
             .normal_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .voice_aux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         generation
+    }
+
+    pub async fn set_voice_aux(&self, text: Option<String>, force_system_aux: bool) {
+        let next = text.map(|t| (t, force_system_aux));
+        let changed = {
+            let mut slot = self
+                .voice_aux
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *slot == next {
+                false
+            } else {
+                *slot = next;
+                true
+            }
+        };
+        if changed {
+            let generation = self.generation.load(Ordering::Acquire);
+            self.publish(self.deployment.hint(), generation).await;
+        }
     }
 
     pub async fn key_pressed(self: &Arc<Self>) {
@@ -312,8 +338,14 @@ impl IbusDeploymentHint {
                 auxiliary_preedit,
             });
         let hint = self.deployment.hint();
+        let has_voice_aux = self
+            .voice_aux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
         if hint.is_some()
             || auxiliary_preedit
+            || has_voice_aux
             || previous.is_some_and(|state| state.auxiliary_preedit)
         {
             self.publish(hint, generation).await;
@@ -383,13 +415,23 @@ impl IbusDeploymentHint {
             .clone();
         let has_content = state.as_ref().is_some_and(|state| state.visible);
         let hint = keytao_core::DeploymentState::visible_hint(hint, has_content);
-        let auxiliary = match hint {
-            Some(text) => Some(text),
-            None => state
+        let voice_aux_entry = self
+            .voice_aux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let force_system_aux = voice_aux_entry.as_ref().is_some_and(|(_, force)| *force);
+        let voice_aux = voice_aux_entry.map(|(text, _)| text);
+        // Never mix voice auxiliary text with composition auxiliary text.
+        let auxiliary_owned: Option<String> = match hint {
+            Some(text) => Some(text.to_owned()),
+            None if has_content => state
                 .as_ref()
                 .filter(|state| state.auxiliary_preedit)
-                .map(|state| state.state.preedit.as_str()),
+                .map(|state| state.state.preedit.clone()),
+            None => voice_aux.clone(),
         };
+        let auxiliary = auxiliary_owned.as_deref();
         if let Some(context) = &self.context {
             let _ = context
                 .connection()
@@ -400,15 +442,21 @@ impl IbusDeploymentHint {
                     "UpdateAuxiliaryText",
                     &(
                         ibus_text_variant(auxiliary.unwrap_or_default()),
-                        auxiliary.is_some() && self.overlay.is_none(),
+                        auxiliary.is_some() && (self.overlay.is_none() || force_system_aux),
                     ),
                 )
                 .await;
         }
         if let Some(context) = &self.aux_context {
-            let visible = hint.is_some() && self.overlay.is_none();
+            let kim_aux = if has_content {
+                hint
+            } else {
+                hint.or(voice_aux.as_deref())
+            };
+            let visible = kim_aux.is_some() && (self.overlay.is_none() || force_system_aux);
             let _ =
-                crate::kimpanel::Kimpanel::update_aux(context, hint.unwrap_or_default(), "").await;
+                crate::kimpanel::Kimpanel::update_aux(context, kim_aux.unwrap_or_default(), "")
+                    .await;
             let _ = crate::kimpanel::Kimpanel::show_aux(context, visible).await;
         }
         if let Some(overlay) = &self.overlay {
@@ -521,6 +569,15 @@ pub enum KeyOutcome {
     Forward,
     /// Key was swallowed without mutating composition or panel UI.
     Consumed,
+    /// Esc cancelled an active dictation and must be swallowed.
+    VoiceCancelled,
+    /// Voice shortcut triggered; caller commits any open composition in `state`
+    /// and toggles the shared voice controller, recording `physical_key` as
+    /// swallowed ONLY if voice accepts the toggle (Finding 9).
+    VoiceToggle {
+        state: Box<ImeState>,
+        physical_key: crate::ai_actions::LinuxPhysicalKey,
+    },
     /// Tear the preedit and candidate UI down, then the client keeps the key.
     ClearUi,
     /// Publish the new IME state.
@@ -530,12 +587,22 @@ pub enum KeyOutcome {
     },
 }
 
+/// Result of [`process_key_event`], carrying both the key outcome and whether
+/// a visible voice error bar was dismissed by this key (Finding 7).
+#[derive(Debug)]
+pub struct KeyDispatch {
+    pub outcome: KeyOutcome,
+    pub dismissed_voice_error: bool,
+}
+
 impl KeyOutcome {
     /// What `ProcessKeyEvent` answers the client.
     pub fn accepted(&self) -> bool {
         match self {
             KeyOutcome::Forward | KeyOutcome::ClearUi => false,
-            KeyOutcome::Consumed => true,
+            KeyOutcome::Consumed | KeyOutcome::VoiceCancelled | KeyOutcome::VoiceToggle { .. } => {
+                true
+            }
             KeyOutcome::Publish { accepted, .. } => *accepted,
         }
     }
@@ -567,7 +634,9 @@ pub fn normalize_ibus_mods(state: u32) -> u32 {
 }
 
 /// Run one IBus `ProcessKeyEvent` against `session`.
+#[allow(clippy::too_many_arguments)]
 pub fn process_key_event(
+    field: crate::voice::FieldId,
     session: &ImeSession,
     control_alt_tap: &ControlAltTap,
     swallowed_ai_keys: &crate::ai_actions::SwallowedAiKeys,
@@ -575,12 +644,13 @@ pub fn process_key_event(
     keycode: u32,
     state: u32,
     theme_resolver: &ThemeResolver,
-) -> KeyOutcome {
+) -> KeyDispatch {
     // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
     // Mask off our private repeat bit defensively from untrusted client masks.
     let state = normalize_ibus_mods(state);
     let physical_key = crate::ai_actions::LinuxPhysicalKey::new(keycode, keyval);
-    match key_phase(keyval, state, session.input_policy()) {
+    let mut dismissed_voice_error = false;
+    let outcome = match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
             control_alt_tap.clear();
             swallowed_ai_keys.clear();
@@ -588,12 +658,10 @@ pub fn process_key_event(
         }
         KeyPhase::OtherRelease => {
             if swallowed_ai_keys.take_release(physical_key, None) {
-                return KeyOutcome::Consumed;
-            }
-            if let Some(result) = control_alt_tap.release(keyval, state, session) {
-                return KeyOutcome::from_result(Some(result));
-            }
-            if key_policy::should_forward_chord_release(keyval, state, &session.state()) {
+                KeyOutcome::Consumed
+            } else if let Some(result) = control_alt_tap.release(keyval, state, session) {
+                KeyOutcome::from_result(Some(result))
+            } else if key_policy::should_forward_chord_release(keyval, state, &session.state()) {
                 KeyOutcome::from_result(session.process_key_result(keyval, state))
             } else {
                 KeyOutcome::Forward
@@ -607,43 +675,81 @@ pub fn process_key_event(
         }
         KeyPhase::Press => {
             if swallowed_ai_keys.on_press(physical_key, None) {
-                return KeyOutcome::Consumed;
-            }
-            if control_alt_tap.press(keyval, state) {
-                return KeyOutcome::Forward;
-            }
-            tracing::trace!(
-                "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
-            );
-            let before = session.state();
-            match press_route(keyval, state, &before) {
-                PressRoute::SystemShortcut => KeyOutcome::Forward,
-                PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
-                PressRoute::Enter => KeyOutcome::from_result(session.process_enter()),
-                PressRoute::Rime => {
-                    let mods = if is_shift_key(keyval) {
-                        shift_key_modifiers(state)
-                    } else {
-                        state
-                    };
-                    let keysym = key_policy::candidate_arrow_key(
-                        keyval,
-                        mods,
-                        &before,
-                        candidate_panel_layout(&theme_resolver.current()),
-                    );
-                    let result = session.process_key_result(keysym, mods);
-                    if let Some(result) = &result {
-                        if let Some(action) = result.state.ai_action {
-                            swallowed_ai_keys.record_swallowed(physical_key);
-                            crate::ai_actions::launch_ai_action(action);
-                            return KeyOutcome::Consumed;
-                        }
+                KeyOutcome::Consumed
+            } else if control_alt_tap.press(keyval, state) {
+                KeyOutcome::Forward
+            } else {
+                tracing::trace!(
+                    "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
+                );
+                let before = session.state();
+                let is_voice_shortcut =
+                    key_policy::is_configured_voice_shortcut(keyval, state, &before);
+                let intercepted = crate::voice::global().on_key_press(
+                    field,
+                    keyval,
+                    state,
+                    key_policy::is_modifier_keysym(keyval),
+                    is_voice_shortcut,
+                );
+                match intercepted {
+                    crate::voice::KeyIntercept::CancelAndSwallow => {
+                        swallowed_ai_keys.record_swallowed(physical_key);
+                        return KeyDispatch {
+                            outcome: KeyOutcome::VoiceCancelled,
+                            dismissed_voice_error: false,
+                        };
                     }
-                    KeyOutcome::from_result(result)
+                    crate::voice::KeyIntercept::DismissedError => {
+                        dismissed_voice_error = true;
+                    }
+                    crate::voice::KeyIntercept::PassThrough => {}
+                }
+                match press_route(keyval, state, &before) {
+                    PressRoute::SystemShortcut => KeyOutcome::Forward,
+                    PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
+                    PressRoute::Enter => KeyOutcome::from_result(session.process_enter()),
+                    PressRoute::Rime => {
+                        let mods = if is_shift_key(keyval) {
+                            shift_key_modifiers(state)
+                        } else {
+                            state
+                        };
+                        let keysym = key_policy::candidate_arrow_key(
+                            keyval,
+                            mods,
+                            &before,
+                            candidate_panel_layout(&theme_resolver.current()),
+                        );
+                        let result = session.process_key_result(keysym, mods);
+                        if let Some(result) = &result {
+                            if let Some(action) = result.state.ai_action {
+                                swallowed_ai_keys.record_swallowed(physical_key);
+                                crate::ai_actions::launch_ai_action(action);
+                                return KeyDispatch {
+                                    outcome: KeyOutcome::Consumed,
+                                    dismissed_voice_error,
+                                };
+                            }
+                            if result.state.voice_toggle {
+                                return KeyDispatch {
+                                    outcome: KeyOutcome::VoiceToggle {
+                                        state: Box::new(result.state.clone()),
+                                        physical_key,
+                                    },
+                                    dismissed_voice_error,
+                                };
+                            }
+                        }
+                        KeyOutcome::from_result(result)
+                    }
                 }
             }
         }
+    };
+    KeyDispatch {
+        outcome,
+        dismissed_voice_error,
     }
 }
 
@@ -952,6 +1058,10 @@ pub fn ibus_lookup_table_value(model: &CandidatePanelModel) -> zvariant::Value<'
 
     Value::Structure(table)
 }
+
+#[cfg(test)]
+#[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
+mod smoke_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -1264,5 +1374,103 @@ mod tests {
         assert!(surrounding.allows_inline_replacement(Some("格试😀")));
         surrounding.set_ibus(&zbus::zvariant::Value::from("bad"), 3, 3);
         assert!(!surrounding.allows_inline_replacement(Some("格试😀")));
+    }
+
+    #[test]
+    fn process_key_event_respects_session_voice_gate_including_open_composition() {
+        let dir = super::smoke_fixture::scratch_dir("ibus-shared-voice-gate");
+        super::smoke_fixture::write(&dir).expect("write isolated Rime fixture");
+        let engine =
+            crate::engine::CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        engine.init().expect("init isolated Rime fixture");
+
+        let guard = crate::voice::install_test_global_voice(None, None);
+        let session = crate::engine::create_session(&engine).expect("create session");
+        assert!(!session.voice_available());
+        session.select_schema(super::smoke_fixture::SCHEMA_ID).unwrap();
+        session.set_ascii_mode(false);
+
+        let tap = crate::engine::ControlAltTap::default();
+        let swallowed = crate::ai_actions::SwallowedAiKeys::default();
+        let theme_resolver = ThemeResolver::new(None, None);
+        let field = crate::voice::FieldId::IbusContext(701);
+        let ctrl_alt = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
+
+        // Helper missing, empty composition: Ctrl+Alt+R follows main's BypassEmptyComposition path.
+        let empty = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'r' as u32,
+            27,
+            ctrl_alt,
+            &theme_resolver,
+        );
+        assert!(
+            matches!(empty.outcome, KeyOutcome::ClearUi),
+            "helper-missing Ctrl+Alt+R with empty composition must match main, got {:?}",
+            empty.outcome
+        );
+
+        // Helper missing, open composition: Ctrl+Alt+R is NOT swallowed by voice and leaves composition intact.
+        let _ = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'a' as u32,
+            38,
+            0,
+            &theme_resolver,
+        );
+        assert!(!session.peek_state().preedit.is_empty());
+        let open = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'r' as u32,
+            27,
+            ctrl_alt,
+            &theme_resolver,
+        );
+        assert!(
+            !matches!(open.outcome, KeyOutcome::VoiceToggle { .. }),
+            "helper-missing Ctrl+Alt+R must never produce VoiceToggle"
+        );
+        assert!(!open.outcome.accepted());
+        assert!(!session.peek_state().preedit.is_empty());
+
+        // Helper present + synced on session: Ctrl+Alt+R produces VoiceToggle.
+        guard.set_resolvers(
+            Some(keytao_voice::HelperSpec {
+                program: std::path::PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                mic: true,
+            }),
+            None,
+        );
+        crate::engine::sync_voice_available(&session, crate::voice::global().is_available());
+        assert!(session.voice_available());
+        let enabled = super::process_key_event(
+            field,
+            &session,
+            &tap,
+            &swallowed,
+            b'r' as u32,
+            27,
+            ctrl_alt,
+            &theme_resolver,
+        );
+        assert!(
+            matches!(enabled.outcome, KeyOutcome::VoiceToggle { .. }),
+            "helper-present Ctrl+Alt+R must produce VoiceToggle, got {:?}",
+            enabled.outcome
+        );
+
+        drop(session);
+        let _ = engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

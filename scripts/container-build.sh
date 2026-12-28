@@ -76,6 +76,7 @@ prepare_linux_runtime() {
 }
 
 cargo build --locked -p keytao-linux-ime --bin keytao-ime --release
+cargo build --locked -p keytao-voice-helper --bin keytao-voice --release
 prepare_linux_runtime
 python3 scripts/bundle-libjd-engine.py "linux-$LIBJD_ARCH" "$LINUX_RUNTIME_LIB_DIR" "$LINUX_RUNTIME_DIR"
 (
@@ -83,7 +84,9 @@ python3 scripts/bundle-libjd-engine.py "linux-$LIBJD_ARCH" "$LINUX_RUNTIME_LIB_D
   flutter build linux --release --target-platform "linux-$FLUTTER_ARCH" --build-name "$VERSION"
 )
 bash packaging/linux/build-packages.sh \
-  "flutter_app/build/linux/$FLUTTER_ARCH/release/bundle" target/release/keytao-ime \
+  "flutter_app/build/linux/$FLUTTER_ARCH/release/bundle" \
+  target/release/keytao-ime \
+  target/release/keytao-voice \
   "$LINUX_RUNTIME_DIR" "$WORK_DIR/packages" "$VERSION" "$(uname -m)"
 bash scripts/verify-linux-bundles.sh "$WORK_DIR/packages/bundle" "$VERSION" --inside-container
 # Publish only verified artifacts; remove stale packages from previous builds.

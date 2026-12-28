@@ -6,6 +6,8 @@ import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import {
   DEFAULT_CDN_BASE_URL,
+  DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
   IMMUTABLE_CACHE_CONTROL,
   MANIFEST_CACHE_CONTROL,
   createAwsCliStorage,
@@ -15,11 +17,27 @@ import {
   readZipComment,
   resolveR2Config,
 } from "./lib/r2-storage.mjs"
+import {
+  SENSEVOICE_SMALL_FORMAT,
+  verifySenseVoiceGgufFile,
+} from "./lib/sensevoice-gguf.mjs"
 
 const execFileAsync = promisify(execFile)
 
 export const SCHEMES_MANIFEST_KEY = "schemes/manifest.json"
 export const WANXIANG_REPACK_REVISION = "app1"
+
+export const SENSEVOICE_MODEL_ID = "sensevoice-small"
+export const SENSEVOICE_GGUF_REPO = "FunAudioLLM/SenseVoiceSmall-GGUF"
+export const SENSEVOICE_LICENSE_REPO = "FunAudioLLM/SenseVoiceSmall"
+export const SENSEVOICE_FILE_NAME = "sensevoice-small-q8.gguf"
+export const SENSEVOICE_LICENSE_FILE_NAME = "MODEL_LICENSE.md"
+export const SENSEVOICE_CREDIT = "SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group"
+export const KNOWN_SENSEVOICE_REPOS = [
+  "SenseVoiceSmall",
+  "SenseVoiceSmall-GGUF",
+  "SenseVoiceSmall-GGUF-audiocpp",
+]
 
 export const WANXIANG_VARIANTS = [
   "base",
@@ -185,12 +203,47 @@ function buildGithubHeaders(githubToken) {
   return headers
 }
 
-async function fetchJson(fetchImpl, url, headers = {}) {
-  const response = await fetchImpl(url, { headers })
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} fetching ${url}`)
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000
+
+export async function fetchJson(
+  fetchImpl,
+  url,
+  headers = {},
+  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {}
+) {
+  const controller = new AbortController()
+  let timer = null
+  let response = null
+  const timeoutPromise = new Promise((_, reject) => {
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        const error = new Error(`Timed out after ${timeoutMs}ms fetching ${url}`)
+        controller.abort(error)
+        response?.body?.cancel?.().catch(() => {})
+        reject(error)
+      }, timeoutMs)
+    }
+  })
+  try {
+    return await Promise.race([
+      (async () => {
+        response = await fetchImpl(url, { headers, signal: controller.signal })
+        if (!response.ok) {
+          await response.body?.cancel?.().catch(() => {})
+          throw new Error(`HTTP ${response.status} fetching ${url}`)
+        }
+        return await response.json()
+      })(),
+      timeoutPromise,
+    ])
+  } finally {
+    clearTimeout(timer)
   }
-  return response.json()
+}
+
+function findHuggingFaceTreeFile(tree, filePath) {
+  if (!Array.isArray(tree)) return null
+  return tree.find(item => item && item.type === "file" && item.path === filePath) || null
 }
 
 async function ensureMirroredBlob({
@@ -204,6 +257,7 @@ async function ensureMirroredBlob({
   expectedSize = null,
   expectedSha256 = null,
   verifyBuffer = null,
+  verifyFile = null,
   transformFile = null,
   canReusePrevious = null,
 }) {
@@ -243,6 +297,7 @@ async function ensureMirroredBlob({
     head.size > 0 &&
     head.sha256 &&
     !verifyBuffer &&
+    !verifyFile &&
     !transformFile &&
     (!expectedSize || head.size === expectedSize) &&
     (!expectedSha256 || head.sha256 === expectedSha256)
@@ -261,8 +316,8 @@ async function ensureMirroredBlob({
     tempDir,
     `${Date.now()}-${Math.random().toString(36).slice(2)}-${path.basename(key)}`
   )
-  await downloadImpl(upstreamUrl, localFile)
   try {
+    await downloadImpl(upstreamUrl, localFile)
     let extra = {}
     if (transformFile) {
       extra = (await transformFile(localFile)) || {}
@@ -283,6 +338,9 @@ async function ensureMirroredBlob({
       throw new Error(
         `SHA-256 mismatch for ${upstreamUrl}: expected ${expectedSha256}, got ${sha256}`
       )
+    }
+    if (verifyFile) {
+      extra = { ...extra, ...((await verifyFile(localFile)) || {}) }
     }
     const finalKey = extra.overrideKey || key
     const existing = await storage.headObject(finalKey)
@@ -325,6 +383,7 @@ export function collectManifestKeys(manifest) {
   }
   for (const entry of Object.values(manifest.models || {})) {
     if (entry?.key) keys.add(entry.key)
+    if (entry?.license?.key) keys.add(entry.license.key)
   }
   for (const entry of Object.values(manifest.git || {})) {
     if (entry?.key) keys.add(entry.key)
@@ -341,17 +400,26 @@ export async function syncSchemesCdn({
   includeModels = true,
   pruneOldBlobs = true,
   fetchImpl = globalThis.fetch,
+  fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  downloadTimeoutMs = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
+  downloadIdleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
   downloadImpl = (url, dest) =>
     downloadUrlToFile(
       url,
       dest,
       githubToken && url.includes("github")
         ? { Authorization: `Bearer ${githubToken}` }
-        : {}
+        : {},
+      {
+        totalTimeoutMs: downloadTimeoutMs,
+        idleTimeoutMs: downloadIdleTimeoutMs,
+      }
     ),
   now = () => new Date().toISOString(),
   logger = console,
 }) {
+  const fetchJsonWithTimeout = (url, headers = {}) =>
+    fetchJson(fetchImpl, url, headers, { timeoutMs: fetchTimeoutMs })
   const cdnBaseUrl = (storage.cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
   const ghHeaders = buildGithubHeaders(githubToken)
   const previous = (await storage.getJson(SCHEMES_MANIFEST_KEY)) || {}
@@ -410,8 +478,7 @@ export async function syncSchemesCdn({
     // 1. Built-in KeyTao Family Schemes
     // =========================================================================
     await runStep("scheme:keytao", async () => {
-      const rel = await fetchJson(
-        fetchImpl,
+      const rel = await fetchJsonWithTimeout(
         "https://api.github.com/repos/xkinput/KeyTao/releases/latest",
         ghHeaders
       )
@@ -458,8 +525,7 @@ export async function syncSchemesCdn({
       { id: "snow_jiandao", repo: "rimeinn/rime-snow-pinyin", assetName: "snow-pinyin.zip" },
     ]) {
       await runStep(`scheme:${item.id}`, async () => {
-        const rel = await fetchJson(
-          fetchImpl,
+        const rel = await fetchJsonWithTimeout(
           `https://api.github.com/repos/${item.repo}/releases/latest`,
           ghHeaders
         )
@@ -497,8 +563,7 @@ export async function syncSchemesCdn({
     }
 
     await runStep("scheme:keydo", async () => {
-      const releases = await fetchJson(
-        fetchImpl,
+      const releases = await fetchJsonWithTimeout(
         "https://api.github.com/repos/pingshunhuangalex/rime-keydo/releases?per_page=10",
         ghHeaders
       )
@@ -541,8 +606,7 @@ export async function syncSchemesCdn({
 
     for (const { repo, file, upstreamUrl } of SCHEME_LOGOS) {
       await runStep(`logo:${repo}`, async () => {
-        const info = await fetchJson(
-          fetchImpl,
+        const info = await fetchJsonWithTimeout(
           `https://api.github.com/repos/${repo}/contents/${file}`,
           ghHeaders
         )
@@ -567,8 +631,7 @@ export async function syncSchemesCdn({
     // 2. Built-in Addons (Wanxiang 12 variants, Rime Ice, Frost, Mint, LSSP, EasyEn + LSSP deps)
     // =========================================================================
     await runStep("addon:wanxiang", async () => {
-      const rel = await fetchJson(
-        fetchImpl,
+      const rel = await fetchJsonWithTimeout(
         "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/latest",
         ghHeaders
       )
@@ -630,8 +693,7 @@ export async function syncSchemesCdn({
     })
 
     await runStep("addon:rime_ice", async () => {
-      const releases = await fetchJson(
-        fetchImpl,
+      const releases = await fetchJsonWithTimeout(
         "https://api.github.com/repos/iDvel/rime-ice/releases?per_page=20",
         ghHeaders
       )
@@ -674,8 +736,7 @@ export async function syncSchemesCdn({
     })
 
     await runStep("addon:rime_frost", async () => {
-      const rel = await fetchJson(
-        fetchImpl,
+      const rel = await fetchJsonWithTimeout(
         "https://api.github.com/repos/gaboolic/rime-frost/releases/latest",
         ghHeaders
       )
@@ -708,8 +769,7 @@ export async function syncSchemesCdn({
 
     // Mint Pinyin: preserve untouched codeload main zip so ZIP comment === 40-char commit SHA!
     await runStep("addon:rime_mint", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/Mintimate/oh-my-rime/commits/main",
         ghHeaders
       )
@@ -740,8 +800,7 @@ export async function syncSchemesCdn({
           }
           if (comment !== sha) {
             // Upstream main moved during download; adopt the archive's exact embedded commit SHA
-            const exactCommit = await fetchJson(
-              fetchImpl,
+            const exactCommit = await fetchJsonWithTimeout(
               `https://api.github.com/repos/Mintimate/oh-my-rime/commits/${comment}`,
               ghHeaders
             )
@@ -775,8 +834,7 @@ export async function syncSchemesCdn({
 
     // LSSP Triple Pinyin: must download refs/heads/main so root prefix is rime-triple-pinyin-lssp-main/
     await runStep("addon:triple_pinyin_lssp", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/arsenali/rime-triple-pinyin-lssp/commits/main",
         ghHeaders
       )
@@ -834,8 +892,7 @@ export async function syncSchemesCdn({
     })
 
     await runStep("dep:rime-stroke", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/rime/rime-stroke/commits/master",
         ghHeaders
       )
@@ -857,8 +914,7 @@ export async function syncSchemesCdn({
 
     // Easy English addon (BlindingDark/rime-easy-en)
     await runStep("addon:easy_en", async () => {
-      const commitInfo = await fetchJson(
-        fetchImpl,
+      const commitInfo = await fetchJsonWithTimeout(
         "https://api.github.com/repos/BlindingDark/rime-easy-en/commits/master",
         ghHeaders
       )
@@ -899,8 +955,7 @@ export async function syncSchemesCdn({
     // =========================================================================
     if (includeModels) {
       await runStep("models:wanxiang-lts", async () => {
-        const rel = await fetchJson(
-          fetchImpl,
+        const rel = await fetchJsonWithTimeout(
           "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
           ghHeaders
         )
@@ -954,8 +1009,7 @@ export async function syncSchemesCdn({
         },
       ]) {
         await runStep(`model:${spec.id}`, async () => {
-          const commitInfo = await fetchJson(
-            fetchImpl,
+          const commitInfo = await fetchJsonWithTimeout(
             `https://api.github.com/repos/lotem/rime-octagram-data/commits/${spec.branch}`,
             ghHeaders
           )
@@ -1021,12 +1075,162 @@ export async function syncSchemesCdn({
     }
 
     // =========================================================================
+    // 3b. Speech Recognition Model (SenseVoiceSmall GGUF, checked on every run)
+    // =========================================================================
+    const hfHeaders = {
+      Accept: "application/json",
+      "User-Agent": "KeyTao-CDN-Sync/1.0",
+    }
+    await runStep(`model:${SENSEVOICE_MODEL_ID}`, async () => {
+      const ggufTree = await fetchJsonWithTimeout(
+        `https://huggingface.co/api/models/${SENSEVOICE_GGUF_REPO}/tree/main?expand=true`,
+        hfHeaders
+      )
+      const modelFile = findHuggingFaceTreeFile(ggufTree, SENSEVOICE_FILE_NAME)
+      if (!modelFile) {
+        throw new Error(`Missing ${SENSEVOICE_FILE_NAME} in ${SENSEVOICE_GGUF_REPO}`)
+      }
+      const sha256 = String(modelFile.lfs?.oid || "").trim().toLowerCase()
+      const size = Number(modelFile.lfs?.size ?? modelFile.size)
+      const commit = String(modelFile.lastCommit?.id || "").trim().toLowerCase()
+      const date = String(modelFile.lastCommit?.date || "").slice(0, 10)
+      if (!/^[0-9a-f]{64}$/.test(sha256)) {
+        throw new Error(`Invalid LFS SHA-256 for ${SENSEVOICE_GGUF_REPO}/${SENSEVOICE_FILE_NAME}`)
+      }
+      if (!Number.isSafeInteger(size) || size <= 0) {
+        throw new Error(`Invalid file size for ${SENSEVOICE_GGUF_REPO}/${SENSEVOICE_FILE_NAME}`)
+      }
+      if (!/^[0-9a-f]{40}$/.test(commit) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        throw new Error(
+          `Invalid commit metadata for ${SENSEVOICE_GGUF_REPO}/${SENSEVOICE_FILE_NAME}`
+        )
+      }
+
+      let licenseRepo = SENSEVOICE_GGUF_REPO
+      let licenseFile = findHuggingFaceTreeFile(ggufTree, SENSEVOICE_LICENSE_FILE_NAME)
+      if (!licenseFile) {
+        licenseRepo = SENSEVOICE_LICENSE_REPO
+        const licenseTree = await fetchJsonWithTimeout(
+          `https://huggingface.co/api/models/${SENSEVOICE_LICENSE_REPO}/tree/main?expand=true`,
+          hfHeaders
+        )
+        licenseFile = findHuggingFaceTreeFile(licenseTree, SENSEVOICE_LICENSE_FILE_NAME)
+      }
+      if (!licenseFile) {
+        throw new Error(`Missing ${SENSEVOICE_LICENSE_FILE_NAME} in ${licenseRepo}`)
+      }
+      const licenseLfsSha256 = String(licenseFile.lfs?.oid || "").trim().toLowerCase()
+      const licenseContentId =
+        licenseLfsSha256 || String(licenseFile.oid || "").trim().toLowerCase()
+      const licenseSize = Number(licenseFile.lfs?.size ?? licenseFile.size)
+      const licenseCommit = String(licenseFile.lastCommit?.id || "").trim().toLowerCase()
+      if (!/^[0-9a-f]{40,64}$/.test(licenseContentId)) {
+        throw new Error(`Invalid object ID for ${licenseRepo}/${SENSEVOICE_LICENSE_FILE_NAME}`)
+      }
+      if (!Number.isSafeInteger(licenseSize) || licenseSize <= 0) {
+        throw new Error(`Invalid file size for ${licenseRepo}/${SENSEVOICE_LICENSE_FILE_NAME}`)
+      }
+      if (!/^[0-9a-f]{40}$/.test(licenseCommit)) {
+        throw new Error(
+          `Invalid commit metadata for ${licenseRepo}/${SENSEVOICE_LICENSE_FILE_NAME}`
+        )
+      }
+
+      const hashPrefix12 = sha256.slice(0, 12)
+      const upstreamUrl = `https://huggingface.co/${SENSEVOICE_GGUF_REPO}/resolve/${commit}/${SENSEVOICE_FILE_NAME}`
+      const key = `schemes/packages/models/${SENSEVOICE_MODEL_ID}/${hashPrefix12}/${SENSEVOICE_FILE_NAME}`
+      const prevEntry = prevModels[SENSEVOICE_MODEL_ID]
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry: prevEntry,
+        tempDir,
+        downloadImpl,
+        expectedSize: size,
+        expectedSha256: sha256,
+        canReusePrevious: entry =>
+          entry?.key === key &&
+          entry.sha256 === sha256 &&
+          entry.format === SENSEVOICE_SMALL_FORMAT
+            ? key
+            : null,
+        verifyFile: async localFile => {
+          const check = verifySenseVoiceGgufFile(localFile)
+          if (!check.ok) {
+            throw new Error(
+              `GGUF format gate rejected ${SENSEVOICE_FILE_NAME}: ${check.diffs.join("; ")}`
+            )
+          }
+          return { format: check.format }
+        },
+      })
+
+      const licenseUpstreamUrl = `https://huggingface.co/${licenseRepo}/resolve/${licenseCommit}/${SENSEVOICE_LICENSE_FILE_NAME}`
+      const licenseKey = `schemes/packages/models/${SENSEVOICE_MODEL_ID}/${hashPrefix12}/${licenseContentId.slice(0, 12)}/${SENSEVOICE_LICENSE_FILE_NAME}`
+      const licenseBlob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key: licenseKey,
+        upstreamUrl: licenseUpstreamUrl,
+        previousEntry: prevEntry?.license,
+        tempDir,
+        downloadImpl,
+        expectedSize: licenseSize,
+        expectedSha256: /^[0-9a-f]{64}$/.test(licenseLfsSha256) ? licenseLfsSha256 : null,
+      })
+
+      const entry = {
+        version: `${date}-${sha256.slice(0, 8)}`,
+        fileName: SENSEVOICE_FILE_NAME,
+        source: upstreamUrl,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: upstreamUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+        format: blob.reused ? prevEntry.format : blob.format,
+        license: {
+          key: licenseBlob.key,
+          url: licenseBlob.url,
+          size: licenseBlob.size,
+          sha256: licenseBlob.sha256,
+          source: licenseUpstreamUrl,
+        },
+        credit: SENSEVOICE_CREDIT,
+      }
+      nextManifest.models[SENSEVOICE_MODEL_ID] = entry
+      registerMirror(upstreamUrl, entry)
+    })
+
+    // Warn if FunAudioLLM publishes another SenseVoice repository; failure changes nothing.
+    try {
+      const repos = await fetchJsonWithTimeout(
+        "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice",
+        hfHeaders
+      )
+      const known = new Set(KNOWN_SENSEVOICE_REPOS)
+      for (const item of Array.isArray(repos) ? repos : []) {
+        const rawId = String(item?.id || item?.modelId || "").trim()
+        if (!rawId) continue
+        const repoName = rawId.includes("/") ? rawId.slice(rawId.indexOf("/") + 1) : rawId
+        if (!known.has(repoName)) {
+          logger.warn?.(
+            `[sync-schemes-cdn] new FunAudioLLM SenseVoice repository on Hugging Face: ${rawId}`
+          )
+        }
+      }
+    } catch {
+      // Discovery failure alone changes nothing.
+    }
+
+    // =========================================================================
     // 4. Recommended Git-Import Templates + Lookup Dependency
     // =========================================================================
     for (const item of RECOMMENDED_GIT_REPOS) {
       await runStep(`git:${item.owner}/${item.repo}`, async () => {
-        const commitInfo = await fetchJson(
-          fetchImpl,
+        const commitInfo = await fetchJsonWithTimeout(
           `https://api.github.com/repos/${item.owner}/${item.repo}/commits/${item.branch}`,
           ghHeaders
         )

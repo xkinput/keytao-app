@@ -20,6 +20,7 @@ pub mod panel_hit;
 pub mod share;
 pub mod source;
 pub mod theme_store;
+pub mod voice_bar;
 pub use source::THEME_SOURCE_VERSION;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -2406,14 +2407,14 @@ fn relative_luminance(color: RgbaColor) -> f64 {
     0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
 }
 
-fn contrast_ratio(background: RgbaColor, foreground: RgbaColor) -> f64 {
+pub(crate) fn contrast_ratio(background: RgbaColor, foreground: RgbaColor) -> f64 {
     let foreground = mix_color(background, foreground, f32::from(foreground.alpha) / 255.0);
     let background = relative_luminance(background);
     let foreground = relative_luminance(foreground);
     (background.max(foreground) + 0.05) / (background.min(foreground) + 0.05)
 }
 
-fn mix_color(base: RgbaColor, accent: RgbaColor, accent_weight: f32) -> RgbaColor {
+pub(crate) fn mix_color(base: RgbaColor, accent: RgbaColor, accent_weight: f32) -> RgbaColor {
     let weight = accent_weight.clamp(0.0, 1.0);
     rgba(
         mix_channel(base.red, accent.red, weight),

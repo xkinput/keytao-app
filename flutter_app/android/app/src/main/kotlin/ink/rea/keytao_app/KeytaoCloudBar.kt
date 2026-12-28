@@ -42,7 +42,11 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         isHorizontalScrollBarEnabled = false
         addView(chips, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
     }
-    private val close = label("×").apply {
+    private val close = label(
+        KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X),
+    ).apply {
+        KeytaoTablerIcons.typeface(context)?.let { typeface = it }
+        textSize = 15f
         contentDescription = "关闭云预测"
         setOnClickListener { onDismiss?.invoke() }
     }

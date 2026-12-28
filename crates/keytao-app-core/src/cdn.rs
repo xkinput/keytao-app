@@ -131,10 +131,22 @@ pub struct CdnSchemeEntry {
 pub struct CdnEntry {
     #[serde(default)]
     pub version: String,
+    #[serde(default, rename = "fileName")]
+    pub file_name: String,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub format: Option<String>,
     #[serde(flatten)]
     pub file: CdnFile,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SpeechModelPackage {
+    pub(crate) version: String,
+    pub(crate) file_name: String,
+    pub(crate) format: String,
+    pub(crate) file: CdnFile,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -394,6 +406,32 @@ pub(crate) async fn model_package(id: &str) -> Result<RemotePackage, String> {
         package(entry.version, entry.source, entry.file)
     })
     .await
+}
+
+/// Returns the speech model manifest entry only when its `format` matches
+/// `expected_format` and its CDN file entry is valid. Any other or missing
+/// format counts as "no usable version" (`Ok(None)`). `fallbackUrl` is ignored.
+pub(crate) async fn speech_model_package(
+    id: &str,
+    expected_format: &str,
+) -> Result<Option<SpeechModelPackage>, String> {
+    let mut manifest = schemes_manifest().await?;
+    let Some(entry) = manifest.models.remove(id) else {
+        forget_manifests().await;
+        return Ok(None);
+    };
+    if entry.format.as_deref() != Some(expected_format)
+        || entry.version.trim().is_empty()
+        || entry.file.request().is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(SpeechModelPackage {
+        version: entry.version.trim().to_owned(),
+        file_name: entry.file_name.trim().to_owned(),
+        format: expected_format.to_owned(),
+        file: entry.file,
+    }))
 }
 
 pub(crate) async fn git_package(repo_url: &str) -> Result<RemotePackage, String> {

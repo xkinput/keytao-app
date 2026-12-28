@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/bootstrap.dart';
@@ -352,6 +353,69 @@ void main() {
     );
     expect(core.args, hasLength(2));
   });
+
+  test(
+    'Windows drops unrecognized keytao:// links without calling handleAppArgs or yanking page, while keeping normal args and AI/open actions',
+    () async {
+      final logs = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+      addTearDown(() => debugPrint = previousDebugPrint);
+
+      final c = create(BridgePlatform.windows)..activePage = AppPage.skin;
+      // Cold start with empty args must not call handleAppArgs.
+      await c.connectEvents();
+      await settle();
+      expect(core.args, isEmpty);
+      expect(c.activePage, AppPage.skin);
+
+      // Warm unrecognized keytao:// args are dropped without forwarding, page change, or logging their content.
+      const secretBad = 'keytao://ime/voice/../secret-token-123';
+      await appArgs([secretBad, 'KEYTAO://ime/unknown', ' keytao://ime/open']);
+      await settle();
+      expect(core.args, isEmpty);
+      expect(c.activePage, AppPage.skin);
+      expect(logs.any((line) => line.contains('secret-token-123')), isFalse);
+
+      // Warm empty list does not call handleAppArgs.
+      await appArgs(const <String>[]);
+      await settle();
+      expect(core.args, isEmpty);
+      expect(c.activePage, AppPage.skin);
+
+      // Normal language-bar open action beside an unrecognized keytao:// link still opens input workbench.
+      await appArgs([secretBad, 'keytao://ime/open']);
+      await settle();
+      expect(core.args, [
+        ['keytao://ime/open'],
+      ]);
+      expect(c.activePage, AppPage.input);
+
+      // AI assistant link switches to AI panel without calling handleAppArgs.
+      await appArgs(['keytao://ime/ai-assistant?mode=translate&live=1']);
+      await settle();
+      expect(core.args, hasLength(1));
+      expect(c.activePage, AppPage.ai);
+      expect(c.aiWorkbenchRequest?.translate, isTrue);
+      expect(c.aiWorkbenchRequest?.live, isTrue);
+
+      // Cold start with keytao://ime/voice does not call handleAppArgs([]).
+      final cold = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.windows,
+          appVersion: 'test',
+          userRoot: '/isolated/rime',
+        ),
+      )..activePage = AppPage.skin;
+      addTearDown(cold.dispose);
+      await cold.connectEvents(args: const ['keytao://ime/voice']);
+      await settle();
+      expect(core.args, hasLength(1));
+      expect(cold.takeVoiceRouteRequest(), isTrue);
+    },
+  );
 
   test('Windows action waits through another operation and failure is acknowledged once', () async {
     final c = create(BridgePlatform.windows);

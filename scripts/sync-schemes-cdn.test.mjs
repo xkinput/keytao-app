@@ -2,18 +2,274 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
+import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { readZipComment } from "./lib/r2-storage.mjs"
 import {
+  DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
+  downloadUrlToFile,
+  hashFileSha256,
+  readZipComment,
+} from "./lib/r2-storage.mjs"
+import {
+  GGUF_VALUE_TYPES,
+  SENSEVOICE_SMALL_1_METADATA,
+  SENSEVOICE_SMALL_FORMAT,
+  buildExpectedSenseVoiceSmallTensors,
+  parseGgufHeader,
+  verifySenseVoiceGgufFile,
+  verifySenseVoiceGgufHeader,
+} from "./lib/sensevoice-gguf.mjs"
+import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   RERANKER_PINS,
   SCHEMES_MANIFEST_KEY,
+  SENSEVOICE_CREDIT,
+  SENSEVOICE_FILE_NAME,
+  SENSEVOICE_GGUF_REPO,
+  SENSEVOICE_LICENSE_FILE_NAME,
+  SENSEVOICE_LICENSE_REPO,
+  SENSEVOICE_MODEL_ID,
   WANXIANG_VARIANTS,
+  fetchJson,
   isValidRimeIceVersion,
   syncSchemesCdn,
   wanxiangAssetName,
 } from "./sync-schemes-cdn.mjs"
+
+function ggufString(text) {
+  const bytes = Buffer.from(text, "utf8")
+  const len = Buffer.alloc(8)
+  len.writeBigUInt64LE(BigInt(bytes.length), 0)
+  return Buffer.concat([len, bytes])
+}
+
+function ggufU32(value) {
+  const b = Buffer.alloc(4)
+  b.writeUInt32LE(value, 0)
+  return b
+}
+
+function ggufI32(value) {
+  const b = Buffer.alloc(4)
+  b.writeInt32LE(value, 0)
+  return b
+}
+
+function ggufU64(value) {
+  const b = Buffer.alloc(8)
+  b.writeBigUInt64LE(BigInt(value), 0)
+  return b
+}
+
+const ZERO_CHUNK_1MB = Buffer.alloc(1024 * 1024)
+
+function testGgmlPad(value, alignment) {
+  const a = BigInt(alignment)
+  const rem = value % a
+  return rem === 0n ? value : value + (a - rem)
+}
+
+function testTensorByteSize(dims, type) {
+  const traits = {
+    0: { blockSize: 1n, typeSize: 4n },
+    1: { blockSize: 1n, typeSize: 2n },
+    2: { blockSize: 32n, typeSize: 18n },
+    8: { blockSize: 32n, typeSize: 34n },
+  }[type]
+  if (!traits) throw new Error(`Unsupported test ggml type ${type}`)
+  const ne0 = BigInt(dims[0])
+  let rows = 1n
+  for (let i = 1; i < dims.length; i++) rows *= BigInt(dims[i])
+  return (ne0 / traits.blockSize) * traits.typeSize * rows
+}
+
+function hashSparseLayout(headerBuf, totalSize, marker = null, markerOffset = 0) {
+  const hash = crypto.createHash("sha256")
+  const writeZeros = count => {
+    let left = count
+    while (left > 0) {
+      const n = Math.min(left, ZERO_CHUNK_1MB.length)
+      hash.update(n === ZERO_CHUNK_1MB.length ? ZERO_CHUNK_1MB : ZERO_CHUNK_1MB.subarray(0, n))
+      left -= n
+    }
+  }
+  hash.update(headerBuf)
+  let pos = headerBuf.length
+  if (marker && marker.length > 0) {
+    if (markerOffset < pos || markerOffset + marker.length > totalSize) {
+      throw new Error("Invalid marker placement in sparse fixture")
+    }
+    writeZeros(markerOffset - pos)
+    hash.update(marker)
+    pos = markerOffset + marker.length
+  }
+  if (totalSize > pos) {
+    writeZeros(totalSize - pos)
+  }
+  return hash.digest("hex")
+}
+
+function buildSenseVoiceGgufFixture({
+  magic = "GGUF",
+  version = 3,
+  alignment = 32,
+  includeAlignmentMeta = false,
+  alignmentMetaType = GGUF_VALUE_TYPES.UINT32,
+  metadataOverrides = {},
+  extraMetadataEntries = [],
+  tensorMutator = null,
+  offsetMutator = null,
+  marker = null,
+  sizeOverride = null,
+  usePaddedEnd = false,
+} = {}) {
+  const metaEntries = [
+    [
+      "general.architecture",
+      { type: GGUF_VALUE_TYPES.STRING, value: SENSEVOICE_SMALL_1_METADATA.architecture },
+    ],
+    ["sv.input_size", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.inputSize }],
+    ["sv.output_size", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.outputSize }],
+    [
+      "sv.attention_heads",
+      { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.attentionHeads },
+    ],
+    ["sv.num_blocks", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.numBlocks }],
+    ["sv.tp_blocks", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.tpBlocks }],
+    ["sv.kernel_size", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.kernelSize }],
+    ["sv.vocab_size", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.vocabSize }],
+    ["sv.blank_id", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.blankId }],
+    [
+      "sv.query_tokens",
+      { type: GGUF_VALUE_TYPES.ARRAY, elementType: GGUF_VALUE_TYPES.INT32, values: [0, 1, 2, 14] },
+    ],
+    [
+      "sv.vocab",
+      {
+        type: GGUF_VALUE_TYPES.ARRAY,
+        elementType: GGUF_VALUE_TYPES.STRING,
+        emptyStringCount: SENSEVOICE_SMALL_1_METADATA.vocabSize,
+      },
+    ],
+  ]
+  if (includeAlignmentMeta) {
+    metaEntries.push(["general.alignment", { type: alignmentMetaType, value: alignment }])
+  }
+
+  const metaMap = new Map(metaEntries)
+  for (const [key, spec] of Object.entries(metadataOverrides)) {
+    if (spec === null) metaMap.delete(key)
+    else metaMap.set(key, spec)
+  }
+  const allMeta = [...metaMap.entries(), ...extraMetadataEntries]
+
+  const tensors = [...buildExpectedSenseVoiceSmallTensors().entries()].map(([name, info]) => ({
+    name,
+    dims: [...info.dims],
+    type: info.type,
+  }))
+  if (tensorMutator) tensorMutator(tensors)
+
+  const layoutAlign =
+    Number.isInteger(alignment) && alignment > 0 && (alignment & (alignment - 1)) === 0
+      ? alignment
+      : 32
+  let cursorOffset = 0n
+  let unpaddedDataBytes = 0n
+  for (const tensor of tensors) {
+    tensor.offset = cursorOffset
+    const nbytes = testTensorByteSize(tensor.dims, tensor.type)
+    unpaddedDataBytes = cursorOffset + nbytes
+    cursorOffset = testGgmlPad(unpaddedDataBytes, layoutAlign)
+  }
+  const paddedDataBytes = cursorOffset
+  if (offsetMutator) offsetMutator(tensors)
+
+  const parts = [
+    Buffer.from(magic, "latin1").subarray(0, 4),
+    ggufU32(version),
+    ggufU64(tensors.length),
+    ggufU64(allMeta.length),
+  ]
+
+  for (const [key, spec] of allMeta) {
+    parts.push(ggufString(key), ggufU32(spec.type))
+    if (spec.type === GGUF_VALUE_TYPES.STRING) {
+      parts.push(ggufString(spec.value))
+    } else if (spec.type === GGUF_VALUE_TYPES.UINT32) {
+      parts.push(ggufU32(spec.value))
+    } else if (spec.type === GGUF_VALUE_TYPES.INT32) {
+      parts.push(ggufI32(spec.value))
+    } else if (spec.type === GGUF_VALUE_TYPES.UINT8) {
+      parts.push(Buffer.from([spec.value & 0xff]))
+    } else if (spec.type === GGUF_VALUE_TYPES.ARRAY) {
+      if (spec.rawBody) {
+        parts.push(spec.rawBody)
+      } else if (spec.emptyStringCount !== undefined) {
+        parts.push(ggufU32(spec.elementType), ggufU64(spec.emptyStringCount))
+        parts.push(Buffer.alloc(spec.emptyStringCount * 8))
+      } else {
+        parts.push(ggufU32(spec.elementType), ggufU64(spec.values.length))
+        for (const v of spec.values) {
+          if (spec.elementType === GGUF_VALUE_TYPES.INT32) parts.push(ggufI32(v))
+          else if (spec.elementType === GGUF_VALUE_TYPES.UINT32) parts.push(ggufU32(v))
+          else if (spec.elementType === GGUF_VALUE_TYPES.STRING) parts.push(ggufString(v))
+        }
+      }
+    }
+  }
+
+  for (const tensor of tensors) {
+    parts.push(ggufString(tensor.name), ggufU32(tensor.dims.length))
+    for (const dim of tensor.dims) parts.push(ggufU64(dim))
+    parts.push(ggufU32(tensor.type), ggufU64(tensor.offset))
+  }
+
+  const headerBuf = Buffer.concat(parts)
+  const dataOffset = Number(testGgmlPad(BigInt(headerBuf.length), layoutAlign))
+  const minFileSize = dataOffset + Number(unpaddedDataBytes)
+  const paddedFileSize = dataOffset + Number(paddedDataBytes)
+  const totalSize = sizeOverride ?? (usePaddedEnd ? paddedFileSize : minFileSize)
+  const markerBuf = marker ? (Buffer.isBuffer(marker) ? marker : Buffer.from(marker)) : null
+  let cachedSha256 = null
+
+  return {
+    headerBuf,
+    headerBytes: headerBuf.length,
+    dataOffset,
+    minFileSize,
+    paddedFileSize,
+    totalSize,
+    get sha256() {
+      if (!cachedSha256) {
+        cachedSha256 =
+          totalSize >= headerBuf.length
+            ? hashSparseLayout(headerBuf, totalSize, markerBuf, dataOffset)
+            : crypto.createHash("sha256").update(headerBuf.subarray(0, totalSize)).digest("hex")
+      }
+      return cachedSha256
+    },
+    writeToFile(filePath) {
+      const fd = fs.openSync(filePath, "w")
+      try {
+        if (totalSize < headerBuf.length) {
+          fs.writeSync(fd, headerBuf.subarray(0, totalSize), 0, totalSize, 0)
+        } else {
+          fs.writeSync(fd, headerBuf, 0, headerBuf.length, 0)
+          if (markerBuf && markerBuf.length > 0) {
+            fs.writeSync(fd, markerBuf, 0, markerBuf.length, dataOffset)
+          }
+          fs.ftruncateSync(fd, totalSize)
+        }
+      } finally {
+        fs.closeSync(fd)
+      }
+    },
+  }
+}
 
 function makeEmptyZipWithComment(comment) {
   const commentBuf = Buffer.from(comment, "utf8")
@@ -67,7 +323,7 @@ function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
     async headObject(key) {
       const obj = objects.get(key)
       if (!obj) return null
-      return { size: obj.buffer.length, sha256: obj.sha256 }
+      return { size: obj.size ?? obj.buffer.length, sha256: obj.sha256 }
     },
     async getJson(key) {
       const obj = objects.get(key)
@@ -76,11 +332,23 @@ function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
     },
     async putFile(key, localPath, options = {}) {
       putFileCalls += 1
-      const buffer = fs.readFileSync(localPath)
-      objects.set(key, {
-        buffer,
-        sha256: options.sha256 || crypto.createHash("sha256").update(buffer).digest("hex"),
-      })
+      const stat = fs.statSync(localPath)
+      if (stat.size <= 2 * 1024 * 1024) {
+        const buffer = fs.readFileSync(localPath)
+        objects.set(key, {
+          buffer,
+          size: buffer.length,
+          contentType: options.contentType || null,
+          sha256: options.sha256 || crypto.createHash("sha256").update(buffer).digest("hex"),
+        })
+      } else {
+        const sha256 = options.sha256 || (await hashFileSha256(localPath)).sha256
+        objects.set(key, {
+          size: stat.size,
+          contentType: options.contentType || null,
+          sha256,
+        })
+      }
     },
     async putJson(key, data) {
       const buffer = Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8")
@@ -120,6 +388,10 @@ test("wanxiangAssetName and isValidRimeIceVersion match Rust client invariants",
 test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and skips unchanged blobs on second run", async () => {
   const mintSha = "11223344556677889900aabbccddeeff00112233"
   const otherSha = "ffeeddccbbaa99887766554433221100ffeeddcc"
+  const svGguf = buildSenseVoiceGgufFixture({ marker: "sv-test-1" })
+  const svSha = svGguf.sha256
+  const svLicense = Buffer.from("# SenseVoiceSmall model license\n", "utf8")
+  const svLicenseOid = "d04eff8b8e47ce45412c72a6f8a1e34dd5be780d"
 
   const apiResponses = {
     "https://api.github.com/repos/xkinput/KeyTao/releases/latest": {
@@ -197,6 +469,29 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     "https://api.github.com/repos/hugh7007/xmjd6-rere/contents/xmjd6.ico": { sha: otherSha },
     "https://api.github.com/repos/wzxmer/rime-txjx/contents/tian.ico": { sha: otherSha },
     "https://api.github.com/repos/pingshunhuangalex/rime-keydo/contents/rime/logo.ico": { sha: otherSha },
+    [`https://huggingface.co/api/models/${SENSEVOICE_GGUF_REPO}/tree/main?expand=true`]: [
+      {
+        type: "file",
+        path: SENSEVOICE_FILE_NAME,
+        size: svGguf.totalSize,
+        lfs: { oid: svSha, size: svGguf.totalSize },
+        lastCommit: { id: otherSha, date: "2026-06-21T17:14:05.000Z" },
+      },
+    ],
+    [`https://huggingface.co/api/models/${SENSEVOICE_LICENSE_REPO}/tree/main?expand=true`]: [
+      {
+        type: "file",
+        path: SENSEVOICE_LICENSE_FILE_NAME,
+        size: svLicense.length,
+        oid: svLicenseOid,
+        lastCommit: { id: mintSha, date: "2026-12-24T17:03:30.000Z" },
+      },
+    ],
+    "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice": [
+      { id: "FunAudioLLM/SenseVoiceSmall" },
+      { id: "FunAudioLLM/SenseVoiceSmall-GGUF" },
+      { id: "FunAudioLLM/SenseVoiceSmall-GGUF-audiocpp" },
+    ],
   }
 
   const mockFetch = async url => {
@@ -216,6 +511,10 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
       fs.writeFileSync(dest, makeEmptyZipWithComment(mintSha))
     } else if (url.includes("amzxyz/rime-wanxiang/releases/download/v18.1.0/")) {
       fs.writeFileSync(dest, cleanWanxiangZip)
+    } else if (url.endsWith(`/${SENSEVOICE_FILE_NAME}`)) {
+      svGguf.writeToFile(dest)
+    } else if (url.endsWith(`/${SENSEVOICE_LICENSE_FILE_NAME}`)) {
+      fs.writeFileSync(dest, svLicense)
     } else {
       fs.writeFileSync(dest, Buffer.from(`archive:${url}`))
     }
@@ -253,6 +552,8 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     ]
   )
   assert.ok(storage.objects.has(SCHEMES_MANIFEST_KEY))
+  assert.equal(first.models[SENSEVOICE_MODEL_ID].format, SENSEVOICE_SMALL_FORMAT)
+  assert.equal(first.models[SENSEVOICE_MODEL_ID].credit, SENSEVOICE_CREDIT)
 
   // The App has no other source, so the manifest must have every entry that it asks for.
   const rust = name =>
@@ -534,4 +835,1030 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     undefined
   )
   assert.ok(storage.objects.has(base.key), "preserved entry keeps its object")
+})
+
+test("verifySenseVoiceGgufHeader accepts valid sensevoice-small-1 and reports exact diffs on every mismatch", () => {
+  const verifyFixture = opts => {
+    const fixture = buildSenseVoiceGgufFixture(opts)
+    return verifySenseVoiceGgufHeader(parseGgufHeader(fixture.headerBuf), {
+      fileSize: fixture.totalSize,
+    })
+  }
+
+  const validFixture = buildSenseVoiceGgufFixture()
+  const ok = verifySenseVoiceGgufHeader(parseGgufHeader(validFixture.headerBuf), {
+    fileSize: validFixture.totalSize,
+  })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.format, SENSEVOICE_SMALL_FORMAT)
+  assert.deepEqual(ok.diffs, [])
+
+  const badMagic = verifyFixture({ magic: "NOPE" })
+  assert.equal(badMagic.ok, false)
+  assert.equal(badMagic.format, null)
+  assert.ok(badMagic.diffs.some(d => d.includes("GGUF magic")))
+
+  const badVersion = verifyFixture({ version: 2 })
+  assert.equal(badVersion.ok, false)
+  assert.ok(badVersion.diffs.some(d => d.includes("GGUF version")))
+
+  const metadataCases = [
+    ["sv.output_size", { type: GGUF_VALUE_TYPES.UINT32, value: 768 }],
+    ["sv.attention_heads", { type: GGUF_VALUE_TYPES.UINT32, value: 8 }],
+    ["sv.num_blocks", { type: GGUF_VALUE_TYPES.UINT32, value: 48 }],
+    ["sv.tp_blocks", { type: GGUF_VALUE_TYPES.UINT32, value: 16 }],
+    ["sv.kernel_size", { type: GGUF_VALUE_TYPES.UINT32, value: 15 }],
+    ["sv.vocab_size", { type: GGUF_VALUE_TYPES.UINT32, value: 32000 }],
+    ["sv.blank_id", { type: GGUF_VALUE_TYPES.UINT32, value: 1 }],
+    [
+      "sv.query_tokens",
+      { type: GGUF_VALUE_TYPES.ARRAY, elementType: GGUF_VALUE_TYPES.INT32, values: [0, 1, 2, 14, 99] },
+    ],
+    ["sv.extra_flag", { type: GGUF_VALUE_TYPES.UINT32, value: 1 }],
+  ]
+  for (const [key, spec] of metadataCases) {
+    const res = verifyFixture({ metadataOverrides: { [key]: spec } })
+    assert.equal(res.ok, false, `expected mismatch for ${key}`)
+    assert.ok(
+      res.diffs.some(d => d.includes(key)),
+      `expected diff mentioning ${key}, got ${JSON.stringify(res.diffs)}`
+    )
+  }
+
+  const missingTensor = verifyFixture({
+    tensorMutator: tensors => {
+      const idx = tensors.findIndex(t => t.name === "embed.weight")
+      tensors.splice(idx, 1)
+    },
+  })
+  assert.equal(missingTensor.ok, false)
+  assert.ok(missingTensor.diffs.some(d => d.includes("missing tensor embed.weight")))
+
+  const extraTensor = verifyFixture({
+    tensorMutator: tensors => {
+      tensors.push({ name: "encoder.extra.weight", dims: [512], type: 0 })
+    },
+  })
+  assert.equal(extraTensor.ok, false)
+  assert.ok(extraTensor.diffs.some(d => d.includes("unexpected tensor encoder.extra.weight")))
+
+  const wrongShape = verifyFixture({
+    tensorMutator: tensors => {
+      const t = tensors.find(item => item.name === "ctc.ctc_lo.weight")
+      t.dims = [512, 32000]
+    },
+  })
+  assert.equal(wrongShape.ok, false)
+  assert.ok(wrongShape.diffs.some(d => d.includes("ctc.ctc_lo.weight") && d.includes("shape")))
+
+  const wrongType = verifyFixture({
+    tensorMutator: tensors => {
+      const t = tensors.find(item => item.name === "ctc.ctc_lo.weight")
+      t.type = 2
+    },
+  })
+  assert.equal(wrongType.ok, false)
+  assert.ok(wrongType.diffs.some(d => d.includes("ctc.ctc_lo.weight") && d.includes("type")))
+
+  assert.throws(() => parseGgufHeader(validFixture.headerBuf.subarray(0, 100)), /Truncated GGUF header/)
+})
+
+test("sensevoice-small mirrors GGUF and license, rejects incompatible structures without publishing, warns on unknown repos, and prunes old versions after two updates", async () => {
+  const v1Fix = buildSenseVoiceGgufFixture({ marker: "version-1" })
+  const v1Sha = v1Fix.sha256
+  const v1Commit = "1111111111111111111111111111111111111111"
+  const lic1Buf = Buffer.from("# SenseVoiceSmall license v1\n", "utf8")
+  const lic1Oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  const lic1Commit = "1212121212121212121212121212121212121212"
+
+  const badFix = buildSenseVoiceGgufFixture({
+    metadataOverrides: { "sv.num_blocks": { type: GGUF_VALUE_TYPES.UINT32, value: 48 } },
+    tensorMutator: tensors => {
+      const t = tensors.find(item => item.name === "ctc.ctc_lo.weight")
+      t.type = 2
+    },
+    marker: "bad-structure",
+  })
+  const badSha = badFix.sha256
+  const badCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+  const v2Fix = buildSenseVoiceGgufFixture({ marker: "version-2" })
+  const v2Sha = v2Fix.sha256
+  const v2Commit = "2222222222222222222222222222222222222222"
+  const lic2Buf = Buffer.from("# SenseVoiceSmall license v2\n", "utf8")
+  const lic2Oid = "cccccccccccccccccccccccccccccccccccccccc"
+  const lic2Commit = "2323232323232323232323232323232323232323"
+
+  const v3Fix = buildSenseVoiceGgufFixture({ marker: "version-3" })
+  const v3Sha = v3Fix.sha256
+  const v3Commit = "3333333333333333333333333333333333333333"
+  const lic3Buf = Buffer.from("# SenseVoiceSmall license v3\n", "utf8")
+  const lic3Oid = "dddddddddddddddddddddddddddddddddddddddd"
+  const lic3Commit = "3434343434343434343434343434343434343434"
+
+  let currentModel = { fixture: v1Fix, sha: v1Sha, commit: v1Commit, date: "2026-06-21T17:14:05.000Z" }
+  let currentLicense = { buf: lic1Buf, oid: lic1Oid, commit: lic1Commit }
+  let discoveryResponse = [
+    { id: "FunAudioLLM/SenseVoiceSmall" },
+    { id: "FunAudioLLM/SenseVoiceSmall-GGUF" },
+    { id: "FunAudioLLM/SenseVoiceSmall-GGUF-audiocpp" },
+  ]
+  let failHfTree = false
+  let failDiscovery = false
+  let failDownloadMidway = false
+
+  const mockFetch = async url => {
+    if (url === `https://huggingface.co/api/models/${SENSEVOICE_GGUF_REPO}/tree/main?expand=true`) {
+      if (failHfTree) return new Response("upstream error", { status: 500 })
+      return new Response(
+        JSON.stringify([
+          {
+            type: "file",
+            path: "README.md",
+            size: 4216,
+            oid: "7772be7bcdf13f9a1d064762172a5e188e9fbd56",
+            lastCommit: { id: "877b95ddcb4df6b80315616c9fabd407460aa895", date: "2026-12-27T12:22:21.000Z" },
+          },
+          {
+            type: "file",
+            path: SENSEVOICE_FILE_NAME,
+            size: currentModel.fixture.totalSize,
+            lfs: { oid: currentModel.sha, size: currentModel.fixture.totalSize },
+            lastCommit: { id: currentModel.commit, date: currentModel.date },
+          },
+        ]),
+        { status: 200 }
+      )
+    }
+    if (url === `https://huggingface.co/api/models/${SENSEVOICE_LICENSE_REPO}/tree/main?expand=true`) {
+      if (failHfTree) return new Response("upstream error", { status: 500 })
+      return new Response(
+        JSON.stringify([
+          {
+            type: "file",
+            path: SENSEVOICE_LICENSE_FILE_NAME,
+            size: currentLicense.buf.length,
+            oid: currentLicense.oid,
+            lastCommit: { id: currentLicense.commit, date: "2026-12-24T17:03:30.000Z" },
+          },
+        ]),
+        { status: 200 }
+      )
+    }
+    if (url === "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice") {
+      if (failDiscovery) return new Response("rate limited", { status: 503 })
+      return new Response(JSON.stringify(discoveryResponse), { status: 200 })
+    }
+    return new Response("not found", { status: 404 })
+  }
+
+  let svDownloads = 0
+  let licenseDownloads = 0
+  let lastTempPath = null
+  const mockDownload = async (url, dest) => {
+    lastTempPath = dest
+    if (url.includes(`/${SENSEVOICE_GGUF_REPO}/resolve/`)) {
+      svDownloads += 1
+      if (failDownloadMidway) {
+        fs.writeFileSync(dest, Buffer.from("partial-bytes"))
+        throw new Error("simulated network reset")
+      }
+      assert.ok(url.endsWith(`/resolve/${currentModel.commit}/${SENSEVOICE_FILE_NAME}`))
+      currentModel.fixture.writeToFile(dest)
+      return
+    }
+    if (url.includes(`/${SENSEVOICE_LICENSE_REPO}/resolve/`)) {
+      licenseDownloads += 1
+      assert.ok(url.endsWith(`/resolve/${currentLicense.commit}/${SENSEVOICE_LICENSE_FILE_NAME}`))
+      fs.writeFileSync(dest, currentLicense.buf)
+      return
+    }
+    throw new Error(`Unexpected download URL: ${url}`)
+  }
+
+  const storage = createMemoryStorage()
+  // Seed a grammar model to confirm --skip-models never deletes existing models either
+  const grammarKey = "schemes/packages/models/wanxiang-lts-zh-hans/LTS_1/wanxiang-lts-zh-hans.gram"
+  storage.objects.set(grammarKey, {
+    buffer: Buffer.from("gram"),
+    sha256: crypto.createHash("sha256").update("gram").digest("hex"),
+  })
+  await storage.putJson(SCHEMES_MANIFEST_KEY, {
+    schemaVersion: 1,
+    generatedAt: "2026-12-28T00:00:00Z",
+    cdnBaseUrl: "https://dl.keytao.rea.ink",
+    schemes: {},
+    addons: {},
+    models: {
+      "wanxiang-lts-zh-hans": {
+        version: "LTS@1",
+        fileName: "wanxiang-lts-zh-hans.gram",
+        source: "https://example.com/gram",
+        key: grammarKey,
+        url: `https://dl.keytao.rea.ink/${grammarKey}`,
+        fallbackUrl: "https://example.com/gram",
+        size: 4,
+        sha256: crypto.createHash("sha256").update("gram").digest("hex"),
+      },
+    },
+    git: {},
+    mirrors: {},
+  })
+
+  // Run 1: initial mirror with --skip-models (includeModels: false)
+  const run1 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T01:00:00Z",
+  })
+  const sv1 = run1.models[SENSEVOICE_MODEL_ID]
+  assert.equal(sv1.version, `2026-06-21-${v1Sha.slice(0, 8)}`)
+  assert.equal(sv1.fileName, SENSEVOICE_FILE_NAME)
+  assert.equal(
+    sv1.source,
+    `https://huggingface.co/${SENSEVOICE_GGUF_REPO}/resolve/${v1Commit}/${SENSEVOICE_FILE_NAME}`
+  )
+  assert.equal(
+    sv1.key,
+    `schemes/packages/models/${SENSEVOICE_MODEL_ID}/${v1Sha.slice(0, 12)}/${SENSEVOICE_FILE_NAME}`
+  )
+  assert.equal(sv1.url, `https://dl.keytao.rea.ink/${sv1.key}`)
+  assert.equal(sv1.size, v1Fix.totalSize)
+  assert.equal(sv1.sha256, v1Sha)
+  assert.equal(sv1.format, SENSEVOICE_SMALL_FORMAT)
+  assert.equal(sv1.credit, SENSEVOICE_CREDIT)
+  assert.equal(sv1.license.url, `https://dl.keytao.rea.ink/${sv1.license.key}`)
+  assert.equal(storage.objects.get(sv1.license.key)?.contentType, "text/markdown; charset=utf-8")
+  assert.equal(run1.mirrors[sv1.source]?.key, sv1.key)
+  assert.equal(svDownloads, 1)
+  assert.equal(licenseDownloads, 1)
+  assert.ok(storage.objects.has(grammarKey), "--skip-models preserves other models")
+
+  // Run 2: same hash -> ZERO downloads, ZERO uploads
+  const putsAfterRun1 = storage.putFileCalls
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T02:00:00Z",
+  })
+  assert.equal(svDownloads, 1)
+  assert.equal(licenseDownloads, 1)
+  assert.equal(storage.putFileCalls, putsAfterRun1)
+
+  // Run 3: incompatible GGUF header -> keep old entry, warn with diffs, publish NOTHING, delete temp file
+  currentModel = { fixture: badFix, sha: badSha, commit: badCommit, date: "2026-06-25T10:00:00.000Z" }
+  const badWarnings = []
+  const run3 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => badWarnings.push(msg) },
+    now: () => "2026-12-29T03:00:00Z",
+  })
+  assert.deepEqual(run3.models[SENSEVOICE_MODEL_ID], sv1)
+  assert.equal(storage.putFileCalls, putsAfterRun1, "bad GGUF must publish nothing")
+  assert.equal(licenseDownloads, 1, "license must not be downloaded when GGUF gate fails")
+  assert.ok(!fs.existsSync(lastTempPath), "temporary GGUF file must be removed after gate rejection")
+  assert.ok(
+    badWarnings.some(
+      w => w.includes("model:sensevoice-small") && w.includes("sv.num_blocks") && w.includes("ctc.ctc_lo.weight")
+    ),
+    `expected warning naming diffs, got: ${JSON.stringify(badWarnings)}`
+  )
+
+  // Run 3b: mid-download error removes temp file and preserves v1
+  currentModel = { fixture: v2Fix, sha: v2Sha, commit: v2Commit, date: "2026-07-01T10:00:00.000Z" }
+  failDownloadMidway = true
+  const run3b = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T03:30:00Z",
+  })
+  failDownloadMidway = false
+  assert.deepEqual(run3b.models[SENSEVOICE_MODEL_ID], sv1)
+  assert.ok(!fs.existsSync(lastTempPath), "partial temp file must be removed after download error")
+
+  // Run 4: update 1 -> v2 (also test unknown sibling repo warning)
+  currentModel = { fixture: v2Fix, sha: v2Sha, commit: v2Commit, date: "2026-07-01T10:00:00.000Z" }
+  currentLicense = { buf: lic2Buf, oid: lic2Oid, commit: lic2Commit }
+  discoveryResponse = [
+    ...discoveryResponse,
+    { id: "FunAudioLLM/SenseVoiceLarge-GGUF" },
+  ]
+  const discoveryWarnings = []
+  const run4 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => discoveryWarnings.push(msg) },
+    now: () => "2026-12-29T04:00:00Z",
+  })
+  const sv2 = run4.models[SENSEVOICE_MODEL_ID]
+  assert.equal(sv2.sha256, v2Sha)
+  assert.equal(sv2.version, `2026-07-01-${v2Sha.slice(0, 8)}`)
+  assert.ok(
+    discoveryWarnings.some(w => w.includes("FunAudioLLM/SenseVoiceLarge-GGUF")),
+    `expected unknown repo warning, got: ${JSON.stringify(discoveryWarnings)}`
+  )
+  assert.ok(
+    !discoveryWarnings.some(w => w.includes("SenseVoiceSmall-GGUF-audiocpp")),
+    "known repos must not trigger warnings"
+  )
+  // After update 1: v1 stays in storage because previous manifest still referenced it
+  assert.ok(storage.objects.has(sv1.key))
+  assert.ok(storage.objects.has(sv1.license.key))
+  assert.ok(storage.objects.has(sv2.key))
+  assert.ok(storage.objects.has(sv2.license.key))
+
+  // Run 5: update 2 -> v3 (also test discovery failure changes nothing)
+  currentModel = { fixture: v3Fix, sha: v3Sha, commit: v3Commit, date: "2026-08-01T10:00:00.000Z" }
+  currentLicense = { buf: lic3Buf, oid: lic3Oid, commit: lic3Commit }
+  failDiscovery = true
+  const run5Warnings = []
+  const run5 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => run5Warnings.push(msg) },
+    now: () => "2026-12-29T05:00:00Z",
+  })
+  failDiscovery = false
+  const sv3 = run5.models[SENSEVOICE_MODEL_ID]
+  assert.equal(sv3.sha256, v3Sha)
+  assert.ok(!run5Warnings.some(w => w.includes("SenseVoice")), "discovery failure changes nothing")
+  // After two updates: v1 model AND v1 license copy are deleted; v2 and v3 stay
+  assert.ok(!storage.objects.has(sv1.key), "first model file must be deleted after two updates")
+  assert.ok(!storage.objects.has(sv1.license.key), "first license copy must be deleted after two updates")
+  assert.ok(storage.objects.has(sv2.key), "previous manifest model stays for one run")
+  assert.ok(storage.objects.has(sv2.license.key), "previous manifest license stays for one run")
+  assert.ok(storage.objects.has(sv3.key), "current model in use must stay")
+  assert.ok(storage.objects.has(sv3.license.key), "current license in use must stay")
+
+  // Run 6: unchanged --skip-models run prunes v2, never deletes v3 (in use)
+  const run6 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T06:00:00Z",
+  })
+  assert.deepEqual(run6.models[SENSEVOICE_MODEL_ID], sv3)
+  assert.ok(!storage.objects.has(sv2.key))
+  assert.ok(!storage.objects.has(sv2.license.key))
+  assert.ok(storage.objects.has(sv3.key), "active model must never be deleted")
+  assert.ok(storage.objects.has(sv3.license.key), "active license must never be deleted")
+
+  // Run 7: --skip-models when Hugging Face errors still preserves v3 and never deletes its files
+  failHfTree = true
+  const run7 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T07:00:00Z",
+  })
+  assert.deepEqual(run7.models[SENSEVOICE_MODEL_ID], sv3)
+  assert.ok(storage.objects.has(sv3.key), "--skip-models error must never delete active model")
+  assert.ok(storage.objects.has(sv3.license.key), "--skip-models error must never delete active license")
+  assert.ok(storage.objects.has(grammarKey), "--skip-models must never delete other models")
+})
+
+test("verifySenseVoiceGgufFile enforces alignment, sequential padded tensor offsets, tensor byte lengths, and exact file size with optional end padding", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-sv-layout-"))
+  try {
+    const checkFixture = (name, opts) => {
+      const fixture = buildSenseVoiceGgufFixture(opts)
+      const filePath = path.join(dir, `${name}.gguf`)
+      fixture.writeToFile(filePath)
+      return { fixture, result: verifySenseVoiceGgufFile(filePath) }
+    }
+
+    // Valid default alignment (32) sparse file passes
+    const valid = checkFixture("valid-default", {})
+    assert.equal(valid.result.ok, true, `expected valid sparse file to pass: ${JSON.stringify(valid.result)}`)
+    assert.equal(valid.result.format, SENSEVOICE_SMALL_FORMAT)
+
+    // Header-only buffer passed to verifySenseVoiceGgufHeader without full file size must fail
+    const headerOnlyCheck = verifySenseVoiceGgufHeader(parseGgufHeader(valid.fixture.headerBuf))
+    assert.equal(headerOnlyCheck.ok, false, "header-only buffer must be rejected")
+
+    // Valid custom power-of-2 alignment (64) passes
+    const validAlign64 = checkFixture("valid-align64", {
+      alignment: 64,
+      includeAlignmentMeta: true,
+    })
+    assert.equal(validAlign64.result.ok, true, `expected alignment 64 to pass: ${JSON.stringify(validAlign64.result)}`)
+
+    // End padding check: move cmvn.shift (4 bytes, not multiple of 32) to be the last tensor
+    const moveCmvnShiftLast = tensors => {
+      const idx = tensors.findIndex(t => t.name === "cmvn.shift")
+      const [cmvn] = tensors.splice(idx, 1)
+      tensors.push(cmvn)
+    }
+    const unpaddedEnd = checkFixture("unpadded-end", {
+      tensorMutator: moveCmvnShiftLast,
+      usePaddedEnd: false,
+    })
+    assert.equal(unpaddedEnd.fixture.paddedFileSize - unpaddedEnd.fixture.minFileSize, 28)
+    assert.equal(unpaddedEnd.result.ok, true, `unpadded exact end must pass: ${JSON.stringify(unpaddedEnd.result)}`)
+
+    const paddedEnd = checkFixture("padded-end", {
+      tensorMutator: moveCmvnShiftLast,
+      usePaddedEnd: true,
+    })
+    assert.equal(paddedEnd.result.ok, true, `ggml padded end must pass: ${JSON.stringify(paddedEnd.result)}`)
+
+    const partialPad = checkFixture("partial-pad", {
+      tensorMutator: moveCmvnShiftLast,
+      sizeOverride: unpaddedEnd.fixture.minFileSize + 1,
+    })
+    assert.equal(partialPad.result.ok, false, "partial end padding must be rejected")
+
+    const overPaddedEnd = checkFixture("over-padded-end", {
+      tensorMutator: moveCmvnShiftLast,
+      sizeOverride: paddedEnd.fixture.paddedFileSize + 1,
+    })
+    assert.equal(overPaddedEnd.result.ok, false, "trailing byte beyond ggml padding must be rejected")
+
+    // Header-only file (0 bytes of weights) must fail
+    const headerOnly = checkFixture("header-only", {
+      sizeOverride: valid.fixture.headerBytes,
+    })
+    assert.equal(headerOnly.result.ok, false, "header-only file must be rejected")
+
+    // 1 byte short of weights must fail
+    const oneByteShort = checkFixture("one-byte-short", {
+      sizeOverride: valid.fixture.minFileSize - 1,
+    })
+    assert.equal(oneByteShort.result.ok, false, "file 1 byte short must be rejected")
+
+    // 1 byte extra when last tensor is already aligned must fail
+    const oneByteExtra = checkFixture("one-byte-extra", {
+      sizeOverride: valid.fixture.paddedFileSize + 1,
+    })
+    assert.equal(oneByteExtra.result.ok, false, "file 1 byte longer than padded end must be rejected")
+
+    // Wrong tensor offset must fail
+    const wrongOffset = checkFixture("wrong-offset", {
+      offsetMutator: tensors => {
+        const t = tensors.find(item => item.name === "embed.weight")
+        t.offset = 999_999_999n
+      },
+    })
+    assert.equal(wrongOffset.result.ok, false, "wrong tensor offset must be rejected")
+    assert.ok(
+      wrongOffset.result.diffs.some(d => d.includes("embed.weight") && d.includes("offset")),
+      `expected offset diff, got ${JSON.stringify(wrongOffset.result.diffs)}`
+    )
+
+    // Non-power-of-2 alignment (3 and 0) and wrong alignment type (INT32) must fail
+    for (const [label, opts] of [
+      ["align-3", { alignment: 3, includeAlignmentMeta: true }],
+      ["align-0", { alignment: 0, includeAlignmentMeta: true }],
+      [
+        "align-int32",
+        { alignment: 32, includeAlignmentMeta: true, alignmentMetaType: GGUF_VALUE_TYPES.INT32 },
+      ],
+    ]) {
+      const res = checkFixture(label, opts).result
+      assert.equal(res.ok, false, `${label} must be rejected`)
+      assert.ok(
+        res.diffs.some(d => d.includes("general.alignment")),
+        `expected general.alignment diff for ${label}, got ${JSON.stringify(res.diffs)}`
+      )
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("sensevoice-gguf enforces exact UINT32 scalar types in gate and structure hash, rejects duplicate metadata keys, and bounds retained nested array elements", () => {
+  const validFixture = buildSenseVoiceGgufFixture()
+  const validHeader = parseGgufHeader(validFixture.headerBuf)
+  const validCheck = verifySenseVoiceGgufHeader(validHeader, { fileSize: validFixture.totalSize })
+  assert.equal(validCheck.ok, true)
+
+  // Every sv.* scalar with INT32 instead of UINT32 (same numeric value) must be rejected and change structureHash
+  const scalarKeys = [
+    ["sv.input_size", SENSEVOICE_SMALL_1_METADATA.inputSize],
+    ["sv.output_size", SENSEVOICE_SMALL_1_METADATA.outputSize],
+    ["sv.attention_heads", SENSEVOICE_SMALL_1_METADATA.attentionHeads],
+    ["sv.num_blocks", SENSEVOICE_SMALL_1_METADATA.numBlocks],
+    ["sv.tp_blocks", SENSEVOICE_SMALL_1_METADATA.tpBlocks],
+    ["sv.kernel_size", SENSEVOICE_SMALL_1_METADATA.kernelSize],
+    ["sv.vocab_size", SENSEVOICE_SMALL_1_METADATA.vocabSize],
+    ["sv.blank_id", SENSEVOICE_SMALL_1_METADATA.blankId],
+  ]
+  for (const [key, value] of scalarKeys) {
+    const mutated = buildSenseVoiceGgufFixture({
+      metadataOverrides: { [key]: { type: GGUF_VALUE_TYPES.INT32, value } },
+    })
+    const res = verifySenseVoiceGgufHeader(parseGgufHeader(mutated.headerBuf), {
+      fileSize: mutated.totalSize,
+    })
+    assert.equal(res.ok, false, `${key} as INT32 must be rejected`)
+    assert.notEqual(
+      res.structureHash,
+      validCheck.structureHash,
+      `${key} type must be part of structureHash`
+    )
+    assert.ok(
+      res.diffs.some(d => d.includes(key) && d.includes("UINT32")),
+      `expected UINT32 type diff for ${key}, got ${JSON.stringify(res.diffs)}`
+    )
+  }
+
+  // Duplicate metadata key must be refused
+  const dupFixture = buildSenseVoiceGgufFixture({
+    extraMetadataEntries: [
+      ["sv.blank_id", { type: GGUF_VALUE_TYPES.UINT32, value: SENSEVOICE_SMALL_1_METADATA.blankId }],
+    ],
+  })
+  assert.throws(() => parseGgufHeader(dupFixture.headerBuf), /[Dd]uplicate.*sv\.blank_id/)
+
+  // Crafted 4-deep nested arrays (48^4 = 5.3M UINT8 elements): retained element count across all depths stays bounded
+  const buildNestedArrayBody = (depth, fanout) => {
+    if (depth === 1) {
+      return Buffer.concat([
+        ggufU32(GGUF_VALUE_TYPES.UINT8),
+        ggufU64(fanout),
+        Buffer.alloc(fanout),
+      ])
+    }
+    const child = buildNestedArrayBody(depth - 1, fanout)
+    const chunks = [ggufU32(GGUF_VALUE_TYPES.ARRAY), ggufU64(fanout)]
+    for (let i = 0; i < fanout; i++) chunks.push(child)
+    return Buffer.concat(chunks)
+  }
+  const nestedBody = buildNestedArrayBody(4, 48)
+  const craftedBuf = Buffer.concat([
+    Buffer.from("GGUF", "latin1"),
+    ggufU32(3),
+    ggufU64(0),
+    ggufU64(1),
+    ggufString("crafted.nested"),
+    ggufU32(GGUF_VALUE_TYPES.ARRAY),
+    nestedBody,
+  ])
+  const parsedCrafted = parseGgufHeader(craftedBuf)
+  const countRetained = node => {
+    if (!node || typeof node !== "object" || node.kind !== "array" || !Array.isArray(node.values)) {
+      return 0
+    }
+    let total = node.values.length
+    for (const item of node.values) total += countRetained(item)
+    return total
+  }
+  const retainedCount = countRetained(parsedCrafted.metadata["crafted.nested"]?.value)
+  assert.ok(
+    retainedCount <= 4096,
+    `expected cumulative retained array elements <= 4096, got ${retainedCount}`
+  )
+})
+
+test("fetchJson and downloadUrlToFile enforce timeouts against a trickling/stalled local server without blocking other packages or manifest writes", async () => {
+  assert.equal(DEFAULT_FETCH_TIMEOUT_MS, 30_000)
+  assert.equal(DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS, 15 * 60 * 1000)
+  assert.equal(DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS, 60 * 1000)
+
+  const timers = new Set()
+  const sockets = new Set()
+  const server = http.createServer((req, res) => {
+    if (req.url === "/trickle-json") {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.write('{"ok":')
+      let count = 0
+      const interval = setInterval(() => {
+        count += 1
+        if (res.writableEnded || res.destroyed || count >= 35) {
+          clearInterval(interval)
+          timers.delete(interval)
+          if (!res.writableEnded && !res.destroyed) res.end("true}")
+          return
+        }
+        res.write(" ")
+      }, 40)
+      timers.add(interval)
+      res.on("close", () => {
+        clearInterval(interval)
+        timers.delete(interval)
+      })
+      return
+    }
+    if (req.url === "/trickle-bin") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" })
+      res.write("x")
+      let count = 0
+      const interval = setInterval(() => {
+        count += 1
+        if (res.writableEnded || res.destroyed || count >= 35) {
+          clearInterval(interval)
+          timers.delete(interval)
+          if (!res.writableEnded && !res.destroyed) res.end("y")
+          return
+        }
+        res.write("x")
+      }, 40)
+      timers.add(interval)
+      res.on("close", () => {
+        clearInterval(interval)
+        timers.delete(interval)
+      })
+      return
+    }
+    if (req.url === "/stall-bin") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" })
+      res.write("init")
+      const timer = setTimeout(() => {
+        timers.delete(timer)
+        if (!res.writableEnded && !res.destroyed) res.end("done")
+      }, 1500)
+      timers.add(timer)
+      res.on("close", () => {
+        clearTimeout(timer)
+        timers.delete(timer)
+      })
+      return
+    }
+    if (req.url === "/silent-headers") {
+      const timer = setTimeout(() => {
+        timers.delete(timer)
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(200)
+          res.end("late")
+        }
+      }, 1500)
+      timers.add(timer)
+      res.on("close", () => {
+        clearTimeout(timer)
+        timers.delete(timer)
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end("not found")
+  })
+  server.on("connection", socket => {
+    sockets.add(socket)
+    socket.on("close", () => sockets.delete(socket))
+  })
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+  const { port } = server.address()
+  const baseUrl = `http://127.0.0.1:${port}`
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-timeout-test-"))
+  const testStart = performance.now()
+
+  try {
+    // 0. fetchJson aborts trickling response body at timeoutMs
+    const tJson = performance.now()
+    await assert.rejects(
+      fetchJson(globalThis.fetch, `${baseUrl}/trickle-json`, {}, { timeoutMs: 180 }),
+      /Timed out after 180ms/
+    )
+    assert.ok(performance.now() - tJson < 700, "fetchJson must abort promptly including body")
+
+    // 1. downloadUrlToFile total timeout stops trickling download, closes file, and throws
+    const trickleDest = path.join(dir, "trickle.bin")
+    const t0 = performance.now()
+    await assert.rejects(
+      downloadUrlToFile(`${baseUrl}/trickle-bin`, trickleDest, {}, {
+        totalTimeoutMs: 200,
+        idleTimeoutMs: 1200,
+      }),
+      /Timed out after 200ms/
+    )
+    assert.ok(performance.now() - t0 < 800, "trickle download must abort promptly at totalTimeoutMs")
+    const sizeAfterAbort = fs.statSync(trickleDest).size
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(fs.statSync(trickleDest).size, sizeAfterAbort, "file must stay closed after abort")
+    fs.rmSync(trickleDest, { force: true })
+
+    // 2. downloadUrlToFile idle timeout stops stalled download without bytes (both mid-body and before headers)
+    const stallDest = path.join(dir, "stall.bin")
+    const t1 = performance.now()
+    await assert.rejects(
+      downloadUrlToFile(`${baseUrl}/stall-bin`, stallDest, {}, {
+        totalTimeoutMs: 2000,
+        idleTimeoutMs: 180,
+      }),
+      /Idle timeout after 180ms/
+    )
+    assert.ok(performance.now() - t1 < 700, "stalled download must abort promptly at idleTimeoutMs")
+    fs.rmSync(stallDest, { force: true })
+
+    const silentDest = path.join(dir, "silent.bin")
+    const tSilent = performance.now()
+    await assert.rejects(
+      downloadUrlToFile(`${baseUrl}/silent-headers`, silentDest, {}, {
+        totalTimeoutMs: 2000,
+        idleTimeoutMs: 180,
+      }),
+      /Idle timeout after 180ms/
+    )
+    assert.ok(performance.now() - tSilent < 700, "silent headers must abort at idleTimeoutMs")
+    assert.equal(fs.existsSync(silentDest), false, "no file created when headers never arrive")
+
+    // 3. Stuck SenseVoice fetchJson (trickling body) does not block other packages or manifest write
+    const prevSvEntry = {
+      version: "2026-06-21-aaaaaaaa",
+      fileName: SENSEVOICE_FILE_NAME,
+      source: `https://huggingface.co/${SENSEVOICE_GGUF_REPO}/resolve/${"a".repeat(40)}/${SENSEVOICE_FILE_NAME}`,
+      key: `schemes/packages/models/${SENSEVOICE_MODEL_ID}/aaaaaaaaaaaa/${SENSEVOICE_FILE_NAME}`,
+      url: `https://dl.keytao.rea.ink/schemes/packages/models/${SENSEVOICE_MODEL_ID}/aaaaaaaaaaaa/${SENSEVOICE_FILE_NAME}`,
+      fallbackUrl: `https://huggingface.co/${SENSEVOICE_GGUF_REPO}/resolve/${"a".repeat(40)}/${SENSEVOICE_FILE_NAME}`,
+      size: 100,
+      sha256: "a".repeat(64),
+      format: SENSEVOICE_SMALL_FORMAT,
+      license: {
+        key: `schemes/packages/models/${SENSEVOICE_MODEL_ID}/aaaaaaaaaaaa/bbbbbbbbbbbb/${SENSEVOICE_LICENSE_FILE_NAME}`,
+        url: `https://dl.keytao.rea.ink/schemes/packages/models/${SENSEVOICE_MODEL_ID}/aaaaaaaaaaaa/bbbbbbbbbbbb/${SENSEVOICE_LICENSE_FILE_NAME}`,
+        size: 10,
+        sha256: "b".repeat(64),
+        source: `https://huggingface.co/${SENSEVOICE_LICENSE_REPO}/resolve/${"b".repeat(40)}/${SENSEVOICE_LICENSE_FILE_NAME}`,
+      },
+      credit: SENSEVOICE_CREDIT,
+    }
+    const wubiSha = "4444444444444444444444444444444444444444"
+    const storage = createMemoryStorage()
+    storage.objects.set(prevSvEntry.key, { buffer: Buffer.alloc(100), sha256: prevSvEntry.sha256 })
+    storage.objects.set(prevSvEntry.license.key, {
+      buffer: Buffer.alloc(10),
+      sha256: prevSvEntry.license.sha256,
+    })
+    await storage.putJson(SCHEMES_MANIFEST_KEY, {
+      schemaVersion: 1,
+      generatedAt: "2026-12-28T00:00:00Z",
+      cdnBaseUrl: "https://dl.keytao.rea.ink",
+      schemes: {},
+      addons: {},
+      models: { [SENSEVOICE_MODEL_ID]: prevSvEntry },
+      git: {},
+      mirrors: {},
+    })
+
+    const warnings1 = []
+    const t2 = performance.now()
+    const m1 = await syncSchemesCdn({
+      storage,
+      includeModels: false,
+      fetchTimeoutMs: 200,
+      downloadTimeoutMs: 200,
+      downloadIdleTimeoutMs: 200,
+      fetchImpl: (url, init) => {
+        if (url.startsWith("https://huggingface.co/api/models/")) {
+          return globalThis.fetch(`${baseUrl}/trickle-json`, init)
+        }
+        if (url === "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice") {
+          return globalThis.fetch(`${baseUrl}/trickle-json`, init)
+        }
+        if (url === "https://api.github.com/repos/rime/rime-wubi/commits/master") {
+          return Promise.resolve(new Response(JSON.stringify({ sha: wubiSha }), { status: 200 }))
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }))
+      },
+      downloadImpl: async (url, dest) => {
+        fs.writeFileSync(dest, Buffer.from(`zip:${url}`))
+      },
+      logger: { warn: msg => warnings1.push(msg) },
+      now: () => "2026-12-29T02:00:00Z",
+    })
+    assert.ok(performance.now() - t2 < 1000, "stuck HF fetchJson must finish well under 1s")
+    assert.ok(warnings1.some(w => w.includes("model:sensevoice-small") && /time|abort/i.test(w)))
+    assert.deepEqual(m1.models[SENSEVOICE_MODEL_ID], prevSvEntry)
+    assert.equal(m1.git["https://github.com/rime/rime-wubi"]?.commit, wubiSha)
+    const written1 = await storage.getJson(SCHEMES_MANIFEST_KEY)
+    assert.equal(written1.generatedAt, "2026-12-29T02:00:00Z")
+    assert.equal(written1.git["https://github.com/rime/rime-wubi"]?.commit, wubiSha)
+
+    // 4. Stuck SenseVoice download (trickling body) does not block other packages or manifest write
+    const newSvSha = "c".repeat(64)
+    const newCommit = "5555555555555555555555555555555555555555"
+    const wubiSha2 = "6666666666666666666666666666666666666666"
+    const warnings2 = []
+    const t3 = performance.now()
+    const m2 = await syncSchemesCdn({
+      storage,
+      includeModels: false,
+      fetchTimeoutMs: 250,
+      downloadTimeoutMs: 200,
+      downloadIdleTimeoutMs: 1200,
+      fetchImpl: url => {
+        if (url === `https://huggingface.co/api/models/${SENSEVOICE_GGUF_REPO}/tree/main?expand=true`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  type: "file",
+                  path: SENSEVOICE_FILE_NAME,
+                  size: 1024,
+                  lfs: { oid: newSvSha, size: 1024 },
+                  lastCommit: { id: newCommit, date: "2026-09-01T00:00:00.000Z" },
+                },
+              ]),
+              { status: 200 }
+            )
+          )
+        }
+        if (url === `https://huggingface.co/api/models/${SENSEVOICE_LICENSE_REPO}/tree/main?expand=true`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  type: "file",
+                  path: SENSEVOICE_LICENSE_FILE_NAME,
+                  size: 10,
+                  oid: "e".repeat(40),
+                  lastCommit: { id: newCommit, date: "2026-09-01T00:00:00.000Z" },
+                },
+              ]),
+              { status: 200 }
+            )
+          )
+        }
+        if (url === "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice") {
+          return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }))
+        }
+        if (url === "https://api.github.com/repos/rime/rime-wubi/commits/master") {
+          return Promise.resolve(new Response(JSON.stringify({ sha: wubiSha2 }), { status: 200 }))
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }))
+      },
+      downloadImpl: async (url, dest) => {
+        if (url.includes(SENSEVOICE_GGUF_REPO)) {
+          return downloadUrlToFile(`${baseUrl}/trickle-bin`, dest, {}, {
+            totalTimeoutMs: 200,
+            idleTimeoutMs: 1200,
+          })
+        }
+        fs.writeFileSync(dest, Buffer.from(`zip:${url}`))
+      },
+      logger: { warn: msg => warnings2.push(msg) },
+      now: () => "2026-12-29T03:00:00Z",
+    })
+    assert.ok(performance.now() - t3 < 1000, "stuck HF download must finish well under 1s")
+    assert.ok(warnings2.some(w => w.includes("model:sensevoice-small") && /time|abort/i.test(w)))
+    assert.deepEqual(m2.models[SENSEVOICE_MODEL_ID], prevSvEntry)
+    assert.equal(m2.git["https://github.com/rime/rime-wubi"]?.commit, wubiSha2)
+    const written2 = await storage.getJson(SCHEMES_MANIFEST_KEY)
+    assert.equal(written2.generatedAt, "2026-12-29T03:00:00Z")
+    assert.equal(written2.git["https://github.com/rime/rime-wubi"]?.commit, wubiSha2)
+    assert.ok(performance.now() - testStart < 3000, "entire timeout test must finish under 3s")
+  } finally {
+    for (const timer of timers) clearTimeout(timer)
+    for (const socket of sockets) socket.destroy()
+    await new Promise(resolve => server.close(resolve))
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("failed download removes temporary file immediately before run ends, and previous entry with missing or different format is not reused", async () => {
+  const fixture = buildSenseVoiceGgufFixture({ marker: "format-check" })
+  const commit = "7777777777777777777777777777777777777777"
+  const licBuf = Buffer.from("# SenseVoiceSmall license\n", "utf8")
+  const licSha = crypto.createHash("sha256").update(licBuf).digest("hex")
+  const licOid = "8888888888888888888888888888888888888888"
+  const licCommit = "9999999999999999999999999999999999999999"
+  const svKey = `schemes/packages/models/${SENSEVOICE_MODEL_ID}/${fixture.sha256.slice(0, 12)}/${SENSEVOICE_FILE_NAME}`
+  const licKey = `schemes/packages/models/${SENSEVOICE_MODEL_ID}/${fixture.sha256.slice(0, 12)}/${licOid.slice(0, 12)}/${SENSEVOICE_LICENSE_FILE_NAME}`
+  const upstreamUrl = `https://huggingface.co/${SENSEVOICE_GGUF_REPO}/resolve/${commit}/${SENSEVOICE_FILE_NAME}`
+  const licUrl = `https://huggingface.co/${SENSEVOICE_LICENSE_REPO}/resolve/${licCommit}/${SENSEVOICE_LICENSE_FILE_NAME}`
+
+  const mockFetch = async url => {
+    if (url === `https://huggingface.co/api/models/${SENSEVOICE_GGUF_REPO}/tree/main?expand=true`) {
+      return new Response(
+        JSON.stringify([
+          {
+            type: "file",
+            path: SENSEVOICE_FILE_NAME,
+            size: fixture.totalSize,
+            lfs: { oid: fixture.sha256, size: fixture.totalSize },
+            lastCommit: { id: commit, date: "2026-06-21T17:14:05.000Z" },
+          },
+        ]),
+        { status: 200 }
+      )
+    }
+    if (url === `https://huggingface.co/api/models/${SENSEVOICE_LICENSE_REPO}/tree/main?expand=true`) {
+      return new Response(
+        JSON.stringify([
+          {
+            type: "file",
+            path: SENSEVOICE_LICENSE_FILE_NAME,
+            size: licBuf.length,
+            oid: licOid,
+            lastCommit: { id: licCommit, date: "2026-12-24T17:03:30.000Z" },
+          },
+        ]),
+        { status: 200 }
+      )
+    }
+    if (url === "https://huggingface.co/api/models?author=FunAudioLLM&search=SenseVoice") {
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+    return new Response("not found", { status: 404 })
+  }
+
+  // Part 1: failed download must remove its temporary file immediately (while tempDir still exists!)
+  const storage1 = createMemoryStorage()
+  let failedTempPath = null
+  let dirExistedDuringWarn = null
+  let fileExistedDuringWarn = null
+  await syncSchemesCdn({
+    storage: storage1,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: async (_url, dest) => {
+      failedTempPath = dest
+      fs.writeFileSync(dest, Buffer.from("partial-download-bytes"))
+      throw new Error("simulated connection drop")
+    },
+    logger: {
+      warn: msg => {
+        if (msg.includes("model:sensevoice-small") && failedTempPath) {
+          dirExistedDuringWarn = fs.existsSync(path.dirname(failedTempPath))
+          fileExistedDuringWarn = fs.existsSync(failedTempPath)
+        }
+      },
+    },
+  })
+  assert.ok(failedTempPath, "downloadImpl should have been invoked")
+  assert.equal(dirExistedDuringWarn, true, "tempDir must still exist right after the failed step")
+  assert.equal(
+    fileExistedDuringWarn,
+    false,
+    "temporary file must already be deleted right after the failed download, before the run ends"
+  )
+
+  // Part 2: previous entry with missing format OR another format must NOT be reused
+  for (const staleFormat of [undefined, "sensevoice-small-0"]) {
+    const storage = createMemoryStorage()
+    storage.objects.set(svKey, { size: fixture.totalSize, sha256: fixture.sha256 })
+    storage.objects.set(licKey, { buffer: licBuf, size: licBuf.length, sha256: licSha })
+    const prevEntry = {
+      version: `2026-06-21-${fixture.sha256.slice(0, 8)}`,
+      fileName: SENSEVOICE_FILE_NAME,
+      source: upstreamUrl,
+      key: svKey,
+      url: `https://dl.keytao.rea.ink/${svKey}`,
+      fallbackUrl: upstreamUrl,
+      size: fixture.totalSize,
+      sha256: fixture.sha256,
+      ...(staleFormat !== undefined ? { format: staleFormat } : {}),
+      license: {
+        key: licKey,
+        url: `https://dl.keytao.rea.ink/${licKey}`,
+        size: licBuf.length,
+        sha256: licSha,
+        source: licUrl,
+      },
+      credit: SENSEVOICE_CREDIT,
+    }
+    await storage.putJson(SCHEMES_MANIFEST_KEY, {
+      schemaVersion: 1,
+      generatedAt: "2026-12-28T00:00:00Z",
+      cdnBaseUrl: "https://dl.keytao.rea.ink",
+      schemes: {},
+      addons: {},
+      models: { [SENSEVOICE_MODEL_ID]: prevEntry },
+      git: {},
+      mirrors: {},
+    })
+
+    let svDownloads = 0
+    const next = await syncSchemesCdn({
+      storage,
+      includeModels: false,
+      fetchImpl: mockFetch,
+      downloadImpl: async (url, dest) => {
+        if (url.includes(SENSEVOICE_GGUF_REPO)) {
+          svDownloads += 1
+          fixture.writeToFile(dest)
+          return
+        }
+        fs.writeFileSync(dest, licBuf)
+      },
+      logger: { warn() {} },
+    })
+    assert.equal(
+      svDownloads,
+      1,
+      `previous entry with format=${JSON.stringify(staleFormat)} must not be reused`
+    )
+    assert.equal(next.models[SENSEVOICE_MODEL_ID].format, SENSEVOICE_SMALL_FORMAT)
+  }
 })

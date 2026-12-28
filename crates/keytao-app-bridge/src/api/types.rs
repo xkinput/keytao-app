@@ -32,6 +32,8 @@ pub struct BridgeInfo {
     pub website_hidden: bool,
     #[frb(default = false)]
     pub reduce_motion: bool,
+    #[frb(default = true)]
+    pub desktop_voice_supported: bool,
 }
 
 #[flutter_rust_bridge::frb]

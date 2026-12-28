@@ -179,6 +179,10 @@ const _gapKey = 'split-gap';
 /// The saved layout with room in the middle of its rows, as the split
 /// keyboard of iOS has it: rows of seven keys or more, but not the last.
 /// Null when the layout stays in one piece.
+@visibleForTesting
+String? splitKeyboardLayoutForPreview(AndroidImeInputSettingsDto settings) =>
+    _splitLayout(settings);
+
 String? _splitLayout(AndroidImeInputSettingsDto settings) {
   final json = settings.keyboardLayoutJson;
   if (json == null || json.isEmpty) return null;
@@ -188,8 +192,10 @@ String? _splitLayout(AndroidImeInputSettingsDto settings) {
       (row as List).cast<Map<String, dynamic>>(),
   ];
   double keyGap(Map<String, dynamic> key, String field) {
-    final value = (key[field] as num?)?.toDouble();
-    return value != null && value.isFinite ? value.clamp(0.0, 3.0) : 0.0;
+    final raw = key[field];
+    if (raw is! num) return 0.0;
+    final value = raw.toDouble();
+    return value.isFinite && value > 0.0 && value <= 3.0 ? value : 0.0;
   }
 
   double weight(List<Map<String, dynamic>> row) => row.fold(

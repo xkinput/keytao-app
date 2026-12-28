@@ -227,7 +227,14 @@ class KeytaoQuickAddPopup(
             dismiss()
             onOpenAdvanced(w, c)
         }
-        val closeBtn = buildChipButton("×", mutedInk, dark) { dismiss() }
+        val closeBtn = buildChipButton(
+            KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X),
+            mutedInk,
+            dark,
+        ) { dismiss() }.apply {
+            KeytaoTablerIcons.typeface(context)?.let { typeface = it }
+            contentDescription = "关闭"
+        }
         header.addView(title)
         header.addView(pasteBtn)
         header.addView(moreBtn)

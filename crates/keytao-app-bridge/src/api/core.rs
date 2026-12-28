@@ -2545,6 +2545,44 @@ pub async fn set_desktop_ai_shortcut(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopVoiceSettingsDto {
+    pub hotkey: String,
+    pub engine: String,
+}
+
+pub fn get_desktop_voice_settings() -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::get_desktop_voice_settings(
+            runtime::state()?.host.clone(),
+        )
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_voice_hotkey(key: String) -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_voice_hotkey(
+            runtime::state()?.host.clone(),
+            key,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_voice_engine(engine: String) -> Result<DesktopVoiceSettingsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_voice_engine(
+            runtime::state()?.host.clone(),
+            engine,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
 pub fn get_candidate_page_size() -> Result<Option<u8>, String> {
     Ok(keytao_app_core::ime_settings::read_candidate_page_size(
         &runtime::state()?.host.user_root()?,
@@ -2849,6 +2887,87 @@ pub async fn set_schema_model_parameters(
     )
 }
 
+#[flutter_rust_bridge::frb]
+pub struct SpeechModelStatusDto {
+    pub id: String,
+    pub kind: String,
+    pub installed: bool,
+    pub done: u64,
+    pub total: u64,
+    pub version: Option<String>,
+    pub size: Option<u64>,
+    pub installed_version: Option<String>,
+    pub installed_size: Option<u64>,
+    pub available_version: Option<String>,
+    pub available_size: Option<u64>,
+    pub model_path: Option<String>,
+}
+
+fn speech_model_status_dto(
+    status: keytao_app_core::speech_models::SpeechModelStatus,
+) -> SpeechModelStatusDto {
+    use keytao_app_core::speech_models::SpeechModelState;
+    let (kind, done, total, version, size) = match status.state {
+        SpeechModelState::None => ("none".into(), 0, 0, None, None),
+        SpeechModelState::Downloading { done, total } => {
+            ("downloading".into(), done, total, None, None)
+        }
+        SpeechModelState::Ready { version, size } => {
+            ("ready".into(), 0, 0, Some(version), Some(size))
+        }
+        SpeechModelState::Update { version, size } => {
+            ("update".into(), 0, 0, Some(version), Some(size))
+        }
+    };
+    SpeechModelStatusDto {
+        id: status.id,
+        kind,
+        installed: status.installed,
+        done,
+        total,
+        version,
+        size,
+        installed_version: status.installed_version,
+        installed_size: status.installed_size,
+        available_version: status.available_version,
+        available_size: status.available_size,
+        model_path: status.model_path,
+    }
+}
+
+pub async fn speech_model_status(check_remote: bool) -> Result<SpeechModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::speech_models::status(&state.core, user_root.as_deref(), check_remote)
+        .await
+        .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub async fn download_speech_model() -> Result<SpeechModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::speech_models::download(&state.core, user_root.as_deref())
+        .await
+        .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub fn cancel_speech_model_download() -> Result<(), String> {
+    let state = runtime::state()?;
+    keytao_app_core::speech_models::cancel(&state.core);
+    Ok(())
+}
+
+pub async fn delete_speech_model() -> Result<SpeechModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::speech_models::delete(&state.core, user_root.as_deref())
+        .await
+        .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
 pub fn rime_ice_status() -> Result<AddonStatusDto, String> {
     let state = runtime::state()?;
     runtime::dto(
@@ -3021,14 +3140,34 @@ pub async fn windows_prepare_search_schemas() -> Result<(), String> {
     Err("Windows IME is only available on Windows".into())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_unrecognized_keytao_uri(arg: &str) -> bool {
+    let is_keytao_uri = arg
+        .trim_start()
+        .get(..9)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("keytao://"));
+    is_keytao_uri && !matches!(arg, "keytao://ime/open" | "keytao://ime/redeploy")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn filter_windows_app_args(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|arg| !is_unrecognized_keytao_uri(arg))
+        .collect()
+}
+
 /// Forward initial and single-instance arguments after init_core. Core retains
 /// redeploy requests until acknowledged; the event wakes the Dart UI for open
 /// and redeploy URLs. The native shell remains responsible for window focus.
 pub fn handle_app_args(args: Vec<String>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        let filtered = filter_windows_app_args(args);
+        if filtered.is_empty() {
+            return Ok(());
+        }
         let state = runtime::state()?;
-        state.host.actions.receive_args(args);
+        state.host.actions.receive_args(filtered);
         state.core.emit(CoreEvent::WindowsImeAction(()));
         Ok(())
     }
@@ -3311,6 +3450,41 @@ mod tests {
                 "changing {field} must require a process restart"
             );
         }
+    }
+
+    #[test]
+    fn filter_windows_app_args_drops_empty_and_unknown_keytao_uris_only() {
+        assert!(filter_windows_app_args(vec![]).is_empty());
+        assert!(filter_windows_app_args(vec![
+            "keytao://ime/voice/../x".into(),
+            "keytao://ime/voice/".into(),
+            "KEYTAO://ime/unknown".into(),
+            "keytao://other/open".into(),
+            " keytao://ime/open".into(),
+            "keytao://ime/redeploy?x=1".into(),
+        ])
+        .is_empty());
+        assert_eq!(
+            filter_windows_app_args(vec![
+                "keytao://ime/voice/../x".into(),
+                "keytao://ime/open".into(),
+            ]),
+            vec!["keytao://ime/open".to_string()]
+        );
+        assert_eq!(
+            filter_windows_app_args(vec![
+                "keytao-app.exe".into(),
+                "keytao://ime/bad".into(),
+                "keytao://ime/redeploy".into(),
+            ]),
+            vec![
+                "keytao-app.exe".to_string(),
+                "keytao://ime/redeploy".to_string(),
+            ]
+        );
+        // Byte 9 lies inside a character here.
+        let paths = ["D:\\a中文.zip", "--path=中文", "keyta中文测试", "中"].map(String::from);
+        assert_eq!(filter_windows_app_args(paths.to_vec()), paths);
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

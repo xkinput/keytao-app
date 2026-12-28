@@ -812,6 +812,7 @@ class _MarketPageState extends State<MarketPage> {
                         child: start + col < count
                             ? MarketCardSkeleton(
                                 key: ValueKey('market-skeleton-${start + col}'),
+                                kind: _state.kind,
                               )
                             : const SizedBox.shrink(),
                       ),
@@ -939,6 +940,7 @@ class _MarketPageState extends State<MarketPage> {
     if (index < totalCells) {
       return MarketCardSkeleton(
         key: ValueKey('market-more-skeleton-${index - items.length}'),
+        kind: _state.kind,
       );
     }
     return const SizedBox.shrink();

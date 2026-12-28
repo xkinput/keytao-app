@@ -844,4 +844,44 @@ class KeytaoAndroidImeConfigTest {
             assertEquals("$source c second asciiAlternate", ":", cAlt[1].value)
         }
     }
+
+    @Test
+    fun `default height fitting counts rows gaps rather than rows plus one`() {
+        val standard = KeytaoAndroidImeConfig.parse(
+            java.io.File("src/main/res/raw/keytao_android_ime.json").readText(),
+        )
+        val phone = standard.fittedToDefaultHeight(screenHeightDp = 667, wide = false)
+        // total=252, bar=50 -> kb=202; 4 rows * 48 = 192; 10 / 4 = 2.5 (was 10 / 5 = 2.0).
+        assertEquals(2.5f, phone.verticalGapDp, 0.001f)
+        val landscape = standard.fittedToCompactLandscape(screenHeightDp = 375)
+        val expectedGap = minOf(standard.verticalGapDp * (landscape.effectiveKeyboardHeightDp / standard.effectiveKeyboardHeightDp), (landscape.effectiveKeyboardHeightDp - 4 * 36f) / 4f)
+        assertEquals(expectedGap, landscape.verticalGapDp, 0.1f)
+    }
+
+    @Test
+    fun `key gapLeft and gapRight parse in 0 to 3 across rows and asciiRows and drop invalid values`() {
+        val config = KeytaoAndroidImeConfig.parse(
+            """
+            {
+              "rows": [[
+                {"label": "a", "value": "a", "gapLeft": 0.5, "gapRight": 1},
+                {"label": "b", "value": "b", "gapLeft": -2, "gapRight": 9},
+                {"label": "c", "value": "c", "gapLeft": "bad", "gapRight": null}
+              ]],
+              "asciiRows": [[
+                {"label": "t", "value": "t", "gapRight": 1.2}
+              ]]
+            }
+            """.trimIndent(),
+        )
+        val row = config.rows.single()
+        assertEquals(0.5f, row[0].gapLeft, 0.0001f)
+        assertEquals(1f, row[0].gapRight, 0.0001f)
+        assertEquals(2.5f, row[0].slotWeight, 0.0001f)
+        assertEquals(0f, row[1].gapLeft, 0.0001f)
+        assertEquals(3f, row[1].gapRight, 0.0001f)
+        assertEquals(0f, row[2].gapLeft, 0.0001f)
+        assertEquals(0f, row[2].gapRight, 0.0001f)
+        assertEquals(1.2f, config.asciiRows.single().single().gapRight, 0.0001f)
+    }
 }

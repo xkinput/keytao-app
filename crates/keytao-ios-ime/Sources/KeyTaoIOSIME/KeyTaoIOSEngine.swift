@@ -186,6 +186,38 @@ struct KeyTaoRimeSchemaSwitch: Codable, Equatable {
     var options: [String]
     var states: [String]
     var reset: Int?
+    var title: String?
+    var toggle: Bool?
+
+    init(
+        name: String?,
+        options: [String],
+        states: [String],
+        reset: Int?,
+        title: String? = nil,
+        toggle: Bool? = nil
+    ) {
+        self.name = name
+        self.options = options
+        self.states = states
+        self.reset = reset
+        self.title = title
+        self.toggle = toggle
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, options, states, reset, title, toggle
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        options = try container.decodeIfPresent([String].self, forKey: .options) ?? []
+        states = try container.decodeIfPresent([String].self, forKey: .states) ?? []
+        reset = try container.decodeIfPresent(Int.self, forKey: .reset)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        toggle = try container.decodeIfPresent(Bool.self, forKey: .toggle)
+    }
 
     var optionNames: [String] {
         if options.isEmpty {

@@ -585,9 +585,9 @@ void main() {
 
           // Built-in theme: menu must NOT have 「分享到在线市场」.
           final builtInMenu = byLabel('留白 主题操作');
-          await tester.drag(
-            find.byType(CustomScrollView).first,
-            const Offset(0, -180),
+          await Scrollable.ensureVisible(
+            tester.element(builtInMenu),
+            alignment: 0.5,
           );
           await settleMarket(tester);
           await tester.tap(builtInMenu);
@@ -628,7 +628,10 @@ void main() {
             );
             await settleMarket(tester);
           }
-          await tester.ensureVisible(ownMenu);
+          await Scrollable.ensureVisible(
+            tester.element(ownMenu),
+            alignment: 0.5,
+          );
           await settleMarket(tester);
           await tester.tap(ownMenu);
           await settleMarket(tester);

@@ -44,7 +44,7 @@ class _ThemeGridState extends State<ThemeGrid> {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, box) {
       const gap = AppSpace.s12;
-      final columns = ((box.maxWidth + gap) / (120 + gap)).floor().clamp(2, 4);
+      final columns = ((box.maxWidth + gap) / (150 + gap)).floor().clamp(2, 4);
       final first = columns * (columns == 4 ? 2 : 3);
       if (widget.current >= first || widget.revealIndex >= first) _all = true;
       final shown = _all ? widget.count : math.min(first, widget.count);
@@ -79,7 +79,7 @@ class _ThemeGridState extends State<ThemeGrid> {
   );
 }
 
-/// Cards in two lines that scroll sideways, for a phone.
+/// Cards in one line that scrolls sideways, for a phone.
 class ThemeStrip extends StatefulWidget {
   const ThemeStrip({
     super.key,
@@ -95,20 +95,19 @@ class ThemeStrip extends StatefulWidget {
   final int revealIndex;
   final double? height;
 
-  static const _width = 152.0;
+  static const _width = 158.0;
 
   @override
   State<ThemeStrip> createState() => _ThemeStripState();
 }
 
 class _ThemeStripState extends State<ThemeStrip> {
-  int get _rows => widget.count > 2 ? 2 : 1;
-
   double _offsetFor(int index) =>
-      math.max(0, index ~/ _rows) * (ThemeStrip._width + AppSpace.s12);
+      math.max(0, index) * (ThemeStrip._width + AppSpace.s12);
 
   /// Opens at the revealed or current theme.
   late final _scroll = ScrollController(
+    keepScrollOffset: false,
     initialScrollOffset: _offsetFor(
       widget.revealIndex >= 0 ? widget.revealIndex : widget.current,
     ),
@@ -136,26 +135,21 @@ class _ThemeStripState extends State<ThemeStrip> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final cardHeight =
-        widget.height ?? ThemeCard.heightOf(context, ThemeStrip._width);
-    return SizedBox(
-      height: _rows * cardHeight + (_rows - 1) * AppSpace.s12,
-      child: GridView.builder(
-        controller: _scroll,
-        scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.zero,
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: _rows,
-          mainAxisExtent: ThemeStrip._width,
-          crossAxisSpacing: AppSpace.s12,
-          mainAxisSpacing: AppSpace.s12,
-        ),
-        itemCount: widget.count,
-        itemBuilder: widget.card,
+  Widget build(BuildContext context) => SizedBox(
+    height: ThemeCard.heightOf(context, ThemeStrip._width),
+    child: GridView.builder(
+      controller: _scroll,
+      scrollDirection: Axis.horizontal,
+      padding: EdgeInsets.zero,
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 1,
+        mainAxisExtent: ThemeStrip._width,
+        mainAxisSpacing: AppSpace.s12,
       ),
-    );
-  }
+      itemCount: widget.count,
+      itemBuilder: widget.card,
+    ),
+  );
 }
 
 /// One theme: its picture, its name and a menu. The size does not depend on
@@ -207,6 +201,11 @@ class ThemeCard extends StatelessWidget {
     final touch = density.isTouch, current = theme.current;
     final outlined = current || base;
     const corner = Radius.circular(AppRadius.md);
+    const innerCorner = Radius.circular(
+      AppRadius.md - AppDecoration.borderWidth,
+    );
+    final menuEnd = touch ? AppSpace.s4 : AppSpace.s8;
+    final menuWidth = touch ? density.control : 24.0;
     return SearchMark(
       targetId: 'theme:${theme.id}',
       radius: AppRadius.md,
@@ -240,14 +239,17 @@ class ThemeCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 ClipRRect(
-                  borderRadius: const BorderRadius.vertical(top: corner),
+                  borderRadius: const BorderRadius.vertical(top: innerCorner),
                   child: ThemeThumbnail(controller: controller, theme: theme),
                 ),
                 Container(
                   height: _nameHeight(context),
                   alignment: AlignmentDirectional.centerStart,
-                  padding: EdgeInsets.symmetric(
-                    horizontal: touch ? AppSpace.s12 : AppSpace.s8,
+                  padding: EdgeInsetsDirectional.fromSTEB(
+                    AppSpace.s12,
+                    0,
+                    menuEnd + menuWidth + AppSpace.s4,
+                    0,
                   ),
                   child: Text(
                     theme.name,
@@ -265,8 +267,8 @@ class ThemeCard extends StatelessWidget {
         ),
         if (current || base || working)
           Positioned(
-            right: AppSpace.s8,
-            bottom: _nameHeight(context) + AppSpace.s8 + AppDecoration.borderWidth,
+            left: AppSpace.s8 + AppDecoration.borderWidth,
+            top: AppSpace.s8 + AppDecoration.borderWidth,
             child: IgnorePointer(
               child: Container(
                 width: 20,
@@ -290,27 +292,16 @@ class ThemeCard extends StatelessWidget {
               ),
             ),
           ),
-        Positioned(
-          right: touch ? 1 : 5,
-          top: touch ? 1 : 5,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              // The picture below can have any colour.
-              Container(
-                width: touch ? 28 : 20,
-                height: touch ? 28 : 20,
-                decoration: AppDecoration(
-                  color: palette.opaque.surfaceFill,
-                  radius: AppRadius.full,
-                ),
-              ),
-              AppMenuButton(
-                label: '${theme.name} 主题操作',
-                groups: menu,
-                small: true,
-              ),
-            ],
+        PositionedDirectional(
+          end: menuEnd + AppDecoration.borderWidth,
+          bottom: AppDecoration.borderWidth,
+          height: _nameHeight(context),
+          child: Center(
+            child: AppMenuButton(
+              label: '${theme.name} 主题操作',
+              groups: menu,
+              small: true,
+            ),
           ),
         ),
         if (outlined)
@@ -338,10 +329,26 @@ class ThemeCardSkeleton extends StatelessWidget {
   Widget build(BuildContext context) => ExcludeSemantics(
     child: LoadingPulse(
       child: Container(
-        height: 112,
         decoration: AppDecoration(
           color: AppPalette.of(context).control,
           radius: AppRadius.md,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: AppDecoration.borderWidth,
+              ),
+              child: AspectRatio(aspectRatio: ThemeThumbnail.ratio),
+            ),
+            SizedBox(
+              height:
+                  ThemeCard._nameHeight(context) +
+                  2 * AppDecoration.borderWidth,
+            ),
+          ],
         ),
       ),
     ),

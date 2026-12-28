@@ -772,24 +772,24 @@ private class KeyboardSideSwitchView(context: Context) : View(context) {
         paint.color = theme.key.borderColor.toArgb()
         if (paint.strokeWidth > 0f) canvas.drawRoundRect(rect, radius, radius, paint)
 
-        paint.color = if (isPressed) {
+        val iconColor = if (isPressed) {
             theme.key.pressedForeground.toArgb()
         } else {
             theme.keyForeground.toArgb()
         }
-        paint.strokeWidth = dp(2.2f)
-        paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeJoin = Paint.Join.ROUND
-        val direction = if (destination == KeyboardSide.LEFT) -1f else 1f
-        val centerX = width / 2f
-        val centerY = height / 2f
-        val size = minOf(width, height) * 0.22f
-        val arrow = Path().apply {
-            moveTo(centerX - direction * size * 0.55f, centerY - size)
-            lineTo(centerX + direction * size * 0.55f, centerY)
-            lineTo(centerX - direction * size * 0.55f, centerY + size)
+        val iconTf = KeytaoTablerIcons.typeface(context)
+        val glyph = if (destination == KeyboardSide.LEFT) {
+            if (iconTf != null) KeytaoTablerIcons.CHEVRON_LEFT else KeytaoTablerIcons.FALLBACK_CHEVRON_LEFT
+        } else {
+            if (iconTf != null) KeytaoTablerIcons.CHEVRON_RIGHT else KeytaoTablerIcons.FALLBACK_CHEVRON_RIGHT
         }
-        canvas.drawPath(arrow, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = iconColor
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = iconTf ?: theme.typeface
+        paint.textSize = minOf(width, height) * 0.56f
+        val baseline = height / 2f - (paint.ascent() + paint.descent()) / 2f
+        canvas.drawText(glyph, width / 2f, baseline, paint)
     }
 
     override fun drawableStateChanged() {

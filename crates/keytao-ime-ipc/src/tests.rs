@@ -58,6 +58,15 @@ fn state() -> ImeState {
             .unwrap(),
         }],
         ai_action: Some(keytao_core::ai_shortcuts::AiShortcutAction::Assistant),
+        voice_shortcut: Some(
+            serde_json::from_value(serde_json::json!({
+                "key": b'r' as u32,
+                "modifiers": keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT,
+                "condition": "Always",
+            }))
+            .unwrap(),
+        ),
+        voice_toggle: false,
         modifier_taps: vec![0xffe3],
         schema_id: "xmjd6".into(),
         schema_name: "星猫键道".into(),
@@ -114,6 +123,15 @@ fn responses() -> Vec<Response> {
             "Deploying",
         )),
         Response::Deployed(Ok(())),
+        Response::Voice(VoiceView {
+            epoch: 3,
+            dictation: 2,
+            phase: VoicePhase::Listening,
+            text: "我这边大概七点".into(),
+            level: 0.5,
+            finished_id: Some(1),
+            finished: Some("我这边大概七点到。".into()),
+        }),
         Response::Err(EngineError::Busy),
     ]
 }
@@ -162,8 +180,15 @@ fn every_request_variant_round_trips() {
             enabled: Some(true),
         },
         Request::SetContextAsciiMode { enabled: None },
+        Request::KeyLeftToApplication {
+            keysym: 0xff08,
+            mask: 0x04,
+        },
+        Request::VoiceToggle,
+        Request::VoiceCancel,
+        Request::VoicePoll { ack: 9 },
     ];
-    assert_eq!(requests.len(), 17);
+    assert_eq!(requests.len(), 21);
     for (seq, message) in requests.into_iter().enumerate() {
         assert_round_trip(&Envelope {
             seq: seq as u64,
@@ -175,7 +200,7 @@ fn every_request_variant_round_trips() {
 #[test]
 fn every_response_variant_round_trips() {
     let responses = responses();
-    assert_eq!(responses.len(), 12);
+    assert_eq!(responses.len(), 13);
     for (seq, message) in responses.into_iter().enumerate() {
         assert_round_trip(&Envelope {
             seq: seq as u64,
@@ -192,6 +217,8 @@ fn older_engine_states_default_to_no_chord_composer_or_shortcuts() {
     fields.remove("schema_shortcuts");
     fields.remove("ai_shortcuts");
     fields.remove("ai_action");
+    fields.remove("voice_shortcut");
+    fields.remove("voice_toggle");
     fields.remove("modifier_taps");
     fields.remove("switch_hint");
     let decoded: ImeState = serde_json::from_value(value).unwrap();
@@ -199,6 +226,8 @@ fn older_engine_states_default_to_no_chord_composer_or_shortcuts() {
     assert!(decoded.schema_shortcuts.is_empty());
     assert!(decoded.ai_shortcuts.is_empty());
     assert!(decoded.ai_action.is_none());
+    assert!(decoded.voice_shortcut.is_none());
+    assert!(!decoded.voice_toggle);
     assert!(decoded.modifier_taps.is_empty());
     assert!(decoded.switch_hint.is_none());
 }
@@ -640,4 +669,338 @@ fn framing_handles_short_reads_and_writes() {
         serde_json::to_value(actual).unwrap(),
         serde_json::to_value(expected).unwrap()
     );
+}
+
+#[test]
+fn voice_phase_round_trips_and_unknown_decodes_as_hidden() {
+    for phase in [
+        VoicePhase::Hidden,
+        VoicePhase::Listening,
+        VoicePhase::Converting,
+        VoicePhase::NoPermission,
+        VoicePhase::NoMicrophone,
+        VoicePhase::NoModel,
+        VoicePhase::Failed,
+    ] {
+        let view = VoiceView {
+            epoch: 11,
+            dictation: 4,
+            phase,
+            text: "测试语音".into(),
+            level: 0.75,
+            finished_id: None,
+            finished: None,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("finished_id").is_none());
+        assert!(json.get("finished").is_none());
+        let decoded: VoiceView = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, view);
+    }
+
+    let queued = VoiceView {
+        epoch: 12,
+        dictation: 5,
+        phase: VoicePhase::Listening,
+        text: "第二句".into(),
+        level: 0.3,
+        finished_id: Some(4),
+        finished: Some("第一句".into()),
+    };
+    let queued_json = serde_json::to_value(&queued).unwrap();
+    assert_eq!(queued_json["dictation"], 5);
+    assert_eq!(queued_json["finished_id"], 4);
+    assert_eq!(queued_json["finished"], "第一句");
+    assert_eq!(
+        serde_json::from_value::<VoiceView>(queued_json).unwrap(),
+        queued
+    );
+
+    for unknown in ["future_phase", "connecting", ""] {
+        let decoded: VoiceView = serde_json::from_value(serde_json::json!({
+            "epoch": 5,
+            "dictation": 2,
+            "phase": unknown,
+            "text": "",
+            "level": 0.0,
+        }))
+        .unwrap();
+        assert_eq!(decoded.phase, VoicePhase::Hidden);
+        assert_eq!(decoded.epoch, 5);
+        assert_eq!(decoded.dictation, 2);
+        assert_eq!(decoded.finished_id, None);
+        assert_eq!(decoded.finished, None);
+    }
+
+    assert_eq!(
+        Response::Err(EngineError::Unsupported).into_voice().unwrap(),
+        None
+    );
+    assert_eq!(
+        Response::Err(EngineError::Busy).into_voice().unwrap(),
+        None
+    );
+    assert_eq!(
+        Response::Err(EngineError::Failed("boom".into()))
+            .into_voice()
+            .unwrap_err(),
+        "boom"
+    );
+    assert_eq!(
+        Response::Ok.into_voice().unwrap_err(),
+        "expected a voice response"
+    );
+}
+
+#[test]
+fn alpha2_golden_compatibility_in_both_directions() {
+    // Verbatim mirror of v4.0.0-alpha.2 wire types (`git show v4.0.0-alpha.2:crates/keytao-ime-ipc/src/lib.rs`
+    // and `git show v4.0.0-alpha.2:crates/keytao-core/src/state.rs`).
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    struct Alpha2ImeState {
+        preedit: String,
+        #[serde(default)]
+        commit_preview: String,
+        cursor: usize,
+        sel_start: usize,
+        sel_end: usize,
+        candidates: Vec<Candidate>,
+        #[serde(default)]
+        prediction: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prediction_loading: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud_start: Option<usize>,
+        #[serde(default)]
+        cloud_focused: bool,
+        highlighted_candidate_index: usize,
+        page_size: usize,
+        page: usize,
+        is_last_page: bool,
+        committed: Option<String>,
+        #[serde(default)]
+        delete_before: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_original: Option<String>,
+        select_keys: Option<String>,
+        ascii_mode: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        switch_hint: Option<String>,
+        #[serde(default)]
+        chord_composer: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        schema_shortcuts: Vec<keytao_core::SchemaShortcut>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ai_shortcuts: Vec<keytao_core::SchemaShortcut>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ai_bindings: Vec<keytao_core::ai_shortcuts::ActiveAiBinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai_action: Option<keytao_core::ai_shortcuts::AiShortcutAction>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifier_taps: Vec<u32>,
+        #[serde(default)]
+        schema_id: String,
+        schema_name: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    struct Alpha2KeyProcessResult {
+        state: Alpha2ImeState,
+        accepted: bool,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    enum Alpha2Request {
+        Hello {
+            protocol: u32,
+            client_build: String,
+            role: ClientRole,
+            is_appcontainer: bool,
+        },
+        CreateSession,
+        ProcessKeys {
+            keys: Vec<(u32, u32)>,
+        },
+        ProcessEnter,
+        SelectCandidate {
+            index: usize,
+        },
+        ChangePage {
+            backward: bool,
+        },
+        Reset,
+        GetState,
+        CandidateWordAction {
+            index: usize,
+        },
+        SetInputPolicy {
+            policy: InputContextPolicy,
+        },
+        SetEnglishMode {
+            enabled: bool,
+        },
+        Generation,
+        Deploy,
+        DeployPackages {
+            plan: String,
+        },
+        Shutdown,
+        SetContextAsciiMode {
+            enabled: Option<bool>,
+        },
+        KeyLeftToApplication {
+            keysym: u32,
+            mask: u32,
+        },
+        Unknown,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    enum Alpha2Response {
+        HelloOk {
+            protocol: u32,
+            server_build: String,
+        },
+        HelloErr(String),
+        Handle {
+            schema_id: String,
+        },
+        Ok,
+        Key(Option<Alpha2KeyProcessResult>),
+        State(Option<Alpha2ImeState>),
+        CandidateWordAction(Option<keytao_core::lua_action::LuaActionRequest>),
+        English(Result<Alpha2ImeState, String>),
+        Generation(u64),
+        DeployProgress(DeployProgress),
+        Deployed(Result<(), String>),
+        Err(EngineError),
+        Unknown,
+    }
+
+    // Protocol version must remain unchanged at 6.
+    assert_eq!(PROTOCOL_VERSION, 6);
+
+    // Direction 1: New server -> alpha.2 client.
+    // Every non-Voice answer the new server can send to an alpha.2 client must
+    // decode directly into Alpha2Response (including ImeState with voice fields).
+    let mut voice_state = state();
+    voice_state.voice_toggle = true;
+    let server_answers_for_alpha2 = vec![
+        Response::HelloOk {
+            protocol: PROTOCOL_VERSION,
+            server_build: "4.0.0-alpha.3".into(),
+        },
+        Response::HelloErr("bad".into()),
+        Response::Handle {
+            schema_id: "xmjd6".into(),
+        },
+        Response::Ok,
+        Response::Key(Some(KeyProcessResult {
+            state: voice_state.clone(),
+            accepted: true,
+        })),
+        Response::State(Some(voice_state.clone())),
+        Response::State(Some(ImeState::empty())),
+        Response::CandidateWordAction(None),
+        Response::English(Ok(voice_state)),
+        Response::Generation(42),
+        Response::DeployProgress(DeployProgress::flat(
+            "keytao",
+            "KeyTao",
+            keytao_core::DeployStep::Compile,
+            "Deploying",
+        )),
+        Response::Deployed(Ok(())),
+        Response::Err(EngineError::Unsupported),
+    ];
+    for (seq, answer) in server_answers_for_alpha2.into_iter().enumerate() {
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &Envelope {
+                seq: seq as u64,
+                message: answer,
+            },
+        )
+        .unwrap();
+        let decoded: Envelope<Alpha2Response> = read_frame(&mut Cursor::new(wire)).unwrap();
+        assert_eq!(decoded.seq, seq as u64);
+        assert!(
+            !matches!(decoded.message, Alpha2Response::Unknown),
+            "alpha.2 client must decode server answer seq={seq}"
+        );
+    }
+
+    // Empty/default voice fields are omitted from JSON on the wire.
+    let empty_wire = serde_json::to_value(ImeState::empty()).unwrap();
+    assert!(empty_wire.get("voice_shortcut").is_none());
+    assert!(empty_wire.get("voice_toggle").is_none());
+
+    // Direction 2: New client -> alpha.2 server, and alpha.2 server -> new client.
+    // Golden alpha.2 request frames decode cleanly on the new server.
+    let alpha2_requests_json = [
+        r#"{"seq":1,"message":{"Hello":{"protocol":6,"client_build":"4.0.0-alpha.2","role":"Ime","is_appcontainer":false}}}"#,
+        r#"{"seq":2,"message":"CreateSession"}"#,
+        r#"{"seq":3,"message":{"ProcessKeys":{"keys":[[97,0]]}}}"#,
+        r#"{"seq":4,"message":"GetState"}"#,
+        r#"{"seq":5,"message":{"KeyLeftToApplication":{"keysym":65288,"mask":0}}}"#,
+    ];
+    for golden in alpha2_requests_json {
+        let mut cursor = Cursor::new(raw_frame(golden.as_bytes()));
+        let env = read_request(&mut cursor).unwrap();
+        assert!(!matches!(env.message, Request::Unknown), "{golden}");
+    }
+
+    // New voice requests sent to an alpha.2 server decode as Alpha2Request::Unknown
+    // (preserving stream sync), and the alpha.2 server's `Err(Unsupported)` reply
+    // is handled gracefully by the new client (`into_voice() == Ok(None)`).
+    let mut new_to_old = Vec::new();
+    for (seq, req) in [
+        (10, Request::VoiceToggle),
+        (11, Request::VoiceCancel),
+        (12, Request::VoicePoll { ack: 7 }),
+        (13, Request::Generation),
+    ] {
+        write_frame(&mut new_to_old, &RequestEnvelope { seq, message: req }).unwrap();
+    }
+    let mut reader = Cursor::new(new_to_old);
+    for expected_seq in 10..=12 {
+        let raw: Envelope<Value> = read_frame(&mut reader).unwrap();
+        assert_eq!(raw.seq, expected_seq);
+        let parsed = serde_json::from_value::<Alpha2Request>(raw.message.clone())
+            .unwrap_or(Alpha2Request::Unknown);
+        assert!(matches!(parsed, Alpha2Request::Unknown));
+
+        // Alpha.2 server replies with Unsupported; new client reads it cleanly.
+        let mut reply_wire = Vec::new();
+        write_frame(
+            &mut reply_wire,
+            &Envelope {
+                seq: expected_seq,
+                message: Alpha2Response::Err(EngineError::Unsupported),
+            },
+        )
+        .unwrap();
+        let reply = read_response(&mut Cursor::new(reply_wire), expected_seq).unwrap();
+        assert!(matches!(reply, Response::Err(EngineError::Unsupported)));
+        assert_eq!(reply.into_voice().unwrap(), None);
+    }
+    // Stream stays synchronized for the following known request.
+    let raw_next: Envelope<Value> = read_frame(&mut reader).unwrap();
+    assert_eq!(raw_next.seq, 13);
+    assert!(matches!(
+        serde_json::from_value::<Alpha2Request>(raw_next.message).unwrap(),
+        Alpha2Request::Generation
+    ));
+
+    // Golden alpha.2 State response (no voice fields) decodes cleanly on the new client.
+    let alpha2_state_json = r#"{"seq":99,"message":{"State":{"preedit":"","commit_preview":"","cursor":0,"sel_start":0,"sel_end":0,"candidates":[],"prediction":false,"cloud_focused":false,"highlighted_candidate_index":0,"page_size":5,"page":0,"is_last_page":true,"committed":null,"delete_before":0,"select_keys":null,"ascii_mode":false,"chord_composer":false,"schema_id":"xmjd6","schema_name":"星猫键道"}}}"#;
+    let decoded_state = read_response(&mut Cursor::new(raw_frame(alpha2_state_json.as_bytes())), 99)
+        .unwrap()
+        .into_state()
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded_state.schema_id, "xmjd6");
+    assert_eq!(decoded_state.voice_shortcut, None);
+    assert!(!decoded_state.voice_toggle);
 }

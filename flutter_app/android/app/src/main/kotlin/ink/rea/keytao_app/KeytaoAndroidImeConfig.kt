@@ -135,6 +135,8 @@ data class KeySpec(
     val asciiValue: String? = null,
     val rimeValue: String? = null,
     val weight: Float = 1f,
+    val gapLeft: Float = 0f,
+    val gapRight: Float = 0f,
     val style: String? = null,
     val group: String? = null,
     val hint: String? = null,
@@ -158,7 +160,10 @@ data class KeySpec(
     val stackItemHeightDp: Float? = null,
     // The authored JSON row index, for keyRows; synthetic rows keep null.
     val row: Int? = null,
-)
+) {
+    val slotWeight: Float
+        get() = gapLeft + weight + gapRight
+}
 
 enum class HintAlign { LEFT, CENTER, RIGHT }
 
@@ -264,9 +269,36 @@ data class KeytaoAndroidImeConfig(
         return actionIds.filter { clipboardHistoryEnabled || it != "clipboard" }
     }
 
-    fun emojiSearchHeightDp(): Float {
-        val rowCount = rows.size + 1 + if (numberRowEnabled && numberRowMode != "hidden" && rows.isNotEmpty()) 1 else 0
-        return maxOf(effectiveKeyboardHeightDp, rowCount * 36f + (rowCount + 1) * verticalGapDp)
+    fun emojiSearchHeightDp(maxContentHeightDp: Float = 420f): Float {
+        val desired = effectiveKeyboardHeightDp + KeytaoPageLayout.SEARCH_STRIP_HEIGHT_DP + verticalGapDp
+        return minOf(desired, maxOf(effectiveKeyboardHeightDp, maxContentHeightDp))
+    }
+
+    fun hasEmojiPage(): Boolean {
+        return customRows.any { (id, layerRows) ->
+            KeytaoPageLayout.isEmojiLayer(id) && layerRows.isNotEmpty()
+        }
+    }
+
+    fun hasSymbolPage(): Boolean {
+        return symbolRows.isNotEmpty() || customRows.any { (id, layerRows) ->
+            KeytaoPageLayout.isSymbolFamilyLayer(id) && !KeytaoPageLayout.isEmojiLayer(id) && layerRows.isNotEmpty()
+        }
+    }
+
+    fun symbolLayersEqual(other: KeytaoAndroidImeConfig): Boolean {
+        if (keyboardId != other.keyboardId || symbolRows != other.symbolRows) return false
+        val currentSymbolCustom = customRows.filterKeys { KeytaoPageLayout.isSymbolFamilyLayer(it) }
+        val otherSymbolCustom = other.customRows.filterKeys { KeytaoPageLayout.isSymbolFamilyLayer(it) }
+        return currentSymbolCustom == otherSymbolCustom
+    }
+
+    fun firstEmojiLayer(): String {
+        if (hasLayer(KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER)) {
+            return KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER
+        }
+        return customRows.keys.firstOrNull { KeytaoPageLayout.isEmojiLayer(it) }
+            ?: KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER
     }
 
     fun rowsForLayer(layer: String, english: Boolean = false): List<List<KeySpec>> {
@@ -285,7 +317,7 @@ data class KeytaoAndroidImeConfig(
     fun normalizedLayer(layer: String?): String {
         val value = when (layer) {
             "symbols:last" -> "symbols"
-            "emoji:last" -> "symbols_emoji_face"
+            "emoji:last", KeytaoPageLayout.LEGACY_EMOJI_RECENT_LAYER -> firstEmojiLayer()
             else -> layer?.takeIf { it.isNotBlank() } ?: "letters"
         }
         return if (hasLayer(value)) value else "letters"
@@ -328,7 +360,7 @@ data class KeytaoAndroidImeConfig(
         val keyboardHeight = maxOf((totalHeight - candidateBarHeightDp).toFloat(), minimumKeyboardHeight)
         return copy(
             keyboardHeightDp = (keyboardHeight / numberRowHeightFactor).roundToInt().coerceAtLeast(160),
-            verticalGapDp = minOf(verticalGapDp, (keyboardHeight - minimumKeyboardHeight) / (rowCount + 1)),
+            verticalGapDp = minOf(verticalGapDp, (keyboardHeight - minimumKeyboardHeight) / rowCount),
         )
     }
 
@@ -351,7 +383,7 @@ data class KeytaoAndroidImeConfig(
         return copy(
             keyboardHeightDp = (keyboardHeightDp * scale).roundToInt(),
             candidateBarHeightDp = toolbar,
-            verticalGapDp = minOf(verticalGapDp * scale, (targetKeyboardHeight - minimumKeyboardHeight) / (rowCount + 1)),
+            verticalGapDp = minOf(verticalGapDp * scale, (targetKeyboardHeight - minimumKeyboardHeight) / rowCount),
             maxKeyHeightDp = maxOf(36f / keyboardHeightScaleFactor, maxKeyHeightDp * scale),
         )
     }
@@ -1385,6 +1417,18 @@ data class KeytaoAndroidImeConfig(
             }
         }
 
+        internal fun parseKeyboardJsonForTest(jsonText: String): List<KeySpec> {
+            val rows = parseRows(JSONObject(jsonText).optJSONArray("rows"))
+            return rows.firstOrNull().orEmpty()
+        }
+
+        private fun parseKeyGap(json: JSONObject, name: String): Float {
+            val number = json.opt(name) as? Number ?: return 0f
+            val value = number.toDouble()
+            if (!value.isFinite()) return 0f
+            return value.toFloat().coerceIn(0f, 3f)
+        }
+
         private fun parseKey(json: JSONObject, row: Int): KeySpec {
             val label = json.optString("label", "")
             val value = json.optString("value", label)
@@ -1395,6 +1439,8 @@ data class KeytaoAndroidImeConfig(
                 asciiValue = json.optString("asciiValue").takeIf { it.isNotBlank() },
                 rimeValue = json.optString("rimeValue").takeIf { it.isNotBlank() },
                 weight = json.optDouble("weight", 1.0).toFloat().coerceIn(0.25f, 8f),
+                gapLeft = parseKeyGap(json, "gapLeft"),
+                gapRight = parseKeyGap(json, "gapRight"),
                 style = json.optString("style").takeIf { it.isNotBlank() },
                 group = json.optString("group").takeIf { it.isNotBlank() },
                 hint = json.optString("hint").takeIf { it.isNotBlank() },

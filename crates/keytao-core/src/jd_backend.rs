@@ -666,6 +666,8 @@ impl Session {
             ai_shortcuts: Vec::new(),
             ai_bindings: Vec::new(),
             ai_action: None,
+            voice_shortcut: None,
+            voice_toggle: false,
             modifier_taps: Vec::new(),
             switch_hint: None,
             schema_id: self.schema.id.clone(),

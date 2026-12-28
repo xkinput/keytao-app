@@ -187,13 +187,15 @@ class KeyPanel extends StatelessWidget {
     );
   }
 
+  static double _safeGap(Object? raw) =>
+      raw is num && raw.isFinite && raw > 0 && raw <= 3.0
+      ? raw.toDouble()
+      : 0.0;
+
   List<Widget> _looks(Map<String, dynamic> key) {
     final weight = ((key['weight'] as num?)?.toDouble() ?? 1).clamp(.5, 6.0);
-    final gapLeft = ((key['gapLeft'] as num?)?.toDouble() ?? 0).clamp(0.0, 3.0);
-    final gapRight = ((key['gapRight'] as num?)?.toDouble() ?? 0).clamp(
-      0.0,
-      3.0,
-    );
+    final gapLeft = _safeGap(key['gapLeft']);
+    final gapRight = _safeGap(key['gapRight']);
     final rows = ((key['rowSpan'] as num?)?.toInt() ?? 1).clamp(1, 8);
     final hasIcon = [key['action'], key['asciiAction']].whereType<Map>().any(
       (action) => const {'shift', 'backspace'}.contains(action['type']),

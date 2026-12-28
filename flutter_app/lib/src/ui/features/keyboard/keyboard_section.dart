@@ -374,7 +374,7 @@ class _PictureCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   AspectRatio(
-                    aspectRatio: 160 / 104,
+                    aspectRatio: KeyboardThumb.ratio,
                     child: ClipRRect(
                       borderRadius: const BorderRadius.vertical(top: corner),
                       child: Stack(

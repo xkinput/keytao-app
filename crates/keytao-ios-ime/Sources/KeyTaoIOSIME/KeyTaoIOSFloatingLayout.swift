@@ -1,7 +1,94 @@
 import Foundation
 
+struct KeyTaoIOSBarGeometry: Equatable {
+    let inset: CGFloat
+    let itemTop: CGFloat
+    let itemHeight: CGFloat
+}
+
+struct KeyTaoIOSRowLayout: Equatable {
+    let startOffset: CGFloat
+    let rowHeight: CGFloat
+    let verticalGap: CGFloat
+    let barInset: CGFloat
+}
+
+struct KeyTaoIOSKeySlot: Equatable {
+    let weight: CGFloat
+    let gapLeft: CGFloat
+    let gapRight: CGFloat
+
+    init(weight: CGFloat? = nil, gapLeft: CGFloat? = nil, gapRight: CGFloat? = nil) {
+        self.weight = max(weight ?? 1, 0.25)
+        self.gapLeft = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(gapLeft) ?? 0
+        self.gapRight = KeyTaoIOSKeyboardSizing.sanitizedKeyGap(gapRight) ?? 0
+    }
+
+    var placeWeight: CGFloat { gapLeft + weight + gapRight }
+}
+
 enum KeyTaoIOSKeyboardSizing {
     static let minimumLandscapeKeyHeight: CGFloat = 32
+    static let minimumPortraitKeyHeight: CGFloat = 36
+
+    static func sanitizedKeyGap(_ value: CGFloat?) -> CGFloat? {
+        guard let value, value.isFinite else { return nil }
+        let clamped = min(max(value, 0), 3)
+        return clamped > 0 ? clamped : nil
+    }
+
+    static func barGeometry(
+        barHeight: CGFloat,
+        verticalGap: CGFloat,
+        keyInsetY: CGFloat = 0
+    ) -> KeyTaoIOSBarGeometry {
+        let height = max(0, barHeight)
+        let iy = max(0, keyInsetY)
+        let maxInset = max(0, (height - 30) / 2)
+        let inset = min(maxInset, max(4, max(0, verticalGap) + iy))
+        return KeyTaoIOSBarGeometry(
+            inset: inset,
+            itemTop: inset,
+            itemHeight: max(0, height - 2 * inset)
+        )
+    }
+
+    static func rowLayout(
+        availableHeight: CGFloat,
+        rowCount: Int,
+        verticalGap: CGFloat,
+        barHeight: CGFloat,
+        minimumRowHeight: CGFloat = minimumPortraitKeyHeight,
+        includeStartOffset: Bool = true,
+        keyInsetY: CGFloat = 0
+    ) -> KeyTaoIOSRowLayout {
+        let rows = CGFloat(max(1, rowCount))
+        let height = max(0, availableHeight)
+        let configuredGap = max(0, verticalGap)
+        let iy = max(0, keyInsetY)
+        let initialBar = barGeometry(barHeight: barHeight, verticalGap: configuredGap, keyInsetY: iy)
+        let initialStart = includeStartOffset ? max(0, configuredGap + iy - initialBar.inset) : 0
+        let initialRowHeight = (height - initialStart - rows * configuredGap) / rows
+        if initialRowHeight >= minimumRowHeight {
+            return KeyTaoIOSRowLayout(
+                startOffset: initialStart,
+                rowHeight: initialRowHeight,
+                verticalGap: configuredGap,
+                barInset: initialBar.inset
+            )
+        }
+        let floorGap = min(configuredGap, 2)
+        let fittedGap = min(configuredGap, max(floorGap, (height - rows * minimumRowHeight) / rows))
+        let fittedBar = barGeometry(barHeight: barHeight, verticalGap: fittedGap, keyInsetY: iy)
+        let fittedStart = includeStartOffset ? max(0, fittedGap + iy - fittedBar.inset) : 0
+        let fittedRowHeight = max(0, (height - fittedStart - rows * fittedGap) / rows)
+        return KeyTaoIOSRowLayout(
+            startOffset: fittedStart,
+            rowHeight: fittedRowHeight,
+            verticalGap: fittedGap,
+            barInset: fittedBar.inset
+        )
+    }
 
     static func defaultHeights(
         screenHeight: CGFloat,
@@ -17,7 +104,7 @@ enum KeyTaoIOSKeyboardSizing {
         let preferredKeyHeight: CGFloat = rowCount <= 4 ? 44 : 36
         let keyboard = max(totalHeight - candidateBarHeight, preferredKeyHeight * rows + bottomInset)
         // Shrink gaps first so compact phones keep a comfortable key height.
-        let gap = min(verticalGap, (keyboard - preferredKeyHeight * rows - bottomInset) / (rows + 1))
+        let gap = min(verticalGap, (keyboard - preferredKeyHeight * rows - bottomInset) / rows)
         return (keyboard, max(0, gap))
     }
 
@@ -39,7 +126,7 @@ enum KeyTaoIOSKeyboardSizing {
         let minimumKeyboardHeight = minimumLandscapeKeyHeight * rows
         let gap = min(
             verticalGap * targetKeyboardHeight / keyboardHeight,
-            max(0, (targetKeyboardHeight - minimumKeyboardHeight) / (rows + 1))
+            max(0, (targetKeyboardHeight - minimumKeyboardHeight) / rows)
         )
         // Reduce gaps before compromising tappable keys on short screens.
         return (max(targetKeyboardHeight, minimumKeyboardHeight), candidateHeight, gap)

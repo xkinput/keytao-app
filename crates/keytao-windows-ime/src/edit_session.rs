@@ -102,6 +102,16 @@ pub(crate) fn with_async_dontcare_write_session(
     )
 }
 
+/// Queued read-only session for one-shot probes (e.g. caret lookup on voice
+/// start) that must not block the host or fail when the document is locked.
+pub(crate) fn with_async_read_session(
+    context: &ITfContext,
+    client_id: u32,
+    f: impl FnOnce(u32, &ITfContext) -> Result<()> + 'static,
+) -> Result<()> {
+    request_session(context, client_id, TF_ES_ASYNC.0 | TF_ES_READ.0, f)
+}
+
 /// Read-only counterpart. Hosts may refuse a synchronous session while the
 /// document is locked, so callers must treat an error as "unknown", never as a
 /// negative answer.

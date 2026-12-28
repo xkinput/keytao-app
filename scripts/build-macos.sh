@@ -209,12 +209,19 @@ else
 fi
 echo "    Using signing identity: $SIGN_ID"
 sign_bundle() {
-    local bundle="$1" entitlements="$2" code
-    # Sign from the inside out: dylibs, nested frameworks, app.
+    local bundle="$1" entitlements="$2" code main_exec
+    main_exec="$(plutil -extract CFBundleExecutable raw -o - "$bundle/Contents/Info.plist" 2>/dev/null || true)"
+    # Sign from the inside out: dylibs, nested frameworks, auxiliary executables (without IME entitlements), app.
     while IFS= read -r -d '' code; do
         codesign --force --sign "$SIGN_ID" --options runtime \
             --entitlements "$entitlements" "$code"
     done < <(find "$bundle/Contents/Frameworks" -depth \( -type f -name '*.dylib' -o -type d -name '*.framework' \) -print0)
+    while IFS= read -r -d '' code; do
+        if [ "$(basename "$code")" = "$main_exec" ]; then
+            continue
+        fi
+        codesign --force --sign "$SIGN_ID" --options runtime "$code"
+    done < <(find "$bundle/Contents/MacOS" -maxdepth 1 -type f -print0)
     codesign --force --sign "$SIGN_ID" --options runtime \
         --entitlements "$entitlements" "$bundle"
     codesign --verify --deep --strict --verbose=2 "$bundle"
@@ -263,6 +270,7 @@ PLISTEOF
 
 cat > "$PKG_SCRIPTS/postinstall" << 'SCRIPTEOF'
 #!/bin/bash
+killall keytao-voice 2>/dev/null || true
 killall KeyTaoIME 2>/dev/null || true
 killall imklaunchagent 2>/dev/null || true
 killall TextInputMenuAgent 2>/dev/null || true

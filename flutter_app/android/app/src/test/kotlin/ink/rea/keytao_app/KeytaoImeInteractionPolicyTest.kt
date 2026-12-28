@@ -530,20 +530,28 @@ class KeytaoImeInteractionPolicyTest {
     }
 
     @Test
-    fun `symbol search ranks exact symbol then exact keyword then prefix then substring`() {
-        val entries = listOf(
+    fun `unified symbol search ranks exact then prefix then contains with tab labels and recents`() {
+        val keywordMap = mapOf(
             "→" to listOf("右箭头", "箭头", "arrow", "right"),
             "↔" to listOf("双向箭头", "左右箭头", "箭头", "arrow"),
             "¥" to listOf("人民币", "货币", "rmb"),
-            "→" to listOf("重复条目"),
             "【" to listOf("中括号", "括号", "bracket"),
         )
-        assertEquals(listOf("→", "↔", "¥", "【"), rankSymbolSearch(entries, "", limit = 10))
-        assertEquals(listOf("→", "↔"), rankSymbolSearch(entries, "箭头", limit = 10))
-        assertEquals(listOf("→", "↔"), rankSymbolSearch(entries, "ARROW", limit = 10))
-        assertEquals(listOf("→"), rankSymbolSearch(entries, "→", limit = 10))
-        assertEquals(listOf("¥"), rankSymbolSearch(entries, "人民", limit = 10))
-        assertEquals(listOf("【"), rankSymbolSearch(entries, "括号", limit = 10))
-        assertEquals(emptyList<String>(), rankSymbolSearch(entries, "完全不匹配", limit = 10))
+        val entries = KeytaoUnifiedSearch.buildSymbolSearchEntries(
+            tabs = listOf(
+                "符号" to listOf("→", "↔"),
+                "中文" to listOf("¥", "→", "【"),
+            ),
+            keywordMap = keywordMap,
+        )
+        assertEquals(listOf("¥", "→"), KeytaoUnifiedSearch.rank(entries, "", listOf("¥", "→"), limit = 10))
+        assertEquals(listOf("→", "↔"), KeytaoUnifiedSearch.rank(entries, "箭头", emptyList(), limit = 10))
+        assertEquals(listOf("↔", "→"), KeytaoUnifiedSearch.rank(entries, "ARROW", listOf("↔"), limit = 10))
+        assertEquals(listOf("→"), KeytaoUnifiedSearch.rank(entries, "→", emptyList(), limit = 10))
+        assertEquals(listOf("¥"), KeytaoUnifiedSearch.rank(entries, "人民", emptyList(), limit = 10))
+        assertEquals(listOf("【"), KeytaoUnifiedSearch.rank(entries, "括号", emptyList(), limit = 10))
+        assertEquals(listOf("→", "↔"), KeytaoUnifiedSearch.rank(entries, "符号", emptyList(), limit = 10))
+        assertEquals(listOf("→"), KeytaoUnifiedSearch.rank(entries, "中文 arrow", emptyList(), limit = 10))
+        assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "完全不匹配", emptyList(), limit = 10))
     }
 }

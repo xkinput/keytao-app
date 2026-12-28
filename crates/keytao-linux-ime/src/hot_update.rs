@@ -194,6 +194,7 @@ mod runtime {
         }
 
         tracing::info!("executable replaced; restarting {}", executable.display());
+        crate::voice::shutdown_global();
         if kwin_socket {
             // KWin must supply a fresh socket; exec cannot reuse this connection.
             crate::wait_for_backend_threads(true);
