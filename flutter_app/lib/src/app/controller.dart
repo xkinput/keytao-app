@@ -6518,6 +6518,7 @@ class AppController extends ChangeNotifier {
     final dismissedProfile = pendingCloudProfile;
     final dismissedUpdateAt = _pendingCloudProfileUpdateAt;
     final account = accountUser?.id;
+    final firstDecision = _lastCloudProfile == null;
     pendingCloudProfile = null;
     _pendingCloudOffer = null;
     _pendingCloudProfileUpdateAt = null;
@@ -6531,6 +6532,7 @@ class AppController extends ChangeNotifier {
         _persistSyncMeta(
           ackSyncAt: ack,
           ackProfile: dismissedProfile,
+          ackRevision: firstDecision ? _schemeProfileRevision : null,
           ackAccount: account,
         ).then((_) {
           if (!_disposed &&
@@ -6915,6 +6917,20 @@ class AppController extends ChangeNotifier {
           throw StateError('读取同步状态失败');
         }
         final baseRevision = _schemeProfileRevision;
+        final pkgPayload = <String, dynamic>{
+          ...profile,
+          '_offer': offer,
+          '_base_revision': baseRevision,
+          '_packages_only': true,
+        };
+        final pkgResult = jsonDecode(
+          await core.applySchemeProfile(profileJson: jsonEncode(pkgPayload)),
+        ) as Map;
+        if (pkgResult['account_changed'] == true || stale()) {
+          throw StateError('账号登录状态已变更');
+        }
+        final nextRevision =
+            (pkgResult['revision'] as num?)?.toInt() ?? baseRevision;
         await _applyCloudSettings(
           Map<String, dynamic>.from(offer['settings'] as Map? ?? const {}),
         );
@@ -6922,7 +6938,7 @@ class AppController extends ChangeNotifier {
         final payload = <String, dynamic>{
           ...profile,
           '_offer': offer,
-          '_base_revision': baseRevision,
+          '_base_revision': nextRevision,
           if (cloudUpdateAt != null && cloudUpdateAt.isNotEmpty)
             '_cloud_update_at': cloudUpdateAt,
         };
@@ -6992,6 +7008,13 @@ class AppController extends ChangeNotifier {
       _cloudApplyGate = null;
       if (gate != null && !gate.isCompleted) gate.complete();
       await _schemeSettingsWrite;
+      if (!stale() && pendingCloudProfile != null) {
+        await _refreshSchemeSyncState(
+          expectedAccount: account,
+          preserveSelection: true,
+          quiet: true,
+        );
+      }
       _changed();
       if (!stale() && pendingCloudProfile == null && _schemeProfileDirty) {
         _scheduleSchemeProfileUpload();

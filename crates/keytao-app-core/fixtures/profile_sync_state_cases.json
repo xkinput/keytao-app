@@ -579,5 +579,83 @@
         "last_local_profile": null
       }
     ]
+  },
+  {
+    "name": "first_accept_while_dirty_clears_dirty_and_sets_base",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "before_accept" },
+      {
+        "op": "apply",
+        "base_from": "before_accept",
+        "settings": { "selected_scheme": "txjx" },
+        "sync_at": "2026-12-29T11:00:00Z"
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T11:00:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        }
+      }
+    ]
+  },
+  {
+    "name": "partial_accept_after_drop_base_keeps_base_none",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "keytao", "desktop_english_mode": "ascii" } },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T11:00:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao", "desktop_english_mode": "ascii" }
+        }
+      },
+      { "op": "meta", "drop_base": true, "ack_account": 7 },
+      { "op": "snapshot", "save_as": "dropped" },
+      {
+        "op": "apply",
+        "base_from": "dropped",
+        "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" },
+        "offer": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "sync_at": "2026-12-29T11:10:00Z"
+      },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T11:10:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" }
+        },
+        "last_local_profile": null,
+        "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" },
+        "revision_gt": "dropped"
+      }
+    ]
   }
 ]

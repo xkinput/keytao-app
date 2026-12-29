@@ -437,6 +437,8 @@ class SyncCore implements RustLibApi {
     if (method.contains('ApplySchemeProfile')) {
       final raw = jsonDecode(invocation.namedArguments[#profileJson] as String)
           as Map<String, dynamic>;
+      final isPackagesOnly = raw['_packages_only'] == true;
+      calls.add(isPackagesOnly ? 'ApplySchemeProfile:packages' : 'ApplySchemeProfile:commit');
       onBeforeApplyProfile?.call(raw);
       final shouldFail = failNextApply;
       final forceAccountChanged = forceNextApplyAccountChanged;
@@ -454,11 +456,12 @@ class SyncCore implements RustLibApi {
         }
         if (forceAccountChanged) {
           return jsonEncode({
-            'active_scheme': begun!.offer['active_scheme'],
-            'settings': begun.offer['settings'],
+            'active_scheme': isPackagesOnly ? null : begun!.offer['active_scheme'],
+            'settings': begun!.offer['settings'],
             'skipped': const <String>[],
             'dirty': sync.profileDirty,
             'was_dirty': begun.wasDirty,
+            if (isPackagesOnly) 'revision': begun.expectedRevision,
             'concurrent_change': false,
             'account_changed': true,
           });
@@ -471,6 +474,7 @@ class SyncCore implements RustLibApi {
             offer: begun.offer,
             cloudUpdateAt: begun.cloudUpdateAt,
             wasDirty: begun.wasDirty,
+            packagesOnly: begun.packagesOnly,
             packagesOverride: _profilePackages,
             activeSchemeOverride: _profileActiveScheme,
             useOverride: exportFromSavedSettings,
@@ -3466,6 +3470,138 @@ void main() {
       expect(controller.accountUser?.id, 2);
       expect(controller.pendingCloudProfile, isNull);
       expect(controller.error, isNull);
+    },
+  );
+
+  testWidgets(
+    'A3-1: applyCloudProfile runs in order a -> b -> c and writes nothing natively when step a fails',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      // 1. Step a fails -> ZERO native settings written, dialog remains, retry succeeds without extra upload.
+      api.calls.clear();
+      api.failNextApply = true;
+      api.nextApplyError = 'package download 500';
+      expect(await controller.applyCloudProfile(), isFalse);
+      expect(controller.pendingCloudProfile, isNotNull);
+      expect(
+        api.calls.where((c) => c.contains('ApplySchemeProfile:packages')),
+        hasLength(1),
+      );
+      expect(
+        api.calls.where((c) => c.contains('ApplySchemeProfile:commit')),
+        isEmpty,
+      );
+      expect(
+        api.calls.where(
+          (c) =>
+              c.contains('ApplySyncedTheme') ||
+              c.contains('SetImeUiSettings') ||
+              c.contains('SetDesktopEnglishMode'),
+        ),
+        isEmpty,
+        reason: 'nothing may be written natively when step a fails',
+      );
+      expect(api.activeTheme, isNot('keytao.peach'));
+      expect(api.ui.colorScheme, isNot(UiColorSchemeDto.dark));
+      expect(api.sync.profileDirty, isFalse);
+
+      // 2. Retry succeeds in exact order: a (packages) -> b (native settings) -> c (commit).
+      api.calls.clear();
+      final uploadsBefore = cloud.uploads;
+      expect(await controller.applyCloudProfile(), isTrue);
+      final idxA = api.calls.indexOf('ApplySchemeProfile:packages');
+      final idxTheme = api.calls.indexWhere((c) => c.contains('ApplySyncedTheme'));
+      final idxUi = api.calls.indexWhere((c) => c.contains('SetImeUiSettings'));
+      final idxC = api.calls.indexOf('ApplySchemeProfile:commit');
+      expect(idxA, greaterThanOrEqualTo(0));
+      expect(idxTheme, greaterThan(idxA));
+      expect(idxUi, greaterThan(idxA));
+      expect(idxC, greaterThan(idxTheme));
+      expect(idxC, greaterThan(idxUi));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, uploadsBefore, reason: 'retry must not upload');
+    },
+  );
+
+  testWidgets(
+    'A3-2: first refusal with prior dirty changes clears dirty and leaves cloud unchanged',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      // Local changes made BEFORE first sync (seen is null, dirty is true).
+      api.sync.setPreferences(
+        settingsPayload: {
+          'selected_scheme': 'xmjd',
+          '_sync_dirty': true,
+        },
+      );
+      expect(api.sync.profileDirty, isTrue);
+      expect(api.sync.lastCloudProfile, isNull);
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(api.sync.profileDirty, isFalse);
+      expect(api.sync.lastLocalProfile, isNotNull);
+      expect(cloud.uploads, uploadsBefore, reason: 'first refusal must not overwrite cloud');
+      expect(
+        (cloud.profile!['settings'] as Map)['ime_ui']['theme_id'],
+        'keytao.peach',
+      );
     },
   );
 }
