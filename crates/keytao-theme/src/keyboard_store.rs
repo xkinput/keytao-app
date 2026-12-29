@@ -279,7 +279,7 @@ fn validate_keyboard_id(id: &str) -> Result<String, String> {
 pub fn canonical_keyboard_json(value: &Value) -> Result<String, String> {
     fn write(value: &Value, out: &mut String, depth: usize) -> Result<(), String> {
         if depth > MAX_KEYBOARD_JSON_DEPTH {
-            return Err("键盘配置嵌套层数超过限制".into());
+            return Err("该键盘配置结构较新，需要更新版 KeyTao 才能读取".into());
         }
         match value {
             Value::Null => out.push_str("null"),
@@ -357,6 +357,473 @@ fn strip_source_non_merged_fields(raw_value: &Value) -> Value {
     value
 }
 
+fn field_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+fn expect_opt_string(obj: &Map<String, Value>, prefix: &str, name: &str) -> Result<(), String> {
+    if let Some(val) = obj.get(name).filter(|v| !v.is_null()) {
+        if !val.is_string() {
+            return Err(format!(
+                "字段 {} 类型错误：应为字符串",
+                field_path(prefix, name)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn expect_req_string(obj: &Map<String, Value>, prefix: &str, name: &str) -> Result<(), String> {
+    match obj.get(name) {
+        Some(val) if val.is_string() => Ok(()),
+        _ => Err(format!(
+            "字段 {} 缺失或类型错误：应为字符串",
+            field_path(prefix, name)
+        )),
+    }
+}
+
+fn expect_opt_bool(obj: &Map<String, Value>, prefix: &str, name: &str) -> Result<(), String> {
+    if let Some(val) = obj.get(name).filter(|v| !v.is_null()) {
+        if !val.is_boolean() {
+            return Err(format!(
+                "字段 {} 类型错误：应为布尔值",
+                field_path(prefix, name)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn expect_opt_number(obj: &Map<String, Value>, prefix: &str, name: &str) -> Result<(), String> {
+    if let Some(val) = obj.get(name).filter(|v| !v.is_null()) {
+        if !val.as_f64().is_some_and(f64::is_finite) {
+            return Err(format!(
+                "字段 {} 类型错误：应为数字",
+                field_path(prefix, name)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn expect_string_array_value(val: &Value, path: &str) -> Result<(), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为字符串数组"))?;
+    for (i, item) in arr.iter().enumerate() {
+        if !item.is_string() {
+            return Err(format!("字段 {path}[{i}] 类型错误：应为字符串"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_command_json(val: &Value, path: &str) -> Result<(), String> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    expect_req_string(obj, path, "type")?;
+    expect_opt_string(obj, path, "value")?;
+    expect_opt_string(obj, path, "fallbackValue")?;
+    Ok(())
+}
+
+fn validate_alternate_json(val: &Value, path: &str) -> Result<(), String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    expect_req_string(obj, path, "label")?;
+    expect_opt_string(obj, path, "value")?;
+    expect_opt_string(obj, path, "rimeValue")?;
+    if let Some(action) = obj.get("action") {
+        validate_command_json(action, &field_path(path, "action"))?;
+    }
+    Ok(())
+}
+
+fn validate_stack_item_json(val: &Value, path: &str) -> Result<(), String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    expect_req_string(obj, path, "label")?;
+    for field in ["value", "asciiLabel", "asciiValue", "rimeValue"] {
+        expect_opt_string(obj, path, field)?;
+    }
+    for cmd in ["action", "asciiAction"] {
+        if let Some(v) = obj.get(cmd) {
+            validate_command_json(v, &field_path(path, cmd))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_key_json(val: &Value, path: &str) -> Result<(), String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    expect_req_string(obj, path, "label")?;
+    for field in [
+        "accessibilityLabel",
+        "icon",
+        "value",
+        "asciiLabel",
+        "asciiValue",
+        "rimeValue",
+        "hint",
+        "bottomHint",
+        "style",
+        "group",
+    ] {
+        expect_opt_string(obj, path, field)?;
+    }
+    for field in ["weight", "stackItemHeight"] {
+        expect_opt_number(obj, path, field)?;
+    }
+    if let Some(span) = obj.get("rowSpan").filter(|v| !v.is_null()) {
+        if !span.as_u64().is_some_and(|n| n <= u8::MAX as u64) {
+            return Err(format!(
+                "字段 {} 类型错误：应为 0–255 的整数",
+                field_path(path, "rowSpan")
+            ));
+        }
+    }
+    if let Some(slots) = obj.get("slots").filter(|v| !v.is_null()) {
+        let slots_path = field_path(path, "slots");
+        let slots_obj = slots
+            .as_object()
+            .ok_or_else(|| format!("字段 {slots_path} 类型错误：应为对象"))?;
+        for field in [
+            "topLeft",
+            "topCenter",
+            "topRight",
+            "centerLeft",
+            "centerRight",
+            "labelSub",
+            "bottomLeft",
+            "bottomCenter",
+            "bottomRight",
+        ] {
+            expect_opt_string(slots_obj, &slots_path, field)?;
+        }
+        if let Some(lines) = slots_obj.get("bottomLines") {
+            expect_string_array_value(lines, &field_path(&slots_path, "bottomLines"))?;
+        }
+    }
+    if let Some(mnemonic) = obj.get("mnemonic").filter(|v| !v.is_null()) {
+        let m_path = field_path(path, "mnemonic");
+        let m_obj = mnemonic
+            .as_object()
+            .ok_or_else(|| format!("字段 {m_path} 类型错误：应为对象"))?;
+        for field in ["top", "topBadge", "tone", "group"] {
+            expect_opt_string(m_obj, &m_path, field)?;
+        }
+        if let Some(lines) = m_obj.get("bottomLines") {
+            expect_string_array_value(lines, &field_path(&m_path, "bottomLines"))?;
+        }
+        expect_opt_bool(m_obj, &m_path, "hideRegularSlots")?;
+    }
+    for cmd in [
+        "action",
+        "asciiAction",
+        "swipeUp",
+        "swipeDown",
+        "swipeLeft",
+        "swipeRight",
+        "longPress",
+        "asciiLongPress",
+    ] {
+        if let Some(v) = obj.get(cmd) {
+            validate_command_json(v, &field_path(path, cmd))?;
+        }
+    }
+    for alt_field in ["alternates", "asciiAlternates"] {
+        if let Some(alts) = obj.get(alt_field) {
+            let alt_path = field_path(path, alt_field);
+            let arr = alts
+                .as_array()
+                .ok_or_else(|| format!("字段 {alt_path} 类型错误：应为数组"))?;
+            for (i, item) in arr.iter().enumerate() {
+                validate_alternate_json(item, &format!("{alt_path}[{i}]"))?;
+            }
+        }
+    }
+    if let Some(stack) = obj.get("stack") {
+        let stack_path = field_path(path, "stack");
+        let arr = stack
+            .as_array()
+            .ok_or_else(|| format!("字段 {stack_path} 类型错误：应为数组"))?;
+        for (i, item) in arr.iter().enumerate() {
+            validate_stack_item_json(item, &format!("{stack_path}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_rows_field_json(val: &Value, path: &str) -> Result<(), String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为二维按键数组"))?;
+    for (r, row) in rows.iter().enumerate() {
+        let keys = row
+            .as_array()
+            .ok_or_else(|| format!("字段 {path}[{r}] 类型错误：应为按键数组"))?;
+        for (k, key) in keys.iter().enumerate() {
+            validate_key_json(key, &format!("{path}[{r}][{k}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_key_groups_field_json(
+    val: &Value,
+    path: &str,
+    allow_null_deletions: bool,
+) -> Result<(), String> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    for (group_name, group_val) in map {
+        if allow_null_deletions && group_val.is_null() {
+            continue;
+        }
+        let g_path = field_path(path, group_name);
+        let g_obj = group_val
+            .as_object()
+            .ok_or_else(|| format!("字段 {g_path} 类型错误：应为对象"))?;
+        for mode in ["light", "dark"] {
+            if let Some(style_val) = g_obj.get(mode).filter(|v| !v.is_null()) {
+                let s_path = field_path(&g_path, mode);
+                let s_obj = style_val
+                    .as_object()
+                    .ok_or_else(|| format!("字段 {s_path} 类型错误：应为对象"))?;
+                for field in ["background", "foreground", "hintForeground", "borderColor"] {
+                    expect_opt_string(s_obj, &s_path, field)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_layers_field_json(
+    val: &Value,
+    path: &str,
+    allow_null_deletions: bool,
+) -> Result<(), String> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    for (name, layer) in map {
+        if name.trim().is_empty() {
+            return Err(format!("字段 {path} 包含空层名"));
+        }
+        if allow_null_deletions && layer.is_null() {
+            continue;
+        }
+        let l_path = field_path(path, name);
+        if let Some(layer_obj) = layer.as_object() {
+            let rows = layer_obj.get("rows").ok_or_else(|| {
+                format!("字段 {l_path} 类型错误：应为按键行数组或包含 rows 的对象")
+            })?;
+            validate_rows_field_json(rows, &field_path(&l_path, "rows"))?;
+        } else if layer.is_array() {
+            validate_rows_field_json(layer, &l_path)?;
+        } else {
+            return Err(format!(
+                "字段 {l_path} 类型错误：应为按键行数组或包含 rows 的对象"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_floating_field_json(val: &Value, path: &str) -> Result<(), String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
+    expect_opt_number(obj, path, "margin")?;
+    expect_opt_number(obj, path, "marginDp")?;
+    for profile in ["portrait", "landscape"] {
+        if let Some(p_val) = obj.get(profile).filter(|v| !v.is_null()) {
+            let p_path = field_path(path, profile);
+            let p_obj = p_val
+                .as_object()
+                .ok_or_else(|| format!("字段 {p_path} 类型错误：应为对象"))?;
+            expect_opt_bool(p_obj, &p_path, "enabled")?;
+            expect_opt_number(p_obj, &p_path, "scale")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_toolbar_buttons_field_json(val: &Value, path: &str) -> Result<(), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("字段 {path} 类型错误：应为数组"))?;
+    for (i, item) in arr.iter().enumerate() {
+        let item_path = format!("{path}[{i}]");
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("字段 {item_path} 类型错误：应为对象"))?;
+        expect_req_string(obj, &item_path, "id")?;
+        expect_opt_string(obj, &item_path, "label")?;
+        expect_opt_string(obj, &item_path, "icon")?;
+        expect_opt_bool(obj, &item_path, "enabled")?;
+        for cmd in ["action", "longPress"] {
+            if let Some(v) = obj.get(cmd) {
+                validate_command_json(v, &field_path(&item_path, cmd))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_keyboard_object(
+    obj: &Map<String, Value>,
+    prefix: &str,
+    allow_null_deletions: bool,
+) -> Result<(), String> {
+    if !allow_null_deletions {
+        if let Some(ver) = obj.get("version").filter(|v| !v.is_null()) {
+            if !ver.as_u64().is_some_and(|v| v <= u32::MAX as u64) {
+                return Err(format!(
+                    "字段 {} 类型错误：应为整数",
+                    field_path(prefix, "version")
+                ));
+            }
+        }
+        if let Some(meta) = obj.get("meta").filter(|v| !v.is_null()) {
+            let meta_path = field_path(prefix, "meta");
+            let meta_obj = meta
+                .as_object()
+                .ok_or_else(|| format!("字段 {meta_path} 类型错误：应为对象"))?;
+            for field in ["id", "name", "variantName", "author", "description"] {
+                expect_opt_string(meta_obj, &meta_path, field)?;
+            }
+            if let Some(rec) = meta_obj.get("recommendedSchemas") {
+                expect_string_array_value(rec, &field_path(&meta_path, "recommendedSchemas"))?;
+            }
+        }
+    }
+
+    for field in [
+        "id",
+        "variantId",
+        "name",
+        "author",
+        "description",
+        "keyboardId",
+        "keyboardVariant",
+        "keyboardName",
+        "hintAlign",
+        "bottomHintAlign",
+    ] {
+        expect_opt_string(obj, prefix, field)?;
+    }
+
+    for field in [
+        "builtIn",
+        "adaptiveHeight",
+        "inheritsDefaultLayers",
+        "symbolAutoReturn",
+        "hasMnemonics",
+    ] {
+        expect_opt_bool(obj, prefix, field)?;
+    }
+
+    if let Some(nr) = obj.get("numberRow").filter(|v| !v.is_null()) {
+        let nr_path = field_path(prefix, "numberRow");
+        let Some(s) = nr.as_str() else {
+            return Err(format!(
+                "字段 {nr_path} 类型错误：应为 auto、embedded 或 hidden"
+            ));
+        };
+        if !matches!(s, "auto" | "embedded" | "hidden") {
+            return Err(format!(
+                "字段 {nr_path} 取值无效：应为 auto、embedded 或 hidden"
+            ));
+        }
+    }
+
+    for field in [
+        "height",
+        "keyboardHeightDp",
+        "candidateBarHeight",
+        "candidateBarHeightDp",
+        "clipboardRowHeight",
+        "clipboardDeleteHitWidth",
+        "bottomInset",
+        "keyboardBottomInsetDp",
+        "horizontalGap",
+        "horizontalGapDp",
+        "verticalGap",
+        "verticalGapDp",
+        "outerInset",
+        "outerInsetDp",
+        "maxKeyHeight",
+        "maxKeyHeightDp",
+    ] {
+        expect_opt_number(obj, prefix, field)?;
+    }
+
+    if let Some(phrases) = obj.get("phrases").filter(|v| !v.is_null()) {
+        expect_string_array_value(phrases, &field_path(prefix, "phrases"))?;
+    }
+    if let Some(rec) = obj.get("recommendedSchemas") {
+        if !(allow_null_deletions && rec.is_null()) {
+            expect_string_array_value(rec, &field_path(prefix, "recommendedSchemas"))?;
+        }
+    }
+    if let Some(tb) = obj.get("toolbarButtons").filter(|v| !v.is_null()) {
+        validate_toolbar_buttons_field_json(tb, &field_path(prefix, "toolbarButtons"))?;
+    }
+    if let Some(floating) = obj.get("floating").filter(|v| !v.is_null()) {
+        validate_floating_field_json(floating, &field_path(prefix, "floating"))?;
+    }
+    if let Some(groups) = obj.get("keyGroups").filter(|v| !v.is_null()) {
+        validate_key_groups_field_json(groups, &field_path(prefix, "keyGroups"), allow_null_deletions)?;
+    }
+    for field in ["rows", "asciiRows", "numberRows", "symbolRows"] {
+        if let Some(rows) = obj.get(field).filter(|v| !v.is_null()) {
+            validate_rows_field_json(rows, &field_path(prefix, field))?;
+        }
+    }
+    for field in ["layers", "pages", "keyboards"] {
+        if let Some(layers) = obj.get(field).filter(|v| !v.is_null()) {
+            validate_layers_field_json(layers, &field_path(prefix, field), allow_null_deletions)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates field types on a keyboard document or resolved layout JSON, returning
+/// a clear Chinese error naming the offending field. Shared by share-text/file
+/// import, market preview/install/share, and saving.
+pub fn validate_keyboard_layout_value(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or("键盘配置根节点必须是对象")?;
+    validate_keyboard_object(obj, "", false)
+}
+
+/// Validates field types on a keyboard variant object (allowing `null` deletions
+/// inside `keyGroups` and `layers`).
+pub fn validate_keyboard_variant_value(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or("键盘变体必须是对象")?;
+    validate_keyboard_object(obj, "", true)
+}
+
 fn validate_rows_matrix_json(value: &Value, require_non_empty: bool) -> Result<(), String> {
     let rows = value.as_array().ok_or("按键行必须是数组")?;
     if require_non_empty && rows.is_empty() {
@@ -396,6 +863,7 @@ fn merge_variant_value(
     main_merged: &Value,
     variant_obj: &Map<String, Value>,
 ) -> Result<Value, String> {
+    validate_keyboard_object(variant_obj, "", true)?;
     let mut merged = main_merged
         .as_object()
         .cloned()
@@ -502,6 +970,7 @@ fn parse_stored_keyboard(
         return Err("键盘配置根节点必须是对象".into());
     }
     sanitize_json_key_gaps(&mut raw_value);
+    validate_keyboard_layout_value(&raw_value)?;
 
     let main_merged = strip_source_non_merged_fields(&raw_value);
     let main_yaml = serde_yaml::to_string(&main_merged).map_err(|e| e.to_string())?;
@@ -567,7 +1036,7 @@ fn parse_stored_keyboard(
                         };
                         let mut layout =
                             resolve_mobile_layout_from_yaml_with_built_in(&merged_yaml, built_in);
-                        if layout.rows.is_empty() || layout.rows.iter().all(Vec::is_empty) {
+                        if layout.rows.is_empty() || layout.rows.iter().any(Vec::is_empty) {
                             warnings.push(format!("已跳过变体 {variant_id}（按键行为空）"));
                             continue;
                         }
@@ -1758,10 +2227,13 @@ pub fn save_keyboard_document(
     if layout_json.len() > MAX_KEYBOARD_SHARE_TEXT_BYTES {
         return Err("键盘配置超过大小上限".into());
     }
-    let mut layout: MobileLayout =
+    let raw_layout_value: Value =
         serde_json::from_str(layout_json).map_err(|e| format!("解析键盘配置失败: {e}"))?;
-    if layout.rows.is_empty() || layout.rows.iter().all(Vec::is_empty) {
-        return Err("键盘至少需要包含一行有效按键".into());
+    validate_keyboard_layout_value(&raw_layout_value)?;
+    let mut layout: MobileLayout =
+        serde_json::from_value(raw_layout_value).map_err(|e| format!("解析键盘配置失败: {e}"))?;
+    if layout.rows.is_empty() || layout.rows.iter().any(Vec::is_empty) {
+        return Err("键盘至少需要包含一行有效按键，且不能包含空行".into());
     }
     let trimmed_name = layout.name.trim().to_string();
     if trimmed_name.is_empty() {
@@ -3763,6 +4235,167 @@ rows:
                 .unwrap_or_else(|| panic!("expected recommendation for {schema}"));
             assert_eq!(rec.id, "keytao.qwerty26", "schema {schema}");
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn encode_test_share_string(json: &str) -> String {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(json.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        format!(
+            "{KEYBOARD_SHARE_PREFIX}{KEYBOARD_SOURCE_VERSION}:{}",
+            URL_SAFE_NO_PAD.encode(compressed)
+        )
+    }
+
+    #[test]
+    fn wrong_field_types_are_refused_naming_field_on_import_and_save_while_ime_falls_back() {
+        let (dir, path) = temp_keyboard_path("wrong-field-types");
+        let base_source = || {
+            serde_json::json!({
+                "version": 2,
+                "meta": { "id": "my.badtype", "name": "Bad Type" },
+                "rows": [[{"label": "CUSTOM", "value": "z"}]]
+            })
+        };
+
+        let bad_cases: Vec<(&str, Value)> = vec![
+            ("height", {
+                let mut v = base_source();
+                v["height"] = serde_json::json!("tall");
+                v
+            }),
+            ("meta.name", {
+                let mut v = base_source();
+                v["meta"]["name"] = serde_json::json!(12345);
+                v
+            }),
+            ("weight", {
+                let mut v = base_source();
+                v["rows"][0][0]["weight"] = serde_json::json!("wide");
+                v
+            }),
+            ("action", {
+                let mut v = base_source();
+                v["rows"][0][0]["action"] = serde_json::json!("click");
+                v
+            }),
+            ("numberRow", {
+                let mut v = base_source();
+                v["numberRow"] = serde_json::json!("bogus");
+                v
+            }),
+            ("keyGroups", {
+                let mut v = base_source();
+                v["keyGroups"] = serde_json::json!("oops");
+                v
+            }),
+        ];
+
+        for (expected_field, doc) in &bad_cases {
+            let json_str = doc.to_string();
+            let share_str = encode_test_share_string(&json_str);
+            for (door, input) in [("file_json", json_str.as_str()), ("share_text", share_str.as_str())] {
+                let err = preview_keyboard_import(&path, input)
+                    .expect_err(&format!("preview ({door}) must refuse {expected_field}"));
+                assert!(
+                    err.contains(expected_field),
+                    "preview ({door}) error for {expected_field} must name field, got: {err}"
+                );
+                let err = import_keyboard(&path, input, false)
+                    .expect_err(&format!("import ({door}) must refuse {expected_field}"));
+                assert!(
+                    err.contains(expected_field),
+                    "import ({door}) error for {expected_field} must name field, got: {err}"
+                );
+            }
+        }
+
+        // Saving door also refuses wrong field types with a Chinese message naming the field.
+        let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+        let save_cases: Vec<(&str, Value)> = vec![
+            ("height", {
+                let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+                v["height"] = serde_json::json!("tall");
+                v
+            }),
+            ("name", {
+                let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+                v["name"] = serde_json::json!(12345);
+                v
+            }),
+            ("weight", {
+                let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+                v["rows"][0][0]["weight"] = serde_json::json!("wide");
+                v
+            }),
+            ("action", {
+                let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+                v["rows"][0][0]["action"] = serde_json::json!("click");
+                v
+            }),
+            ("numberRow", {
+                let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+                v["numberRow"] = serde_json::json!("bogus");
+                v
+            }),
+            ("keyGroups", {
+                let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+                v["keyGroups"] = serde_json::json!("oops");
+                v
+            }),
+        ];
+        for (expected_field, payload) in &save_cases {
+            let err = save_keyboard_document(&path, "keytao.qwerty26", &payload.to_string(), false)
+                .expect_err(&format!("save must refuse {expected_field}"));
+            assert!(
+                err.contains(expected_field),
+                "save error for {expected_field} must name field, got: {err}"
+            );
+        }
+
+        // Keyboard process keeps present fallback behavior for broken keyboard.yaml (default, no crash).
+        fs::write(&path, "height: \"tall\"\nrows: [[{label: CUSTOM, value: z}]]\n").unwrap();
+        let ime = crate::mobile_layout::resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+        assert_eq!(ime.rows[0][0].label, "q");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deeply_nested_keyboard_message_asks_for_newer_app() {
+        let (dir, path) = temp_keyboard_path("deep-nesting");
+        let mut nested = serde_json::json!("leaf");
+        for _ in 0..35 {
+            nested = serde_json::json!({ "a": nested });
+        }
+        let deep = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.deep", "name": "Deep" },
+            "rows": [[{"label": "q"}]],
+            "extra": nested
+        })
+        .to_string();
+        let err = preview_keyboard_import(&path, &deep).unwrap_err();
+        assert!(
+            err.contains("更新版"),
+            "deep nesting error must say newer version is needed, got: {err}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_keyboard_document_rejects_any_empty_row() {
+        let (dir, path) = temp_keyboard_path("save-empty-row");
+        let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+        let mut layout: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        layout["rows"].as_array_mut().unwrap().push(serde_json::json!([]));
+        let err = save_keyboard_document(&path, &doc.id, &layout.to_string(), false)
+            .expect_err("save must reject layout containing an empty row");
+        assert!(
+            err.contains("按键行") || err.contains("空"),
+            "unexpected error: {err}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

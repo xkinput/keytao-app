@@ -1280,7 +1280,10 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
         .as_object()
         .ok_or_else(|| MarketError::invalid("内容根节点必须是 JSON 对象"))?;
     if json_container_depth(value) > MAX_MARKET_JSON_DEPTH {
-        return Err(MarketError::invalid("JSON 嵌套层数超过 12 层上限"));
+        return Err(MarketError::invalid(match kind {
+            MarketKind::Keyboard => "该键盘配置结构较新，需要更新版 KeyTao 才能读取",
+            MarketKind::Theme => "JSON 嵌套层数超过 12 层上限",
+        }));
     }
     validate_nfc_unique_keys(value).map_err(MarketError::invalid)?;
 
@@ -1320,6 +1323,7 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
     validate_market_meta_id(kind, meta_id)?;
 
     if kind == MarketKind::Keyboard {
+        keyboard_store::validate_keyboard_layout_value(value).map_err(MarketError::invalid)?;
         if let Some(vname) = meta.get("variantName").filter(|v| !v.is_null()) {
             validate_market_variant_name(vname, "主变体名称")?;
         }
@@ -1377,6 +1381,8 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
                         return Err(MarketError::invalid("变体 keyGroups 必须是对象"));
                     }
                 }
+                keyboard_store::validate_keyboard_variant_value(variant)
+                    .map_err(MarketError::invalid)?;
                 validate_keyboard_rows_and_layers(
                     variant_obj,
                     false,
