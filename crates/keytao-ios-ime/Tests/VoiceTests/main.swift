@@ -1681,6 +1681,150 @@ if args.count >= 6 && args[3] == "--render-shots" {
     exit(0)
 }
 
+private func testLeaveEventsAndReturnDiagnostics() {
+    // 1. Each leave event commits own underlined text via unmarkText() only, claims on disk, sends cancel;
+    // subsequent leave events are no-ops.
+    for event in [KeyTaoVoiceLeaveEvent.viewWillDisappear, .hostWillResignActive, .hostDidEnterBackground] {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(50_000)
+        let docA = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        store.state = KeyTaoVoiceState(
+            seq: 1, dictationId: "", phase: .idle,
+            sessionAlive: true, audioReady: true, heartbeat: clock.now, updatedAt: clock.now
+        )
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-leave-\(event.rawValue)",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, done in done(true) }
+        )
+        let start = mgr.startDictation(model: sampleModel, currentDocument: docA, dictationId: "d-\(event.rawValue)")
+        expect(start == .startedNoJump(dictationId: "d-\(event.rawValue)"), "\(event.rawValue): started no-jump")
+
+        store.state = KeyTaoVoiceState(
+            seq: 2, dictationId: "d-\(event.rawValue)", phase: .listening,
+            fixed: "锁屏前", open: "的词", level: 0.4, heard: true,
+            sessionAlive: true, audioReady: true, heartbeat: clock.now, updatedAt: clock.now
+        )
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: docA, fieldAllowsVoice: true)
+        expect(proxy.markedText == "锁屏前的词" && proxy.committedText == "", "\(event.rawValue): marked text in proxy")
+
+        let callsBefore = proxy.calls.count
+        let cmdsBefore = store.writtenCommands.count
+        let r1 = mgr.handleLeave(event: event, proxy: proxy, currentDocument: docA)
+        expect(r1.hadMarkedText && r1.committed && r1.phaseBefore == .listening,
+               "\(event.rawValue): leave reported hadMarkedText and committed")
+        expect(proxy.committedText == "锁屏前的词" && proxy.markedText == nil,
+               "\(event.rawValue): underlined text left standing as normal text")
+        let leaveCalls = Array(proxy.calls.dropFirst(callsBefore))
+        expect(leaveCalls == [.unmarkText],
+               "\(event.rawValue): used unmarkText only, never erase+reinsert (got \(leaveCalls))")
+        expect(store.isCommitted(dictationId: "d-\(event.rawValue)"),
+               "\(event.rawValue): recorded commit in claims store")
+        expect(store.writtenCommands.count == cmdsBefore + 1 && store.writtenCommands.last?.kind == .cancel,
+               "\(event.rawValue): sent cancel command")
+        expect(mgr.displayPhase == .idle && !mgr.isActive, "\(event.rawValue): keyboard returned to idle")
+
+        // Second leave event immediately afterward must be a no-op
+        let r2 = mgr.handleLeave(event: .viewWillDisappear, proxy: proxy, currentDocument: docA)
+        expect(!r2.hadMarkedText && !r2.committed, "\(event.rawValue): repeated leave is no-op")
+        expect(proxy.calls.count == callsBefore + 1 && store.writtenCommands.count == cmdsBefore + 1,
+               "\(event.rawValue): no extra proxy or command calls on second leave")
+
+        // Late finished state for the same id is ignored completely
+        store.state = KeyTaoVoiceState(
+            seq: 3, dictationId: "d-\(event.rawValue)", phase: .finished,
+            fixed: "锁屏前的词加尾巴", open: "", updatedAt: clock.now
+        )
+        let late = mgr.syncFromStore(proxy: proxy, currentDocument: docA, fieldAllowsVoice: true)
+        expect(late?.ignoredReason == "already_committed" && proxy.committedText == "锁屏前的词",
+               "\(event.rawValue): late finished state ignored without doubling")
+    }
+
+    // 2. Leave with NO underlined text yet (jump or before speech) does nothing and leaves dictation running
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(51_000)
+        let docA = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-leave-jump",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, done in done(true) }
+        )
+        _ = mgr.startDictation(model: sampleModel, currentDocument: docA, dictationId: "d-jump-leave")
+        let cmdsBefore = store.writtenCommands.count
+        let res = mgr.handleLeave(event: .hostWillResignActive, proxy: proxy, currentDocument: docA)
+        expect(!res.hadMarkedText && !res.committed, "jump leave without marked text does not commit")
+        expect(store.writtenCommands.count == cmdsBefore && !store.isCommitted(dictationId: "d-jump-leave"),
+               "jump leave sends no cancel and does not claim commit")
+        expect(proxy.calls.isEmpty, "jump leave does not touch proxy")
+    }
+
+    // 3. syncOnAppearWithDiagnostics classifies same / other / none
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(52_000)
+        let docA = UUID()
+        let docB = UUID()
+        let proxyA = FakeTextDocumentProxy()
+        let proxyB = FakeTextDocumentProxy()
+
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-ret",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, done in done(true) }
+        )
+
+        // Idle store -> none
+        let noneRes = mgr.syncOnAppearWithDiagnostics(proxy: proxyA, currentDocument: docA, fieldAllowsVoice: true)
+        expect(noneRes.fieldStatus == .none, "return with idle store classifies as none")
+
+        // Finished dictation bound to docA -> same on docA, other on docB
+        store.binding = KeyTaoVoiceBinding(dictationId: "d-ret-1", document: docA.uuidString, writtenAt: clock.now)
+        store.state = KeyTaoVoiceState(
+            seq: 5, dictationId: "d-ret-1", phase: .finished,
+            fixed: "回来后的词", open: "", updatedAt: clock.now
+        )
+        let otherRes = mgr.syncOnAppearWithDiagnostics(proxy: proxyB, currentDocument: docB, fieldAllowsVoice: true)
+        expect(otherRes.fieldStatus == .other && proxyB.renderedDocument == "",
+               "return on docB classifies as other and writes nothing")
+
+        let store2 = FakeVoiceStore()
+        let lease2 = KeyTaoVoiceLeaseCoordinator()
+        let mgr2 = KeyTaoVoiceSessionManager(
+            instanceId: "kb-ret-2",
+            store: store2,
+            lease: lease2,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, done in done(true) }
+        )
+        store2.binding = KeyTaoVoiceBinding(dictationId: "d-ret-2", document: docA.uuidString, writtenAt: clock.now)
+        store2.state = KeyTaoVoiceState(
+            seq: 5, dictationId: "d-ret-2", phase: .finished,
+            fixed: "回来后的词", open: "", updatedAt: clock.now
+        )
+        let sameRes = mgr2.syncOnAppearWithDiagnostics(proxy: proxyA, currentDocument: docA, fieldAllowsVoice: true)
+        expect(sameRes.fieldStatus == .same && proxyA.committedText == "回来后的词",
+               "return on docA classifies as same and commits once")
+    }
+}
+
 testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling()
 testSingleInsertAndClaimCommitAcrossProcesses()
 testTwoLiveInstancesNeverDuplicate()
@@ -1692,6 +1836,7 @@ testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: theme, baseConfig: config)
 testDeadAppHeartbeatEndsListeningAndConverting()
 testJumpAndNilDocumentIdentifierLateBindingAndRebindWindow()
 testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: theme, baseConfig: config)
+testLeaveEventsAndReturnDiagnostics()
 
 if failed > 0 {
     fputs("FAILED: \(failed) failed, \(passed) passed\n", stderr)

@@ -566,20 +566,21 @@ private func testInterruptionRouteLossAndScreenLock() {
     check(h2b.store.readState()?.phase == .interrupted && h2b.store.readState()?.fixed == "媒体服务重置前", "media reset publishes interrupted with words so far")
     check(!h2b.audio.isRunning && h2b.audio.resetCalls == 1, "media reset stops and resets audio engine")
 
-    // 3. Screen locked while recording -> cancelled, no text, warm ended
+    // 3. Amendment 4: Screen locked while recording -> stop mic immediately and finish with sound so far (not warm)
     let h3 = TestHarness("lock-recording")
     h3.foreground = false
     h3.core.startup(expectingDictateURL: true)
+    h3.recognizer.finishResult = "锁屏前的话"
     h3.writeStartCommand(seq: 1, id: "d-lock-rec")
     h3.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-lock-rec")!)
     h3.drainQueue()
-    h3.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "锁屏丢弃", open: "", level: 0.5, heard: true, silenceMs: 0))
+    h3.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "锁屏前", open: "的话", level: 0.5, heard: true, silenceMs: 0))
     h3.drainQueue()
     h3.core.handleScreenLocked()
     h3.drainQueue()
     let stLockRec = h3.store.readState()
-    check(stLockRec?.phase == .cancelled && stLockRec?.fixed == "" && stLockRec?.open == "", "screen lock while recording cancels with empty text")
-    check(stLockRec?.sessionAlive == false && !h3.audio.isRunning, "screen lock while recording ends warm audio")
+    check(stLockRec?.phase == .finished && stLockRec?.fixed == "锁屏前的话" && stLockRec?.open == "" && stLockRec?.reason == "screen_locked", "screen lock while recording finishes with sound so far")
+    check(stLockRec?.sessionAlive == false && stLockRec?.audioReady == false && !h3.audio.isRunning, "screen lock while recording stops mic and ends warm audio")
 
     // 4. Screen locked while converting -> STILL finishes with final text, warm ended!
     let h4 = TestHarness("lock-converting")
@@ -1395,6 +1396,107 @@ private func testRealSenseVoiceWithZhWav() {
 private func testRealSenseVoiceWithZhWav() {}
 #endif
 
+private func testDiagnosticsLogAndLevelStats() {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("keytao-voice-diag-\(UUID().uuidString)", isDirectory: true)
+    let userRoot = dir.appendingPathComponent("keytao", isDirectory: true)
+    let modelsRoot = dir.appendingPathComponent("speech-models", isDirectory: true)
+    let verDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+    try! FileManager.default.createDirectory(at: verDir, withIntermediateDirectories: true)
+    let modelURL = verDir.appendingPathComponent("sensevoice-small-q8.gguf")
+    try! Data("gguf".utf8).write(to: modelURL)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = KeyTaoVoiceStore(baseURL: dir.appendingPathComponent("voice", isDirectory: true))
+    let clock = FakeClock()
+    let audio = FakeAudioCapture()
+    let recognizer = FakeRecognizer()
+    let logWriter = KeyTaoVoiceRuntimeLogWriter(userRoot: userRoot)
+    var route = "in:MicrophoneBuiltIn,out:Speaker"
+    var emitted: [KeyTaoVoiceEndDiagnostic] = []
+
+    let core = KeyTaoVoiceCore(
+        queue: DispatchQueue(label: "test.voice.diag"),
+        store: store,
+        modelsRoot: modelsRoot,
+        recognizer: recognizer,
+        audio: audio,
+        now: { clock.now },
+        isAppForeground: { false },
+        runBackground: { work in work() },
+        audioRouteProvider: { route },
+        onDictationEnded: { diag in
+            emitted.append(diag)
+            logWriter.writeDictationEnd(diag)
+        }
+    )
+    core.startup(expectingDictateURL: true)
+    core.queue.sync {}
+
+    recognizer.finishResult = "秘密语音正文"
+    try! store.writeCommand(KeyTaoVoiceCommand(
+        seq: 1, kind: .start, dictationId: "secret-dict-id-42", requestedAt: clock.now,
+        keyboardInstanceId: "kb-diag", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+    ))
+    core.handleDictateURL(URL(string: "keytao://ime/dictate?id=secret-dict-id-42")!)
+    core.queue.sync {}
+    core.queue.sync {}
+
+    // Sample outside 3s window (should be excluded)
+    recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "早", open: "", level: 0.99, heard: true, silenceMs: 0))
+    core.queue.sync {}
+    clock.advance(4.0)
+
+    // Samples inside the last 3s window: [0.10, 0.30, 0.80] -> min=0.10, median=0.30, max=0.80
+    recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "秘密", open: "语音", level: 0.10, heard: true, silenceMs: 200))
+    core.queue.sync {}
+    clock.advance(0.5)
+    recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "秘密", open: "语音正", level: 0.80, heard: true, silenceMs: 450))
+    core.queue.sync {}
+    clock.advance(0.5)
+    recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "秘密语音", open: "正文", level: 0.30, heard: true, silenceMs: 900))
+    core.queue.sync {}
+
+    // Lock screen: route captured BEFORE audio teardown, 3s window ends at lock time
+    core.handleScreenLocked()
+    core.queue.sync {}
+    core.queue.sync {}
+    route = "in:none,out:none"
+
+    check(emitted.count == 1, "exactly one end diagnostic emitted")
+    if let d = emitted.first {
+        check(d.phase == .finished && d.reason == "screen_locked", "diagnostic phase/reason match lock finish")
+        check(d.heard == true && d.lastSilenceMs == 900, "diagnostic heard and lastSilenceMs match")
+        check(abs(d.seconds - 5.0) < 0.01, "diagnostic seconds=\(d.seconds) expected 5.0")
+        check(d.level3sCount == 3, "diagnostic 3s window excluded old sample (count=\(d.level3sCount))")
+        check(d.level3sMin == 0.10 && d.level3sMedian == 0.30 && d.level3sMax == 0.80,
+              "diagnostic min/median/max match (got \(String(describing: d.level3sMin))/\(String(describing: d.level3sMedian))/\(String(describing: d.level3sMax)))")
+        check(d.audioRoute == "in:MicrophoneBuiltIn,out:Speaker", "diagnostic captured active audio route before teardown")
+    }
+
+    let rawLog = (try? String(contentsOf: logWriter.logFileURL, encoding: .utf8)) ?? ""
+    check(!rawLog.isEmpty, "runtime log file written at keytao-ios-voice.log")
+    check(!rawLog.contains("秘密语音正文") && !rawLog.contains("secret-dict-id-42") && !rawLog.contains(modelURL.path),
+          "runtime log contains no recognized words, dictation IDs, or model paths")
+    if let firstLine = rawLog.split(separator: "\n").first,
+       let obj = try? JSONSerialization.jsonObject(with: Data(firstLine.utf8)) as? [String: Any] {
+        check(obj["ev"] as? String == "voice_end" && obj["reason"] as? String == "screen_locked",
+              "JSONL line parses with expected ev and reason")
+        check(obj["route"] as? String == "in:MicrophoneBuiltIn,out:Speaker",
+              "JSONL line contains generic route port types")
+    } else {
+        check(false, "runtime log line must be valid JSON")
+    }
+
+    // Disabling runtime-log.json suppresses further log writes
+    try! Data("{\"enabled\":false,\"level\":\"info\"}".utf8)
+        .write(to: userRoot.appendingPathComponent("runtime-log.json"))
+    let sizeBefore = (try? Data(contentsOf: logWriter.logFileURL).count) ?? 0
+    logWriter.writeDictationEnd(emitted[0])
+    let sizeAfter = (try? Data(contentsOf: logWriter.logFileURL).count) ?? 0
+    check(sizeBefore == sizeAfter, "runtime-log.json enabled=false suppresses voice diagnostics writes")
+}
+
 @main
 struct VoiceServiceTestRunner {
     static func main() {
@@ -1414,6 +1516,7 @@ struct VoiceServiceTestRunner {
         testDeferredAudioStartBeforeAppActive()
         testColdStartPermissionDeniedStaysUntilBackgroundReturn()
         testHeartbeatContinuesWhileConverting()
+        testDiagnosticsLogAndLevelStats()
         testRealSenseVoiceWithZhWav()
 
         if failures == 0 {

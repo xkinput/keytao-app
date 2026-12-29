@@ -305,6 +305,10 @@ private final class RigBox {
     var lastOverlay: KeyTaoVoiceOverlayState = .hidden
     var openedURLs: [URL] = []
     var deliverNotifications = false
+    var audioRoute = "in:MicrophoneBuiltIn,out:Speaker"
+    var diagnostics: [KeyTaoVoiceEndDiagnostic] = []
+    let userRoot: URL
+    let logWriter: KeyTaoVoiceRuntimeLogWriter
     var core: KeyTaoVoiceCore!
 
     init(
@@ -321,6 +325,8 @@ private final class RigBox {
         bgQueue: DispatchQueue
     ) {
         self.rootDir = rootDir
+        self.userRoot = rootDir.appendingPathComponent("keytao", isDirectory: true)
+        self.logWriter = KeyTaoVoiceRuntimeLogWriter(userRoot: self.userRoot)
         self.voiceDir = voiceDir
         self.modelsRoot = modelsRoot
         self.modelFile = modelFile
@@ -359,6 +365,11 @@ private final class RigBox {
             },
             runBackground: { work in
                 bgQueue.async(execute: work)
+            },
+            audioRouteProvider: { [unowned self] in self.audioRoute },
+            onDictationEnded: { [unowned self] diag in
+                self.diagnostics.append(diag)
+                self.logWriter.writeDictationEnd(diag)
             }
         )
         self.core.startup(expectingDictateURL: false)
@@ -1322,13 +1333,15 @@ private func testContractEndsAndSafetyExtras() {
     let r1 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-lock")
     if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
     _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.nextFinishResult = "锁屏前的话"
     rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "锁屏前的话", open: "", level: 0.4, heard: true, silenceMs: 0))
     rig.drain()
     _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
     rig.core.handleScreenLocked()
     rig.drain()
     _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
-    check(fieldA.visibleText == "" && !rig.audio.isRunning, "lock while recording cancels with no text and ends warm")
+    check(fieldA.committed == "锁屏前的话" && fieldA.marked == "" && !rig.audio.isRunning, "Amendment 4: lock while recording finishes with words so far and ends warm")
+    fieldA.committed = ""
 
     let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-5m")
     if case .openedApp(_, let u) = r2 { rig.core.handleDictateURL(u); rig.drain() }
@@ -1614,7 +1627,7 @@ private func testEndByKeyboardStateMatrix() {
             switch (endKind, kbState) {
             case (_, .otherField):
                 expectedA = ""
-            case (.pause2s, _), (.keyboardFinish, _), (.overlayFinish, _), (.maxDuration5m, _), (.interruption, _), (.lockConverting, _):
+            case (.pause2s, _), (.keyboardFinish, _), (.overlayFinish, _), (.maxDuration5m, _), (.interruption, _), (.lockRecording, _), (.lockConverting, _):
                 expectedA = "完整一句"
             case (.bgTaskExpired, _):
                 expectedA = "半句"
@@ -1622,7 +1635,7 @@ private func testEndByKeyboardStateMatrix() {
                 expectedA = "半句"
             case (.appKilled, .replacedProcess):
                 expectedA = ""
-            case (.noSpeech6s, _), (.keyboardCancel, _), (.overlayCancel, _), (.lockRecording, _), (.switchOff, _), (.modelRemoved, _):
+            case (.noSpeech6s, _), (.keyboardCancel, _), (.overlayCancel, _), (.switchOff, _), (.modelRemoved, _):
                 expectedA = ""
             }
 
@@ -2445,6 +2458,537 @@ private func testWalkthroughScenariosBothRealSides() {
     }
 }
 
+// =========================================================================
+// AMENDMENT 4: Lock & Leave Scenarios (both real sides) + Fault Injections F8–F13
+// =========================================================================
+
+private func startWarmDictationWithMarkedText(
+    rig: RigBox,
+    kb: KeyTaoVoiceSessionManager,
+    field: FakeField,
+    dictationId: String,
+    fixed: String,
+    open: String = ""
+) {
+    let start = kb.startDictation(model: rig.model, currentDocument: field.documentId, dictationId: dictationId)
+    if case .openedApp(_, let u) = start {
+        rig.appForeground = true
+        rig.core.handleDictateURL(u)
+        rig.drain()
+        rig.appForeground = false
+        rig.core.handleDidEnterBackground()
+        rig.drain()
+        _ = kb.syncOnAppear(proxy: field, currentDocument: field.documentId, fieldAllowsVoice: true)
+    } else {
+        rig.core.pollCommand()
+        rig.drain()
+        _ = kb.syncFromStore(proxy: field, currentDocument: field.documentId, fieldAllowsVoice: true)
+    }
+    if !fixed.isEmpty || !open.isEmpty {
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: fixed, open: open, level: 0.45, heard: true, silenceMs: 120))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: field, currentDocument: field.documentId, fieldAllowsVoice: true)
+    }
+}
+
+private func testAmendment4LockAndLeaveScenarios() {
+    // A4-1: Lock while recording WITH underlined text — App-only lock notification (keyboard got no leave event)
+    do {
+        let rig = RigBox.make("a4-1-lock-app-only-with-marked")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = true
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-1", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        rig.recognizer.nextFinishResult = "锁屏前的完整话"
+        startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "a4-d1", fixed: "锁屏前的", open: "话")
+        check(fieldA.marked == "锁屏前的话" && fieldA.committed == "", "A4-1 setup: marked text visible")
+
+        rig.core.handleScreenLocked()
+        rig.drain()
+        check(!rig.audio.isRunning && rig.bgTasks.activeCount == 0 && rig.bgTasks.beginCount >= 1,
+              "A4-1: App stopped mic, ran bg task, and ended it")
+        let st = rig.store.readState()
+        check(st?.phase == .finished && st?.fixed == "锁屏前的完整话" && st?.sessionAlive == false && st?.audioReady == false,
+              "A4-1: App published finished with words and ended warm")
+
+        // Back in same field
+        let appear = kb.syncOnAppearWithDiagnostics(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "锁屏前的完整话" && fieldA.marked == "" && appear.fieldStatus == .same,
+              "A4-1: words arrive once in same field without doubling")
+    }
+
+    // A4-2: Lock/leave WITH underlined text — keyboard-only leave through EACH event (viewWillDisappear, WillResignActive, DidEnterBackground)
+    for event in [KeyTaoVoiceLeaveEvent.viewWillDisappear, .hostWillResignActive, .hostDidEnterBackground] {
+        let rig = RigBox.make("a4-2-kb-only-\(event.rawValue)")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = true
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-2", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "a4-d2-\(event.rawValue)", fixed: "已经看到", open: "的字")
+
+        let eventsBefore = fieldA.events.count
+        let leave = kb.handleLeave(event: event, proxy: fieldA, currentDocument: fieldA.documentId)
+        rig.drain()
+
+        let leaveEvents = Array(fieldA.events.dropFirst(eventsBefore))
+        check(leave.hadMarkedText && leave.committed && leave.phaseBefore == .listening,
+              "A4-2[\(event.rawValue)]: leave committed marked text")
+        check(leaveEvents == ["unmark"],
+              "A4-2[\(event.rawValue)]: left text standing via unmarkText only (got \(leaveEvents))")
+        check(fieldA.committed == "已经看到的字" && fieldA.marked == "",
+              "A4-2[\(event.rawValue)]: text stays as normal text")
+        check(rig.store.isCommitted(dictationId: "a4-d2-\(event.rawValue)"),
+              "A4-2[\(event.rawValue)]: committed recorded on disk")
+        check(!rig.core.statusSnapshot().recording && rig.audio.isRunning,
+              "A4-2[\(event.rawValue)]: App processed cancel and stayed warm (no phone lock)")
+
+        // Second dictation afterwards starts no-jump cleanly!
+        let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "a4-d2-next-\(event.rawValue)")
+        check(r2 == .startedNoJump(dictationId: "a4-d2-next-\(event.rawValue)"),
+              "A4-2[\(event.rawValue)]: second dictation after non-lock leave starts no-jump")
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.nextFinishResult = "第二句"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "第二句", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "已经看到的字第二句",
+              "A4-2[\(event.rawValue)]: second dictation appends cleanly (got '\(fieldA.committed)')")
+    }
+
+    // A4-3: Lock in BOTH App and keyboard — keyboard first, then App
+    do {
+        let rig = RigBox.make("a4-3-both-kb-then-app")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = true
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-3", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        rig.recognizer.nextFinishResult = "两边都收到锁屏"
+        startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "a4-d3", fixed: "两边都收到", open: "")
+
+        let leave = kb.handleLeave(event: .hostWillResignActive, proxy: fieldA, currentDocument: fieldA.documentId)
+        kb.deactivate()
+        rig.core.handleScreenLocked()
+        rig.drain()
+        check(leave.committed && !rig.audio.isRunning && !rig.core.statusSnapshot().recording,
+              "A4-3: keyboard committed on leave and App stopped mic after lock")
+        check(fieldA.committed == "两边都收到" && fieldA.marked == "", "A4-3: text standing once")
+
+        // Return to same field
+        _ = kb.syncOnAppearWithDiagnostics(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "两边都收到" && fieldA.marked == "", "A4-3: no doubling on return")
+
+        // Second dictation after lock must jump because warm ended
+        let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "a4-d3-next")
+        if case .openedApp(_, let u) = r2 {
+            rig.appForeground = true; rig.core.handleDictateURL(u); rig.drain()
+            rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+            _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+            rig.recognizer.nextFinishResult = "解锁后第二句"
+            rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "解锁后第二句", open: "", level: 0.4, heard: true, silenceMs: 2000))
+            rig.drain()
+            _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+            check(fieldA.committed == "两边都收到解锁后第二句", "A4-3: second dictation after lock succeeds via jump")
+        } else {
+            check(false, "A4-3: second dictation after lock must open App (no warm audio)")
+        }
+    }
+
+    // A4-4: Lock in BOTH App and keyboard — App first (finishes), then keyboard leaves before seeing finished
+    do {
+        let rig = RigBox.make("a4-4-both-app-then-kb")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-4", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        rig.recognizer.nextFinishResult = "先锁App后离键盘"
+        startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "a4-d4", fixed: "先锁App", open: "")
+
+        // App locks and publishes finished BEFORE keyboard syncs
+        rig.core.handleScreenLocked()
+        rig.drain()
+        check(rig.store.readState()?.phase == .finished && !rig.audio.isRunning, "A4-4 setup: App finished on lock")
+
+        // Keyboard leaves while still holding marked text
+        let leave = kb.handleLeave(event: .viewWillDisappear, proxy: fieldA, currentDocument: fieldA.documentId)
+        kb.deactivate()
+        rig.core.pollCommand()
+        rig.drain()
+        check(leave.committed && fieldA.committed == "先锁App" && fieldA.marked == "",
+              "A4-4: keyboard left marked text standing via unmarkText")
+
+        // On return (same process and new process): late finished state is ignored -> no doubling!
+        _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        let kbNew = rig.makeKeyboard(instanceId: "kb-a4-4-new", lease: KeyTaoVoiceLeaseCoordinator())
+        _ = kbNew.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "先锁App" && fieldA.marked == "",
+              "A4-4: late finished ignored in both same and new process (got '\(fieldA.visibleText)')")
+    }
+
+    // A4-5: Lock WITHOUT underlined text yet -> back in same field (same process & new process) vs another field
+    do {
+        // 5a: same field, same process
+        let rig = RigBox.make("a4-5a-no-marked-same-field")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-5a", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        rig.recognizer.nextFinishResult = "还没下划线就锁屏"
+        startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "a4-d5a", fixed: "")
+
+        // Keyboard leaves with NO underlined text -> must NOT cancel, must NOT claim
+        let leave = kb.handleLeave(event: .viewWillDisappear, proxy: fieldA, currentDocument: fieldA.documentId)
+        kb.deactivate()
+        check(!leave.hadMarkedText && !leave.committed && !rig.store.isCommitted(dictationId: "a4-d5a"),
+              "A4-5a: leave without marked text does not cancel or claim")
+
+        // App locks and finishes with the sound so far
+        rig.core.handleScreenLocked()
+        rig.drain()
+        check(rig.store.readState()?.phase == .finished && rig.store.readState()?.fixed == "还没下划线就锁屏" && !rig.audio.isRunning,
+              "A4-5a: App finished on lock and stopped mic")
+
+        // Return to same field -> words arrive once!
+        let ret = kb.syncOnAppearWithDiagnostics(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "还没下划线就锁屏" && ret.fieldStatus == .same,
+              "A4-5a: late final text arrives once in same field")
+    }
+
+    do {
+        // 5b: no underlined text -> new keyboard process on same field vs another field
+        let rig = RigBox.make("a4-5b-no-marked-new-proc-and-other")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let fieldA = FakeField()
+        let fieldB = FakeField()
+        let kb1 = rig.makeKeyboard(instanceId: "kb-a4-5b-1", lease: KeyTaoVoiceLeaseCoordinator())
+        kb1.activate()
+        rig.recognizer.nextFinishResult = "新进程回原框"
+        startWarmDictationWithMarkedText(rig: rig, kb: kb1, field: fieldA, dictationId: "a4-d5b", fixed: "")
+        _ = kb1.handleLeave(event: .hostDidEnterBackground, proxy: fieldA, currentDocument: fieldA.documentId)
+        kb1.deactivate()
+
+        rig.core.handleScreenLocked()
+        rig.drain()
+
+        // New process opens in field B first -> must write NOTHING to field B!
+        let kbOther = rig.makeKeyboard(instanceId: "kb-a4-5b-other", lease: KeyTaoVoiceLeaseCoordinator())
+        let retOther = kbOther.syncOnAppearWithDiagnostics(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(fieldB.visibleText == "" && retOther.fieldStatus == .other,
+              "A4-5b: another field gets nothing and logs other")
+
+        // Separate run: new process returns directly to same field A -> words arrive once!
+        let rig2 = RigBox.make("a4-5c-no-marked-new-proc-same")
+        defer { rig2.cleanup() }
+        let fieldA2 = FakeField()
+        let kbOld = rig2.makeKeyboard(instanceId: "kb-old", lease: KeyTaoVoiceLeaseCoordinator())
+        kbOld.activate()
+        rig2.recognizer.nextFinishResult = "重启键盘后到达"
+        startWarmDictationWithMarkedText(rig: rig2, kb: kbOld, field: fieldA2, dictationId: "a4-d5c", fixed: "")
+        _ = kbOld.handleLeave(event: .viewWillDisappear, proxy: fieldA2, currentDocument: fieldA2.documentId)
+        kbOld.deactivate()
+        rig2.core.handleScreenLocked()
+        rig2.drain()
+
+        let kbNew = rig2.makeKeyboard(instanceId: "kb-new", lease: KeyTaoVoiceLeaseCoordinator())
+        let retSame = kbNew.syncOnAppearWithDiagnostics(proxy: fieldA2, currentDocument: fieldA2.documentId, fieldAllowsVoice: true)
+        check(fieldA2.committed == "重启键盘后到达" && retSame.fieldStatus == .same,
+              "A4-5c: new keyboard process on same field receives finished words once")
+    }
+
+    // A4-6: Jump to the App — all three leave events fire, MUST NOT end the dictation!
+    do {
+        let rig = RigBox.make("a4-6-jump-leaves-do-not-cancel")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = true
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-6", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        let start = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "a4-d6-jump")
+        guard case .openedApp(_, let url) = start else {
+            check(false, "A4-6: expected jump openApp")
+            return
+        }
+
+        // All three leave events fire as host goes background to open KeyTao App
+        let l1 = kb.handleLeave(event: .hostWillResignActive, proxy: fieldA, currentDocument: fieldA.documentId)
+        let l2 = kb.handleLeave(event: .hostDidEnterBackground, proxy: fieldA, currentDocument: fieldA.documentId)
+        let l3 = kb.handleLeave(event: .viewWillDisappear, proxy: fieldA, currentDocument: fieldA.documentId)
+        kb.deactivate()
+        check(!l1.committed && !l2.committed && !l3.committed, "A4-6: none of the leave events cancel jump")
+
+        rig.appForeground = true
+        rig.core.handleDictateURL(url)
+        rig.drain()
+        check(rig.core.statusSnapshot().recording && rig.audio.isRunning, "A4-6: App is actively recording after jump")
+
+        rig.appForeground = false
+        rig.core.handleDidEnterBackground()
+        rig.drain()
+
+        // User returns to Field A -> dictation works end-to-end
+        _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.nextFinishResult = "跳转回来正常说话"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "跳转回来", open: "正常说话", level: 0.5, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "跳转回来正常说话" && fieldA.marked == "", "A4-6: jump dictation completes cleanly")
+    }
+
+    // A4-7: Dictation finishes while warm idle, then phone locks BEFORE keyboard returns -> unclaimed text preserved!
+    do {
+        let rig = RigBox.make("a4-7-finished-just-before-lock")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-a4-7", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+        rig.recognizer.nextFinishResult = "刚说完就锁屏"
+        startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "a4-d7", fixed: "")
+        _ = kb.handleLeave(event: .viewWillDisappear, proxy: fieldA, currentDocument: fieldA.documentId)
+        kb.deactivate()
+
+        // App finishes via 2s pause while keyboard is away (now warm idle with unclaimed terminalText)
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "刚说完就锁屏", open: "", level: 0.3, heard: true, silenceMs: 2000))
+        rig.drain()
+        check(rig.audio.isRunning && rig.store.readState()?.phase == .finished, "A4-7 setup: finished and warm")
+
+        // Phone locks before keyboard returns -> stops mic, preserves unclaimed finished text!
+        rig.core.handleScreenLocked()
+        rig.drain()
+        let stAfterLock = rig.store.readState()
+        check(!rig.audio.isRunning && stAfterLock?.sessionAlive == false && stAfterLock?.phase == .finished && stAfterLock?.fixed == "刚说完就锁屏",
+              "A4-7: lock while warm idle stops mic without wiping unclaimed finished words")
+
+        _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "刚说完就锁屏", "A4-7: unclaimed finished words arrive once on return")
+    }
+}
+
+// =========================================================================
+// FAULT INJECTIONS F8–F13 (Amendment 4)
+// =========================================================================
+
+private func testFaultF8TripleSequentialLeaveOnlyFirstActs() {
+    let rig = RigBox.make("fault-f8-triple-leave")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-f8", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "d-f8", fixed: "三重离开事件", open: "")
+
+    let eventsBefore = fieldA.events.count
+    let r1 = kb.handleLeave(event: .hostWillResignActive, proxy: fieldA, currentDocument: fieldA.documentId)
+    let cmdSeqAfter1 = rig.store.readCommand()?.seq ?? 0
+    let r2 = kb.handleLeave(event: .hostDidEnterBackground, proxy: fieldA, currentDocument: fieldA.documentId)
+    let r3 = kb.handleLeave(event: .viewWillDisappear, proxy: fieldA, currentDocument: fieldA.documentId)
+    let cmdSeqAfter3 = rig.store.readCommand()?.seq ?? 0
+    rig.drain()
+
+    let leaveProxyCalls = Array(fieldA.events.dropFirst(eventsBefore))
+    check(r1.hadMarkedText && r1.committed && !r2.hadMarkedText && !r2.committed && !r3.hadMarkedText && !r3.committed,
+          "F8: only first leave event acts across WillResignActive -> DidEnterBackground -> viewWillDisappear")
+    check(leaveProxyCalls == ["unmark"] && cmdSeqAfter1 == cmdSeqAfter3,
+          "F8: unmarkText and cancel command emitted strictly once")
+    check(fieldA.committed == "三重离开事件" && fieldA.marked == "", "F8: text kept once")
+}
+
+private func testFaultF9ProcessKilledWhileLockedWithLateFinalNoDoubling() {
+    let rig = RigBox.make("fault-f9-killed-process-late-final")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = false
+
+    let fieldA = FakeField()
+    let kb1 = rig.makeKeyboard(instanceId: "kb-f9-old", lease: KeyTaoVoiceLeaseCoordinator())
+    kb1.activate()
+    rig.recognizer.nextFinishResult = "旧进程已保留的文本加尾巴"
+    startWarmDictationWithMarkedText(rig: rig, kb: kb1, field: fieldA, dictationId: "d-f9", fixed: "旧进程已保留的文本", open: "")
+
+    // Old keyboard commits via unmarkText on leave (host keeps text as normal text)
+    let leave = kb1.handleLeave(event: .hostWillResignActive, proxy: fieldA, currentDocument: fieldA.documentId)
+    check(leave.committed && fieldA.committed == "旧进程已保留的文本" && fieldA.marked == "",
+          "F9 setup: host holds normal text after leave")
+
+    // Fault: App misses cancel and receives handleScreenLocked first, publishing late finished state
+    rig.core.handleScreenLocked()
+    rig.drain()
+    check(rig.store.readState()?.phase == .finished && rig.store.readState()?.fixed == "旧进程已保留的文本加尾巴",
+          "F9 setup: App published late final text while locked")
+
+    // Old keyboard process is terminated while locked; fresh process kb2 starts on unlock in same field
+    let kb2 = rig.makeKeyboard(instanceId: "kb-f9-new", lease: KeyTaoVoiceLeaseCoordinator())
+    let ret = kb2.syncOnAppearWithDiagnostics(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "旧进程已保留的文本" && fieldA.marked == "",
+          "F9: new keyboard process does NOT double text already kept by host (got '\(fieldA.visibleText)')")
+    check(ret.summary?.ignoredReason == "already_committed" && ret.fieldStatus == .same,
+          "F9: disk claims.json caught duplicate commit and reported same field")
+
+    // App tick scrubs state.json cleanly
+    rig.clock.advance(by: 0.8)
+    rig.appTick()
+    check((rig.store.readState()?.fixed ?? "").isEmpty, "F9: state.json scrubbed after committed check")
+}
+
+private func testFaultF10LeaveAfterDocumentSwitchedDoesNotTouchOtherField() {
+    let rig = RigBox.make("fault-f10-wrong-field-leave")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let fieldA = FakeField()
+    let fieldB = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-f10", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "d-f10", fixed: "属于甲框", open: "")
+
+    // Fault: host already swapped documentIdentifier to fieldB when leave fires
+    let leave = kb.handleLeave(event: .viewWillDisappear, proxy: fieldB, currentDocument: fieldB.documentId)
+    check(!leave.hadMarkedText && !leave.committed && fieldB.events.isEmpty && fieldB.visibleText == "",
+          "F10: wrong-field leave refuses to touch fieldB proxy")
+}
+
+private func testFaultF11BgTaskExpiryDuringLockFinalRecognition() {
+    let rig = RigBox.make("fault-f11-bg-expiry-on-lock")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = false
+
+    let finishEntered = DispatchSemaphore(value: 0)
+    let allowFinish = DispatchSemaphore(value: 0)
+    rig.recognizer.nextFinishResult = "超时后才返回的文本"
+
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-f11", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "d-f11", fixed: "锁屏转换", open: "中超时")
+    // Simulate App-only lock where keyboard didn't get leave event
+    kb.deactivate()
+
+    rig.recognizer.onFinishGate = {
+        finishEntered.signal()
+        allowFinish.wait()
+    }
+    rig.core.handleScreenLocked()
+    finishEntered.wait()
+    rig.core.queue.sync {}
+    check(!rig.audio.isRunning && rig.bgTasks.activeCount == 1,
+          "F11 setup: mic stopped and bg task held during lock-triggered recognition")
+
+    // Fault: iOS expires background task before finishSession returns
+    rig.bgTasks.triggerExpiration()
+    let stExp = rig.store.readState()
+    check(stExp?.phase == .interrupted && stExp?.fixed == "锁屏转换中超时" && stExp?.sessionAlive == false,
+          "F11: bg expiry publishes words so far as interrupted")
+    check(rig.bgTasks.activeCount == 0 && rig.diagnostics.last?.reason == "bg_task_expired",
+          "F11: bg task ended and diagnostic emitted with bg_task_expired")
+
+    allowFinish.signal()
+    rig.drain()
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "锁屏转换中超时" && fieldA.marked == "",
+          "F11: words so far committed once and late finishSession result ignored")
+}
+
+private func testFaultF12LockDuringLoadingAndRecordingPreservesBufferedAudio() {
+    let rig = RigBox.make("fault-f12-lock-loading-preserves-buffer")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = false
+
+    let openEntered = DispatchSemaphore(value: 0)
+    let allowOpen = DispatchSemaphore(value: 0)
+    rig.recognizer.onOpenGate = { openEntered.signal(); allowOpen.wait() }
+    rig.recognizer.nextFinishResult = "加载期锁屏保留录音"
+
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-f12", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    let start = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-f12")
+    if case .openedApp(_, let u) = start { rig.core.handleDictateURL(u) }
+    openEntered.wait()
+    rig.core.queue.sync {}
+    rig.appForeground = false
+    rig.core.handleDidEnterBackground()
+    rig.core.queue.sync {}
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+    // User speaks while model is still loading (no underlined text yet)
+    rig.audio.feed(samples: Array(repeating: Int16(55), count: 160))
+    _ = kb.handleLeave(event: .viewWillDisappear, proxy: fieldA, currentDocument: fieldA.documentId)
+    kb.deactivate()
+
+    // Fault: phone locks while still in .loadingAndRecording
+    rig.core.handleScreenLocked()
+    rig.core.queue.sync {}
+    check(!rig.audio.isRunning && rig.bgTasks.activeCount == 1,
+          "F12: mic stopped immediately and bg task started during load+convert")
+
+    // Model finishes loading -> must transcribe buffered 160 samples and publish finished!
+    rig.recognizer.onOpenGate = nil
+    allowOpen.signal()
+    rig.drain()
+    let kept = rig.recognizer.pushedSamples.filter { $0 == 55 }.count
+    let st = rig.store.readState()
+    check(kept == 160 && st?.phase == .finished && st?.fixed == "加载期锁屏保留录音" && st?.reason == "screen_locked" && rig.bgTasks.activeCount == 0,
+          "F12: buffered audio preserved and transcribed after lock during model load (kept=\(kept))")
+
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "加载期锁屏保留录音", "F12: words arrive once on return to same field")
+}
+
+private func testFaultF13DiagnosticsPrivacyAndLogToggle() {
+    let rig = RigBox.make("fault-f13-diagnostics-privacy")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+    rig.audioRoute = "in:HeadsetMic,out:Headphones"
+
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-f13", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    rig.recognizer.nextFinishResult = "机密口令12345"
+    startWarmDictationWithMarkedText(rig: rig, kb: kb, field: fieldA, dictationId: "secret-dict-id-999", fixed: "")
+
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "机密", open: "口令", level: 0.15, heard: true, silenceMs: 100))
+    rig.drain()
+    rig.clock.advance(by: 0.4)
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "机密口令", open: "12345", level: 0.75, heard: true, silenceMs: 650))
+    rig.drain()
+    rig.clock.advance(by: 0.4)
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "机密口令", open: "12345", level: 0.45, heard: true, silenceMs: 1100))
+    rig.drain()
+
+    rig.core.handleScreenLocked()
+    rig.drain()
+
+    let logText = (try? String(contentsOf: rig.logWriter.logFileURL, encoding: .utf8)) ?? ""
+    check(!logText.isEmpty, "F13: keytao-ios-voice.log written")
+    check(!logText.contains("机密口令12345") && !logText.contains("机密") && !logText.contains("secret-dict-id-999") && !logText.contains(rig.model.path),
+          "F13: diagnostics log leaks NO words, dictation IDs, or model paths")
+    if let line = logText.split(separator: "\n").last,
+       let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
+        check(obj["reason"] as? String == "screen_locked"
+              && obj["heard"] as? Bool == true
+              && (obj["last_silence_ms"] as? Int) == 1100
+              && obj["route"] as? String == "in:HeadsetMic,out:Headphones"
+              && (obj["level_3s_count"] as? Int) == 3,
+              "F13: JSONL diagnostic line carries reason, heard, last_silence_ms, level stats, and generic route")
+    } else {
+        check(false, "F13: diagnostics log must be valid JSONL")
+    }
+}
+
 @main
 struct VoiceCrossTestRunner {
     static func main() {
@@ -2467,6 +3011,13 @@ struct VoiceCrossTestRunner {
         testFaultF4RunSyncOnQueueFromCoreQueue()
         testFaultF7LockWhileConvertingDuringModelLoadKeepsBufferedSound()
         testWalkthroughScenariosBothRealSides()
+        testAmendment4LockAndLeaveScenarios()
+        testFaultF8TripleSequentialLeaveOnlyFirstActs()
+        testFaultF9ProcessKilledWhileLockedWithLateFinalNoDoubling()
+        testFaultF10LeaveAfterDocumentSwitchedDoesNotTouchOtherField()
+        testFaultF11BgTaskExpiryDuringLockFinalRecognition()
+        testFaultF12LockDuringLoadingAndRecordingPreservesBufferedAudio()
+        testFaultF13DiagnosticsPrivacyAndLogToggle()
 
         if failCount == 0 {
             print("ALL VOICE CROSS TESTS PASSED (\(passCount) assertions)")
