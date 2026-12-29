@@ -372,6 +372,29 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         self.stackItemHeight = try container.decodeIfPresent(CGFloat.self, forKey: .stackItemHeight)
         self.row = try container.decodeIfPresent(Int.self, forKey: .row)
     }
+
+    /// Preview label taken from `slots` only for real four-way flick keys
+    /// (horizontal swipe bindings plus at least one side slot).
+    func fourWaySlotPreviewText(for direction: KeyTaoSwipeDirection, english: Bool) -> String? {
+        guard !english,
+              let slots,
+              swipeLeft != nil || swipeRight != nil,
+              slots.centerLeft?.isEmpty == false || slots.centerRight?.isEmpty == false else {
+            return nil
+        }
+        switch direction {
+        case .left where swipeLeft != nil:
+            return slots.centerLeft?.isEmpty == false ? slots.centerLeft : nil
+        case .up where swipeUp != nil:
+            return slots.topCenter?.isEmpty == false ? slots.topCenter : nil
+        case .right where swipeRight != nil:
+            return slots.centerRight?.isEmpty == false ? slots.centerRight : nil
+        case .down where swipeDown != nil:
+            return slots.bottomCenter?.isEmpty == false ? slots.bottomCenter : nil
+        default:
+            return nil
+        }
+    }
 }
 
 public enum KeyTaoEnterKeyBehavior {
@@ -465,6 +488,21 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
 
     public var keyboardHeightScaleFactor: CGFloat {
         CGFloat(keyboardHeightScale) / 100
+    }
+
+    /// Whether updating to `other` changes the keyboard layout so in-flight
+    /// touches, previews, and alternate panels must be cleared.
+    public func requiresTouchReset(for other: KeyTaoIOSImeConfig) -> Bool {
+        keyboardHeightScale != other.keyboardHeightScale
+            || id != other.id
+            || variantId != other.variantId
+            || numberRowEnabled != other.numberRowEnabled
+            || numberRow != other.numberRow
+            || rows != other.rows
+            || asciiRows != other.asciiRows
+            || numberRows != other.numberRows
+            || symbolRows != other.symbolRows
+            || customRows != other.customRows
     }
 
     private enum CodingKeys: String, CodingKey {

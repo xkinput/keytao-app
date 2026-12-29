@@ -31,6 +31,7 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView)
     func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView)
 }
 
 extension KeyTaoIOSKeyboardViewDelegate {
@@ -38,6 +39,7 @@ extension KeyTaoIOSKeyboardViewDelegate {
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {}
 }
 
 private final class KeyTaoActivatingAccessibilityElement: UIAccessibilityElement {
@@ -574,6 +576,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var drawingRect: CGRect? = nil
         var pageIndex: Int = 0
         var label: String = ""
+        var accessibilityLabel: String? = nil
         var comment: String?
         var clipboardKey: String? = nil
         var selected: Bool = false
@@ -719,6 +722,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var keyGlassViews: [UIVisualEffectView] = []
     private final class FeedbackOverlayView: UIView {
         weak var owner: KeyTaoIOSKeyboardView?
+        var recordInvalidationsForTesting = false
+        var invalidatedRectsForTesting: [CGRect] = []
+        var fullRedrawCountForTesting = 0
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -732,13 +738,43 @@ final class KeyTaoIOSKeyboardView: UIView {
 
         required init?(coder: NSCoder) { nil }
 
+        override func setNeedsDisplay() {
+            if recordInvalidationsForTesting {
+                fullRedrawCountForTesting += 1
+            }
+            super.setNeedsDisplay()
+        }
+
+        override func setNeedsDisplay(_ rect: CGRect) {
+            if recordInvalidationsForTesting {
+                invalidatedRectsForTesting.append(rect)
+            }
+            super.setNeedsDisplay(rect)
+        }
+
         override func draw(_ rect: CGRect) {
-            owner?.drawKeyFeedbackOverlays()
+            owner?.drawKeyFeedbackOverlays(in: rect)
         }
     }
 
     private let dismissKeyboardButton = UIButton(type: .system)
     private let feedbackOverlayView = FeedbackOverlayView()
+    private var feedbackOverlayState = KeyTaoFeedbackOverlayDirtyState()
+    var recordInvalidationsForTesting = false {
+        didSet {
+            feedbackOverlayView.recordInvalidationsForTesting = recordInvalidationsForTesting
+            if recordInvalidationsForTesting {
+                keyboardInvalidatedRectsForTesting.removeAll()
+                keyboardFullRedrawCountForTesting = 0
+                feedbackOverlayView.invalidatedRectsForTesting.removeAll()
+                feedbackOverlayView.fullRedrawCountForTesting = 0
+            }
+        }
+    }
+    private(set) var keyboardInvalidatedRectsForTesting: [CGRect] = []
+    private(set) var keyboardFullRedrawCountForTesting = 0
+    var overlayInvalidatedRectsForTesting: [CGRect] { feedbackOverlayView.invalidatedRectsForTesting }
+    var overlayFullRedrawCountForTesting: Int { feedbackOverlayView.fullRedrawCountForTesting }
     private var alternatePanelTapTouch: (tapID: ObjectIdentifier, ownerID: ObjectIdentifier)?
     var replacesToolbarWithCloudBar = false {
         didSet {
@@ -1198,7 +1234,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(config: KeyTaoIOSImeConfig) {
-        if self.config.keyboardHeightScale != config.keyboardHeightScale {
+        if self.config.requiresTouchReset(for: config) {
             clearActiveTouches()
             keyRects = []
             keyRectsCategorized = false
@@ -1656,10 +1692,15 @@ final class KeyTaoIOSKeyboardView: UIView {
     /// Frame of the "switch keyboard" key in this view's coordinate space, so
     /// that the controller can park its handleInputModeList overlay on it.
     func inputModeSwitchKeyFrame() -> CGRect? {
-        guard !candidatePanelExpanded, !functionPanelActive else {
+        guard showsInputModeSwitchKey, !candidatePanelExpanded, !functionPanelActive else {
             return nil
         }
-        return keyRects.first { $0.spec.action?.type == KeyTaoCommandType.keyboardPicker }?.rect
+        guard let rect = keyRects.first(where: {
+            $0.role == .key && $0.spec.action?.type == KeyTaoCommandType.keyboardPicker
+        })?.rect, !rect.isEmpty else {
+            return nil
+        }
+        return rect
     }
 
     private var usesKeywordStore: Bool {
@@ -1992,32 +2033,51 @@ final class KeyTaoIOSKeyboardView: UIView {
         let frame = host === self ? bounds : convert(bounds, to: host)
         if feedbackOverlayView.frame != frame {
             feedbackOverlayView.frame = frame
+            feedbackOverlayState.reset()
         }
     }
 
-    private var hasKeyFeedbackOverlay: Bool {
-        guard !candidatePanelExpanded else { return false }
-        return activeTouches.values.contains { touch in
-            touch.alternatePanel != nil || previewText(for: touch) != nil
-        }
+    private func alternatePanelDrawingBounds(_ rect: CGRect) -> CGRect {
+        let base = keyDrawingBounds(rect)
+        return base.union(base.offsetBy(dx: 0, dy: 6))
     }
 
-    private func syncFeedbackOverlay(dirtyRect: CGRect? = nil) {
-        let visible = hasKeyFeedbackOverlay
-        let wasHidden = feedbackOverlayView.isHidden
-        feedbackOverlayView.isHidden = !visible
-        guard visible else { return }
-        syncFeedbackOverlayFrame()
-        if let host = feedbackOverlayView.superview {
-            if host === self {
-                bringSubviewToFront(feedbackOverlayView)
+    private func currentFeedbackOverlayRect() -> CGRect? {
+        guard !candidatePanelExpanded else { return nil }
+        var unionRect: CGRect?
+        for touch in activeTouches.values {
+            let rect: CGRect
+            if let panel = touch.alternatePanel {
+                rect = alternatePanelDrawingBounds(panel.rect)
+            } else if previewText(for: touch) != nil {
+                rect = bubbleDrawingBounds(keyPreviewRect(for: touch.key))
             } else {
-                host.bringSubviewToFront(feedbackOverlayView)
+                continue
             }
+            unionRect = unionRect.map { $0.union(rect) } ?? rect
         }
-        if wasHidden || dirtyRect == nil {
-            feedbackOverlayView.setNeedsDisplay()
-        } else if let dirtyRect {
+        return unionRect
+    }
+
+    private func syncFeedbackOverlay() {
+        let transition = feedbackOverlayState.sync(currentRect: currentFeedbackOverlayRect())
+        if transition.isHidden {
+            if let dirtyRect = transition.dirtyRect {
+                feedbackOverlayView.setNeedsDisplay(dirtyRect)
+            }
+            if !feedbackOverlayView.isHidden {
+                feedbackOverlayView.isHidden = true
+            }
+            return
+        }
+        syncFeedbackOverlayFrame()
+        if feedbackOverlayView.isHidden {
+            feedbackOverlayView.isHidden = false
+        }
+        if let host = feedbackOverlayView.superview, host.subviews.last !== feedbackOverlayView {
+            host.bringSubviewToFront(feedbackOverlayView)
+        }
+        if let dirtyRect = transition.dirtyRect {
             feedbackOverlayView.setNeedsDisplay(dirtyRect)
         }
     }
@@ -2407,13 +2467,19 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     override func setNeedsDisplay() {
+        if recordInvalidationsForTesting {
+            keyboardFullRedrawCountForTesting += 1
+        }
         super.setNeedsDisplay()
+        // Opening a panel or dragging the keyboard hides the preview without a touch event.
         syncFeedbackOverlay()
     }
 
     override func setNeedsDisplay(_ rect: CGRect) {
+        if recordInvalidationsForTesting {
+            keyboardInvalidatedRectsForTesting.append(rect)
+        }
         super.setNeedsDisplay(rect)
-        syncFeedbackOverlay(dirtyRect: rect)
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -2545,7 +2611,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             activeTouches[id] = touch
             dispatchKeyCommand(resolveLongPressCommand(touch.key.spec))
         }
-        setNeedsDisplay()
+        syncFeedbackOverlay()
+        setNeedsDisplay(keyDrawingBounds(touch.key.rect))
     }
 
     func tapForTesting(at point: CGPoint, timestamp: TimeInterval = 1.0) {
@@ -2783,6 +2850,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         backgroundColor = .clear
         rebuildInteractiveRects()
         layoutCandidateBackdrop()
+        syncFeedbackOverlay()
         setNeedsDisplay()
     }
 
@@ -3765,13 +3833,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 if keyChanged || previousPreview != updatedPreview {
                     #if canImport(UIKit)
                     prunePressFxSnapshots()
+                    syncFeedbackOverlay()
                     #endif
-                    if previousPreview != nil {
-                        setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: currentTouch.key)))
-                    }
-                    if updatedPreview != nil {
-                        setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: updatedTouch.key)))
-                    }
                 }
             } else {
                 invalidateKeyTouchFeedback(currentTouch)
@@ -3783,7 +3846,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let panel = currentTouch.alternatePanel {
             updateAlternateSelection(identifier: identifier, at: point)
             if panel.selectedIndex != activeTouches[identifier]?.alternatePanel?.selectedIndex {
-                setNeedsDisplay(keyDrawingBounds(panel.rect))
+                #if canImport(UIKit)
+                syncFeedbackOverlay()
+                #endif
             }
             return
         }
@@ -3838,7 +3903,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         defer { if hasPressFx { wakePressFxReleases() } }
         #endif
         if touch.stackDrag != nil { updateKeyTouchMove(identifier: identifier, point: point) }
-        invalidateKeyTouchFeedback(touch)
+        setNeedsDisplay(keyDrawingBounds(touch.key.rect))
         activeTouches.move(identifier) { $0.currentTouchPoint = point }
         if activeTouches[identifier]?.backspaceGestureConsumed == true {
             _ = handleBackspaceDrag(identifier: identifier, at: point)
@@ -4238,31 +4303,29 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func updateAlternatePanelTapSelection(ownerID: ObjectIdentifier, at point: CGPoint) {
         var changed = false
-        var dirtyRect: CGRect?
+        var needsOverlaySync = false
         activeTouches.move(ownerID) { touch in
             guard var panel = touch.alternatePanel else { return }
             let nextIndex = alternatePanelItemIndex(in: panel, at: point)
             if panel.selectedIndex != nextIndex {
                 panel.selectedIndex = nextIndex
                 changed = nextIndex != nil
-                dirtyRect = keyDrawingBounds(panel.rect)
+                needsOverlaySync = true
             }
             touch.alternatePanel = panel
         }
         if changed {
             performSelectionFeedback()
         }
-        if let dirtyRect {
-            setNeedsDisplay(dirtyRect)
+        if needsOverlaySync {
+            syncFeedbackOverlay()
         }
     }
 
     private func finishAlternatePanelTap(ownerID: ObjectIdentifier, at point: CGPoint) {
         var committedCommand: KeyTaoKeyCommand?
-        var dirtyRect: CGRect?
         activeTouches.move(ownerID) { touch in
             guard let panel = touch.alternatePanel else { return }
-            dirtyRect = keyDrawingBounds(panel.rect)
             if let index = alternatePanelItemIndex(in: panel, at: point) {
                 committedCommand = panel.options[index].command
                 touch.alternatePanel = nil
@@ -4273,9 +4336,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             performSelectionFeedback(playSound: false)
             dispatchKeyCommand(command)
             clearOneShotShift(after: command)
-        }
-        if let dirtyRect {
-            setNeedsDisplay(dirtyRect)
         }
         syncFeedbackOverlay()
     }
@@ -4422,6 +4482,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         statusMessageDismissRect = barContent == .statusMessage ? statusMessageDismissLayout() : nil
         layoutKeyGlass()
+        delegate?.keyboardViewDidUpdateInteractiveRects(self)
     }
 
     private var candidateBarMessage: String? {
@@ -4639,100 +4700,109 @@ final class KeyTaoIOSKeyboardView: UIView {
         let keywordSnapshot: KeyTaoIOSKeywordStore.Snapshot? = (keyRectsCategorized || isEmojiSearching)
             ? KeyTaoIOSKeywordStore.shared.snapshot()
             : nil
-        for (keyIndex, key) in keyRects.enumerated() {
-            let visibleRect: CGRect
-            switch key.role {
-            case .tabItem:
-                visibleRect = key.rect.intersection(browseTabViewport)
-            case .browseCell:
-                visibleRect = key.rect.intersection(viewport)
-            case .searchResult:
-                visibleRect = key.rect.intersection(searchResultViewport)
-            default:
-                visibleRect = key.sticky || !keyRectsCategorized ? key.rect : key.rect.intersection(viewport)
-            }
-            guard !visibleRect.isEmpty else { continue }
-            if let stack = key.spec.stack, !stack.isEmpty {
-                let layout = stackLayout(key)
-                let offset = layout.offset(stackOffsets[keyIndex] ?? 0)
-                for (index, item) in stack.enumerated() {
-                    let frame = layout.rect(for: index, viewport: key.rect, offset: offset).intersection(visibleRect)
-                    guard !frame.isEmpty else { continue }
-                    let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
-                    element.accessibilityFrameInContainerSpace = frame
-                    element.accessibilityTraits = [.button, .keyboardKey]
-                    element.accessibilityLabel = stackLabelForMode(item)
-                    element.activation = { [weak self] in
-                        guard let self else { return false }
-                        self.performPressFeedback()
-                        self.activateStackItem(item)
-                        return true
-                    }
-                    element.accessibilityCustomActions = [-1, 1].compactMap { direction in
-                        let next = layout.offset(offset + CGFloat(direction) * key.rect.height)
-                        guard next != offset else { return nil }
-                        return UIAccessibilityCustomAction(name: direction > 0 ? "后面的符号" : "前面的符号") { [weak self] _ in
+        if !candidatePanelExpanded {
+            for (keyIndex, key) in keyRects.enumerated() {
+                let visibleRect: CGRect
+                switch key.role {
+                case .tabItem:
+                    visibleRect = key.rect.intersection(browseTabViewport)
+                case .browseCell:
+                    visibleRect = key.rect.intersection(viewport)
+                case .searchResult:
+                    visibleRect = key.rect.intersection(searchResultViewport)
+                default:
+                    visibleRect = key.sticky || !keyRectsCategorized ? key.rect : key.rect.intersection(viewport)
+                }
+                guard !visibleRect.isEmpty else { continue }
+                if let stack = key.spec.stack, !stack.isEmpty {
+                    let layout = stackLayout(key)
+                    let offset = layout.offset(stackOffsets[keyIndex] ?? 0)
+                    for (index, item) in stack.enumerated() {
+                        let frame = layout.rect(for: index, viewport: key.rect, offset: offset).intersection(visibleRect)
+                        guard !frame.isEmpty else { continue }
+                        let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+                        element.accessibilityFrameInContainerSpace = frame
+                        element.accessibilityTraits = [.button, .keyboardKey]
+                        element.accessibilityLabel = stackLabelForMode(item)
+                        element.activation = { [weak self] in
                             guard let self else { return false }
-                            self.stackOffsets[keyIndex] = next
-                            self.accessibilityElementsDirty = true
-                            self.layoutKeyGlass()
-                            self.setNeedsDisplay(key.rect)
-                            UIAccessibility.post(notification: .layoutChanged, argument: nil)
+                            self.performPressFeedback()
+                            self.activateStackItem(item)
                             return true
                         }
+                        element.accessibilityCustomActions = [-1, 1].compactMap { direction in
+                            let next = layout.offset(offset + CGFloat(direction) * key.rect.height)
+                            guard next != offset else { return nil }
+                            return UIAccessibilityCustomAction(name: direction > 0 ? "后面的符号" : "前面的符号") { [weak self] _ in
+                                guard let self else { return false }
+                                self.stackOffsets[keyIndex] = next
+                                self.accessibilityElementsDirty = true
+                                self.layoutKeyGlass()
+                                self.setNeedsDisplay(key.rect)
+                                UIAccessibility.post(notification: .layoutChanged, argument: nil)
+                                return true
+                            }
+                        }
+                        elements.append(element)
                     }
-                    elements.append(element)
+                    continue
                 }
-                continue
-            }
-            let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
-            element.accessibilityFrameInContainerSpace = visibleRect
-            var traits: UIAccessibilityTraits = isUnsupportedEditKey(key.spec)
-                ? [.button, .keyboardKey, .notEnabled]
-                : [.button, .keyboardKey]
-            if key.role == .tabItem || key.role == .browseSegment || key.role == .tabAction {
-                traits = .button
-            }
-            if isActiveKey(key.spec) { traits.insert(.selected) }
-            element.accessibilityTraits = traits
-            element.accessibilityIdentifier = keyAccessibilityIdentifier(key.spec)
-            if key.role == .browseCell || key.role == .searchResult {
-                let ch = (key.spec.value?.isEmpty == false ? key.spec.value! : key.spec.label)
-                let isEmoji = key.role == .searchResult ? key.isEmojiResult : isEmojiLayer
-                let primaryKeyword = keywordSnapshot.flatMap {
-                    (isEmoji ? $0.baseEmojiIndex : $0.baseSymbolIndex).firstKeyword(for: ch)
+                let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+                element.accessibilityFrameInContainerSpace = visibleRect
+                var traits: UIAccessibilityTraits = isUnsupportedEditKey(key.spec)
+                    ? [.button, .keyboardKey, .notEnabled]
+                    : [.button, .keyboardKey]
+                if key.role == .tabItem || key.role == .browseSegment || key.role == .tabAction {
+                    traits = .button
                 }
-                element.accessibilityLabel = primaryKeyword ?? ch
-            } else {
-                element.accessibilityLabel = keyAccessibilityLabel(key.spec)
-            }
-            if actionForMode(key.spec).type == KeyTaoCommandType.mode,
-               Self.fixedModeIsEnglish(actionForMode(key.spec).value) == nil {
-                element.accessibilityHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
-            }
-            if voiceDisplayPhase == .idle && isVoiceInputOffered(key.spec) {
-                element.accessibilityCustomActions = [
-                    UIAccessibilityCustomAction(name: "语音输入") { [weak self] _ in
-                        guard let self else { return false }
-                        return self.delegate?.keyboardViewDidRequestVoiceInput(self) ?? false
+                if isActiveKey(key.spec) { traits.insert(.selected) }
+                element.accessibilityTraits = traits
+                element.accessibilityIdentifier = keyAccessibilityIdentifier(key.spec)
+                if key.role == .browseCell || key.role == .searchResult {
+                    let ch = (key.spec.value?.isEmpty == false ? key.spec.value! : key.spec.label)
+                    let isEmoji = key.role == .searchResult ? key.isEmojiResult : isEmojiLayer
+                    let primaryKeyword = keywordSnapshot.flatMap {
+                        (isEmoji ? $0.baseEmojiIndex : $0.baseSymbolIndex).firstKeyword(for: ch)
                     }
-                ]
-            }
-            element.activation = { [weak self] in
-                guard let self, !self.isUnsupportedEditKey(key.spec) else {
-                    return false
+                    element.accessibilityLabel = primaryKeyword ?? ch
+                } else {
+                    element.accessibilityLabel = keyAccessibilityLabel(key.spec)
                 }
-                if self.voiceDisplayPhase == .listening && self.isSpaceKey(key.spec) {
-                    self.delegate?.keyboardViewDidRequestVoiceFinish(self)
+                if actionForMode(key.spec).type == KeyTaoCommandType.mode,
+                   Self.fixedModeIsEnglish(actionForMode(key.spec).value) == nil {
+                    element.accessibilityHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
+                }
+                var customActions: [UIAccessibilityCustomAction] = []
+                if voiceDisplayPhase == .idle && isVoiceInputOffered(key.spec) {
+                    customActions.append(
+                        UIAccessibilityCustomAction(name: "语音输入") { [weak self] _ in
+                            guard let self else { return false }
+                            return self.delegate?.keyboardViewDidRequestVoiceInput(self) ?? false
+                        }
+                    )
+                }
+                if key.role == .key && horizontalSwipeEnabled(key.spec) && !isUnsupportedEditKey(key.spec) {
+                    customActions.append(contentsOf: fourWayFlickAccessibilityActions(for: key))
+                }
+                if !customActions.isEmpty {
+                    element.accessibilityCustomActions = customActions
+                }
+                element.activation = { [weak self] in
+                    guard let self, !self.isUnsupportedEditKey(key.spec) else {
+                        return false
+                    }
+                    if self.voiceDisplayPhase == .listening && self.isSpaceKey(key.spec) {
+                        self.delegate?.keyboardViewDidRequestVoiceFinish(self)
+                        return true
+                    }
+                    if self.voiceDisplayPhase != .idle {
+                        self.delegate?.keyboardViewDidUserInteract(self)
+                    }
+                    self.activateAccessibilityKey(key)
                     return true
                 }
-                if self.voiceDisplayPhase != .idle {
-                    self.delegate?.keyboardViewDidUserInteract(self)
-                }
-                self.activateAccessibilityKey(key)
-                return true
+                elements.append(element)
             }
-            elements.append(element)
         }
         for group in expandedChoiceGroups {
             guard !group.title.isEmpty, let frame = group.clippedTitleRect else { continue }
@@ -4769,7 +4839,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 element.accessibilityValue = candidate.selected ? "开" : "关"
             }
             element.accessibilityIdentifier = "keytao-candidate-\(candidate.identifierIndex)"
-            element.accessibilityLabel = [candidate.label, candidate.comment]
+            element.accessibilityLabel = candidate.accessibilityLabel ?? [candidate.label, candidate.comment]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: "，")
@@ -4896,6 +4966,45 @@ final class KeyTaoIOSKeyboardView: UIView {
         performPressFeedback(slot: soundSlot(for: command))
         dispatchKeyCommand(command)
         clearOneShotShift(after: command)
+    }
+
+    private func fourWayFlickAccessibilityActions(for key: KeyRect) -> [UIAccessibilityCustomAction] {
+        let threshold = max(1, config.swipeThresholdDp)
+        let directions: [(KeyTaoSwipeDirection, Bool, CGFloat, CGFloat)] = [
+            (.left, key.spec.swipeLeft != nil, -threshold, 0),
+            (.up, key.spec.swipeUp != nil, 0, -threshold),
+            (.right, key.spec.swipeRight != nil, threshold, 0),
+            (.down, key.spec.swipeDown != nil, 0, threshold),
+        ]
+        return directions.compactMap { direction, hasCommand, dx, dy in
+            guard hasCommand,
+                  let command = resolveCommand(key.spec, deltaX: dx, deltaY: dy) else {
+                return nil
+            }
+            let name = slotPreviewText(for: direction, key: key.spec) ?? command.value ?? ""
+            guard !name.isEmpty else { return nil }
+            return UIAccessibilityCustomAction(name: name) { [weak self] _ in
+                guard let self, !self.isUnsupportedEditKey(key.spec) else { return false }
+                if self.voiceDisplayPhase != .idle {
+                    self.delegate?.keyboardViewDidUserInteract(self)
+                }
+                return self.activateAccessibilityFlick(key, deltaX: dx, deltaY: dy)
+            }
+        }
+    }
+
+    private func activateAccessibilityFlick(_ key: KeyRect, deltaX: CGFloat, deltaY: CGFloat) -> Bool {
+        guard let command = resolveCommand(key.spec, deltaX: deltaX, deltaY: deltaY) else {
+            return false
+        }
+        if isConfirmationCommand(command) {
+            performMediumFeedback(playSound: false)
+        } else {
+            performPressFeedback(slot: soundSlot(for: command))
+        }
+        dispatchKeyCommand(command)
+        clearOneShotShift(after: command)
+        return true
     }
 
     private func drawBackground() {
@@ -8277,11 +8386,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func drawKeyFeedbackOverlays() {
+    private func drawKeyFeedbackOverlays(in dirtyRect: CGRect) {
+        feedbackOverlayState.didDraw(rect: dirtyRect, currentRect: currentFeedbackOverlayRect())
+        guard !candidatePanelExpanded else { return }
         for touch in activeTouches.values {
             if let panel = touch.alternatePanel {
+                guard dirtyRect.intersects(alternatePanelDrawingBounds(panel.rect)) else { continue }
                 drawAlternatePanel(panel)
             } else if let text = previewText(for: touch) {
+                guard dirtyRect.intersects(bubbleDrawingBounds(keyPreviewRect(for: touch.key))) else { continue }
                 drawKeyPreview(for: touch.key, text: text, isEditAction: previewIsEditAction(for: touch))
             }
         }
@@ -8301,19 +8414,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func slotPreviewText(for direction: KeyTaoSwipeDirection, key: KeyTaoKeySpec) -> String? {
-        guard !isEnglishMode, !state.asciiMode, let slots = key.slots else { return nil }
-        switch direction {
-        case .left where key.swipeLeft != nil:
-            return slots.centerLeft?.isEmpty == false ? slots.centerLeft : nil
-        case .up where key.swipeUp != nil:
-            return slots.topCenter?.isEmpty == false ? slots.topCenter : nil
-        case .right where key.swipeRight != nil:
-            return slots.centerRight?.isEmpty == false ? slots.centerRight : nil
-        case .down where key.swipeDown != nil:
-            return slots.bottomCenter?.isEmpty == false ? slots.bottomCenter : nil
-        default:
-            return nil
-        }
+        guard horizontalSwipeEnabled(key) else { return nil }
+        return key.fourWaySlotPreviewText(for: direction, english: isEnglishMode || state.asciiMode)
     }
 
     private func previewText(for touch: ActiveTouch) -> String? {
@@ -8394,11 +8496,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func invalidateKeyTouchFeedback(_ touch: ActiveTouch) {
         setNeedsDisplay(keyDrawingBounds(touch.key.rect))
-        if let panel = touch.alternatePanel {
-            setNeedsDisplay(keyDrawingBounds(panel.rect))
-        } else if previewText(for: touch) != nil {
-            setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: touch.key)))
-        }
+        syncFeedbackOverlay()
     }
 
     private func keyPreviewRect(for key: KeyRect) -> CGRect {
@@ -9390,6 +9488,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                     if drawingRect.maxY >= top && drawingRect.minY <= bottom {
                         let clippedRect = drawingRect.intersection(panelBounds)
                         if !clippedRect.isNull && !clippedRect.isEmpty {
+                            let isVariantChoice = groupItem.command?.type == KeyTaoCommandType.setting
+                                && groupItem.command?.value == "keyboardProfile"
+                            let choiceA11yLabel = (isVariantChoice && !groupTitle.isEmpty)
+                                ? "\(groupTitle)，\(groupItem.text)"
+                                : nil
                             rects.append(
                                 CandidateRect(
                                     identifierIndex: groupItem.identifierIndex,
@@ -9400,6 +9503,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                                     drawingRect: drawingRect,
                                     pageIndex: groupItem.identifierIndex,
                                     label: groupItem.text,
+                                    accessibilityLabel: choiceA11yLabel,
                                     comment: groupItem.comment,
                                     clipboardKey: nil,
                                     selected: groupItem.selected
@@ -10149,7 +10253,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     }
                 }
             }
-            if !rimeOptionsState.keyboards.isEmpty {
+            if !rimeOptionsState.showThemeAccessHint, !rimeOptionsState.keyboards.isEmpty {
                 items.append(
                     CandidateDrawItem(
                         identifierIndex: -4000,
@@ -10223,13 +10327,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let sectionIndex = Int.min + items.count
                 items.append(CandidateDrawItem(
                     identifierIndex: sectionIndex, selectIndex: sectionIndex,
-                    label: "主题", text: "", comment: nil,
+                    label: "主题与键盘", text: "", comment: nil,
                     selected: false, global: false, command: nil, style: .section
                 ))
                 let hintIndex = Int.min + items.count
                 items.append(CandidateDrawItem(
                     identifierIndex: hintIndex, selectIndex: hintIndex,
-                    label: "开启「允许完全访问」后可切换主题", text: "", comment: nil,
+                    label: "开启「允许完全访问」后可切换主题和键盘", text: "", comment: nil,
                     selected: false, global: false, command: nil, style: .empty
                 ))
                 return items
@@ -10570,6 +10674,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func insertingInputModeSwitchKey(into row: [KeyTaoKeySpec]) -> [KeyTaoKeySpec] {
         let switchKey = KeyTaoKeySpec(
             label: "🌐",
+            accessibilityLabel: "切换键盘",
             weight: Self.inputModeSwitchKeyWeight,
             action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardPicker, value: nil, fallbackValue: nil)
         )
@@ -11294,7 +11399,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     @objc private func stepMotionAnimations(_ displayLink: CADisplayLink) {
         let now = CACurrentMediaTime()
         var needsAnotherFrame = false
-        if contentTransitionProgress < 1 {
+        let hadContentTransition = contentTransitionProgress < 1
+        if hadContentTransition {
             let elapsed = max(0, now - contentTransitionStartTime)
             if contentTransitionDuration <= 0 || elapsed >= contentTransitionDuration {
                 contentTransitionProgress = 1
@@ -11305,6 +11411,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
         let popupDuration = theme.mobile.keyboard.resolvedPopupEnterDuration
+        let hasOpenAlternatePanel = activeTouches.values.contains { $0.alternatePanel != nil }
         let popupAnimating = popupDuration > 0 && activeTouches.values.contains { touch in
             guard let panel = touch.alternatePanel else { return false }
             return (now - panel.openedAt) < popupDuration
@@ -11312,7 +11419,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         if popupAnimating {
             needsAnotherFrame = true
         }
-        setNeedsDisplay()
+        if hadContentTransition {
+            setNeedsDisplay()
+        }
+        if hasOpenAlternatePanel {
+            syncFeedbackOverlay()
+        }
         if !needsAnotherFrame {
             stopMotionDisplayLink()
         }
@@ -12221,6 +12333,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         activeTouches.begin(touch, for: id)
         keyPressAnimations[index] = KeyPressAnimationState(progress: 1, startProgress: 1, target: 1, elapsed: 1)
+        syncFeedbackOverlay()
         setNeedsDisplay()
     }
 
@@ -12529,7 +12642,10 @@ final class KeyTaoIOSKeyboardView: UIView {
                 self.clearOneShotShift(after: command)
             }
             self.performConfiguredHaptic(strong: true, playSound: false)
-            self.setNeedsDisplay()
+            self.syncFeedbackOverlay()
+            if options.isEmpty {
+                self.setNeedsDisplay()
+            }
         }
         touch.longPressWorkItem = workItem
         activeTouches[identifier] = touch
@@ -12678,6 +12794,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let resolvedExplicit = (explicit?.isEmpty == false) ? explicit : nil
         switch actionForMode(key).type {
         case KeyTaoCommandType.dismissKeyboard: return resolvedExplicit ?? "收起键盘"
+        case KeyTaoCommandType.keyboardPicker: return "切换键盘"
         case KeyTaoCommandType.backspace: return resolvedExplicit ?? "删除"
         case KeyTaoCommandType.enter: return hostTraits.returnKeyLabel ?? resolvedExplicit ?? "换行"
         case KeyTaoCommandType.shift:
@@ -13354,11 +13471,11 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func keyboardKeyStyle(_ key: KeyTaoKeySpec, mnemonic: KeyTaoKeyMnemonic?) -> KeyTaoImeTheme.KeyStyle {
         let groupName = mnemonic?.group ?? key.group
-        if groupName == "tone" {
-            return resolvedKeyStyle(key, selected: isActiveKey(key), forceFunctionStyle: true)
-        }
         let isDark = theme.ui.effectiveColorScheme == "dark"
         let groupStyle = groupName.flatMap { config.keyGroups[$0]?.resolve(isDark: isDark) }
+        if groupName == "tone", groupStyle == nil {
+            return resolvedKeyStyle(key, selected: isActiveKey(key), forceFunctionStyle: true)
+        }
         return resolvedKeyStyle(key, selected: isActiveKey(key)).applying(
             groupStyle: groupStyle, backgroundOpacity: theme.mobile.keyboard.backgroundOpacity ?? 1
         )

@@ -39,6 +39,7 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     var searchEndRestores: [Bool] = []
     var selectedCandidates: [(index: Int, global: Bool)] = []
     var persistedSettings: [(key: String, value: String)] = []
+    var interactiveRectsUpdateFrames: [CGRect?] = []
 
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { true }
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
@@ -77,6 +78,9 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {
+        interactiveRectsUpdateFrames.append(view.inputModeSwitchKeyFrame())
+    }
 }
 
 let lightThemePath = CommandLine.arguments[1]
@@ -2330,6 +2334,32 @@ do {
     expect(ktForKeytao.selectionTargetID == "keytao.keytao26",
            "when all variants of 键道6 match keytao, tapping 键道6 uses plain id to preserve last used variant")
 
+    // Theoretical note 3: 3-variant keyboard where 2 variants fit active schema restores last-used matching variant.
+    let threeVariantJson = #"""
+    [
+      {"id":"custom.tri","name":"三变体","current":false,"recommendedSchemas":["s1","s2"],
+       "previewLayoutJson":"{\"id\":\"custom.tri\",\"variantId\":\"v2\"}",
+       "variants":[
+        {"id":"custom.tri#main","name":"主","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri#v2","name":"二","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri#v3","name":"三","current":false,"recommendedSchemas":["s2"]}
+      ]},
+      {"id":"custom.tri_other","name":"三变体他","current":false,"recommendedSchemas":["s1","s2"],
+       "previewLayoutJson":"{\"id\":\"custom.tri_other\",\"variantId\":\"v3\"}",
+       "variants":[
+        {"id":"custom.tri_other#main","name":"主","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri_other#v2","name":"二","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri_other#v3","name":"三","current":false,"recommendedSchemas":["s2"]}
+      ]}
+    ]
+    """#
+    let triParsed = KeyTaoIOSEngine.parseKeyboardOptions(json: threeVariantJson, recommendedFor: "s1")
+    expect(triParsed[0].lastVariantId == "v2", "parses lastVariantId from previewLayoutJson")
+    expect(triParsed[0].selectionTargetID == "custom.tri",
+           "when last used variant (v2) fits active schema s1, tile uses plain id to restore v2, got \(triParsed[0].selectionTargetID)")
+    expect(triParsed[1].selectionTargetID == "custom.tri_other#main",
+           "when last used variant (v3) does not fit active schema s1, tile selects first matching variant #main, got \(triParsed[1].selectionTargetID)")
+
     // 1c. Real KeyTaoIOSKeyboardView panel: <name> 变体 directly below active keyboard's row (right col & left col).
     func openOptionsPanel(keyboards: [KeyTaoKeyboardOption]) -> (KeyTaoIOSKeyboardView, SpyDelegate, [UIAccessibilityElement]) {
         let spy = SpyDelegate()
@@ -2359,9 +2389,11 @@ do {
         let qwertyTile = el("标准 26 键")!
         let keytaoTile = el("键道6，推荐")!
         let varTitle = el("键道6 变体")!
-        let var26 = el("26 键")!
-        let varSemi = el("分号键盘")!
+        let var26 = el("键道6 变体，26 键")!
+        let varSemi = el("键道6 变体，分号键盘")!
         let colemakTile = el("Colemak DH")!
+        expect(!els.contains(where: { $0.accessibilityTraits.contains(.keyboardKey) }),
+               "hidden keys must not appear in accessibilityElements while options panel is open")
         expect(keytaoTile.accessibilityTraits.contains(.selected), "active 键道6 tile is selected")
         expect(abs(qwertyTile.accessibilityFrameInContainerSpace.minY - keytaoTile.accessibilityFrameInContainerSpace.minY) < 1,
                "标准 26 键 and 键道6 share row 0")
@@ -2406,8 +2438,8 @@ do {
         let lsspTile = els.first { $0.accessibilityLabel == "李氏三拼" }!
         let bopoTile = els.first { $0.accessibilityLabel == "注音" }!
         let varTitle = els.first { $0.accessibilityLabel == "李氏三拼 变体" }!
-        let var3x5 = els.first { $0.accessibilityLabel == "3×5" }!
-        let var4x4 = els.first { $0.accessibilityLabel == "4×4" }!
+        let var3x5 = els.first { $0.accessibilityLabel == "李氏三拼 变体，3×5" }!
+        let var4x4 = els.first { $0.accessibilityLabel == "李氏三拼 变体，4×4" }!
         let strokeTile = els.first { $0.accessibilityLabel == "笔画" }!
         expect(abs(lsspTile.accessibilityFrameInContainerSpace.minY - bopoTile.accessibilityFrameInContainerSpace.minY) < 1,
                "李氏三拼 (col 0) and 注音 (col 1) stay on the same row")
@@ -2448,9 +2480,9 @@ do {
                "upgraded keytao.lssp_4x4 resolves as keytao.lssp_3x5#4x4 with adaptiveHeight=true")
         expect(lssp4x4Cfg.rows[0].first?.rowSpan == 3, "lssp 4x4 preserves leading rowSpan=3 symbol column")
 
-        // New built-ins carry builtIn=true, adaptiveHeight=true, variantId, keyGroups.tone.
-        expect(bopoCfg.builtIn && bopoCfg.adaptiveHeight && bopoCfg.keyGroups["tone"] != nil,
-               "bopomofo carries builtIn, adaptiveHeight, and keyGroups.tone")
+        // New built-ins carry builtIn=true and adaptiveHeight=true.
+        expect(bopoCfg.builtIn && bopoCfg.adaptiveHeight,
+               "bopomofo carries builtIn and adaptiveHeight")
         expect(strokeCfg.builtIn && strokeCfg.adaptiveHeight, "stroke carries builtIn and adaptiveHeight")
         expect(jp12Cfg.builtIn && jp12Cfg.adaptiveHeight && jp12Cfg.variantId == "main", "japanese 12-key metadata")
         expect(jp26Cfg.builtIn && jp26Cfg.adaptiveHeight && jp26Cfg.variantId == "romaji", "japanese 26-key metadata")
@@ -2494,6 +2526,7 @@ do {
                 guard let globeElem = keyElems.first(where: { $0.accessibilityIdentifier == "keytao-key-keyboardpicker" }) else {
                     fail("[\(desc)] expected globe key")
                 }
+                expect(globeElem.accessibilityLabel == "切换键盘", "[\(desc)] globe key accessibilityLabel must be 切换键盘")
                 let globe = globeElem.accessibilityFrameInContainerSpace
                 expectNear(globe.minX, row2Left.minX, "[\(desc)] globe left edge aligns with 英")
                 expectNear(row3Emoji.maxX, row2Left.maxX, "[\(desc)] globe+emoji right edge aligns with 英")
@@ -2939,6 +2972,256 @@ do {
         try verifyYamlCodes(yamlFile: "stroke.yaml", cfg: strokeCfg)
         try verifyYamlCodes(yamlFile: "japanese.yaml", cfg: jp12Cfg, variantSection: false)
         try verifyYamlCodes(yamlFile: "japanese.yaml", cfg: jp26Cfg, variantSection: true)
+
+        // Fault 3: view notifies controller after every rebuild of key rects (mode, layer, panel, keyboard change).
+        do {
+            let spy = SpyDelegate()
+            var enState = KeyTaoImeState.empty
+            enState.asciiMode = true
+            let zhState = KeyTaoImeState.empty
+            var testJp12 = jp12Cfg
+            testJp12.customRows["symbols_emoji_face"] = [
+                [
+                    KeyTaoKeySpec(label: "表情", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols_emoji_face", fallbackValue: nil)),
+                    KeyTaoKeySpec(label: "手势", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols_emoji_hand", fallbackValue: nil)),
+                ],
+                [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+                [KeyTaoKeySpec(label: "返回", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "back", fallbackValue: nil))],
+            ]
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: testJp12, theme: theme, state: enState)
+            v.delegate = spy
+            v.updateInputModeSwitchKey(visible: true)
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: testJp12.keyboardHeightDp + testJp12.candidateBarHeightDp)
+            v.layoutSubviews()
+            guard let enGlobe = spy.interactiveRectsUpdateFrames.last ?? nil else {
+                fail("expected globe frame notification on English 26-key")
+            }
+
+            // Mode switch: English 26-key -> Japanese 12-key narrows the globe key.
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.update(state: zhState)
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty, "mode change notifies controller")
+            guard let jp12Globe = spy.interactiveRectsUpdateFrames.last ?? nil else {
+                fail("expected narrowed globe frame on Japanese 12-key")
+            }
+            expect(jp12Globe.width < enGlobe.width - 5, "Japanese 12-key globe (\(jp12Globe.width)) is narrower than English 26-key (\(enGlobe.width))")
+
+            // Panel open hides globe; switching keyboard while panel is open keeps it hidden; closing restores it.
+            let rimeBtn = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .first { ($0.accessibilityIdentifier ?? "").contains("rime") || $0.accessibilityLabel == "Rime" }!
+            spy.interactiveRectsUpdateFrames.removeAll()
+            expect(rimeBtn.accessibilityActivate(), "open options panel")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == nil,
+                   "opening options panel hides globe overlay")
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.update(config: jp26Cfg)
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == nil,
+                   "keyboard switch while panel is open keeps globe overlay hidden")
+            let closeRimeBtn = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .first { ($0.accessibilityIdentifier ?? "").contains("rime") || $0.accessibilityLabel == "Rime" }!
+            spy.interactiveRectsUpdateFrames.removeAll()
+            expect(closeRimeBtn.accessibilityActivate(), "close options panel")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) != nil,
+                   "closing options panel restores globe overlay frame")
+
+            // Layer change: emoji browse page has no globe key.
+            v.update(config: testJp12)
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.setLayer("symbols_emoji_face")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == nil,
+                   "emoji page hides globe overlay")
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.setLayer("letters")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == jp12Globe,
+                   "returning to letters restores Japanese 12-key globe frame")
+        }
+
+        // Fault 4: 4-way flick keys expose UIAccessibilityCustomActions typing via the flick path.
+        do {
+            let spy = SpyDelegate()
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+            v.delegate = spy
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let keyElems = (v.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+            let aElem = keyElems.first { $0.accessibilityLabel == "あ行" }!
+            let actions = aElem.accessibilityCustomActions ?? []
+            expect(actions.map(\.name) == ["い", "う", "え", "お"],
+                   "あ行 exposes 4 flick custom actions in L/U/R/D order, got \(actions.map(\.name))")
+            for (action, expectedCode) in zip(actions, ["b", "c", "d", "e"]) {
+                spy.triggeredCommands.removeAll()
+                expect(action.actionHandler?(action) == true, "custom action '\(action.name)' activates")
+                expect(spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: expectedCode, fallbackValue: nil),
+                       "custom action '\(action.name)' dispatches rimeInput(\(expectedCode)), got \(String(describing: spy.triggeredCommands.last))")
+            }
+            // Non-4-way key (浊音、半浊音、小假名) has no flick custom actions.
+            let dakutenElem = keyElems.first { $0.accessibilityLabel == "浊音、半浊音、小假名" }!
+            expect((dakutenElem.accessibilityCustomActions ?? []).isEmpty, "non-4-way key has no flick custom actions")
+        }
+
+        // Fault 5: overlay redraws only dirty union rects, keyboard view never mirrors setNeedsDisplay(_:)
+        // or invalidates bubble rects, and fittedFont is cached across frames.
+        do {
+            for (width, height, device) in [(CGFloat(393), CGFloat(288), "iPhone"), (CGFloat(1024), CGFloat(330), "iPad")] {
+                let spy = SpyDelegate()
+                var cfg = config
+                cfg.keyboardHeightDp = height - 50
+                cfg.candidateBarHeightDp = 50
+                cfg.keyPreviewEnabled = true
+                let v = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+                v.delegate = spy
+                v.frame = CGRect(x: 0, y: 0, width: width, height: height)
+                v.layoutSubviews()
+                let keys = (v.accessibilityElements ?? [])
+                    .compactMap { $0 as? UIAccessibilityElement }
+                    .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+                let aRect = keys.first { $0.accessibilityLabel == "a" }!.accessibilityFrameInContainerSpace
+                let kRect = keys.first { $0.accessibilityLabel == "k" }!.accessibilityFrameInContainerSpace
+
+                v.recordInvalidationsForTesting = true
+                // Mirrored setNeedsDisplay(_:) on keyboard view must NOT touch overlay.
+                v.setNeedsDisplay(CGRect(x: 0, y: 0, width: 120, height: 40))
+                expect(v.overlayInvalidatedRectsForTesting.isEmpty && v.overlayFullRedrawCountForTesting == 0,
+                       "[\(device)] setNeedsDisplay(_:) on keyboard view must not mirror into overlay")
+
+                // Single key tap: zero full redraws; keyboard invalidates key only; overlay invalidates bubble only.
+                v.recordInvalidationsForTesting = true
+                let t1 = NSObject(); let id1 = ObjectIdentifier(t1)
+                v.touchDownForTesting(id: id1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 1.0)
+                let bubbleRect = v.previewRectForTesting(id: id1)!
+                let kbDownArea = v.keyboardInvalidatedRectsForTesting.reduce(CGFloat(0)) { $0 + $1.width * $1.height }
+                let ovDownArea = v.overlayInvalidatedRectsForTesting.reduce(CGFloat(0)) { $0 + $1.width * $1.height }
+                expect(v.overlayFullRedrawCountForTesting == 0 && v.keyboardFullRedrawCountForTesting == 0,
+                       "[\(device)] key DOWN triggers zero full-view redraws")
+                expect(v.keyboardInvalidatedRectsForTesting.allSatisfy { $0.minY >= aRect.minY - 12 },
+                       "[\(device)] keyboard view does not invalidate the bubble rect above key 'a'")
+                expect(!v.overlayInvalidatedRectsForTesting.isEmpty && v.overlayInvalidatedRectsForTesting.allSatisfy { $0.contains(bubbleRect) && $0.width * $0.height < 12000 },
+                       "[\(device)] overlay DOWN invalidates only bubble bounds (got \(v.overlayInvalidatedRectsForTesting))")
+                expect(kbDownArea > 0 && ovDownArea > 0 && kbDownArea + ovDownArea < width * height * 0.1,
+                       "[\(device)] combined key+overlay DOWN area stays well below full-view redraw")
+
+                v.touchUpForTesting(id: id1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 1.05)
+                expect(v.overlayFullRedrawCountForTesting == 0 && v.keyboardFullRedrawCountForTesting == 0,
+                       "[\(device)] key UP triggers zero full-view redraws")
+                expect(v.feedbackOverlayViewForTesting.isHidden, "[\(device)] overlay hides on release")
+
+                // Two-thumb rollover: release of thumb 1 while thumb 2 is held never full-redraws overlay.
+                v.recordInvalidationsForTesting = true
+                let r1 = NSObject(); let rid1 = ObjectIdentifier(r1)
+                let r2 = NSObject(); let rid2 = ObjectIdentifier(r2)
+                v.touchDownForTesting(id: rid1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 2.0)
+                v.touchDownForTesting(id: rid2, at: CGPoint(x: kRect.midX, y: kRect.midY), timestamp: 2.02)
+                v.touchUpForTesting(id: rid1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 2.05)
+                v.touchUpForTesting(id: rid2, at: CGPoint(x: kRect.midX, y: kRect.midY), timestamp: 2.08)
+                expect(v.overlayFullRedrawCountForTesting == 0,
+                       "[\(device)] two-thumb rollover triggers zero full-view overlay redraws")
+            }
+
+            // fittedFont caches by (text, font, width, height) so repeated preview draws do 0 re-measurements.
+            let sampleFont = UIFont.systemFont(ofSize: 24, weight: .regular)
+            let sampleRect = CGRect(x: 0, y: 0, width: 42, height: 52)
+            _ = KeyTaoIOSTextMetrics.fittedFont("゛゜小", font: sampleFont, in: sampleRect)
+            let countAfterFirst = KeyTaoIOSTextMetrics.uncachedFittedFontCount
+            for _ in 0..<20 {
+                _ = KeyTaoIOSTextMetrics.fittedFont("゛゜小", font: sampleFont, in: sampleRect)
+            }
+            expect(KeyTaoIOSTextMetrics.uncachedFittedFontCount == countAfterFirst,
+                   "fittedFont cache must prevent re-measuring on repeated frames")
+        }
+
+        // Fault 7: keyboard, variant or row change clears active touches/preview/panel;
+        // a setting-only config reload preserves active typing touches.
+        do {
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let aRect = (v.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "あ行" }!
+                .accessibilityFrameInContainerSpace
+            let aCenter = CGPoint(x: aRect.midX, y: aRect.midY)
+
+            // Setting-only reload preserves held preview touch.
+            let tKeep = NSObject(); let keepID = ObjectIdentifier(tKeep)
+            v.touchDownForTesting(id: keepID, at: aCenter, timestamp: 1.0)
+            expect(v.hasActiveKeyTouchForTesting && !v.feedbackOverlayViewForTesting.isHidden, "preview active before setting reload")
+            var settingsOnly = jp12Cfg
+            settingsOnly.hapticsEnabled.toggle()
+            settingsOnly.keyHintVisible.toggle()
+            v.update(config: settingsOnly)
+            expect(v.hasActiveKeyTouchForTesting && v.previewTextForTesting(id: keepID) == "あ" && !v.feedbackOverlayViewForTesting.isHidden,
+                   "setting-only config reload must keep active touch and preview alive")
+
+            // Variant switch at same keyboardHeightScale clears active touch and hides preview overlay.
+            v.update(config: jp26Cfg)
+            expect(!v.hasActiveKeyTouchForTesting && v.feedbackOverlayViewForTesting.isHidden,
+                   "variant switch at same keyboardHeightScale must clear active touch and hide overlay")
+
+            // Keyboard switch clears open long-press alternate panel too.
+            v.update(config: jp12Cfg)
+            v.layoutSubviews()
+            let tPanel = NSObject(); let panelID = ObjectIdentifier(tPanel)
+            v.touchDownForTesting(id: panelID, at: aCenter, timestamp: 2.0)
+            v.triggerLongPressForTesting(id: panelID)
+            expect(v.alternatePanelRectForTesting(id: panelID) != nil && !v.feedbackOverlayViewForTesting.isHidden,
+                   "long-press panel open before keyboard switch")
+            v.update(config: strokeCfg)
+            expect(!v.hasActiveKeyTouchForTesting && v.alternatePanelRectForTesting(id: panelID) == nil && v.feedbackOverlayViewForTesting.isHidden,
+                   "keyboard switch must clear open alternate panel and hide overlay")
+        }
+
+        // Fault 9: group: tone falls back to theme function key colors only when keyGroups.tone is absent.
+        do {
+            let funcBg = theme.mobile.keyboard.keyTypes["function"]?.background ?? theme.mobile.keyboard.key.background
+            var noToneGroupCfg = bopoCfg
+            noToneGroupCfg.keyGroups.removeValue(forKey: "tone")
+            let vDefault = KeyTaoIOSKeyboardView(engine: engine, config: noToneGroupCfg, theme: theme, state: .empty)
+            vDefault.frame = CGRect(x: 0, y: 0, width: 390, height: noToneGroupCfg.keyboardHeightDp + noToneGroupCfg.candidateBarHeightDp)
+            vDefault.layoutSubviews()
+            expect(vDefault.resolvedKeyBackgroundForTesting(label: "ˇ") == funcBg,
+                   "group: tone without keyGroups.tone takes theme function key background")
+
+            var customToneCfg = noToneGroupCfg
+            let customToneBg = KeyTaoThemeColor.from(hex: "#FDE68A")!
+            customToneCfg.keyGroups["tone"] = KeyTaoKeyGroup(
+                light: KeyTaoKeyGroupStyle(background: "#FDE68A", foreground: nil, hintForeground: nil, borderColor: nil),
+                dark: nil
+            )
+            let vCustom = KeyTaoIOSKeyboardView(engine: engine, config: customToneCfg, theme: theme, state: .empty)
+            vCustom.frame = CGRect(x: 0, y: 0, width: 390, height: customToneCfg.keyboardHeightDp + customToneCfg.candidateBarHeightDp)
+            vCustom.layoutSubviews()
+            expect(vCustom.resolvedKeyBackgroundForTesting(label: "ˇ") == customToneBg,
+                   "group: tone honors keyboard-defined keyGroups.tone colors")
+        }
+
+        // Theoretical note 2: non-4-way key with static topCenter slot does not use it for swipeUp preview.
+        do {
+            var customSlotCfg = config
+            customSlotCfg.rows = [[
+                KeyTaoKeySpec(
+                    label: "q",
+                    value: "q",
+                    slots: KeyTaoKeySlots(topCenter: "注"),
+                    action: .input("q"),
+                    swipeUp: .input("1")
+                ),
+            ]]
+            let vSlot = KeyTaoIOSKeyboardView(engine: engine, config: customSlotCfg, theme: theme, state: .empty)
+            vSlot.frame = CGRect(x: 0, y: 0, width: 390, height: customSlotCfg.keyboardHeightDp + customSlotCfg.candidateBarHeightDp)
+            vSlot.layoutSubviews()
+            let qRect = (vSlot.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "q" }!
+                .accessibilityFrameInContainerSpace
+            let tok = NSObject(); let id = ObjectIdentifier(tok)
+            vSlot.touchDownForTesting(id: id, at: CGPoint(x: qRect.midX, y: qRect.midY), timestamp: 1.0)
+            vSlot.touchMoveForTesting(id: id, at: CGPoint(x: qRect.midX, y: qRect.midY - 48))
+            expect(vSlot.previewTextForTesting(id: id) == "1",
+                   "non-4-way swipeUp previews command value '1', not static topCenter slot '注' (got \(String(describing: vSlot.previewTextForTesting(id: id))))")
+            vSlot.touchCancelForTesting(id: id)
+        }
     }
 }
 

@@ -1565,6 +1565,90 @@ do {
     expect(longCaret.caretScalarOffset, longCaret.text.unicodeScalars.count - 4, "caret inside visible tail maps to shifted offset")
 }
 
+// Globe overlay button placement and no-op guard (prevents layout loops).
+do {
+    let globe = CGRect(x: 4, y: 230, width: 26, height: 48)
+    let wideGlobe = CGRect(x: 4, y: 230, width: 42, height: 48)
+
+    let hiddenNoKey = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: false, globeKeyFrameInHost: globe)
+    expect(hiddenNoKey, .init(isHidden: true, frame: nil), "hidden when system does not need globe key")
+
+    let hiddenNoGlobe = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: true, globeKeyFrameInHost: nil)
+    expect(hiddenNoGlobe, .init(isHidden: true, frame: nil), "hidden when no globe key is drawn (panel/emoji)")
+
+    let hiddenEmpty = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: true, globeKeyFrameInHost: .zero)
+    expect(hiddenEmpty, .init(isHidden: true, frame: nil), "hidden when globe frame is empty")
+
+    let shown = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: true, globeKeyFrameInHost: globe)
+    expect(shown, .init(isHidden: false, frame: globe), "shown on exact drawn globe frame")
+
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: false, currentFrame: globe, isTopmost: true, target: shown
+        ),
+        false,
+        "unchanged visible frame and z-order is a no-op"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: true, currentFrame: globe, isTopmost: true, target: hiddenNoGlobe
+        ),
+        false,
+        "already hidden button is a no-op"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: false, currentFrame: wideGlobe, isTopmost: true, target: shown
+        ),
+        true,
+        "narrowed globe frame triggers update"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: true, currentFrame: globe, isTopmost: true, target: shown
+        ),
+        true,
+        "reappearing globe key unhides button"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: false, currentFrame: globe, isTopmost: false, target: shown
+        ),
+        true,
+        "covered button updates z-order"
+    )
+}
+
+// Feedback overlay dirty-rect union and release-cleaning rule.
+do {
+    var state = KeyTaoFeedbackOverlayDirtyState()
+    let b1 = CGRect(x: 10, y: 120, width: 50, height: 65)
+    let b2 = CGRect(x: 70, y: 120, width: 50, height: 65)
+    let b3 = CGRect(x: 300, y: 120, width: 50, height: 65)
+
+    expect(state.sync(currentRect: nil), .init(isHidden: true, dirtyRect: nil), "idle stays hidden with no dirty rect")
+    expect(state.sync(currentRect: b1), .init(isHidden: false, dirtyRect: b1), "first bubble invalidates only its own rect")
+    expect(state.sync(currentRect: b1), .init(isHidden: false, dirtyRect: b1), "in-place preview update invalidates only b1")
+    expect(state.sync(currentRect: b2), .init(isHidden: false, dirtyRect: b1.union(b2)), "moving bubble invalidates union of old and new")
+
+    // Two-thumb press then first release: union cleans old bubble while keeping remaining bubble.
+    expect(state.sync(currentRect: b1.union(b2)), .init(isHidden: false, dirtyRect: b1.union(b2)), "two thumbs union both bubbles")
+    expect(state.sync(currentRect: b2), .init(isHidden: false, dirtyRect: b1.union(b2)), "releasing first thumb invalidates union to erase b1")
+
+    // Last release cleans b2 and hides overlay.
+    expect(state.sync(currentRect: nil), .init(isHidden: true, dirtyRect: b2), "last release requests cleaning of b2 and hides")
+    // If UIKit skipped draw while hidden, next press still includes b2 so no ghost remains.
+    expect(state.sync(currentRect: b3), .init(isHidden: false, dirtyRect: b2.union(b3)), "uncleaned hidden rect unions with next press")
+
+    // When draw actually clears the released rect, the next press redraws only its own rect.
+    expect(state.sync(currentRect: nil), .init(isHidden: true, dirtyRect: b3), "release schedules clean of b3")
+    state.didDraw(rect: b3, currentRect: nil)
+    expect(state.sync(currentRect: b1), .init(isHidden: false, dirtyRect: b1), "after draw clears b3, next press invalidates only b1")
+
+    state.reset()
+    expect(state.sync(currentRect: nil), .init(isHidden: true, dirtyRect: nil), "reset clears pending painted rect")
+}
+
 if failures.isEmpty {
     print("interaction policy tests passed (\(checks) checks)")
 } else {
