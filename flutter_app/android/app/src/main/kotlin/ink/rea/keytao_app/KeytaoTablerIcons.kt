@@ -18,6 +18,7 @@ internal object KeytaoTablerIcons {
     const val REFRESH = "\ueb13"
     const val ARROW_RIGHT = "\uea1f"
     const val WORLD = "\ueb54"
+    const val MOOD_SMILE = "\ueaf7"
     const val SEARCH = "\ueb1c"
     const val BACKSPACE = "\uea2d"
     const val BACKSPACE_FILLED = "\uf7dc"
@@ -40,6 +41,7 @@ internal object KeytaoTablerIcons {
     private val backspaceSignLabels = setOf("⌫")
     private val shiftSignLabels = setOf("⇧", "⇪")
     private val globeSignLabels = setOf("🌐")
+    private val emojiSignLabels = setOf("☺")
     private val closeSignLabels = setOf("×")
     private val refreshSignLabels = setOf("↻")
     private val chevronDownSignLabels = setOf("▾", "⌄")
@@ -61,6 +63,7 @@ internal object KeytaoTablerIcons {
         }
         "⇪" -> if (filled) ARROW_BIG_UP_LINES_FILLED else ARROW_BIG_UP_LINES
         in globeSignLabels -> WORLD
+        in emojiSignLabels -> MOOD_SMILE
         in closeSignLabels -> X
         in refreshSignLabels -> REFRESH
         in chevronDownSignLabels -> CHEVRON_DOWN
@@ -115,6 +118,7 @@ internal object KeytaoTablerIcons {
         REFRESH -> FALLBACK_REFRESH
         ARROW_RIGHT -> FALLBACK_ARROW_RIGHT
         WORLD -> "🌐"
+        MOOD_SMILE -> "☺"
         SEARCH -> "搜"
         BACKSPACE, BACKSPACE_FILLED -> "⌫"
         CORNER_DOWN_LEFT -> "↵"

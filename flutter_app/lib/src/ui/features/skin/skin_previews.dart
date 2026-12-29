@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart' show activeVariantOf;
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
@@ -69,6 +70,7 @@ class SkinKeyboard extends StatelessWidget {
     final keyboard =
         c.keyboards.where((keyboard) => keyboard.current).firstOrNull ??
         c.keyboards.firstOrNull;
+    final activeVariant = keyboard == null ? null : activeVariantOf(keyboard);
     return CandidatePanelPreview(
       userRoot: c.info.userRoot,
       fontCatalog: SystemFontCatalog.forController(c),
@@ -84,11 +86,13 @@ class SkinKeyboard extends StatelessWidget {
       pressedKey: bubble && (c.androidSettings?.keyPreviewEnabled ?? true)
           ? 'g'
           : null,
-      keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
+      keyboardLayoutJsonOverride:
+          activeVariant?.previewLayoutJson ?? keyboard?.previewLayoutJson,
       keyboardMnemonicHintsOverride: c.isMobile
           ? null
           : (c.androidSettings?.mnemonicHintsEnabled ?? false) &&
-                (keyboard?.hasMnemonics == true),
+                ((activeVariant?.hasMnemonics ?? keyboard?.hasMnemonics) ==
+                    true),
       spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
       keyboardSchemeName: previewSchemeName(c),
       keyboardLogo: SchemaLogo(controller: c, size: 28),

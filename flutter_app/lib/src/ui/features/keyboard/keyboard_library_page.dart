@@ -4,6 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
@@ -12,6 +13,7 @@ import '../../shell_frame.dart';
 import 'keyboard_actions.dart';
 import 'keyboard_editor.dart';
 import 'keyboard_pictures.dart';
+import 'recommended_schemes_dialog.dart';
 
 /// 键盘方案: every keyboard with a picture and what can be done with it.
 Future<void> openKeyboardLibrary(
@@ -38,17 +40,27 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
   /// The keyboard that is being switched to.
   String? _applying;
 
+  /// Previewed variant id per inactive keyboard.
+  final _previewVariants = <String, String>{};
+
   /// An import that worked, but not in full.
   ({String title, String text})? _warning;
 
   @override
   AppController get controller => widget.controller;
 
-  Future<void> _apply(KeyboardSummaryDto keyboard) => perform(() async {
+  Future<void> _apply(
+    KeyboardSummaryDto keyboard, {
+    KeyboardVariantSummaryDto? variant,
+  }) => perform(() async {
+    final targetId = variant?.id ?? keyboard.id;
+    final label = variant == null
+        ? keyboard.name
+        : keyboardVariantDisplayName(keyboard.name, variant.name);
     setState(() => _applying = keyboard.id);
     try {
-      await applyKeyboard(keyboard.id);
-      say('已切换为 ${keyboard.name}');
+      await applyKeyboard(targetId);
+      say('已切换为 $label');
     } finally {
       if (mounted) setState(() => _applying = null);
     }
@@ -106,9 +118,6 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
   Widget build(BuildContext context) {
     final free = !working && !controller.busy;
     final keyboards = controller.keyboards;
-    final recommended = {
-      for (final keyboard in controller.recommendedKeyboards) keyboard.id,
-    };
     final theme = keyboardPreviewTheme(context, controller);
     final schemeName = keyboardSchemeName(controller);
     final notice =
@@ -174,7 +183,6 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
                 width: width,
                 theme: theme,
                 schemeName: schemeName,
-                recommended: recommended.contains(keyboard.id),
                 free: free,
               ),
           ],
@@ -188,12 +196,28 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
     required double width,
     required Map<String, dynamic> theme,
     required String schemeName,
-    required bool recommended,
     required bool free,
   }) {
-    final KeyboardSummaryDto(:id, :name, :current) = keyboard;
-    void edit() =>
-        openKeyboardEditor(context, controller, id: id, fromLibrary: true);
+    final KeyboardSummaryDto(:id, :name, :current, :variants) = keyboard;
+    final shownVariant = variants.isEmpty
+        ? null
+        : current
+        ? activeVariantOf(keyboard)
+        : variantOf(keyboard, _previewVariants[id]);
+    final shownSchemas =
+        shownVariant?.recommendedSchemas ?? keyboard.recommendedSchemas;
+    final recommendedItems = resolveRecommendedSchemeItems(
+      controller,
+      shownSchemas,
+      targetKeyboardCurrent: shownVariant?.current ?? current,
+    );
+    final recommendedLine = formatRecommendedSummary(recommendedItems);
+    void edit() => openKeyboardEditor(
+      context,
+      controller,
+      id: shownVariant?.id ?? id,
+      fromLibrary: true,
+    );
     return _KeyboardCard(
       key: ValueKey('keyboard-library-card-$id'),
       width: width,
@@ -203,6 +227,7 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
         theme: theme,
         schemeName: schemeName,
         keyboard: keyboard,
+        variant: shownVariant,
       ),
       title: Semantics(
         header: true,
@@ -215,9 +240,41 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
       ),
       tags: [
         if (current) const StatusBadge('使用中', tone: Tone.accent),
-        if (recommended) const StatusBadge('推荐', tone: Tone.accent),
         if (!keyboard.builtIn) const StatusBadge('自定义'),
       ],
+      variants: variants.isEmpty
+          ? null
+          : Segmented<String>(
+              key: ValueKey('keyboard-variants-$id'),
+              label: '$name变体',
+              full: true,
+              options: {for (final v in variants) v.id: v.name},
+              value: shownVariant?.id,
+              onChanged: !free
+                  ? null
+                  : (nextId) {
+                      if (nextId == shownVariant?.id) return;
+                      final next = variantOf(keyboard, nextId);
+                      if (next == null) return;
+                      if (current) {
+                        _apply(keyboard, variant: next);
+                      } else {
+                        setState(() => _previewVariants[id] = next.id);
+                      }
+                    },
+            ),
+      recommended: recommendedLine.isEmpty
+          ? null
+          : _RecommendedButton(
+              key: ValueKey('keyboard-recommended-$id'),
+              text: recommendedLine,
+              onPress: () => showRecommendedSchemesDialog(
+                context,
+                controller,
+                keyboard,
+                initialVariantId: shownVariant?.id,
+              ),
+            ),
       actions: [
         if (!current)
           AppButton(
@@ -225,23 +282,17 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
             key: ValueKey('keyboard-use-$id'),
             semanticsLabel: '使用$name',
             busy: _applying == id,
-            onPress: free ? () => _apply(keyboard) : null,
+            onPress: free
+                ? () => _apply(keyboard, variant: shownVariant)
+                : null,
           ),
-        if (current || !AppDensity.of(context).isTouch)
-          AppButton(
-            '编辑',
-            key: ValueKey('keyboard-edit-$id'),
-            rank: current ? ButtonRank.secondary : ButtonRank.ghost,
-            semanticsLabel: '编辑$name',
-            onPress: free ? edit : null,
-          )
-        else
-          AppIconButton(
-            AppIcons.pencil,
-            key: ValueKey('keyboard-edit-$id'),
-            label: '编辑$name',
-            onPress: free ? edit : null,
-          ),
+        AppButton(
+          '编辑',
+          key: ValueKey('keyboard-edit-$id'),
+          rank: current ? ButtonRank.secondary : ButtonRank.ghost,
+          semanticsLabel: '编辑$name',
+          onPress: free ? edit : null,
+        ),
       ],
       more: AppMenuButton(
         key: ValueKey('keyboard-more-$id'),
@@ -418,7 +469,8 @@ List<List<MenuEntry>> keyboardMenu({
     ],
 ];
 
-/// Picture above the text, or beside it on a phone when there is room.
+/// Picture above the title, optional variant control, recommended schemes line,
+/// and action bar.
 class _KeyboardCard extends StatelessWidget {
   const _KeyboardCard({
     super.key,
@@ -427,6 +479,8 @@ class _KeyboardCard extends StatelessWidget {
     required this.picture,
     required this.title,
     this.tags = const [],
+    this.variants,
+    this.recommended,
     this.actions = const [],
     this.more,
   });
@@ -434,24 +488,17 @@ class _KeyboardCard extends StatelessWidget {
   final bool selected;
   final Widget picture, title;
   final List<Widget> tags, actions;
-  final Widget? more;
+  final Widget? variants, recommended, more;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final scaler = MediaQuery.textScalerOf(context);
-    final beside =
-        WidthClass.of(context) == WidthClass.compact &&
-        width >= scaler.scale(300);
-    final padding = beside ? AppSpace.s12 : AppSpace.s16;
+    const padding = AppSpace.s16;
     final innerWidth = width - 2 * padding - 2 * AppDecoration.borderWidth;
     final thumb = ClipRRect(
       borderRadius: BorderRadius.circular(AppRadius.md),
-      child: SizedBox(
-        width: beside ? 128 : double.infinity,
-        height: beside ? 100 : 176,
-        child: picture,
-      ),
+      child: SizedBox(width: double.infinity, height: 176, child: picture),
     );
     final buttons = more == null
         ? null
@@ -459,7 +506,7 @@ class _KeyboardCard extends StatelessWidget {
             children: [
               Expanded(
                 child: Wrap(
-                  spacing: beside ? AppSpace.s4 : AppSpace.s8,
+                  spacing: AppSpace.s8,
                   runSpacing: AppSpace.s4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: actions,
@@ -468,104 +515,58 @@ class _KeyboardCard extends StatelessWidget {
               more!,
             ],
           );
-    final Widget body;
-    if (!beside) {
-      final badges = tags.isEmpty
-          ? null
-          : innerWidth >= scaler.scale(230)
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: AppSpace.s4,
-              children: tags,
-            )
-          : Wrap(spacing: AppSpace.s4, runSpacing: AppSpace.s4, children: tags);
-      body = Column(
-        mainAxisSize: MainAxisSize.min,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
-        children: [
-          Column(
+    final badges = tags.isEmpty
+        ? null
+        : innerWidth >= scaler.scale(230)
+        ? Row(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s12,
-            children: [
-              thumb,
-              if (more == null)
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 76),
-                  child: Center(child: title),
-                )
-              else if (innerWidth >= scaler.scale(230))
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 24),
-                  child: Row(
-                    spacing: AppSpace.s8,
-                    children: [
-                      Expanded(child: title),
-                      ?badges,
-                    ],
-                  ),
-                )
-              else ...[
-                title,
-                ?badges,
-              ],
+            spacing: AppSpace.s4,
+            children: tags,
+          )
+        : Wrap(spacing: AppSpace.s4, runSpacing: AppSpace.s4, children: tags);
+    final body = Column(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s12,
+      children: [
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s12,
+          children: [
+            thumb,
+            if (more == null)
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 76),
+                child: Center(child: title),
+              )
+            else if (innerWidth >= scaler.scale(230))
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 24),
+                child: Row(
+                  spacing: AppSpace.s8,
+                  children: [
+                    Expanded(child: title),
+                    ?badges,
+                  ],
+                ),
+              )
+            else ...[
+              title,
+              ?badges,
             ],
-          ),
-          ?buttons,
-        ],
-      );
-    } else {
-      body = Row(
-        spacing: AppSpace.s12,
-        children: [
-          thumb,
-          Expanded(
-            child: more == null
-                ? ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 100),
-                    child: Center(child: title),
-                  )
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: AppSpace.s4,
-                    children: [
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 24),
-                        child: Align(
-                          alignment: AlignmentDirectional.bottomStart,
-                          child: title,
-                        ),
-                      ),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 24),
-                        child: Wrap(
-                          spacing: AppSpace.s4,
-                          runSpacing: AppSpace.s4,
-                          children: [
-                            for (final tag in tags)
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  minHeight: 24,
-                                ),
-                                child: tag,
-                              ),
-                          ],
-                        ),
-                      ),
-                      ?buttons,
-                    ],
-                  ),
-          ),
-        ],
-      );
-    }
+            ?variants,
+            ?recommended,
+          ],
+        ),
+        ?buttons,
+      ],
+    );
     return Semantics(
       container: true,
       child: Container(
-        padding: EdgeInsets.all(padding),
+        padding: const EdgeInsets.all(padding),
         decoration: AppDecoration(
           color: palette.surfaceFill,
           gradient: selected ? palette.softFill : null,
@@ -576,6 +577,58 @@ class _KeyboardCard extends StatelessWidget {
         child: selected
             ? PaletteScope(palette: palette.onTint, child: body)
             : body,
+      ),
+    );
+  }
+}
+
+class _RecommendedButton extends StatelessWidget {
+  const _RecommendedButton({
+    super.key,
+    required this.text,
+    required this.onPress,
+  });
+
+  final String text;
+  final VoidCallback onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    final color = palette.tinted ? palette.onAccentSoft : palette.accentText;
+    return Pressable(
+      label: '$text，查看推荐方案',
+      radius: AppRadius.sm,
+      bounce: false,
+      onPress: onPress,
+      builder: (context, state) => AnimatedContainer(
+        duration: AppMotion.of(context, AppMotion.fast),
+        curve: AppMotion.ease,
+        constraints: BoxConstraints(minHeight: density.isTouch ? 36 : 26),
+        padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+        decoration: AppDecoration(
+          color: switch (state) {
+            PressState.pressed => palette.control,
+            PressState.hovered => palette.hover,
+            _ => null,
+          },
+          radius: AppRadius.sm,
+        ),
+        child: Row(
+          spacing: AppSpace.s4,
+          children: [
+            Expanded(
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppType.caption.copyWith(color: color),
+              ),
+            ),
+            Icon(AppIcons.chevronRight, size: AppIconSize.small, color: color),
+          ],
+        ),
       ),
     );
   }

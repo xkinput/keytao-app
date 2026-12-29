@@ -3043,3 +3043,79 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
         }
     }
 }
+
+enum KeyTaoInputModeSwitchOverlayPolicy {
+    struct Placement: Equatable {
+        let isHidden: Bool
+        let frame: CGRect?
+    }
+
+    static func resolve(
+        needsInputModeSwitchKey: Bool,
+        globeKeyFrameInHost: CGRect?
+    ) -> Placement {
+        guard needsInputModeSwitchKey,
+              let frame = globeKeyFrameInHost,
+              !frame.isNull, !frame.isEmpty else {
+            return Placement(isHidden: true, frame: nil)
+        }
+        return Placement(isHidden: false, frame: frame)
+    }
+
+    static func needsUpdate(
+        currentHidden: Bool,
+        currentFrame: CGRect,
+        isTopmost: Bool,
+        target: Placement
+    ) -> Bool {
+        if target.isHidden {
+            return !currentHidden
+        }
+        guard let targetFrame = target.frame else { return !currentHidden }
+        return currentHidden || currentFrame != targetFrame || !isTopmost
+    }
+}
+
+/// Tracks the union of rects painted in `FeedbackOverlayView` so every transition
+/// invalidates only the union of the previous and current bubble/panel rects and
+/// guarantees the last frame after release is cleaned before the next press appears.
+struct KeyTaoFeedbackOverlayDirtyState: Equatable {
+    struct Transition: Equatable {
+        let isHidden: Bool
+        let dirtyRect: CGRect?
+    }
+
+    private(set) var paintedRect: CGRect?
+
+    mutating func sync(currentRect: CGRect?) -> Transition {
+        let normalized = currentRect.flatMap { $0.isNull || $0.isEmpty ? nil : $0 }
+        switch (paintedRect, normalized) {
+        case (nil, nil):
+            return Transition(isHidden: true, dirtyRect: nil)
+        case let (nil, current?):
+            paintedRect = current
+            return Transition(isHidden: false, dirtyRect: current)
+        case let (previous?, nil):
+            // Keep `previous` pending until `didDraw(rect:)` confirms the backing
+            // store was cleared, because a hidden UIView skips draw(_:).
+            return Transition(isHidden: true, dirtyRect: previous)
+        case let (previous?, current?):
+            let dirty = previous.union(current)
+            paintedRect = current
+            return Transition(isHidden: false, dirtyRect: dirty)
+        }
+    }
+
+    mutating func didDraw(rect: CGRect, currentRect: CGRect?) {
+        let normalizedCurrent = currentRect.flatMap { $0.isNull || $0.isEmpty ? nil : $0 }
+        if let normalizedCurrent {
+            paintedRect = normalizedCurrent
+        } else if let previous = paintedRect, rect.contains(previous) {
+            paintedRect = nil
+        }
+    }
+
+    mutating func reset() {
+        paintedRect = nil
+    }
+}

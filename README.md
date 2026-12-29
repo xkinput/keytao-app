@@ -65,6 +65,8 @@ App 内置 13 套主题（分纯色和定制两组，含各系统默认外观与
 
 键位在布局编辑器里改：每个键显示什么、输入什么，点按、长按和向四个方向滑动各做什么，都由你定。键宽、键盘高度、数字行和候选工具栏也可以改。
 
+内置键盘有标准 26 键、键道6、Colemak DH、九键拼音、李氏三拼、注音、笔画和日语。有些键盘带变体，比如键道6的 26 键和分号键盘、日语的 12 键和 26 键，在手机键盘左上角的面板里就能切换。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/layout-editor-dark.webp">
@@ -141,13 +143,16 @@ App 内置的方案、附加方案、模型和推荐的 Git 方案，以及 App 
 | [键道6](https://github.com/xkinput/KeyTao) | 双拼配合笔画形码，常用词可用 630 简码。默认用顶功，也可选择单字、并击或语句流。语句流保留原有字词编码，可以把多个词连起来组成一句。 |
 | [星猫键道](https://github.com/hugh7007/xmjd6-rere) | 键道衍生方案，扩充了多字词和简码词。遇到不会读的字，可以拆成两部分反查。下载时可选顶功版或非顶版。 |
 | [天行键](https://github.com/wzxmer/rime-txjx) | 侧重日常两字词，默认开启顶功。可在方案配置中开启流式输入并自动调频，也可用全拼或拆字反查。 |
-| [键道·我流](https://github.com/pingshunhuangalex/rime-keydo) | 为 Colemak-DH Matrix 键位设计的音形顶功方案，有独立词库和简码规则。手机可选配套的我流键盘。 |
+| [键道·我流](https://github.com/pingshunhuangalex/rime-keydo) | 为 Colemak-DH Matrix 键位设计的音形顶功方案，有独立词库和简码规则。手机可选配套的 Colemak DH 键盘。 |
 | [冰雪键道](https://github.com/rimeinn/rime-snow-pinyin) | 兼顾单字与词组的音形码，支持三码、四码顶功。冰雪方案包还收录了主打词组的冰雪三拼、四拼，以及并击的一拼和以单字为主的清韵。 |
 | [万象拼音](https://github.com/amzxyz/rime-wanxiang) | 可用拼音整句输入。在「版本切换」中可选基础、纯净、精简版，或小鹤、汉心、墨奇、首右、首右+、虎码、五笔、万象、自然码辅助方案，用形码筛选同音字。 |
 | [雾凇拼音](https://github.com/iDvel/rime-ice) | 简体全拼和双拼共用持续校订的中英词库，支持中英混输、模糊音和纠错。双拼可选自然码、小鹤、微软、搜狗等键位。 |
 | [薄荷拼音](https://github.com/Mintimate/oh-my-rime) | 默认全拼，可选小鹤双拼或全拼与小鹤混输。方案包也收录地球拼音、86 五笔和 98 五笔。 |
 | [白霜拼音](https://github.com/gaboolic/rime-frost) | 根据语料重新分词并统计字频、词频，用这些频率排列拼音候选。 |
 | [李氏三拼](https://github.com/arsenali/rime-triple-pinyin-lssp) | 用 15 个键按声母、韵母、声调输入一个音节，也可以用笔画筛字，适合手机单手输入。 |
+| [注音](https://github.com/rime/rime-bopomofo) | 按大千键位输入注音符号和声调，词库是带声调的地球拼音。手机可选注音键盘。 |
+| [カギロイ](https://github.com/rimeinn/rime-kagiroi) | 日语整句转换。电脑用罗马字输入，手机可选 12 键滑行假名或 26 键罗马字。 |
+| [日本語ローマ字](https://github.com/lazyfoxchan/rime-jaroomaji) | 用罗马字输入日语，按词转换，方案包比カギロイ小一半。 |
 | [Easy English](https://github.com/BlindingDark/rime-easy-en) | 在方案库安装一次，即可单独切换使用，也可在任一 Rime 中文方案中切到英文查找单词候选。切回中文会恢复刚才的方案。 |
 
 要把已安装的方案带到另一台设备，在方案卡片的「…」中选择「导出方案 ZIP」，再在另一台设备上导入。ZIP 包含该方案随包安装的配置、词库和资源。个人输入记录和自造词请使用词库同步或备份。

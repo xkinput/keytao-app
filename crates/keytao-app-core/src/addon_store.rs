@@ -14,7 +14,18 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-pub(crate) const IDS: &[&str] = &["easy_en", "wanxiang", "rime_ice", "rime_mint", "rime_frost", "snow_jiandao", "triple_pinyin_lssp"];
+pub(crate) const IDS: &[&str] = &[
+    "easy_en",
+    "wanxiang",
+    "rime_ice",
+    "rime_mint",
+    "rime_frost",
+    "snow_jiandao",
+    "triple_pinyin_lssp",
+    "kagiroi",
+    "jaroomaji",
+    "bopomofo",
+];
 const LEGACY_RECEIPTS: &[&str] = &[
     ".keytao-easy-en.json",
     ".keytao-wanxiang.json",
@@ -23,6 +34,9 @@ const LEGACY_RECEIPTS: &[&str] = &[
     ".keytao-rime-frost.json",
     ".keytao-rime-snow.json",
     ".keytao-rime-lssp.json",
+    ".keytao-kagiroi.json",
+    ".keytao-jaroomaji.json",
+    ".keytao-bopomofo.json",
 ];
 const GRAMMAR: &str = "wanxiang-lts-zh-hans.gram";
 static STORE_OPERATION: Mutex<()> = Mutex::new(());
@@ -540,6 +554,9 @@ fn is_allowed_path(id: &str, path: &str) -> bool {
         "rime_frost" => (crate::pinyin_addons::FROST.installable)(path),
         "snow_jiandao" => (crate::pinyin_addons::SNOW.installable)(path),
         "triple_pinyin_lssp" => (crate::pinyin_addons::LSSP.installable)(path),
+        "kagiroi" => (crate::language_addons::KAGIROI.installable)(path),
+        "jaroomaji" => (crate::language_addons::JAROOMAJI.installable)(path),
+        "bopomofo" => (crate::language_addons::BOPOMOFO.installable)(path),
         _ => false,
     }
 }

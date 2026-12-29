@@ -788,11 +788,13 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
 }
 
 fn user_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     path != crate::account::USER_DICTIONARY
         && (path.ends_with(".custom.yaml")
-        || path.ends_with(".dict.yaml")
-        || path.rsplit('/').next() == Some("custom_phrase.txt")
-        || path == DEFAULT_CUSTOM[1])
+            || path.ends_with(".dict.yaml")
+            || name == "custom_phrase.txt"
+            || (name.contains("custom_phrase") && name.ends_with(".txt"))
+            || path == DEFAULT_CUSTOM[1])
 }
 
 pub(crate) fn legacy_sync_dir(root: &Path) -> Result<PathBuf, CoreError> {
@@ -1107,6 +1109,7 @@ pub(crate) fn backup_source_overrides<'a>(
             || crate::generic_rime::is_excluded_path(relative)
             || crate::packages::excluded_from_manifest(relative)
             || name.starts_with("custom_phrase")
+            || (name.contains("custom_phrase") && name.ends_with(".txt"))
             || name.ends_with(".user.dict.yaml")
             || name.ends_with("_user.txt")
             || matches!(

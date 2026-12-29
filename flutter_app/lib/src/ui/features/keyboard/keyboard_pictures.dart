@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart'
+    show activeVariantOf, keyboardBaseId;
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
@@ -37,11 +39,16 @@ String keyboardSchemeName(AppController controller) =>
     controller.installedPackageFor(controller.activeSchemeKey)?.displayName ??
     schemeDisplayName(controller.activeSchemeKey);
 
-/// Whether a picture of [keyboard] shows its mnemonics: only on the two
-/// keyboards that are made for them.
-bool showsMnemonics(KeyboardSummaryDto keyboard) =>
-    keyboard.hasMnemonics &&
-    (keyboard.id == 'keytao.keytao26' || keyboard.id == 'keytao.keydo30');
+/// Whether a picture of [keyboard] (or its [variant]) shows its mnemonics:
+/// only on the two keyboards that are made for them.
+bool showsMnemonics(
+  KeyboardSummaryDto keyboard, {
+  KeyboardVariantSummaryDto? variant,
+}) {
+  final has = variant?.hasMnemonics ?? keyboard.hasMnemonics;
+  final base = keyboardBaseId(keyboard.id);
+  return has && (base == 'keytao.keytao26' || base == 'keytao.keydo30');
+}
 
 /// The keys of a layout as wide as on a phone, for a `PreviewStage` or a
 /// thumbnail. It keeps what it has drawn until something in it changes.
@@ -154,6 +161,7 @@ class KeyboardThumb extends StatelessWidget {
     required this.theme,
     required this.schemeName,
     required this.keyboard,
+    this.variant,
   });
 
   /// Aspect ratio of a keyboard-only thumbnail (160 : 104).
@@ -163,21 +171,25 @@ class KeyboardThumb extends StatelessWidget {
   final Map<String, dynamic> theme;
   final String schemeName;
   final KeyboardSummaryDto keyboard;
+  final KeyboardVariantSummaryDto? variant;
 
   @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-    child: CustomPaint(
-      painter: StageDots(AppPalette.of(context).dots),
-      child: FittedBox(
-        child: KeyboardPicture(
-          controller: controller,
-          theme: theme,
-          schemeName: schemeName,
-          layoutJson: keyboard.previewLayoutJson,
-          mnemonics: showsMnemonics(keyboard),
-          radius: 24,
+  Widget build(BuildContext context) {
+    final shown = variant ?? activeVariantOf(keyboard);
+    return ExcludeSemantics(
+      child: CustomPaint(
+        painter: StageDots(AppPalette.of(context).dots),
+        child: FittedBox(
+          child: KeyboardPicture(
+            controller: controller,
+            theme: theme,
+            schemeName: schemeName,
+            layoutJson: shown?.previewLayoutJson ?? keyboard.previewLayoutJson,
+            mnemonics: showsMnemonics(keyboard, variant: shown),
+            radius: 24,
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

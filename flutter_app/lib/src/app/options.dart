@@ -26,6 +26,9 @@ const schemeRepositoryUrls = {
   'rime_mint': 'https://github.com/Mintimate/oh-my-rime',
   'rime_frost': 'https://github.com/gaboolic/rime-frost',
   'rime_lssp': 'https://github.com/arsenali/rime-triple-pinyin-lssp',
+  'kagiroi': 'https://github.com/rimeinn/rime-kagiroi',
+  'jaroomaji': 'https://github.com/lazyfoxchan/rime-jaroomaji',
+  'bopomofo': 'https://github.com/rime/rime-bopomofo',
 };
 const recommendedSchemes = {
   'local-rime-wubi86': (
@@ -46,19 +49,26 @@ const recommendedSchemes = {
   ),
 };
 
+const schemeCatalogSubtitles = {
+  'bopomofo': '地球拼音词库',
+  'kagiroi': '整句转换',
+  'jaroomaji': '按词转换',
+};
+
 enum SchemeLibraryTag {
   mine('我的'),
   jiandao('键道'),
   pinyin('拼音'),
   wubi('五笔'),
   flypy('小鹤'),
-  builtin('内置');
+  builtin('内置'),
+  japanese('日语');
 
   const SchemeLibraryTag(this.label);
 
   final String label;
 
-  static const recommended = {mine, jiandao, pinyin};
+  static const recommended = {mine, jiandao, pinyin, japanese};
 }
 
 // 星猫键道在同一个 release 里发两个包：顶功版 xmjd6.zip、非顶版 feiding-xmjd6.zip。
@@ -80,6 +90,9 @@ String schemeDisplayName(String key) {
     'rime_mint' => AppStrings.rimeMint,
     'rime_frost' => AppStrings.rimeFrost,
     'triple_pinyin_lssp' => AppStrings.rimeLssp,
+    'kagiroi' => AppStrings.kagiroi,
+    'jaroomaji' => AppStrings.jaroomaji,
+    'bopomofo' => AppStrings.bopomofo,
     _ =>
       schemes[normalized] ?? recommendedSchemes[normalized]?.name ?? normalized,
   };

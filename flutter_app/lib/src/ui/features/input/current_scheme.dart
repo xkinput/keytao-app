@@ -470,8 +470,7 @@ class _Heading extends StatelessWidget {
     final addon = switch (c.activeSchemeKey) {
       'easy_en' => c.addon,
       'wanxiang' => c.wanxiang,
-      'triple_pinyin_lssp' => c.rimeAddons[c.activeSchemeKey]!.status,
-      _ => null,
+      _ => c.rimeAddons[c.activeSchemeKey]?.status,
     };
     final version = package?.version ?? addon?.version;
     final local = c.local;

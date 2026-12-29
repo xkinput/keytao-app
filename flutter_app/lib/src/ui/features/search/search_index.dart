@@ -1045,6 +1045,9 @@ List<SearchEntry> buildSearchIndex(
         if (installed?.displayName case final display? when display.isNotEmpty)
           display,
         if (xmjdVariantSchemes.containsKey(key)) ...['星猫键道', '顶功', '非顶'],
+        if (key == 'kagiroi') ...['日语', '日本語', '整句转换'],
+        if (key == 'jaroomaji') ...['日语', '日本語', '罗马字', '按词转换'],
+        if (key == 'bopomofo') ...['台湾', '地球拼音词库'],
       ];
       entries.add(
         SearchEntry(

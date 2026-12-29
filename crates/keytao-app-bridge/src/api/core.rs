@@ -3106,16 +3106,47 @@ pub fn rime_lssp_status() -> Result<AddonStatusDto, String> {
     )
 }
 
+pub fn kagiroi_status() -> Result<AddonStatusDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::language_addons::kagiroi_status(&state.core, &state.host.user_root()?)
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+pub fn jaroomaji_status() -> Result<AddonStatusDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::language_addons::jaroomaji_status(&state.core, &state.host.user_root()?)
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+pub fn bopomofo_status() -> Result<AddonStatusDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::language_addons::bopomofo_status(&state.core, &state.host.user_root()?)
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+fn addon_status_by_id(id: &str) -> Result<AddonStatusDto, String> {
+    match id {
+        "easy_en" => addon_schema_status(id.to_owned()),
+        "wanxiang" => wanxiang_status(),
+        "rime_ice" => rime_ice_status(),
+        "rime_mint" => rime_mint_status(),
+        "rime_frost" => rime_frost_status(),
+        "triple_pinyin_lssp" => rime_lssp_status(),
+        "kagiroi" => kagiroi_status(),
+        "jaroomaji" => jaroomaji_status(),
+        "bopomofo" => bopomofo_status(),
+        _ => Err(format!("Unsupported add-on: {id}")),
+    }
+}
+
 pub async fn check_addon_update(id: String) -> Result<AddonStatusDto, String> {
-    let mut status = match id.as_str() {
-        "easy_en" => addon_schema_status(id.clone())?,
-        "wanxiang" => wanxiang_status()?,
-        "rime_ice" => rime_ice_status()?,
-        "rime_mint" => rime_mint_status()?,
-        "rime_frost" => rime_frost_status()?,
-        "triple_pinyin_lssp" => rime_lssp_status()?,
-        _ => return Err(format!("Unsupported add-on: {id}")),
-    };
+    let mut status = addon_status_by_id(&id)?;
     let latest = keytao_app_core::packages::latest_addon_version(&id, &status.version).await?;
     status.latest_version = Some(latest);
     Ok(status)
@@ -3194,6 +3225,51 @@ pub async fn manage_rime_lssp(
     let host = InstallHost::new(state.host.clone(), android_deploy);
     runtime::dto(
         keytao_app_core::rime_lssp::manage_rime_lssp(&state.core, installed, &host)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+/// Holds the install lock through deployment and rollback.
+pub async fn manage_kagiroi(
+    installed: bool,
+    android_deploy: impl Fn() -> DartFnFuture<String> + Send + Sync,
+) -> Result<AddonStatusDto, String> {
+    let state = runtime::state()?;
+    let _guard = state.install_lock.lock().await;
+    let host = InstallHost::new(state.host.clone(), android_deploy);
+    runtime::dto(
+        keytao_app_core::language_addons::manage_kagiroi(&state.core, installed, &host)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+/// Holds the install lock through deployment and rollback.
+pub async fn manage_jaroomaji(
+    installed: bool,
+    android_deploy: impl Fn() -> DartFnFuture<String> + Send + Sync,
+) -> Result<AddonStatusDto, String> {
+    let state = runtime::state()?;
+    let _guard = state.install_lock.lock().await;
+    let host = InstallHost::new(state.host.clone(), android_deploy);
+    runtime::dto(
+        keytao_app_core::language_addons::manage_jaroomaji(&state.core, installed, &host)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+/// Holds the install lock through deployment and rollback.
+pub async fn manage_bopomofo(
+    installed: bool,
+    android_deploy: impl Fn() -> DartFnFuture<String> + Send + Sync,
+) -> Result<AddonStatusDto, String> {
+    let state = runtime::state()?;
+    let _guard = state.install_lock.lock().await;
+    let host = InstallHost::new(state.host.clone(), android_deploy);
+    runtime::dto(
+        keytao_app_core::language_addons::manage_bopomofo(&state.core, installed, &host)
             .await
             .map_err(|error| error.to_string())?,
     )
@@ -3605,5 +3681,37 @@ mod tests {
             .unwrap();
         let after = get_android_ime_input_settings().await.unwrap();
         assert_eq!(after, edited);
+    }
+
+    #[tokio::test]
+    async fn language_addon_bridge_status_and_update_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let resources = dir.path().join("resources");
+        let user = dir.path().join("rime");
+        std::fs::create_dir_all(&user).unwrap();
+        let _ = init_core(BridgeConfig {
+            platform: BridgePlatform::MacOs,
+            app_version: "test".into(),
+            data_dir: data.to_string_lossy().into_owned(),
+            cache_dir: cache.to_string_lossy().into_owned(),
+            resource_dir: resources.to_string_lossy().into_owned(),
+            user_root_override: Some(user.to_string_lossy().into_owned()),
+        });
+        for status in [kagiroi_status(), jaroomaji_status(), bopomofo_status()] {
+            let status = status.unwrap();
+            assert!(!status.installed);
+            assert!(!status.deployed);
+        }
+        for id in ["kagiroi", "jaroomaji", "bopomofo"] {
+            let status = addon_status_by_id(id).unwrap();
+            assert!(!status.installed);
+            assert!(!status.deployed);
+        }
+        match addon_status_by_id("unknown_addon") {
+            Err(err) => assert!(err.contains("Unsupported add-on"), "unexpected: {err}"),
+            Ok(_) => panic!("expected Unsupported add-on error"),
+        }
     }
 }

@@ -12,12 +12,12 @@
 |---|---|---|---|
 | `crates/keytao-theme/keyboards/*.yaml` | 内置键盘布局（随应用编译内嵌） | 仓库维护 | 可导出 |
 | `<userRoot>/keyboards/<id>.yaml` | 用户导入或自定义的键盘源文件（YAML v2） | App / 导入器 | 是 |
-| `<userRoot>/keyboard.yaml` | 当前生效键盘的编译落盘文件（含 `keyboardId`、`keyboardHash`） | `keyboard_store::apply_keyboard` | 否 |
+| `<userRoot>/keyboard.yaml` | 当前生效键盘（及其已合并变体）的编译落盘文件（含 `keyboardId`、`keyboardHash`、可选 `keyboardVariant` 与 `keyboardLastVariants`） | `keyboard_store::apply_keyboard` | 否 |
 | `<userRoot>/android_ime.json` / `ios_ime.json` | 本机交互与显示开关（如 `mnemonicHintsEnabled`、`numberRowEnabled`） | App / IME 面板 | 否 |
 
 - **共享解析**：Android（JNI `resolveKeyboardJson`）、iOS（C FFI `keytao_resolve_keyboard_json`）与 Flutter 预览（`ime_settings`）全部消费 `keytao-theme::mobile_layout` 的统一解析 JSON。
 - **继承默认附属层**：当 `inheritsDefaultLayers` 为 `true`（默认）时，未显式覆盖的 `numberRows`、`symbolRows`、`layers` 与几何参数自动继承 `default-keyboard.yaml`，使自定义键盘源与分享串保持精简（通常 2–8 KB）。
-- **无损迁移**：若升级前用户手改过 `keyboard.yaml`（无 `keyboardId`/`keyboardHash` 且与历史默认哈希不同），首次读取库时自动迁移为 `keyboards/my.custom.yaml`，不丢失用户布局。
+- **手改保护**：若用户直接手改过 `<userRoot>/keyboard.yaml`（无匹配的内置 `keyboardId`/`keyboardHash`），输入法按文件原样渲染（`builtIn: false`、`adaptiveHeight: false`）且升级 App 时不会覆盖；在 App 内切换到其他键盘时会重新生成 `keyboard.yaml`。
 - **残留清理保护**：`package_orphans.rs` 与 `package_migration.rs` 将 `themes/`、`keyboards/`、`theme.yaml`、`keyboard.yaml` 及系统元文件（`.DS_Store`、`Thumbs.db`、`desktop.ini`）排除在残留文件之外。
 
 ---
@@ -31,13 +31,15 @@ version: 2
 
 meta:
   id: "keytao.keydo30"            # 唯一 ID；内置使用 keytao.*，用户/导入建议使用 <namespace>.<name> 或 my.*
-  name: "键道·我流"                # 界面展示名称（必填，1–40 字符）
+  name: "Colemak DH"              # 界面展示名称（必填，非空；市场上传限制 1–64 字符）
+  variantName: "26 键"            # 可选：主变体名称（仅含 `variants` 时需要，1–20 字符，缺省为「默认」）
   author: "KeyTao"                # 可选作者
   description: "Colemak-DH 30键，含我流音形助记"  # 可选说明
-  recommendedSchemas: ["keydo"]   # 可选：推荐绑定此键盘的 Rime 方案 ID 列表
+  recommendedSchemas: ["keydo"]   # 可选：推荐绑定此键盘的 Rime 方案 ID 列表（精确匹配，忽略大小写）
 
 inheritsDefaultLayers: true       # 默认 true：未声明的 numberRows/symbolRows/layers/几何继承默认布局
 numberRow: auto                   # auto（跟随常驻数字行开关）| embedded（键盘自带顶部数字行）| hidden（隐藏开关）
+adaptiveHeight: true              # 可选：覆盖解析 JSON 中的 adaptiveHeight（省略时内置为 true，自定义为 false）
 
 # 几何尺寸（可选，省略则继承默认；所有数值经 sanitize clamp）
 height: 238                       # Key area only, 160–420 dp
@@ -73,17 +75,18 @@ layers:
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `label` | `string` | 主显示文本 |
+| `accessibilityLabel` | `string?` | 可选的无障碍朗读标签（TalkBack / VoiceOver 优先使用此值，省略时回退命令/显示标签） |
 | `value` | `string?` | 默认输入值（省略 `action` 时自动生成 `input` 命令） |
 | `asciiLabel` / `asciiValue` | `string?` | 英文 / ASCII 模式下的标签与输入值 |
-| `rimeValue` | `string?` | 发往 Rime 引擎的编码串（如三拼主键发送 `q`–`b`、符号键发送 `;k`） |
+| `rimeValue` | `string?` | 发往 Rime 引擎的编码串（如三拼主键发送 `q`–`b`、注音发送大千键位、日语 12 键发送 `kagiroi_flick` 单字母编码） |
 | `weight` | `f32?` | 相对键宽（clamp `0.25..=8.0`，默认 `1.0`） |
-| `rowSpan` | `u8?` | 纵向跨行数（`1..=8`），与 `stack` 配合实现数字键盘或三拼左侧纵向符号列 |
+| `rowSpan` | `u8?` | 纵向跨行数（`1..=8`），可用于左侧符号栈列（如三拼/九键）或行尾跨行键（如日语 12 键跨第 3–4 行的回车键） |
 | `stack` | `MobileKeyStackItem[]` | 常用符号列表，按数组顺序显示，超出可见区域时可上下滑动。轻点一项输入它的内容。 |
 | `stackItemHeight` | `f32?` | 每个符号项的高度，范围 24–96 dp（iOS 为 pt）。省略时按区域高度平均显示至多四项，每项至少 24。 |
 | `style` | `string?` | 兼容 v1 `"accent"` |
-| `group` | `string?` | 引用顶层 `keyGroups.<name>` 或内置语义组 |
+| `group` | `string?` | 引用顶层 `keyGroups.<name>` 或内置语义组（如 `tone`：未定义 `keyGroups.tone` 时采用当前主题功能键配色，用户自定义 `keyGroups.tone` 优先） |
 | `hint` | `string?` | 普通键的左上角提示。自定义位置使用 `slots`。 |
-| `icon` | `string?` | Shift 和回删键的键面样式。可选 `outline`（默认线框）、`filled`（实心）、`label`（显示键面文字）。 |
+| `icon` | `string?` | Shift 和回删键的键面样式。可选 `outline`（默认线框）、`filled`（实心）、`label`（显示键面文字）。中英切换键设为 `label` 时固定显示 `label` 的文字，不随中英状态变成图标。 |
 | `slots` | `MobileKeySlots?` | 常规键面多区域小字（见 2.3） |
 | `mnemonic` | `MobileKeyMnemonic?` | 键盘助记数据（见 2.4） |
 | `action` / `asciiAction` | `MobileCommand?` | 点击命令 |
@@ -111,11 +114,13 @@ stack:
 ```yaml
 slots:
   topLeft: "Q"                  # 左上角小字
-  topCenter: "ˉ"                # 顶部居中
+  topCenter: "ˉ"                # 顶部居中（亦用于日语 12 键上滑假名提示）
   topRight: "↑"                 # 右上角小字（未填时回退 key.hint）
+  centerLeft: "い"              # 左侧居中（用于日语 12 键左滑假名提示）
+  centerRight: "え"             # 右侧居中（用于日语 12 键右滑假名提示）
   labelSub: "z"                 # 主标签右侧次/加粗标记（如 "zh" + "z"）
   bottomLeft: ""                # 左下小字
-  bottomCenter: "a,an,ang 一"   # 底部单行提示
+  bottomCenter: "a,an,ang 一"   # 底部单行提示（亦用于笔画名称与日语 12 键下滑提示）
   bottomRight: ""               # 右下小字
   bottomLines: ["line1", "line2"] # 底部多行提示（优先于 bottomCenter）
 ```
@@ -157,40 +162,83 @@ mnemonic:
   - 当键盘声明 `numberRow: embedded`（自带顶部数字行）或 `hidden` 时不再重复插入。
   - 当 `numberRow: auto` 且开关打开时，插入独立 10 键数字行（`1..0`，提示 `!@#$%^&*()`），不再按第一行列数截断。
 
+### 2.7 键盘变体（`variants`）
+
+同一个键盘可以包含多个变体。主键盘定义公共部分，每个变体以局部覆盖的方式声明差异，格式保持 `version: 2`：
+
+```yaml
+version: 2
+meta:
+  id: keytao.keytao26
+  name: 键道6
+  variantName: "26 键"          # 主变体名称（1–20 字符，仅存在 variants 时需要）
+  recommendedSchemas: [keytao, keytao-dz, keytao-bj, keytao-yjl, xmjd6, txjx, snow_jiandao]
+rows: ...
+variants:
+  - id: semicolon               # [a-z0-9_-]{1,32}，键盘内唯一，不可为 "main"，最多 8 个变体
+    name: "分号键盘"             # 1–20 字符
+    # recommendedSchemas: [...] # 可选；省略时继承主键盘列表
+    keyGroups:
+      guide:
+        light: { borderColor: "#6BA3FF" }
+        dark:  { borderColor: "#6BA3FF" }
+    rows: ...                   # 仅写与主键盘不同的字段
+```
+
+- **继承与合并**：变体中的顶层字段替换主键盘同名字段；`keyGroups` 与 `layers` 按键名合并（变体中将对应键设为 `null` 可移除从主键盘继承的分组或层）；未声明的字段（如 `asciiRows`、`height`、`recommendedSchemas`）继承主键盘。无效或损坏的变体会被跳过并产生警告，主键盘始终可用。
+- **寻址与记忆**：所有既有接口以 `<keyboard id>#<variant id>` 寻址变体（`#` 不允许出现在键盘 ID 或变体 ID 中，不改动任何 C / JNI / Dart 桥接签名）。`<id>#main` 指向主变体；不带 `#` 的纯 `<id>` 自动使用本机上次选用的变体，否则使用主变体。
+- **编译产物（`keyboard.yaml`）**：写入所选变体合并后的完整文档（不含 `variants`），并附带 `keyboardVariant` 与 `keyboardLastVariants`（记住每个键盘最近使用的变体）。两者与 `keyboardId` 同样不参与 `keyboardHash` 计算，移动端键盘实现无需理解变体继承。升级 App 后未手改的内置键盘编译文件会自动刷新到新版对应变体，手改过的 `keyboard.yaml` 保持原样。
+- **解析 JSON 元数据字段**：`mobile_layout_json` 与 `mobile_layout_preview_json` 输出以下字段，供 Android、iOS 与 Flutter 直接消费，不再手工维护内置 ID 列表：
+  - `builtIn`（`bool`）：当前布局是否来自内置键盘（含其变体）。手改过的 `keyboard.yaml` 或用户自定义键盘为 `false`。
+  - `adaptiveHeight`（`bool`）：是否启用按屏幕高度自适应的默认总高。内置键盘默认为 `true`，用户自定义键盘与手改 `keyboard.yaml` 默认为 `false`（源文档可通过顶层 `adaptiveHeight` 显式覆盖）。
+  - `variantId`（`string?`）：多变体键盘当前解析的变体 ID（如 `"main"`、`"semicolon"`、`"4x4"`、`"romaji"`）；无变体键盘省略此字段。
+- **编辑与分享**：`get_keyboard_document("<id>#<variant>")` 返回合并后的布局；保存至 `<id>#<variant>` 仅把相对主键盘的差异写入该变体；保存主变体时保留各变体，并将主变体删除但变体仍在使用的 `keyGroups` 或 `layers` 复制到对应变体中。复制、导出、分享串与导入携带全部变体。旧版 App（如 `v3.0.4`）导入含 `variants` 的 v2 分享串时会忽略未知字段并正常获得主键盘。
+- **旧 ID 迁移**：以下历史内置 ID 在编译文件、`apply`、`get/save document`、复制、导出、删除与重命名等入口自动迁移（导入时按内置 ID 冲突处理，生成 `my.<name>` 副本）：
+  - `keytao.keytao30` → `keytao.keytao26#semicolon`
+  - `keytao.lssp_4x4` → `keytao.lssp_3x5#4x4`
+  - `keytao.calm26` → `keytao.qwerty26`
+
 ---
 
 ## 3. 内置键盘布局
 
-| 编号 | ID | 名称 | 布局结构 | 含助记 | 推荐绑定方案 |
+按库内固定顺序排列：
+
+| 编号 | ID | 名称 | 变体 | 含助记 | 推荐绑定方案（精确 schema ID） |
 |---|---|---|---|---|---|
-| 1 | `keytao.qwerty26` | 标准 26 键（默认） | 10 / 9 / 9 / 6（含独立中英文切换键） | 否 | 拼音方案（薄荷、万象、明月、双拼等） |
-| 2 | `keytao.keytao26` | 键道6 键盘 | 标准 26 键 + 键道6 音形助记（默认关闭） | 是 | 键道6（含子方案）、星猫键道（含非顶功）、天行键、冰雪键道 |
-| 3 | `keytao.keytao30` | 键道6 分号键盘 | 10 / 10 / 9 / 6（含 `; , . /`，底行无「键」键、「数/符」居左）+ 键道6 30 键助记 | 是 | 同上 |
-| 4 | `keytao.keydo30` | 键道·我流 | Colemak-DH 30 键（10 / 10 / 9 / 6：`QWFPBJLUY;` / `ARSTGMNEIO` / `⇧ZXCDVKH⌫` / `数 / 空格 , . ↵`）+ 我流音形助记 | 是 | `keydo` |
-| 5 | `keytao.lssp_3x5` | 李氏三拼 3×5 | `numberRow: embedded`（顶部 1–0 行）+ 左侧 `rowSpan: 3` 常用符号栈列（`，。？！`）+ 3×5 声韵调主键区（黄/蓝/粉三行色组，发往 Rime `qwert/asdfg/zxcvb`）+ 右侧 `⌫/←/→` + 底行 | 否 | `triple_pinyin_lssp` |
-| 6 | `keytao.lssp_4x4` | 李氏三拼 4×4 | 左侧 `rowSpan: 3` 常用符号栈列 + 3×4 主键区 + 第 4 行 `!?#` / `zh z` / `ch c`(w2) / `sh s` / `,` + 底行 `中/En` / `李氏三拼`(w4) / `Enter` | 否 | `triple_pinyin_lssp` |
-| 7 | `keytao.pinyin9` | 九键拼音键盘 | 中文九宫格，左列为标点，右列为回删、重输和 0；切到英文后使用标准 26 键。 | 否 | `keytao_pinyin_t9`、`t9` |
+| 1 | `keytao.qwerty26` | 标准 26 键（默认） | — | 否 | `rime_ice`、`rime_frost`、`rime_frost_moqi_single_xh`、`rime_mint`、`rime_mint_flypy`、`wanxiang`、`wanxiang_lite`、`wanxiang_pro`、`wanxiang_pure`、全部 `double_pinyin*` 与 `rime_frost_double_pinyin*`、全部 `luna_*`、`pinyin_simp`、`snow_pinyin`、`terra_pinyin`、`terra_pinyin_12345`、`wubi86`、`wubi98`、`wubi_pinyin`、`wubi_trad`、`wubi86_jidian`、`wubi98_mint`、`rime_frost_wubi86`、全部 `wubi06_*` |
+| 2 | `keytao.keytao26` | 键道6 | `main`（26 键）、`semicolon`（分号键盘） | 是 | `keytao`、`keytao-dz`、`keytao-bj`、`keytao-yjl`、`xmjd6`、`txjx`、`snow_jiandao` |
+| 3 | `keytao.keydo30` | Colemak DH | — | 是 | `keydo` |
+| 4 | `keytao.pinyin9` | 九键拼音 | — | 否 | `keytao_pinyin_t9`、`t9`、`rime_frost_t9`、`wanxiang_t9` |
+| 5 | `keytao.lssp_3x5` | 李氏三拼 | `main`（3×5）、`4x4`（4×4） | 否 | `triple_pinyin_lssp` |
+| 6 | `keytao.bopomofo` | 注音 | — | 否 | `bopomofo`、`bopomofo_tw` |
+| 7 | `keytao.stroke` | 笔画 | — | 否 | `stroke`、`rime_frost_stroke_t9` |
+| 8 | `keytao.japanese` | 日语 | `main`（12 键）、`romaji`（26 键） | 否 | 12 键：`kagiroi_flick`；26 键：`kagiroi`、`jaroomaji` |
 
-在 Rime 模式下，从方案库添加并启用内置「九键拼音」，然后选用推荐的「九键拼音键盘」。每个拼音字母点一次所在的键，例如「你好」依次点 MNO、GHI、GHI、ABC、MNO（64426）。点「分词」可手动隔开两个音节，点「重输」清除正在输入的拼码。长按字母组可直接输入对应数字。
+辅助方案（如 `xmjd6.gbk`、`txjx.danzi`、`keytao-cx` 等）与方案包 key（如 `xmjd`、`xmjd-feiding`）不写入 `recommendedSchemas`。
 
-「标准 26 键」「键道6 键盘」「键道6 分号键盘」在中英文模式下均支持长按 `a / x / c / v` 执行全选（`☑`）、剪切（`✂`）、复制（`❐`）、粘贴（`▣`）。26 键布局及三者的英文层仍保留原符号 `@ / : ;` 作为同键上滑动作；英文模式下长按 `a`、`c` 仍弹出候选框，首项默认预选全选 / 复制，其后依次为原符号与带音符字母。其余内置键盘与用户自定义键盘不受影响。
+- **九键拼音**：在 Rime 模式下，从方案库添加并启用内置「九键拼音」，然后选用推荐的「九键拼音」。每个拼音字母点一次所在的键，例如「你好」依次点 MNO、GHI、GHI、ABC、MNO（64426）。点「分词」可手动隔开两个音节，点「重输」清除正在输入的拼码。长按字母组可直接输入对应数字。
+- **注音**：大千式 11 / 10 / 10 / 10+⌫ + 功能行布局，键码对应 `rime-bopomofo` 的 `zhuyin.yaml`（`1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-` 及声调 `6347`），四个声调键使用 `tone` 语义分组（默认采用当前主题的功能键配色，用户自定义 `keyGroups.tone` 时以用户配色为准），首行长按直接输入数字。
+- **笔画**：五笔画九宫格布局，`一 h`、`丨 s`、`丿 p`、`丶 n`、`乛 z`、`分词 '` 并在键底标注「横、竖、撇、点捺、折」。
+- **日语**：12 键主变体支持点击与左/上/右/下四向滑行（点击 `あ`，左 `い`、上 `う`、右 `え`、下 `お`），发送 `kagiroi_flick` 单字母编码，`゛゜小` 发送 `X`；`romaji` 变体提供 26 键罗马字布局并在底行提供直达的 `ー`（`-`）键。
+
+「标准 26 键」与「键道6」（含 `26 键` 与 `分号键盘` 两个变体）在中英文模式下均支持长按 `a / x / c / v` 执行全选（`☑`）、剪切（`✂`）、复制（`❐`）、粘贴（`▣`）。26 键布局及三者的英文层仍保留原符号 `@ / : ;` 作为同键上滑动作；英文模式下长按 `a`、`c` 仍弹出候选框，首项默认预选全选 / 复制，其后依次为原符号与带音符字母。其余内置键盘与用户自定义键盘不受影响。
 
 「静简主题」提供浅灰白和深灰两套配色，可以搭配标准 26 键、三拼、分号或其他布局。旧版内置「静简26布局」会按标准 26 键载入。要更换 Shift 或回删的外形，在键盘编辑器里点选对应按键，调整「功能键图标」。
 
-Android 和 iOS 的内置布局默认按屏幕高度调整。窄屏使用 240–280 的目标总高，宽度至少 600 点的平板使用 280–324，含候选栏，Android 以 dp 计。数字行共用高度预算，键位空间不足时先缩小行间距。自定义布局和不同于内置默认值的手动高度会保留。
+Android、iOS 与 Flutter 预览根据解析 JSON 中的 `adaptiveHeight` 决定是否按屏幕高度调整默认总高（窄屏目标总高 240–280，宽度至少 600 点的平板为 280–324，含候选栏，Android 以 dp 计）。数字行共用高度预算，键位空间不足时先缩小行间距。自定义布局（`adaptiveHeight: false`）与不同于内置默认值的手动高度会保留。
 
 ---
 
 ## 4. 方案推荐与移动端切换询问
 
-1. **推荐匹配**：根据当前激活的 Rime 方案 ID（或方案 key），在键盘库中匹配 `recommendedSchemas`（未知拼音方案回退至 `keytao.qwerty26`）。
-2. **设置页展示**：
-   - 若当前方案存在推荐键盘，在键盘设置页顶部提示「当前方案推荐使用 XX 键盘」，未启用时提供一键切换按钮。
-   - 键盘方案列表以 **2 列卡片网格** 展示：卡片上方为键盘实时预览，下方为键盘名称与「使用中 / 推荐 / 助记」标识。
+1. **推荐匹配**：只按键盘或变体显式声明的 `recommendedSchemas` 做**精确匹配（忽略大小写）**，不再使用按方案名关键词（如 `pinyin` / `shuangpin` / `wanxiang`）的启发式猜测。
+   - **匹配顺序**：当前已启用键盘（优先其当前变体，其次同键盘其他变体）→ 用户自定义键盘 → 内置键盘。
+   - **返回形式**：命中多变体键盘时，返回的推荐 `id` 使用 `<keyboard id>#<variant id>` 形式（如 `keytao.japanese#romaji`），无变体键盘返回纯 ID；无任何匹配时返回空，不弹出询问。
+2. **列表展示（`KeyboardSummary`）**：包含 `variants: [{ id, name, current, hasMnemonics, recommendedSchemas, previewLayoutJson }]`（主变体排首位且 `id` 采用 `#` 形式，无变体键盘为空数组）。键盘自身的 `recommendedSchemas` 为全部变体的并集，`current` 在任意变体启用时为 `true`，预览图对应当前启用变体或上次使用的变体。
 3. **切换方案后弹窗询问（移动端）**：
-   - 在 Android / iOS 端切换输入方案成功后，若有推荐键盘且当前键盘不在推荐列表中，弹出确认弹窗。
-   - 弹窗列出全部推荐键盘，可以先选择并预览，再确认切换，也可以保留当前键盘。
-4. 切至英文时，字母布局自动切换为标准 QWERTY 26 键，使用英文标点。切回中文时恢复所选布局及中文标点，包括李氏三拼的 3×5 或 4×4 布局。
+   - 在 Android / iOS 端切换输入方案成功后，若有推荐键盘且当前变体不在推荐匹配中，弹出确认弹窗；无匹配时不询问。
+4. 切至英文时，字母布局自动切换为标准 QWERTY 26 键，使用英文标点。切回中文时恢复所选布局及中文标点，包括李氏三拼、注音、笔画与日语布局。
 
 ---
 

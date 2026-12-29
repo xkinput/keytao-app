@@ -45,9 +45,19 @@ jobs:
           sparse-checkout: |
             scripts/sync-release-cdn.mjs
             scripts/sync-schemes-cdn.mjs
+            scripts/lib/prebuilt-schemes.mjs
+            scripts/lib/licenses/mozc-BSD-3-Clause.txt
+            scripts/lib/patches/kagiroi.patch
             scripts/lib/r2-storage.mjs
             scripts/lib/sensevoice-gguf.mjs
             scripts/lib/tinyasr-packs.mjs
+            scripts/rime-deploy.c
+            scripts/librime-versions.env
+            scripts/build-linux-librime.sh
+            scripts/prepare-ime-lm.sh
+            scripts/fetch-librime.sh
+            flutter_app/assets/licenses/libjd-engine-LICENSE.txt
+            flutter_app/assets/licenses/opencc-LICENSE.txt
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -71,6 +81,87 @@ jobs:
             --sync-index \
             --backfill-from-github \
             --backfill-limit "$BACKFILL_LIMIT"
+
+      - name: Check whether prebuilt scheme packages need librime
+        id: prebuilt
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+        run: |
+          if ! node scripts/sync-schemes-cdn.mjs --check-prebuilt-needed >> "$GITHUB_OUTPUT"; then
+            echo "::warning::Failed to check whether prebuilt schemes need librime; continuing other CDN sync steps."
+            exit 1
+          fi
+
+      - name: Read runner image version for librime cache
+        id: image
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' && steps.prebuilt.outputs.needed == 'true' }}
+        continue-on-error: true
+        run: |
+          trap '[ $? -eq 0 ] || echo "::warning::Failed to read the runner image version; librime is built without a cache."' EXIT
+          printf 'os=%s\nversion=%s\n' "${ImageOS:?}" "${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Linux librime
+        id: linux-librime
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' && steps.prebuilt.outputs.needed == 'true' && steps.image.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/keytao-librime
+          key: linux-librime-${{ runner.os }}-${{ steps.image.outputs.os }}-${{ steps.image.outputs.version }}-${{ hashFiles('scripts/prepare-ime-lm.sh', 'scripts/build-linux-librime.sh', 'scripts/librime-versions.env') }}
+
+      - name: Prepare Linux librime and rime-data for prebuilt schemes
+        id: prepare-librime
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' && steps.prebuilt.outputs.needed == 'true' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap '[ $? -eq 0 ] || echo "::warning::Linux librime preparation failed; skipping prebuilt scheme compilation while continuing other CDN sync steps."' EXIT
+          prefix="$RUNNER_TEMP/keytao-librime"
+          if [[ "${{ steps.linux-librime.outputs.cache-hit }}" != true || ! -f "$prefix/lib/librime.so.1" ]]; then
+            for attempt in 1 2 3; do
+              sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
+                cmake ninja-build g++ pkg-config libboost-dev libsnappy-dev && break
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep $((attempt * 5))
+            done
+            bash scripts/build-linux-librime.sh "$prefix"
+          else
+            # Ensure runtime shared libraries required by cached librime.so.1 (e.g. libsnappy) are installed.
+            if ! dpkg -s libsnappy1v5 >/dev/null 2>&1 || ldd "$prefix/lib/librime.so.1" | grep -q 'not found'; then
+              for attempt in 1 2 3; do
+                sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
+                  libsnappy1v5 && break
+                [ "$attempt" -lt 3 ] || exit 1
+                sleep $((attempt * 5))
+              done
+            fi
+            if ldd "$prefix/lib/librime.so.1" | grep -q 'not found'; then
+              ldd "$prefix/lib/librime.so.1" >&2
+              echo "Cached librime.so.1 is missing shared library dependencies" >&2
+              exit 1
+            fi
+          fi
+          data_root="$RUNNER_TEMP/keytao-rime-shared"
+          rm -rf "$data_root"
+          scripts/fetch-librime.sh --platform linux --destination "$data_root"
+          # librime stores the times of the shared files in the tables.
+          find "$data_root" -exec touch -d '2026-01-01T00:00:00Z' {} +
+          deploy_bin="$RUNNER_TEMP/keytao-rime-deploy"
+          cc -O2 -o "$deploy_bin" scripts/rime-deploy.c -I"$prefix/include" -ldl
+          {
+            echo "KEYTAO_RIME_DEPLOY_BIN=$deploy_bin"
+            echo "KEYTAO_RIME_LIB=$prefix/lib/librime.so.1"
+            echo "KEYTAO_RIME_SHARED_DIR=$data_root/rime-data"
+            echo "LD_LIBRARY_PATH=$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
 
       - name: Sync in-app schemes, addons, models, and recommended Git archives
         if: ${{ !cancelled() }}

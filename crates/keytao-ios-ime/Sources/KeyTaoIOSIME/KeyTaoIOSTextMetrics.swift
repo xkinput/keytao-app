@@ -50,10 +50,22 @@ enum KeyTaoIOSTextMetrics {
         let capHundredths: Int
     }
 
+    private struct FittedFontCacheKey: Hashable {
+        let text: String
+        let fontName: String
+        let sizeTenths: Int
+        let widthTenths: Int
+        let heightTenths: Int
+        let minSizeTenths: Int
+    }
+
     private static let lock = NSLock()
     private static var cache: [CacheKey: KeyTaoInkMetrics] = [:]
     private static let maxCacheEntries = 256
+    private static var fittedFontCache: [FittedFontCacheKey: CGFloat] = [:]
+    private static let maxFittedFontCacheEntries = 256
     private(set) static var uncachedMeasureCount = 0
+    private(set) static var uncachedFittedFontCount = 0
     private static let measurementContext: CGContext? = {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         return CGContext(
@@ -184,13 +196,38 @@ enum KeyTaoIOSTextMetrics {
             let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
             return font.withSize(max(minPointSize, font.pointSize * max(0.01, scale)))
         }
-        var current = placement(for: font, boxHeight: rect.height, minPointSize: minPointSize).font
-        let width = measureWidth(text, font: current)
-        if width > rect.width, current.pointSize > minPointSize {
-            let scale = rect.width / max(1, width)
-            let nextSize = max(minPointSize, floor(current.pointSize * scale * 2) / 2)
-            current = current.withSize(nextSize)
+        let cacheKey = FittedFontCacheKey(
+            text: text,
+            fontName: font.fontName,
+            sizeTenths: Int((font.pointSize * 10).rounded()),
+            widthTenths: Int((rect.width * 10).rounded()),
+            heightTenths: Int((rect.height * 10).rounded()),
+            minSizeTenths: Int((minPointSize * 10).rounded())
+        )
+        lock.lock()
+        if let cachedSize = fittedFontCache[cacheKey] {
+            lock.unlock()
+            return cachedSize == font.pointSize ? font : font.withSize(cachedSize)
         }
+        lock.unlock()
+
+        var current = placement(for: font, boxHeight: rect.height, minPointSize: minPointSize).font
+        // Skip CoreText width measurement when a single scalar already fits comfortably by nominal em size.
+        if text.unicodeScalars.count > 1 || current.pointSize * 1.15 > rect.width {
+            let width = measureWidth(text, font: current)
+            if width > rect.width, current.pointSize > minPointSize {
+                let scale = rect.width / max(1, width)
+                let nextSize = max(minPointSize, floor(current.pointSize * scale * 2) / 2)
+                current = current.withSize(nextSize)
+            }
+        }
+        lock.lock()
+        uncachedFittedFontCount += 1
+        if fittedFontCache.count >= maxFittedFontCacheEntries {
+            fittedFontCache.removeAll(keepingCapacity: true)
+        }
+        fittedFontCache[cacheKey] = current.pointSize
+        lock.unlock()
         return current
     }
 

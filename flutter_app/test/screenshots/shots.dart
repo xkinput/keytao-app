@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/keyboard_variants.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart'
     show AddonStatusDto, WanxiangGrammarStatusDto;
@@ -114,22 +115,64 @@ class ShotCore implements RustLibApi {
         #crateApiCoreGetVoiceEngine => Future.value('sensevoice'),
         #crateApiCoreSchemeDownloadSizes => Future.value(const <String, BigInt>{}),
         #crateApiCoreRemoteSchemeLogo => Future.value(null),
+        #crateApiCoreKagiroiStatus => Future.value(
+          const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+        ),
+        #crateApiCoreJaroomajiStatus => Future.value(
+          const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+        ),
+        #crateApiCoreBopomofoStatus => Future.value(
+          const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+        ),
         _ => throw StateError('No screenshot data: ${invocation.memberName}'),
       };
 
   static KeyboardDocumentDto _document(String id) {
+    final base = keyboardBaseId(id);
+    final suffix = keyboardVariantId(id);
     final keyboard = (_library['keyboards'] as List).firstWhere(
-      (keyboard) => keyboard['id'] == id,
-    );
+      (keyboard) => keyboard['id'] == base,
+    ) as Map<String, dynamic>;
+    final rawVariants = (keyboard['variants'] as List?) ?? const [];
+    Map<String, dynamic>? matchedVariant;
+    if (rawVariants.isNotEmpty) {
+      matchedVariant = rawVariants.cast<Map<String, dynamic>>().firstWhere(
+        (v) => v['id'] == id || keyboardVariantId(v['id'] as String) == suffix,
+        orElse: () => rawVariants.first as Map<String, dynamic>,
+      );
+    }
     return KeyboardDocumentDto(
-      id: id,
+      id: matchedVariant != null ? matchedVariant['id'] as String : base,
       name: keyboard['name'] as String,
       description: keyboard['description'] as String?,
       builtIn: keyboard['builtIn'] as bool,
-      current: keyboard['current'] as bool,
-      hasMnemonics: keyboard['hasMnemonics'] as bool,
-      recommendedSchemas: (keyboard['recommendedSchemas'] as List).cast(),
-      layoutJson: jsonEncode(keyboard['layout']),
+      current: matchedVariant != null
+          ? matchedVariant['current'] as bool
+          : keyboard['current'] as bool,
+      hasMnemonics: matchedVariant != null
+          ? matchedVariant['hasMnemonics'] as bool
+          : keyboard['hasMnemonics'] as bool,
+      recommendedSchemas:
+          ((matchedVariant?['recommendedSchemas'] ??
+                      keyboard['recommendedSchemas'])
+                  as List)
+              .cast(),
+      layoutJson: jsonEncode(matchedVariant?['layout'] ?? keyboard['layout']),
     );
   }
 
@@ -275,21 +318,34 @@ class ShotController extends ViewController {
     );
     keyboards = [
       for (final keyboard in _keyboards)
-        KeyboardSummaryDto(
-          id: keyboard['id'] as String,
-          name: keyboard['name'] as String,
-          description: keyboard['description'] as String?,
-          builtIn: keyboard['builtIn'] as bool,
-          current: _isCurrent(keyboard),
-          hasMnemonics: keyboard['hasMnemonics'] as bool,
-          recommendedSchemas: (keyboard['recommendedSchemas'] as List).cast(),
-          previewLayoutJson: jsonEncode(keyboard['layout']),
-        ),
+        () {
+          final isCurrent = _isCurrent(keyboard);
+          final rawVariants = (keyboard['variants'] as List?) ?? const [];
+          final variants = [
+            for (final (index, v) in rawVariants.indexed)
+              KeyboardVariantSummaryDto(
+                id: v['id'] as String,
+                name: v['name'] as String,
+                current: isCurrent && index == 0,
+                hasMnemonics: v['hasMnemonics'] as bool,
+                recommendedSchemas: (v['recommendedSchemas'] as List).cast(),
+                previewLayoutJson: jsonEncode(v['layout']),
+              ),
+          ];
+          return KeyboardSummaryDto(
+            id: keyboard['id'] as String,
+            name: keyboard['name'] as String,
+            description: keyboard['description'] as String?,
+            builtIn: keyboard['builtIn'] as bool,
+            current: isCurrent,
+            hasMnemonics: keyboard['hasMnemonics'] as bool,
+            recommendedSchemas: (keyboard['recommendedSchemas'] as List).cast(),
+            previewLayoutJson: jsonEncode(keyboard['layout']),
+            variants: variants,
+          );
+        }(),
     ];
-    recommendedKeyboards = [
-      for (final keyboard in keyboards)
-        if (keyboard.recommendedSchemas.contains('keytao')) keyboard,
-    ];
+    recommendedKeyboards = resolveRecommendedKeyboards(keyboards, 'keytao');
   }
 
   static WindowsImeStatusDto windowsImeOf(String state) => WindowsImeStatusDto(
@@ -332,20 +388,10 @@ class ShotController extends ViewController {
     codes: [],
   );
 
-  /// In the order of the prototype. The core has 九键拼音键盘 second.
-  static final List<dynamic> _keyboards = () {
-    final all = _library['keyboards'] as List;
-    int place(String id) => const [
-      'keytao.qwerty26',
-      'keytao.keytao26',
-      'keytao.keytao30',
-      'keytao.keydo30',
-      'keytao.lssp_3x5',
-      'keytao.lssp_4x4',
-      'keytao.pinyin9',
-    ].indexOf(id);
-    return [...all]..sort((a, b) => place(a['id']) - place(b['id']));
-  }();
+  /// In the built-in order of the store.
+  static final List<dynamic> _keyboards = List<dynamic>.of(
+    _library['keyboards'] as List,
+  );
   static final _logo = File('assets/logo.png').absolute.path;
   static bool _isCurrent(dynamic keyboard) =>
       keyboard['id'] == 'keytao.keytao26';

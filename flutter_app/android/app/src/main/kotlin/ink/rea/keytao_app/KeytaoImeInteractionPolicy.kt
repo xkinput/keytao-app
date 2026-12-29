@@ -244,6 +244,60 @@ internal fun resolveKeyCommand(
     SwipeDirection.RIGHT -> key.swipeRight
 }
 
+internal fun previewLabelForDirection(
+    key: KeySpec,
+    direction: SwipeDirection,
+    command: KeyCommand,
+    displayLabel: String,
+    english: Boolean,
+): String {
+    val slots = key.slots
+    val hasFourWaySlots = !english && slots != null &&
+        (!slots.centerLeft.isNullOrBlank() || !slots.centerRight.isNullOrBlank())
+    return when (direction) {
+        SwipeDirection.TAP -> {
+            if (!english && command.type == KeyCommandTypes.RIME_INPUT) {
+                displayLabel.ifBlank { command.value.orEmpty() }
+            } else {
+                command.value?.takeIf { it.isNotEmpty() } ?: displayLabel
+            }
+        }
+        SwipeDirection.LEFT -> {
+            slots?.centerLeft?.takeIf { !english && it.isNotBlank() }
+                ?: matchingAlternateLabel(key, command, english)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+        SwipeDirection.RIGHT -> {
+            slots?.centerRight?.takeIf { !english && it.isNotBlank() }
+                ?: matchingAlternateLabel(key, command, english)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+        SwipeDirection.UP -> {
+            (if (hasFourWaySlots) slots.topCenter?.takeIf { it.isNotBlank() } else null)
+                ?: (if (!english && command.type == KeyCommandTypes.RIME_INPUT) matchingAlternateLabel(key, command, english) else null)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+        SwipeDirection.DOWN -> {
+            (if (hasFourWaySlots) slots.bottomCenter?.takeIf { it.isNotBlank() } else null)
+                ?: (if (!english && command.type == KeyCommandTypes.RIME_INPUT) matchingAlternateLabel(key, command, english) else null)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+    }
+}
+
+private fun matchingAlternateLabel(key: KeySpec, command: KeyCommand, english: Boolean): String? {
+    val source = if (english && key.asciiAlternates.isNotEmpty()) key.asciiAlternates else key.alternates
+    return source.firstOrNull { alt ->
+        alt.action == command ||
+            (command.type == KeyCommandTypes.RIME_INPUT && alt.rimeValue != null && alt.rimeValue == command.value) ||
+            (command.value != null && alt.value == command.value)
+    }?.label
+}
+
 internal data class ClipboardSuggestionOffer(
     val text: String,
     val timestamp: Long,
@@ -400,6 +454,57 @@ internal class AlternateSelectionTracker(
         if (!hasMoved && kotlin.math.abs(x - startX) <= movementThreshold) return 0
         hasMoved = true
         return ((x - panelLeft) / itemWidth).toInt().coerceIn(0, itemCount - 1)
+    }
+}
+
+internal fun alternatePanelItemIndex(
+    x: Float,
+    y: Float,
+    panelLeft: Float,
+    panelTop: Float,
+    panelRight: Float,
+    panelBottom: Float,
+    itemCount: Int,
+): Int? {
+    if (itemCount <= 0 || x < panelLeft || x >= panelRight || y < panelTop || y >= panelBottom) {
+        return null
+    }
+    val itemWidth = (panelRight - panelLeft) / itemCount
+    if (itemWidth <= 0f) return null
+    return ((x - panelLeft) / itemWidth).toInt().coerceIn(0, itemCount - 1)
+}
+
+internal class AlternatePanelTapTracker {
+    private var tapPointerId: Int? = null
+    private var ownerPointerId: Int? = null
+
+    fun begin(tapPointerId: Int, ownerPointerId: Int) {
+        this.tapPointerId = tapPointerId
+        this.ownerPointerId = ownerPointerId
+    }
+
+    fun ownerForTap(pointerId: Int): Int? =
+        ownerPointerId.takeIf { tapPointerId == pointerId }
+
+    fun isOwnerControlled(ownerPointerId: Int): Boolean =
+        this.ownerPointerId == ownerPointerId && tapPointerId != null
+
+    fun finishTap(pointerId: Int): Int? {
+        if (tapPointerId != pointerId) return null
+        val owner = ownerPointerId
+        clear()
+        return owner
+    }
+
+    fun clearForPointer(pointerId: Int) {
+        if (tapPointerId == pointerId || ownerPointerId == pointerId) {
+            clear()
+        }
+    }
+
+    fun clear() {
+        tapPointerId = null
+        ownerPointerId = null
     }
 }
 

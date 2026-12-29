@@ -230,11 +230,46 @@ struct KeyTaoRimeSchemaSwitch: Codable, Equatable {
     }
 }
 
+struct KeyTaoKeyboardVariantOption: Equatable {
+    var id: String
+    var name: String
+    var current: Bool
+    var recommended: Bool
+}
+
 struct KeyTaoKeyboardOption: Equatable {
     var id: String
     var name: String
     var current: Bool
     var recommended: Bool
+    var variants: [KeyTaoKeyboardVariantOption] = []
+    var lastVariantId: String? = nil
+
+    /// Target id when tapping this keyboard tile in the options panel:
+    /// - If already current, preserve its active variant.
+    /// - If switching to another keyboard and some variants match the current schema:
+    ///   - When the last used variant fits the active schema (or every variant fits),
+    ///     return the plain keyboard id so the store restores the last used variant.
+    ///   - Otherwise return the first matching variant (`#` form).
+    /// - Otherwise apply the plain keyboard id so the store restores the last used variant.
+    var selectionTargetID: String {
+        if current {
+            return variants.first(where: \.current)?.id ?? id
+        }
+        if !variants.isEmpty {
+            let matching = variants.filter(\.recommended)
+            if !matching.isEmpty {
+                if let lastVariantId,
+                   matching.contains(where: { $0.id == "\(id)#\(lastVariantId)" }) {
+                    return id
+                }
+                if matching.count < variants.count {
+                    return matching[0].id
+                }
+            }
+        }
+        return id
+    }
 }
 
 struct KeyTaoThemeOption: Decodable, Equatable {
@@ -808,48 +843,55 @@ final class KeyTaoIOSEngine {
             return []
         }
         defer { keytao_free_string(ptr) }
-        guard let data = String(cString: ptr).data(using: .utf8),
+        return Self.parseKeyboardOptions(json: String(cString: ptr), recommendedFor: schemaID)
+    }
+
+    static func parseKeyboardOptions(json: String, recommendedFor schemaID: String?) -> [KeyTaoKeyboardOption] {
+        guard let data = json.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return []
         }
         let normalized = schemaID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        struct RawItem {
-            let id: String
-            let name: String
-            let current: Bool
-            let recommendedSchemas: [String]
+        func matches(_ schemas: [String]) -> Bool {
+            !normalized.isEmpty && schemas.contains {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalized
+            }
         }
-        let items: [RawItem] = arr.compactMap { entry in
+        return arr.compactMap { entry in
             guard let id = entry["id"] as? String, !id.isEmpty,
                   let name = entry["name"] as? String, !name.isEmpty else { return nil }
-            return RawItem(
+            let rawVariants = entry["variants"] as? [[String: Any]] ?? []
+            let variants: [KeyTaoKeyboardVariantOption] = rawVariants.compactMap { raw in
+                guard let vid = raw["id"] as? String, !vid.isEmpty,
+                      let vname = raw["name"] as? String, !vname.isEmpty else { return nil }
+                let vSchemas = raw["recommendedSchemas"] as? [String] ?? []
+                return KeyTaoKeyboardVariantOption(
+                    id: vid,
+                    name: vname,
+                    current: raw["current"] as? Bool ?? false,
+                    recommended: matches(vSchemas)
+                )
+            }
+            let schemas = entry["recommendedSchemas"] as? [String] ?? []
+            let recommended = matches(schemas) || variants.contains(where: \.recommended)
+            let lastVariantId: String? = {
+                guard let raw = entry["previewLayoutJson"] as? String,
+                      !raw.isEmpty,
+                      let previewData = raw.data(using: .utf8),
+                      let previewObj = try? JSONSerialization.jsonObject(with: previewData) as? [String: Any],
+                      let vid = previewObj["variantId"] as? String,
+                      !vid.isEmpty else {
+                    return nil
+                }
+                return vid
+            }()
+            return KeyTaoKeyboardOption(
                 id: id,
                 name: name,
                 current: entry["current"] as? Bool ?? false,
-                recommendedSchemas: entry["recommendedSchemas"] as? [String] ?? []
-            )
-        }
-        var recommendedIDs = Set<String>()
-        if !normalized.isEmpty {
-            recommendedIDs = Set(items.filter { item in
-                item.recommendedSchemas.contains { $0.lowercased() == normalized }
-            }.map(\.id))
-            if recommendedIDs.isEmpty,
-               normalized.contains("pinyin")
-                || normalized.contains("shuangpin")
-                || normalized.contains("wanxiang")
-                || normalized.contains("rime_ice")
-                || normalized.contains("rime_mint")
-                || normalized.contains("rime_frost") {
-                recommendedIDs.insert("keytao.qwerty26")
-            }
-        }
-        return items.map {
-            KeyTaoKeyboardOption(
-                id: $0.id,
-                name: $0.name,
-                current: $0.current,
-                recommended: recommendedIDs.contains($0.id)
+                recommended: recommended,
+                variants: variants,
+                lastVariantId: lastVariantId
             )
         }
     }
@@ -860,11 +902,16 @@ final class KeyTaoIOSEngine {
 
     func applyKeyboard(id: String) -> Bool {
         let path = KeyTaoIOSPaths.keyboardFile(userRoot: userRoot).path
-        return path.withCString { pathPtr in
+        let applied = path.withCString { pathPtr in
             id.withCString { idPtr in
                 keytao_apply_keyboard(pathPtr, idPtr)
             }
         }
+        if applied {
+            lastConfig = nil
+            lastConfigSignature = nil
+        }
+        return applied
     }
 
     func listThemes() -> [KeyTaoThemeOption] {

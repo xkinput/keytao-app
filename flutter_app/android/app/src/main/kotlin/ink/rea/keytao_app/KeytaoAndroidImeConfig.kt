@@ -92,6 +92,8 @@ data class KeySlots(
     val topLeft: String? = null,
     val topCenter: String? = null,
     val topRight: String? = null,
+    val centerLeft: String? = null,
+    val centerRight: String? = null,
     val labelSub: String? = null,
     val bottomLeft: String? = null,
     val bottomCenter: String? = null,
@@ -105,6 +107,8 @@ data class KeySlots(
         !topLeft.isNullOrBlank() ||
             !topCenter.isNullOrBlank() ||
             !topRight.isNullOrBlank() ||
+            !centerLeft.isNullOrBlank() ||
+            !centerRight.isNullOrBlank() ||
             !labelSub.isNullOrBlank() ||
             !bottomLeft.isNullOrBlank() ||
             !bottomCenter.isNullOrBlank() ||
@@ -131,6 +135,7 @@ data class KeyMnemonic(
 data class KeySpec(
     val label: String,
     val value: String,
+    val accessibilityLabel: String? = null,
     val asciiLabel: String? = null,
     val asciiValue: String? = null,
     val rimeValue: String? = null,
@@ -244,7 +249,10 @@ data class KeytaoAndroidImeConfig(
     val clipboardReturnAfterPaste: Boolean = true,
     val clipboardHideSensitive: Boolean = true,
     val keyboardId: String = "keytao.qwerty26",
+    val keyboardVariant: String? = null,
     val keyboardName: String = "标准 26 键",
+    val builtIn: Boolean = false,
+    val adaptiveHeight: Boolean = false,
     val hasMnemonics: Boolean = false,
     val numberRowMode: String = "auto",
     val keyGroups: Map<String, KeyGroup> = emptyMap(),
@@ -287,11 +295,23 @@ data class KeytaoAndroidImeConfig(
     }
 
     fun symbolLayersEqual(other: KeytaoAndroidImeConfig): Boolean {
-        if (keyboardId != other.keyboardId || symbolRows != other.symbolRows) return false
+        if (keyboardId != other.keyboardId || keyboardVariant != other.keyboardVariant || symbolRows != other.symbolRows) return false
         val currentSymbolCustom = customRows.filterKeys { KeytaoPageLayout.isSymbolFamilyLayer(it) }
         val otherSymbolCustom = other.customRows.filterKeys { KeytaoPageLayout.isSymbolFamilyLayer(it) }
         return currentSymbolCustom == otherSymbolCustom
     }
+
+    internal fun layoutChangedFrom(other: KeytaoAndroidImeConfig): Boolean =
+        keyboardHeightScale != other.keyboardHeightScale ||
+            keyboardId != other.keyboardId ||
+            keyboardVariant != other.keyboardVariant ||
+            numberRowEnabled != other.numberRowEnabled ||
+            numberRowMode != other.numberRowMode ||
+            rows != other.rows ||
+            asciiRows != other.asciiRows ||
+            numberRows != other.numberRows ||
+            symbolRows != other.symbolRows ||
+            customRows != other.customRows
 
     fun firstEmojiLayer(): String {
         if (hasLayer(KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER)) {
@@ -350,7 +370,7 @@ data class KeytaoAndroidImeConfig(
     }
 
     fun fittedToDefaultHeight(screenHeightDp: Int, wide: Boolean): KeytaoAndroidImeConfig {
-        if (screenHeightDp <= 0 || hasCustomKeyboardHeight || keyboardId !in adaptiveHeightLayouts) return this
+        if (screenHeightDp <= 0 || hasCustomKeyboardHeight || !adaptiveHeight) return this
         val totalHeight = (screenHeightDp * 0.15f + 152).roundToInt()
             .coerceIn(if (wide) 280 else 240, if (wide) 324 else 280)
         val rowCount = maxOf(rows.size, asciiRows.size, 1) +
@@ -406,10 +426,6 @@ data class KeytaoAndroidImeConfig(
     }
 
     companion object {
-        private val adaptiveHeightLayouts = setOf(
-            "keytao.qwerty26", "keytao.keytao26", "keytao.keytao30", "keytao.keydo30",
-            "keytao.pinyin9", "keytao.lssp_3x5", "keytao.lssp_4x4",
-        )
         private const val minOneHandedScale = 0.78f
         private const val keyboardHeightScaleMin = 85
         private const val keyboardHeightScaleMax = 130
@@ -692,7 +708,18 @@ data class KeytaoAndroidImeConfig(
                 ),
                 toolbarSymbolPinnedCount = mergedInt(root, fallbackRoot, "toolbarSymbolPinnedCount", 5).coerceIn(1, 12),
                 keyboardId = root.optString("id").takeIf { it.isNotBlank() } ?: "keytao.qwerty26",
+                keyboardVariant = root.optString("variantId").takeIf { it.isNotBlank() && it != "null" },
                 keyboardName = root.optString("name").takeIf { it.isNotBlank() } ?: "标准 26 键",
+                builtIn = if (root.has("builtIn")) {
+                    root.optBoolean("builtIn", false)
+                } else {
+                    fallbackRoot?.optBoolean("builtIn", false) ?: false
+                },
+                adaptiveHeight = when {
+                    root.has("adaptiveHeight") -> root.optBoolean("adaptiveHeight", false)
+                    root.has("builtIn") -> root.optBoolean("builtIn", false)
+                    else -> fallbackRoot?.optBoolean("adaptiveHeight", false) ?: false
+                },
                 hasMnemonics = root.optBoolean("hasMnemonics", false) ||
                     rows.any { row -> row.any { it.mnemonic?.isNonEmpty() == true } },
                 numberRowMode = root.optString("numberRow").takeIf { it in setOf("auto", "embedded", "hidden") } ?: "auto",
@@ -1435,6 +1462,7 @@ data class KeytaoAndroidImeConfig(
             return KeySpec(
                 label = label,
                 value = value,
+                accessibilityLabel = json.optString("accessibilityLabel").takeIf { it.isNotBlank() && it != "null" },
                 asciiLabel = json.optString("asciiLabel").takeIf { it.isNotBlank() },
                 asciiValue = json.optString("asciiValue").takeIf { it.isNotBlank() },
                 rimeValue = json.optString("rimeValue").takeIf { it.isNotBlank() },
@@ -1478,6 +1506,8 @@ data class KeytaoAndroidImeConfig(
                 topLeft = json.optString("topLeft").takeIf { it.isNotBlank() },
                 topCenter = json.optString("topCenter").takeIf { it.isNotBlank() },
                 topRight = json.optString("topRight").takeIf { it.isNotBlank() },
+                centerLeft = json.optString("centerLeft").takeIf { it.isNotBlank() },
+                centerRight = json.optString("centerRight").takeIf { it.isNotBlank() },
                 labelSub = json.optString("labelSub").takeIf { it.isNotBlank() },
                 bottomLeft = json.optString("bottomLeft").takeIf { it.isNotBlank() },
                 bottomCenter = json.optString("bottomCenter").takeIf { it.isNotBlank() },

@@ -19,6 +19,7 @@ const MAX_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 #[cfg(test)]
 const LIBRIME_VERSION_FILE: &str = "build/keytao-librime-version.txt";
 const PUBLIC_BUILD_KEY_FILE: &str = "public-build-key.txt";
+const PREBUILT_TABLES_FILE: &str = ".keytao-prebuilt-tables.json";
 const LEGACY_LAYOUT_FILE: &str = ".legacy-layout.json";
 const LUA_SNAPSHOTS: &str = ".keytao-package-lua";
 const CURRENT_SCHEMA: &str = ".keytao-current-schema";
@@ -504,6 +505,25 @@ fn public_build_key(
     Ok(format!("{:x}", Sha256::digest(inputs)))
 }
 
+fn prebuilt_table_paths(files: &BTreeMap<PathBuf, Vec<u8>>) -> BTreeSet<PathBuf> {
+    let Some(bytes) = files.get(Path::new(PREBUILT_TABLES_FILE)) else {
+        return BTreeSet::new();
+    };
+    let Ok(entries) = serde_json::from_slice::<BTreeMap<String, String>>(bytes) else {
+        return BTreeSet::new();
+    };
+    entries
+        .into_keys()
+        .filter_map(|raw| {
+            let path = checked_relative(Path::new(&raw)).ok()?;
+            let normalized = path.to_string_lossy().replace('\\', "/");
+            let lower = normalized.to_ascii_lowercase();
+            let name = lower.strip_prefix("build/")?;
+            (!name.contains('/') && name.ends_with(".bin")).then_some(path)
+        })
+        .collect()
+}
+
 fn deploy_and_publish_at(
     root: &Path,
     version: &str,
@@ -537,7 +557,8 @@ fn deploy_and_publish_at(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("invalidate-public-build-key: {error}")),
     }
-    files.retain(|path, _| !path.starts_with("build"));
+    let prebuilt = prebuilt_table_paths(&files);
+    files.retain(|path, _| !path.starts_with("build") || prebuilt.contains(path));
     // The stage never receives desktop sources, customizations, or learned words.
     let stage = tempfile::tempdir().map_err(|error| format!("create-stage: {error}"))?;
     for (path, content) in &files {
@@ -796,6 +817,7 @@ fn public_staging_dir() -> PathBuf {
 fn is_public_asset(path: &Path) -> bool {
     if is_public_lua_metadata(path)
         || path == Path::new(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE)
+        || path == Path::new(PREBUILT_TABLES_FILE)
         || path == Path::new(keytao_core::SCHEMA_SWITCH_REQUEST_FILE)
         || (path
             .file_name()
@@ -912,10 +934,9 @@ fn package_directory_files(directory: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>
                 && !is_public_lua_metadata(&relative)
                 && relative != Path::new(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE)
                 && (!is_build
-                    || crate::generic_rime::is_orphan_prebuilt_bin(
+                    || crate::generic_rime::is_prebuilt_table_bin(
                         &normalized,
                         |candidate| base.join(candidate).is_file(),
-                        None::<&str>,
                     ))
             {
                 *total = total
@@ -1188,6 +1209,7 @@ fn public_activation_files(
                 .into_bytes();
         }
     }
+    let mut prebuilt_bins: Option<BTreeMap<PathBuf, Vec<u8>>> = None;
     if let Some(incoming) = incoming {
         let source_files = package_directory_files(incoming)?;
         let key = public_package_key(incoming, &source_files)?;
@@ -1208,12 +1230,36 @@ fn public_activation_files(
             )
             .map_err(|error| error.to_string())?;
         }
-        let incoming = entries
-            .into_iter()
-            .filter_map(|(path, bytes)| sanitize_public_package_entry(&path, bytes, addons))
-            .collect::<Vec<_>>();
-        update_public_lua_package(&mut files, &key, Some(&incoming))?;
-        merge_public_files(&mut files, &incoming)?;
+        let mut bins = BTreeMap::new();
+        let mut incoming_non_build = Vec::with_capacity(entries.len());
+        for (path, bytes) in entries {
+            let Some((relative, bytes)) = sanitize_public_package_entry(&path, bytes, addons) else {
+                continue;
+            };
+            if relative.starts_with("build") {
+                bins.insert(relative, bytes);
+            } else {
+                incoming_non_build.push((relative, bytes));
+            }
+        }
+        if bins.is_empty() {
+            files.remove(Path::new(PREBUILT_TABLES_FILE));
+        } else {
+            let manifest: BTreeMap<String, String> = bins
+                .iter()
+                .map(|(path, bytes)| {
+                    (
+                        path.to_string_lossy().replace('\\', "/"),
+                        format!("{:x}", Sha256::digest(bytes)),
+                    )
+                })
+                .collect();
+            let encoded = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
+            files.insert(PathBuf::from(PREBUILT_TABLES_FILE), encoded);
+        }
+        prebuilt_bins = Some(bins);
+        update_public_lua_package(&mut files, &key, Some(&incoming_non_build))?;
+        merge_public_files(&mut files, &incoming_non_build)?;
     }
     if let Some(id) = selected_schema {
         files.insert(CURRENT_SCHEMA.into(), id.as_bytes().to_vec());
@@ -1247,6 +1293,9 @@ fn public_activation_files(
     files.extend(generated);
     if before != snapshot_hash(files.iter().filter(|(path, _)| compilation_inputs(path))) {
         files.retain(|path, _| !path.starts_with("build"));
+    }
+    if let Some(bins) = prebuilt_bins {
+        files.extend(bins);
     }
     Ok(files)
 }
@@ -3430,5 +3479,93 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn windows_public_package_keeps_prebuilt_tables_without_dictionaries() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = tempfile::tempdir().unwrap();
+        let sources = pkg.path().join("files");
+        std::fs::create_dir_all(sources.join("build")).unwrap();
+        std::fs::write(
+            sources.join("kagiroi.schema.yaml"),
+            "schema:\n  schema_id: kagiroi\n  name: カギロイ\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sources.join("kagiroi_flick.schema.yaml"),
+            "schema:\n  schema_id: kagiroi_flick\n  name: カギロイ~フリック\n",
+        )
+        .unwrap();
+        // Prebuilt tables with NO *.dict.yaml source files
+        std::fs::write(sources.join("build/kagiroi.table.bin"), b"prebuilt-table").unwrap();
+        std::fs::write(sources.join("build/kagiroi.prism.bin"), b"prebuilt-prism").unwrap();
+        std::fs::write(
+            sources.join("build/kagiroi_matrix.reverse.bin"),
+            b"prebuilt-matrix-reverse",
+        )
+        .unwrap();
+        // Non-bin file in build/ must still be excluded
+        std::fs::write(sources.join("build/kagiroi.schema.yaml"), b"stale-compiled").unwrap();
+
+        let activated = public_activation_files(
+            BTreeMap::new(),
+            Some(&sources),
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            activated.get(Path::new("build/kagiroi.table.bin")).map(Vec::as_slice),
+            Some(b"prebuilt-table".as_slice())
+        );
+        assert_eq!(
+            activated
+                .get(Path::new("build/kagiroi_matrix.reverse.bin"))
+                .map(Vec::as_slice),
+            Some(b"prebuilt-matrix-reverse".as_slice())
+        );
+        assert!(!activated.contains_key(Path::new("build/kagiroi.schema.yaml")));
+        assert!(activated.contains_key(Path::new(PREBUILT_TABLES_FILE)));
+
+        store_snapshot(root.path(), &activated, false).unwrap();
+        deploy_and_publish_at(root.path(), "1.19.0", Path::new(""), false, |stage| {
+            // Stage must contain the prebuilt tables so librime can deploy without *.dict.yaml
+            assert_eq!(
+                std::fs::read(stage.join("build/kagiroi.table.bin")).unwrap(),
+                b"prebuilt-table"
+            );
+            assert_eq!(
+                std::fs::read(stage.join("build/kagiroi_matrix.reverse.bin")).unwrap(),
+                b"prebuilt-matrix-reverse"
+            );
+            // Simulate librime writing compiled schema + rebuilt prism, and build_prune dropping unreferenced matrix reverse
+            std::fs::write(stage.join("build/kagiroi.schema.yaml"), b"compiled-kagiroi").unwrap();
+            std::fs::write(stage.join("build/kagiroi.prism.bin"), b"rebuilt-prism").unwrap();
+            std::fs::remove_file(stage.join("build/kagiroi_matrix.reverse.bin")).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let published = read_snapshot(root.path()).unwrap();
+        assert_eq!(
+            published.get(Path::new("build/kagiroi.schema.yaml")).map(Vec::as_slice),
+            Some(b"compiled-kagiroi".as_slice())
+        );
+        assert_eq!(
+            published.get(Path::new("build/kagiroi.table.bin")).map(Vec::as_slice),
+            Some(b"prebuilt-table".as_slice())
+        );
+        assert_eq!(
+            published.get(Path::new("build/kagiroi.prism.bin")).map(Vec::as_slice),
+            Some(b"rebuilt-prism".as_slice())
+        );
+        assert_eq!(
+            published
+                .get(Path::new("build/kagiroi_matrix.reverse.bin"))
+                .map(Vec::as_slice),
+            Some(b"prebuilt-matrix-reverse".as_slice())
+        );
     }
 }

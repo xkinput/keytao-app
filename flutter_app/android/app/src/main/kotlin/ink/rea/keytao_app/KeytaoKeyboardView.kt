@@ -126,7 +126,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val rect: RectF,
         val drawingRect: RectF,
     )
-    private data class ActiveRowSpan(val weight: Float, var remainingRows: Int)
     private data class KeyTouch(
         var key: KeyRect,
         var keyIndex: Int,
@@ -557,6 +556,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         postDelayed = { runnable, delayMs -> longPressHandler.postDelayed(runnable, delayMs) },
         removeCallbacks = { runnable -> longPressHandler.removeCallbacks(runnable) },
     )
+    private val alternatePanelTapTracker = AlternatePanelTapTracker()
     private val touchBounceTracker = PerPointerBounceTracker<Int>()
     private val chordTouches = KeytaoChordTouches()
     private var panelGesturePointerId: Int? = null
@@ -740,7 +740,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val symbolInkBounds = android.graphics.Rect()
 
     fun updateConfig(next: KeytaoAndroidImeConfig) {
-        if (config.keyboardHeightScale != next.keyboardHeightScale ||
+        if (config.layoutChangedFrom(next) ||
             activeKeyTouches.values.any { it.key.spec.stack.isNotEmpty() }) {
             clearActiveKeyTouches()
             keyRects = emptyList()
@@ -857,6 +857,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     internal fun updateThemeOptions(themes: List<KeytaoThemeOption>) {
         rimeOptionsState = rimeOptionsState.copy(themes = themes)
+        invalidateExpandedCandidateItemsCache()
+        rebuildInteractiveRects()
+        invalidate()
+    }
+
+    internal fun updateKeyboardOptions(keyboards: List<KeytaoKeyboardOption>) {
+        rimeOptionsState = rimeOptionsState.copy(keyboards = keyboards)
         invalidateExpandedCandidateItemsCache()
         rebuildInteractiveRects()
         invalidate()
@@ -2132,6 +2139,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     // keys through virtual nodes; they are backed by the very rectangles
     // onTouchEvent hit-tests, and activating one runs the same command path.
 
+    private data class AccessibilityCustomAction(
+        val id: Int,
+        val label: String,
+        val perform: () -> Unit,
+    )
+
     private data class AccessibilityTarget(
         val id: Int,
         val label: String,
@@ -2141,6 +2154,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val hint: String? = null,
         val className: String = Button::class.java.name,
         val scroll: ((Boolean) -> Boolean)? = null,
+        val customActions: List<AccessibilityCustomAction> = emptyList(),
         val activate: () -> Unit,
     )
 
@@ -2163,6 +2177,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun refreshAccessibilityNodes() {
         if (accessibilityManager?.isEnabled != true) return
         val signature = buildString {
+            append(config.keyboardId).append('|')
+            append(config.keyboardVariant).append('|')
             append(keyboardLayer).append('|')
             append(shiftState).append('|')
             append(isTemporaryEnglishActive()).append('|')
@@ -2372,22 +2388,28 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 KeyVisualRole.PAGE_SEGMENT_SYMBOL -> "符号"
                 KeyVisualRole.TAB_ITEM -> displayLabel(key.spec).ifBlank { key.spec.label }
                 KeyVisualRole.TAB_ACTION -> if (command.type == KeyCommandTypes.KEYBOARD_MODE && command.value == "back") "返回" else "搜索表情和符号"
-                KeyVisualRole.KEY -> when (command.type) {
-                    KeyCommandTypes.BACKSPACE -> "退格"
-                    KeyCommandTypes.ENTER -> enterLabelOverride ?: "回车"
-                    KeyCommandTypes.SHIFT -> when {
-                        shiftState == KeyboardShiftState.LOCKED -> "大写锁定"
-                        shiftState == KeyboardShiftState.ONCE -> "大写，输入一次后关闭"
-                        isTemporaryEnglishActive() -> "临时英文输入中"
-                        else -> "切换大小写"
+                KeyVisualRole.KEY -> {
+                    val declared = key.spec.accessibilityLabel?.takeIf(String::isNotBlank)
+                    when (command.type) {
+                        KeyCommandTypes.BACKSPACE -> declared ?: "退格"
+                        KeyCommandTypes.ENTER -> enterLabelOverride ?: declared ?: "回车"
+                        KeyCommandTypes.SHIFT -> when {
+                            shiftState == KeyboardShiftState.LOCKED -> "大写锁定"
+                            shiftState == KeyboardShiftState.ONCE -> "大写，输入一次后关闭"
+                            isTemporaryEnglishActive() -> "临时英文输入中"
+                            else -> "切换大小写"
+                        }
+                        KeyCommandTypes.SPACE -> {
+                            val base = declared ?: "空格"
+                            if (isVoiceInputOffered(key.spec)) "$base，长按语音输入" else base
+                        }
+                        KeyCommandTypes.MODE -> declared ?: if (modeKeyIconGlyph(key.spec, command, isEnglishMode) != null) {
+                            languageModeAccessibilityLabel(isEnglishMode)
+                        } else {
+                            displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { languageModeAccessibilityLabel(isEnglishMode) }
+                        }
+                        else -> declared ?: displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { "按键" }
                     }
-                    KeyCommandTypes.SPACE -> if (isVoiceInputOffered(key.spec)) "空格，长按语音输入" else "空格"
-                    KeyCommandTypes.MODE -> if (modeKeyIconGlyph(key.spec, command, isEnglishMode) != null) {
-                        languageModeAccessibilityLabel(isEnglishMode)
-                    } else {
-                        displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { languageModeAccessibilityLabel(isEnglishMode) }
-                    }
-                    else -> displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { "按键" }
                 }
             }
             val keySelected = when (key.role) {
@@ -2400,6 +2422,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             } else {
                 null
             }
+            val flickActions = if (key.role == KeyVisualRole.KEY && hasHorizontalSwipe(key.spec)) {
+                flickAccessibilityActions(key)
+            } else {
+                emptyList()
+            }
             targets.add(
                 AccessibilityTarget(
                     accessibilityKeyNodeBase + index,
@@ -2408,10 +2435,34 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     selected = keySelected,
                     checked = if (command.type == KeyCommandTypes.SHIFT) shiftState == KeyboardShiftState.LOCKED else null,
                     hint = keyHint,
+                    customActions = flickActions,
                 ) { activateKey(key) }
             )
         }
         return targets
+    }
+
+    private fun flickAccessibilityActions(key: KeyRect): List<AccessibilityCustomAction> {
+        val directions = listOf(
+            Triple(R.id.keytao_accessibility_action_flick_left, SwipeDirection.LEFT, key.spec.swipeLeft),
+            Triple(R.id.keytao_accessibility_action_flick_up, SwipeDirection.UP, key.spec.swipeUp),
+            Triple(R.id.keytao_accessibility_action_flick_right, SwipeDirection.RIGHT, key.spec.swipeRight),
+            Triple(R.id.keytao_accessibility_action_flick_down, SwipeDirection.DOWN, key.spec.swipeDown),
+        )
+        return directions.mapNotNull { (actionId, direction, declared) ->
+            if (declared == null) return@mapNotNull null
+            val command = resolveCommandForDirection(key.spec, direction) ?: return@mapNotNull null
+            val label = previewLabelForDirection(
+                key = key.spec,
+                direction = direction,
+                command = command,
+                displayLabel = displayLabel(key.spec),
+                english = isEnglishMode,
+            ).takeIf(String::isNotBlank) ?: return@mapNotNull null
+            AccessibilityCustomAction(actionId, label) {
+                activateKeyForDirection(key, direction)
+            }
+        }
     }
 
     private inner class KeyboardAccessibilityHelper : ExploreByTouchHelper(this@KeytaoKeyboardView) {
@@ -2485,6 +2536,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
             }
+            for (customAction in target.customActions) {
+                node.addAction(
+                    AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                        customAction.id,
+                        customAction.label,
+                    ),
+                )
+            }
             node.setBoundsInParent(
                 Rect(
                     target.rect.left.roundToInt(),
@@ -2504,12 +2563,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             when (action) {
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD -> return target.scroll?.invoke(true) ?: false
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD -> return target.scroll?.invoke(false) ?: false
-                AccessibilityNodeInfoCompat.ACTION_CLICK -> Unit
-                else -> return false
+                AccessibilityNodeInfoCompat.ACTION_CLICK -> {
+                    listener?.onUserInteraction()
+                    target.activate()
+                    return true
+                }
+                else -> {
+                    val customAction = target.customActions.firstOrNull { it.id == action } ?: return false
+                    listener?.onUserInteraction()
+                    customAction.perform()
+                    return true
+                }
             }
-            listener?.onUserInteraction()
-            target.activate()
-            return true
         }
     }
 
@@ -2814,6 +2879,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (isBounceDown(pointerId, event.eventTime, x, y)) {
                     return true
                 }
+                openAlternatePanelOwner(x, y)?.let { ownerPointerId ->
+                    alternatePanelTapTracker.begin(pointerId, ownerPointerId)
+                    updateAlternatePanelTapSelection(ownerPointerId, x, y)
+                    invalidate()
+                    return true
+                }
                 if (
                     keyboardScrollTouchActive &&
                     keyboardDragging &&
@@ -2845,6 +2916,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 updatePanelGestureMove(event)
+                for (pointerIndex in 0 until event.pointerCount) {
+                    val pointerId = event.getPointerId(pointerIndex)
+                    val ownerPointerId = alternatePanelTapTracker.ownerForTap(pointerId) ?: continue
+                    updateAlternatePanelTapSelection(ownerPointerId, event.getX(pointerIndex), event.getY(pointerIndex))
+                    invalidate()
+                }
                 if (activeKeyTouches.isNotEmpty()) {
                     updateKeyTouchMove(event)
                 }
@@ -2856,7 +2933,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val x = event.getX(pointerIndex)
                 val y = event.getY(pointerIndex)
                 if (recordPointerUp(pointerId, event.eventTime, x, y)) {
+                    alternatePanelTapTracker.clearForPointer(pointerId)
                     if (pointerId == panelGesturePointerId) panelGesturePointerId = null
+                    invalidate()
+                    return true
+                }
+                alternatePanelTapTracker.finishTap(pointerId)?.let { ownerPointerId ->
+                    finishAlternatePanelTap(ownerPointerId, x, y)
                     invalidate()
                     return true
                 }
@@ -2874,6 +2957,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
                 if (recordPointerUp(pointerId, event.eventTime, event.x, event.y)) {
+                    alternatePanelTapTracker.clearForPointer(pointerId)
+                    panelGesturePointerId = null
+                    invalidate()
+                    return true
+                }
+                alternatePanelTapTracker.finishTap(pointerId)?.let { ownerPointerId ->
+                    finishAlternatePanelTap(ownerPointerId, event.x, event.y)
                     panelGesturePointerId = null
                     invalidate()
                     return true
@@ -3384,7 +3474,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val choiceTitles = buildList {
                 var seenGroup = 0
                 for (entry in items) {
-                    if (entry.style == PanelItemStyle.RADIO_OPTION && entry.radioGroupId != seenGroup) {
+                    if (entry.style == PanelItemStyle.RADIO_OPTION && entry.radioGroupId > 0 && entry.radioGroupId != seenGroup) {
                         seenGroup = entry.radioGroupId
                         if (entry.radioGroupTitle.isNotBlank()) add(entry.radioGroupTitle)
                     }
@@ -3399,6 +3489,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         } else {
             0f
         }
+        var pendingRowHeight = 0f
         var index = 0
         while (index < items.size) {
             val item = items[index]
@@ -3415,14 +3506,26 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val groupItems = items.subList(groupStart, index)
                 if (x > left) {
                     x = left
-                    y += dp(KeytaoRimeSwitchPanel.TOGGLE_ROW_HEIGHT_DP) + gap
+                    y += (if (pendingRowHeight > 0f) pendingRowHeight else dp(KeytaoRimeSwitchPanel.TOGGLE_ROW_HEIGHT_DP)) + gap
+                    pendingRowHeight = 0f
+                }
+                val availableChoiceWidth = (right - left).coerceAtLeast(0f)
+                val resolvedTitleColumnWidth = if (groupId < 0) {
+                    fitTextSize(sp(panelSecondaryTextSizeSp()), dp(KeytaoRimeSwitchPanel.CHOICE_WRAPPED_TITLE_HEIGHT_DP))
+                    KeytaoRimeSwitchPanel.choiceTitleColumnWidth(
+                        titles = listOfNotNull(groupTitle.takeIf(String::isNotBlank)),
+                        availableWidth = availableChoiceWidth,
+                        measureTitle = { title -> textPaint.measureText(title) },
+                    )
+                } else {
+                    choiceTitleColumnWidth
                 }
                 fitTextSize(sp(panelSecondaryTextSizeSp()), dp(KeytaoRimeSwitchPanel.RADIO_ROW_HEIGHT_DP))
                 val groupLayout = KeytaoRimeSwitchPanel.layoutChoiceGroup(
                     title = groupTitle,
                     labels = groupItems.map { it.text },
-                    availableWidth = (right - left).coerceAtLeast(0f),
-                    titleColumnWidth = choiceTitleColumnWidth,
+                    availableWidth = availableChoiceWidth,
+                    titleColumnWidth = resolvedTitleColumnWidth,
                     titleGap = dp(KeytaoRimeSwitchPanel.CHOICE_TITLE_GAP_DP),
                     rowHeight = dp(KeytaoRimeSwitchPanel.RADIO_ROW_HEIGHT_DP),
                     trackPadding = dp(KeytaoRimeSwitchPanel.CHOICE_TRACK_PADDING_DP),
@@ -3620,13 +3723,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         if (x > left) {
                             x = left
                             y = rect.bottom + gap
+                            pendingRowHeight = 0f
                         } else {
                             x = rect.right + gap
+                            pendingRowHeight = itemRowHeight
                         }
                     }
                     else -> {
                         x = left
                         y = rect.bottom + gap
+                        pendingRowHeight = 0f
                     }
                 }
             } else if (columns == 1) {
@@ -3957,18 +4063,44 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         style = PanelItemStyle.SECTION,
                     )
                 )
-                rimeOptionsState.keyboards.forEachIndexed { index, kb ->
-                    items.add(
-                        CandidateDrawItem(
-                            index = if (index < 900) -4100 - index else Int.MIN_VALUE + items.size,
-                            label = kb.name,
-                            text = "",
-                            selected = kb.current,
-                            command = KeyCommand(KeyCommandTypes.SETTING, "keyboardProfile", kb.id),
-                            style = PanelItemStyle.SCHEMA,
-                            statusLabel = if (kb.recommended) "推荐" else null,
-                        )
-                    )
+                var nextKeyboardItemIndex = -4100
+                var nextVariantGroupId = -1
+                fun allocKeyboardItemIndex(): Int {
+                    return if (nextKeyboardItemIndex > -4999) nextKeyboardItemIndex-- else Int.MIN_VALUE + items.size
+                }
+                for (entry in KeytaoRimeSwitchPanel.buildKeyboardPanelEntries(rimeOptionsState.keyboards, columns = 2)) {
+                    when (entry) {
+                        is KeytaoKeyboardPanelEntry.Tile -> {
+                            items.add(
+                                CandidateDrawItem(
+                                    index = allocKeyboardItemIndex(),
+                                    label = entry.option.name,
+                                    text = "",
+                                    selected = entry.option.current,
+                                    command = KeyCommand(KeyCommandTypes.SETTING, "keyboardProfile", entry.targetId),
+                                    style = PanelItemStyle.SCHEMA,
+                                    statusLabel = if (entry.option.recommended) "推荐" else null,
+                                )
+                            )
+                        }
+                        is KeytaoKeyboardPanelEntry.VariantRow -> {
+                            val groupId = nextVariantGroupId--
+                            for (variant in entry.variants) {
+                                items.add(
+                                    CandidateDrawItem(
+                                        index = allocKeyboardItemIndex(),
+                                        label = "",
+                                        text = variant.name,
+                                        selected = variant.current,
+                                        command = KeyCommand(KeyCommandTypes.SETTING, "keyboardProfile", variant.id),
+                                        style = PanelItemStyle.RADIO_OPTION,
+                                        radioGroupId = groupId,
+                                        radioGroupTitle = entry.title,
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
             val availableThemes = if (schemaReady) rimeOptionsState.themes else emptyList()
@@ -4068,6 +4200,28 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     append(name)
                     append(':')
                     append(enabled)
+                }
+                rimeOptionsState.keyboards.forEach { kb ->
+                    append('|')
+                    append(kb.id)
+                    append(':')
+                    append(kb.name)
+                    append(':')
+                    append(kb.current)
+                    append(':')
+                    append(kb.recommended)
+                    append(':')
+                    append(kb.lastVariantId.orEmpty())
+                    kb.variants.forEach { v ->
+                        append(',')
+                        append(v.id)
+                        append('=')
+                        append(v.name)
+                        append('=')
+                        append(v.current)
+                        append('=')
+                        append(v.recommended)
+                    }
                 }
             }
             if (functionPanelActive && functionPanelMode == FunctionPanelMode.CLIPBOARD) {
@@ -6607,9 +6761,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val groupName = activeMnemonic?.group ?: key.group
         val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
         val style = if (fx == null) {
-            resolvedKeyStyle(key, command).withGroupStyle(groupStyle, theme.backgroundOpacity)
+            resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
         } else {
-            resolvedKeyStyle(key, command, groupStyle)
+            resolvedKeyStyle(key, command, groupStyle, groupName = groupName)
         }
         if (slot != null) {
             keyRect.offset(0f, dp(slot.offsetY(style.shadowBlur, style.shadowOffsetY)))
@@ -6767,13 +6921,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val inset = min(dp(3f), min(rect.width(), rect.height()) * 0.1f)
         val content = RectF(rect).apply { inset(inset, inset) }
         val hasTop = !slots.topLeft.isNullOrBlank() || !slots.topCenter.isNullOrBlank() || !slots.topRight.isNullOrBlank()
+        val hasSide = !slots.centerLeft.isNullOrBlank() || !slots.centerRight.isNullOrBlank()
         val bottomLines = slots.resolvedBottomLines
         val hasBottom = bottomLines.isNotEmpty() || !slots.bottomLeft.isNullOrBlank() || !slots.bottomRight.isNullOrBlank()
-        val topBand = if (hasTop) content.height() * 0.25f else 0f
-        val bottomBand = if (hasBottom) content.height() * 0.27f else 0f
+        val topBand = if (hasTop) content.height() * (if (hasSide) 0.24f else 0.25f) else 0f
+        val bottomBand = if (hasBottom) content.height() * (if (hasSide) 0.24f else 0.27f) else 0f
         val centerTop = content.top + topBand
         val centerBottom = content.bottom - bottomBand
         val centerHeight = (centerBottom - centerTop).coerceAtLeast(1f)
+        val sideWidth = if (hasSide) content.width() * 0.26f else 0f
+        val mainMaxWidth = if (hasSide) {
+            (content.width() - sideWidth * 2f).coerceAtLeast(dp(8f))
+        } else {
+            (content.width() - dp(2f)).coerceAtLeast(1f)
+        }
 
         val mainText = if (!slots.labelSub.isNullOrBlank()) "$label ${slots.labelSub}" else label
         val mainResolved = KeytaoEditIcons.resolveKeySignDraw(
@@ -6785,12 +6946,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             englishMode = isEnglishMode,
         )
         if (mainResolved.useIconFont) {
-            val size = minOf(dp(22f) * style.fontScale, content.width() * 0.65f, centerHeight * 0.8f)
+            val size = minOf(dp(22f) * style.fontScale, mainMaxWidth * 0.65f, centerHeight * 0.8f)
             drawIcon(canvas, mainResolved.text, rect.centerX(), (centerTop + centerBottom) / 2f, size, keyForegroundColor(style, pressProgress))
         } else {
             textPaint.textAlign = Paint.Align.CENTER
-            val fitted = fitTextSize(sp(keyLabelSizeSp(mainResolved.text) * style.fontScale), centerHeight, maxFillRatio = 0.88f)
-            val widthScale = min(1f, (content.width() - dp(2f)) / textPaint.measureText(mainResolved.text).coerceAtLeast(1f))
+            val nominalSp = if (isCharacterKey(key) && mainResolved.text.codePointCount(0, mainResolved.text.length) == 1) {
+                fontSizeSp
+            } else {
+                keyLabelSizeSp(mainResolved.text)
+            }
+            val fitted = fitTextSize(sp(nominalSp * style.fontScale), centerHeight, maxFillRatio = 0.88f)
+            val widthScale = min(1f, mainMaxWidth / textPaint.measureText(mainResolved.text).coerceAtLeast(1f))
             if (widthScale < 1f) textPaint.textSize = fitted.textSizePx * widthScale
             textPaint.color = keyForegroundColor(style, pressProgress)
             canvas.drawText(
@@ -6801,7 +6967,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             )
         }
 
-        fun drawSlotText(raw: String, x: Float, centerY: Float, align: Paint.Align, textSizePx: Float, bandHeight: Float) {
+        fun drawSlotText(raw: String, x: Float, centerY: Float, align: Paint.Align, textSizePx: Float, bandHeight: Float, maxWidth: Float = Float.POSITIVE_INFINITY) {
             val resolved = KeytaoEditIcons.resolveKeySignDraw(
                 text = raw,
                 key = key,
@@ -6817,10 +6983,45 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 centerY - (pm.top + pm.bottom) / 2f
             } else {
                 val fitted = fitTextSize(textSizePx, bandHeight, paint = paint, maxFillRatio = 0.90f)
-                centerY + fitted.baselineOffsetPx
+                if (maxWidth.isFinite()) {
+                    val widthScale = min(1f, maxWidth / paint.measureText(resolved.text).coerceAtLeast(1f))
+                    if (widthScale < 1f) paint.textSize = fitted.textSizePx * widthScale
+                }
+                centerY + textBaselineOffset(paint)
             }
             canvas.drawText(resolved.text, x, baselineY, paint)
             paint.textAlign = previousAlign
+        }
+
+        if (hasSide) {
+            val sidePad = min(dp(4f), sideWidth * 0.2f)
+            val sideMaxWidth = (sideWidth - sidePad).coerceAtLeast(dp(6f))
+            val bandHeight = min(
+                if (hasTop) topBand else centerHeight * 0.45f,
+                if (hasBottom) bottomBand else centerHeight * 0.45f,
+            ).coerceAtLeast(1f)
+            val desiredFlickPx = sp(min(keyHintSizeSp(rect.height()), 10f) * style.hintFontScale)
+            val flickFitted = fitTextSize(desiredFlickPx, bandHeight, maxFillRatio = 0.90f)
+            var flickSizePx = flickFitted.textSizePx
+            listOfNotNull(slots.centerLeft, slots.centerRight).forEach { sideText ->
+                val widthScale = min(1f, sideMaxWidth / textPaint.measureText(sideText).coerceAtLeast(1f))
+                if (widthScale < 1f) {
+                    flickSizePx = min(flickSizePx, flickFitted.textSizePx * widthScale)
+                }
+            }
+            slots.topCenter?.takeIf { it.isNotBlank() }?.let {
+                drawSlotText(it, rect.centerX(), content.top + topBand * 0.5f, Paint.Align.CENTER, flickSizePx, topBand, content.width())
+            }
+            slots.centerLeft?.takeIf { it.isNotBlank() }?.let {
+                drawSlotText(it, content.left + sidePad, rect.centerY(), Paint.Align.LEFT, flickSizePx, centerHeight, sideMaxWidth)
+            }
+            slots.centerRight?.takeIf { it.isNotBlank() }?.let {
+                drawSlotText(it, content.right - sidePad, rect.centerY(), Paint.Align.RIGHT, flickSizePx, centerHeight, sideMaxWidth)
+            }
+            slots.bottomCenter?.takeIf { it.isNotBlank() }?.let {
+                drawSlotText(it, rect.centerX(), centerBottom + bottomBand * 0.5f, Paint.Align.CENTER, flickSizePx, bottomBand, content.width())
+            }
+            return
         }
 
         if (hasTop && config.keyHintVisible) {
@@ -7232,8 +7433,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = if (swiping) touch.originKey else touch.key
         if (!isCharacterKey(key.spec)) return null
         if (!swiping) {
-            val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
-            if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
+            if (!hasHorizontalSwipe(key.spec)) {
+                val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+                if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
+            }
         } else if (
             (direction == SwipeDirection.UP || direction == SwipeDirection.DOWN) &&
             !key.rect.contains(touch.currentX, touch.currentY) &&
@@ -7253,7 +7456,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             KeytaoEditIcons.previewEditSignText(candidate, key.spec, command) ?: return null
         } else {
-            command.value?.takeIf { it.isNotEmpty() } ?: displayLabel(key.spec)
+            previewLabelForDirection(
+                key = key.spec,
+                direction = direction,
+                command = command,
+                displayLabel = displayLabel(key.spec),
+                english = isEnglishMode,
+            )
         }
         return text to command
     }
@@ -7417,9 +7626,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     // Null only for the unset side of a key with one of swipeLeft/swipeRight: nothing is sent.
     private fun resolveCommand(key: KeySpec, deltaX: Float, deltaY: Float): KeyCommand? {
         val direction = swipeDirection(deltaX, deltaY, dp(config.swipeThresholdDp), hasHorizontalSwipe(key))
-        return resolveKeyCommand(key, direction, isEnglishMode, config.flickKeysEnabled, actionForMode(key))
-            ?.let(::applyShift)
+        return resolveCommandForDirection(key, direction)
     }
+
+    private fun resolveCommandForDirection(key: KeySpec, direction: SwipeDirection): KeyCommand? =
+        resolveKeyCommand(key, direction, isEnglishMode, config.flickKeysEnabled, actionForMode(key))
+            ?.let(::applyShift)
 
     // Space and backspace keep their built-in horizontal drags, so their swipeLeft/Right never fire.
     private fun hasHorizontalSwipe(key: KeySpec): Boolean =
@@ -7549,6 +7761,51 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    private fun openAlternatePanelOwner(x: Float, y: Float): Int? {
+        if (candidatePanelExpanded || functionPanelActive) return null
+        return activeKeyTouches.firstKeyOrNull { touch ->
+            touch.alternatePanel?.rect?.contains(x, y) == true
+        }
+    }
+
+    private fun updateAlternatePanelTapSelection(ownerPointerId: Int, x: Float, y: Float) {
+        val touch = activeKeyTouches[ownerPointerId] ?: return
+        val panel = touch.alternatePanel ?: return
+        val previous = panel.selectedIndex
+        val next = alternatePanelItemIndex(
+            x = x,
+            y = y,
+            panelLeft = panel.rect.left,
+            panelTop = panel.rect.top,
+            panelRight = panel.rect.right,
+            panelBottom = panel.rect.bottom,
+            itemCount = panel.options.size,
+        )
+        panel.selectedIndex = next
+        if (next != previous && next != null) {
+            performConfiguredVibration(strong = false, hapticConstant = HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun finishAlternatePanelTap(ownerPointerId: Int, x: Float, y: Float) {
+        val touch = activeKeyTouches[ownerPointerId] ?: return
+        val panel = touch.alternatePanel ?: return
+        val index = alternatePanelItemIndex(
+            x = x,
+            y = y,
+            panelLeft = panel.rect.left,
+            panelTop = panel.rect.top,
+            panelRight = panel.rect.right,
+            panelBottom = panel.rect.bottom,
+            itemCount = panel.options.size,
+        ) ?: return
+        val option = panel.options[index]
+        touch.alternatePanel = null
+        touch.longPressConsumed = true
+        performConfiguredSelectionFeedback(playSound = false)
+        dispatchKeyCommand(option.command)
+    }
+
     private fun applyShift(command: KeyCommand): KeyCommand {
         return command.applyingShift(isShiftActive(), state.chordComposer)
     }
@@ -7563,11 +7820,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (key.action.type == KeyCommandTypes.SPACE) {
             if (usesCategorizedSymbolKeyboard()) return key.label
             if (emojiSearchQuery != null && unifiedSearchEnglishMode) return "English"
+            if (key.label.isNotBlank() && key.label != "空格" && key.weight < 1.5f) return key.label
             return state.schemaName.ifBlank { key.label }
         }
         if (key.action.type == KeyCommandTypes.MODE) {
             val ownLabel = labelForMode(key)
-            if (ownLabel.trim().isNotEmpty() && ownLabel.trim() !in defaultModeLabels) {
+            if (ownLabel.trim().isNotEmpty() && (key.icon == "label" || ownLabel.trim() !in defaultModeLabels)) {
                 return ownLabel
             }
             val modeText = if (isEnglishMode) theme.modeHintEnglishText else theme.modeHintChineseText
@@ -7702,45 +7960,38 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             verticalGap: Float,
             sticky: Boolean,
         ): Float {
-            var y = startY
-            var activeLeadingSpans = mutableListOf<ActiveRowSpan>()
-            for ((localRowIndex, row) in layoutRows.withIndex()) {
-                val rowIndex = rowIndexOffset + localRowIndex
-                if (row.isEmpty()) {
-                    activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-                    y += rowHeight + verticalGap
-                    continue
-                }
-                val placements = KeytaoRowLayout.layoutRowHorizontally(
-                    row = row,
-                    viewWidth = width.toFloat(),
-                    maximumRowWidth = maximumRowWidth,
-                    referenceUnitWidth = referenceUnitWidth,
-                    horizontalGap = horizontalGap,
-                    fillWidth = keyboardRowShouldFillWidth(row, rowIndex, rows, activeLeadingSpans.isNotEmpty()),
-                    leadingSpanWeights = activeLeadingSpans.map { it.weight },
-                    ignoreGaps = categorizedSymbols,
-                )
-                val nextLeadingSpans = mutableListOf<ActiveRowSpan>()
-                var acceptingLeadingSpan = true
-                for (index in row.indices) {
-                    val key = row[index]
-                    val placement = placements[index]
-                    val spanRows = keyRowSpan(key)
-                    val keyHeight = rowHeight * spanRows + verticalGap * (spanRows - 1)
-                    val rect = RectF(placement.left, y, placement.right, y + keyHeight)
-                    nextRects.add(KeyRect(key, rect, sticky = sticky))
-                    if (acceptingLeadingSpan && spanRows > 1) {
-                        nextLeadingSpans.add(ActiveRowSpan(KeytaoRowLayout.slotWeight(key, categorizedSymbols), spanRows - 1))
-                    } else {
-                        acceptingLeadingSpan = false
-                    }
-                }
-                activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-                activeLeadingSpans.addAll(nextLeadingSpans)
-                y += rowHeight + verticalGap
+            val (placements, endY) = KeytaoRowLayout.layoutRows(
+                rows = layoutRows,
+                rowIndexOffset = rowIndexOffset,
+                startY = startY,
+                rowHeight = rowHeight,
+                verticalGap = verticalGap,
+                viewWidth = width.toFloat(),
+                maximumRowWidth = maximumRowWidth,
+                referenceUnitWidth = referenceUnitWidth,
+                horizontalGap = horizontalGap,
+                ignoreGaps = categorizedSymbols,
+            ) { row, rowIndex, hasActiveSpans ->
+                keyboardRowShouldFillWidth(row, rowIndex, rows, hasActiveSpans)
             }
-            return y
+            for (placement in placements) {
+                val rect = RectF(placement.left, placement.top, placement.right, placement.bottom)
+                nextRects.add(
+                    KeyRect(
+                        spec = placement.key,
+                        rect = rect,
+                        sticky = sticky,
+                        hitBox = KeyHitBox(
+                            left = placement.left,
+                            top = placement.top,
+                            right = placement.right,
+                            bottom = placement.bottom,
+                            isRowSpan = placement.spanRows > 1,
+                        ),
+                    ),
+                )
+            }
+            return endY
         }
 
         val density = resources.displayMetrics.density
@@ -8017,6 +8268,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(visibleRecentEmojis.size).append(',').append(visibleRecentSymbols.size).append(':')
             append(currentPageTabScrollX().roundToInt()).append(':')
             append(resources.displayMetrics.density).append('|')
+            append(config.keyboardId)
+            append('#')
+            append(config.keyboardVariant.orEmpty())
+            append('|')
             append(config.keyboardHeightDp)
             append(':')
             append(config.keyboardHeightScale)
@@ -9921,7 +10176,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 continue
             }
             if (touch.alternatePanel != null) {
-                updateAlternateSelection(touch, x, y)
+                if (!alternatePanelTapTracker.isOwnerControlled(pointerId)) {
+                    updateAlternateSelection(touch, x, y)
+                }
                 continue
             }
             if (handleBackspaceDrag(touch, pointerId, x, y)) {
@@ -9955,6 +10212,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun finishKeyTouch(pointerId: Int, x: Float, y: Float, releasedAt: Long): Boolean {
         // Do not reintroduce release-time duration filtering; bounce suppression happens only on DOWN.
         stopLongPressAndRepeat(pointerId)
+        alternatePanelTapTracker.clearForPointer(pointerId)
         val touch = activeKeyTouches.finish(pointerId) ?: return false
         val fxTouch = currentPressFxTouch(touch)
         releaseKeyFeedback(touch, releasedAt)
@@ -10078,6 +10336,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         touch: KeyTouch? = null,
     ) {
         val command = resolveCommand(key.spec, deltaX, deltaY) ?: return
+        activateResolvedKeyCommand(command, feedbackAlreadyDelivered, touch)
+    }
+
+    private fun activateKeyForDirection(key: KeyRect, direction: SwipeDirection) {
+        val command = resolveCommandForDirection(key.spec, direction) ?: return
+        activateResolvedKeyCommand(command, feedbackAlreadyDelivered = false, touch = null)
+    }
+
+    private fun activateResolvedKeyCommand(
+        command: KeyCommand,
+        feedbackAlreadyDelivered: Boolean,
+        touch: KeyTouch?,
+    ) {
         if (!feedbackAlreadyDelivered) {
             performConfiguredHaptic(soundEffect = keySoundEffect(command))
         } else if (isConfirmationCommand(command)) {
@@ -10112,7 +10383,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         } else {
             null
         }
-        val glyph = resolved?.text ?: command.value ?: return
+        val glyph = resolved?.text ?: previewLabelForDirection(
+            key = touch.key.spec,
+            direction = touchSwipeDirection(touch, touch.currentX, touch.currentY),
+            command = command,
+            displayLabel = displayLabel(touch.key.spec),
+            english = isEnglishMode,
+        ).takeIf { it.isNotEmpty() } ?: command.value ?: return
         val barHeight = if (overlay == KeytaoPressOverlay.CHAR_FLY) {
             if (voiceState != KeytaoVoiceInput.State.IDLE ||
                 candidateBarContent() == CandidateBarContent.FULL_HEIGHT_SYMBOL_KEYBOARD
@@ -10156,6 +10433,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         activeKeyTouches.clear()
+        alternatePanelTapTracker.clear()
         chordTouches.releaseAll().forEach { event -> listener?.onChordKey(event.text, event.released) }
     }
 
@@ -10167,6 +10445,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun cancelKeyTouch(pointerId: Int?) {
         val resolvedPointerId = pointerId ?: return
         stopLongPressAndRepeat(resolvedPointerId)
+        alternatePanelTapTracker.clearForPointer(resolvedPointerId)
         val touch = activeKeyTouches.finish(resolvedPointerId) ?: return
         if (touch.backspaceGestureConsumed && usesSelectionBackspaceGesture()) {
             listener?.onKeyCommand(backspaceGestureCommand("cancelSelection"))
@@ -10591,6 +10870,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = touch.key
         val composingSpace = isSpaceKey(key.spec) && hasActiveComposition()
         val capSlop = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+        val horizontalSwipeEnabled = touch.keyIndex == touch.originKeyIndex && hasHorizontalSwipe(touch.originKey.spec)
         if (!usesCategorizedSymbolKeyboard()) {
             return KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = touch.keyIndex,
@@ -10605,13 +10885,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 surface = keyTouchSurface(),
                 capSlopPx = capSlop,
                 minVerticalSwipeHorizontalLimitPx = touchSlop * 2f,
+                horizontalSwipeEnabled = horizontalSwipeEnabled,
             )
         }
         if (composingSpace) return true
         if (isInKeyTouchArea(touch.keyIndex, key, x, y, capSlop)) return true
         when (touchSwipeDirection(touch, x, y)) {
             SwipeDirection.LEFT, SwipeDirection.RIGHT -> return true
-            SwipeDirection.TAP -> return false
+            SwipeDirection.TAP -> return horizontalSwipeEnabled
             else -> Unit
         }
         return acceptsVerticalSwipeRelease(
@@ -10626,15 +10907,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         key: KeySpec,
         command: KeyCommand = actionForMode(key),
         group: KeyGroupStyle? = null,
-    ): KeytaoKeyStyle = theme.keyStyle(
-        command.type,
-        key.style == "accent",
-        isActiveKey(command),
-        isShiftKeyHighlighted(),
-        group,
-        key.row.takeIf { keyboardLayer == "letters" && command.type != KeyCommandTypes.SHIFT },
-        valueForMode(key),
-    )
+        groupName: String? = key.group,
+    ): KeytaoKeyStyle {
+        val resolvedGroup = group ?: groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
+        return theme.keyStyle(
+            command.type,
+            key.style == "accent",
+            isActiveKey(command),
+            isShiftKeyHighlighted(),
+            group,
+            key.row.takeIf { keyboardLayer == "letters" && command.type != KeyCommandTypes.SHIFT },
+            valueForMode(key),
+            functionFallback = isSemanticFunctionGroup(groupName, resolvedGroup),
+        )
+    }
 
     private fun keyShadowLayers(
         style: KeytaoKeyStyle,
@@ -10766,13 +11052,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun keyRowSpan(key: KeySpec): Int {
         return key.rowSpan.coerceIn(1, 8)
-    }
-
-    private fun advanceRowSpans(spans: List<ActiveRowSpan>): MutableList<ActiveRowSpan> {
-        return spans.mapNotNull { span ->
-            span.remainingRows -= 1
-            if (span.remainingRows > 0) span else null
-        }.toMutableList()
     }
 
     private fun keyboardOuterInset(): Float {

@@ -39,6 +39,24 @@ import {
   verifyTinyAsrGzipFile,
 } from "./lib/tinyasr-packs.mjs"
 import {
+  BUILD_SCRIPT_FILES,
+  FIXED_KAGIROI_FLICK_DICT,
+  KAGIROI_PATCH_PATH,
+  FORBIDDEN_SHARED_FILES,
+  KEYTAO_MODIFICATION_DATE,
+  PINNED_SCHEME_SOURCES,
+  buildBopomofoPackage,
+  buildJaroomajiPackage,
+  buildKagiroiPackage,
+  buildPrebuiltSchemeSpecs,
+  computePackagingHash,
+  createZipFromDir,
+  extractGitHubZipSafely,
+  librimeMajorMinor,
+  prebuiltPackagesNeedingLibrime,
+  readPinnedLibrimeVersion,
+} from "./lib/prebuilt-schemes.mjs"
+import {
   DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_TINYASR_CONFIG,
   RERANKER_PINS,
@@ -637,6 +655,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-26T12:00:00Z",
@@ -695,6 +714,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-26T18:00:00Z",
@@ -726,6 +746,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-27T12:00:00Z",
@@ -746,6 +767,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -859,6 +881,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     storage,
     includeModels: false,
     tinyAsr: null,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -920,6 +943,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     storage,
     includeModels: false,
     tinyAsr: null,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -939,6 +963,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     storage,
     includeModels: false,
     tinyAsr: null,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn: message => warnings.push(message) },
@@ -2111,6 +2136,7 @@ test("pinned tinyasr-packs table matches contract §3, produces v3.0.4 & v4.0.0-
   const manifest = await syncSchemesCdn({
     storage,
     includeModels: false,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: async url => {
       downloadCalls += 1
@@ -2159,6 +2185,7 @@ test("pinned tinyasr-packs table matches contract §3, produces v3.0.4 & v4.0.0-
   await syncSchemesCdn({
     storage,
     includeModels: false,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: async url => {
       if (url.includes(TINYASR_REPO)) tinyAsrDownloads += 1
@@ -2598,5 +2625,559 @@ test("TinyASR catches at least four injected faults before uploading anything", 
     )
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function buildTestZipBuffer(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-zip-fixture-"))
+  try {
+    const src = path.join(dir, "src")
+    const out = path.join(dir, "out.zip")
+    for (const [rel, content] of Object.entries(files)) {
+      const target = path.join(src, rel)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, content)
+    }
+    execFileSync("zip", ["-q", "-r", out, "."], { cwd: src })
+    return fs.readFileSync(out)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function readZipFileWithUnzip(zipBuffer, entryPath) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-zip-read-"))
+  try {
+    const zipFile = path.join(dir, "archive.zip")
+    fs.writeFileSync(zipFile, zipBuffer)
+    return execFileSync("unzip", ["-p", zipFile, entryPath], {
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+// Exact file lists from the 5 real pinned upstream archives so a wrong path in
+// prebuilt-schemes.mjs immediately fails tests.
+const REAL_PINNED_ARCHIVE_FILES = {
+  kagiroiMain: [
+    ".github/workflows/build.yml", ".github/workflows/test.yml", ".gitignore", "LICENSE",
+    "Makefile", "README-zh-hans.md", "README.md", "default.yaml", "kagiroi.dict.yaml",
+    "kagiroi.ico", "kagiroi.manual.dict.yaml", "kagiroi.mozc.dict.yaml",
+    "kagiroi.nico.dict.yaml", "kagiroi.schema.yaml", "kagiroi.yaml",
+    "kagiroi_ansikana.dict.yaml", "kagiroi_ansikana.schema.yaml", "kagiroi_custom_phrases.txt",
+    "kagiroi_kanji.dict.yaml", "kagiroi_kanji.schema.yaml", "kagiroi_kaomoji.dict.yaml",
+    "kagiroi_matrix.dict.yaml", "kagiroi_matrix.schema.yaml", "kagiroi_romaji.dict.yaml",
+    "kagiroi_romaji.schema.yaml", "kagiroi_symbols.dict.yaml", "kagiroi_szromaji.dict.yaml",
+    "kagiroi_szromaji.schema.yaml", "key_bindings.yaml", "lua/kagiroi/dic/kagiroi_id.def",
+    "lua/kagiroi/dic/lex_excluded.csv", "lua/kagiroi/dic/matrix_custom.def",
+    "lua/kagiroi/kagiroi.lua", "lua/kagiroi/kagiroi_kana_speller.lua",
+    "lua/kagiroi/kagiroi_translator.lua", "lua/kagiroi/kagiroi_viterbi.lua",
+    "lua/kagiroi/lru.lua", "lua/kagiroi/priority_queue.lua", "lua/kagiroi/segmenter.lua",
+    "misc/example.png", "opencc/kagiroi_emoji.json", "opencc/kagiroi_emoji.txt",
+    "opencc/kagiroi_h2k.json", "opencc/kagiroi_h2k.txt", "opencc/kagiroi_h2kh.json",
+    "opencc/kagiroi_k2kh.txt", "punctuation.yaml", "pyproject.toml", "recipe.toml",
+    "recipe.yaml", "tests/kagiroi.test.yaml", "tools/convert_jisho.py",
+    "tools/convert_mozc_dictionary.py", "tools/filter_nico_dictionary.py",
+    "tools/gen_segmenter_code_lua.py", "tools/generate_matrix_def.py",
+    "tools/prefix_suffix_penalty.py", "uv.lock",
+  ],
+  kagiroiFlick: [
+    ".github/workflows/commit-ci.yml", ".gitignore", "LICENSE", "Makefile",
+    "README-zh-hans.md", "README.md", "default.yaml", "kagiroi.dict.yaml", "kagiroi.ico",
+    "kagiroi.schema.yaml", "kagiroi.yaml", "kagiroi_ansikana.dict.yaml",
+    "kagiroi_ansikana.schema.yaml", "kagiroi_flick.dict.yaml", "kagiroi_flick.schema.yaml",
+    "kagiroi_kanji.dict.yaml", "kagiroi_kanji.schema.yaml", "kagiroi_romaji.dict.yaml",
+    "kagiroi_romaji.schema.yaml", "kagiroi_szromaji.dict.yaml", "kagiroi_szromaji.schema.yaml",
+    "key_bindings.yaml", "lua/kagiroi/dic.userdb/CURRENT", "lua/kagiroi/dic.userdb/000153.ldb",
+    "lua/kagiroi/dic/lex_excluded.csv", "lua/kagiroi/dic/lex_manual.csv",
+    "lua/kagiroi/dic/matrix_custom.def", "lua/kagiroi/kagiroi.lua",
+    "lua/kagiroi/kagiroi_dict.lua", "lua/kagiroi/kagiroi_flick_speller.lua",
+    "lua/kagiroi/kagiroi_kana_speller.lua", "lua/kagiroi/kagiroi_translator.lua",
+    "lua/kagiroi/kagiroi_viterbi.lua", "lua/kagiroi/lru.lua",
+    "lua/kagiroi/priority_queue.lua", "lua/kagiroi/segmenter.lua", "misc/example.png",
+    "opencc/kagiroi_h2k.json", "opencc/kagiroi_h2k.txt", "opencc/kagiroi_h2kh.json",
+    "opencc/kagiroi_k2kh.txt", "poetry.lock", "punctuation.yaml", "pyproject.toml",
+    "recipe.yaml", "tests/kagiroi.test.yaml", "tools/convert_jisho.py",
+    "tools/filter_nico_dictionary.py", "tools/gen_segmenter_code_lua.py",
+    "tools/generate_matrix_def.py", "tools/prefix_suffix_penalty.py",
+  ],
+  jaroomaji: [
+    ".github/workflows/AutoUpdate.yml", "LICENSE", "README.md",
+    "dict_tools/ConvertJmDict.py", "dict_tools/ConvertKanjiDic2.py",
+    "dict_tools/ConvertMozcDict.py", "dict_tools/ConvertMozcEmojiDict.py",
+    "dict_tools/CreateUserDict.py", "dict_tools/README.md", "dict_tools/convcommon.py",
+    "dict_tools/convrules.py", "dict_tools/user_dict.tsv", "img4md/demo.gif",
+    "jaroomaji.dict.yaml", "jaroomaji.jmdict.dict.yaml", "jaroomaji.kana_kigou.dict.yaml",
+    "jaroomaji.kanjidic2.dict.yaml", "jaroomaji.mozc.dict.yaml",
+    "jaroomaji.mozcemoji.dict.yaml", "jaroomaji.schema.yaml", "jaroomaji.user.dict.yaml",
+  ],
+  bopomofo: [
+    "AUTHORS", "LICENSE", "README.md", "bopomofo.schema.yaml",
+    "bopomofo_express.schema.yaml", "bopomofo_tw.schema.yaml",
+    "detenele.schema.yaml", "zhuyin.yaml",
+  ],
+  terraPinyin: [
+    "AUTHORS", "LICENSE", "README.md", "terra_pinyin.dict.yaml",
+    "terra_pinyin.schema.yaml", "terra_pinyin_12345.schema.yaml",
+  ],
+}
+
+function buildMockArchiveFromFileList(prefix, fileList, overrides) {
+  const entries = {}
+  for (const rel of fileList) {
+    entries[`${prefix}/${rel}`] = overrides[rel] ?? `# stub ${rel}\n`
+  }
+  return buildTestZipBuffer(entries)
+}
+
+// The upstream lines that the real patch expects, at their line numbers.
+function patchedFileFixtures(patchPath) {
+  const files = {}
+  let lines
+  for (const line of fs.readFileSync(patchPath, "utf8").split("\n")) {
+    const file = line.match(/^--- a\/(.+)$/)
+    const hunk = line.match(/^@@ -(\d+)/)
+    if (file) lines = files[file[1]] = []
+    else if (hunk) while (lines.length < Number(hunk[1]) - 1) lines.push(`-- line ${lines.length + 1}`)
+    else if (lines && /^[ -]/.test(line)) lines.push(line.slice(1))
+  }
+  return Object.fromEntries(Object.entries(files).map(([name, text]) => [name, `${text.join("\n")}\n`]))
+}
+
+test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind librime major.minor, publish corresponding sources, stay deterministic, and preserve older librime entries", async () => {
+  const librimeVersion = readPinnedLibrimeVersion()
+  const majorMinor = librimeMajorMinor(librimeVersion)
+  assert.match(librimeVersion, /^\d+\.\d+\.\d+/)
+
+  const specs = buildPrebuiltSchemeSpecs({ librimeVersion })
+  const rimePkgHash = computePackagingHash({ includeLibrime: true, librimeVersion })
+  const plainPkgHash = computePackagingHash({ includeLibrime: false, librimeVersion })
+  assert.equal(specs.kagiroi.commit, PINNED_SCHEME_SOURCES.kagiroi.commit)
+  assert.equal(specs.kagiroi.flickCommit, PINNED_SCHEME_SOURCES.kagiroi.flickCommit)
+  assert.equal(specs.kagiroi.manifestId, `kagiroi@${majorMinor}`)
+  assert.equal(specs.jaroomaji.manifestId, `jaroomaji@${majorMinor}`)
+  assert.equal(specs.bopomofo.manifestId, "bopomofo")
+  assert.ok(specs.kagiroi.key.includes(`rime${librimeVersion}-${rimePkgHash}`))
+  assert.ok(specs.jaroomaji.key.includes(`rime${librimeVersion}-${rimePkgHash}`))
+  assert.ok(specs.bopomofo.key.includes(`-${plainPkgHash}/bopomofo.zip`))
+  assert.ok(specs.kagiroi.sourceKey.endsWith("/kagiroi-source.zip"))
+  assert.ok(specs.jaroomaji.sourceKey.endsWith("/jaroomaji-source.zip"))
+  assert.ok(specs.bopomofo.sourceKey.endsWith("/bopomofo-source.zip"))
+  assert.match(FIXED_KAGIROI_FLICK_DICT, /^に\tw$/m)
+  assert.match(FIXED_KAGIROI_FLICK_DICT, /^っ\tつ\^$/m)
+  assert.match(FIXED_KAGIROI_FLICK_DICT, /^で\tて\^$/m)
+
+  const kagiroiFixtures = patchedFileFixtures(KAGIROI_PATCH_PATH)
+  const kagMainZip = buildMockArchiveFromFileList(
+    `rime-kagiroi-${specs.kagiroi.commit}`,
+    REAL_PINNED_ARCHIVE_FILES.kagiroiMain,
+    {
+      LICENSE: "GNU GENERAL PUBLIC LICENSE Version 3\nIPAdic NAIST ICOT Okinawa\n",
+      "kagiroi.schema.yaml": [
+        "schema:",
+        "  schema_id: kagiroi",
+        "  name: カギロイ",
+        "  dependencies:",
+        "    - kagiroi_romaji",
+        "    - kagiroi_kanji",
+        "    - kagiroi_ansikana",
+        "    - kagiroi_szromaji",
+        "    - kagiroi_matrix",
+        "    # - moran",
+        "",
+        "switches:",
+        "  - name: ascii_mode",
+        "    reset: 0",
+        "",
+      ].join("\n"),
+      "kagiroi.dict.yaml": "# Dictionary for kagiroi\n---\nname: kagiroi\n...\n",
+      "kagiroi.mozc.dict.yaml": "# license: see LICENSE\n# Dictionary mozc\n---\nname: kagiroi.mozc\n...\n",
+      "kagiroi.nico.dict.yaml": "# source: https://tkido.com/blog/1019.html\n# Dictionary ニコニコ大百科\n---\nname: kagiroi.nico\n...\n",
+      "kagiroi.manual.dict.yaml": "# license: GPLv3\n---\nname: kagiroi.manual\n...\n",
+      "kagiroi_kanji.dict.yaml": "# license: BSD-3-Clause\n# Copyright 2010-2018 Google Inc.\n---\nname: kagiroi_kanji\n...\n",
+      "kagiroi_kaomoji.dict.yaml": "# encoding: utf-8\n---\nname: kagiroi_kaomoji\n...\n",
+      "kagiroi_symbols.dict.yaml": "# license: BSD-3-Clause\n# Copyright 2010-2018 Google Inc.\n---\nname: kagiroi_symbols\n...\n",
+      "kagiroi_romaji.dict.yaml": "# license: public domain\n---\nname: kagiroi_romaji\n...\n",
+      "kagiroi_matrix.dict.yaml": "# Connection data from mozc\n---\nname: kagiroi_matrix\n...\n",
+      "kagiroi_kanji.schema.yaml": "schema:\n  schema_id: kagiroi_kanji\n",
+      "kagiroi_romaji.schema.yaml": "schema:\n  schema_id: kagiroi_romaji\n",
+      "kagiroi_matrix.schema.yaml": "schema:\n  schema_id: kagiroi_matrix\n",
+      "kagiroi_custom_phrases.txt": "# phrases\n",
+      ...kagiroiFixtures,
+      "opencc/kagiroi_h2k.json": "{}\n",
+    }
+  )
+  const kagFlickZip = buildMockArchiveFromFileList(
+    `rime-kagiroi-${specs.kagiroi.flickCommit}`,
+    REAL_PINNED_ARCHIVE_FILES.kagiroiFlick,
+    {
+      "kagiroi_flick.schema.yaml": [
+        "schema:",
+        "  schema_id: kagiroi_flick",
+        "  name: カギロイ~フリック",
+        "  dependencies:",
+        "    - kagiroi_kanji",
+        "",
+        "recognizer:",
+        "  import_preset: default",
+        "",
+      ].join("\n"),
+      "kagiroi_flick.dict.yaml": "corrupted upstream\n",
+      ...kagiroiFixtures,
+    }
+  )
+  const jarZip = buildMockArchiveFromFileList(
+    `rime-jaroomaji-${specs.jaroomaji.commit}`,
+    REAL_PINNED_ARCHIVE_FILES.jaroomaji,
+    {
+      LICENSE: "Apache License Version 2.0\nCopyright 2023 lazy fox chan\n",
+      "jaroomaji.schema.yaml": [
+        "schema:",
+        "  schema_id: jaroomaji",
+        "  name: 日本語ローマ字",
+        "switches:",
+        "  - name: ascii_mode",
+        "    states: [ あ, A ]",
+        "    reset: 1  # default ascii",
+        "",
+      ].join("\n"),
+      "jaroomaji.dict.yaml": "# jaroomaji\n---\nname: jaroomaji\n...\n",
+      "jaroomaji.jmdict.dict.yaml": "# Converted from JMdict\n# https://www.edrdg.org/edrdg/licence.html\n# https://creativecommons.org/licenses/by-sa/4.0/\n---\n",
+      "jaroomaji.kana_kigou.dict.yaml": "# kana_kigou\n---\n",
+      "jaroomaji.kanjidic2.dict.yaml": "# Converted from KANJIDIC2\n# https://www.edrdg.org/edrdg/licence.html\n---\n",
+      "jaroomaji.mozc.dict.yaml": "## Copyright 2010-2018, Google Inc.\n## Nara Institute of Science and Technology\n## NO WARRANTY\n---\n",
+      "jaroomaji.mozcemoji.dict.yaml": "## Copyright 2010-2018, Google Inc.\n---\n",
+      "jaroomaji.user.dict.yaml": "# user dict\n---\n",
+    }
+  )
+  const bopZip = buildMockArchiveFromFileList(
+    `rime-bopomofo-${specs.bopomofo.commit}`,
+    REAL_PINNED_ARCHIVE_FILES.bopomofo,
+    {
+      LICENSE: "GNU LESSER GENERAL PUBLIC LICENSE Version 3\n",
+      AUTHORS: "Gong Chen <chen.sst@gmail.com> : (LGPL)\n  bopomofo*.schema.yaml\n",
+      "bopomofo.schema.yaml": "schema:\n  schema_id: bopomofo\n",
+      "bopomofo_tw.schema.yaml": "schema:\n  schema_id: bopomofo_tw\n",
+      "bopomofo_express.schema.yaml": "schema:\n  schema_id: bopomofo_express\n",
+      "detenele.schema.yaml": "schema:\n  schema_id: detenele\n",
+      "zhuyin.yaml": "zhuyin: {}\n",
+    }
+  )
+  const terraZip = buildMockArchiveFromFileList(
+    `rime-terra-pinyin-${specs.bopomofo.terraCommit}`,
+    REAL_PINNED_ARCHIVE_FILES.terraPinyin,
+    {
+      LICENSE: "GNU LESSER GENERAL PUBLIC LICENSE Version 3\n",
+      AUTHORS: "Gong Chen, Kunki Chiu : (LGPL)\nrefined data from Chewing (LGPL), opencc (Apache License version 2), Android Pinyin IME (Apache License version 2) and moedict.tw (CC0 1.0)\n",
+      "terra_pinyin.schema.yaml": "schema:\n  schema_id: terra_pinyin\n",
+      "terra_pinyin.dict.yaml": "# referenced works: CC-CEDICT\n# http://creativecommons.org/licenses/by-sa/3.0/\n---\nname: terra_pinyin\n...\n",
+    }
+  )
+
+  let deployCalls = 0
+  let verifyCalls = 0
+  const fakeDeploy = async ({ userDir, verify }) => {
+    if (verify) {
+      verifyCalls += 1
+      return
+    }
+    deployCalls += 1
+    const buildDir = path.join(userDir, "build")
+    fs.mkdirSync(buildDir, { recursive: true })
+    if (fs.existsSync(path.join(userDir, "kagiroi.dict.yaml"))) {
+      const flickDict = fs.readFileSync(path.join(userDir, "kagiroi_flick.dict.yaml"), "utf8")
+      assert.match(flickDict, /^に\tw$/m)
+      assert.ok(fs.existsSync(path.join(userDir, "lua/kagiroi/kagiroi_flick_speller.lua")))
+      for (const stem of ["kagiroi", "kagiroi_kanji", "kagiroi_romaji", "kagiroi_flick", "kagiroi_matrix"]) {
+        for (const ext of ["table.bin", "prism.bin", "reverse.bin"]) {
+          fs.writeFileSync(path.join(buildDir, `${stem}.${ext}`), `bin:${stem}.${ext}`)
+        }
+      }
+    } else if (fs.existsSync(path.join(userDir, "jaroomaji.dict.yaml"))) {
+      for (const ext of ["table.bin", "prism.bin", "reverse.bin"]) {
+        fs.writeFileSync(path.join(buildDir, `jaroomaji.${ext}`), `bin:jaroomaji.${ext}`)
+      }
+    }
+  }
+
+  let downloadCalls = 0
+  const mockDownload = async (url, dest) => {
+    if (url === specs.kagiroi.upstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, kagMainZip) }
+    else if (url === specs.kagiroi.flickUpstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, kagFlickZip) }
+    else if (url === specs.jaroomaji.upstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, jarZip) }
+    else if (url === specs.bopomofo.upstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, bopZip) }
+    else if (url === specs.bopomofo.terraUpstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, terraZip) }
+    else throw new Error(`Unexpected download URL: ${url}`)
+  }
+
+  const storage = createMemoryStorage()
+  assert.deepEqual(
+    await prebuiltPackagesNeedingLibrime({ storage, previousManifest: {}, librimeVersion }),
+    [specs.kagiroi.manifestId, specs.jaroomaji.manifestId]
+  )
+
+  const run1 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: specs,
+    deployRimeImpl: fakeDeploy,
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-30T01:00:00Z",
+  })
+
+  assertReleasedAppManifestCompatibility(run1)
+  assert.equal(deployCalls, 2)
+  assert.equal(verifyCalls, 4)
+  assert.equal(downloadCalls, 5)
+  const kagId = specs.kagiroi.manifestId
+  const jarId = specs.jaroomaji.manifestId
+  assert.equal(run1.addons.kagiroi, undefined, "kagiroi must be keyed under kagiroi@<major.minor>")
+  assert.equal(run1.addons.jaroomaji, undefined, "jaroomaji must be keyed under jaroomaji@<major.minor>")
+  assert.equal(run1.addons[kagId].version, specs.kagiroi.version)
+  assert.equal(run1.addons[kagId].librimeVersion, librimeVersion)
+  assert.equal(run1.addons[kagId].license, "GPL-3.0-only")
+  assert.equal(run1.addons[kagId].commits.main, specs.kagiroi.commit)
+  assert.equal(run1.addons[kagId].commits.flick, specs.kagiroi.flickCommit)
+  assert.equal(run1.addons[kagId].correspondingSource.key, specs.kagiroi.sourceKey)
+  assert.equal(run1.addons[jarId].version, specs.jaroomaji.version)
+  assert.equal(run1.addons[jarId].license, "Apache-2.0")
+  assert.equal(run1.addons[jarId].correspondingSource.key, specs.jaroomaji.sourceKey)
+  assert.equal(run1.addons.bopomofo.version, specs.bopomofo.version)
+  assert.equal(run1.addons.bopomofo.license, "LGPL-3.0-only")
+  assert.equal(run1.addons.bopomofo.correspondingSource.key, specs.bopomofo.sourceKey)
+
+  const keys = collectManifestKeys(run1)
+  for (const k of [
+    specs.kagiroi.key, specs.kagiroi.sourceKey,
+    specs.jaroomaji.key, specs.jaroomaji.sourceKey,
+    specs.bopomofo.key, specs.bopomofo.sourceKey,
+  ]) {
+    assert.ok(keys.has(k), `collectManifestKeys missing ${k}`)
+  }
+
+  // Inspect kagiroi zip contents: zero *.custom.yaml, patched schemas, complete notices
+  const kagBuf = storage.objects.get(specs.kagiroi.key).buffer
+  const kagEntries = listZipEntriesWithUnzip(kagBuf)
+  for (const forbidden of FORBIDDEN_SHARED_FILES) {
+    assert.ok(!kagEntries.includes(forbidden), `kagiroi must not contain ${forbidden}`)
+  }
+  assert.ok(!kagEntries.some(e => e.endsWith(".dict.yaml")), "kagiroi must omit *.dict.yaml")
+  assert.ok(!kagEntries.some(e => e.endsWith(".custom.yaml")), "kagiroi must ship no *.custom.yaml")
+  assert.ok(!kagEntries.includes("build/kagiroi_matrix.table.bin"))
+  assert.ok(!kagEntries.includes("build/kagiroi_matrix.prism.bin"))
+  assert.ok(!kagEntries.includes("kagiroi_ansikana.schema.yaml"))
+  assert.ok(kagEntries.includes("LICENSE"))
+  assert.ok(kagEntries.includes("MOZC-LICENSE.txt"))
+  assert.ok(kagEntries.includes("NOTICE.txt"))
+  assert.ok(kagEntries.includes("SOURCE.txt"))
+  assert.ok(kagEntries.includes("lua/kagiroi/kagiroi_flick_speller.lua"))
+  assert.ok(kagEntries.includes("opencc/kagiroi_h2k.json"))
+  assert.ok(kagEntries.includes("build/kagiroi.table.bin"))
+  assert.ok(kagEntries.includes("build/kagiroi_flick.table.bin"))
+  assert.ok(kagEntries.includes("build/kagiroi_matrix.reverse.bin"))
+  const kagNotice = readZipFileWithUnzip(kagBuf, "NOTICE.txt")
+  assert.ok(kagNotice.includes(KEYTAO_MODIFICATION_DATE))
+  assert.ok(kagNotice.includes("https://tkido.com/blog/1019.html"))
+  assert.ok(kagNotice.includes("Copyright 2010-2018 Google Inc."))
+  assert.ok(kagNotice.includes("license: GPLv3"))
+  const kagSourceTxt = readZipFileWithUnzip(kagBuf, "SOURCE.txt")
+  assert.ok(kagSourceTxt.includes(specs.kagiroi.sourceKey))
+  const kagSchema = readZipFileWithUnzip(kagBuf, "kagiroi.schema.yaml")
+  assert.ok(!kagSchema.includes("kagiroi_matrix"))
+  assert.ok(kagSchema.includes("kagiroi_romaji"))
+  assert.ok(readZipFileWithUnzip(kagBuf, "kagiroi.yaml").includes("accept: minus, send: minus"))
+  assert.ok(readZipFileWithUnzip(kagBuf, "lua/kagiroi/kagiroi_viterbi.lua").includes("clear_lattice"))
+  assert.ok(readZipFileWithUnzip(kagBuf, "lua/kagiroi/kagiroi_flick_speller.lua").includes("lru.new(256)"))
+  const kagFlickSchema = readZipFileWithUnzip(kagBuf, "kagiroi_flick.schema.yaml")
+  assert.ok(kagFlickSchema.includes('uppercase: ""'))
+  assert.ok(kagFlickSchema.includes("- kagiroi\n"))
+  const kagSrcEntries = listZipEntriesWithUnzip(storage.objects.get(specs.kagiroi.sourceKey).buffer)
+  assert.ok(kagSrcEntries.includes(`upstream/rime-kagiroi-${specs.kagiroi.commit}.zip`))
+  assert.ok(kagSrcEntries.includes(`upstream/rime-kagiroi-flick-${specs.kagiroi.flickCommit}.zip`))
+  assert.ok(kagSrcEntries.includes("modified/kagiroi_flick.dict.yaml"))
+  assert.ok(kagSrcEntries.includes("modified/kagiroi.schema.yaml"))
+  assert.ok(kagSrcEntries.includes("build-scripts/scripts/lib/prebuilt-schemes.mjs"))
+  assert.ok(kagSrcEntries.includes("build-scripts/scripts/rime-deploy.c"))
+  assert.ok(kagSrcEntries.includes("build-scripts/scripts/lib/patches/kagiroi.patch"))
+
+  // Inspect jaroomaji zip contents
+  const jarBuf = storage.objects.get(specs.jaroomaji.key).buffer
+  const jarEntries = listZipEntriesWithUnzip(jarBuf)
+  assert.ok(!jarEntries.some(e => e.endsWith(".dict.yaml")))
+  assert.ok(!jarEntries.some(e => e.endsWith(".custom.yaml")), "jaroomaji must ship no *.custom.yaml")
+  assert.ok(!jarEntries.some(e => e.startsWith("dict_tools/")))
+  assert.ok(jarEntries.includes("LICENSE"))
+  assert.ok(jarEntries.includes("NOTICE.txt"))
+  assert.ok(jarEntries.includes("SOURCE.txt"))
+  assert.ok(jarEntries.includes("jaroomaji.schema.yaml"))
+  assert.ok(jarEntries.includes("build/jaroomaji.table.bin"))
+  const jarNotice = readZipFileWithUnzip(jarBuf, "NOTICE.txt")
+  assert.ok(jarNotice.includes("Copyright 2010-2018, Google Inc."))
+  assert.ok(jarNotice.includes("Nara Institute of Science and Technology"))
+  assert.ok(jarNotice.includes("NO WARRANTY"))
+  assert.ok(jarNotice.includes("https://www.edrdg.org/edrdg/licence.html"))
+  assert.ok(jarNotice.includes("https://creativecommons.org/licenses/by-sa/4.0/"))
+  const jarSchema = readZipFileWithUnzip(jarBuf, "jaroomaji.schema.yaml")
+  assert.match(jarSchema, /reset:\s*0/)
+  assert.ok(!/reset:\s*1/.test(jarSchema))
+  const jarSourceTxt = readZipFileWithUnzip(jarBuf, "SOURCE.txt")
+  assert.ok(jarSourceTxt.includes(specs.jaroomaji.sourceKey))
+
+  // Inspect bopomofo zip contents
+  const bopBuf = storage.objects.get(specs.bopomofo.key).buffer
+  const bopEntries = listZipEntriesWithUnzip(bopBuf)
+  assert.ok(!bopEntries.some(e => e.endsWith(".custom.yaml")), "bopomofo must ship no *.custom.yaml")
+  for (const required of [
+    "LICENSE",
+    "GPL-3.0.txt",
+    "APACHE-2.0.txt",
+    "AUTHORS",
+    "terra_pinyin-AUTHORS",
+    "NOTICE.txt",
+    "SOURCE.txt",
+    "bopomofo.schema.yaml",
+    "bopomofo_tw.schema.yaml",
+    "bopomofo_express.schema.yaml",
+    "detenele.schema.yaml",
+    "terra_pinyin.schema.yaml",
+    "terra_pinyin.dict.yaml",
+    "zhuyin.yaml",
+  ]) {
+    assert.ok(bopEntries.includes(required), `bopomofo missing ${required}`)
+  }
+  const bopNotice = readZipFileWithUnzip(bopBuf, "NOTICE.txt")
+  assert.ok(bopNotice.includes("Gong Chen"))
+  assert.ok(bopNotice.includes("CC-CEDICT"))
+  assert.ok(bopNotice.includes("moedict.tw"))
+
+  // Second run with unchanged pins + librimeVersion: ZERO downloads, ZERO deploys, ZERO uploads!
+  assert.deepEqual(
+    await prebuiltPackagesNeedingLibrime({ storage, previousManifest: run1, librimeVersion }),
+    []
+  )
+  const putsBefore = storage.putFileCalls
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: specs,
+    deployRimeImpl: async () => {
+      throw new Error("librime must not run when pins and librimeVersion are unchanged")
+    },
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: async url => {
+      throw new Error(`Unexpected download on cached run: ${url}`)
+    },
+    logger: { warn() {} },
+    now: () => "2026-12-30T02:00:00Z",
+  })
+  assert.equal(storage.putFileCalls, putsBefore)
+
+  // Third run when librimeVersion bumps: adds @1.20 entries while KEEPING @1.19 entries AND their blobs!
+  const bumpedSpecs = buildPrebuiltSchemeSpecs({ librimeVersion: "1.20.0" })
+  assert.equal(bumpedSpecs.kagiroi.manifestId, "kagiroi@1.20")
+  assert.equal(bumpedSpecs.jaroomaji.manifestId, "jaroomaji@1.20")
+  assert.deepEqual(
+    await prebuiltPackagesNeedingLibrime({
+      storage,
+      previousManifest: run1,
+      librimeVersion: "1.20.0",
+    }),
+    ["kagiroi@1.20", "jaroomaji@1.20"]
+  )
+  const downloadsBeforeBump = downloadCalls
+  const run3 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: bumpedSpecs,
+    deployRimeImpl: fakeDeploy,
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-30T03:00:00Z",
+  })
+  assert.equal(downloadCalls - downloadsBeforeBump, 3, "only kagiroi (2) + jaroomaji (1), not bopomofo")
+  assert.equal(run3.addons["kagiroi@1.20"].librimeVersion, "1.20.0")
+  assert.equal(run3.addons["jaroomaji@1.20"].librimeVersion, "1.20.0")
+  assert.deepEqual(run3.addons[kagId], run1.addons[kagId], "older librime kagiroi entry must remain in manifest")
+  assert.deepEqual(run3.addons[jarId], run1.addons[jarId], "older librime jaroomaji entry must remain in manifest")
+  assert.deepEqual(run3.addons.bopomofo, run1.addons.bopomofo)
+  // Even after another run (pruneOldBlobs=true), older librime blobs remain in storage because they are in manifest!
+  assert.ok(storage.objects.has(specs.kagiroi.key), "older librime kagiroi blob must not be pruned")
+  assert.ok(storage.objects.has(specs.kagiroi.sourceKey), "older librime kagiroi source blob must not be pruned")
+  assert.ok(storage.objects.has(specs.jaroomaji.key), "older librime jaroomaji blob must not be pruned")
+
+  // Existing immutable key is NEVER overwritten even if headObject lacks sha256 metadata
+  const existingObj = storage.objects.get(specs.bopomofo.key)
+  storage.objects.set(specs.bopomofo.key, { ...existingObj, sha256: "" })
+  const badManifest = structuredClone(run3)
+  delete badManifest.addons.bopomofo
+  await storage.putJson(SCHEMES_MANIFEST_KEY, badManifest)
+  const putsBeforeRefuse = storage.putFileCalls
+  const refuseWarnings = []
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: { bopomofo: specs.bopomofo },
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: mockDownload,
+    logger: { warn: msg => refuseWarnings.push(msg) },
+  })
+  assert.equal(storage.putFileCalls, putsBeforeRefuse, "must never overwrite existing immutable key")
+  assert.ok(refuseWarnings.some(w => w.includes("Refusing to overwrite existing immutable object")))
+})
+
+test("createZipFromDir is byte-deterministic across shifted file times and extractGitHubZipSafely rejects symlinks before unpacking", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-zip-det-"))
+  try {
+    const srcA = path.join(dir, "a")
+    const srcB = path.join(dir, "b")
+    fs.mkdirSync(path.join(srcA, "sub"), { recursive: true })
+    fs.mkdirSync(path.join(srcB, "sub"), { recursive: true })
+    fs.writeFileSync(path.join(srcA, "b.txt"), "hello\n")
+    fs.writeFileSync(path.join(srcA, "sub/a.txt"), "world\n")
+    fs.writeFileSync(path.join(srcB, "sub/a.txt"), "world\n")
+    fs.writeFileSync(path.join(srcB, "b.txt"), "hello\n")
+    // Shift mtimes differently on srcA and srcB
+    fs.utimesSync(path.join(srcA, "b.txt"), new Date("2025-01-02T03:04:05Z"), new Date("2025-01-02T03:04:05Z"))
+    fs.utimesSync(path.join(srcB, "b.txt"), new Date("2026-09-10T11:12:13Z"), new Date("2026-09-10T11:12:13Z"))
+
+    const zipA = path.join(dir, "a.zip")
+    const zipB = path.join(dir, "b.zip")
+    await createZipFromDir(srcA, zipA)
+    await createZipFromDir(srcB, zipB)
+    assert.deepEqual(fs.readFileSync(zipA), fs.readFileSync(zipB), "identical content must produce byte-identical zips")
+
+    // Symlink zip must be refused BEFORE creating anything in destDir
+    const symSrc = path.join(dir, "sym-src")
+    fs.mkdirSync(path.join(symSrc, "pkg"), { recursive: true })
+    fs.writeFileSync(path.join(symSrc, "pkg/ok.txt"), "ok\n")
+    fs.symlinkSync("/etc/hosts", path.join(symSrc, "pkg/link"))
+    const symZip = path.join(dir, "sym.zip")
+    execFileSync("zip", ["-q", "-r", "--symlinks", symZip, "pkg"], { cwd: symSrc })
+    const extractDst = path.join(dir, "extracted")
+    await assert.rejects(
+      () => extractGitHubZipSafely(symZip, extractDst),
+      /Refusing symlink in archive/
+    )
+    assert.ok(!fs.existsSync(extractDst), "destDir must not be unpacked when archive contains a symlink")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the CDN workflow checks out every file the package builder needs", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/sync-cdn.yml", import.meta.url), "utf8")
+  const checkedOut = workflow.match(/sparse-checkout: \|\n((?: {12}\S+\n)+)/)[1].split("\n").map((line) => line.trim())
+  for (const file of BUILD_SCRIPT_FILES) {
+    assert.ok(checkedOut.includes(file), `${file} is missing in the sparse checkout of sync-cdn.yml`)
   }
 })

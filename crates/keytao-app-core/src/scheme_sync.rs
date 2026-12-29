@@ -431,7 +431,16 @@ fn sanitize_settings(input: &Value) -> Value {
                 .iter()
                 .filter_map(Value::as_str)
                 .filter(|tag| {
-                    ["mine", "jiandao", "pinyin", "wubi", "flypy", "builtin"].contains(tag)
+                    [
+                        "mine",
+                        "jiandao",
+                        "pinyin",
+                        "wubi",
+                        "flypy",
+                        "builtin",
+                        "japanese",
+                    ]
+                    .contains(tag)
                         && seen.insert(*tag)
                 })
                 .collect();

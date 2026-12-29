@@ -32,6 +32,7 @@ class SchemeView {
     required this.schemeKey,
     required this.name,
     this.variants,
+    this.subtitle,
     this.version,
     this.nextVersion,
     this.origin,
@@ -46,6 +47,9 @@ class SchemeView {
   final String schemeKey;
   final String name;
   final SchemeVariants? variants;
+
+  /// Short summary with download size shown when no version is present.
+  final String? subtitle;
   final String? version;
 
   /// The version an update brings.
@@ -68,21 +72,39 @@ class SchemeView {
   /// update replaces.
   String? caption({required bool full}) {
     final version = this.version ?? '';
+    final sub = subtitle?.trim() ?? '';
     final text = nextVersion == null
-        ? [if (version.isNotEmpty) version, ?origin].join(' · ')
+        ? [
+            if (version.isNotEmpty) version else if (sub.isNotEmpty) sub,
+            ?origin,
+          ].join(' · ')
         : full && version.isNotEmpty
         ? '$version → $nextVersion'
         : nextVersion!;
     return text.isEmpty ? null : text;
   }
 
-  /// Version when known, else origin, for the single line below a compact card.
+  /// Version when known, else subtitle or origin, for the single line below a
+  /// compact card.
   String? get compactCaption {
     final version = this.version?.trim() ?? '';
     if (version.isNotEmpty) return version;
+    final sub = subtitle?.trim() ?? '';
+    // Narrow cards have room for one part: the size, else the note.
+    if (sub.isNotEmpty) return sub.split(' · ').last;
     final origin = this.origin?.trim() ?? '';
     return origin.isEmpty ? null : origin;
   }
+}
+
+/// Short summary for [key], combining its catalog note with the CDN download
+/// size when available (never a hardcoded number).
+String? schemeCatalogSubtitle(AppController c, String key) {
+  final note = schemeCatalogSubtitles[key]?.trim();
+  if (note == null || note.isEmpty) return null;
+  final bytes = c.schemeDownloadSizes[key];
+  if (bytes == null || bytes <= BigInt.zero) return note;
+  return '$note · ${formatSetupDownloadSize(bytes)}';
 }
 
 const SchemeBadge inUseBadge = (

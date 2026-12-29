@@ -123,6 +123,10 @@ class FakeCore implements RustLibApi {
   AddonStatusDto rimeMintStatus = missingAddon;
   AddonStatusDto rimeFrostStatus = missingAddon;
   AddonStatusDto rimeLsspStatus = missingAddon;
+  AddonStatusDto kagiroiStatus = missingAddon;
+  AddonStatusDto jaroomajiStatus = missingAddon;
+  AddonStatusDto bopomofoStatus = missingAddon;
+  Completer<AddonStatusDto>? kagiroiManageGate;
   bool delayAddonUpdates = false;
   bool addonUpdateFails = false;
   bool delayReleases = false;
@@ -425,6 +429,13 @@ class FakeCore implements RustLibApi {
     calls.add('cancelWanxiangGrammar');
   }
   @override
+  Future<void> crateApiCoreCancelSchemeDownload() async {
+    calls.add('cancelSchemeDownload');
+    if (kagiroiManageGate case final gate? when !gate.isCompleted) {
+      gate.completeError(StateError(AppStrings.downloadCancelled));
+    }
+  }
+  @override
   Future<AddonStatusDto> crateApiCoreRimeIceStatus() async => rimeIceStatus;
   @override
   Future<AddonStatusDto> crateApiCoreRimeMintStatus() async => rimeMintStatus;
@@ -432,6 +443,12 @@ class FakeCore implements RustLibApi {
   Future<AddonStatusDto> crateApiCoreRimeFrostStatus() async => rimeFrostStatus;
   @override
   Future<AddonStatusDto> crateApiCoreRimeLsspStatus() async => rimeLsspStatus;
+  @override
+  Future<AddonStatusDto> crateApiCoreKagiroiStatus() async => kagiroiStatus;
+  @override
+  Future<AddonStatusDto> crateApiCoreJaroomajiStatus() async => jaroomajiStatus;
+  @override
+  Future<AddonStatusDto> crateApiCoreBopomofoStatus() async => bopomofoStatus;
   @override
   Future<AddonStatusDto> crateApiCoreCheckAddonUpdate({required String id}) async {
     calls.add('addonUpdate:$id');
@@ -961,6 +978,48 @@ class FakeCore implements RustLibApi {
   }
 
   @override
+  Future<AddonStatusDto> crateApiCoreManageKagiroi({
+    required bool installed,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    calls.add('kagiroi:$installed');
+    if (kagiroiManageGate case final gate?) {
+      return await gate.future;
+    }
+    await emitAddonDeployProgress();
+    final failure = await androidDeploy();
+    calls.add('callback:$failure');
+    if (failure.isNotEmpty) throw StateError(failure);
+    return kagiroiStatus = installed ? installedAddon : missingAddon;
+  }
+
+  @override
+  Future<AddonStatusDto> crateApiCoreManageJaroomaji({
+    required bool installed,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    calls.add('jaroomaji:$installed');
+    await emitAddonDeployProgress();
+    final failure = await androidDeploy();
+    calls.add('callback:$failure');
+    if (failure.isNotEmpty) throw StateError(failure);
+    return jaroomajiStatus = installed ? installedAddon : missingAddon;
+  }
+
+  @override
+  Future<AddonStatusDto> crateApiCoreManageBopomofo({
+    required bool installed,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    calls.add('bopomofo:$installed');
+    await emitAddonDeployProgress();
+    final failure = await androidDeploy();
+    calls.add('callback:$failure');
+    if (failure.isNotEmpty) throw StateError(failure);
+    return bopomofoStatus = installed ? installedAddon : missingAddon;
+  }
+
+  @override
   Future<void> crateApiCoreDeployAndroid({
     required FutureOr<String> Function() androidDeploy,
   }) async {
@@ -1462,6 +1521,12 @@ void main() {
           () => controller.manageRimeAddon('rime_frost', false),
           () => controller.manageRimeAddon('triple_pinyin_lssp', true),
           () => controller.manageRimeAddon('triple_pinyin_lssp', false),
+          () => controller.manageRimeAddon('bopomofo', true),
+          () => controller.manageRimeAddon('bopomofo', false),
+          () => controller.manageRimeAddon('kagiroi', true),
+          () => controller.manageRimeAddon('kagiroi', false),
+          () => controller.manageRimeAddon('jaroomaji', true),
+          () => controller.manageRimeAddon('jaroomaji', false),
         ]) {
           controller.clearOperationLogs();
           expect(await action(), isTrue);
@@ -1504,6 +1569,12 @@ void main() {
       () => controller.manageRimeAddon('rime_frost', false),
       () => controller.manageRimeAddon('triple_pinyin_lssp', true),
       () => controller.manageRimeAddon('triple_pinyin_lssp', false),
+      () => controller.manageRimeAddon('bopomofo', true),
+      () => controller.manageRimeAddon('bopomofo', false),
+      () => controller.manageRimeAddon('kagiroi', true),
+      () => controller.manageRimeAddon('kagiroi', false),
+      () => controller.manageRimeAddon('jaroomaji', true),
+      () => controller.manageRimeAddon('jaroomaji', false),
     ]) {
       controller.deploySteps.clear();
       controller.clearOperationLogs();
@@ -1535,6 +1606,9 @@ void main() {
         OperationKind.rimeMint,
         OperationKind.rimeFrost,
         OperationKind.rimeLssp,
+        OperationKind.bopomofo,
+        OperationKind.kagiroi,
+        OperationKind.jaroomaji,
       ]) {
         controller.operation = operation;
         const progress = InstallProgressDto(
@@ -1897,28 +1971,33 @@ void main() {
     core.rimeMintStatus = installedAddon;
     core.rimeFrostStatus = installedAddon;
     core.rimeLsspStatus = installedAddon;
+    core.bopomofoStatus = installedAddon;
+    core.kagiroiStatus = installedAddon;
+    core.jaroomajiStatus = installedAddon;
     await controller.refreshState();
     core.addonUpdateRequests['rime_mint']!.complete(addonUpdate);
     core.addonUpdateRequests['rime_frost']!.complete(addonUpdate);
     core.addonUpdateRequests['triple_pinyin_lssp']!.complete(addonUpdate);
+    core.addonUpdateRequests['bopomofo']!.complete(addonUpdate);
+    core.addonUpdateRequests['kagiroi']!.complete(addonUpdate);
+    core.addonUpdateRequests['jaroomaji']!.complete(addonUpdate);
     await settle();
     await controller.refreshState();
     for (final id in [
       'rime_mint',
       'rime_frost',
       'triple_pinyin_lssp',
+      'bopomofo',
+      'kagiroi',
+      'jaroomaji',
     ]) {
       expect(
         core.calls.where((call) => call == 'addonUpdate:$id'),
         hasLength(1),
       );
+      expect(controller.rimeAddons[id]!.latestVersion, '2');
+      expect(controller.rimeAddons[id]!.hasUpdate, isTrue);
     }
-    expect(controller.rimeAddons['rime_mint']!.latestVersion, '2');
-    expect(controller.rimeAddons['rime_mint']!.hasUpdate, isTrue);
-    expect(controller.rimeAddons['rime_frost']!.latestVersion, '2');
-    expect(controller.rimeAddons['rime_frost']!.hasUpdate, isTrue);
-    expect(controller.rimeAddons['triple_pinyin_lssp']!.latestVersion, '2');
-    expect(controller.rimeAddons['triple_pinyin_lssp']!.hasUpdate, isTrue);
   });
 
   test('add-on update check failures remain nonblocking for the session', () async {
@@ -1966,6 +2045,9 @@ void main() {
       core.rimeMintStatus = installedAddon;
       core.rimeFrostStatus = installedAddon;
       core.rimeLsspStatus = installedAddon;
+      core.bopomofoStatus = installedAddon;
+      core.kagiroiStatus = installedAddon;
+      core.jaroomajiStatus = installedAddon;
       core.delayAddonUpdates = true;
       await controller.refreshState();
       final easyEnRequest = core.addonUpdateRequests['easy_en']!;
@@ -1974,6 +2056,9 @@ void main() {
       final rimeMintRequest = core.addonUpdateRequests['rime_mint']!;
       final rimeFrostRequest = core.addonUpdateRequests['rime_frost']!;
       final rimeLsspRequest = core.addonUpdateRequests['triple_pinyin_lssp']!;
+      final bopomofoRequest = core.addonUpdateRequests['bopomofo']!;
+      final kagiroiRequest = core.addonUpdateRequests['kagiroi']!;
+      final jaroomajiRequest = core.addonUpdateRequests['jaroomaji']!;
       expect(
         await (installed
             ? controller.installAddon()
@@ -1984,12 +2069,18 @@ void main() {
       expect(await controller.manageRimeAddon('rime_mint', installed), isTrue);
       expect(await controller.manageRimeAddon('rime_frost', installed), isTrue);
       expect(await controller.manageRimeAddon('triple_pinyin_lssp', installed), isTrue);
+      expect(await controller.manageRimeAddon('bopomofo', installed), isTrue);
+      expect(await controller.manageRimeAddon('kagiroi', installed), isTrue);
+      expect(await controller.manageRimeAddon('jaroomaji', installed), isTrue);
       easyEnRequest.complete(addonUpdate);
       wanxiangRequest.complete(addonUpdate);
       rimeIceRequest.complete(addonUpdate);
       rimeMintRequest.complete(addonUpdate);
       rimeFrostRequest.complete(addonUpdate);
       rimeLsspRequest.complete(addonUpdate);
+      bopomofoRequest.complete(addonUpdate);
+      kagiroiRequest.complete(addonUpdate);
+      jaroomajiRequest.complete(addonUpdate);
       await settle();
       expect(controller.addonLatestVersion, installed ? '1' : null);
       expect(controller.wanxiangLatestVersion, '2');
@@ -1997,6 +2088,9 @@ void main() {
       expect(controller.rimeAddons['rime_mint']!.latestVersion, installed ? '1' : null);
       expect(controller.rimeAddons['rime_frost']!.latestVersion, installed ? '1' : null);
       expect(controller.rimeAddons['triple_pinyin_lssp']!.latestVersion, installed ? '1' : null);
+      expect(controller.rimeAddons['bopomofo']!.latestVersion, installed ? '1' : null);
+      expect(controller.rimeAddons['kagiroi']!.latestVersion, installed ? '1' : null);
+      expect(controller.rimeAddons['jaroomaji']!.latestVersion, installed ? '1' : null);
       if (!installed) {
         core.addonUpdateRequests['easy_en']!.complete(addonUpdate);
         core.addonUpdateRequests['rime_ice']!.complete(addonUpdate);
@@ -2029,6 +2123,79 @@ void main() {
     expect(core.calls.where((call) => call.startsWith('install:')), hasLength(1));
     expect(core.calls, isNot(contains('deployDefault')));
   });
+
+  test(
+    'language add-ons gate on Android storage permission and support cancel with progress',
+    () async {
+      // Android storage permission gate blocks install without calling bridge manage*.
+      android.permission = {'granted': false, 'writable': false, 'message': ''};
+      for (final id in const ['kagiroi', 'jaroomaji', 'bopomofo']) {
+        core.calls.clear();
+        expect(await controller.manageRimeAddon(id, true), isFalse);
+        expect(core.calls, ['permission']);
+        expect(controller.rimeAddons[id]!.error, AppStrings.storagePermission);
+      }
+
+      // With storage granted, download progress is cancelable until extraction (>=52%),
+      // and cancel leaves no error on the card.
+      android.permission = {'granted': true, 'writable': true};
+      await controller.connectEvents();
+      await settle();
+      final gate = Completer<AddonStatusDto>();
+      core.kagiroiManageGate = gate;
+      core.calls.clear();
+
+      final pending = controller.manageRimeAddon('kagiroi', true);
+      await settle();
+      expect(controller.operation, OperationKind.kagiroi);
+      expect(controller.installingSchemeKey, 'kagiroi');
+      expect(controller.canCancelDownload, isTrue);
+
+      core.events.add(
+        const BridgeEvent(
+          kind: BridgeEventKind.installProgress,
+          installProgress: InstallProgressDto(
+            stage: 'kagiroi-download',
+            percent: 32,
+            message: '正在下载附加方案…',
+          ),
+        ),
+      );
+      await settle();
+      expect(controller.rimeAddons['kagiroi']!.progress?.percent, 32);
+      expect(controller.canCancelDownload, isTrue);
+
+      await controller.cancelDownload();
+      expect(await pending, isFalse);
+      expect(core.calls, contains('cancelSchemeDownload'));
+      expect(controller.rimeAddons['kagiroi']!.error, isNull);
+      expect(controller.error, isNull);
+      expect(controller.progress, AppStrings.downloadCancelled);
+      expect(controller.installingSchemeKey, isNull);
+      expect(controller.canCancelDownload, isFalse);
+
+      // Extraction phase (52%+) is no longer cancelable.
+      final extractGate = Completer<AddonStatusDto>();
+      core.kagiroiManageGate = extractGate;
+      final extracting = controller.manageRimeAddon('kagiroi', true);
+      await settle();
+      core.events.add(
+        const BridgeEvent(
+          kind: BridgeEventKind.installProgress,
+          installProgress: InstallProgressDto(
+            stage: 'kagiroi-download',
+            percent: 52,
+            message: '正在校验并解压カギロイ…',
+          ),
+        ),
+      );
+      await settle();
+      expect(controller.canCancelDownload, isFalse);
+      extractGate.complete(installedAddon);
+      expect(await extracting, isTrue);
+      expect(controller.rimeAddons['kagiroi']!.installed, isTrue);
+    },
+  );
 
   test(
     'storage gates downloads and permits deployment once granted and writable',
@@ -2101,6 +2268,9 @@ void main() {
     expect(await controller.manageRimeAddon('rime_mint', true), isTrue);
     expect(await controller.manageRimeAddon('rime_frost', true), isTrue);
     expect(await controller.manageRimeAddon('triple_pinyin_lssp', true), isTrue);
+    expect(await controller.manageRimeAddon('bopomofo', true), isTrue);
+    expect(await controller.manageRimeAddon('kagiroi', true), isTrue);
+    expect(await controller.manageRimeAddon('jaroomaji', true), isTrue);
     expect(await controller.manageWanxiang(true), isTrue);
     core.calls.clear();
     final fixture = ViewController(BridgePlatform.android);
@@ -2129,6 +2299,12 @@ void main() {
     expect(controller.rimeAddons['rime_frost']!.error, 'deploy failed');
     expect(await controller.manageRimeAddon('triple_pinyin_lssp', true), isFalse);
     expect(controller.rimeAddons['triple_pinyin_lssp']!.error, 'deploy failed');
+    expect(await controller.manageRimeAddon('bopomofo', true), isFalse);
+    expect(controller.rimeAddons['bopomofo']!.error, 'deploy failed');
+    expect(await controller.manageRimeAddon('kagiroi', true), isFalse);
+    expect(controller.rimeAddons['kagiroi']!.error, 'deploy failed');
+    expect(await controller.manageRimeAddon('jaroomaji', true), isFalse);
+    expect(controller.rimeAddons['jaroomaji']!.error, 'deploy failed');
     android.failDeploy = false;
     android.deployed = false;
     expect(await controller.manageWanxiang(true), isFalse);
@@ -2141,6 +2317,12 @@ void main() {
     expect(controller.rimeAddons['rime_frost']!.error, '部署未完成');
     expect(await controller.manageRimeAddon('triple_pinyin_lssp', true), isFalse);
     expect(controller.rimeAddons['triple_pinyin_lssp']!.error, '部署未完成');
+    expect(await controller.manageRimeAddon('bopomofo', true), isFalse);
+    expect(controller.rimeAddons['bopomofo']!.error, '部署未完成');
+    expect(await controller.manageRimeAddon('kagiroi', true), isFalse);
+    expect(controller.rimeAddons['kagiroi']!.error, '部署未完成');
+    expect(await controller.manageRimeAddon('jaroomaji', true), isFalse);
+    expect(controller.rimeAddons['jaroomaji']!.error, '部署未完成');
     controller.dispose();
     controller = create(mobile: false)
       ..desktopEnglishMode = EnglishModeDto.schema;

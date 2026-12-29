@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../app/keyboard_variants.dart' show keyboardBaseId;
 import '../rust/api/types.dart';
 import 'app_icons.dart';
 import 'features/skin/theme_background_preview.dart';
@@ -684,11 +685,12 @@ class MobileKeyboardPreview extends StatelessWidget {
   static const _adaptiveHeightLayouts = {
     'keytao.qwerty26',
     'keytao.keytao26',
-    'keytao.keytao30',
     'keytao.keydo30',
     'keytao.pinyin9',
     'keytao.lssp_3x5',
-    'keytao.lssp_4x4',
+    'keytao.bopomofo',
+    'keytao.stroke',
+    'keytao.japanese',
   };
   static final _cjk = RegExp(r'[\u3400-\u9fff]');
   static final _layoutCache = Expando<Map<String, dynamic>>();
@@ -1011,7 +1013,10 @@ class MobileKeyboardPreview extends StatelessWidget {
     final numberFactor = numberRowEnabled && baseRowCount > 0
         ? (baseRowCount + 1) / baseRowCount
         : 1.0;
-    final layoutId = layout == null ? 'keytao.qwerty26' : layout['id'];
+    final rawLayoutId = layout == null ? 'keytao.qwerty26' : layout['id'];
+    final layoutId = rawLayoutId is String
+        ? keyboardBaseId(rawLayoutId)
+        : rawLayoutId;
     final hasCustomHeight =
         baseHeight != layoutHeight.roundToDouble() && baseHeight != 238;
     // Match the docked keyboard's device sizing before fitting the preview.
@@ -1152,15 +1157,35 @@ class MobileKeyboardPreview extends StatelessWidget {
     final accentField = path.startsWith('mobile.keyboard.keyClasses.accent.');
     final sampleAccent =
         accentField && !rows.expand((row) => row).any((key) => key.accent);
-    String targetForSpec(_PreviewKey spec, {bool accentSampleFlag = false}) {
-      final act = asciiMode ? (spec.asciiAction ?? spec.action) : spec.action;
-      final fn = const {
+    final functionCommands = switch (keyboard['functionCommands']) {
+      final List list => list.whereType<String>().toSet(),
+      _ => const {
         'mode',
         'keyboardMode',
         'space',
         'enter',
         'backspace',
-      }.contains(act);
+        'reset',
+        'keyboardPicker',
+        'nextInputMethod',
+      },
+    };
+    Map<String, dynamic>? resolveGroup(String? groupName) {
+      if (groupName == null || groupName.isEmpty) return null;
+      final group = rawKeyGroups[groupName];
+      if (group is! Map<String, dynamic>) return null;
+      final preferred = group[isDarkTheme ? 'dark' : 'light'];
+      if (preferred is Map<String, dynamic>) return preferred;
+      final fallback = group[isDarkTheme ? 'light' : 'dark'];
+      return fallback is Map<String, dynamic> ? fallback : null;
+    }
+
+    String targetForSpec(_PreviewKey spec, {bool accentSampleFlag = false}) {
+      final act = asciiMode ? (spec.asciiAction ?? spec.action) : spec.action;
+      final groupName = (showMnemonics ? spec.mnemonic?.group : null) ?? spec.group;
+      final fn =
+          functionCommands.contains(act) ||
+          (groupName == 'tone' && resolveGroup(groupName) == null);
       return switch ((spec.accent || accentSampleFlag, act)) {
         (true, _) => 'mobile.keyboard.keyClasses.accent.',
         (_, 'space') => 'mobile.keyboard.keyTypes.space.',
@@ -1235,16 +1260,6 @@ class MobileKeyboardPreview extends StatelessWidget {
           height: 1,
           color: color,
         );
-
-    Map<String, dynamic>? resolveGroup(String? groupName) {
-      if (groupName == null || groupName.isEmpty) return null;
-      final group = rawKeyGroups[groupName];
-      if (group is! Map<String, dynamic>) return null;
-      final preferred = group[isDarkTheme ? 'dark' : 'light'];
-      if (preferred is Map<String, dynamic>) return preferred;
-      final fallback = group[isDarkTheme ? 'light' : 'dark'];
-      return fallback is Map<String, dynamic> ? fallback : null;
-    }
 
     Widget wrapInteractiveKey(
       Widget Function(bool, [_PressFrame?]) buildKey,
@@ -1468,20 +1483,17 @@ class MobileKeyboardPreview extends StatelessWidget {
           ? (spec.asciiActionValue ?? spec.actionValue)
           : spec.actionValue;
       final shiftedLabel = labelOf(spec);
-      final function = const {
-        'mode',
-        'keyboardMode',
-        'space',
-        'enter',
-        'backspace',
-      }.contains(action);
+      final activeMnemonic = showMnemonics ? spec.mnemonic : null;
+      final groupName = activeMnemonic?.group ?? spec.group;
+      final groupStyle = resolveGroup(groupName);
+      final function =
+          functionCommands.contains(action) ||
+          (groupName == 'tone' && groupStyle == null);
       final label = switch (action) {
         'space' when schemeName.isNotEmpty => schemeName,
         'mode' => shiftedLabel,
         _ => shiftedLabel,
       };
-      final activeMnemonic = showMnemonics ? spec.mnemonic : null;
-      final groupStyle = resolveGroup(activeMnemonic?.group ?? spec.group);
       final pressed = isPressed(spec);
       final selected =
           spec == activePlainSample &&
@@ -1874,22 +1886,57 @@ class MobileKeyboardPreview extends StatelessWidget {
                     ),
                   ),
                 Expanded(
-                  child: Center(
-                    child: legendMotion(
-                      FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: icon == null
-                            ? styledKeyText(
-                                mainText,
-                                textStyle(
-                                  (mainText.length > 2 ? 13 : 17) * fontScale,
-                                  foreground,
-                                  _weight(style['fontWeight']),
-                                ),
-                              )
-                            : drawIcon(20 * fontScale, foreground),
+                  child: Row(
+                    children: [
+                      if (slots.centerLeft != null)
+                        SizedBox(
+                          width: 14,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: styledKeyText(
+                                slots.centerLeft!,
+                                textStyle(8.5, hintColor, FontWeight.w500),
+                              ),
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: Center(
+                          child: legendMotion(
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: icon == null
+                                  ? styledKeyText(
+                                      mainText,
+                                      textStyle(
+                                        (mainText.length > 2 ? 13 : 17) *
+                                            fontScale,
+                                        foreground,
+                                        _weight(style['fontWeight']),
+                                      ),
+                                    )
+                                  : drawIcon(20 * fontScale, foreground),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
+                      if (slots.centerRight != null)
+                        SizedBox(
+                          width: 14,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: styledKeyText(
+                                slots.centerRight!,
+                                textStyle(8.5, hintColor, FontWeight.w500),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
                 if (slots.bottomLines.isNotEmpty)
@@ -3739,6 +3786,8 @@ class _PreviewSlots {
     this.topLeft,
     this.topCenter,
     this.topRight,
+    this.centerLeft,
+    this.centerRight,
     this.labelSub,
     this.bottomLines = const [],
   });
@@ -3753,19 +3802,15 @@ class _PreviewSlots {
       final center = json['bottomCenter'] as String;
       if (center.isNotEmpty) lines.add(center);
     }
+    String? nonEmpty(String key) =>
+        (json[key] as String?)?.isNotEmpty == true ? json[key] as String : null;
     return _PreviewSlots(
-      topLeft: (json['topLeft'] as String?)?.isNotEmpty == true
-          ? json['topLeft'] as String
-          : null,
-      topCenter: (json['topCenter'] as String?)?.isNotEmpty == true
-          ? json['topCenter'] as String
-          : null,
-      topRight: (json['topRight'] as String?)?.isNotEmpty == true
-          ? json['topRight'] as String
-          : null,
-      labelSub: (json['labelSub'] as String?)?.isNotEmpty == true
-          ? json['labelSub'] as String
-          : null,
+      topLeft: nonEmpty('topLeft'),
+      topCenter: nonEmpty('topCenter'),
+      topRight: nonEmpty('topRight'),
+      centerLeft: nonEmpty('centerLeft'),
+      centerRight: nonEmpty('centerRight'),
+      labelSub: nonEmpty('labelSub'),
       bottomLines: lines,
     );
   }
@@ -3773,11 +3818,15 @@ class _PreviewSlots {
   final String? topLeft;
   final String? topCenter;
   final String? topRight;
+  final String? centerLeft;
+  final String? centerRight;
   final String? labelSub;
   final List<String> bottomLines;
 
   bool get hasTop => topLeft != null || topCenter != null || topRight != null;
-  bool get hasContent => hasTop || labelSub != null || bottomLines.isNotEmpty;
+  bool get hasCenter => centerLeft != null || centerRight != null;
+  bool get hasContent =>
+      hasTop || hasCenter || labelSub != null || bottomLines.isNotEmpty;
 }
 
 class _PreviewMnemonic {

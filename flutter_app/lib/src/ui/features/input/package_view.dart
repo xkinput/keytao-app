@@ -133,6 +133,7 @@ SchemeView packageView(
             selected: key,
             onSelect: c.busyOutsideDeployment ? null : c.selectScheme,
           ),
+    subtitle: schemeCatalogSubtitle(c, key),
     version: package == null
         ? c.latestSchemeVersionFor(key)
         : package.version?.trim(),

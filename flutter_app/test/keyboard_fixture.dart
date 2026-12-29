@@ -5,6 +5,7 @@ import 'package:flutter/semantics.dart' show SemanticsRole;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/keyboard_variants.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
@@ -40,8 +41,10 @@ mixin KeyboardCalls on AppController {
     if (failure case final failure?) throw StateError(failure);
   }
 
-  KeyboardSummaryDto _keyboard(String id) =>
-      keyboards.firstWhere((keyboard) => keyboard.id == id);
+  KeyboardSummaryDto _keyboard(String id) {
+    final base = keyboardBaseId(id);
+    return keyboards.firstWhere((keyboard) => keyboard.id == base);
+  }
 
   static KeyboardSummaryDto summary(
     KeyboardSummaryDto of, {
@@ -50,6 +53,7 @@ mixin KeyboardCalls on AppController {
     bool? builtIn,
     bool? current,
     String? layoutJson,
+    List<KeyboardVariantSummaryDto>? variants,
   }) => KeyboardSummaryDto(
     id: id ?? of.id,
     name: name ?? of.name,
@@ -59,6 +63,7 @@ mixin KeyboardCalls on AppController {
     hasMnemonics: of.hasMnemonics,
     recommendedSchemas: of.recommendedSchemas,
     previewLayoutJson: layoutJson ?? of.previewLayoutJson,
+    variants: variants ?? of.variants,
   );
 
   @override
@@ -71,7 +76,50 @@ mixin KeyboardCalls on AppController {
       return false;
     }
     applied.add(id);
-    keyboards = [for (final k in keyboards) summary(k, current: k.id == id)];
+    final base = keyboardBaseId(id);
+    final suffix = keyboardVariantId(id);
+    keyboards = [
+      for (final k in keyboards)
+        if (k.id != base)
+          summary(
+            k,
+            current: false,
+            variants: [
+              for (final v in k.variants)
+                KeyboardVariantSummaryDto(
+                  id: v.id,
+                  name: v.name,
+                  current: false,
+                  hasMnemonics: v.hasMnemonics,
+                  recommendedSchemas: v.recommendedSchemas,
+                  previewLayoutJson: v.previewLayoutJson,
+                ),
+            ],
+          )
+        else if (k.variants.isEmpty)
+          summary(k, current: true)
+        else
+          () {
+            final chosen =
+                variantOf(k, suffix == null ? null : id) ?? k.variants.first;
+            return summary(
+              k,
+              current: true,
+              layoutJson: chosen.previewLayoutJson,
+              variants: [
+                for (final v in k.variants)
+                  KeyboardVariantSummaryDto(
+                    id: v.id,
+                    name: v.name,
+                    current: v.id == chosen.id,
+                    hasMnemonics: v.hasMnemonics,
+                    recommendedSchemas: v.recommendedSchemas,
+                    previewLayoutJson: v.previewLayoutJson,
+                  ),
+              ],
+            );
+          }(),
+    ];
     pendingRecommendedKeyboards = [];
     notifyListeners();
     return true;
@@ -81,22 +129,30 @@ mixin KeyboardCalls on AppController {
   Future<KeyboardDocumentDto> getKeyboardDocument(String id) async {
     await _call();
     final keyboard = _keyboard(id);
+    final variant = keyboard.variants.isEmpty ? null : variantOf(keyboard, id);
+    final docId = variant?.id ?? keyboard.id;
+    final raw =
+        documents[docId] ??
+        documents[keyboard.id] ??
+        variant?.previewLayoutJson ??
+        keyboard.previewLayoutJson;
     return KeyboardDocumentDto(
-      id: keyboard.id,
+      id: docId,
       name: keyboard.name,
       description: keyboard.description,
       builtIn: keyboard.builtIn,
-      current: keyboard.current,
-      hasMnemonics: keyboard.hasMnemonics,
-      recommendedSchemas: keyboard.recommendedSchemas,
+      current: variant?.current ?? keyboard.current,
+      hasMnemonics: variant?.hasMnemonics ?? keyboard.hasMnemonics,
+      recommendedSchemas:
+          variant?.recommendedSchemas ?? keyboard.recommendedSchemas,
       layoutJson: jsonEncode({
-        ...jsonDecode(documents[id] ?? keyboard.previewLayoutJson) as Map,
+        ...jsonDecode(raw) as Map,
         'name': keyboard.name,
       }),
     );
   }
 
-  /// A built-in keyboard is saved as a copy.
+  /// A built-in keyboard is saved as a copy, keeping all variants.
   @override
   Future<KeyboardSummaryDto> saveKeyboardDocument(
     String id,
@@ -107,18 +163,61 @@ mixin KeyboardCalls on AppController {
     final layout = jsonDecode(layoutJson) as Map<String, dynamic>;
     saved.add((id, layout));
     final old = _keyboard(id);
+    final baseId = keyboardBaseId(id);
+    final suffix = keyboardVariantId(id);
+    final nextId = old.builtIn ? 'my.${baseId.split('.').last}' : baseId;
+    final nextName = old.builtIn
+        ? '${layout['name']}（自定义）'
+        : '${layout['name']}';
+    final nextVariants = [
+      for (final v in old.variants)
+        () {
+          final vSuffix = keyboardVariantId(v.id) ?? 'main';
+          final edited =
+              suffix != null ? vSuffix == suffix : v == old.variants.first;
+          return KeyboardVariantSummaryDto(
+            id: '$nextId#$vSuffix',
+            name: v.name,
+            current: apply && edited,
+            hasMnemonics: v.hasMnemonics,
+            recommendedSchemas: v.recommendedSchemas,
+            previewLayoutJson: edited ? layoutJson : v.previewLayoutJson,
+          );
+        }(),
+    ];
     final result = summary(
       old,
-      id: old.builtIn ? 'my.${id.split('.').last}' : id,
-      name: old.builtIn ? '${layout['name']}（自定义）' : '${layout['name']}',
+      id: nextId,
+      name: nextName,
       builtIn: false,
       current: apply,
       layoutJson: layoutJson,
+      variants: nextVariants,
     );
-    documents[result.id] = jsonEncode({...layout, 'name': result.name});
+    final docKey = suffix != null && nextVariants.isNotEmpty
+        ? '$nextId#$suffix'
+        : result.id;
+    documents[docKey] = jsonEncode({...layout, 'name': result.name});
     keyboards = [
       for (final k in keyboards)
-        if (k.id != result.id) apply ? summary(k, current: false) : k,
+        if (k.id != result.id)
+          apply
+              ? summary(
+                  k,
+                  current: false,
+                  variants: [
+                    for (final v in k.variants)
+                      KeyboardVariantSummaryDto(
+                        id: v.id,
+                        name: v.name,
+                        current: false,
+                        hasMnemonics: v.hasMnemonics,
+                        recommendedSchemas: v.recommendedSchemas,
+                        previewLayoutJson: v.previewLayoutJson,
+                      ),
+                  ],
+                )
+              : k,
       result,
     ];
     notifyListeners();
@@ -131,12 +230,25 @@ mixin KeyboardCalls on AppController {
     String? newName,
   }) async {
     await _call();
+    final src = _keyboard(id);
+    final copyId = 'my.copy${keyboards.length}';
     final copy = summary(
-      _keyboard(id),
-      id: 'my.copy${keyboards.length}',
-      name: newName ?? '${_keyboard(id).name}（副本）',
+      src,
+      id: copyId,
+      name: newName ?? '${src.name}（副本）',
       builtIn: false,
       current: false,
+      variants: [
+        for (final v in src.variants)
+          KeyboardVariantSummaryDto(
+            id: '$copyId#${keyboardVariantId(v.id) ?? 'main'}',
+            name: v.name,
+            current: false,
+            hasMnemonics: v.hasMnemonics,
+            recommendedSchemas: v.recommendedSchemas,
+            previewLayoutJson: v.previewLayoutJson,
+          ),
+      ],
     );
     keyboards = [...keyboards, copy];
     notifyListeners();
@@ -149,8 +261,9 @@ mixin KeyboardCalls on AppController {
     String newName,
   ) async {
     await _call();
-    final renamed = summary(_keyboard(id), name: newName);
-    keyboards = [for (final k in keyboards) k.id == id ? renamed : k];
+    final base = keyboardBaseId(id);
+    final renamed = summary(_keyboard(base), name: newName);
+    keyboards = [for (final k in keyboards) k.id == base ? renamed : k];
     notifyListeners();
     return renamed;
   }
@@ -158,9 +271,10 @@ mixin KeyboardCalls on AppController {
   @override
   Future<bool> deleteKeyboardProfile(String id) async {
     await _call();
+    final base = keyboardBaseId(id);
     keyboards = [
       for (final k in keyboards)
-        if (k.id != id) k,
+        if (k.id != base) k,
     ];
     notifyListeners();
     return true;
@@ -347,88 +461,195 @@ String sampleLayoutJson({
 
 List<KeyboardSummaryDto> sixKeyboards({
   String currentId = 'keytao.qwerty26',
-}) => [
-  KeyboardSummaryDto(
-    id: 'keytao.qwerty26',
-    name: '标准 26 键',
-    description: '默认',
-    builtIn: true,
-    current: currentId == 'keytao.qwerty26',
-    hasMnemonics: false,
-    recommendedSchemas: const ['rime_mint'],
-    previewLayoutJson: sampleLayoutJson(id: 'keytao.qwerty26', name: '标准 26 键'),
-  ),
-  KeyboardSummaryDto(
-    id: 'keytao.keytao30',
-    name: '键道6 分号键盘',
-    description: '30键',
-    builtIn: true,
-    current: currentId == 'keytao.keytao30',
-    hasMnemonics: true,
-    recommendedSchemas: const ['keytao'],
-    previewLayoutJson: sampleLayoutJson(
-      id: 'keytao.keytao30',
-      name: '键道6 分号键盘',
-      hasMnemonics: true,
-    ),
-  ),
-  KeyboardSummaryDto(
+}) {
+  final currentBase = keyboardBaseId(currentId);
+  final currentSuffix = keyboardVariantId(currentId);
+  final keytao26MainJson = sampleLayoutJson(
     id: 'keytao.keytao26',
-    name: '键道6 键盘',
-    description: '26键助记',
-    builtIn: true,
-    current: currentId == 'keytao.keytao26',
+    name: '键道6',
     hasMnemonics: true,
-    recommendedSchemas: const ['keytao'],
-    previewLayoutJson: sampleLayoutJson(
-      id: 'keytao.keytao26',
-      name: '键道6 键盘',
-      hasMnemonics: true,
-    ),
-  ),
-  KeyboardSummaryDto(
-    id: 'keytao.keydo30',
-    name: '键道·我流',
-    description: '我流',
-    builtIn: true,
-    current: currentId == 'keytao.keydo30',
+  );
+  final keytao26SemiJson = sampleLayoutJson(
+    id: 'keytao.keytao26',
+    name: '键道6',
     hasMnemonics: true,
-    recommendedSchemas: const ['keydo'],
-    previewLayoutJson: sampleLayoutJson(
-      id: 'keytao.keydo30',
-      name: '键道·我流',
-      hasMnemonics: true,
-    ),
-  ),
-  KeyboardSummaryDto(
+  );
+  final lssp3x5Json = sampleLayoutJson(
     id: 'keytao.lssp_3x5',
-    name: '李氏三拼 3×5',
-    description: '3x5',
-    builtIn: true,
-    current: currentId == 'keytao.lssp_3x5',
-    hasMnemonics: false,
-    recommendedSchemas: const ['triple_pinyin_lssp'],
-    previewLayoutJson: sampleLayoutJson(
+    name: '李氏三拼',
+    withRowSpan: true,
+  );
+  final lssp4x4Json = sampleLayoutJson(
+    id: 'keytao.lssp_3x5',
+    name: '李氏三拼',
+    withRowSpan: true,
+  );
+  final jp12Json = sampleLayoutJson(id: 'keytao.japanese', name: '日语');
+  final jp26Json = sampleLayoutJson(id: 'keytao.japanese', name: '日语');
+
+  bool isVariantCurrent(String base, String variantId, {bool isMain = false}) =>
+      currentBase == base &&
+      (currentSuffix == variantId || (currentSuffix == null && isMain));
+
+  return [
+    KeyboardSummaryDto(
+      id: 'keytao.qwerty26',
+      name: '标准 26 键',
+      description: '默认',
+      builtIn: true,
+      current: currentBase == 'keytao.qwerty26',
+      hasMnemonics: false,
+      recommendedSchemas: const ['rime_ice', 'rime_mint', 'wanxiang'],
+      previewLayoutJson: sampleLayoutJson(
+        id: 'keytao.qwerty26',
+        name: '标准 26 键',
+      ),
+    ),
+    KeyboardSummaryDto(
+      id: 'keytao.keytao26',
+      name: '键道6',
+      description: '26键与分号键盘',
+      builtIn: true,
+      current: currentBase == 'keytao.keytao26',
+      hasMnemonics: true,
+      recommendedSchemas: const [
+        'keytao',
+        'keytao-dz',
+        'keytao-bj',
+        'keytao-yjl',
+        'xmjd6',
+        'txjx',
+        'snow_jiandao',
+      ],
+      previewLayoutJson: isVariantCurrent('keytao.keytao26', 'semicolon')
+          ? keytao26SemiJson
+          : keytao26MainJson,
+      variants: [
+        KeyboardVariantSummaryDto(
+          id: 'keytao.keytao26#main',
+          name: '26 键',
+          current: isVariantCurrent('keytao.keytao26', 'main', isMain: true),
+          hasMnemonics: true,
+          recommendedSchemas: const [
+            'keytao',
+            'keytao-dz',
+            'keytao-bj',
+            'keytao-yjl',
+            'xmjd6',
+            'txjx',
+            'snow_jiandao',
+          ],
+          previewLayoutJson: keytao26MainJson,
+        ),
+        KeyboardVariantSummaryDto(
+          id: 'keytao.keytao26#semicolon',
+          name: '分号键盘',
+          current: isVariantCurrent('keytao.keytao26', 'semicolon'),
+          hasMnemonics: true,
+          recommendedSchemas: const [
+            'keytao',
+            'keytao-dz',
+            'keytao-bj',
+            'keytao-yjl',
+            'xmjd6',
+            'txjx',
+            'snow_jiandao',
+          ],
+          previewLayoutJson: keytao26SemiJson,
+        ),
+      ],
+    ),
+    KeyboardSummaryDto(
+      id: 'keytao.keydo30',
+      name: 'Colemak DH',
+      description: '我流',
+      builtIn: true,
+      current: currentBase == 'keytao.keydo30',
+      hasMnemonics: true,
+      recommendedSchemas: const ['keydo'],
+      previewLayoutJson: sampleLayoutJson(
+        id: 'keytao.keydo30',
+        name: 'Colemak DH',
+        hasMnemonics: true,
+      ),
+    ),
+    KeyboardSummaryDto(
+      id: 'keytao.pinyin9',
+      name: '九键拼音',
+      description: '九宫格',
+      builtIn: true,
+      current: currentBase == 'keytao.pinyin9',
+      hasMnemonics: false,
+      recommendedSchemas: const [
+        'keytao_pinyin_t9',
+        't9',
+        'rime_frost_t9',
+        'wanxiang_t9',
+      ],
+      previewLayoutJson: sampleLayoutJson(id: 'keytao.pinyin9', name: '九键拼音'),
+    ),
+    KeyboardSummaryDto(
       id: 'keytao.lssp_3x5',
-      name: '李氏三拼 3×5',
-      withRowSpan: true,
+      name: '李氏三拼',
+      description: '3×5 与 4×4',
+      builtIn: true,
+      current: currentBase == 'keytao.lssp_3x5',
+      hasMnemonics: false,
+      recommendedSchemas: const ['triple_pinyin_lssp'],
+      previewLayoutJson: isVariantCurrent('keytao.lssp_3x5', '4x4')
+          ? lssp4x4Json
+          : lssp3x5Json,
+      variants: [
+        KeyboardVariantSummaryDto(
+          id: 'keytao.lssp_3x5#main',
+          name: '3×5',
+          current: isVariantCurrent('keytao.lssp_3x5', 'main', isMain: true),
+          hasMnemonics: false,
+          recommendedSchemas: const ['triple_pinyin_lssp'],
+          previewLayoutJson: lssp3x5Json,
+        ),
+        KeyboardVariantSummaryDto(
+          id: 'keytao.lssp_3x5#4x4',
+          name: '4×4',
+          current: isVariantCurrent('keytao.lssp_3x5', '4x4'),
+          hasMnemonics: false,
+          recommendedSchemas: const ['triple_pinyin_lssp'],
+          previewLayoutJson: lssp4x4Json,
+        ),
+      ],
     ),
-  ),
-  KeyboardSummaryDto(
-    id: 'keytao.lssp_4x4',
-    name: '李氏三拼 4×4',
-    description: '4x4',
-    builtIn: true,
-    current: currentId == 'keytao.lssp_4x4',
-    hasMnemonics: false,
-    recommendedSchemas: const ['triple_pinyin_lssp'],
-    previewLayoutJson: sampleLayoutJson(
-      id: 'keytao.lssp_4x4',
-      name: '李氏三拼 4×4',
-      withRowSpan: true,
+    KeyboardSummaryDto(
+      id: 'keytao.japanese',
+      name: '日语',
+      description: '12 键与 26 键',
+      builtIn: true,
+      current: currentBase == 'keytao.japanese',
+      hasMnemonics: false,
+      recommendedSchemas: const ['kagiroi_flick', 'kagiroi', 'jaroomaji'],
+      previewLayoutJson: isVariantCurrent('keytao.japanese', 'romaji')
+          ? jp26Json
+          : jp12Json,
+      variants: [
+        KeyboardVariantSummaryDto(
+          id: 'keytao.japanese#main',
+          name: '12 键',
+          current: isVariantCurrent('keytao.japanese', 'main', isMain: true),
+          hasMnemonics: false,
+          recommendedSchemas: const ['kagiroi_flick'],
+          previewLayoutJson: jp12Json,
+        ),
+        KeyboardVariantSummaryDto(
+          id: 'keytao.japanese#romaji',
+          name: '26 键',
+          current: isVariantCurrent('keytao.japanese', 'romaji'),
+          hasMnemonics: false,
+          recommendedSchemas: const ['kagiroi', 'jaroomaji'],
+          previewLayoutJson: jp26Json,
+        ),
+      ],
     ),
-  ),
-];
+  ];
+}
 
 /// Six built-in keyboards on a phone; the first one is in use.
 class KeyboardController extends ViewController with KeyboardCalls {

@@ -22,6 +22,16 @@ import {
   verifySenseVoiceGgufFile,
 } from "./lib/sensevoice-gguf.mjs"
 import {
+  PINNED_SCHEME_SOURCES,
+  buildBopomofoPackage,
+  buildJaroomajiPackage,
+  buildKagiroiPackage,
+  buildPrebuiltSchemeSpecs,
+  prebuiltPackagesNeedingLibrime,
+  readPinnedLibrimeVersion,
+  runRimeDeploy,
+} from "./lib/prebuilt-schemes.mjs"
+import {
   TINYASR_COMMIT,
   TINYASR_CREDIT,
   TINYASR_LICENSES,
@@ -408,8 +418,9 @@ export function collectManifestKeys(manifest) {
       for (const variant of Object.values(entry?.variants || {})) {
         if (variant?.key) keys.add(variant.key)
       }
-    } else if (entry?.key) {
-      keys.add(entry.key)
+    } else {
+      if (entry?.key) keys.add(entry.key)
+      if (entry?.correspondingSource?.key) keys.add(entry.correspondingSource.key)
     }
   }
   for (const entry of Object.values(manifest.models || {})) {
@@ -432,6 +443,8 @@ export async function syncSchemesCdn({
   includeModels = true,
   pruneOldBlobs = true,
   tinyAsr = DEFAULT_TINYASR_CONFIG,
+  prebuiltSchemes = buildPrebuiltSchemeSpecs(),
+  deployRimeImpl = runRimeDeploy,
   fetchImpl = globalThis.fetch,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   downloadTimeoutMs = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
@@ -984,6 +997,151 @@ export async function syncSchemesCdn({
     })
 
     // =========================================================================
+    // 2b. Pinned Japanese (kagiroi, jaroomaji) & Bopomofo packages
+    // =========================================================================
+    if (prebuiltSchemes) {
+      const resolveReusableBlob = async (key, prevBlob) => {
+        const head = await storage.headObject(key)
+        if (!head) return null
+        if (prevBlob?.key === key && prevBlob.sha256 && prevBlob.size > 0 && head.size === prevBlob.size) {
+          return {
+            key,
+            url: `${cdnBaseUrl}/${key}`,
+            size: prevBlob.size,
+            sha256: prevBlob.sha256,
+          }
+        }
+        if (head.size > 0 && head.sha256) {
+          return {
+            key,
+            url: `${cdnBaseUrl}/${key}`,
+            size: head.size,
+            sha256: head.sha256,
+          }
+        }
+        throw new Error(
+          `Refusing to overwrite existing immutable object without matching metadata: ${key}`
+        )
+      }
+
+      const uploadImmutableIfAbsent = async (key, localPath) => {
+        const { sha256, size } = await hashFileSha256(localPath)
+        if (size <= 0) {
+          throw new Error(`Built empty archive for ${key}`)
+        }
+        const existing = await storage.headObject(key)
+        if (existing) {
+          if (existing.size === size && existing.sha256 === sha256) {
+            return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
+          }
+          throw new Error(`Refusing to overwrite existing immutable object: ${key}`)
+        }
+        await storage.putFile(key, localPath, {
+          contentType: inferContentType(key),
+          cacheControl: IMMUTABLE_CACHE_CONTROL,
+          sha256,
+        })
+        return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
+      }
+
+      const syncPinnedRepackedAddon = async (spec, buildFn) => {
+        const entryId = spec.manifestId || spec.id
+        await runStep(`addon:${entryId}`, async () => {
+          const prevEntry = prevAddons[entryId]
+          let blob = await resolveReusableBlob(spec.key, prevEntry)
+          let sourceBlob = spec.sourceKey
+            ? await resolveReusableBlob(spec.sourceKey, prevEntry?.correspondingSource)
+            : null
+
+          if (!blob || (spec.sourceKey && !sourceBlob)) {
+            const stamp = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+            const localZip = path.join(tempDir, `${stamp}-${spec.assetName}`)
+            const localSourceZip = spec.sourceKey
+              ? path.join(tempDir, `${stamp}-${spec.sourceAssetName || `${spec.id}-source.zip`}`)
+              : null
+            try {
+              await buildFn(localZip, localSourceZip)
+              if (!blob) {
+                blob = await uploadImmutableIfAbsent(spec.key, localZip)
+              }
+              if (spec.sourceKey && !sourceBlob && localSourceZip) {
+                sourceBlob = await uploadImmutableIfAbsent(spec.sourceKey, localSourceZip)
+              }
+            } finally {
+              fs.rmSync(localZip, { force: true })
+              if (localSourceZip) fs.rmSync(localSourceZip, { force: true })
+            }
+          }
+
+          const commits =
+            spec.id === "kagiroi"
+              ? { main: spec.commit, flick: spec.flickCommit }
+              : spec.id === "bopomofo"
+                ? { bopomofo: spec.commit, terraPinyin: spec.terraCommit }
+                : { master: spec.commit }
+
+          const entry = {
+            version: spec.version,
+            commit: spec.commit,
+            commits,
+            ...(spec.packagingHash ? { packagingHash: spec.packagingHash } : {}),
+            ...(spec.librimeVersion ? { librimeVersion: spec.librimeVersion } : {}),
+            assetName: spec.assetName,
+            source: spec.source,
+            ...(spec.flickSource ? { flickSource: spec.flickSource } : {}),
+            ...(spec.terraSource ? { terraSource: spec.terraSource } : {}),
+            license: spec.license,
+            licenseNote: spec.licenseNote,
+            key: blob.key,
+            url: blob.url,
+            fallbackUrl: spec.upstreamUrl,
+            size: blob.size,
+            sha256: blob.sha256,
+            ...(sourceBlob ? { correspondingSource: sourceBlob } : {}),
+          }
+          nextManifest.addons[entryId] = entry
+          registerMirror(spec.upstreamUrl, entry)
+        })
+      }
+
+      if (prebuiltSchemes.kagiroi) {
+        await syncPinnedRepackedAddon(prebuiltSchemes.kagiroi, (localZip, localSourceZip) =>
+          buildKagiroiPackage({
+            spec: prebuiltSchemes.kagiroi,
+            outputZipPath: localZip,
+            outputSourceZipPath: localSourceZip,
+            cdnBaseUrl,
+            downloadImpl,
+            deployImpl: deployRimeImpl,
+          })
+        )
+      }
+      if (prebuiltSchemes.jaroomaji) {
+        await syncPinnedRepackedAddon(prebuiltSchemes.jaroomaji, (localZip, localSourceZip) =>
+          buildJaroomajiPackage({
+            spec: prebuiltSchemes.jaroomaji,
+            outputZipPath: localZip,
+            outputSourceZipPath: localSourceZip,
+            cdnBaseUrl,
+            downloadImpl,
+            deployImpl: deployRimeImpl,
+          })
+        )
+      }
+      if (prebuiltSchemes.bopomofo) {
+        await syncPinnedRepackedAddon(prebuiltSchemes.bopomofo, (localZip, localSourceZip) =>
+          buildBopomofoPackage({
+            spec: prebuiltSchemes.bopomofo,
+            outputZipPath: localZip,
+            outputSourceZipPath: localSourceZip,
+            cdnBaseUrl,
+            downloadImpl,
+          })
+        )
+      }
+    }
+
+    // =========================================================================
     // 3. Grammar (.gram) & Metasequoia Neural Reranker (.safetensors) Models
     // =========================================================================
     if (includeModels) {
@@ -1485,10 +1643,11 @@ export async function syncSchemesCdn({
 }
 
 function parseCliArgs(argv) {
-  const options = { includeModels: true }
+  const options = { includeModels: true, checkPrebuiltNeeded: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--skip-models") options.includeModels = false
+    else if (arg === "--check-prebuilt-needed") options.checkPrebuiltNeeded = true
     else throw new Error(`Unknown argument: ${arg}`)
   }
   return options
@@ -1504,6 +1663,19 @@ async function main() {
   }
 
   const storage = createAwsCliStorage(config)
+  if (args.checkPrebuiltNeeded) {
+    const previous = (await storage.getJson(SCHEMES_MANIFEST_KEY)) || {}
+    const missing = await prebuiltPackagesNeedingLibrime({
+      storage,
+      previousManifest: previous,
+    })
+    console.log(`needed=${missing.length > 0 ? "true" : "false"}`)
+    if (missing.length > 0) {
+      console.error(`Prebuilt schemes needing librime compilation: ${missing.join(", ")}`)
+    }
+    return
+  }
+
   const manifest = await syncSchemesCdn({
     storage,
     includeModels: args.includeModels,

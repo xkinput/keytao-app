@@ -141,6 +141,31 @@ pub(crate) fn enumerate(
             );
         }
     }
+    if let Some(offered) = crate::language_addons::offered_schemas(key) {
+        let ids: Vec<String> = offered
+            .iter()
+            .filter(|id| sources.contains_key(**id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        let selected: Vec<String> = selection
+            .unwrap_or(&ids)
+            .iter()
+            .filter(|id| ids.contains(id))
+            .cloned()
+            .collect();
+        let selected = if selected.is_empty() { &ids } else { &selected };
+        return ids
+            .iter()
+            .map(|id| {
+                crate::packages::validate_relative(id).map_err(CoreError::Other)?;
+                Ok(PackageSchema {
+                    name: sources.get(id).cloned().unwrap_or_else(|| id.clone()),
+                    selected: selected.contains(id),
+                    id: id.clone(),
+                })
+            })
+            .collect();
+    }
     if defaults.is_empty() {
         defaults = if crate::addon_store::IDS.contains(&key) && key != "snow_jiandao" {
             vec![key.into()]

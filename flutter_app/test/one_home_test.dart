@@ -55,7 +55,7 @@ Future<SkinController> _open(
   final c = SkinController(platform, core)
     ..desktop = desktop
     // One with mnemonics.
-    ..keyboards = sixKeyboards(currentId: 'keytao.keytao30');
+    ..keyboards = sixKeyboards(currentId: 'keytao.keytao26#semicolon');
   await openApp(
     tester,
     c,

@@ -561,6 +561,7 @@ const _schemeMarks = {
   'xmjd': '星猫',
   'xmjd-feiding': '星猫',
   'txjx': '天行',
+  'jaroomaji': 'ロ',
 };
 
 /// The logo of a scheme package from disk/CDN, or its text mark when none exists.

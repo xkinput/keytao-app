@@ -506,8 +506,8 @@ class _ReadmeController extends SkinController with KeyboardCalls {
     for (final keyboard in keyboards) {
       final layout =
           jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
-      if (keyboard.id == 'keytao.keytao30') {
-        layout['description'] = '键道 30 键布局，含分号与斜杠编码键和常用编辑滑键';
+      if (keyboard.id == 'keytao.keytao26') {
+        layout['description'] = '键道 26 键与分号键盘布局，含助记与常用编辑滑键';
         layout['recommendedSchemas'] = const ['keytao', 'xmjd6', 'txjx'];
       }
       documents[keyboard.id] = jsonEncode({
@@ -515,6 +515,15 @@ class _ReadmeController extends SkinController with KeyboardCalls {
         'asciiRows': layout['rows'],
         ...keyboardLayers,
       });
+      for (final variant in keyboard.variants) {
+        final vLayout =
+            jsonDecode(variant.previewLayoutJson) as Map<String, dynamic>;
+        documents[variant.id] = jsonEncode({
+          ...vLayout,
+          'asciiRows': vLayout['rows'],
+          ...keyboardLayers,
+        });
+      }
     }
     if (signedIn) {
       accountUser = const AccountUserDto(
@@ -1144,7 +1153,9 @@ void main() {
           prepare: (c) => openSkin(c, SkinTab.keyboard),
           afterOpen: (c) async {
             final ctx = tester.element(find.byType(PageScaffold).last);
-            unawaited(openKeyboardEditor(ctx, c, id: 'keytao.keytao30'));
+            unawaited(
+              openKeyboardEditor(ctx, c, id: 'keytao.keytao26#semicolon'),
+            );
             await _settle(tester, 8);
             final keyTarget = find.byKey(
               const ValueKey('keyboard-editable-key-1-1'),

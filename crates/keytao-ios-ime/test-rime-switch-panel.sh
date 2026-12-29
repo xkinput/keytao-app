@@ -42,4 +42,6 @@ xcrun --sdk macosx swiftc \
 cp "$SOURCES/Resources/default-theme-light.json" "$SOURCES/Resources/keytao_ios_ime.json" "$SOURCES/Resources/keytao_icons.ttf" "$BUILD_DIR/"
 "$BUILD_DIR/rime-switch-panel-tests" \
     "$IOS_IME_DIR/../keytao-theme/tests/fixtures/default-ios-light.json" \
-    "$SOURCES/Resources/keytao_ios_ime.json"
+    "$SOURCES/Resources/keytao_ios_ime.json" \
+    "$IOS_IME_DIR/../keytao-theme/tests/fixtures/keyboard-layouts-golden.txt" \
+    "$IOS_IME_DIR/../keytao-theme/keyboards"

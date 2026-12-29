@@ -1229,6 +1229,15 @@ Future<AddonStatusDto> rimeFrostStatus() =>
 Future<AddonStatusDto> rimeLsspStatus() =>
     RustLib.instance.api.crateApiCoreRimeLsspStatus();
 
+Future<AddonStatusDto> kagiroiStatus() =>
+    RustLib.instance.api.crateApiCoreKagiroiStatus();
+
+Future<AddonStatusDto> jaroomajiStatus() =>
+    RustLib.instance.api.crateApiCoreJaroomajiStatus();
+
+Future<AddonStatusDto> bopomofoStatus() =>
+    RustLib.instance.api.crateApiCoreBopomofoStatus();
+
 Future<AddonStatusDto> checkAddonUpdate({required String id}) =>
     RustLib.instance.api.crateApiCoreCheckAddonUpdate(id: id);
 
@@ -1277,6 +1286,33 @@ Future<AddonStatusDto> manageRimeLssp({
   required bool installed,
   required FutureOr<String> Function() androidDeploy,
 }) => RustLib.instance.api.crateApiCoreManageRimeLssp(
+  installed: installed,
+  androidDeploy: androidDeploy,
+);
+
+/// Holds the install lock through deployment and rollback.
+Future<AddonStatusDto> manageKagiroi({
+  required bool installed,
+  required FutureOr<String> Function() androidDeploy,
+}) => RustLib.instance.api.crateApiCoreManageKagiroi(
+  installed: installed,
+  androidDeploy: androidDeploy,
+);
+
+/// Holds the install lock through deployment and rollback.
+Future<AddonStatusDto> manageJaroomaji({
+  required bool installed,
+  required FutureOr<String> Function() androidDeploy,
+}) => RustLib.instance.api.crateApiCoreManageJaroomaji(
+  installed: installed,
+  androidDeploy: androidDeploy,
+);
+
+/// Holds the install lock through deployment and rollback.
+Future<AddonStatusDto> manageBopomofo({
+  required bool installed,
+  required FutureOr<String> Function() androidDeploy,
+}) => RustLib.instance.api.crateApiCoreManageBopomofo(
   installed: installed,
   androidDeploy: androidDeploy,
 );

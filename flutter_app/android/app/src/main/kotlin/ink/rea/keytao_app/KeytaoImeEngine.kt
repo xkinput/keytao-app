@@ -24,11 +24,20 @@ enum class Readiness {
     READY,
 }
 
+data class KeytaoKeyboardVariantOption(
+    val id: String,
+    val name: String,
+    val current: Boolean,
+    val recommended: Boolean = false,
+)
+
 data class KeytaoKeyboardOption(
     val id: String,
     val name: String,
     val current: Boolean,
     val recommended: Boolean,
+    val variants: List<KeytaoKeyboardVariantOption> = emptyList(),
+    val lastVariantId: String? = null,
 )
 
 data class KeytaoThemeOption(

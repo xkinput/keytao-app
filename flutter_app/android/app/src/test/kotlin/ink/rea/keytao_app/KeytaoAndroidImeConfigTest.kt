@@ -25,13 +25,13 @@ class KeytaoAndroidImeConfigTest {
         val landscape = standard.fittedToCompactLandscape(screenHeightDp = 375)
         assertEquals(206.25f, landscape.effectiveKeyboardHeightDp + landscape.candidateBarHeightDp, 1f)
 
-        val tallBuiltIn = JSONObject("""{"id":"keytao.lssp_3x5","height":300}""")
+        val tallBuiltIn = JSONObject("""{"id":"keytao.lssp_3x5","height":300,"builtIn":true,"adaptiveHeight":true}""")
         val defaults = JSONObject(java.io.File("src/main/res/raw/keytao_android_ime.json").readText())
         val legacy = KeytaoAndroidImeConfig.parseSources(tallBuiltIn, """{"keyboardHeightDp":300}""", defaults)
         assertEquals(252f, legacy.fittedToDefaultHeight(667, false).effectiveKeyboardHeightDp + 50, 0f)
         val manual = KeytaoAndroidImeConfig.parseSources(tallBuiltIn, """{"keyboardHeightDp":270}""", defaults)
         assertEquals(270, manual.fittedToDefaultHeight(667, false).keyboardHeightDp)
-        assertEquals(300, legacy.copy(keyboardId = "my.layout").fittedToDefaultHeight(667, false).keyboardHeightDp)
+        assertEquals(300, legacy.copy(keyboardId = "my.layout", builtIn = false, adaptiveHeight = false).fittedToDefaultHeight(667, false).keyboardHeightDp)
     }
 
     @Test

@@ -592,11 +592,23 @@ async fn restore_previous_active_if_needed(
     Ok(())
 }
 
+tokio::task_local! {
+    /// Set by `InstallReceipt::deploy_isolated` while deploying a freshly downloaded
+    /// addon so `repair_failed_packages` does not try to re-acquire `wanxiang::OPERATION`
+    /// (self-lock) or overwrite the store before `InstallReceipt::rollback`.
+    pub(crate) static SKIP_AUTO_REPAIR_ID: String;
+}
+
 async fn repair_failed_packages(
     core: &Core,
     root: &Path,
     failed_packages: &[String],
 ) -> Result<Option<String>, String> {
+    if let Ok(in_flight) = SKIP_AUTO_REPAIR_ID.try_with(Clone::clone)
+        && failed_packages.iter().any(|key| key == &in_flight)
+    {
+        return Err(format!("跳过安装中方案包 {in_flight} 的自动重下"));
+    }
     let mut repaired = Vec::new();
     for key in failed_packages {
         let name = crate::runtime_materialize::package_name(core, key);

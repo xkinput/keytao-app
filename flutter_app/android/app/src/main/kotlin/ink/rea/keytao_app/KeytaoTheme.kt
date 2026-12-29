@@ -236,12 +236,14 @@ data class KeytaoKeyStyle(
         } ?: background
         val fg = group.foreground?.let(KeytaoColor::fromHex) ?: foreground
         val hint = group.hintForeground?.let(KeytaoColor::fromHex) ?: hintForeground
+        val swipeHint = group.hintForeground?.let(KeytaoColor::fromHex) ?: swipeHintForeground
         val border = group.borderColor?.let(KeytaoColor::fromHex) ?: borderColor
         val nextBorderWidth = if (group.borderColor != null && borderWidth <= 0f) 1f else borderWidth
         return copy(
             background = bg,
             foreground = fg,
             hintForeground = hint,
+            swipeHintForeground = swipeHint,
             borderColor = border,
             borderWidth = nextBorderWidth,
             // A group background replaces the whole fill, as in the preview.
@@ -250,6 +252,9 @@ data class KeytaoKeyStyle(
         )
     }
 }
+
+internal fun isSemanticFunctionGroup(groupName: String?, groupStyle: KeyGroupStyle?): Boolean =
+    groupName == "tone" && groupStyle == null
 
 class KeytaoImeTheme private constructor(
     root: JSONObject,
@@ -363,10 +368,12 @@ class KeytaoImeTheme private constructor(
         var group: KeyGroupStyle? = null,
         var row: Int? = null,
         var id: String? = null,
+        var functionFallback: Boolean = false,
     )
 
     private val keyStyleCache = mutableMapOf<KeyStyleCacheKey, KeytaoKeyStyle>()
     private val keyGradientShaders = HashMap<List<Int>, LinearGradient>()
+    private val functionCommands: Set<String> = parseFunctionCommands(keyboard)
     private val keyRowStyles = keyboard.optJSONObject("keyRows")?.let { rows -> Array(8) { rows.optJSONObject(it.toString()) } }
     private val keyIdStyles = keyboard.optJSONObject("keyIds")
     private val pressFxLookupKey = if (hasPressFx) KeyStyleCacheKey("", false, false, false) else null
@@ -379,18 +386,28 @@ class KeytaoImeTheme private constructor(
         group: KeyGroupStyle? = null,
         row: Int? = null,
         id: String? = null,
+        functionFallback: Boolean = false,
     ): KeytaoKeyStyle {
         // D11: rows tint the keyIds domain only (one a-z or 0-9), never function keys.
+        val function = functionFallback || type in functionCommands
         val rowStyle = if (
             row != null && id != null && id.length == 1 && (id[0] in 'a'..'z' || id[0] in '0'..'9') &&
-            when (type) { "mode", "keyboardMode", "space", "enter", "backspace" -> false else -> true }
+            !function
         ) keyRowStyles?.getOrNull(row) else null
         val idStyle = if (id != null) keyIdStyles?.optJSONObject(id) else null
         val rowKey = row.takeIf { rowStyle != null }
         val idKey = id.takeIf { idStyle != null }
         val lookup = pressFxLookupKey
         val cacheKey = if (lookup == null) {
-            KeyStyleCacheKey(type, accent, selected, shiftOn, row = rowKey, id = idKey)
+            KeyStyleCacheKey(
+                type,
+                accent,
+                selected,
+                shiftOn,
+                row = rowKey,
+                id = idKey,
+                functionFallback = functionFallback,
+            )
         } else {
             lookup.type = type
             lookup.accent = accent
@@ -399,6 +416,7 @@ class KeytaoImeTheme private constructor(
             lookup.group = group
             lookup.row = rowKey
             lookup.id = idKey
+            lookup.functionFallback = functionFallback
             keyStyleCache[lookup]?.let { return it }
             // Only the lookup key is mutable after insertion.
             lookup.copy()
@@ -415,7 +433,6 @@ class KeytaoImeTheme private constructor(
                     }
                 }
             }
-            val function = type in setOf("mode", "keyboardMode", "space", "enter", "backspace")
             val types = keyboard.getJSONObject("keyTypes")
             val classes = keyboard.getJSONObject("keyClasses")
             val states = keyboard.getJSONObject("keyStates")
@@ -442,6 +459,16 @@ class KeytaoImeTheme private constructor(
     }
 
     companion object {
+        private fun parseFunctionCommands(keyboard: JSONObject): Set<String> {
+            val array = keyboard.optJSONArray("functionCommands")
+                ?: return defaultTheme?.functionCommands ?: emptySet()
+            return buildSet(array.length()) {
+                for (i in 0 until array.length()) {
+                    array.optString(i).takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }
+
         private var bundledDefault: String? = null
         private var defaultTheme: KeytaoImeTheme? = null
         private val fontLoadGate = KeytaoFontLoadGate()

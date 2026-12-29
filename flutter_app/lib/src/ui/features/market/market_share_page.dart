@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart' show activeVariantOf;
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/market.dart' as market;
 import '../../../rust/api/market.dart'
@@ -357,7 +358,11 @@ class _MarketSharePageState extends State<MarketSharePage> {
           _controller.keyboards.where((k) => k.current).firstOrNull ??
           _controller.keyboards.firstOrNull;
       if (current != null) {
-        await openKeyboardEditor(context, _controller, id: current.id);
+        await openKeyboardEditor(
+          context,
+          _controller,
+          id: activeVariantOf(current)?.id ?? current.id,
+        );
       } else {
         await openKeyboardLibrary(context, _controller);
       }

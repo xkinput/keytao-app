@@ -741,6 +741,8 @@ fn preserved_during_migration(name: &str) -> bool {
             | crate::user_words::USER_WORDS_LOCK_FILE
             | ".keytao-migration.lock"
             | ".keytao-package-deploy.lock"
+            | ".theme-store.lock"
+            | ".keyboard-store.lock"
             | crate::rime_sync::INSTALLATION_LOCK
     ) || lower.starts_with("app-state.json")
         || lower.ends_with(".gram")

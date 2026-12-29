@@ -1,10 +1,10 @@
 version: 2
 meta:
   id: keytao.pinyin9
-  name: 九键拼音键盘
+  name: 九键拼音
   author: KeyTao
   description: 搭配九键拼音方案使用。点按字母组拼音，长按输入数字，切英文使用标准 26 键。
-  recommendedSchemas: [keytao_pinyin_t9, t9]
+  recommendedSchemas: [keytao_pinyin_t9, t9, rime_frost_t9, wanxiang_t9]
 
 inheritsDefaultLayers: true
 numberRow: hidden

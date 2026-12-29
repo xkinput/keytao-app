@@ -20,11 +20,20 @@ func load(_ json: String) -> KeyTaoIOSImeConfig? {
 
 // Decode: the new fields parse, unknown values fall back, and unknown keys never fail the file.
 let full = load(#"""
-{"id":"test.kb","maxKeyHeight":54,"hintAlign":"center","bottomHintAlign":"sideways",
- "rows":[[{"label":"q","hint":"1","bottomHint":"Q","gapLeft":0.5,"gapRight":5,"futureField":{"x":1}},{"label":"w","gapLeft":0,"gapRight":-2}]],
+{"id":"test.kb","variantId":"semicolon","builtIn":true,"adaptiveHeight":true,"maxKeyHeight":54,"hintAlign":"center","bottomHintAlign":"sideways",
+ "rows":[[{"label":"q","accessibilityLabel":"あ行","hint":"1","bottomHint":"Q","gapLeft":0.5,"gapRight":5,"slots":{"centerLeft":"い","topCenter":"う","centerRight":"え","bottomCenter":"お"},"futureField":{"x":1}},{"label":"w","gapLeft":0,"gapRight":-2}]],
  "asciiRows":[[{"label":"a","bottomHint":"@","gapRight":1}],[{"label":"b"}]]}
 """#)
 expect(full?.id, "test.kb", "a keyboard with the new fields still decodes")
+expect(full?.variantId, "semicolon", "variantId decodes from resolved keyboard JSON")
+expect(full?.builtIn, true, "builtIn decodes from resolved keyboard JSON")
+expect(full?.adaptiveHeight, true, "adaptiveHeight decodes from resolved keyboard JSON")
+expect(full?.rows.first?.first?.accessibilityLabel, "あ行", "accessibilityLabel decodes on a key")
+expect(full?.rows.first?.first?.slots?.centerLeft, "い", "slots.centerLeft decodes on a key")
+expect(full?.rows.first?.first?.slots?.centerRight, "え", "slots.centerRight decodes on a key")
+expect(full?.rows.first?.first?.slots?.hasContent, true, "slots.hasContent accounts for centerLeft/centerRight")
+expect(KeyTaoKeySlots(centerLeft: "い").hasContent, true, "centerLeft alone marks slots.hasContent true")
+expect(KeyTaoKeySlots(centerRight: "え").hasContent, true, "centerRight alone marks slots.hasContent true")
 expect(full?.maxKeyHeightDp, 54, "maxKeyHeight stays readable in keyboard files")
 expect(full?.rows.first?.first?.bottomHint, "Q", "bottomHint is read on a Chinese key")
 expect(full?.rows.first?.first?.gapLeft, 0.5, "gapLeft decodes on a Chinese key")
@@ -47,6 +56,12 @@ expect(load(#"{"id":"test.kb","bottomHintAlign":"left","rows":[[{"label":"q"}]]}
 if let full {
     let encodedData = try? JSONEncoder().encode(full)
     let decoded = encodedData.flatMap { try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: $0) }
+    expect(decoded?.variantId, "semicolon", "the config round trip keeps variantId")
+    expect(decoded?.builtIn, true, "the config round trip keeps builtIn")
+    expect(decoded?.adaptiveHeight, true, "the config round trip keeps adaptiveHeight")
+    expect(decoded?.rows.first?.first?.accessibilityLabel, "あ行", "the config round trip keeps accessibilityLabel")
+    expect(decoded?.rows.first?.first?.slots?.centerLeft, "い", "the config round trip keeps slots.centerLeft")
+    expect(decoded?.rows.first?.first?.slots?.centerRight, "え", "the config round trip keeps slots.centerRight")
     expect(decoded?.hintAlign, "center", "the config round trip keeps hintAlign")
     expect(decoded?.bottomHintAlign, "right", "the config round trip keeps bottomHintAlign")
     expect(decoded?.rows.first?.first?.bottomHint, "Q", "the config round trip keeps bottomHint")
@@ -56,6 +71,29 @@ if let full {
     let jsonObj = encodedData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     let encodedRow0 = (jsonObj?["rows"] as? [[[String: Any]]])?.first
     expect(encodedRow0?[1]["gapLeft"] == nil && encodedRow0?[1]["gapRight"] == nil, true, "zero gaps are not written")
+}
+
+// adaptiveHeight controls fittedToDefaultHeight without any hardcoded built-in ID list.
+do {
+    let customAdaptive = load(#"{"id":"user.custom_layout","builtIn":false,"adaptiveHeight":true,"height":310,"rows":[[{"label":"a"}],[{"label":"b"}],[{"label":"c"}],[{"label":"d"}]]}"#)!
+    let customFixed = load(#"{"id":"user.custom_fixed","height":310,"rows":[[{"label":"a"}],[{"label":"b"}],[{"label":"c"}],[{"label":"d"}]]}"#)!
+    let builtInDisabled = load(#"{"id":"keytao.qwerty26","builtIn":true,"adaptiveHeight":false,"height":310,"rows":[[{"label":"a"}],[{"label":"b"}],[{"label":"c"}],[{"label":"d"}]]}"#)!
+    let newBuiltIn = load(#"{"id":"keytao.japanese","variantId":"main","builtIn":true,"height":310,"rows":[[{"label":"あ"}],[{"label":"た"}],[{"label":"ま"}],[{"label":"わ"}]]}"#)!
+
+    expect(customAdaptive.adaptiveHeight, true, "explicit adaptiveHeight=true overrides builtIn=false")
+    expect(customFixed.adaptiveHeight, false, "absent builtIn/adaptiveHeight defaults adaptiveHeight to false")
+    expect(builtInDisabled.adaptiveHeight, false, "explicit adaptiveHeight=false overrides builtIn=true")
+    expect(newBuiltIn.adaptiveHeight, true, "builtIn=true defaults adaptiveHeight to true for new built-ins")
+
+    let phoneHeight: CGFloat = 844
+    expect(customAdaptive.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp != 310, true,
+           "custom keyboard with adaptiveHeight=true adapts to screen height")
+    expect(customFixed.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp, 310,
+           "custom keyboard with adaptiveHeight=false preserves authored height")
+    expect(builtInDisabled.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp, 310,
+           "built-in id with adaptiveHeight=false preserves authored height (no hardcoded id switch)")
+    expect(newBuiltIn.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp != 310, true,
+           "new built-in keytao.japanese adapts to screen height via adaptiveHeight")
 }
 
 // Compact landscape counts the taller of the Chinese and English letter layers.
@@ -236,6 +274,83 @@ do {
     expect(loaded?.id, "base.kb", "runtime settings file with legacy hostMarkedText=true loads cleanly")
     expect(loaded?.candidateBarHeightDp, 42, "runtime settings keep candidateBarHeightDp alongside legacy hostMarkedText")
     expect(loaded?.hapticsEnabled, false, "runtime settings keep hapticsEnabled alongside legacy hostMarkedText")
+}
+
+// Section G: Config reload touch-reset rule (layout change clears touches; setting reload preserves them).
+do {
+    let base = KeyTaoIOSImeConfig.fallback
+
+    var settingReload = base
+    settingReload.hapticsEnabled.toggle()
+    settingReload.keySoundEnabled.toggle()
+    settingReload.keyHintVisible.toggle()
+    settingReload.candidateFontScale = 1.2
+    settingReload.swipeThresholdDp = 40
+    expect(base.requiresTouchReset(for: settingReload), false, "setting-only reload must not clear active touches")
+
+    var keyboardChange = base
+    keyboardChange.id = "keytao.japanese"
+    expect(base.requiresTouchReset(for: keyboardChange), true, "keyboard id change clears active touches")
+
+    var variantChange = base
+    variantChange.variantId = "semicolon"
+    expect(base.requiresTouchReset(for: variantChange), true, "variant change clears active touches")
+
+    var rowsChange = base
+    rowsChange.rows[0][0].label = "X"
+    expect(base.requiresTouchReset(for: rowsChange), true, "rows change clears active touches")
+
+    var asciiRowsChange = base
+    asciiRowsChange.asciiRows = [[KeyTaoKeySpec(label: "Q")]]
+    expect(base.requiresTouchReset(for: asciiRowsChange), true, "asciiRows change clears active touches")
+
+    var numberRowToggle = base
+    numberRowToggle.numberRowEnabled.toggle()
+    expect(base.requiresTouchReset(for: numberRowToggle), true, "numberRow toggle clears active touches")
+
+    var heightScaleChange = base
+    heightScaleChange.keyboardHeightScale = 115
+    expect(base.requiresTouchReset(for: heightScaleChange), true, "keyboardHeightScale change clears active touches")
+}
+
+// Section G2: Four-way slot preview text applies only to real four-way flick keys.
+do {
+    let fourWay = KeyTaoKeySpec(
+        label: "あ",
+        value: "a",
+        slots: KeyTaoKeySlots(topCenter: "う", centerLeft: "い", centerRight: "え", bottomCenter: "お"),
+        swipeUp: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "c", fallbackValue: nil),
+        swipeDown: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "e", fallbackValue: nil),
+        swipeLeft: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "b", fallbackValue: nil),
+        swipeRight: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "d", fallbackValue: nil)
+    )
+    expect(fourWay.fourWaySlotPreviewText(for: .left, english: false), "い", "4-way key previews left slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .up, english: false), "う", "4-way key previews up slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .right, english: false), "え", "4-way key previews right slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .down, english: false), "お", "4-way key previews down slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .up, english: true), nil, "4-way slot preview disabled in English mode")
+
+    let verticalOnlyWithSlot = KeyTaoKeySpec(
+        label: "q",
+        value: "q",
+        slots: KeyTaoKeySlots(topCenter: "注", bottomCenter: "底"),
+        swipeUp: .input("1"),
+        swipeDown: .input("!")
+    )
+    expect(verticalOnlyWithSlot.fourWaySlotPreviewText(for: .up, english: false), nil,
+           "non-4-way key must not leak static topCenter slot into swipeUp preview")
+    expect(verticalOnlyWithSlot.fourWaySlotPreviewText(for: .down, english: false), nil,
+           "non-4-way key must not leak static bottomCenter slot into swipeDown preview")
+
+    let horizontalWithoutSideSlots = KeyTaoKeySpec(
+        label: "a",
+        value: "a",
+        slots: KeyTaoKeySlots(topCenter: "注"),
+        swipeUp: .input("1"),
+        swipeLeft: .input("2")
+    )
+    expect(horizontalWithoutSideSlots.fourWaySlotPreviewText(for: .up, english: false), nil,
+           "key without side slots must not use topCenter slot for swipeUp preview")
 }
 
 // Section H: Guard against SF Symbols (`systemName:`) and system-font icon characters across iOS IME sources.

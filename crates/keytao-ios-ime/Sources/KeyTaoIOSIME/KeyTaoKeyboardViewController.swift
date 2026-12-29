@@ -331,6 +331,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         container.addSubview(view)
         cloudBar.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(cloudBar)
+        view.attachFeedbackOverlay(to: container)
+        container.hitTestOverride = { [weak view, weak container] point in
+            guard let view, let container else { return nil }
+            let local = view.convert(point, from: container)
+            return view.openAlternatePanelContains(local) ? view : nil
+        }
         let keyboardCloudInset = view.topAnchor.constraint(equalTo: container.topAnchor)
         let cloudBarHeight = cloudBar.heightAnchor.constraint(equalToConstant: KeyTaoIOSCloudBar.height)
         self.keyboardCloudInset = keyboardCloudInset
@@ -869,6 +875,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         clipboardSuggestionTracker.save(to: KeyTaoIOSAppGroup.resolve()?.defaults)
     }
 
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {
+        updateInputModeSwitchButton()
+    }
+
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool {
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded() else { return false }
@@ -1297,6 +1307,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if key == "keyboardProfile" || key == "keyboardProfileCycle" {
+            guard hasFullAccess, KeyTaoIOSAppGroup.resolve() != nil else {
+                keyboardView?.showSwitchHint(
+                    hasFullAccess ? "切换键盘方案失败" : "开启「允许完全访问」后可切换主题和键盘",
+                    duration: 2.5
+                )
+                return
+            }
             let targetId: String
             if key == "keyboardProfileCycle" {
                 let ids = engine.listKeyboardIds()
@@ -2109,9 +2126,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         for optionName in switches.flatMap(\.optionNames) {
             optionStates[optionName] = engine.getOption(optionName)
         }
-        let themeFullAccess = hasFullAccess
+        let fullAccess = hasFullAccess && KeyTaoIOSAppGroup.resolve() != nil
         var themes: [KeyTaoThemeOption] = []
-        if optionsOpen, inputAvailable, themeFullAccess, let keyboardView {
+        if optionsOpen, inputAvailable, fullAccess, let keyboardView {
             if let cachedThemes = keyboardView.themeOptionsForOpenPanel {
                 themes = cachedThemes
             } else {
@@ -2128,9 +2145,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             switches: switches,
             options: optionStates,
             packages: optionsOpen ? engine.listSwitcherPackages() : [],
-            keyboards: optionsOpen ? engine.listKeyboards(recommendedFor: currentSchema?.id) : [],
+            keyboards: (optionsOpen && fullAccess) ? engine.listKeyboards(recommendedFor: currentSchema?.id) : [],
             themes: themes,
-            showThemeAccessHint: optionsOpen && !themeFullAccess
+            showThemeAccessHint: optionsOpen && !hasFullAccess
         ))
         if optionsOpen {
             keyboardView?.updateSchemeOperationProgress(progress)
@@ -3784,15 +3801,34 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard let button = inputModeSwitchButton else {
             return
         }
-        guard needsInputModeSwitchKey,
-              let keyboardView,
-              let frame = keyboardView.inputModeSwitchKeyFrame() else {
+        let convertedFrame = keyboardView.flatMap { view in
+            view.inputModeSwitchKeyFrame().map { view.convert($0, to: self.view) }
+        }
+        let placement = KeyTaoInputModeSwitchOverlayPolicy.resolve(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            globeKeyFrameInHost: convertedFrame
+        )
+        guard KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: button.isHidden,
+            currentFrame: button.frame,
+            isTopmost: self.view.subviews.last === button,
+            target: placement
+        ) else {
+            return
+        }
+        if placement.isHidden {
             button.isHidden = true
             return
         }
-        button.frame = keyboardView.convert(frame, to: self.view)
-        button.isHidden = false
-        self.view.bringSubviewToFront(button)
+        if let frame = placement.frame, button.frame != frame {
+            button.frame = frame
+        }
+        if button.isHidden {
+            button.isHidden = false
+        }
+        if self.view.subviews.last !== button {
+            self.view.bringSubviewToFront(button)
+        }
     }
 
     private func updateLayoutAppearance() {

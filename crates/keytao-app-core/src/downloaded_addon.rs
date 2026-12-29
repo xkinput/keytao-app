@@ -124,7 +124,8 @@ impl Addon {
                     selected.iter().all(|id| {
                         dirs.staging_dir.join(format!("{id}.schema.yaml")).is_file()
                     }) && (!selected.contains(&self.id)
-                        || dirs.staging_dir.join(format!("{}.table.bin", self.dictionary)).is_file())
+                        || dirs.staging_dir.join(format!("{}.table.bin", self.dictionary)).is_file()
+                        || dirs.prebuilt_data_dir.join(format!("{}.table.bin", self.dictionary)).is_file())
                 }),
             version: manifest.map_or_else(String::new, |manifest| manifest.version),
             variant: String::new(),
@@ -162,8 +163,9 @@ impl Addon {
         receipt: InstallReceipt,
         package: impl std::future::Future<Output = Result<RemotePackage, String>>,
     ) -> Result<InstallReceipt, String> {
-        self.install_receipt(receipt, package, move |percent, message| {
-            core.emit(CoreEvent::InstallProgress(InstallProgress {
+        let emitter = core.clone();
+        self.install_receipt(&core, receipt, package, move |percent, message| {
+            emitter.emit(CoreEvent::InstallProgress(InstallProgress {
                 stage: stage.into(),
                 percent: u32::from(percent),
                 message: message.into(),
@@ -174,24 +176,44 @@ impl Addon {
 
     async fn install_receipt(
         &'static self,
+        core: &Core,
         receipt: InstallReceipt,
         package: impl std::future::Future<Output = Result<RemotePackage, String>>,
         progress: impl Fn(u8, &str) + Send + Sync + 'static,
     ) -> Result<InstallReceipt, String> {
         let scope = keytao_core::runtime_log::AppOperation::scope("install_rime_addon");
         let result: Result<InstallReceipt, String> = async {
+            let mut cancel = core.download_cancel.subscribe();
+            cancel.borrow_and_update();
             if let Some(bytes) = receipt.manifest_bytes(self.manifest)? {
                 self.parse_manifest(&receipt.source_dir()?, &bytes)?;
             }
-            let package = package.await?;
+            let package = tokio::select! {
+                biased;
+                _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
+                package = package => package?,
+            };
             progress(5, &format!("正在下载{}…", self.name));
             let archive = receipt.work.join("download.zip");
-            wanxiang::download(&package.file, &archive, &progress, 64 * 1024 * 1024).await?;
+            wanxiang::download_cancellable(
+                &package.file,
+                &archive,
+                &mut cancel,
+                &progress,
+                64 * 1024 * 1024,
+            )
+            .await?;
             for (name, url) in self.extra_archives {
                 progress(45, &format!("正在下载{}依赖词库…", self.name));
-                wanxiang::download(
-                    &crate::cdn::mirror(url).await?,
+                let mirror = tokio::select! {
+                    biased;
+                    _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
+                    mirror = crate::cdn::mirror(url) => mirror?,
+                };
+                wanxiang::download_cancellable(
+                    &mirror,
                     &receipt.work.join(name),
+                    &mut cancel,
                     &progress,
                     64 * 1024 * 1024,
                 )
@@ -294,7 +316,7 @@ impl Addon {
     ) -> Result<(), String> {
         let mut receipt = InstallReceipt::new(root)?;
         receipt.attach_store(core, self.id)?;
-        let mut receipt = self.install_receipt(receipt, package, |_, _| {}).await?;
+        let mut receipt = self.install_receipt(core, receipt, package, |_, _| {}).await?;
         receipt.commit_store(true)?;
         receipt.finish()
     }

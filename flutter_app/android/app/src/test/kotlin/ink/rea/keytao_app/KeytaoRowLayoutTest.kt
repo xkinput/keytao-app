@@ -462,4 +462,327 @@ class KeytaoRowLayoutTest {
         )
         assertTrue("editing customRows symbol layer under same keyboardId must be detected", !base.symbolLayersEqual(editedMath))
     }
+
+    @Test
+    fun `trailing rowSpan reserves right column so subsequent rows align without overlap`() {
+        val row0 = listOf(
+            KeySpec("123", "", weight = 0.70f),
+            KeySpec("あ", "a", weight = 1.0f),
+            KeySpec("か", "f", weight = 1.0f),
+            KeySpec("さ", "l", weight = 1.0f),
+            KeySpec("⌫", "", weight = 0.72f),
+        )
+        val row1 = listOf(
+            KeySpec("符", "", weight = 0.70f),
+            KeySpec("た", "q", weight = 1.0f),
+            KeySpec("な", "v", weight = 1.0f),
+            KeySpec("は", "A", weight = 1.0f),
+            KeySpec("空白", " ", weight = 0.72f),
+        )
+        val row2 = listOf(
+            KeySpec("英", "", weight = 0.70f),
+            KeySpec("ま", "F", weight = 1.0f),
+            KeySpec("や", "K", weight = 1.0f),
+            KeySpec("ら", "N", weight = 1.0f),
+            KeySpec("↵", "\n", weight = 0.72f, rowSpan = 2),
+        )
+        val row3 = listOf(
+            KeySpec("☺", "", weight = 0.70f),
+            KeySpec("゛゜小", "X", weight = 1.0f),
+            KeySpec("わ", "S", weight = 1.0f),
+            KeySpec("、", "、", weight = 1.0f),
+        )
+        val rows = listOf(row0, row1, row2, row3)
+        val viewWidth = 390f
+        val outerInset = 6f
+        val gap = 4f
+        val maxWidth = viewWidth - outerInset * 2f
+        val refUnit = KeytaoRowLayout.referenceUnitWidth(rows, viewWidth, outerInset, gap, 24f, 32f)
+
+        val p2 = KeytaoRowLayout.layoutRowHorizontally(row2, viewWidth, maxWidth, refUnit, gap, fillWidth = true)
+        val p3 = KeytaoRowLayout.layoutRowHorizontally(
+            row = row3,
+            viewWidth = viewWidth,
+            maximumRowWidth = maxWidth,
+            referenceUnitWidth = refUnit,
+            horizontalGap = gap,
+            fillWidth = true,
+            trailingSpanWeights = listOf(0.72f),
+        )
+        assertEquals(5, p2.size)
+        assertEquals(4, p3.size)
+        for (col in 0 until 4) {
+            assertEquals("col $col left", p2[col].left, p3[col].left, 0.01f)
+            assertEquals("col $col right", p2[col].right, p3[col].right, 0.01f)
+        }
+        assertTrue("row 3 rightmost key must stay left of spanning Enter", p3[3].right + gap <= p2[4].left + 0.01f)
+    }
+
+    @Test
+    fun `short slip on four-way flick key stays a tap across key and keyboard borders while plain keys cancel`() {
+        val boxes = listOf(
+            KeyHitBox(10f, 54f, 60f, 100f),  // 0: あ (row 0)
+            KeyHitBox(64f, 54f, 114f, 100f), // 1: か (row 0)
+            KeyHitBox(10f, 106f, 60f, 152f), // 2: わ (bottom row)
+        )
+        val surface = KeyTouchSurface(0f, 50f, 124f, 156f)
+        val threshold = 24f
+        val capSlop = 8f
+
+        // 1. Short slip right by 14dp across key border onto か (past 8dp capSlop, under 24dp threshold).
+        val slipRightDir = swipeDirection(14f, 0f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.TAP, slipRightDir)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 72f, y = 76f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = slipRightDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+        assertFalse(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 72f, y = 76f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = slipRightDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = false,
+            ),
+        )
+
+        // 2. Short slip 4dp above top keyboard border or 4dp below bottom keyboard border.
+        val slipUpEdge = swipeDirection(0f, -8f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.TAP, slipUpEdge)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 35f, y = 46f, downX = 35f, downY = 54f,
+                originKeyWidthPx = 50f, swipeDirection = slipUpEdge, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+        assertFalse(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 35f, y = 46f, downX = 35f, downY = 54f,
+                originKeyWidthPx = 50f, swipeDirection = slipUpEdge, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = false,
+            ),
+        )
+        val slipDownEdge = swipeDirection(0f, 8f, threshold, horizontalEnabled = true)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 2, x = 35f, y = 160f, downX = 35f, downY = 152f,
+                originKeyWidthPx = 50f, swipeDirection = slipDownEdge, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+
+        // 3. Far diagonal swipe beyond threshold keeps vertical cone rejection intact.
+        val farUpDir = swipeDirection(28f, -30f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.UP, farUpDir)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 86f, y = 46f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = farUpDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+        val farWideUpDir = swipeDirection(55f, -56f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.UP, farWideUpDir)
+        // |dx| = 55 <= max(16, 50, 56) = 56 -> still in 45-deg cone; outside cone (dx=80, dy=-30 -> RIGHT).
+        val farRightDir = swipeDirection(80f, -30f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.RIGHT, farRightDir)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 138f, y = 46f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = farRightDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `rowSpan reserves exact drawn width with gaps and differing row weights and clamps to remaining rows`() {
+        val viewWidth = 412f
+        val outerInset = 6f
+        val maxWidth = viewWidth - outerInset * 2f
+        val gap = 4f
+        val rowHeight = 50f
+        val verticalGap = 6f
+
+        // 1. Trailing rowSpan above a heavier row: 3 keys above 4 keys -> zero overlap.
+        val heavyNextRows = listOf(
+            listOf(
+                KeySpec("A", "a", weight = 1f),
+                KeySpec("B", "b", weight = 1f),
+                KeySpec("C", "c", weight = 1f, rowSpan = 2),
+            ),
+            listOf(
+                KeySpec("D", "d", weight = 1f),
+                KeySpec("E", "e", weight = 1f),
+                KeySpec("F", "f", weight = 1f),
+                KeySpec("G", "g", weight = 1f),
+            ),
+        )
+        val ref1 = KeytaoRowLayout.referenceUnitWidth(heavyNextRows, viewWidth, outerInset, gap, 24f, 32f)
+        val (placed1, _) = KeytaoRowLayout.layoutRows(
+            rows = heavyNextRows, rowIndexOffset = 0, startY = 0f, rowHeight = rowHeight, verticalGap = verticalGap,
+            viewWidth = viewWidth, maximumRowWidth = maxWidth, referenceUnitWidth = ref1, horizontalGap = gap,
+        ) { _, _, _ -> true }
+        val keyC = placed1.first { it.key.label == "C" }
+        val keyG = placed1.first { it.key.label == "G" }
+        assertEquals(keyC.left - gap, keyG.right, 0.01f)
+        assertTrue("G must not overlap C", keyG.right + gap <= keyC.left + 0.01f)
+
+        // 2. Leading + trailing rowSpan with key gaps (gapLeft / gapRight) on spanning and next rows.
+        val gappedRows = listOf(
+            listOf(
+                KeySpec("L", "l", weight = 0.8f, gapLeft = 0.2f, rowSpan = 2),
+                KeySpec("M1", "m1", weight = 1f),
+                KeySpec("M2", "m2", weight = 1f),
+                KeySpec("R", "r", weight = 0.72f, gapRight = 0.2f, rowSpan = 2),
+            ),
+            listOf(
+                KeySpec("N1", "n1", weight = 1f, gapLeft = 0.5f),
+                KeySpec("N2", "n2", weight = 1f),
+                KeySpec("N3", "n3", weight = 1f),
+            ),
+        )
+        val ref2 = KeytaoRowLayout.referenceUnitWidth(gappedRows, viewWidth, outerInset, gap, 24f, 32f)
+        val (placed2, _) = KeytaoRowLayout.layoutRows(
+            rows = gappedRows, rowIndexOffset = 0, startY = 0f, rowHeight = rowHeight, verticalGap = verticalGap,
+            viewWidth = viewWidth, maximumRowWidth = maxWidth, referenceUnitWidth = ref2, horizontalGap = gap,
+        ) { _, _, _ -> true }
+        val keyL = placed2.first { it.key.label == "L" }
+        val keyM1 = placed2.first { it.key.label == "M1" }
+        val keyR = placed2.first { it.key.label == "R" }
+        val keyN1 = placed2.first { it.key.label == "N1" }
+        val keyN3 = placed2.first { it.key.label == "N3" }
+        assertTrue("N1 must start strictly right of L", keyN1.left >= keyL.right + gap - 0.01f)
+        assertTrue("N1 with gapLeft must sit right of M1 start", keyN1.left > keyM1.left)
+        assertTrue("N3 must end strictly left of R", keyN3.right + gap <= keyR.left + 0.01f)
+
+        // 3. Bottom-row rowSpan is clamped to remaining rows so keys never overflow keyboardBottom.
+        val clampedRows = listOf(
+            listOf(KeySpec("T1", "t1", rowSpan = 4), KeySpec("T2", "t2")),
+            listOf(KeySpec("B1", "b1", rowSpan = 3)),
+        )
+        val ref3 = KeytaoRowLayout.referenceUnitWidth(clampedRows, viewWidth, outerInset, gap, 24f, 32f)
+        val (placed3, endY) = KeytaoRowLayout.layoutRows(
+            rows = clampedRows, rowIndexOffset = 0, startY = 10f, rowHeight = rowHeight, verticalGap = verticalGap,
+            viewWidth = viewWidth, maximumRowWidth = maxWidth, referenceUnitWidth = ref3, horizontalGap = gap,
+        ) { _, _, _ -> true }
+        val maxBottom = 10f + 2f * rowHeight + verticalGap
+        assertEquals(maxBottom + verticalGap, endY, 0.01f)
+        val keyT1 = placed3.first { it.key.label == "T1" }
+        val keyB1 = placed3.first { it.key.label == "B1" }
+        assertEquals(2, keyT1.spanRows)
+        assertEquals(maxBottom, keyT1.bottom, 0.01f)
+        assertEquals(1, keyB1.spanRows)
+        assertEquals(maxBottom, keyB1.bottom, 0.01f)
+    }
+
+    @Test
+    fun `all built-in keyboards keep identical rects in portrait and landscape widths`() {
+        val goldenFile = java.io.File("../../../crates/keytao-theme/tests/fixtures/keyboard-layouts-golden.txt").canonicalFile
+        assertTrue("missing golden fixture: ${goldenFile.absolutePath}", goldenFile.isFile)
+        val imeEntries = goldenFile.readLines()
+            .filter { it.substringBefore('\t').endsWith(" ime") }
+        assertEquals(11, imeEntries.size)
+
+        fun shouldFill(row: List<KeySpec>, rowIndex: Int, allRows: List<List<KeySpec>>, hasActiveSpans: Boolean): Boolean {
+            if (rowIndex == 0 || rowIndex == allRows.lastIndex) return true
+            if (hasActiveSpans || row.any { it.rowSpan.coerceIn(1, 8) > 1 }) return true
+            if (row.size <= 5) return true
+            return row.any { it.action.type == KeyCommandTypes.SHIFT || it.action.type == KeyCommandTypes.BACKSPACE }
+        }
+
+        // Legacy weight-only placement (without reservedWidth) for comparison.
+        fun legacyLayoutRows(
+            rows: List<List<KeySpec>>,
+            viewWidth: Float,
+            outerInset: Float,
+            horizontalGap: Float,
+            rowHeight: Float,
+            verticalGap: Float,
+        ): List<KeyRowPlacement> {
+            val maxWidth = (viewWidth - outerInset * 2f).coerceAtLeast(1f)
+            val refUnit = KeytaoRowLayout.referenceUnitWidth(rows, viewWidth, outerInset, horizontalGap, 24f, 32f)
+            var y = 0f
+            var lead = emptyList<Pair<Float, Int>>()
+            var trail = emptyList<Pair<Float, Int>>()
+            val out = mutableListOf<KeyRowPlacement>()
+            for ((rowIndex, row) in rows.withIndex()) {
+                val hasActive = lead.isNotEmpty() || trail.isNotEmpty()
+                val placements = KeytaoRowLayout.layoutRowHorizontally(
+                    row = row,
+                    viewWidth = viewWidth,
+                    maximumRowWidth = maxWidth,
+                    referenceUnitWidth = refUnit,
+                    horizontalGap = horizontalGap,
+                    fillWidth = shouldFill(row, rowIndex, rows, hasActive),
+                    leadingSpanWeights = lead.map { it.first },
+                    trailingSpanWeights = trail.map { it.first },
+                )
+                val nextLead = row.takeWhile { it.rowSpan.coerceIn(1, 8) > 1 }
+                    .map { KeytaoRowLayout.slotWeight(it) to (it.rowSpan.coerceIn(1, 8) - 1) }
+                val nextTrail = row.drop(nextLead.size).takeLastWhile { it.rowSpan.coerceIn(1, 8) > 1 }
+                    .map { KeytaoRowLayout.slotWeight(it) to (it.rowSpan.coerceIn(1, 8) - 1) }
+                for (i in row.indices) {
+                    val key = row[i]
+                    val span = key.rowSpan.coerceIn(1, 8)
+                    val h = rowHeight * span + verticalGap * (span - 1)
+                    out.add(KeyRowPlacement(key, placements[i].left, y, placements[i].right, y + h, span))
+                }
+                lead = lead.mapNotNull { (w, r) -> if (r - 1 > 0) w to (r - 1) else null } + nextLead
+                trail = trail.mapNotNull { (w, r) -> if (r - 1 > 0) w to (r - 1) else null } + nextTrail
+                y += rowHeight + verticalGap
+            }
+            return out
+        }
+
+        for (line in imeEntries) {
+            val name = line.substringBefore('\t')
+            val config = KeytaoAndroidImeConfig.parse(line.substringAfter('\t'))
+            val rowSets = listOf("rows" to config.rows, "asciiRows" to config.asciiRows, "numberRows" to config.numberRows)
+            for (viewWidth in listOf(390f, 844f)) {
+                val outerInset = config.outerInsetDp
+                val maxWidth = (viewWidth - outerInset * 2f).coerceAtLeast(1f)
+                val hGap = config.horizontalGapDp
+                val vGap = config.verticalGapDp
+                val rowHeight = 48f
+                for ((setName, rows) in rowSets) {
+                    if (rows.isEmpty()) continue
+                    val refUnit = KeytaoRowLayout.referenceUnitWidth(rows, viewWidth, outerInset, hGap, 24f, 32f)
+                    val (actual, _) = KeytaoRowLayout.layoutRows(
+                        rows = rows, rowIndexOffset = 0, startY = 0f, rowHeight = rowHeight, verticalGap = vGap,
+                        viewWidth = viewWidth, maximumRowWidth = maxWidth, referenceUnitWidth = refUnit, horizontalGap = hGap,
+                    ) { row, rowIndex, hasActive -> shouldFill(row, rowIndex, rows, hasActive) }
+                    val expected = legacyLayoutRows(rows, viewWidth, outerInset, hGap, rowHeight, vGap)
+                    assertEquals("$name/$setName@$viewWidth count", expected.size, actual.size)
+                    for (i in actual.indices) {
+                        val a = actual[i]
+                        val e = expected[i]
+                        assertEquals("$name/$setName@$viewWidth #$i (${a.key.label}) left", e.left, a.left, 0.01f)
+                        assertEquals("$name/$setName@$viewWidth #$i (${a.key.label}) top", e.top, a.top, 0.01f)
+                        assertEquals("$name/$setName@$viewWidth #$i (${a.key.label}) right", e.right, a.right, 0.01f)
+                        assertEquals("$name/$setName@$viewWidth #$i (${a.key.label}) bottom", e.bottom, a.bottom, 0.01f)
+                    }
+                    // Verify no two keys overlap on any built-in keyboard.
+                    for (i in actual.indices) {
+                        for (j in i + 1 until actual.size) {
+                            val a = actual[i]
+                            val b = actual[j]
+                            val overlaps = a.left < b.right - 0.01f && a.right > b.left + 0.01f &&
+                                a.top < b.bottom - 0.01f && a.bottom > b.top + 0.01f
+                            assertFalse("$name/$setName@$viewWidth overlap between ${a.key.label} and ${b.key.label}", overlaps)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

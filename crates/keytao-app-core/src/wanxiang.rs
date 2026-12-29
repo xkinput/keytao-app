@@ -1160,7 +1160,10 @@ impl InstallReceipt {
     ) -> Result<(), String> {
         let existed = crate::addon_store::isolated_files(core, id)?.is_dir();
         self.commit_store(true)?;
-        let deployed = host.deploy_package(id).await.and_then(|()| {
+        let deployed = crate::deploy::SKIP_AUTO_REPAIR_ID
+            .scope(id.to_owned(), host.deploy_package(id))
+            .await
+            .and_then(|()| {
             if crate::addon_store::isolated_ready(core, &self.root, id) {
                 Ok(())
             } else {
@@ -1334,8 +1337,27 @@ pub(crate) async fn download(
     progress: &(impl Fn(u8, &str) + Send + Sync),
     max_bytes: u64,
 ) -> Result<(), String> {
-    let result = download_checked(file, path, progress, max_bytes).await;
+    let result = download_checked(file, path, None, progress, max_bytes).await;
     if result.is_err() {
+        crate::cdn::forget_manifests().await;
+    }
+    result
+}
+
+/// Like [`download`], but stops with [`crate::download::DOWNLOAD_CANCELLED`]
+/// when `cancel` changes.
+pub(crate) async fn download_cancellable(
+    file: &crate::cdn::CdnFile,
+    path: &Path,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    progress: &(impl Fn(u8, &str) + Send + Sync),
+    max_bytes: u64,
+) -> Result<(), String> {
+    let result = download_checked(file, path, Some(cancel), progress, max_bytes).await;
+    if result
+        .as_ref()
+        .is_err_and(|error| error != crate::download::DOWNLOAD_CANCELLED)
+    {
         crate::cdn::forget_manifests().await;
     }
     result
@@ -1344,6 +1366,7 @@ pub(crate) async fn download(
 async fn download_checked(
     file: &crate::cdn::CdnFile,
     path: &Path,
+    mut cancel: Option<&mut tokio::sync::watch::Receiver<u64>>,
     progress: &(impl Fn(u8, &str) + Send + Sync),
     max_bytes: u64,
 ) -> Result<(), String> {
@@ -1352,7 +1375,15 @@ async fn download_checked(
     if expected > max_bytes {
         return Err("附加方案下载大小超出限制".into());
     }
-    let response = crate::cdn::send(request).await?;
+    let response = if let Some(rx) = cancel.as_deref_mut() {
+        tokio::select! {
+            biased;
+            _ = rx.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
+            response = crate::cdn::send(request) => response?,
+        }
+    } else {
+        crate::cdn::send(request).await?
+    };
     let mut output = tokio::fs::File::create(path)
         .await
         .map_err(|e| e.to_string())?;
@@ -1360,7 +1391,17 @@ async fn download_checked(
     let mut digest = Sha256::new();
     let mut downloaded = 0u64;
     let mut last_percent = 0;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = if let Some(rx) = cancel.as_deref_mut() {
+            tokio::select! {
+                biased;
+                _ = rx.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
+                chunk = stream.next() => chunk,
+            }
+        } else {
+            stream.next().await
+        };
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| format!("下载附加方案中断：{}", e.without_url()))?;
         downloaded += chunk.len() as u64;
         if downloaded > expected {

@@ -122,8 +122,12 @@ SchemeView _view(
   final queued = deployLabel == AppStrings.packageDeployQueued;
   final deploying = deployLabel != null && !queued;
   final conversion = conversionJob(c, key);
+  final cancelable =
+      running && c.removingSchemeKey != key && c.canCancelDownload;
   final downloading =
-      running && c.removingSchemeKey != key && (percent ?? 0) > 0;
+      running &&
+      c.removingSchemeKey != key &&
+      (cancelable || (percent ?? 0) > 0);
   final busy = running || deploying || conversion != null;
 
   final variant = isWanxiang
@@ -141,12 +145,20 @@ SchemeView _view(
             onSelect: c.busyOutsideDeployment ? null : c.selectWanxiangVariant,
           )
         : null,
+    subtitle: schemeCatalogSubtitle(c, key),
     version: version,
     nextVersion: hasUpdate ? latestVersion : null,
     inUse: inUse,
     actions: [
       if (running) ...[
-        if (!downloading)
+        if (cancelable)
+          (
+            label: AppStrings.cancel,
+            icon: AppIcons.x,
+            busy: false,
+            onPress: c.cancelDownload,
+          )
+        else if (!downloading)
           busyAction(
             c.removingSchemeKey == key ? '正在卸载…' : AppStrings.installing,
           ),
@@ -190,7 +202,7 @@ SchemeView _view(
           ] else if (!status.deployed)
             (label: AppStrings.pendingDeploy, tone: Tone.warning, icon: null),
     ],
-    job: downloading ? downloadJob(percent!) : conversion,
+    job: downloading ? downloadJob(percent ?? 0) : conversion,
     errors: [?c.packageDeployError(key) ?? error],
     menu: [
       if (installed)

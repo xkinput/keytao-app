@@ -151,20 +151,23 @@ class _Skin {
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
     app.candidatePageSize = 5;
     app.mobileKeySounds = _sounds(false);
-    final thirty = app.keyboards.firstWhere(
-      (board) => board.id == 'keytao.keytao30',
+    final keytao = app.keyboards.firstWhere(
+      (board) => board.id == 'keytao.keytao26',
+    );
+    final semi = keytao.variants.firstWhere(
+      (variant) => variant.id == 'keytao.keytao26#semicolon',
     );
     app.keyboards = [
       ...app.keyboards,
       KeyboardSummaryDto(
         id: 'custom.1',
-        name: '键道6 分号键盘（自定义）',
-        description: thirty.description,
+        name: '键道6（自定义）',
+        description: keytao.description,
         builtIn: false,
         current: false,
-        hasMnemonics: thirty.hasMnemonics,
+        hasMnemonics: semi.hasMnemonics,
         recommendedSchemas: const [],
-        previewLayoutJson: thirty.previewLayoutJson,
+        previewLayoutJson: semi.previewLayoutJson,
       ),
     ];
     setUp?.call(app);

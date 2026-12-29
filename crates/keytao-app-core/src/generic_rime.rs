@@ -1,6 +1,7 @@
 //! Generic Squirrel/Weasel-compatible Rime archive extraction for isolated scheme directories.
 
 use crate::wanxiang::{self, InstalledFile};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -66,6 +67,21 @@ pub(crate) fn is_excluded_path(relative: &str) -> bool {
                 | "auth-tokens.json"
         )
     })
+}
+
+pub(crate) fn is_prebuilt_table_bin(
+    relative: &str,
+    has_source: impl Fn(&str) -> bool,
+) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix("build/") else {
+        return false;
+    };
+    if name.contains('/') || !name.ends_with(".bin") {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    !stem.is_empty() && !has_source(&format!("{stem}.dict.yaml"))
 }
 
 pub(crate) fn is_orphan_prebuilt_bin<S: AsRef<str>>(
@@ -149,7 +165,32 @@ pub(crate) fn extract_archive(
     primary_schema: Option<&str>,
     max_expanded_bytes: u64,
 ) -> Result<Vec<InstalledFile>, String> {
-    let result = extract_archive_inner(archive_path, stage, primary_schema, max_expanded_bytes);
+    extract_archive_with_options(archive_path, stage, primary_schema, max_expanded_bytes, false)
+}
+
+pub(crate) fn extract_archive_prebuilt(
+    archive_path: &Path,
+    stage: &Path,
+    primary_schema: Option<&str>,
+    max_expanded_bytes: u64,
+) -> Result<Vec<InstalledFile>, String> {
+    extract_archive_with_options(archive_path, stage, primary_schema, max_expanded_bytes, true)
+}
+
+fn extract_archive_with_options(
+    archive_path: &Path,
+    stage: &Path,
+    primary_schema: Option<&str>,
+    max_expanded_bytes: u64,
+    allow_prebuilt_tables: bool,
+) -> Result<Vec<InstalledFile>, String> {
+    let result = extract_archive_inner(
+        archive_path,
+        stage,
+        primary_schema,
+        max_expanded_bytes,
+        allow_prebuilt_tables,
+    );
     if result.is_err() {
         let _ = fs::remove_dir_all(stage);
     }
@@ -161,6 +202,7 @@ fn extract_archive_inner(
     stage: &Path,
     primary_schema: Option<&str>,
     max_expanded_bytes: u64,
+    allow_prebuilt_tables: bool,
 ) -> Result<Vec<InstalledFile>, String> {
     let file = File::open(archive_path).map_err(|e| format!("无法打开压缩包：{e}"))?;
     let mut archive =
@@ -231,19 +273,26 @@ fn extract_archive_inner(
     let mut selected = Vec::new();
     for (index, relative) in mapped {
         let lower = relative.to_ascii_lowercase();
-        if lower.starts_with("build/")
-            && !is_orphan_prebuilt_bin(
-                &relative,
-                |candidate| all_non_build.contains(&candidate.to_ascii_lowercase()),
-                None::<&str>,
-            )
-        {
-            log_skipped_file(
-                primary_schema.unwrap_or("generic_rime"),
-                &relative,
-                "build_artifact",
-            );
-            continue;
+        if lower.starts_with("build/") {
+            let keep_prebuilt = if allow_prebuilt_tables {
+                is_prebuilt_table_bin(&relative, |candidate| {
+                    all_non_build.contains(&candidate.to_ascii_lowercase())
+                })
+            } else {
+                is_orphan_prebuilt_bin(
+                    &relative,
+                    |candidate| all_non_build.contains(&candidate.to_ascii_lowercase()),
+                    None::<&str>,
+                )
+            };
+            if !keep_prebuilt {
+                log_skipped_file(
+                    primary_schema.unwrap_or("generic_rime"),
+                    &relative,
+                    "build_artifact",
+                );
+                continue;
+            }
         }
         if selected.len() >= MAX_FILES {
             return Err("方案压缩包文件过多".into());
@@ -258,51 +307,69 @@ fn extract_archive_inner(
     fs::create_dir_all(stage).map_err(|e| e.to_string())?;
     let mut installed = BTreeMap::<String, InstalledFile>::new();
     let mut total_bytes = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
 
     for (index, relative, target) in selected {
-        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
         if entry.size() > MAX_FILE_BYTES {
             return Err(format!("方案文件过大：{relative}"));
+        }
+        if total_bytes.saturating_add(entry.size()) > max_expanded_bytes {
+            return Err("方案压缩包解压后超出大小限制".into());
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
 
-        let mut bytes = Vec::new();
-        entry
-            .take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(format!("方案文件过大：{relative}"));
+        let mut out = File::create(&target).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut entry_bytes = 0u64;
+        loop {
+            let n = entry.read(&mut buffer).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(n as u64);
+            if entry_bytes > MAX_FILE_BYTES {
+                drop(out);
+                let _ = fs::remove_file(&target);
+                return Err(format!("方案文件过大：{relative}"));
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > max_expanded_bytes {
+                drop(out);
+                let _ = fs::remove_file(&target);
+                return Err("方案压缩包解压后超出大小限制".into());
+            }
+            out.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buffer[..n]);
         }
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        if total_bytes > max_expanded_bytes {
-            return Err("方案压缩包解压后超出大小限制".into());
-        }
+        drop(out);
 
         if matches!(
             relative.to_ascii_lowercase().as_str(),
             "default.custom.yaml" | "default-custom.yaml"
-        ) && !valid_yaml_mapping(&bytes)
-        {
-            log_skipped_file(
-                primary_schema.unwrap_or("generic_rime"),
-                &relative,
-                "invalid_default_custom",
-            );
-            continue;
+        ) {
+            let yaml_bytes = fs::read(&target).map_err(|e| e.to_string())?;
+            if !valid_yaml_mapping(&yaml_bytes) {
+                let _ = fs::remove_file(&target);
+                total_bytes = total_bytes.saturating_sub(entry_bytes);
+                log_skipped_file(
+                    primary_schema.unwrap_or("generic_rime"),
+                    &relative,
+                    "invalid_default_custom",
+                );
+                continue;
+            }
         }
 
-        let mut out = File::create(&target).map_err(|e| e.to_string())?;
-        out.write_all(&bytes).map_err(|e| e.to_string())?;
-        let (sha256, size) = wanxiang::fingerprint(&target)?;
+        let sha256 = format!("{:x}", hasher.finalize());
         installed.insert(
             relative.clone(),
             InstalledFile {
                 path: relative,
                 sha256,
-                size,
+                size: entry_bytes,
             },
         );
     }
