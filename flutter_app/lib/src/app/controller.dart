@@ -18,6 +18,8 @@ import '../rust/api/timing.dart' show AppOperationName;
 import '../rust/api/types.dart';
 import '../settings/android_settings.dart';
 import 'builtin_schemes.dart' show bundledSchemeName, isBundledSchemePackage;
+import 'keyboard_variants.dart'
+    show activeVariantOf, resolveRecommendedKeyboards;
 import 'operation_timing.dart';
 import 'options.dart'
     show
@@ -8544,7 +8546,9 @@ class AppController extends ChangeNotifier {
 
   bool get currentKeyboardHasMnemonics {
     final active = keyboards.where((k) => k.current).firstOrNull;
-    if (active != null) return active.hasMnemonics;
+    if (active != null) {
+      return activeVariantOf(active)?.hasMnemonics ?? active.hasMnemonics;
+    }
     final raw = androidSettings?.keyboardLayoutJson;
     if (raw == null || raw.isEmpty) return false;
     try {
@@ -8560,17 +8564,12 @@ class AppController extends ChangeNotifier {
     final preferred = await core.getRecommendedKeyboardForSchema(
       schemaId: schemaId,
     );
-    final normalized = schemaId.trim().toLowerCase();
     keyboards = library;
-    recommendedKeyboards = [
-      ?preferred,
-      for (final keyboard in library)
-        if (keyboard.id != preferred?.id &&
-            keyboard.recommendedSchemas.any(
-              (schema) => schema.toLowerCase() == normalized,
-            ))
-          keyboard,
-    ];
+    recommendedKeyboards = resolveRecommendedKeyboards(
+      library,
+      schemaId,
+      preferred: preferred,
+    );
   }
 
   int _keyboardLibraryRevision = 0;

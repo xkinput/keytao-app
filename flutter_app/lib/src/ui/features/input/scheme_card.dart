@@ -552,6 +552,7 @@ const _schemeMarks = {
   'xmjd': '星猫',
   'xmjd-feiding': '星猫',
   'txjx': '天行',
+  'jaroomaji': 'ロ',
 };
 
 class _Tile extends StatelessWidget {

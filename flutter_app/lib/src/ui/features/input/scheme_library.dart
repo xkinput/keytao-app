@@ -488,6 +488,8 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
 
 SchemeLibraryTag _tagOf(AppController c, String key) {
   if (isBundledSchemePackage(key)) return SchemeLibraryTag.builtin;
+  if (key == 'kagiroi' || key == 'jaroomaji') return SchemeLibraryTag.japanese;
+  if (key == 'bopomofo') return SchemeLibraryTag.pinyin;
   if (schemes.containsKey(key) || xmjdVariantSchemes.containsKey(key)) {
     return SchemeLibraryTag.jiandao;
   }

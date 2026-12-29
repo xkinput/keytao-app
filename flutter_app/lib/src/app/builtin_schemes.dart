@@ -32,6 +32,10 @@ String? bundledSchemeName(String key) => _bundledSchemes
     .firstOrNull
     ?.name;
 
+BundledSchemeChoice? bundledSchemeChoiceFor(String key) => _bundledSchemes
+    .where((choice) => choice.packageKey == key)
+    .firstOrNull;
+
 extension BuiltinSchemeLibrary on AppController {
   Future<List<BundledSchemeChoice>> listBundledSchemes() async {
     final directory = info.bundledSchemeDirectory;

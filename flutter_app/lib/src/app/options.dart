@@ -43,6 +43,24 @@ const recommendedSchemes = {
     name: '小鹤双拼',
     url: 'https://github.com/rime/rime-double-pinyin',
   ),
+  'bopomofo': (
+    name: '注音',
+    url: 'https://github.com/rime/rime-bopomofo',
+  ),
+  'kagiroi': (
+    name: 'カギロイ',
+    url: 'https://github.com/rimeinn/rime-kagiroi',
+  ),
+  'jaroomaji': (
+    name: '日本語ローマ字',
+    url: 'https://github.com/rime/rime-jaroomaji',
+  ),
+};
+
+const schemeCatalogSubtitles = {
+  'bopomofo': '地球拼音词库 · 0.6 MB',
+  'kagiroi': '整句转换 · 67 MB',
+  'jaroomaji': '按词转换 · 21 MB',
 };
 
 enum SchemeLibraryTag {
@@ -51,13 +69,14 @@ enum SchemeLibraryTag {
   pinyin('拼音'),
   wubi('五笔'),
   flypy('小鹤'),
-  builtin('内置');
+  builtin('内置'),
+  japanese('日语');
 
   const SchemeLibraryTag(this.label);
 
   final String label;
 
-  static const recommended = {mine, jiandao, pinyin};
+  static const recommended = {mine, jiandao, pinyin, japanese};
 }
 
 // 星猫键道在同一个 release 里发两个包：顶功版 xmjd6.zip、非顶版 feiding-xmjd6.zip。

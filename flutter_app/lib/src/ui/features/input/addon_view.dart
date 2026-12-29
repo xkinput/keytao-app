@@ -141,6 +141,7 @@ SchemeView _view(
             onSelect: c.busyOutsideDeployment ? null : c.selectWanxiangVariant,
           )
         : null,
+    subtitle: schemeCatalogSubtitles[key],
     version: version,
     nextVersion: hasUpdate ? latestVersion : null,
     inUse: inUse,
