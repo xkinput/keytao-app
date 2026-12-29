@@ -422,7 +422,9 @@ pub fn resolve_mobile_layout_from_paths(
                 Cow::Borrowed(crate::keyboard_store::default_builtin_yaml()),
                 true,
             )
-        } else if let Some(refreshed) = crate::keyboard_store::current_compiled_builtin(&content) {
+        } else if let Some(refreshed) =
+            crate::keyboard_store::current_compiled_builtin_for_path(path, &content)
+        {
             (Cow::Owned(refreshed), true)
         } else {
             (Cow::Borrowed(content.as_str()), false)
@@ -555,7 +557,7 @@ fn parse_mobile_layout_yaml(content: &str) -> Option<PartialMobileLayout> {
         .and_then(|theme| theme.keyboard)
 }
 
-fn sanitize(mut layout: MobileLayout) -> MobileLayout {
+pub(crate) fn sanitize(mut layout: MobileLayout) -> MobileLayout {
     if layout.id.trim().is_empty() {
         layout.id = DEFAULT_KEYBOARD_ID.into();
     }
@@ -586,6 +588,14 @@ fn sanitize(mut layout: MobileLayout) -> MobileLayout {
             .take()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        key.weight = key.weight.map(|w| {
+            if w.is_finite() {
+                w.clamp(0.25, 8.0)
+            } else {
+                1.0
+            }
+        });
+        key.row_span = key.row_span.map(|span| span.clamp(1, 8));
         key.stack_item_height = key.stack_item_height
             .filter(|height| height.is_finite())
             .map(|height| height.clamp(24.0, 96.0));
@@ -716,21 +726,6 @@ where
     deserializer.deserialize_any(LossyGapVisitor)
 }
 
-pub(crate) fn sanitize_layout_key_gaps(layout: &mut MobileLayout) {
-    for key in layout
-        .rows
-        .iter_mut()
-        .chain(&mut layout.ascii_rows)
-        .chain(&mut layout.number_rows)
-        .chain(&mut layout.symbol_rows)
-        .chain(layout.layers.values_mut().flatten())
-        .flatten()
-    {
-        key.gap_left = sanitize_key_gap(key.gap_left);
-        key.gap_right = sanitize_key_gap(key.gap_right);
-    }
-}
-
 pub fn sanitize_toolbar_buttons(buttons: &mut Vec<MobileToolbarButton>) {
     let mut seen_toolbar_ids = std::collections::HashSet::new();
     buttons.retain_mut(|button| {
@@ -805,7 +800,7 @@ pub(crate) struct PartialMobileLayout {
         alias = "keyboards",
         deserialize_with = "optional_layers"
     )]
-    layers: Option<BTreeMap<String, Vec<Vec<MobileKey>>>>,
+    layers: Option<BTreeMap<String, Option<Vec<Vec<MobileKey>>>>>,
 }
 
 #[derive(Default, Clone, Deserialize)]
@@ -841,17 +836,20 @@ impl PartialLayerRows {
 
 fn optional_layers<'de, D>(
     deserializer: D,
-) -> Result<Option<BTreeMap<String, Vec<Vec<MobileKey>>>>, D::Error>
+) -> Result<Option<BTreeMap<String, Option<Vec<Vec<MobileKey>>>>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<BTreeMap<String, PartialLayerRows>>::deserialize(deserializer)?;
+    let raw = Option::<BTreeMap<String, Option<PartialLayerRows>>>::deserialize(deserializer)?;
     Ok(raw.map(|layers| {
         layers
             .into_iter()
-            .filter_map(|(name, rows)| {
-                let rows = rows.into_rows();
-                (!rows.is_empty()).then_some((name, rows))
+            .filter_map(|(name, rows)| match rows {
+                Some(rows) => {
+                    let rows = rows.into_rows();
+                    (!rows.is_empty()).then_some((name, Some(rows)))
+                }
+                None => Some((name, None)),
             })
             .collect()
     }))
@@ -949,19 +947,24 @@ impl MobileLayout {
         if let Some(floating) = partial.floating {
             self.floating.apply(floating);
         }
-        assign(&mut self.rows, partial.rows);
-        // An empty or all-empty-rows asciiRows keeps the inherited English rows.
-        assign(
-            &mut self.ascii_rows,
-            partial
-                .ascii_rows
-                .filter(|rows| rows.iter().any(|row| !row.is_empty())),
-        );
-        assign(&mut self.number_rows, partial.number_rows);
-        assign(&mut self.symbol_rows, partial.symbol_rows);
+        let non_empty_rows = |rows: Option<Vec<Vec<MobileKey>>>| {
+            rows.filter(|rows| rows.iter().any(|row| !row.is_empty()))
+        };
+        // Empty or all-empty-rows matrices never replace inherited layers.
+        assign(&mut self.rows, non_empty_rows(partial.rows));
+        assign(&mut self.ascii_rows, non_empty_rows(partial.ascii_rows));
+        assign(&mut self.number_rows, non_empty_rows(partial.number_rows));
+        assign(&mut self.symbol_rows, non_empty_rows(partial.symbol_rows));
         if let Some(layers) = partial.layers {
-            if !layers.is_empty() {
-                self.layers.extend(layers);
+            for (name, rows) in layers {
+                match rows {
+                    Some(rows) => {
+                        self.layers.insert(name, rows);
+                    }
+                    None => {
+                        self.layers.remove(&name);
+                    }
+                }
             }
         }
     }
@@ -1341,6 +1344,7 @@ rows:
             "shipped default must define custom layers"
         );
         for (name, rows) in layers {
+            let rows = rows.as_ref().expect("default custom layer must not be null");
             assert!(
                 !reserved.contains(&name.as_str()),
                 "custom layer {name} uses a reserved name"
@@ -1358,7 +1362,7 @@ rows:
                 collect_command_references(key, &mut references);
             }
         }
-        for rows in layers.values() {
+        for rows in layers.values().flatten() {
             for key in rows.iter().flatten() {
                 collect_command_references(key, &mut references);
             }
@@ -1576,5 +1580,63 @@ toolbarButtons:
                 .map(|c| (c.command_type.as_str(), c.value.as_deref())),
             Some(("panel", Some("clipboard")))
         );
+    }
+
+    #[test]
+    fn empty_rows_number_rows_and_symbol_rows_keep_inherited_rows() {
+        let defaults: serde_json::Value = serde_json::from_str(
+            &mobile_layout_json(&resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML))
+                .unwrap(),
+        )
+        .unwrap();
+        let default_rows = &defaults["rows"];
+        let default_numbers = &defaults["numberRows"];
+        let default_symbols = &defaults["symbolRows"];
+
+        for source in [
+            "rows: []\n",
+            "rows:\n  - []\n  - []\n",
+            "numberRows: []\nsymbolRows: []\n",
+            "numberRows:\n  - []\nsymbolRows:\n  - []\n",
+        ] {
+            for json in resolve_both_paths(source) {
+                assert_eq!(&json["rows"], default_rows, "rows replaced by {source:?}");
+                assert_eq!(
+                    &json["numberRows"], default_numbers,
+                    "numberRows replaced by {source:?}"
+                );
+                assert_eq!(
+                    &json["symbolRows"], default_symbols,
+                    "symbolRows replaced by {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_clamps_key_weight_and_row_span() {
+        let source = r#"
+rows:
+  - - { label: zero_w, weight: 0.0, rowSpan: 0 }
+    - { label: neg_w, weight: -5.0, rowSpan: 20 }
+    - { label: big_w, weight: 12.0, rowSpan: 3 }
+    - { label: nan_w, weight: .nan }
+    - { label: ok_w, weight: 1.5 }
+layers:
+  extra:
+    - - { label: layer_k, weight: -1.0, rowSpan: 0 }
+"#;
+        for json in resolve_both_paths(source) {
+            assert_eq!(json["rows"][0][0]["weight"], 0.25);
+            assert_eq!(json["rows"][0][0]["rowSpan"], 1);
+            assert_eq!(json["rows"][0][1]["weight"], 0.25);
+            assert_eq!(json["rows"][0][1]["rowSpan"], 8);
+            assert_eq!(json["rows"][0][2]["weight"], 8.0);
+            assert_eq!(json["rows"][0][2]["rowSpan"], 3);
+            assert_eq!(json["rows"][0][3]["weight"], 1.0);
+            assert_eq!(json["rows"][0][4]["weight"], 1.5);
+            assert_eq!(json["layers"]["extra"][0][0]["weight"], 0.25);
+            assert_eq!(json["layers"]["extra"][0][0]["rowSpan"], 1);
+        }
     }
 }

@@ -17,7 +17,7 @@
 
 - **共享解析**：Android（JNI `resolveKeyboardJson`）、iOS（C FFI `keytao_resolve_keyboard_json`）与 Flutter 预览（`ime_settings`）全部消费 `keytao-theme::mobile_layout` 的统一解析 JSON。
 - **继承默认附属层**：当 `inheritsDefaultLayers` 为 `true`（默认）时，未显式覆盖的 `numberRows`、`symbolRows`、`layers` 与几何参数自动继承 `default-keyboard.yaml`，使自定义键盘源与分享串保持精简（通常 2–8 KB）。
-- **无损迁移**：若升级前用户手改过 `keyboard.yaml`（无 `keyboardId`/`keyboardHash` 且与历史默认哈希不同），首次读取库时自动迁移为 `keyboards/my.custom.yaml`，不丢失用户布局。
+- **手改保护**：若用户直接手改过 `<userRoot>/keyboard.yaml`（无匹配的内置 `keyboardId`/`keyboardHash`），输入法按文件原样渲染（`builtIn: false`、`adaptiveHeight: false`）且升级 App 时不会覆盖；在 App 内切换到其他键盘时会重新生成 `keyboard.yaml`。
 - **残留清理保护**：`package_orphans.rs` 与 `package_migration.rs` 将 `themes/`、`keyboards/`、`theme.yaml`、`keyboard.yaml` 及系统元文件（`.DS_Store`、`Thumbs.db`、`desktop.ini`）排除在残留文件之外。
 
 ---
@@ -31,7 +31,7 @@ version: 2
 
 meta:
   id: "keytao.keydo30"            # 唯一 ID；内置使用 keytao.*，用户/导入建议使用 <namespace>.<name> 或 my.*
-  name: "Colemak DH"              # 界面展示名称（必填，1–40 字符）
+  name: "Colemak DH"              # 界面展示名称（必填，非空；市场上传限制 1–64 字符）
   variantName: "26 键"            # 可选：主变体名称（仅含 `variants` 时需要，1–20 字符，缺省为「默认」）
   author: "KeyTao"                # 可选作者
   description: "Colemak-DH 30键，含我流音形助记"  # 可选说明
@@ -185,7 +185,7 @@ variants:
     rows: ...                   # 仅写与主键盘不同的字段
 ```
 
-- **继承与合并**：变体中的顶层字段替换主键盘同名字段；`keyGroups` 与 `layers` 按键名合并；未声明的字段（如 `asciiRows`、`height`、`recommendedSchemas`）继承主键盘。无效或损坏的变体会被跳过并产生警告，主键盘始终可用。
+- **继承与合并**：变体中的顶层字段替换主键盘同名字段；`keyGroups` 与 `layers` 按键名合并（变体中将对应键设为 `null` 可移除从主键盘继承的分组或层）；未声明的字段（如 `asciiRows`、`height`、`recommendedSchemas`）继承主键盘。无效或损坏的变体会被跳过并产生警告，主键盘始终可用。
 - **寻址与记忆**：所有既有接口以 `<keyboard id>#<variant id>` 寻址变体（`#` 不允许出现在键盘 ID 或变体 ID 中，不改动任何 C / JNI / Dart 桥接签名）。`<id>#main` 指向主变体；不带 `#` 的纯 `<id>` 自动使用本机上次选用的变体，否则使用主变体。
 - **编译产物（`keyboard.yaml`）**：写入所选变体合并后的完整文档（不含 `variants`），并附带 `keyboardVariant` 与 `keyboardLastVariants`（记住每个键盘最近使用的变体）。两者与 `keyboardId` 同样不参与 `keyboardHash` 计算，移动端键盘实现无需理解变体继承。升级 App 后未手改的内置键盘编译文件会自动刷新到新版对应变体，手改过的 `keyboard.yaml` 保持原样。
 - **解析 JSON 元数据字段**：`mobile_layout_json` 与 `mobile_layout_preview_json` 输出以下字段，供 Android、iOS 与 Flutter 直接消费，不再手工维护内置 ID 列表：
@@ -206,7 +206,7 @@ variants:
 
 | 编号 | ID | 名称 | 变体 | 含助记 | 推荐绑定方案（精确 schema ID） |
 |---|---|---|---|---|---|
-| 1 | `keytao.qwerty26` | 标准 26 键（默认） | — | 否 | `rime_ice`、`rime_frost`、`rime_mint`、`rime_mint_flypy`、`wanxiang`、`wanxiang_lite`、`wanxiang_pro`、`wanxiang_pure`、全部 `double_pinyin*` 与 `rime_frost_double_pinyin*`、全部 `luna_*`、`pinyin_simp`、`terra_pinyin`、`wubi86`、`wubi98`、`wubi_pinyin`、`wubi_trad`、`wubi86_jidian`、`wubi98_mint`、`rime_frost_wubi86`、全部 `wubi06_*` |
+| 1 | `keytao.qwerty26` | 标准 26 键（默认） | — | 否 | `rime_ice`、`rime_frost`、`rime_frost_moqi_single_xh`、`rime_mint`、`rime_mint_flypy`、`wanxiang`、`wanxiang_lite`、`wanxiang_pro`、`wanxiang_pure`、全部 `double_pinyin*` 与 `rime_frost_double_pinyin*`、全部 `luna_*`、`pinyin_simp`、`snow_pinyin`、`terra_pinyin`、`terra_pinyin_12345`、`wubi86`、`wubi98`、`wubi_pinyin`、`wubi_trad`、`wubi86_jidian`、`wubi98_mint`、`rime_frost_wubi86`、全部 `wubi06_*` |
 | 2 | `keytao.keytao26` | 键道6 | `main`（26 键）、`semicolon`（分号键盘） | 是 | `keytao`、`keytao-dz`、`keytao-bj`、`keytao-yjl`、`xmjd6`、`txjx`、`snow_jiandao` |
 | 3 | `keytao.keydo30` | Colemak DH | — | 是 | `keydo` |
 | 4 | `keytao.pinyin9` | 九键拼音 | — | 否 | `keytao_pinyin_t9`、`t9`、`rime_frost_t9`、`wanxiang_t9` |

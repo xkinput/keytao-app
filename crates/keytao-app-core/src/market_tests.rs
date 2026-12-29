@@ -1625,3 +1625,163 @@ async fn concurrent_install_of_same_keyboard_creates_only_one_local_copy() {
     assert_eq!(custom_kbs.len(), 1, "must leave only one installed copy: {custom_kbs:?}");
     server.abort();
 }
+
+#[tokio::test]
+async fn market_door_refuses_wrong_field_types_and_explains_deep_nesting_needs_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    let base = || {
+        json!({
+            "version": 2,
+            "meta": { "id": "my.badtype", "name": "Bad Type" },
+            "rows": [[{"label": "CUSTOM", "value": "z"}]]
+        })
+    };
+
+    let bad_cases: Vec<(&str, Value)> = vec![
+        ("height", {
+            let mut v = base();
+            v["height"] = json!("tall");
+            v
+        }),
+        ("meta.name", {
+            let mut v = base();
+            v["meta"]["name"] = json!(12345);
+            v
+        }),
+        ("weight", {
+            let mut v = base();
+            v["rows"][0][0]["weight"] = json!("wide");
+            v
+        }),
+        ("action", {
+            let mut v = base();
+            v["rows"][0][0]["action"] = json!("click");
+            v
+        }),
+        ("numberRow", {
+            let mut v = base();
+            v["numberRow"] = json!("bogus");
+            v
+        }),
+        ("keyGroups", {
+            let mut v = base();
+            v["keyGroups"] = json!("oops");
+            v
+        }),
+    ];
+
+    let mut nested = json!("leaf");
+    for _ in 0..13 {
+        nested = json!({ "a": nested });
+    }
+    let deep_kb = json!({
+        "version": 2,
+        "meta": { "id": "my.deepkb", "name": "Deep" },
+        "rows": [[{"label": "q"}]],
+        "extra": nested
+    })
+    .to_string();
+
+    let mut bodies_map = HashMap::new();
+    for (field, val) in &bad_cases {
+        bodies_map.insert(format!("/api/market/items/{field}/content"), val.to_string());
+    }
+    bodies_map.insert("/api/market/items/deep/content".to_string(), deep_kb.clone());
+    let bodies = Arc::new(bodies_map);
+    let bodies_ref = bodies.clone();
+    let (url, server) = start_fake_server(move |req| {
+        if let Some(body) = bodies_ref.get(&req.path) {
+            FakeAction::text("200 OK", body.clone())
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "missing", "code": "not_found" }))
+        }
+    })
+    .await;
+
+    for (field, val) in &bad_cases {
+        let body = val.to_string();
+        // Direct market validator (used by share / share_preview / load / install).
+        let direct_err = validate_market_document(MarketKind::Keyboard, val)
+            .expect_err(&format!("validate_market_document must refuse {field}"));
+        assert!(
+            direct_err.message.contains(field),
+            "validate_market_document error for {field} must name field, got: {}",
+            direct_err.message
+        );
+        let item = sample_item(field, MarketKind::Keyboard, &body);
+        let load_err = load_at(&core, &url, &paths, &item)
+            .await
+            .expect_err(&format!("market load must refuse {field}"));
+        assert!(
+            load_err.message.contains(field),
+            "market load error for {field} must name field, got: {}",
+            load_err.message
+        );
+        let install_err = install_at(&core, &url, &paths, &item)
+            .await
+            .expect_err(&format!("market install must refuse {field}"));
+        assert!(
+            install_err.message.contains(field),
+            "market install error for {field} must name field, got: {}",
+            install_err.message
+        );
+    }
+
+    let deep_item = sample_item("deep", MarketKind::Keyboard, &deep_kb);
+    let deep_err = load_at(&core, &url, &paths, &deep_item).await.unwrap_err();
+    assert!(
+        deep_err.message.contains("更新版"),
+        "deep keyboard error must say newer version is needed, got: {}",
+        deep_err.message
+    );
+
+    server.abort();
+}
+
+#[test]
+fn edited_built_in_keyboards_and_variant_null_deletions_pass_market_share_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+
+    for ref_id in [
+        "keytao.qwerty26",
+        "keytao.keytao26#main",
+        "keytao.keytao26#semicolon",
+        "keytao.japanese#main",
+        "keytao.japanese#romaji",
+    ] {
+        let doc = keyboard_store::get_keyboard_document(&paths.keyboard_path, ref_id).unwrap();
+        let mut edited: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        edited["rows"][0][0]["label"] = json!("改");
+        let saved = keyboard_store::save_keyboard_document(
+            &paths.keyboard_path,
+            ref_id,
+            &edited.to_string(),
+            false,
+        )
+        .unwrap();
+        share_preview_in(&paths, MarketKind::Keyboard, &saved.id)
+            .unwrap_or_else(|e| panic!("edited {ref_id} ({}) failed market share_preview: {e}", saved.id));
+        keyboard_store::delete_keyboard(&paths.keyboard_path, &saved.id).unwrap();
+    }
+
+    // Variant with null deletions in keyGroups and layers must pass market validation.
+    let null_del_kb = json!({
+        "version": 2,
+        "meta": { "id": "my.var_null", "name": "Var Null", "variantName": "主" },
+        "keyGroups": { "g1": { "light": { "background": "#112233" } } },
+        "layers": { "custom_l": [[{"label": "c"}]] },
+        "rows": [[{"label": "m"}]],
+        "variants": [{
+            "id": "alt",
+            "name": "副",
+            "keyGroups": { "g1": null },
+            "layers": { "custom_l": null },
+            "rows": [[{"label": "a"}]]
+        }]
+    });
+    validate_market_document(MarketKind::Keyboard, &null_del_kb).unwrap();
+}
