@@ -554,4 +554,41 @@ class KeytaoImeInteractionPolicyTest {
         assertEquals(listOf("→"), KeytaoUnifiedSearch.rank(entries, "中文 arrow", emptyList(), limit = 10))
         assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "完全不匹配", emptyList(), limit = 10))
     }
+
+    @Test
+    fun `second finger on open alternate panel picks item across key rows and candidate bar area`() {
+        // Panel over candidate bar (row 0 key あ: y=4..48, candidate bar height=50)
+        assertEquals(0, alternatePanelItemIndex(20f, 20f, 10f, 4f, 260f, 48f, 5))
+        assertEquals(2, alternatePanelItemIndex(135f, 25f, 10f, 4f, 260f, 48f, 5))
+        assertEquals(4, alternatePanelItemIndex(255f, 47f, 10f, 4f, 260f, 48f, 5))
+        assertNull(alternatePanelItemIndex(9f, 20f, 10f, 4f, 260f, 48f, 5))
+        assertNull(alternatePanelItemIndex(260f, 20f, 10f, 4f, 260f, 48f, 5))
+        assertNull(alternatePanelItemIndex(100f, 48f, 10f, 4f, 260f, 48f, 5))
+
+        // Panel over row 0 (row 1 key た: y=60..108) with two-finger tracking
+        val tracker = AlternatePanelTapTracker()
+        val dispatcher = PerPointerLongPressDispatcher<Boolean>(
+            postDelayed = { _, _ -> },
+            removeCallbacks = {},
+        )
+        dispatcher.begin(pointerId = 1, state = true)
+        assertEquals(1, dispatcher.firstKeyOrNull { it })
+
+        tracker.begin(tapPointerId = 2, ownerPointerId = 1)
+        assertEquals(1, tracker.ownerForTap(2))
+        assertNull(tracker.ownerForTap(1))
+        assertTrue(tracker.isOwnerControlled(1))
+        assertFalse(tracker.isOwnerControlled(2))
+
+        // Second finger finishes tap -> returns owner pointer and releases control.
+        assertEquals(1, tracker.finishTap(2))
+        assertNull(tracker.ownerForTap(2))
+        assertFalse(tracker.isOwnerControlled(1))
+
+        // Owner lifting while second finger still down clears tracker safely.
+        tracker.begin(tapPointerId = 3, ownerPointerId = 1)
+        tracker.clearForPointer(1)
+        assertNull(tracker.ownerForTap(3))
+        assertFalse(tracker.isOwnerControlled(1))
+    }
 }

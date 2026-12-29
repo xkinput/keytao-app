@@ -14,6 +14,9 @@ internal class PerPointerLongPressDispatcher<State>(
 
     operator fun get(pointerId: Int): State? = active[pointerId]
 
+    fun firstKeyOrNull(predicate: (State) -> Boolean): Int? =
+        active.entries.firstOrNull { predicate(it.value) }?.key
+
     fun begin(
         pointerId: Int,
         state: State,

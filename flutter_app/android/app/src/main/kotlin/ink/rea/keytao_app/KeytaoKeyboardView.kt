@@ -556,6 +556,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         postDelayed = { runnable, delayMs -> longPressHandler.postDelayed(runnable, delayMs) },
         removeCallbacks = { runnable -> longPressHandler.removeCallbacks(runnable) },
     )
+    private val alternatePanelTapTracker = AlternatePanelTapTracker()
     private val touchBounceTracker = PerPointerBounceTracker<Int>()
     private val chordTouches = KeytaoChordTouches()
     private var panelGesturePointerId: Int? = null
@@ -2826,6 +2827,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (isBounceDown(pointerId, event.eventTime, x, y)) {
                     return true
                 }
+                openAlternatePanelOwner(x, y)?.let { ownerPointerId ->
+                    alternatePanelTapTracker.begin(pointerId, ownerPointerId)
+                    updateAlternatePanelTapSelection(ownerPointerId, x, y)
+                    invalidate()
+                    return true
+                }
                 if (
                     keyboardScrollTouchActive &&
                     keyboardDragging &&
@@ -2857,6 +2864,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 updatePanelGestureMove(event)
+                for (pointerIndex in 0 until event.pointerCount) {
+                    val pointerId = event.getPointerId(pointerIndex)
+                    val ownerPointerId = alternatePanelTapTracker.ownerForTap(pointerId) ?: continue
+                    updateAlternatePanelTapSelection(ownerPointerId, event.getX(pointerIndex), event.getY(pointerIndex))
+                    invalidate()
+                }
                 if (activeKeyTouches.isNotEmpty()) {
                     updateKeyTouchMove(event)
                 }
@@ -2868,7 +2881,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val x = event.getX(pointerIndex)
                 val y = event.getY(pointerIndex)
                 if (recordPointerUp(pointerId, event.eventTime, x, y)) {
+                    alternatePanelTapTracker.clearForPointer(pointerId)
                     if (pointerId == panelGesturePointerId) panelGesturePointerId = null
+                    invalidate()
+                    return true
+                }
+                alternatePanelTapTracker.finishTap(pointerId)?.let { ownerPointerId ->
+                    finishAlternatePanelTap(ownerPointerId, x, y)
                     invalidate()
                     return true
                 }
@@ -2886,6 +2905,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
                 if (recordPointerUp(pointerId, event.eventTime, event.x, event.y)) {
+                    alternatePanelTapTracker.clearForPointer(pointerId)
+                    panelGesturePointerId = null
+                    invalidate()
+                    return true
+                }
+                alternatePanelTapTracker.finishTap(pointerId)?.let { ownerPointerId ->
+                    finishAlternatePanelTap(ownerPointerId, event.x, event.y)
                     panelGesturePointerId = null
                     invalidate()
                     return true
@@ -7680,6 +7706,51 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    private fun openAlternatePanelOwner(x: Float, y: Float): Int? {
+        if (candidatePanelExpanded || functionPanelActive) return null
+        return activeKeyTouches.firstKeyOrNull { touch ->
+            touch.alternatePanel?.rect?.contains(x, y) == true
+        }
+    }
+
+    private fun updateAlternatePanelTapSelection(ownerPointerId: Int, x: Float, y: Float) {
+        val touch = activeKeyTouches[ownerPointerId] ?: return
+        val panel = touch.alternatePanel ?: return
+        val previous = panel.selectedIndex
+        val next = alternatePanelItemIndex(
+            x = x,
+            y = y,
+            panelLeft = panel.rect.left,
+            panelTop = panel.rect.top,
+            panelRight = panel.rect.right,
+            panelBottom = panel.rect.bottom,
+            itemCount = panel.options.size,
+        )
+        panel.selectedIndex = next
+        if (next != previous && next != null) {
+            performConfiguredVibration(strong = false, hapticConstant = HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun finishAlternatePanelTap(ownerPointerId: Int, x: Float, y: Float) {
+        val touch = activeKeyTouches[ownerPointerId] ?: return
+        val panel = touch.alternatePanel ?: return
+        val index = alternatePanelItemIndex(
+            x = x,
+            y = y,
+            panelLeft = panel.rect.left,
+            panelTop = panel.rect.top,
+            panelRight = panel.rect.right,
+            panelBottom = panel.rect.bottom,
+            itemCount = panel.options.size,
+        ) ?: return
+        val option = panel.options[index]
+        touch.alternatePanel = null
+        touch.longPressConsumed = true
+        performConfiguredSelectionFeedback(playSound = false)
+        dispatchKeyCommand(option.command)
+    }
+
     private fun applyShift(command: KeyCommand): KeyCommand {
         return command.applyingShift(isShiftActive(), state.chordComposer)
     }
@@ -10050,7 +10121,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 continue
             }
             if (touch.alternatePanel != null) {
-                updateAlternateSelection(touch, x, y)
+                if (!alternatePanelTapTracker.isOwnerControlled(pointerId)) {
+                    updateAlternateSelection(touch, x, y)
+                }
                 continue
             }
             if (handleBackspaceDrag(touch, pointerId, x, y)) {
@@ -10084,6 +10157,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun finishKeyTouch(pointerId: Int, x: Float, y: Float, releasedAt: Long): Boolean {
         // Do not reintroduce release-time duration filtering; bounce suppression happens only on DOWN.
         stopLongPressAndRepeat(pointerId)
+        alternatePanelTapTracker.clearForPointer(pointerId)
         val touch = activeKeyTouches.finish(pointerId) ?: return false
         val fxTouch = currentPressFxTouch(touch)
         releaseKeyFeedback(touch, releasedAt)
@@ -10291,6 +10365,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         activeKeyTouches.clear()
+        alternatePanelTapTracker.clear()
         chordTouches.releaseAll().forEach { event -> listener?.onChordKey(event.text, event.released) }
     }
 
@@ -10302,6 +10377,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun cancelKeyTouch(pointerId: Int?) {
         val resolvedPointerId = pointerId ?: return
         stopLongPressAndRepeat(resolvedPointerId)
+        alternatePanelTapTracker.clearForPointer(resolvedPointerId)
         val touch = activeKeyTouches.finish(resolvedPointerId) ?: return
         if (touch.backspaceGestureConsumed && usesSelectionBackspaceGesture()) {
             listener?.onKeyCommand(backspaceGestureCommand("cancelSelection"))
