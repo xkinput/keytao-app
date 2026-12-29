@@ -122,6 +122,7 @@ private final class FakeRecognizer: KeyTaoVoiceRecognizer {
     private var _loadedPath: String?
     private var _updateHandler: ((KeyTaoVoiceSpeechUpdate) -> Void)?
     private(set) var openCount = 0
+    private(set) var startCount = 0
     private(set) var closeCount = 0
     private(set) var maxConcurrentOpen = 0
     private var currentOpenCount = 0
@@ -173,6 +174,7 @@ private final class FakeRecognizer: KeyTaoVoiceRecognizer {
         guard _isOpen else {
             throw NSError(domain: "FakeRec", code: 1)
         }
+        startCount += 1
         pushedSamples.removeAll()
         _updateHandler = onUpdate
     }
@@ -2989,6 +2991,104 @@ private func testFaultF13DiagnosticsPrivacyAndLogToggle() {
     }
 }
 
+private func testTinyAsrLanguageChangeWarmStartAndEngineSwitch() {
+    let rig = RigBox.make("tinyasr-warm-language-change")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let tinyDir = rig.modelsRoot.appendingPathComponent("tinyasr", isDirectory: true)
+    let v1Dir = tinyDir.appendingPathComponent("aaaa1111bbbb2222", isDirectory: true)
+    let v2Dir = tinyDir.appendingPathComponent("cccc3333dddd4444", isDirectory: true)
+    try! FileManager.default.createDirectory(at: v1Dir, withIntermediateDirectories: true)
+    try! FileManager.default.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+    let v1File = v1Dir.appendingPathComponent("tinyasr.json")
+    let v2File = v2Dir.appendingPathComponent("tinyasr.json")
+    try! Data("{\"format\":\"tinyasr-config-1\",\"languages\":[],\"lid\":\"\",\"vad\":\"\"}".utf8).write(to: v1File)
+    try! Data("{\"format\":\"tinyasr-config-1\",\"languages\":[],\"lid\":\"l\",\"vad\":\"v\"}".utf8).write(to: v2File)
+    let manifestURL = tinyDir.appendingPathComponent("installed.json")
+    try! Data("{\"version\":\"aaaa1111bbbb2222\",\"dir\":\"aaaa1111bbbb2222\",\"fileName\":\"tinyasr.json\"}".utf8)
+        .write(to: manifestURL)
+
+    let tinyV1 = KeyTaoVoiceInstalledModel(path: v1File.path, version: "aaaa1111bbbb2222")
+    let tinyV2 = KeyTaoVoiceInstalledModel(path: v2File.path, version: "cccc3333dddd4444")
+
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-tiny", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+
+    // 1. Cold start on TinyASR v1 via App jump.
+    let s1 = kb.startDictation(model: tinyV1, currentDocument: fieldA.documentId, dictationId: "tiny-d1")
+    if case .openedApp(_, let url) = s1 {
+        rig.appForeground = true
+        rig.core.handleDictateURL(url)
+        rig.drain()
+        rig.appForeground = false
+        rig.core.handleDidEnterBackground()
+        rig.drain()
+    } else {
+        check(false, "TinyASR first dictation should open App")
+    }
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.nextFinishResult = "中文一"
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "中文一", open: "", level: 0.4, heard: true, silenceMs: 2000))
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "中文一" && rig.recognizer.openCount == 1 && rig.audio.isRunning,
+          "TinyASR d1 committed and kept warm (opens=\(rig.recognizer.openCount))")
+
+    // 2. Warm no-jump dictation on same TinyASR v1 -> 0 extra opens.
+    rig.clock.advance(by: 0.8); rig.appTick()
+    fieldA.committed = ""
+    let s2 = kb.startDictation(model: tinyV1, currentDocument: fieldA.documentId, dictationId: "tiny-d2")
+    check(s2 == .startedNoJump(dictationId: "tiny-d2"), "TinyASR d2 uses warm no-jump")
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.nextFinishResult = "中文二"
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "中文二", open: "", level: 0.4, heard: true, silenceMs: 2000))
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "中文二" && rig.recognizer.openCount == 1,
+          "TinyASR d2 reused warm handle without reopening (opens=\(rig.recognizer.openCount))")
+
+    // 3. User changes TinyASR languages: installed.json updates to v2 and v1 dir is pruned.
+    try! Data("{\"version\":\"cccc3333dddd4444\",\"dir\":\"cccc3333dddd4444\",\"fileName\":\"tinyasr.json\"}".utf8)
+        .write(to: manifestURL)
+    try! FileManager.default.removeItem(at: v1Dir)
+    rig.clock.advance(by: 0.8); rig.appTick()
+    check(rig.audio.isRunning && rig.store.readState()?.audioReady == true,
+          "warm audio survives TinyASR language change")
+
+    // 4. First dictation after language change starts warm no-jump and opens v2 ONCE (never twice).
+    fieldA.committed = ""
+    let s3 = kb.startDictation(model: tinyV2, currentDocument: fieldA.documentId, dictationId: "tiny-d3")
+    check(s3 == .startedNoJump(dictationId: "tiny-d3"),
+          "first dictation after language change still starts warm no-jump")
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.nextFinishResult = "English three"
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "English three", open: "", level: 0.4, heard: true, silenceMs: 2000))
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "English three" && rig.recognizer.openCount == 2 && rig.recognizer.startCount == 3,
+          "language change opened v2 once and started engine once (opens=\(rig.recognizer.openCount), starts=\(rig.recognizer.startCount))")
+
+    // 5. Switch engine on warm service from TinyASR v2 to SenseVoice -> warm no-jump, opens SenseVoice ONCE.
+    rig.clock.advance(by: 0.8); rig.appTick()
+    fieldA.committed = ""
+    let s4 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "sv-d4")
+    check(s4 == .startedNoJump(dictationId: "sv-d4"), "engine switch to SenseVoice stays warm no-jump")
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.nextFinishResult = "切回 SenseVoice"
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "切回 SenseVoice", open: "", level: 0.4, heard: true, silenceMs: 2000))
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "切回 SenseVoice" && rig.recognizer.openCount == 3 && rig.recognizer.startCount == 4,
+          "engine switch closed TinyASR and opened SenseVoice once (opens=\(rig.recognizer.openCount), starts=\(rig.recognizer.startCount))")
+    check(!FileManager.default.fileExists(atPath: tinyDir.appendingPathComponent("last-language").path),
+          "keyboard never wrote tinyasr/last-language")
+}
+
 @main
 struct VoiceCrossTestRunner {
     static func main() {
@@ -3018,6 +3118,7 @@ struct VoiceCrossTestRunner {
         testFaultF11BgTaskExpiryDuringLockFinalRecognition()
         testFaultF12LockDuringLoadingAndRecordingPreservesBufferedAudio()
         testFaultF13DiagnosticsPrivacyAndLogToggle()
+        testTinyAsrLanguageChangeWarmStartAndEngineSwitch()
 
         if failCount == 0 {
             print("ALL VOICE CROSS TESTS PASSED (\(passCount) assertions)")

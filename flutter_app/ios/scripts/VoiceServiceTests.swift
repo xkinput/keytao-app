@@ -268,7 +268,8 @@ private final class TestHarness {
         id: String,
         requestedAt: Double? = nil,
         noJump: Bool = false,
-        modelPath: String? = nil
+        modelPath: String? = nil,
+        modelVersion: String? = "v1"
     ) {
         let cmd = KeyTaoVoiceCommand(
             seq: seq,
@@ -278,7 +279,7 @@ private final class TestHarness {
             keyboardInstanceId: "kb-1",
             noJump: noJump,
             modelPath: modelPath ?? validModelURL.path,
-            modelVersion: "v1"
+            modelVersion: modelVersion
         )
         try! store.writeCommand(cmd)
     }
@@ -1497,6 +1498,116 @@ private func testDiagnosticsLogAndLevelStats() {
     check(sizeBefore == sizeAfter, "runtime-log.json enabled=false suppresses voice diagnostics writes")
 }
 
+private func testTinyAsrPathValidationVersionReloadAndWarmLanguageChange() {
+    let h = TestHarness("tinyasr-version-and-warm")
+    h.core.startup(expectingDictateURL: true)
+
+    let tinyDir = h.modelsRoot.appendingPathComponent("tinyasr", isDirectory: true)
+    let v1Dir = tinyDir.appendingPathComponent("1111222233334444", isDirectory: true)
+    let v2Dir = tinyDir.appendingPathComponent("5555666677778888", isDirectory: true)
+    try! FileManager.default.createDirectory(at: v1Dir, withIntermediateDirectories: true)
+    try! FileManager.default.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+    let v1Config = v1Dir.appendingPathComponent("tinyasr.json")
+    let v2Config = v2Dir.appendingPathComponent("tinyasr.json")
+    try! Data("{\"format\":\"tinyasr-config-1\",\"languages\":[],\"lid\":\"\",\"vad\":\"\"}".utf8).write(to: v1Config)
+    try! Data("{\"format\":\"tinyasr-config-1\",\"languages\":[],\"lid\":\"l\",\"vad\":\"v\"}".utf8).write(to: v2Config)
+
+    let manifestURL = tinyDir.appendingPathComponent("installed.json")
+    func writeTinyManifest(version: String) {
+        let json = "{\"version\":\"\(version)\",\"dir\":\"\(version)\",\"fileName\":\"tinyasr.json\"}"
+        try! Data(json.utf8).write(to: manifestURL)
+    }
+    writeTinyManifest(version: "1111222233334444")
+
+    // 1. Path validator accepts tinyasr.json regular file and rejects internal/escaping symlinks.
+    let validatedV1 = KeyTaoVoiceModelPathValidator.validatedModelPath(v1Config.path, modelsRoot: h.modelsRoot)
+    check(validatedV1 != nil, "TinyASR config path accepted")
+    let internalSymlink = v1Dir.appendingPathComponent("link.json")
+    try! FileManager.default.createSymbolicLink(at: internalSymlink, withDestinationURL: h.validModelURL)
+    check(KeyTaoVoiceModelPathValidator.validatedModelPath(internalSymlink.path, modelsRoot: h.modelsRoot) == nil,
+          "symlink inside speech-models rejected for TinyASR")
+
+    // 2. App may write tinyasr/last-language without disturbing config validation.
+    let lastLangURL = tinyDir.appendingPathComponent("last-language")
+    try! Data("zh".utf8).write(to: lastLangURL)
+    check((try? String(contentsOf: lastLangURL, encoding: .utf8)) == "zh", "App can write tinyasr/last-language")
+    check(KeyTaoVoiceModelPathValidator.validatedModelPath(v1Config.path, modelsRoot: h.modelsRoot) == validatedV1,
+          "last-language does not disturb config path check")
+
+    // 3. First dictation on TinyASR v1 (jump) -> opens once.
+    h.writeStartCommand(seq: 1, id: "t-1", noJump: false, modelPath: v1Config.path, modelVersion: "1111222233334444")
+    h.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=t-1")!)
+    h.drainQueue()
+    check(h.recognizer.openCalls.count == 1 && h.recognizer.closeCalls == 0,
+          "TinyASR cold start opens once (opens=\(h.recognizer.openCalls.count))")
+    try! h.store.writeCommand(KeyTaoVoiceCommand(
+        seq: 2, kind: .finish, dictationId: "t-1", requestedAt: h.clock.now, keyboardInstanceId: "kb-1", noJump: true
+    ))
+    h.core.handleCommandNotification()
+    h.drainQueue()
+    check(h.audio.isRunning && h.recognizer.isOpen, "TinyASR keeps warm audio and recognizer open after finish")
+
+    // 4. Warm start with SAME path & version -> reuses kept recognizer (0 close, 0 new open).
+    h.clock.advance(5)
+    h.writeStartCommand(seq: 3, id: "t-2", noJump: true, modelPath: v1Config.path, modelVersion: "1111222233334444")
+    h.core.handleCommandNotification()
+    h.drainQueue()
+    check(h.recognizer.openCalls.count == 1 && h.recognizer.closeCalls == 0,
+          "same path+version warm start reuses recognizer (opens=\(h.recognizer.openCalls.count), closes=\(h.recognizer.closeCalls))")
+    try! h.store.writeCommand(KeyTaoVoiceCommand(
+        seq: 4, kind: .finish, dictationId: "t-2", requestedAt: h.clock.now, keyboardInstanceId: "kb-1", noJump: true
+    ))
+    h.core.handleCommandNotification()
+    h.drainQueue()
+
+    // 5. Changed version on the SAME path in a running warm service -> closes kept recognizer and opens new one ONCE.
+    h.clock.advance(5)
+    h.writeStartCommand(seq: 5, id: "t-3", noJump: true, modelPath: v1Config.path, modelVersion: "same-path-v2")
+    h.core.handleCommandNotification()
+    h.drainQueue()
+    check(h.recognizer.closeCalls == 1 && h.recognizer.openCalls.count == 2 && h.recognizer.liveOpenHandles == 1,
+          "changed version on same path closes kept recognizer and opens once (closes=\(h.recognizer.closeCalls), opens=\(h.recognizer.openCalls.count))")
+    try! h.store.writeCommand(KeyTaoVoiceCommand(
+        seq: 6, kind: .finish, dictationId: "t-3", requestedAt: h.clock.now, keyboardInstanceId: "kb-1", noJump: true
+    ))
+    h.core.handleCommandNotification()
+    h.drainQueue()
+
+    // 6. Language change updates installed.json to v2 and prunes v1 dir on disk while warm session is running.
+    writeTinyManifest(version: "5555666677778888")
+    try! FileManager.default.removeItem(at: v1Dir)
+    h.clock.advance(1)
+    h.core.tick()
+    h.drainQueue()
+    check(h.audio.isRunning && h.store.readState()?.sessionAlive == true && h.store.readState()?.audioReady == true,
+          "language change replacing config dir keeps warm audio session alive")
+    check(!h.recognizer.isOpen && h.recognizer.closeCalls == 2,
+          "stale recognizer closed once replaced config dir was pruned (closes=\(h.recognizer.closeCalls))")
+
+    // 7. First dictation after language change starts warm no-jump and opens v2 ONCE (never twice).
+    h.clock.advance(1)
+    h.writeStartCommand(seq: 7, id: "t-4", noJump: true, modelPath: v2Config.path, modelVersion: "5555666677778888")
+    h.core.handleCommandNotification()
+    h.drainQueue()
+    check(h.recognizer.openCalls.count == 3 && h.recognizer.openCalls.last?.hasSuffix("/5555666677778888/tinyasr.json") == true,
+          "first dictation after language change opens v2 exactly once (opens=\(h.recognizer.openCalls.count))")
+    check(h.recognizer.startCalls == 4, "engine started once for t-4 (startCalls=\(h.recognizer.startCalls))")
+    try! h.store.writeCommand(KeyTaoVoiceCommand(
+        seq: 8, kind: .finish, dictationId: "t-4", requestedAt: h.clock.now, keyboardInstanceId: "kb-1", noJump: true
+    ))
+    h.core.handleCommandNotification()
+    h.drainQueue()
+
+    // 8. Removing TinyASR completely (no languages enabled -> installed.json and v2 removed) ends warm session.
+    try! FileManager.default.removeItem(at: manifestURL)
+    try! FileManager.default.removeItem(at: v2Dir)
+    h.clock.advance(1)
+    h.core.tick()
+    h.drainQueue()
+    check(!h.audio.isRunning && !h.recognizer.isOpen && h.store.readState()?.reason == "model_removed",
+          "removing TinyASR completely ends warm session with model_removed")
+}
+
 @main
 struct VoiceServiceTestRunner {
     static func main() {
@@ -1517,6 +1628,7 @@ struct VoiceServiceTestRunner {
         testColdStartPermissionDeniedStaysUntilBackgroundReturn()
         testHeartbeatContinuesWhileConverting()
         testDiagnosticsLogAndLevelStats()
+        testTinyAsrPathValidationVersionReloadAndWarmLanguageChange()
         testRealSenseVoiceWithZhWav()
 
         if failures == 0 {
