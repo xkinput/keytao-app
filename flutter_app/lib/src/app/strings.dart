@@ -134,6 +134,7 @@ abstract final class AppStrings {
   static const voiceHotkey = '语音快捷键';
   static const voiceInputEnabled = '启用长按空格语音输入';
   static const voiceEngine = '当前语音引擎';
+  static const voiceRecognitionLanguage = '识别语言';
   static const macosVoiceRecognition = 'macOS 语音识别';
   static const voicePermission = '录音权限';
   static const voicePermissionGranted = '已开启';

@@ -82,7 +82,7 @@ extension CandidatePanelPreviewCache on AppController {
     }
     if (isIos) {
       return voiceInput?['enabled'] == true &&
-          isSpeechModelInstalled &&
+          isSelectedIosVoiceModelInstalled &&
           iosKeyboardFullAccess == true &&
           voiceInput?['permission'] != 'denied';
     }

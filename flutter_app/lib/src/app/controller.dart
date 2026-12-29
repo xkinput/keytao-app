@@ -1157,6 +1157,12 @@ class AppController extends ChangeNotifier {
   bool speechModelBusy = false;
   bool _speechModelDeleting = false;
   bool _selectSenseVoiceAfterDownload = false;
+  core.TinyAsrStatusDto? tinyAsr;
+  String? tinyAsrError;
+  bool _tinyAsrUpdating = false;
+  bool _tinyAsrDeleting = false;
+  String? _tinyAsrDownloadingLanguage;
+  bool _selectTinyAsrAfterReady = false;
   String? _selectedWanxiangVariant;
   String? wanxiangLatestVersion;
   final rimeAddons = Map<String, RimeAddonSlot>.unmodifiable({
@@ -1491,6 +1497,8 @@ class AppController extends ChangeNotifier {
     _desktopVoiceHotkey = settings.hotkey;
     _desktopVoiceEngine = settings.engine;
   }
+
+  String iosVoiceEngine = 'sensevoice';
   ComponentVersionsDto? versions;
   RuntimeLogSettingsDto? logSettings;
   DebugLogFileDto? runtimeLog;
@@ -2247,22 +2255,42 @@ class AppController extends ChangeNotifier {
   bool get isDownloadingSpeechModel =>
       (speechModelBusy && !_speechModelDeleting) ||
       speechModel?.kind == 'downloading';
-  bool get canCancelSpeechModelDownload => isDownloadingSpeechModel;
+  bool get isTinyAsrReady =>
+      tinyAsr?.languages.any((lang) => lang.enabled) == true;
+  bool get isTinyAsrInstalled =>
+      (tinyAsr?.installedSize ?? BigInt.zero) > BigInt.zero ||
+      tinyAsr?.languages.any((lang) => lang.installed) == true;
+  String? get tinyAsrDownloadingLanguage =>
+      _tinyAsrDownloadingLanguage ?? tinyAsr?.downloading?.language;
+  bool get isDownloadingTinyAsr => tinyAsrDownloadingLanguage != null;
+  bool get tinyAsrMutating => _tinyAsrUpdating || _tinyAsrDeleting;
+  bool get isAnySpeechModelDownloading =>
+      isDownloadingSpeechModel || isDownloadingTinyAsr;
+  bool get canCancelSpeechModelDownload => isAnySpeechModelDownloading;
   bool get isSpeechModelInstalled =>
       speechModel?.installed == true ||
       speechModel?.kind == 'ready' ||
       speechModel?.kind == 'update';
+  bool get isSelectedIosVoiceModelInstalled =>
+      iosVoiceEngine == 'tinyasr' ? isTinyAsrReady : isSpeechModelInstalled;
   bool get iosVoiceReady =>
       isIos &&
       voiceInput != null &&
       voiceInput?['enabled'] != false &&
       voiceInput?['permission'] == 'granted' &&
       iosKeyboardFullAccess == true &&
-      isSpeechModelInstalled;
+      isSelectedIosVoiceModelInstalled;
+  bool get isTinyAsrSelected => !isMobile
+      ? desktopVoiceEngine == 'tinyasr'
+      : isIos
+      ? iosVoiceEngine == 'tinyasr'
+      : voiceInput?['usesTinyAsr'] == true ||
+            voiceInput?['preferredEngineComponent'] == 'keytao:tinyasr';
   bool get isSenseVoiceSelected => !isMobile
       ? desktopVoiceEngine == 'sensevoice'
-      : isIos ||
-            voiceInput?['usesSenseVoice'] == true ||
+      : isIos
+      ? iosVoiceEngine != 'tinyasr'
+      : voiceInput?['usesSenseVoice'] == true ||
             voiceInput?['preferredEngineComponent'] == 'keytao:sensevoice';
   BigInt get speechModelTotalBytes {
     final total = speechModel?.total ?? BigInt.zero;
@@ -2272,7 +2300,9 @@ class AppController extends ChangeNotifier {
 
   BigInt get speechModelDoneBytes {
     final progress = speechModelProgress;
-    if (progress != null && progress.stage == 'speech-model-download') {
+    if (isDownloadingSpeechModel &&
+        progress != null &&
+        progress.stage == 'speech-model-download') {
       final match = RegExp(r'(\d+)\s*/\s*(\d+)\s*MB').firstMatch(progress.message);
       if (match != null) {
         final doneMb = int.tryParse(match.group(1)!);
@@ -2285,6 +2315,51 @@ class AppController extends ChangeNotifier {
       }
     }
     return speechModel?.done ?? BigInt.zero;
+  }
+
+  BigInt get tinyAsrDownloadTotalBytes {
+    final dtoTotal = tinyAsr?.downloading?.total ?? BigInt.zero;
+    if (dtoTotal > BigInt.zero) return dtoTotal;
+    final progress = speechModelProgress;
+    if (isDownloadingTinyAsr &&
+        progress != null &&
+        progress.stage == 'speech-model-download') {
+      final match = RegExp(r'(\d+)\s*/\s*(\d+)\s*MB').firstMatch(progress.message);
+      if (match != null) {
+        final totalMb = int.tryParse(match.group(2)!);
+        if (totalMb != null && totalMb > 0) {
+          return BigInt.from(totalMb) * BigInt.from(1000000);
+        }
+      }
+    }
+    final langId = tinyAsrDownloadingLanguage;
+    if (langId != null) {
+      for (final lang in tinyAsr?.languages ?? const <core.TinyAsrLanguageDto>[]) {
+        if (lang.id == langId && lang.size != null && lang.size! > BigInt.zero) {
+          return lang.size!;
+        }
+      }
+    }
+    return BigInt.zero;
+  }
+
+  BigInt get tinyAsrDownloadDoneBytes {
+    final progress = speechModelProgress;
+    if (isDownloadingTinyAsr &&
+        progress != null &&
+        progress.stage == 'speech-model-download') {
+      final match = RegExp(r'(\d+)\s*/\s*(\d+)\s*MB').firstMatch(progress.message);
+      if (match != null) {
+        final doneMb = int.tryParse(match.group(1)!);
+        if (doneMb != null) return BigInt.from(doneMb) * BigInt.from(1000000);
+      }
+      final total = tinyAsrDownloadTotalBytes;
+      if (total > BigInt.zero) {
+        return (total * BigInt.from(progress.percent.clamp(0, 100))) ~/
+            BigInt.from(100);
+      }
+    }
+    return tinyAsr?.downloading?.done ?? BigInt.zero;
   }
   String get wanxiangGrammarSize =>
       wanxiangGrammar != null && wanxiangGrammar!.size > BigInt.zero
@@ -3381,6 +3456,8 @@ class AppController extends ChangeNotifier {
         }),
         if (speechModel == null)
           read(_readLocalSpeechModel),
+        if (tinyAsr == null)
+          read(_readLocalTinyAsr),
       ]);
       if (storageReady && _androidStartupMigrationPending) {
         if (_resumeRefreshInFlight) {
@@ -3400,7 +3477,9 @@ class AppController extends ChangeNotifier {
           final status = await ios.voiceStatus();
           if (revision == _voiceInputRevision) voiceInput = status;
         }),
+        read(_readIosVoiceEngine),
         if (speechModel == null) read(_readLocalSpeechModel),
+        if (tinyAsr == null) read(_readLocalTinyAsr),
       ]);
     } else if (isWindows) {
       await read(_readWindowsIme);
@@ -3503,6 +3582,8 @@ class AppController extends ChangeNotifier {
         }),
         if (supportsDesktopVoice && speechModel == null)
           read(_readLocalSpeechModel),
+        if (supportsDesktopVoice && tinyAsr == null)
+          read(_readLocalTinyAsr),
       ],
     ]);
     if (!isAndroid || storageReady) {
@@ -3529,7 +3610,10 @@ class AppController extends ChangeNotifier {
     }
     if (refreshPreview) unawaited(refreshCandidatePreview());
     // The server may be slow or out of reach: nothing waits for its answer.
-    if (supportsSpeechModel) unawaited(refreshSpeechModelStatus());
+    if (supportsSpeechModel) {
+      unawaited(refreshSpeechModelStatus());
+      unawaited(refreshTinyAsrStatus());
+    }
   }
 
   Future<void> retryStartup() async {
@@ -8092,6 +8176,7 @@ class AppController extends ChangeNotifier {
     if (isIos) {
       await Future.wait([
         _readIosKeyboardStatus(),
+        _readIosVoiceEngine(),
         () async {
           voiceInput = await ios.voiceStatus();
         }(),
@@ -8100,6 +8185,7 @@ class AppController extends ChangeNotifier {
       voiceInput = await android.voiceInputStatus();
     }
     unawaited(refreshSpeechModelStatus());
+    unawaited(refreshTinyAsrStatus());
   });
 
   Future<bool> setVoiceInputEnabled(bool enabled) =>
@@ -8124,9 +8210,36 @@ class AppController extends ChangeNotifier {
     if (component != 'keytao:sensevoice') {
       _selectSenseVoiceAfterDownload = false;
     }
+    if (component != 'keytao:tinyasr') {
+      _selectTinyAsrAfterReady = false;
+    }
     return _runVoiceInputAction(() async {
       voiceInput = await android.setVoiceEngine(component);
     }, androidOnly: true);
+  }
+
+  Future<bool> setIosVoiceEngine(String engine) {
+    if (engine != 'sensevoice') {
+      _selectSenseVoiceAfterDownload = false;
+    }
+    if (engine != 'tinyasr') {
+      _selectTinyAsrAfterReady = false;
+    }
+    return _runVoiceInputAction(() async {
+      if (!isIos) return;
+      iosVoiceEngine = await core.setVoiceEngine(engine: engine);
+    });
+  }
+
+  Future<void> _readIosVoiceEngine() async {
+    try {
+      final engine = await core.getVoiceEngine();
+      if (!_disposed && (engine == 'sensevoice' || engine == 'tinyasr')) {
+        iosVoiceEngine = engine;
+      }
+    } catch (_) {
+      // Uninitialized core or test double: keep the previous value.
+    }
   }
 
   Future<bool> openVoiceModelSettings() =>
@@ -8137,6 +8250,80 @@ class AppController extends ChangeNotifier {
       speechModel = await core.speechModelStatus(checkRemote: false);
     } catch (_) {
       // Uninitialized core: keep the previous status.
+    }
+  }
+
+  Future<void> _readLocalTinyAsr() async {
+    try {
+      tinyAsr = await core.tinyAsrStatus(checkRemote: false);
+    } catch (_) {
+      // Uninitialized core: keep the previous status.
+    }
+  }
+
+  /// Loads local TinyASR state immediately, then refreshes sizes remotely.
+  Future<void> loadTinyAsrStatus() async {
+    if (_disposed) return;
+    await _readLocalTinyAsr();
+    if (!_disposed) _changed();
+    unawaited(refreshTinyAsrStatus());
+  }
+
+  /// Also asks our server for TinyASR pack sizes. The answer may take long.
+  Future<void> refreshTinyAsrStatus() async {
+    if (_disposed) return;
+    final before = tinyAsr;
+    final core.TinyAsrStatusDto status;
+    try {
+      status = await core.tinyAsrStatus(checkRemote: true);
+    } catch (_) {
+      return;
+    }
+    if (_disposed ||
+        tinyAsrMutating ||
+        isDownloadingTinyAsr ||
+        !identical(before, tinyAsr)) {
+      return;
+    }
+    tinyAsr = status;
+    _changed();
+  }
+
+  void requestSelectTinyAsrWhenReady({bool select = true}) {
+    _selectTinyAsrAfterReady = select;
+  }
+
+  bool get _noVoiceEngineWorks {
+    if (isAndroid) {
+      final rawEngines = voiceInput?['engines'] as List? ?? const [];
+      final hasSystem =
+          rawEngines.isNotEmpty ||
+          (!isSenseVoiceSelected &&
+              !isTinyAsrSelected &&
+              voiceInput?['recognitionAvailable'] == true);
+      final senseVoiceReady =
+          isSpeechModelInstalled || voiceInput?['senseVoiceInstalled'] == true;
+      return !hasSystem && !senseVoiceReady && !isTinyAsrReady;
+    }
+    if (isIos) {
+      return !isSpeechModelInstalled && !isTinyAsrReady;
+    }
+    if (info.platform == BridgePlatform.macOs) {
+      return false;
+    }
+    return !isSpeechModelInstalled && !isTinyAsrReady;
+  }
+
+  Future<void> _selectTinyAsrEngine() async {
+    if (_disposed) return;
+    if (isAndroid) {
+      voiceInput = await android.setVoiceEngine('keytao:tinyasr');
+    } else if (isIos) {
+      iosVoiceEngine = await core.setVoiceEngine(engine: 'tinyasr');
+    } else {
+      _applyDesktopVoiceSettings(
+        await core.setDesktopVoiceEngine(engine: 'tinyasr'),
+      );
     }
   }
 
@@ -8164,11 +8351,13 @@ class AppController extends ChangeNotifier {
       }
       return false;
     }
+    if (isDownloadingTinyAsr) return false;
+    final noEngineWorked = _noVoiceEngineWorks;
     speechModelBusy = true;
     _speechModelDeleting = false;
     speechModelError = null;
     speechModelProgress = null;
-    _selectSenseVoiceAfterDownload = selectWhenDone;
+    _selectSenseVoiceAfterDownload = selectWhenDone || noEngineWorked;
     _changed();
     try {
       speechModel = await core.downloadSpeechModel();
@@ -8176,6 +8365,11 @@ class AppController extends ChangeNotifier {
         voiceInput = _selectSenseVoiceAfterDownload
             ? await android.setVoiceEngine('keytao:sensevoice')
             : await android.voiceInputStatus();
+      } else if (isIos &&
+          _selectSenseVoiceAfterDownload &&
+          iosVoiceEngine != 'sensevoice' &&
+          !_disposed) {
+        iosVoiceEngine = await core.setVoiceEngine(engine: 'sensevoice');
       } else if (!isMobile && _selectSenseVoiceAfterDownload && !_disposed) {
         _applyDesktopVoiceSettings(
           await core.setDesktopVoiceEngine(engine: 'sensevoice'),
@@ -8197,9 +8391,118 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<bool> setTinyAsrLanguage(String id, bool enabled) async {
+    if (_disposed) return false;
+    if (!enabled && tinyAsrDownloadingLanguage == id) {
+      await cancelSpeechModelDownload();
+      return true;
+    }
+    core.TinyAsrLanguageDto? lang;
+    for (final item in tinyAsr?.languages ?? const <core.TinyAsrLanguageDto>[]) {
+      if (item.id == id) {
+        lang = item;
+        break;
+      }
+    }
+    final needsDownload = enabled && !(lang?.installed ?? false);
+    if (needsDownload) {
+      if (speechModelBusy || isAnySpeechModelDownloading || tinyAsrMutating) {
+        return false;
+      }
+    } else if (tinyAsrMutating) {
+      return false;
+    }
+    final wasReady = isTinyAsrReady;
+    final noEngineWorked = _noVoiceEngineWorks;
+    tinyAsrError = null;
+    if (needsDownload) {
+      _tinyAsrDownloadingLanguage = id;
+      speechModelProgress = null;
+    } else {
+      _tinyAsrUpdating = true;
+    }
+    _changed();
+    try {
+      tinyAsr = await core.setTinyAsrLanguage(id: id, enabled: enabled);
+      if (!wasReady && isTinyAsrReady && !_disposed) {
+        if (_selectTinyAsrAfterReady || (needsDownload && noEngineWorked)) {
+          _selectTinyAsrAfterReady = false;
+          await _selectTinyAsrEngine();
+        } else if (isAndroid) {
+          voiceInput = await android.voiceInputStatus();
+        }
+      } else if (isAndroid && !_disposed && !isTinyAsrReady && isTinyAsrSelected) {
+        voiceInput = await android.voiceInputStatus();
+      }
+      return true;
+    } catch (failure) {
+      final text = errorText(failure);
+      if (!text.contains('已取消')) {
+        tinyAsrError = text;
+      }
+      await _readLocalTinyAsr();
+      return false;
+    } finally {
+      if (needsDownload) {
+        _tinyAsrDownloadingLanguage = null;
+        speechModelProgress = null;
+      } else {
+        _tinyAsrUpdating = false;
+      }
+      _changed();
+    }
+  }
+
+  Future<bool> setTinyAsrTraditional(bool traditional) async {
+    if (_disposed || tinyAsrMutating) return false;
+    _tinyAsrUpdating = true;
+    tinyAsrError = null;
+    _changed();
+    try {
+      tinyAsr = await core.setTinyAsrTraditional(traditional: traditional);
+      return true;
+    } catch (failure) {
+      tinyAsrError = errorText(failure);
+      return false;
+    } finally {
+      _tinyAsrUpdating = false;
+      _changed();
+    }
+  }
+
+  Future<bool> deleteTinyAsrPack(String pack) async {
+    if (_disposed || tinyAsrMutating) return false;
+    final downloadingId = tinyAsrDownloadingLanguage;
+    if (downloadingId != null) {
+      final downloadingPack = tinyAsr?.languages
+          .where((lang) => lang.id == downloadingId)
+          .map((lang) => lang.pack)
+          .firstOrNull;
+      if (downloadingPack == pack) return false;
+    }
+    _tinyAsrDeleting = true;
+    tinyAsrError = null;
+    _changed();
+    try {
+      if (isIos) {
+        _voiceInputRevision++;
+        voiceInput = await ios.endVoiceWarmSession();
+      }
+      tinyAsr = await core.deleteTinyAsrPack(pack: pack);
+      return true;
+    } catch (failure) {
+      tinyAsrError = errorText(failure);
+      return false;
+    } finally {
+      _tinyAsrDeleting = false;
+      _changed();
+    }
+  }
+
   Future<void> cancelSpeechModelDownload() async {
     if (!canCancelSpeechModelDownload) return;
     _selectSenseVoiceAfterDownload = false;
+    _selectTinyAsrAfterReady = false;
     try {
       await core.cancelSpeechModelDownload();
     } catch (_) {}
@@ -9254,6 +9557,8 @@ class AppController extends ChangeNotifier {
     await _refreshDesktopAiShortcuts();
   }, waitForDeployment: true);
   Future<bool> saveDesktopVoiceEngine(String engine) => run(() async {
+    if (engine != 'sensevoice') _selectSenseVoiceAfterDownload = false;
+    if (engine != 'tinyasr') _selectTinyAsrAfterReady = false;
     _applyDesktopVoiceSettings(
       await core.setDesktopVoiceEngine(engine: engine),
     );
