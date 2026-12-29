@@ -142,7 +142,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.rust.outputs.channel }}
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-ime-regressions
@@ -173,6 +173,17 @@ jobs:
         run: |
           . ./vendor/librime/windows-x64/env.ps1
           cargo test --locked --no-fail-fast -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -p keytao-voice -p keytao-voice-helper -- --test-threads=1
+      # Same compiler and CRT as scripts/build-windows-ime.ps1 -Arch arm64, in minutes
+      # instead of a whole trial release.
+      - name: Build the ARM64 voice helper
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.panel_pictures) }}
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath | Select-Object -First 1
+          $env:CC_aarch64_pc_windows_msvc = Join-Path $vs "VC\Tools\Llvm\x64\bin\clang-cl.exe"
+          $env:CXX_aarch64_pc_windows_msvc = $env:CC_aarch64_pc_windows_msvc
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --locked -p keytao-voice-helper --target aarch64-pc-windows-msvc
       - name: Render Windows panel pictures
         if: ${{ github.event_name == 'workflow_dispatch' }}
         shell: pwsh

@@ -29,6 +29,9 @@ fn configure_common(
     // Pass GGML_VERSION / GGML_COMMIT via a force-included header in OUT_DIR
     // instead of quoted -D defines so no compiler wrapper or shell can mangle them.
     if is_msvc {
+        // cc does not turn C++ exceptions on: clang-cl then refuses `try`, and cl
+        // skips destructors while unwinding.
+        build.flag("/EHsc");
         build.flag("/FI").flag(version_header);
     } else {
         build.flag("-include").flag(version_header);
