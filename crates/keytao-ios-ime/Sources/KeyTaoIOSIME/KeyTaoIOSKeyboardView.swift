@@ -2402,11 +2402,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         touch.longPressConsumed = true
         let options = explicitAlternates(touch.key.spec)
         if !options.isEmpty {
-            touch.alternatePanel = createAlternatePanel(
+            var panel = createAlternatePanel(
                 for: touch.key,
                 options: options,
                 currentX: touch.currentTouchPoint.x
             )
+            panel.openedAt = CACurrentMediaTime() - 1.0
+            touch.alternatePanel = panel
             activeTouches[id] = touch
         } else {
             activeTouches[id] = touch
@@ -7618,6 +7620,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         default:
             symbol = key.icon == "label" ? nil : KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
         }
+        let topHint = config.keyHintVisible ? visibleKeyHint(key.slots?.topRight ?? key.hint, style: style) : nil
+        let bottomHint = config.keyHintVisible ? visibleKeyHint(key.bottomHint, style: style) : nil
         if actionForMode(key).type == KeyTaoCommandType.keyboardPicker {
             drawIcon("\u{eb54}", in: keyRect, color: color,
                      size: min(22 * style.fontScale, keyRect.height * 0.55, keyRect.width * 0.6), fallback: label)
@@ -7625,7 +7629,16 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawIcon(symbol, in: keyRect, color: color,
                      size: min(25 * style.fontScale, keyRect.height * 0.55, keyRect.width * 0.6), fallback: label)
         } else {
-            drawText(label, in: keyRect, color: color, font: font, alignment: .center)
+            let narrowTopHintShift: CGFloat = (topHint != nil && bottomHint == nil && keyRect.width < 34) ? 5 : 0
+            let textRect = narrowTopHintShift > 0
+                ? CGRect(
+                    x: keyRect.minX,
+                    y: keyRect.minY + narrowTopHintShift,
+                    width: keyRect.width,
+                    height: max(1, keyRect.height - narrowTopHintShift)
+                )
+                : keyRect
+            drawText(label, in: textRect, color: color, font: font, alignment: .center)
         }
 
         if voiceHint {
@@ -7633,11 +7646,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         }
 
-        guard config.keyHintVisible else { return }
-        let topHint = visibleKeyHint(key.slots?.topRight ?? key.hint, style: style)
-        let bottomHint = visibleKeyHint(key.bottomHint, style: style)
         guard topHint != nil || bottomHint != nil else { return }
-        let hintFont = themedFont(size: keyHintSize(keySize: keyRect.size) * style.hintFontScale, weight: style.fontWeight)
+        let baseHintSize = keyHintSize(keySize: keyRect.size) * style.hintFontScale
+        let hintSize = keyRect.width < 34 ? min(baseHintSize, 8.5) : baseHintSize
+        let hintFont = themedFont(size: hintSize, weight: style.fontWeight)
         if let topHint {
             // slots.topRight keeps its old right-hand place.
             let align = key.slots?.topRight == nil ? config.hintAlign : "right"
@@ -12434,6 +12446,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         if key.action?.type == KeyTaoCommandType.space {
             if keyRectsCategorized { return "空格" }
+            if keyWeight(key) < 1.5 && !key.label.isEmpty && key.label != "空格" {
+                return key.label
+            }
             if isEmojiSearching && isSearchEnglish { return "English" }
             return state.schemaName.isEmpty ? key.label : state.schemaName
         }
@@ -13129,6 +13144,9 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func keyboardKeyStyle(_ key: KeyTaoKeySpec, mnemonic: KeyTaoKeyMnemonic?) -> KeyTaoImeTheme.KeyStyle {
         let groupName = mnemonic?.group ?? key.group
+        if groupName == "tone" {
+            return resolvedKeyStyle(key, selected: isActiveKey(key), forceFunctionStyle: true)
+        }
         let isDark = theme.ui.effectiveColorScheme == "dark"
         let groupStyle = groupName.flatMap { config.keyGroups[$0]?.resolve(isDark: isDark) }
         return resolvedKeyStyle(key, selected: isActiveKey(key)).applying(
@@ -13136,11 +13154,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
     }
 
-    private func resolvedKeyStyle(_ key: KeyTaoKeySpec? = nil, selected: Bool = false) -> KeyTaoImeTheme.KeyStyle {
+    private func resolvedKeyStyle(
+        _ key: KeyTaoKeySpec? = nil,
+        selected: Bool = false,
+        forceFunctionStyle: Bool = false
+    ) -> KeyTaoImeTheme.KeyStyle {
         let keyboard = theme.mobile.keyboard
         guard let key else { return keyboard.key }
         let command = actionForMode(key).type
-        let function = [
+        let function = forceFunctionStyle || [
             KeyTaoCommandType.mode, KeyTaoCommandType.keyboardMode, KeyTaoCommandType.space,
             KeyTaoCommandType.enter, KeyTaoCommandType.backspace,
         ].contains(command)
