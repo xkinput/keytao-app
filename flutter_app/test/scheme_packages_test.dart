@@ -54,6 +54,7 @@ class PackageCore extends FakeCore {
     for (final call in calls)
       if (!call.startsWith('get') &&
           !call.startsWith('speechModelStatus:') &&
+          !call.startsWith('tinyAsrStatus:') &&
           call != 'voiceInputStatus')
         call,
   ];
