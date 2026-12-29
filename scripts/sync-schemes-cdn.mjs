@@ -21,6 +21,26 @@ import {
   SENSEVOICE_SMALL_FORMAT,
   verifySenseVoiceGgufFile,
 } from "./lib/sensevoice-gguf.mjs"
+import {
+  TINYASR_COMMIT,
+  TINYASR_CREDIT,
+  TINYASR_LICENSES,
+  TINYASR_MODELS_COMMIT,
+  TINYASR_MODELS_DATE,
+  TINYASR_PACKS,
+  TINYASR_REPO,
+  verifyTinyAsrGzipFile,
+} from "./lib/tinyasr-packs.mjs"
+
+export const DEFAULT_TINYASR_CONFIG = {
+  repo: TINYASR_REPO,
+  commit: TINYASR_COMMIT,
+  modelsCommit: TINYASR_MODELS_COMMIT,
+  modelsDate: TINYASR_MODELS_DATE,
+  licenses: TINYASR_LICENSES,
+  packs: TINYASR_PACKS,
+  credit: TINYASR_CREDIT,
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -260,7 +280,17 @@ async function ensureMirroredBlob({
   verifyFile = null,
   transformFile = null,
   canReusePrevious = null,
+  allowHeadReuse = false,
 }) {
+  let checkedHeadKey = null
+  let checkedHead = null
+  const getHead = async targetKey => {
+    if (checkedHeadKey === targetKey) return checkedHead
+    checkedHeadKey = targetKey
+    checkedHead = await storage.headObject(targetKey)
+    return checkedHead
+  }
+
   // Reuse already-mirrored immutable object when the exact key already exists in R2
   const reuseKey = canReusePrevious
     ? canReusePrevious(previousEntry)
@@ -273,7 +303,7 @@ async function ensureMirroredBlob({
     previousEntry.sha256 &&
     previousEntry.size > 0
   ) {
-    const head = await storage.headObject(reuseKey)
+    const head = await getHead(reuseKey)
     if (
       head &&
       head.size === previousEntry.size &&
@@ -291,14 +321,15 @@ async function ensureMirroredBlob({
     }
   }
 
-  const head = await storage.headObject(key)
+  const head = await getHead(key)
+  const canReuseHeadOnly =
+    (!verifyBuffer && !verifyFile && !transformFile) ||
+    (allowHeadReuse && Boolean(expectedSize) && Boolean(expectedSha256))
   if (
     head &&
     head.size > 0 &&
     head.sha256 &&
-    !verifyBuffer &&
-    !verifyFile &&
-    !transformFile &&
+    canReuseHeadOnly &&
     (!expectedSize || head.size === expectedSize) &&
     (!expectedSha256 || head.sha256 === expectedSha256)
   ) {
@@ -384,6 +415,7 @@ export function collectManifestKeys(manifest) {
   for (const entry of Object.values(manifest.models || {})) {
     if (entry?.key) keys.add(entry.key)
     if (entry?.license?.key) keys.add(entry.license.key)
+    if (entry?.licenseException?.key) keys.add(entry.licenseException.key)
   }
   for (const entry of Object.values(manifest.git || {})) {
     if (entry?.key) keys.add(entry.key)
@@ -399,6 +431,7 @@ export async function syncSchemesCdn({
   githubToken = process.env.GITHUB_TOKEN || "",
   includeModels = true,
   pruneOldBlobs = true,
+  tinyAsr = DEFAULT_TINYASR_CONFIG,
   fetchImpl = globalThis.fetch,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   downloadTimeoutMs = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
@@ -1223,6 +1256,139 @@ export async function syncSchemesCdn({
       }
     } catch {
       // Discovery failure alone changes nothing.
+    }
+
+    // =========================================================================
+    // 3c. Speech Recognition Models (TinyASR pinned packs, lid & vad, every run)
+    // =========================================================================
+    if (tinyAsr && Array.isArray(tinyAsr.packs) && tinyAsr.packs.length > 0) {
+      let tinyAsrLicense = null
+      let tinyAsrLicenseException = null
+      const prevTinyAsrEntry = tinyAsr.packs
+        .map(pack => prevModels[pack.id])
+        .find(entry => entry?.license?.key && entry?.licenseException?.key)
+
+      await runStep("model:tinyasr:licenses", async () => {
+        const mirrorLicense = async (spec, previousLicense) => {
+          const upstreamUrl = `https://huggingface.co/${tinyAsr.repo}/resolve/${tinyAsr.commit}/${spec.fileName}`
+          const key = `schemes/packages/models/tinyasr/licenses/${spec.sha256.slice(0, 12)}/${spec.fileName}`
+          const blob = await ensureMirroredBlob({
+            storage,
+            cdnBaseUrl,
+            key,
+            upstreamUrl,
+            previousEntry: previousLicense,
+            tempDir,
+            downloadImpl,
+            expectedSize: spec.size,
+            expectedSha256: spec.sha256,
+          })
+          return {
+            key: blob.key,
+            url: blob.url,
+            size: blob.size,
+            sha256: blob.sha256,
+            source: upstreamUrl,
+          }
+        }
+        tinyAsrLicense = await mirrorLicense(
+          tinyAsr.licenses.license,
+          prevTinyAsrEntry?.license
+        )
+        tinyAsrLicenseException = await mirrorLicense(
+          tinyAsr.licenses.licenseException,
+          prevTinyAsrEntry?.licenseException
+        )
+      })
+
+      if (tinyAsrLicense && tinyAsrLicenseException) {
+        const credit = tinyAsr.credit || TINYASR_CREDIT
+        for (const pack of tinyAsr.packs) {
+          await runStep(`model:${pack.id}`, async () => {
+            const hashPrefix12 = pack.packedSha256.slice(0, 12)
+            const upstreamUrl = `https://huggingface.co/${tinyAsr.repo}/resolve/${tinyAsr.commit}/${pack.remotePath}`
+            const key = `schemes/packages/models/${pack.id}/${hashPrefix12}/${pack.fileName}`
+            const prevEntry = prevModels[pack.id]
+            const blob = await ensureMirroredBlob({
+              storage,
+              cdnBaseUrl,
+              key,
+              upstreamUrl,
+              previousEntry: prevEntry,
+              tempDir,
+              downloadImpl,
+              expectedSize: pack.packedSize,
+              expectedSha256: pack.packedSha256,
+              allowHeadReuse: true,
+              canReusePrevious: entry =>
+                entry?.key === key &&
+                entry.size === pack.packedSize &&
+                entry.sha256 === pack.packedSha256 &&
+                entry.format === pack.format &&
+                entry.unpackedSize === pack.unpackedSize &&
+                entry.unpackedSha256 === pack.unpackedSha256
+                  ? key
+                  : null,
+              verifyFile: async localFile => {
+                const check = await verifyTinyAsrGzipFile(localFile, pack)
+                if (!check.ok) {
+                  throw new Error(
+                    `TinyASR check rejected ${pack.fileName}: ${check.diffs.join("; ")}`
+                  )
+                }
+                return {}
+              },
+            })
+
+            const entry = {
+              version: `${tinyAsr.modelsDate}-${pack.packedSha256.slice(0, 8)}`,
+              fileName: pack.fileName,
+              source: upstreamUrl,
+              key: blob.key,
+              url: blob.url,
+              fallbackUrl: upstreamUrl,
+              size: blob.size,
+              sha256: blob.sha256,
+              format: pack.format,
+              unpackedSize: pack.unpackedSize,
+              unpackedSha256: pack.unpackedSha256,
+              license: { ...tinyAsrLicense },
+              licenseException: { ...tinyAsrLicenseException },
+              credit,
+            }
+            nextManifest.models[pack.id] = entry
+            registerMirror(upstreamUrl, entry)
+          })
+        }
+      }
+
+      // Warn if upstream models/ has a newer commit than the pinned one; never auto-update.
+      try {
+        const tinyAsrRoot = await fetchJsonWithTimeout(
+          `https://huggingface.co/api/models/${tinyAsr.repo}/tree/main?expand=true`,
+          hfHeaders
+        )
+        const modelsDir = Array.isArray(tinyAsrRoot)
+          ? tinyAsrRoot.find(
+              item => item && item.type === "directory" && item.path === "models"
+            )
+          : null
+        const latestModelsCommit = String(modelsDir?.lastCommit?.id || "")
+          .trim()
+          .toLowerCase()
+        if (
+          /^[0-9a-f]{40}$/.test(latestModelsCommit) &&
+          latestModelsCommit !== tinyAsr.modelsCommit &&
+          latestModelsCommit !== tinyAsr.commit
+        ) {
+          const latestModelsDate = String(modelsDir?.lastCommit?.date || "").slice(0, 10)
+          logger.warn?.(
+            `[sync-schemes-cdn] ${tinyAsr.repo} models/ has a newer commit ${latestModelsCommit.slice(0, 12)}${latestModelsDate ? ` (${latestModelsDate})` : ""} than pinned ${tinyAsr.modelsCommit.slice(0, 12)}; review engine compatibility before updating scripts/lib/tinyasr-packs.mjs`
+          )
+        }
+      } catch {
+        // Discovery failure alone changes nothing.
+      }
     }
 
     // =========================================================================
