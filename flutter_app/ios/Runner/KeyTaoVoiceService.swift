@@ -7,11 +7,8 @@ import UIKit
 /// it never touches files, JSON stores, or the main thread.
 private final class KeyTaoAVAudioCapture: KeyTaoVoiceAudioCapture {
     private var engine = AVAudioEngine()
-    private var converter: AVAudioConverter?
-    private var converterInputFormat: AVAudioFormat?
     private var tapInstalled = false
     private var sessionActive = false
-    private var sampleHandler: ((UnsafePointer<Int16>, Int) -> Void)?
 
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
@@ -24,47 +21,64 @@ private final class KeyTaoAVAudioCapture: KeyTaoVoiceAudioCapture {
         sessionActive && engine.isRunning
     }
 
+    func ownsEngine(_ object: AnyObject) -> Bool {
+        object === engine
+    }
+
     func ensureRunning(onSamples: @escaping (UnsafePointer<Int16>, Int) -> Void) throws {
-        sampleHandler = onSamples
         if sessionActive && engine.isRunning && tapInstalled {
             return
         }
 
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .default,
-            options: [.mixWithOthers, .allowBluetoothHFP]
-        )
-        try session.setActive(true)
-        sessionActive = true
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+            )
+            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            try session.setActive(true)
+            sessionActive = true
 
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-            throw NSError(domain: "KeyTaoVoice", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Invalid audio input format",
-            ])
+            let inputNode = engine.inputNode
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+                throw NSError(domain: "KeyTaoVoice", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid audio input format",
+                ])
+            }
+
+            if tapInstalled {
+                inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            }
+
+            let targetFormat = self.targetFormat
+            var converter: AVAudioConverter?
+            var converterInputFormat: AVAudioFormat?
+            let handler = onSamples
+
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+                Self.processTapBuffer(
+                    buffer,
+                    targetFormat: targetFormat,
+                    converter: &converter,
+                    converterInputFormat: &converterInputFormat,
+                    handler: handler
+                )
+            }
+            tapInstalled = true
+
+            engine.prepare()
+            try engine.start()
+        } catch {
+            stop(resetEngine: false)
+            throw error
         }
-
-        if tapInstalled {
-            inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        converter = nil
-        converterInputFormat = nil
-
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            self?.processTapBuffer(buffer)
-        }
-        tapInstalled = true
-
-        engine.prepare()
-        try engine.start()
     }
 
     func stop(resetEngine: Bool) {
-        sampleHandler = nil
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
@@ -77,8 +91,6 @@ private final class KeyTaoAVAudioCapture: KeyTaoVoiceAudioCapture {
         } else {
             engine.reset()
         }
-        converter = nil
-        converterInputFormat = nil
 
         if sessionActive {
             sessionActive = false
@@ -86,8 +98,13 @@ private final class KeyTaoAVAudioCapture: KeyTaoVoiceAudioCapture {
         }
     }
 
-    private func processTapBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard let handler = sampleHandler else { return }
+    private static func processTapBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        targetFormat: AVAudioFormat,
+        converter: inout AVAudioConverter?,
+        converterInputFormat: inout AVAudioFormat?,
+        handler: (UnsafePointer<Int16>, Int) -> Void
+    ) {
         let inputFormat = buffer.format
         guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else { return }
 
@@ -134,6 +151,7 @@ final class KeyTaoVoiceService {
 
     private let foregroundLock = NSLock()
     private var appInForeground = true
+    private var appIsActive = false
 
     private let overlayPresenter = KeyTaoVoiceOverlayWindowPresenter()
     private let recognizer = KeyTaoNativeSpeechRecognizer()
@@ -152,7 +170,8 @@ final class KeyTaoVoiceService {
         overlayPresenter.onFinish = { [weak self] in
             self?.core?.handleUserFinishFromOverlay()
         }
-        overlayPresenter.onOpenSettings = {
+        overlayPresenter.onOpenSettings = { [weak self] in
+            self?.core?.handleUserCancelFromOverlay()
             if let url = URL(string: UIApplication.openSettingsURLString) {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
             }
@@ -161,10 +180,11 @@ final class KeyTaoVoiceService {
 
     func startIfNeeded(expectingDictateURL: Bool = false) {
         if started { return }
-        started = true
         updateForegroundFlag(UIApplication.shared.applicationState != .background)
+        updateActiveFlag(UIApplication.shared.applicationState == .active)
 
         guard let resolvedGroup = KeyTaoIOSAppGroup.resolve() else { return }
+        started = true
         appGroup = resolvedGroup
 
         let voiceDir = resolvedGroup.container.appendingPathComponent(
@@ -186,6 +206,7 @@ final class KeyTaoVoiceService {
             isEnabled: { [weak self] in self?.readEnabledFlag() ?? true },
             permissionProvider: { Self.currentMicPermission() },
             isAppForeground: { [weak self] in self?.isForeground() ?? false },
+            isAppActive: { [weak self] in self?.isActive() ?? false },
             postStateNotification: { KeyTaoVoiceNotifier.post(name: stateNotificationName) },
             onOverlayChange: { [weak self] overlayState in
                 self?.overlayPresenter.update(state: overlayState)
@@ -217,6 +238,13 @@ final class KeyTaoVoiceService {
         }
         startIfNeeded(expectingDictateURL: true)
         updateForegroundFlag(true)
+        let active: Bool
+        if let windowScene {
+            active = windowScene.activationState == .foregroundActive
+        } else {
+            active = UIApplication.shared.applicationState == .active
+        }
+        updateActiveFlag(active)
         if let windowScene {
             overlayPresenter.attachScene(windowScene)
         }
@@ -256,6 +284,7 @@ final class KeyTaoVoiceService {
 
     func handleSceneDidEnterBackground() {
         updateForegroundFlag(false)
+        updateActiveFlag(false)
         core?.handleDidEnterBackground()
     }
 
@@ -335,10 +364,9 @@ final class KeyTaoVoiceService {
     func endVoiceWarmSession(result: @escaping FlutterResult) {
         startIfNeeded()
         if let core {
-            core.handleEndWarmSession()
-            // Reply only after audio teardown and recognizer.close() complete on the serial queue,
+            // Reply only after audio teardown and recognizer.close() complete on the serial queues,
             // so callers deleting model files immediately afterward never race an open mmap handle.
-            core.queue.async { [weak self] in
+            core.handleEndWarmSession { [weak self] in
                 let status = self?.voiceStatusDictionary() ?? [:]
                 DispatchQueue.main.async { result(status) }
             }
@@ -363,6 +391,12 @@ final class KeyTaoVoiceService {
             selector: #selector(handleAudioRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification,
             object: session
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAudioEngineConfigurationChange(_:)),
+            name: .AVAudioEngineConfigurationChange,
+            object: nil
         )
         nc.addObserver(
             self,
@@ -392,6 +426,30 @@ final class KeyTaoVoiceService {
             self,
             selector: #selector(handleWillEnterForeground),
             name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIScene.didActivateNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIScene.willDeactivateNotification,
             object: nil
         )
     }
@@ -424,25 +482,18 @@ final class KeyTaoVoiceService {
     }
 
     @objc private func handleAudioRouteChange(_ notification: Notification) {
-        let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
-        let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) ?? .unknown
-        let sessionCategory = AVAudioSession.sharedInstance().category
+        core?.handleAudioRouteChange()
+    }
+
+    @objc private func handleAudioEngineConfigurationChange(_ notification: Notification) {
+        let engineObject = notification.object as AnyObject?
         guard let core else { return }
         core.queue.async { [weak self, weak core] in
             guard let self, let core else { return }
-            let fatalReason: Bool
-            switch reason {
-            case .oldDeviceUnavailable, .override, .noSuitableRouteForCategory, .routeConfigurationChange:
-                fatalReason = true
-            case .categoryChange:
-                // Ignore the notification triggered by our own setCategory(.playAndRecord).
-                fatalReason = (sessionCategory != .playAndRecord)
-            default:
-                fatalReason = false
+            if let engineObject, !self.audioCapture.ownsEngine(engineObject) {
+                return
             }
-            if fatalReason || !self.audioCapture.isRunning {
-                core.handleAudioRouteLost()
-            }
+            core.handleAudioConfigurationChange()
         }
     }
 
@@ -460,12 +511,23 @@ final class KeyTaoVoiceService {
 
     @objc private func handleDidEnterBackground() {
         updateForegroundFlag(false)
+        updateActiveFlag(false)
         core?.handleDidEnterBackground()
     }
 
     @objc private func handleWillEnterForeground() {
         updateForegroundFlag(true)
         core?.handleWillEnterForeground()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        updateForegroundFlag(true)
+        updateActiveFlag(true)
+        core?.handleDidBecomeActive()
+    }
+
+    @objc private func handleWillResignActive() {
+        updateActiveFlag(false)
     }
 
     private func readEnabledFlag() -> Bool {
@@ -487,6 +549,19 @@ final class KeyTaoVoiceService {
     private func isForeground() -> Bool {
         foregroundLock.lock()
         let value = appInForeground
+        foregroundLock.unlock()
+        return value
+    }
+
+    private func updateActiveFlag(_ value: Bool) {
+        foregroundLock.lock()
+        appIsActive = value
+        foregroundLock.unlock()
+    }
+
+    private func isActive() -> Bool {
+        foregroundLock.lock()
+        let value = appIsActive
         foregroundLock.unlock()
         return value
     }
