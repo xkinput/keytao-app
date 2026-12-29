@@ -86,6 +86,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (_cloudDialogOpen) {
+      widget.controller.setCloudProfileDialogOpen(false, notify: false);
+    }
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.detachRouteConsumer();
     widget.controller.removeListener(_controllerChanged);
@@ -97,7 +100,21 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _controllerChanged() {
     final c = widget.controller;
-    final reason = _aiDialogScheduled ? null : c.takeAiSubscriptionRequest();
+    if (_shown != c.activePage) {
+      _collapse[_shown]!.value = 0;
+      _shown = c.activePage;
+      _collapse[_shown]!.value = 0;
+      closeSubPages(c);
+    }
+    _schedulePendingRoute();
+    final reason =
+        _aiDialogScheduled ||
+            _cloudDialogOpen ||
+            _routeDrainInFlight ||
+            c.hasPendingRoute ||
+            c.applyingCloudProfile
+        ? null
+        : c.takeAiSubscriptionRequest();
     if (reason != null) {
       _aiDialogScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -106,7 +123,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         if (mounted) _controllerChanged();
       });
     }
-    final loginRequest = _loginDialogScheduled || _aiDialogScheduled
+    final loginRequest =
+        _loginDialogScheduled ||
+            _aiDialogScheduled ||
+            _cloudDialogOpen ||
+            _routeDrainInFlight ||
+            c.hasPendingRoute ||
+            c.applyingCloudProfile
         ? null
         : c.takeAccountLoginRequest();
     if (loginRequest != null) {
@@ -123,13 +146,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         if (mounted) _controllerChanged();
       });
     }
-    if (_shown != c.activePage) {
-      _collapse[_shown]!.value = 0;
-      _shown = c.activePage;
-      _collapse[_shown]!.value = 0;
-      closeSubPages(c);
-    }
-    _schedulePendingRoute();
     if (_aiDialogScheduled) return;
     if (c.isMobile &&
         !_recommendedKeyboardDialogOpen &&
@@ -164,6 +180,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     if (_cloudDialogOpen ||
         c.busy ||
+        c.applyingCloudProfile ||
+        c.mobileKeySoundBusy ||
+        c.schemeSyncBusy ||
         (c.savingTheme && c.pendingCloudProfile != null) ||
         c.loggingIn ||
         (c.pendingCloudProfile == null && c.pendingCloudActiveScheme == null)) {
@@ -173,6 +192,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       if (!mounted ||
           _cloudDialogOpen ||
           c.busy ||
+          c.applyingCloudProfile ||
+          c.mobileKeySoundBusy ||
+          c.schemeSyncBusy ||
           (c.savingTheme && c.pendingCloudProfile != null) ||
           c.loggingIn) {
         return;
@@ -181,50 +203,44 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       final active = c.pendingCloudActiveScheme;
       if (profile == null && active == null) return;
       _cloudDialogOpen = true;
-      final cloudScheme = profile?['active_scheme'] as String?;
-      final confirmed = await showAppDialog<bool>(
-        context,
-        builder: (context) => DialogPane(
-          title: profile != null
-              ? '同步云端账号配置'
-              : '启用${c.packageDisplayName(active!)}？',
-          actions: [
-            AppButton(
-              profile != null ? '暂不应用' : AppStrings.cancel,
-              onPress: () => Navigator.pop(context, false),
-            ),
-            AppButton(
-              profile != null ? '下载并应用' : '启用',
-              rank: ButtonRank.primary,
-              onPress: () => Navigator.pop(context, true),
-            ),
-          ],
-          child: profile != null
-              ? Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: AppSpace.s16,
-                  children: [
-                    const Text('检测到账号云端保存的输入方案、外观与输入设置与当前设备不同。'),
-                    if (cloudScheme != null && cloudScheme.isNotEmpty)
-                      Text(
-                        '云端当前方案：${c.packageDisplayName(cloudScheme)}',
-                        style: AppType.strong,
-                      ),
-                    const Text('点击「下载并应用」将用云端配置更新本机设置；点击「暂不应用」将保留当前设备设置。'),
-                  ],
-                )
-              : const SizedBox.shrink(),
-        ),
-      );
       if (profile != null) {
-        if (confirmed == true) await c.applyCloudProfile();
-        c.dismissCloudProfileOffer();
+        c.setCloudProfileDialogOpen(true);
+        try {
+          await showAppDialog<void>(
+            context,
+            dismissible: false,
+            builder: (context) => _CloudProfileDialog(controller: c),
+          );
+        } finally {
+          _cloudDialogOpen = false;
+          c.setCloudProfileDialogOpen(false);
+        }
       } else {
-        c.dismissCloudActiveScheme();
-        if (confirmed == true) await c.activateSchemePackage(active!);
+        try {
+          final confirmed = await showAppDialog<bool>(
+            context,
+            builder: (context) => DialogPane(
+              title: '启用${c.packageDisplayName(active!)}？',
+              actions: [
+                AppButton(
+                  AppStrings.cancel,
+                  onPress: () => Navigator.pop(context, false),
+                ),
+                AppButton(
+                  '启用',
+                  rank: ButtonRank.primary,
+                  onPress: () => Navigator.pop(context, true),
+                ),
+              ],
+              child: const SizedBox.shrink(),
+            ),
+          );
+          c.dismissCloudActiveScheme();
+          if (confirmed == true) await c.activateSchemePackage(active!);
+        } finally {
+          _cloudDialogOpen = false;
+        }
       }
-      _cloudDialogOpen = false;
       if (mounted) _controllerChanged();
     });
   }
@@ -232,6 +248,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _schedulePendingRoute() {
     final c = widget.controller;
     if (_routeDrainInFlight ||
+        _cloudDialogOpen ||
+        c.applyingCloudProfile ||
         !widget.onboardingReady ||
         !c.bridgeReady ||
         !c.hasPendingRoute) {
@@ -285,7 +303,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       }
     } finally {
       _routeDrainInFlight = false;
-      if (mounted) _schedulePendingRoute();
+      if (mounted) _controllerChanged();
     }
   }
 
@@ -601,5 +619,128 @@ class _PageDeckPreciseDragRecognizer extends HorizontalDragGestureRecognizer {
     final panSlop = computePanSlop(pointerDeviceKind, gestureSettings);
     return globalDistanceMoved.abs() >
         (panSlop > kTouchSlop ? panSlop : kTouchSlop);
+  }
+}
+
+class _CloudProfileDialog extends StatefulWidget {
+  const _CloudProfileDialog({required this.controller});
+  final AppController controller;
+
+  @override
+  State<_CloudProfileDialog> createState() => _CloudProfileDialogState();
+}
+
+class _CloudProfileDialogState extends State<_CloudProfileDialog> {
+  late final Object? _accountId = widget.controller.accountUser?.id;
+  bool _applying = false;
+  bool _closed = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_controllerChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_controllerChanged);
+    super.dispose();
+  }
+
+  bool get _accountChanged => widget.controller.accountUser?.id != _accountId;
+
+  void _close() {
+    if (_closed || !mounted) return;
+    _closed = true;
+    Navigator.of(context).pop();
+  }
+
+  void _controllerChanged() {
+    if (_closed || !mounted) return;
+    if (_accountChanged ||
+        (!_applying && widget.controller.pendingCloudProfile == null)) {
+      _close();
+    }
+  }
+
+  Future<void> _apply() async {
+    if (_closed || _applying) return;
+    setState(() {
+      _applying = true;
+      _error = null;
+    });
+    final applied = await widget.controller.applyCloudProfile();
+    if (_closed || !mounted) return;
+    if (applied ||
+        _accountChanged ||
+        widget.controller.pendingCloudProfile == null) {
+      _close();
+      return;
+    }
+    setState(() {
+      _applying = false;
+      _error = widget.controller.schemeSyncError ?? '应用云端配置失败';
+    });
+  }
+
+  void _refuse() {
+    if (_closed || _applying) return;
+    _closed = true;
+    widget.controller.dismissCloudProfileOffer();
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final cloudScheme = c.pendingCloudProfile?['active_scheme'] as String?;
+    return PopScope(
+      canPop: false,
+      child: _applying
+          ? DialogPane(
+              title: '同步云端账号配置',
+              child: Semantics(
+                container: true,
+                liveRegion: true,
+                label: '正在应用…',
+                child: const ExcludeSemantics(
+                  child: AppProgress(label: '正在应用…'),
+                ),
+              ),
+            )
+          : _error != null
+          ? DialogPane(
+              title: '同步云端账号配置',
+              actions: [
+                AppButton('暂不应用', onPress: _refuse),
+                AppButton('重试', rank: ButtonRank.primary, onPress: _apply),
+              ],
+              child: NoticeBanner(tone: Tone.error, title: _error!),
+            )
+          : DialogPane(
+              title: '同步云端账号配置',
+              actions: [
+                AppButton('暂不应用', onPress: _refuse),
+                AppButton('下载并应用', rank: ButtonRank.primary, onPress: _apply),
+              ],
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s16,
+                children: [
+                  const Text('检测到账号云端保存的输入方案、外观与输入设置与当前设备不同。'),
+                  if (cloudScheme != null && cloudScheme.isNotEmpty)
+                    Text(
+                      '云端当前方案：${c.packageDisplayName(cloudScheme)}',
+                      style: AppType.strong,
+                    ),
+                  const Text(
+                    '点击「下载并应用」将用云端配置更新本机设置；点击「暂不应用」将保留当前设备设置。',
+                  ),
+                ],
+              ),
+            ),
+    );
   }
 }
