@@ -1396,7 +1396,7 @@ mod tests {
         let field = crate::voice::FieldId::IbusContext(701);
         let ctrl_alt = keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT;
 
-        // Helper missing, empty composition: Ctrl+Alt+R follows main's BypassEmptyComposition path.
+        // Helper missing, empty composition: Ctrl+Alt+R goes through Rime and back to the client.
         let empty = super::process_key_event(
             field,
             &session,
@@ -1408,8 +1408,8 @@ mod tests {
             &theme_resolver,
         );
         assert!(
-            matches!(empty.outcome, KeyOutcome::ClearUi),
-            "helper-missing Ctrl+Alt+R with empty composition must match main, got {:?}",
+            matches!(&empty.outcome, KeyOutcome::Publish { accepted: false, state } if state.preedit.is_empty()),
+            "helper-missing Ctrl+Alt+R with empty composition belongs to the client, got {:?}",
             empty.outcome
         );
 

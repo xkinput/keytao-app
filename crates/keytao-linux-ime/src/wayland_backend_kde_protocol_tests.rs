@@ -671,36 +671,13 @@ fn kde_forwarded_key_and_arrival_orders_and_click() {
 #[test]
 fn kde_context_reset_event_cancels_active_voice_dictation() {
     let dir = smoke_fixture::scratch_dir("kde-voice-b2");
-    let helper_script = dir.join("fake-helper.py");
-    std::fs::write(
-        &helper_script,
-        "import json, struct, sys\n\
-         while True:\n\
-             hdr = sys.stdin.buffer.read(5)\n\
-             if len(hdr) < 5: break\n\
-             kind, n = struct.unpack('<BI', hdr)\n\
-             msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
-             if kind == 1:\n\
-                 out = json.dumps({'id': msg['id']}).encode()\n\
-                 sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
-                 sys.stdout.buffer.flush()\n",
-    )
-    .unwrap();
     let _voice_guard = crate::voice::install_test_global_voice(
-        Some(keytao_voice::HelperSpec {
-            program: std::path::PathBuf::from("/usr/bin/env"),
-            args: vec![
-                "python3".into(),
-                "-u".into(),
-                helper_script.display().to_string(),
-            ],
-            mic: true,
-        }),
+        Some(crate::voice::test_fake_helper(&dir, None)),
         Some(std::path::PathBuf::from("/fake/model.gguf")),
     );
 
     let mut compositor = Compositor::new();
-    let context_id = 0xff00_0055;
+    let context_id = 0xff00_0000;
     compositor.activate(context_id);
     compositor.requests();
 
@@ -746,7 +723,7 @@ fn activate_syncs_voice_gate_and_missing_helper_matches_main_with_open_compositi
     crate::reload_bus::set_engine_enabled(true);
     let guard = crate::voice::install_test_global_voice(None, None);
     let mut compositor = Compositor::new();
-    compositor.activate(0xff00_0060);
+    compositor.activate(0xff00_0000);
     compositor.install_keymap();
     compositor.app.session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
     compositor.app.session.set_ascii_mode(false);
@@ -781,13 +758,13 @@ fn activate_syncs_voice_gate_and_missing_helper_matches_main_with_open_compositi
         }),
         None,
     );
-    compositor.activate(0xff00_0061);
+    compositor.activate(0xff00_0001);
     assert!(compositor.app.session.voice_available());
     assert!(compositor.app.session.state().voice_shortcut.is_some());
 
     // Helper removed -> next activation disables it again.
     guard.set_resolvers(None, None);
-    compositor.activate(0xff00_0062);
+    compositor.activate(0xff00_0002);
     assert!(!compositor.app.session.voice_available());
     assert!(compositor.app.session.state().voice_shortcut.is_none());
 }

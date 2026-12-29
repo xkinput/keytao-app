@@ -2307,30 +2307,9 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake-helper.py");
-        std::fs::write(
-            &script,
-            "import json, struct, sys\n\
-             while True:\n\
-                 hdr = sys.stdin.buffer.read(5)\n\
-                 if len(hdr) < 5: break\n\
-                 kind, n = struct.unpack('<BI', hdr)\n\
-                 msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
-                 if kind == 1:\n\
-                     out = json.dumps({'id': msg['id']}).encode()\n\
-                     sys.stdout.buffer.write(struct.pack('<BI', 0x11, len(out)) + out)\n\
-                     sys.stdout.buffer.flush()\n",
-        )
-        .unwrap();
-        let s = script.clone();
+        let helper = crate::voice::test_fake_helper(&dir, None);
         let controller = DaemonVoice::with_resolvers(
-            move || {
-                Some(keytao_voice::HelperSpec {
-                    program: std::path::PathBuf::from("/usr/bin/env"),
-                    args: vec!["python3".into(), "-u".into(), s.display().to_string()],
-                    mic: true,
-                })
-            },
+            move || Some(helper.clone()),
             || Some(std::path::PathBuf::from("/fake/model.gguf")),
             || true,
         );
