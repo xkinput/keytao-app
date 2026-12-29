@@ -1088,6 +1088,10 @@ pub(super) fn recommended_scheme(key: &str) -> Option<&'static RecommendedGitSch
     RECOMMENDED_SCHEMES.iter().find(|entry| entry.key == key)
 }
 
+pub(crate) fn recommended_scheme_repos() -> impl Iterator<Item = (&'static str, &'static str)> {
+    RECOMMENDED_SCHEMES.iter().map(|entry| (entry.key, entry.repo))
+}
+
 /// A repository that the user enters has no schema id, even when it is one of these.
 fn recommendation(config: &GitSchemeConfig) -> Option<&'static RecommendedGitScheme> {
     RECOMMENDED_SCHEMES.iter().find(|entry| {

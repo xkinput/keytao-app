@@ -727,6 +727,12 @@ pub async fn check_scheme_updates(scheme_key: Option<String>) -> Result<Vec<Sche
         .await.map_err(|error| error.to_string())?)
 }
 
+pub async fn scheme_download_sizes() -> Result<std::collections::HashMap<String, u64>, String> {
+    keytao_app_core::cdn::scheme_download_sizes()
+        .await
+        .map(|sizes| sizes.into_iter().collect())
+}
+
 pub fn get_dismissed_scheme_updates() -> Result<std::collections::HashMap<String, String>, String> {
     Ok(runtime::state()?
         .core

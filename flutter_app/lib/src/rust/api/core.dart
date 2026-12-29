@@ -306,6 +306,9 @@ Future<void> downloadSchemePackage({required String schemeKey}) => RustLib
 Future<List<SchemeUpdateDto>> checkSchemeUpdates({String? schemeKey}) =>
     RustLib.instance.api.crateApiCoreCheckSchemeUpdates(schemeKey: schemeKey);
 
+Future<Map<String, BigInt>> schemeDownloadSizes() =>
+    RustLib.instance.api.crateApiCoreSchemeDownloadSizes();
+
 Future<Map<String, String>> getDismissedSchemeUpdates() =>
     RustLib.instance.api.crateApiCoreGetDismissedSchemeUpdates();
 

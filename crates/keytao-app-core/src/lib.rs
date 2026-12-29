@@ -178,28 +178,35 @@ impl Core {
         runtime: AppRuntime,
         download_cancel: tokio::sync::watch::Sender<u64>,
     ) -> Result<Arc<Core>, CoreError> {
-        let loaded = AppOperation::run("app_state_load", || AppState::load(&env.data_dir));
-        let state = match loaded {
-            Ok(state) => state,
+        let loaded = AppOperation::run("app_state_load", || {
+            AppState::load_if_present(&env.data_dir)
+        });
+        let (state, state_file_existed) = match loaded {
+            Ok(Some(state)) => (state, true),
+            Ok(None) => (AppState::default(), false),
             Err(CoreError::Parse(_)) => {
-                AppOperation::run("app_state_quarantine", || -> Result<_, CoreError> {
-                    let mut millis = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|error| CoreError::Other(error.to_string()))?
-                        .as_millis();
-                    let mut quarantine = env
-                        .data_dir
-                        .join(format!("app-state.json.corrupt-{millis}"));
-                    // Preserve earlier quarantines if recovery repeats in one millisecond.
-                    while quarantine.try_exists()? {
-                        millis += 1;
-                        quarantine = env
+                let recovered = AppOperation::run(
+                    "app_state_quarantine",
+                    || -> Result<_, CoreError> {
+                        let mut millis = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_err(|error| CoreError::Other(error.to_string()))?
+                            .as_millis();
+                        let mut quarantine = env
                             .data_dir
                             .join(format!("app-state.json.corrupt-{millis}"));
-                    }
-                    fs::rename(env.data_dir.join("app-state.json"), &quarantine)?;
-                    Ok(AppState::default())
-                })?
+                        // Preserve earlier quarantines if recovery repeats in one millisecond.
+                        while quarantine.try_exists()? {
+                            millis += 1;
+                            quarantine = env
+                                .data_dir
+                                .join(format!("app-state.json.corrupt-{millis}"));
+                        }
+                        fs::rename(env.data_dir.join("app-state.json"), &quarantine)?;
+                        Ok(AppState::default())
+                    },
+                )?;
+                (recovered, true)
             }
             Err(error) => return Err(error),
         };
@@ -225,6 +232,18 @@ impl Core {
         *core.lock_state() = AppOperation::run("app_state_reload", || {
             AppState::load(&core.env.data_dir)
         })?;
+        if matches!(core.env.platform, Platform::Windows | Platform::Linux) && state_file_existed {
+            let mut state = core.lock_state();
+            if !state.onboarding_completed && !state.onboarding_started {
+                let mut next = state.clone();
+                next.onboarding_completed = true;
+                next.onboarding_initialized = true;
+                if let Err(error) = next.save(&core.env.data_dir) {
+                    tracing::warn!(%error, "Failed to persist existing-user desktop onboarding state");
+                }
+                *state = next;
+            }
+        }
         if let Err(error) = AppOperation::run("package_store_migrate", || {
             package_store::PackageStore::new(&core).migrate()
         }) {
@@ -344,6 +363,22 @@ impl Core {
     pub fn initialize_onboarding(&self, local_schema_dir: Option<PathBuf>) -> Result<(), CoreError> {
         if self.lock_state().onboarding_initialized {
             return Ok(());
+        }
+        if matches!(self.env.platform, Platform::Windows | Platform::Linux) {
+            return AppOperation::run("initialize_onboarding", || {
+                let mut state = self.lock_state();
+                if state.onboarding_initialized {
+                    return Ok(());
+                }
+                let mut next = state.clone();
+                if !next.onboarding_completed {
+                    next.onboarding_started = true;
+                }
+                next.onboarding_initialized = true;
+                next.save(&self.env.data_dir)?;
+                *state = next;
+                Ok(())
+            });
         }
         let Some(local_schema_dir) = local_schema_dir else {
             return Ok(());
