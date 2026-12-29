@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 fn swift_fields(name: &str) -> Vec<(&'static str, &'static str)> {
     let swift = include_str!("../../keytao-macos-ime/Sources/KeyTaoIME/ImeTheme.swift");
-    let declaration = format!("struct {name}: Codable {{");
+    let declaration = format!("struct {name}: Codable");
     swift
         .split_once(&declaration)
         .unwrap()
