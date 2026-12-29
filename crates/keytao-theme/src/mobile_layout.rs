@@ -12,7 +12,7 @@
 //! [`resolve_mobile_layout_from_paths`].
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
 
 use crate::{assign, clamp};
 
@@ -405,6 +405,8 @@ pub fn resolve_mobile_layout_from_paths(
 ) -> std::io::Result<MobileLayout> {
     let mut layout = bundled_layout(true);
     let mut loaded_any = false;
+    let mut from_builtin = false;
+    let mut explicit_adaptive_height = None;
     for path in [default_layout_path, user_layout_path]
         .into_iter()
         .flatten()
@@ -415,37 +417,62 @@ pub fn resolve_mobile_layout_from_paths(
             Err(error) => return Err(error),
         };
         loaded_any = true;
-        let source = if content == DEFAULT_MOBILE_LAYOUT_YAML {
-            crate::keyboard_store::default_builtin_yaml()
+        let (source, is_builtin_source) = if content == DEFAULT_MOBILE_LAYOUT_YAML {
+            (
+                Cow::Borrowed(crate::keyboard_store::default_builtin_yaml()),
+                true,
+            )
+        } else if let Some(refreshed) = crate::keyboard_store::current_compiled_builtin(&content) {
+            (Cow::Owned(refreshed), true)
         } else {
-            crate::keyboard_store::current_compiled_builtin(&content).unwrap_or(&content)
+            (Cow::Borrowed(content.as_str()), false)
         };
-        if let Some(partial) = parse_mobile_layout_yaml(source) {
+        from_builtin = is_builtin_source;
+        if let Some(partial) = parse_mobile_layout_yaml(&source) {
+            if partial.adaptive_height.is_some() {
+                explicit_adaptive_height = partial.adaptive_height;
+            }
             layout.apply(partial);
         }
     }
     if !loaded_any {
+        from_builtin = true;
         if let Some(partial) =
             parse_mobile_layout_yaml(crate::keyboard_store::default_builtin_yaml())
         {
+            if partial.adaptive_height.is_some() {
+                explicit_adaptive_height = partial.adaptive_height;
+            }
             layout.apply(partial);
         }
     }
+    layout.built_in = from_builtin;
+    layout.adaptive_height = explicit_adaptive_height.unwrap_or(from_builtin);
     Ok(sanitize(layout))
 }
 
 /// Resolves a mobile keyboard layout directly from a YAML or JSON document
 /// overlaid onto the bundled default layout (unless `inheritsDefaultLayers` is false).
 pub fn resolve_mobile_layout_from_yaml(content: &str) -> MobileLayout {
+    resolve_mobile_layout_from_yaml_with_built_in(content, false)
+}
+
+pub(crate) fn resolve_mobile_layout_from_yaml_with_built_in(
+    content: &str,
+    built_in: bool,
+) -> MobileLayout {
     let overlay = parse_mobile_layout_yaml(content);
     let inherits_default = overlay
         .as_ref()
         .and_then(|partial| partial.inherits_default_layers)
         .unwrap_or(true);
+    let explicit_adaptive = overlay.as_ref().and_then(|partial| partial.adaptive_height);
     let mut layout = bundled_layout(inherits_default);
     if let Some(partial) = overlay {
         layout.apply(partial);
     }
+    layout.built_in = built_in;
+    layout.adaptive_height = explicit_adaptive.unwrap_or(built_in);
     sanitize(layout)
 }
 
@@ -554,6 +581,11 @@ fn sanitize(mut layout: MobileLayout) -> MobileLayout {
         .chain(layout.layers.values_mut().flatten())
         .flatten()
     {
+        key.accessibility_label = key
+            .accessibility_label
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         key.stack_item_height = key.stack_item_height
             .filter(|height| height.is_finite())
             .map(|height| height.clamp(24.0, 96.0));
@@ -985,8 +1017,10 @@ mod tests {
             )));
         for source in [
             include_str!("../keyboards/lssp_3x5.yaml"),
-            include_str!("../keyboards/lssp_4x4.yaml"),
             include_str!("../keyboards/keydo30.yaml"),
+            include_str!("../keyboards/bopomofo.yaml"),
+            include_str!("../keyboards/stroke.yaml"),
+            include_str!("../keyboards/japanese.yaml"),
             "inheritsDefaultLayers: false\nrows: [[{label: 自, value: z}]]",
         ] {
             let layout = resolve_mobile_layout_from_yaml(source);

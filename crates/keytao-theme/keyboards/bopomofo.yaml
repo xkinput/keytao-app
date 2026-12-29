@@ -1,0 +1,79 @@
+version: 2
+
+meta:
+  id: "keytao.bopomofo"
+  name: "注音"
+  author: "KeyTao"
+  description: "大千式注音布局，首行长按输入数字，切英文使用标准 26 键"
+  recommendedSchemas:
+    - "bopomofo"
+    - "bopomofo_tw"
+
+inheritsDefaultLayers: true
+numberRow: hidden
+height: 268
+
+keyGroups:
+  tone:
+    light: { background: "#E9EFFC", foreground: "#111827", hintForeground: "#66718A", borderColor: "#CBD7F0" }
+    dark:  { background: "#2A3447", foreground: "#E5ECFA", hintForeground: "#9AA9C6", borderColor: "#3D4B66" }
+
+rows:
+  - [
+      { label: "ㄅ", accessibilityLabel: "ㄅ", value: "1", rimeValue: "1", hint: "1", longPress: { type: directInput, value: "1" }, alternates: [ { label: "1", action: { type: directInput, value: "1" } }, { label: "!", action: { type: directInput, value: "!" } } ] },
+      { label: "ㄉ", accessibilityLabel: "ㄉ", value: "2", rimeValue: "2", hint: "2", longPress: { type: directInput, value: "2" }, alternates: [ { label: "2", action: { type: directInput, value: "2" } }, { label: "@", action: { type: directInput, value: "@" } } ] },
+      { label: "ˇ", accessibilityLabel: "三声", value: "3", rimeValue: "3", hint: "3", group: tone, longPress: { type: directInput, value: "3" }, alternates: [ { label: "3", action: { type: directInput, value: "3" } }, { label: "#", action: { type: directInput, value: "#" } } ] },
+      { label: "ˋ", accessibilityLabel: "四声", value: "4", rimeValue: "4", hint: "4", group: tone, longPress: { type: directInput, value: "4" }, alternates: [ { label: "4", action: { type: directInput, value: "4" } }, { label: "$", action: { type: directInput, value: "$" } } ] },
+      { label: "ㄓ", accessibilityLabel: "ㄓ", value: "5", rimeValue: "5", hint: "5", longPress: { type: directInput, value: "5" }, alternates: [ { label: "5", action: { type: directInput, value: "5" } }, { label: "%", action: { type: directInput, value: "%" } } ] },
+      { label: "ˊ", accessibilityLabel: "二声", value: "6", rimeValue: "6", hint: "6", group: tone, longPress: { type: directInput, value: "6" }, alternates: [ { label: "6", action: { type: directInput, value: "6" } }, { label: "^", action: { type: directInput, value: "^" } } ] },
+      { label: "˙", accessibilityLabel: "轻声", value: "7", rimeValue: "7", hint: "7", group: tone, longPress: { type: directInput, value: "7" }, alternates: [ { label: "7", action: { type: directInput, value: "7" } }, { label: "&", action: { type: directInput, value: "&" } } ] },
+      { label: "ㄚ", accessibilityLabel: "ㄚ", value: "8", rimeValue: "8", hint: "8", longPress: { type: directInput, value: "8" }, alternates: [ { label: "8", action: { type: directInput, value: "8" } }, { label: "*", action: { type: directInput, value: "*" } } ] },
+      { label: "ㄞ", accessibilityLabel: "ㄞ", value: "9", rimeValue: "9", hint: "9", longPress: { type: directInput, value: "9" }, alternates: [ { label: "9", action: { type: directInput, value: "9" } }, { label: "(", action: { type: directInput, value: "(" } } ] },
+      { label: "ㄢ", accessibilityLabel: "ㄢ", value: "0", rimeValue: "0", hint: "0", longPress: { type: directInput, value: "0" }, alternates: [ { label: "0", action: { type: directInput, value: "0" } }, { label: ")", action: { type: directInput, value: ")" } } ] },
+      { label: "ㄦ", accessibilityLabel: "ㄦ", value: "-", rimeValue: "-", hint: "-", longPress: { type: directInput, value: "-" }, alternates: [ { label: "-", action: { type: directInput, value: "-" } } ] }
+    ]
+  - [
+      { label: "ㄆ", accessibilityLabel: "ㄆ", value: "q", rimeValue: "q", gapLeft: 0.5 },
+      { label: "ㄊ", accessibilityLabel: "ㄊ", value: "w", rimeValue: "w" },
+      { label: "ㄍ", accessibilityLabel: "ㄍ", value: "e", rimeValue: "e" },
+      { label: "ㄐ", accessibilityLabel: "ㄐ", value: "r", rimeValue: "r" },
+      { label: "ㄔ", accessibilityLabel: "ㄔ", value: "t", rimeValue: "t" },
+      { label: "ㄗ", accessibilityLabel: "ㄗ", value: "y", rimeValue: "y" },
+      { label: "ㄧ", accessibilityLabel: "ㄧ", value: "u", rimeValue: "u" },
+      { label: "ㄛ", accessibilityLabel: "ㄛ", value: "i", rimeValue: "i" },
+      { label: "ㄟ", accessibilityLabel: "ㄟ", value: "o", rimeValue: "o" },
+      { label: "ㄣ", accessibilityLabel: "ㄣ", value: "p", rimeValue: "p", gapRight: 0.5 }
+    ]
+  - [
+      { label: "ㄇ", accessibilityLabel: "ㄇ", value: "a", rimeValue: "a", gapLeft: 0.5 },
+      { label: "ㄋ", accessibilityLabel: "ㄋ", value: "s", rimeValue: "s" },
+      { label: "ㄎ", accessibilityLabel: "ㄎ", value: "d", rimeValue: "d" },
+      { label: "ㄑ", accessibilityLabel: "ㄑ", value: "f", rimeValue: "f" },
+      { label: "ㄕ", accessibilityLabel: "ㄕ", value: "g", rimeValue: "g" },
+      { label: "ㄘ", accessibilityLabel: "ㄘ", value: "h", rimeValue: "h" },
+      { label: "ㄨ", accessibilityLabel: "ㄨ", value: "j", rimeValue: "j" },
+      { label: "ㄜ", accessibilityLabel: "ㄜ", value: "k", rimeValue: "k" },
+      { label: "ㄠ", accessibilityLabel: "ㄠ", value: "l", rimeValue: "l" },
+      { label: "ㄤ", accessibilityLabel: "ㄤ", value: ";", rimeValue: ";", gapRight: 0.5 }
+    ]
+  - [
+      { label: "ㄈ", accessibilityLabel: "ㄈ", value: "z", rimeValue: "z" },
+      { label: "ㄌ", accessibilityLabel: "ㄌ", value: "x", rimeValue: "x" },
+      { label: "ㄏ", accessibilityLabel: "ㄏ", value: "c", rimeValue: "c" },
+      { label: "ㄒ", accessibilityLabel: "ㄒ", value: "v", rimeValue: "v" },
+      { label: "ㄖ", accessibilityLabel: "ㄖ", value: "b", rimeValue: "b" },
+      { label: "ㄙ", accessibilityLabel: "ㄙ", value: "n", rimeValue: "n" },
+      { label: "ㄩ", accessibilityLabel: "ㄩ", value: "m", rimeValue: "m" },
+      { label: "ㄝ", accessibilityLabel: "ㄝ", value: ",", rimeValue: "," },
+      { label: "ㄡ", accessibilityLabel: "ㄡ", value: ".", rimeValue: "." },
+      { label: "ㄥ", accessibilityLabel: "ㄥ", value: "/", rimeValue: "/" },
+      { label: "⌫", accessibilityLabel: "删除", action: { type: backspace } }
+    ]
+  - [
+      { label: "123", accessibilityLabel: "数字", weight: 1.5, action: { type: keyboardMode, value: numbers }, longPress: { type: nextInputMethod } },
+      { label: "中/英", accessibilityLabel: "切换中英文", weight: 1.5, action: { type: mode, value: toggle } },
+      { label: "空格", accessibilityLabel: "空格", weight: 4.6, action: { type: space }, swipeDown: { type: reset } },
+      { label: "，", accessibilityLabel: "逗号", value: "，", asciiLabel: ",", asciiValue: ",", hint: "!", weight: 1.0, longPress: { type: directInput, value: "！" }, asciiLongPress: { type: directInput, value: "!" }, alternates: [ { label: "！", action: { type: directInput, value: "！" } }, { label: "？", action: { type: directInput, value: "？" } }, { label: "；", action: { type: directInput, value: "；" } }, { label: "：", action: { type: directInput, value: "：" } }, { label: "⚙", action: { type: openPage, value: settings } }, { label: "布局", action: { type: floating } }, { label: "#+=", action: { type: keyboardMode, value: "symbols:last" } } ] },
+      { label: "。", accessibilityLabel: "句号", value: "。", asciiLabel: ".", asciiValue: ".", hint: "?", weight: 1.0, longPress: { type: directInput, value: "？" }, asciiLongPress: { type: directInput, value: "?" }, alternates: [ { label: "？", action: { type: directInput, value: "？" } }, { label: "…", action: { type: directInput, value: "…" } }, { label: "、", action: { type: directInput, value: "、" } }, { label: "~", action: { type: directInput, value: "~" } } ] },
+      { label: "↵", accessibilityLabel: "换行", weight: 1.5, action: { type: enter }, alternates: [ { label: "↵", action: { type: enter } }, { label: "悬浮", action: { type: floating } } ] }
+    ]
