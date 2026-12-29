@@ -1,4 +1,6 @@
 {
+  "builtIn": true,
+  "adaptiveHeight": true,
   "keyboardHeightDp": 238,
   "candidateBarHeightDp": 50,
   "keyboardBottomInsetDp": 0,

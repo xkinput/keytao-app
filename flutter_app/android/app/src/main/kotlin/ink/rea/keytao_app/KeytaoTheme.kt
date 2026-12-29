@@ -236,12 +236,14 @@ data class KeytaoKeyStyle(
         } ?: background
         val fg = group.foreground?.let(KeytaoColor::fromHex) ?: foreground
         val hint = group.hintForeground?.let(KeytaoColor::fromHex) ?: hintForeground
+        val swipeHint = group.hintForeground?.let(KeytaoColor::fromHex) ?: swipeHintForeground
         val border = group.borderColor?.let(KeytaoColor::fromHex) ?: borderColor
         val nextBorderWidth = if (group.borderColor != null && borderWidth <= 0f) 1f else borderWidth
         return copy(
             background = bg,
             foreground = fg,
             hintForeground = hint,
+            swipeHintForeground = swipeHint,
             borderColor = border,
             borderWidth = nextBorderWidth,
             // A group background replaces the whole fill, as in the preview.

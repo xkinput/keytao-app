@@ -410,12 +410,40 @@ class KeytaoAnyFontInstrumentedTest {
                 toggle = true,
             ),
         )
+        val keyboards = listOf(
+            KeytaoKeyboardOption("keytao.qwerty26", "标准 26 键", current = false, recommended = false),
+            KeytaoKeyboardOption(
+                id = "keytao.keytao26",
+                name = "键道6",
+                current = true,
+                recommended = true,
+                variants = listOf(
+                    KeytaoKeyboardVariantOption("keytao.keytao26#main", "26 键", current = false, recommended = true),
+                    KeytaoKeyboardVariantOption("keytao.keytao26#semicolon", "分号键盘", current = true, recommended = true),
+                ),
+                lastVariantId = "semicolon",
+            ),
+            KeytaoKeyboardOption("keytao.bopomofo", "注音", current = false, recommended = false),
+            KeytaoKeyboardOption("keytao.stroke", "笔画", current = false, recommended = false),
+            KeytaoKeyboardOption(
+                id = "keytao.japanese",
+                name = "日语",
+                current = false,
+                recommended = false,
+                variants = listOf(
+                    KeytaoKeyboardVariantOption("keytao.japanese#main", "12 键", current = false, recommended = false),
+                    KeytaoKeyboardVariantOption("keytao.japanese#romaji", "26 键", current = false, recommended = false),
+                ),
+                lastVariantId = "main",
+            ),
+        )
         return KeytaoRimeOptionsState(
             schemas = schemas,
             currentSchema = schemas[0],
             englishSchemaId = null,
             switches = switches,
             options = mapOf("s2s" to true, "hint_code" to true, "full_shape" to false, "emoji" to true),
+            keyboards = keyboards,
         )
     }
 
@@ -764,6 +792,22 @@ class KeytaoAnyFontInstrumentedTest {
         val failures = mutableListOf<Failure>()
         val baselines = mutableListOf<BaselineSample>()
         val baseConfig = KeytaoAndroidImeConfig.load(baseContext)
+        val defaultRootJson = JSONObject(
+            baseContext.resources.openRawResource(R.raw.keytao_android_ime).bufferedReader().use { it.readText() },
+        )
+        val tempKeyboardFile = File(baseContext.cacheDir, "any-font-keyboard-resolve.yaml")
+        val newKeyboardLayouts = listOf(
+            "keytao.bopomofo" to "注音",
+            "keytao.stroke" to "笔画",
+            "keytao.japanese#main" to "日语 12 键",
+            "keytao.japanese#romaji" to "日语 26 键",
+        ).map { (refId, label) ->
+            assertTrue("Failed to apply built-in keyboard $refId", KeytaoNativeBridge.applyKeyboard(tempKeyboardFile.absolutePath, refId))
+            val resolvedJson = KeytaoNativeBridge.resolveKeyboardJson(null, tempKeyboardFile.absolutePath)
+            assertTrue("Failed to resolve built-in keyboard $refId", !resolvedJson.isNullOrBlank())
+            Triple(refId, label, KeytaoAndroidImeConfig.parseSources(JSONObject(resolvedJson!!), null, defaultRootJson))
+        }
+        tempKeyboardFile.delete()
 
         // Helper to measure & render the full keyboard + floating code + key bubble + PressFx
         fun renderKeyboardScene(
@@ -1258,6 +1302,112 @@ class KeytaoAnyFontInstrumentedTest {
 
         composeContactSheet("Android Heights, Modes & System Scale 2.0 ($phase)", heightsTiles, 2, File(outDir, "heights-modes-test-fonts-$phase.png"))
         heightsTiles.forEach { it.second.recycle() }
+
+        // === Sheet 8: New keyboards (注音, 笔画, 日语 12 键, 日语 26 键) across 13 themes (light+dark), 6 test fonts, scales & modes ===
+        val newKbTiles = mutableListOf<Pair<String, Bitmap>>()
+        val tabletWidthPx = (800f * density).roundToInt()
+        for ((refId, kbLabel, kbCfg) in newKeyboardLayouts) {
+            for (bundle in builtInLight) {
+                val bmp = renderKeyboardScene(
+                    baseContext,
+                    bundle.theme,
+                    kbCfg,
+                    portraitWidthPx,
+                    "$refId-${bundle.id}-light",
+                    withFloatingCode = false,
+                    withBubble = false,
+                )
+                if (bundle.id == "keytao.flow") {
+                    newKbTiles += "$kbLabel (flow light)" to bmp
+                } else {
+                    bmp.recycle()
+                }
+            }
+            for (bundle in builtInDark) {
+                val bmp = renderKeyboardScene(
+                    baseContext,
+                    bundle.theme,
+                    kbCfg,
+                    portraitWidthPx,
+                    "$refId-${bundle.id}-dark",
+                    withFloatingCode = false,
+                    withBubble = false,
+                )
+                if (bundle.id == "keytao.flow") {
+                    newKbTiles += "$kbLabel (flow dark)" to bmp
+                } else {
+                    bmp.recycle()
+                }
+            }
+            for ((fontName, fontTheme) in testFonts) {
+                renderKeyboardScene(
+                    baseContext,
+                    fontTheme,
+                    kbCfg,
+                    portraitWidthPx,
+                    "$refId-font-$fontName",
+                    withFloatingCode = false,
+                    withBubble = false,
+                ).recycle()
+                renderKeyboardScene(
+                    sys2Ctx,
+                    fontTheme,
+                    kbCfg,
+                    portraitWidthPx,
+                    "$refId-font-$fontName-sys2.0",
+                    withFloatingCode = false,
+                    withBubble = false,
+                ).recycle()
+            }
+            // Number row on, compact landscape, one-handed, floating, and tablet width.
+            renderKeyboardScene(
+                sys2Ctx,
+                tallTheme,
+                kbCfg.copy(numberRowEnabled = true),
+                portraitWidthPx,
+                "$refId-numrow-tall-sys2.0",
+                withFloatingCode = false,
+                withBubble = false,
+            ).recycle()
+            renderKeyboardScene(
+                sys2Ctx,
+                tallTheme,
+                kbCfg.fittedToCompactLandscape(412),
+                landscapeWidthPx,
+                "$refId-landscape-tall-sys2.0",
+                withFloatingCode = false,
+                withBubble = false,
+            ).recycle()
+            renderKeyboardScene(
+                sys2Ctx,
+                tallTheme,
+                kbCfg.scaledForOneHanded(0.78f),
+                (portraitWidthPx * 0.78f).roundToInt(),
+                "$refId-onehanded-tall-sys2.0",
+                withFloatingCode = false,
+                withBubble = false,
+            ).recycle()
+            renderKeyboardScene(
+                sys2Ctx,
+                flatTheme,
+                kbCfg.scaledForFloating(FloatingKeyboardProfile(enabled = true, scale = 0.75f), false),
+                (portraitWidthPx * 0.75f).roundToInt(),
+                "$refId-floating-flat-sys2.0",
+                withFloatingCode = false,
+                withBubble = false,
+            ).recycle()
+            renderKeyboardScene(
+                baseContext,
+                ridgeTheme,
+                kbCfg.fittedToDefaultHeight(screenHeightDp = 1194, wide = true),
+                tabletWidthPx,
+                "$refId-tablet-ridge",
+                withFloatingCode = false,
+                withBubble = false,
+            ).recycle()
+        }
+        composeContactSheet("Android New Keyboards (注音 / 笔画 / 日语) ($phase)", newKbTiles, 2, File(outDir, "new-keyboards-any-font-$phase.png"))
+        newKbTiles.forEach { it.second.recycle() }
 
         // Write failure report & baseline dump
         val failureFile = File(outDir, "failures-$phase.txt")

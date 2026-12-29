@@ -114,15 +114,16 @@ internal object KeytaoRowLayout {
         ignoreGaps: Boolean = false,
     ): Float {
         var activeLeadingSpans = mutableListOf<Pair<Float, Int>>()
+        var activeTrailingSpans = mutableListOf<Pair<Float, Int>>()
         var bestUnitWidth = Float.POSITIVE_INFINITY
         var found = false
         for (row in rows) {
-            val effectiveKeyCount = activeLeadingSpans.size + row.size
+            val effectiveKeyCount = activeLeadingSpans.size + row.size + activeTrailingSpans.size
             if (effectiveKeyCount > 0) {
                 val rowWeightSum = row.sumOf { slotWeight(it, ignoreGaps).toDouble() }.toFloat().coerceAtLeast(1f)
-                val effectiveWeight = (
-                    activeLeadingSpans.sumOf { it.first.toDouble() }.toFloat() + rowWeightSum
-                ).coerceAtLeast(1f)
+                val leadingWeight = activeLeadingSpans.sumOf { it.first.toDouble() }.toFloat()
+                val trailingWeight = activeTrailingSpans.sumOf { it.first.toDouble() }.toFloat()
+                val effectiveWeight = (leadingWeight + rowWeightSum + trailingWeight).coerceAtLeast(1f)
                 val gapWidth = horizontalGap * (effectiveKeyCount - 1).coerceAtLeast(0)
                 val availableWidth = (viewWidth - outerInset * 2f - gapWidth).coerceAtLeast(1f)
                 val candidate = availableWidth / effectiveWeight
@@ -133,10 +134,17 @@ internal object KeytaoRowLayout {
             }
             val nextLeadingSpans = row.takeWhile { it.rowSpan.coerceIn(1, 8) > 1 }
                 .map { slotWeight(it, ignoreGaps) to (it.rowSpan.coerceIn(1, 8) - 1) }
+            val nextTrailingSpans = row.drop(nextLeadingSpans.size)
+                .takeLastWhile { it.rowSpan.coerceIn(1, 8) > 1 }
+                .map { slotWeight(it, ignoreGaps) to (it.rowSpan.coerceIn(1, 8) - 1) }
             activeLeadingSpans = activeLeadingSpans.mapNotNull { (w, rem) ->
                 if (rem - 1 > 0) w to (rem - 1) else null
             }.toMutableList()
             activeLeadingSpans.addAll(nextLeadingSpans)
+            activeTrailingSpans = activeTrailingSpans.mapNotNull { (w, rem) ->
+                if (rem - 1 > 0) w to (rem - 1) else null
+            }.toMutableList()
+            activeTrailingSpans.addAll(nextTrailingSpans)
         }
         if (!found) return defaultUnitWidth
         return bestUnitWidth.coerceAtLeast(minUnitWidth)
@@ -150,13 +158,15 @@ internal object KeytaoRowLayout {
         horizontalGap: Float,
         fillWidth: Boolean,
         leadingSpanWeights: List<Float> = emptyList(),
+        trailingSpanWeights: List<Float> = emptyList(),
         ignoreGaps: Boolean = false,
     ): List<KeyHorizontalPlacement> {
         if (row.isEmpty()) return emptyList()
         val leadingWeight = leadingSpanWeights.sumOf { it.toDouble() }.toFloat()
+        val trailingWeight = trailingSpanWeights.sumOf { it.toDouble() }.toFloat()
         val rowWeightSum = row.sumOf { slotWeight(it, ignoreGaps).toDouble() }.toFloat().coerceAtLeast(1f)
-        val totalWeight = (leadingWeight + rowWeightSum).coerceAtLeast(1f)
-        val effectiveKeyCount = leadingSpanWeights.size + row.size
+        val totalWeight = (leadingWeight + rowWeightSum + trailingWeight).coerceAtLeast(1f)
+        val effectiveKeyCount = leadingSpanWeights.size + row.size + trailingSpanWeights.size
         val gapWidth = horizontalGap * (effectiveKeyCount - 1).coerceAtLeast(0)
         val rowWidth = if (fillWidth) {
             maximumRowWidth
