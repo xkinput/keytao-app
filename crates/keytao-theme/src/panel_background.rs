@@ -727,6 +727,15 @@ mod tests {
         );
         assert!(below(&one, 43) <= 3);
 
+        // At 2x the soft shadow still ends within 44 px, like the macOS panel.
+        let shadow = keytao_theme::resolved_panel_shadow(true, &[layer(41, 12.0, 32.0), layer(20, 2.0, 6.0)]).unwrap();
+        let (large, inset) = shadow_backdrop(200, 80, 24.0, &shadow, 2.0).unwrap();
+        assert_eq!(inset, 88);
+        let below_1 = large.pixel(inset + 100, inset + 81).unwrap().alpha();
+        let below_44 = large.pixel(inset + 100, inset + 124).unwrap().alpha();
+        assert!((35..=50).contains(&below_1), "below_1={below_1}");
+        assert!(below_44 <= 2, "below_44={below_44}");
+
         // Vector chevron and correction arrow draw centered visible pixels.
         let mut icon = Pixmap::new(60, 60).unwrap();
         let fg = RgbaColor {
