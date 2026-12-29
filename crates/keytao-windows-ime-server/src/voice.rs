@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use keytao_core::ai_shortcuts::{AiShortcutPlatform, VoiceEngine, read_voice_engine_for_platform};
 use keytao_ime_ipc::{EngineError, Response, VoicePhase, VoiceView};
 use keytao_voice::{Dictation, HelperSpec, Phase};
 use parking_lot::{Condvar, Mutex};
@@ -24,6 +25,29 @@ const WATCHDOG_MAX_SLEEP: Duration = Duration::from_millis(500);
 const MAX_PENDING_FINISHED: usize = 8;
 
 type ModelResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+type SelectedModelResolver =
+    Arc<dyn Fn() -> (Option<VoiceEngine>, Option<PathBuf>) + Send + Sync>;
+
+pub(crate) fn resolve_selected_model_in(
+    models_root: &Path,
+    control_root: &Path,
+) -> (VoiceEngine, Option<PathBuf>) {
+    let engine = read_voice_engine_for_platform(control_root, AiShortcutPlatform::Windows);
+    let model = keytao_core::speech_models::read_selected(
+        models_root,
+        control_root,
+        AiShortcutPlatform::Windows,
+    )
+    .map(|model| model.model_path);
+    (engine, model)
+}
+
+pub(crate) fn missing_model_text(engine: VoiceEngine) -> &'static str {
+    match engine {
+        VoiceEngine::TinyAsr => "还没有 TinyASR 模型",
+        VoiceEngine::SenseVoice | VoiceEngine::System => "还没有 SenseVoice 模型",
+    }
+}
 
 /// Resolve the helper binary adjacent to the server executable.
 pub(crate) fn helper_path_beside(server_exe: &Path) -> Option<PathBuf> {
@@ -92,10 +116,11 @@ struct VoiceInner {
     last_activity: Option<Instant>,
     pending_finished: VecDeque<(u64, String)>,
     last_finished_id: u64,
+    selected_engine: Option<VoiceEngine>,
     watchdog_running: bool,
     shutting_down: bool,
     silent_timeout: Duration,
-    model_resolver: ModelResolver,
+    model_resolver: SelectedModelResolver,
 }
 
 impl VoiceInner {
@@ -167,11 +192,19 @@ impl VoiceInner {
             Some((fin_id, fin_text)) => (Some(*fin_id), Some(fin_text.clone())),
             None => (None, None),
         };
+        let text = if view.phase == Phase::NoModel && view.text.is_empty() {
+            self.selected_engine
+                .map(missing_model_text)
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            view.text
+        };
         VoiceView {
             epoch: view.epoch,
             dictation: if dictation_active { view.dictation } else { 0 },
             phase: map_phase(view.phase),
-            text: view.text,
+            text,
             level: view.level,
             finished_id,
             finished,
@@ -197,14 +230,32 @@ impl VoiceManager {
             args: Vec::new(),
             mic: true,
         });
-        Self::with_config(
+        Self::with_selected_config(
             spec,
             SILENT_CLIENT_TIMEOUT,
             Arc::new(|| {
-                keytao_core::speech_models::read_default_installed(
-                    keytao_core::speech_models::SENSEVOICE_SMALL_ID,
-                )
-                .map(|model| model.model_path)
+                let Some(control_root) = keytao_core::default_user_data_dir() else {
+                    return (
+                        Some(VoiceEngine::default_for_platform(
+                            AiShortcutPlatform::Windows,
+                        )),
+                        None,
+                    );
+                };
+                let engine = read_voice_engine_for_platform(
+                    &control_root,
+                    AiShortcutPlatform::Windows,
+                );
+                let model = keytao_core::speech_models::default_models_dir()
+                    .and_then(|models_root| {
+                        keytao_core::speech_models::read_selected(
+                            &models_root,
+                            &control_root,
+                            AiShortcutPlatform::Windows,
+                        )
+                    })
+                    .map(|model| model.model_path);
+                (Some(engine), model)
             }),
         )
     }
@@ -214,6 +265,18 @@ impl VoiceManager {
         silent_timeout: Duration,
         model_resolver: ModelResolver,
     ) -> Arc<Self> {
+        Self::with_selected_config(
+            helper_spec,
+            silent_timeout,
+            Arc::new(move || (None, model_resolver())),
+        )
+    }
+
+    pub(crate) fn with_selected_config(
+        helper_spec: Option<HelperSpec>,
+        silent_timeout: Duration,
+        model_resolver: SelectedModelResolver,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(VoiceInner {
                 dictation: None,
@@ -222,6 +285,7 @@ impl VoiceManager {
                 last_activity: None,
                 pending_finished: VecDeque::new(),
                 last_finished_id: 0,
+                selected_engine: None,
                 watchdog_running: false,
                 shutting_down: false,
                 silent_timeout,
@@ -252,7 +316,7 @@ impl VoiceManager {
         else {
             return Response::Err(EngineError::Unsupported);
         };
-        let model = model_resolver();
+        let (selected_engine, model) = model_resolver();
 
         let (view, start_watchdog) = {
             let mut inner = self.inner.lock();
@@ -272,6 +336,7 @@ impl VoiceManager {
             }
             inner.owner = Some(session_id);
             inner.last_activity = Some(Instant::now());
+            inner.selected_engine = selected_engine;
             inner
                 .dictation
                 .get_or_insert_with(|| Dictation::new(spec))
@@ -1225,6 +1290,323 @@ while True:
         }));
 
         mgr.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn write_manifest_json(
+        models_root: &Path,
+        id: &str,
+        version: &str,
+        dir: &str,
+        file_name: &str,
+        size: u64,
+        sha256: &str,
+        format: &str,
+    ) {
+        let json = format!(
+            r#"{{"version":"{version}","dir":"{dir}","fileName":"{file_name}","size":{size},"sha256":"{sha256}","format":"{format}"}}"#
+        );
+        fs::write(
+            keytao_core::speech_models::manifest_path(models_root, id).unwrap(),
+            json,
+        )
+        .unwrap();
+    }
+
+    fn write_test_sensevoice(models_root: &Path) -> PathBuf {
+        use keytao_core::speech_models::{
+            SENSEVOICE_SMALL_FILE, SENSEVOICE_SMALL_FORMAT, SENSEVOICE_SMALL_ID, version_dir,
+        };
+        let ver = version_dir(models_root, SENSEVOICE_SMALL_ID, "sv1").unwrap();
+        fs::create_dir_all(&ver).unwrap();
+        let file = ver.join(SENSEVOICE_SMALL_FILE);
+        fs::write(&file, b"sv-model").unwrap();
+        write_manifest_json(
+            models_root,
+            SENSEVOICE_SMALL_ID,
+            "sv1",
+            "sv1",
+            SENSEVOICE_SMALL_FILE,
+            8,
+            &"a".repeat(64),
+            SENSEVOICE_SMALL_FORMAT,
+        );
+        file
+    }
+
+    fn write_test_tinyasr(models_root: &Path, include_en: bool) -> PathBuf {
+        use keytao_core::speech_models::{
+            TINYASR_CONFIG_FILE, TINYASR_CONFIG_FORMAT, TINYASR_ID, version_dir,
+        };
+        use keytao_core::tinyasr::{
+            TINYASR_LID_FILE, TINYASR_LID_FORMAT, TINYASR_LID_ID, TINYASR_PACK_FORMAT,
+            TINYASR_VAD_FILE, TINYASR_VAD_FORMAT, TINYASR_VAD_ID, TinyAsrConfig,
+            TinyAsrConfigLanguage, ZH_SIMPLIFIED_CODE, write_config_to_path,
+        };
+        let mut items: Vec<(&str, &str, &str, &[u8], &str)> = vec![
+            ("tinyasr-zh", "p1", "zh.tzf", b"zh-pack", TINYASR_PACK_FORMAT),
+            (TINYASR_LID_ID, "l1", TINYASR_LID_FILE, b"lid", TINYASR_LID_FORMAT),
+            (TINYASR_VAD_ID, "d1", TINYASR_VAD_FILE, b"vad", TINYASR_VAD_FORMAT),
+        ];
+        if include_en {
+            items.push((
+                "tinyasr-en-es-it-pt",
+                "p2",
+                "en-es-it-pt.tzf",
+                b"en-pack",
+                TINYASR_PACK_FORMAT,
+            ));
+        }
+        let sha_b = "b".repeat(64);
+        for (id, d, f, payload, fmt) in items {
+            let ver = version_dir(models_root, id, d).unwrap();
+            fs::create_dir_all(&ver).unwrap();
+            fs::write(ver.join(f), payload).unwrap();
+            write_manifest_json(models_root, id, d, d, f, payload.len() as u64, &sha_b, fmt);
+        }
+        let mut languages = vec![TinyAsrConfigLanguage {
+            id: "zh".into(),
+            code: ZH_SIMPLIFIED_CODE.into(),
+            lid: "zh".into(),
+            pack: "tinyasr-zh/p1/zh.tzf".into(),
+        }];
+        if include_en {
+            languages.push(TinyAsrConfigLanguage {
+                id: "en".into(),
+                code: "en".into(),
+                lid: "en".into(),
+                pack: "tinyasr-en-es-it-pt/p2/en-es-it-pt.tzf".into(),
+            });
+        }
+        let cfg = TinyAsrConfig {
+            format: TINYASR_CONFIG_FORMAT.into(),
+            languages,
+            lid: format!("{TINYASR_LID_ID}/l1/{TINYASR_LID_FILE}"),
+            vad: format!("{TINYASR_VAD_ID}/d1/{TINYASR_VAD_FILE}"),
+        };
+        let (bytes, version, sha256) = cfg.content_version().unwrap();
+        let ver = version_dir(models_root, TINYASR_ID, &version).unwrap();
+        fs::create_dir_all(&ver).unwrap();
+        let cfg_path = ver.join(TINYASR_CONFIG_FILE);
+        write_config_to_path(&cfg, &cfg_path).unwrap();
+        write_manifest_json(
+            models_root,
+            TINYASR_ID,
+            &version,
+            &version,
+            TINYASR_CONFIG_FILE,
+            bytes.len() as u64,
+            &sha256,
+            TINYASR_CONFIG_FORMAT,
+        );
+        cfg_path
+    }
+
+    fn write_voice_setting(control_root: &Path, raw: Option<&str>) {
+        let p = control_root.join("keytao-ime.json");
+        match raw {
+            None => {
+                let _ = fs::remove_file(&p);
+            }
+            Some(v) => fs::write(&p, format!(r#"{{"voiceEngine":"{v}"}}"#)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn windows_selection_matrix_covers_missing_sensevoice_tinyasr_nonsense() {
+        let dir = temp_dir("win-matrix");
+        let control = dir.join("control");
+        let m_none = dir.join("m-none");
+        let m_sv = dir.join("m-sv");
+        let m_ta = dir.join("m-ta");
+        let m_both = dir.join("m-both");
+        for d in [&control, &m_none, &m_sv, &m_ta, &m_both] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let sv_only = write_test_sensevoice(&m_sv);
+        let ta_only = write_test_tinyasr(&m_ta, false);
+        let sv_both = write_test_sensevoice(&m_both);
+        let ta_both = write_test_tinyasr(&m_both, false);
+
+        for (setting, exp_eng, exp_none, exp_sv, exp_ta, exp_both) in [
+            (
+                None,
+                VoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("sensevoice"),
+                VoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("nonsense"),
+                VoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("system"),
+                VoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("tinyasr"),
+                VoiceEngine::TinyAsr,
+                None,
+                None,
+                Some(ta_only.clone()),
+                Some(ta_both.clone()),
+            ),
+        ] {
+            write_voice_setting(&control, setting);
+            assert_eq!(resolve_selected_model_in(&m_none, &control), (exp_eng, exp_none));
+            assert_eq!(resolve_selected_model_in(&m_sv, &control), (exp_eng, exp_sv));
+            assert_eq!(resolve_selected_model_in(&m_ta, &control), (exp_eng, exp_ta));
+            assert_eq!(resolve_selected_model_in(&m_both, &control), (exp_eng, exp_both));
+        }
+
+        assert_eq!(missing_model_text(VoiceEngine::SenseVoice), "还没有 SenseVoice 模型");
+        assert_eq!(missing_model_text(VoiceEngine::TinyAsr), "还没有 TinyASR 模型");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_voice_manager_reports_engine_missing_switches_between_dictations_and_replaces_text() {
+        let dir = temp_dir("win-switch");
+        let models = dir.join("models");
+        let control = dir.join("control");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&control).unwrap();
+        let log_path = dir.join("starts.log");
+        let log_str = log_path.to_string_lossy().replace('\\', "\\\\");
+        let fake = write_fake_helper(
+            &dir,
+            "switch-helper.py",
+            &format!(
+                r#"
+log = open(r'{log_str}', 'a', buffering=1)
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    t, payload = frame
+    if t == 1:
+        did = payload['id']
+        log.write(payload['model'] + '\n')
+        write_frame(0x11, {{'id': did}})
+        write_frame(0x12, {{'id': did, 'fixed': '旧中文文本', 'open': '', 'level': 0.5, 'heard': True}})
+        time.sleep(0.03)
+        write_frame(0x12, {{'id': did, 'fixed': 'hi', 'open': '', 'level': 0.4, 'heard': True}})
+    elif t == 3:
+        did = payload['id']
+        write_frame(0x13, {{'id': did, 'text': 'hi'}})
+        write_frame(0x14, {{'id': did, 'text': 'replaced result'}})
+    elif t == 4:
+        pass
+"#
+            ),
+        );
+
+        let models_cl = models.clone();
+        let control_cl = control.clone();
+        let mgr = VoiceManager::with_selected_config(
+            Some(HelperSpec {
+                program: fake,
+                args: vec![],
+                mic: true,
+            }),
+            Duration::from_secs(5),
+            Arc::new(move || {
+                let (eng, path) = resolve_selected_model_in(&models_cl, &control_cl);
+                (Some(eng), path)
+            }),
+        );
+
+        // 1. Old installation (no setting), no model -> NoModel naming SenseVoice.
+        let Response::Voice(v_missing_sv) = mgr.toggle(1) else {
+            panic!("expected Voice");
+        };
+        assert_eq!(v_missing_sv.phase, VoicePhase::NoModel);
+        assert_eq!(v_missing_sv.text, "还没有 SenseVoice 模型");
+        let _ = mgr.cancel(1);
+
+        // 2. Install SenseVoice only; select TinyASR -> NoModel naming TinyASR (never falls back!).
+        let sv_path = write_test_sensevoice(&models);
+        write_voice_setting(&control, Some("tinyasr"));
+        let Response::Voice(v_missing_ta) = mgr.toggle(1) else {
+            panic!("expected Voice");
+        };
+        assert_eq!(v_missing_ta.phase, VoicePhase::NoModel);
+        assert_eq!(v_missing_ta.text, "还没有 TinyASR 模型");
+        let _ = mgr.cancel(1);
+
+        // 3. Switch back to SenseVoice (no setting) -> Dictation 1 uses SenseVoice and replaces text on takeover.
+        write_voice_setting(&control, None);
+        let Response::Voice(d1) = mgr.toggle(1) else {
+            panic!("expected Voice");
+        };
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(
+                mgr.poll(1, 0),
+                Response::Voice(v) if v.phase == VoicePhase::Listening && v.text == "hi"
+            )
+        }));
+        let _ = mgr.toggle(1);
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(
+                mgr.poll(1, 0),
+                Response::Voice(v) if v.finished_id == Some(d1.dictation) && v.finished.as_deref() == Some("replaced result")
+            )
+        }));
+        let _ = mgr.poll(1, d1.dictation);
+
+        // 4. Install TinyASR v1, switch setting -> Dictation 2 uses TinyASR v1 without restart!
+        let ta_v1 = write_test_tinyasr(&models, false);
+        write_voice_setting(&control, Some("tinyasr"));
+        let _ = mgr.toggle(1);
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(mgr.poll(1, 0), Response::Voice(v) if v.phase == VoicePhase::Listening)
+        }));
+        let _ = mgr.cancel(1);
+
+        // 5. Update TinyASR languages (v2) -> Dictation 3 uses TinyASR v2 without restart!
+        let ta_v2 = write_test_tinyasr(&models, true);
+        assert_ne!(ta_v1, ta_v2);
+        let _ = mgr.toggle(1);
+        assert!(wait_for(Duration::from_secs(3), || {
+            matches!(mgr.poll(1, 0), Response::Voice(v) if v.phase == VoicePhase::Listening)
+        }));
+        let _ = mgr.cancel(1);
+
+        mgr.shutdown();
+
+        let starts: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                sv_path.to_string_lossy().into_owned(),
+                ta_v1.to_string_lossy().into_owned(),
+                ta_v2.to_string_lossy().into_owned(),
+            ]
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }
