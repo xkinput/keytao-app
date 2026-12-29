@@ -1334,7 +1334,17 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
         }
         let mut total_rows = 0usize;
         let mut total_keys = 0usize;
-        validate_keyboard_rows_and_layers(object, true, false, &mut total_rows, &mut total_keys)?;
+        let require_rows = object
+            .get("inheritsDefaultLayers")
+            .and_then(Value::as_bool)
+            != Some(true);
+        validate_keyboard_rows_and_layers(
+            object,
+            require_rows,
+            false,
+            &mut total_rows,
+            &mut total_keys,
+        )?;
 
         if let Some(variants_val) = object.get("variants").filter(|v| !v.is_null()) {
             let variants = variants_val
@@ -1864,4 +1874,51 @@ async fn install_at(
         content_hash,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod v304_compat_tests {
+    use super::*;
+
+    #[test]
+    fn market_accepts_v304_inherits_default_layers_without_rows_and_refuses_broken() {
+        let v304_qwerty = json!({
+            "version": 2,
+            "meta": {
+                "id": "my.qwerty26",
+                "name": "标准 26 键（旧版）",
+                "author": "KeyTao"
+            },
+            "inheritsDefaultLayers": true,
+            "numberRow": "auto"
+        });
+        validate_market_document(MarketKind::Keyboard, &v304_qwerty)
+            .expect("v3.0.4 inheritsDefaultLayers keyboard without rows must be accepted in Market");
+
+        let v304_calm = json!({
+            "version": 2,
+            "meta": {
+                "id": "my.calm26",
+                "name": "静简26布局"
+            },
+            "inheritsDefaultLayers": true,
+            "numberRow": "hidden"
+        });
+        validate_market_document(MarketKind::Keyboard, &v304_calm)
+            .expect("v3.0.4 legacy-calm26 keyboard without rows must be accepted in Market");
+
+        for bad in [
+            json!({}),
+            json!({"note": "not a keyboard"}),
+            json!({"version": 2, "meta": {"id": "my.norows", "name": "No Rows"}}),
+            json!({"version": 2, "meta": {"id": "my.false", "name": "False"}, "inheritsDefaultLayers": false}),
+            json!({"version": 2, "meta": {"id": "my.empty", "name": "Empty"}, "inheritsDefaultLayers": true, "rows": []}),
+            json!({"version": 2, "meta": {"id": "my.empty_in", "name": "EmptyIn"}, "inheritsDefaultLayers": true, "rows": [[]]}),
+        ] {
+            assert!(
+                validate_market_document(MarketKind::Keyboard, &bad).is_err(),
+                "Market must refuse invalid keyboard: {bad}"
+            );
+        }
+    }
 }
