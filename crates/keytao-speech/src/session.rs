@@ -11,6 +11,7 @@ use crate::audio::{
 };
 use crate::engine::{Recognizer, SegmentDecode, is_punctuation_char};
 use crate::error::Error;
+use crate::language::{LanguageDecision, LanguageDetector};
 
 /// Pre-roll kept before speech onset for live passes only (200 ms).
 /// Full contiguous audio remains in `open_pcm` for cuts and finish so no sound is ever lost.
@@ -1211,6 +1212,21 @@ impl WordProgressTracker {
         }
         is_new
     }
+
+    /// Resynchronizes text-length baselines after a language takeover without treating the
+    /// re-decoded text as a new word or altering `silence_ms`, `last_new_word_samples`, or holds.
+    pub(crate) fn on_takeover(&mut self, new_fixed: &str, new_open: &str) {
+        let new_fixed_chars = normalize_content_chars(new_fixed).len();
+        let curr_open = normalize_content_chars(new_open);
+        let open_chars = curr_open.len();
+        self.fixed_chars = new_fixed_chars;
+        self.open_peak_chars = open_chars;
+        self.open_min_new_chars = 0;
+        self.max_total_chars = new_fixed_chars + open_chars;
+        self.prev_open = curr_open.clone();
+        self.seen_open.clear();
+        self.record_seen_open(curr_open);
+    }
 }
 
 struct WorkerTextState<'a> {
@@ -1258,11 +1274,48 @@ fn decode_cut_or_tail(
     Ok(seg)
 }
 
+/// Hard safety ceiling on retained replay audio while a language takeover is still possible (60 s).
+const MAX_REPLAY_SAMPLES: usize = SAMPLE_RATE * 60;
+
+struct ReplayBuffer {
+    cuts: Vec<CutSegment>,
+    total_samples: usize,
+}
+
+impl ReplayBuffer {
+    fn new() -> Self {
+        Self {
+            cuts: Vec::new(),
+            total_samples: 0,
+        }
+    }
+
+    fn push(&mut self, cut: CutSegment) {
+        if self.total_samples.saturating_add(cut.pcm.len()) <= MAX_REPLAY_SAMPLES {
+            self.total_samples += cut.pcm.len();
+            self.cuts.push(cut);
+        }
+    }
+
+    fn clear_and_free(&mut self) {
+        if !self.cuts.is_empty() || self.cuts.capacity() > 0 {
+            self.cuts = Vec::new();
+            self.total_samples = 0;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cuts.is_empty()
+    }
+}
+
 fn process_cuts(
     recognizer: &mut Recognizer,
     cuts: &mut Vec<CutSegment>,
     cancel_flag: &AtomicBool,
     ws: &mut WorkerTextState<'_>,
+    lang_det: &mut LanguageDetector,
+    replay: &mut ReplayBuffer,
 ) -> Result<(), Error> {
     let total_cuts = cuts.len();
     let tail_verified_quiet = ws.tracker.is_verified_quiet();
@@ -1279,6 +1332,7 @@ fn process_cuts(
             had_open,
             cancel_flag,
         )?;
+        let had_text = !seg.text.is_empty();
         let was_heard = *ws.confirmed_heard;
         let is_sparse = seg.sparse_single_word.is_some();
         ws.repeat_guard
@@ -1296,6 +1350,9 @@ fn process_cuts(
             *ws.confirmed_heard,
             is_sparse,
         );
+        if lang_det.can_takeover() && (lang_det.take_heard_speech_in_cut() || had_text) {
+            replay.push(cut_seg);
+        }
         if idx + 1 == total_cuts && tail_verified_quiet {
             ws.word_progress.note_verified_quiet(total_ingested);
         }
@@ -1307,6 +1364,71 @@ fn process_cuts(
             Update {
                 fixed: ws.fixed.clone(),
                 open: String::new(),
+                level: ws.tracker.last_level,
+                heard: *ws.confirmed_heard,
+                silence_ms: reported_silence_ms(*ws.confirmed_heard, ws.tracker, ws.word_progress),
+            },
+        ) {
+            return Err(Error::Cancelled);
+        }
+    }
+    Ok(())
+}
+
+/// Re-recognizes all retained cuts (and, when `!is_final`, the current open utterance) in the
+/// newly active language after a takeover. Replaces `fixed` and `open_text` without moving
+/// `silence_ms` or `confirmed_heard`.
+fn replay_for_takeover(
+    recognizer: &mut Recognizer,
+    replay: &ReplayBuffer,
+    is_final: bool,
+    abort_flag: &AtomicBool,
+    cancel_flag: &AtomicBool,
+    ws: &mut WorkerTextState<'_>,
+) -> Result<(), Error> {
+    let mut new_fixed = String::new();
+    for seg in &replay.cuts {
+        if abort_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let decoded = decode_cut_or_tail(
+            recognizer,
+            &seg.pcm,
+            seg.live_start,
+            false,
+            abort_flag,
+        )?;
+        if !decoded.text.is_empty() {
+            new_fixed = join_segments(&new_fixed, &decoded.text);
+        }
+    }
+
+    let mut new_open = String::new();
+    if !is_final && ws.tracker.speech_in_open && !ws.tracker.open_pcm.is_empty() {
+        let run_len = ws.tracker.open_pcm.len();
+        let live_start = ws.tracker.live_start.min(run_len);
+        let live_slice = &ws.tracker.open_pcm[live_start..];
+        let decoded = recognizer.transcribe_segment(live_slice, abort_flag)?;
+        new_open = calm_open_text(&decoded.text);
+        ws.tracker.last_live_len = run_len;
+    }
+
+    *ws.fixed = new_fixed;
+    *ws.open_text = new_open;
+    *ws.pending_open_shrink = false;
+    *ws.repeat_guard = RepeatGuard::new();
+    // Contract §4: a takeover is not a new word; never move `silence_ms` or `heard`.
+    ws.word_progress.on_takeover(ws.fixed, ws.open_text);
+
+    if !is_final {
+        ws.tracker.samples_since_emit = 0;
+        if !emit_update(
+            ws.shared,
+            cancel_flag,
+            ws.callback,
+            Update {
+                fixed: ws.fixed.clone(),
+                open: ws.open_text.clone(),
                 level: ws.tracker.last_level,
                 heard: *ws.confirmed_heard,
                 silence_ms: reported_silence_ms(*ws.confirmed_heard, ws.tracker, ws.word_progress),
@@ -1334,6 +1456,9 @@ fn worker_loop(
     let mut word_progress = WordProgressTracker::new();
     let mut pending_cuts: Vec<CutSegment> = Vec::new();
     let mut local_in: Vec<i16> = Vec::new();
+    let mut lang_det = LanguageDetector::new(&mut recognizer);
+    let mut replay = ReplayBuffer::new();
+    let mut needs_replay = false;
 
     let final_res: Result<String, Error> = loop {
         let (finishing, cancelled) = {
@@ -1367,34 +1492,61 @@ fn worker_loop(
                 break;
             }
             let step = (local_in.len() - offset).min(UPDATE_CADENCE_SAMPLES);
+            let slice = &local_in[offset..offset + step];
             tracker.ingest_with_progress(
-                &local_in[offset..offset + step],
+                slice,
                 &mut pending_cuts,
                 Some(&mut word_progress),
             );
             offset += step;
 
-            if !pending_cuts.is_empty() {
-                ran_cuts = true;
-                let mut ws = WorkerTextState {
-                    fixed: &mut fixed,
-                    open_text: &mut open_text,
-                    pending_open_shrink: &mut pending_open_shrink,
-                    confirmed_heard: &mut confirmed_heard,
-                    repeat_guard: &mut repeat_guard,
-                    word_progress: &mut word_progress,
-                    tracker: &mut tracker,
-                    shared: &shared,
-                    callback: &mut callback,
-                };
-                if let Err(e) = process_cuts(
-                    &mut recognizer,
-                    &mut pending_cuts,
-                    &cancel_flag,
-                    &mut ws,
-                ) {
+            match lang_det.check(slice, false, &mut recognizer, &cancel_flag) {
+                Ok(LanguageDecision::TakeOver) => {
+                    if !replay.is_empty() || !fixed.is_empty() || !open_text.is_empty() {
+                        needs_replay = true;
+                    }
+                }
+                Ok(LanguageDecision::Stay) => {}
+                Err(e) => {
                     had_err = Some(e);
                     break;
+                }
+            }
+            if !lang_det.can_takeover() && !needs_replay {
+                replay.clear_and_free();
+            }
+
+            if !pending_cuts.is_empty() {
+                ran_cuts = true;
+                if needs_replay {
+                    for cut_seg in pending_cuts.drain(..) {
+                        if lang_det.take_heard_speech_in_cut() || !cut_seg.pcm.is_empty() {
+                            replay.push(cut_seg);
+                        }
+                    }
+                } else {
+                    let mut ws = WorkerTextState {
+                        fixed: &mut fixed,
+                        open_text: &mut open_text,
+                        pending_open_shrink: &mut pending_open_shrink,
+                        confirmed_heard: &mut confirmed_heard,
+                        repeat_guard: &mut repeat_guard,
+                        word_progress: &mut word_progress,
+                        tracker: &mut tracker,
+                        shared: &shared,
+                        callback: &mut callback,
+                    };
+                    if let Err(e) = process_cuts(
+                        &mut recognizer,
+                        &mut pending_cuts,
+                        &cancel_flag,
+                        &mut ws,
+                        &mut lang_det,
+                        &mut replay,
+                    ) {
+                        had_err = Some(e);
+                        break;
+                    }
                 }
             } else {
                 if tracker.is_verified_quiet() {
@@ -1419,6 +1571,43 @@ fn worker_loop(
                         },
                     ) {
                         had_err = Some(Error::Cancelled);
+                        break;
+                    }
+                }
+            }
+
+            if needs_replay && !finishing && !live_abort.load(Ordering::Acquire) {
+                let mut ws = WorkerTextState {
+                    fixed: &mut fixed,
+                    open_text: &mut open_text,
+                    pending_open_shrink: &mut pending_open_shrink,
+                    confirmed_heard: &mut confirmed_heard,
+                    repeat_guard: &mut repeat_guard,
+                    word_progress: &mut word_progress,
+                    tracker: &mut tracker,
+                    shared: &shared,
+                    callback: &mut callback,
+                };
+                match replay_for_takeover(
+                    &mut recognizer,
+                    &replay,
+                    false,
+                    &live_abort,
+                    &cancel_flag,
+                    &mut ws,
+                ) {
+                    Ok(()) => {
+                        needs_replay = false;
+                        if !lang_det.can_takeover() {
+                            replay.clear_and_free();
+                        }
+                    }
+                    Err(Error::Cancelled) if !cancel_flag.load(Ordering::Acquire) => {
+                        // `finish()` interrupted the live takeover replay; keep `needs_replay`
+                        // true so the `finishing` pass replays everything cleanly.
+                    }
+                    Err(e) => {
+                        had_err = Some(e);
                         break;
                     }
                 }
@@ -1448,9 +1637,48 @@ fn worker_loop(
                     &mut pending_cuts,
                     Some(&mut word_progress),
                 );
+                match lang_det.check(&local_in, false, &mut recognizer, &cancel_flag) {
+                    Ok(LanguageDecision::TakeOver) => {
+                        if !replay.is_empty()
+                            || !fixed.is_empty()
+                            || !open_text.is_empty()
+                            || !pending_cuts.is_empty()
+                        {
+                            needs_replay = true;
+                        }
+                    }
+                    Ok(LanguageDecision::Stay) => {}
+                    Err(e) => break Err(e),
+                }
                 local_in.clear();
             }
-            {
+            tracker.flush_partial();
+
+            match lang_det.check(&[], true, &mut recognizer, &cancel_flag) {
+                Ok(LanguageDecision::TakeOver) => {
+                    needs_replay = true;
+                }
+                Ok(LanguageDecision::Stay) => {}
+                Err(e) => break Err(e),
+            }
+
+            if needs_replay {
+                for cut_seg in pending_cuts.drain(..) {
+                    replay.push(cut_seg);
+                }
+                if !tracker.open_pcm.is_empty() {
+                    let tail_live_start = tracker.live_start.min(tracker.open_pcm.len());
+                    let tail_end = tracker.total_ingested_samples();
+                    let tail_pcm = std::mem::take(&mut tracker.open_pcm);
+                    tracker.live_start = 0;
+                    replay.push(CutSegment {
+                        pcm: tail_pcm,
+                        live_start: tail_live_start,
+                        end_sample: tail_end,
+                        reason: CutReason::Pause,
+                    });
+                }
+                open_text.clear();
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
@@ -1462,49 +1690,77 @@ fn worker_loop(
                     shared: &shared,
                     callback: &mut callback,
                 };
-                if let Err(e) = process_cuts(
+                if let Err(e) = replay_for_takeover(
                     &mut recognizer,
-                    &mut pending_cuts,
+                    &replay,
+                    true,
+                    &cancel_flag,
                     &cancel_flag,
                     &mut ws,
                 ) {
                     break Err(e);
                 }
-            }
-            tracker.flush_partial();
-            if !tracker.open_pcm.is_empty() {
-                let had_open = !open_text.is_empty();
-                let tail_live_start = tracker.live_start.min(tracker.open_pcm.len());
-                match decode_cut_or_tail(
-                    &mut recognizer,
-                    &tracker.open_pcm,
-                    tail_live_start,
-                    had_open,
-                    &cancel_flag,
-                ) {
-                    Ok(seg) => {
-                        let was_heard = confirmed_heard;
-                        let is_sparse = seg.sparse_single_word.is_some();
-                        repeat_guard.apply(seg, &mut fixed, &mut confirmed_heard);
-                        let tail_end = tracker.total_ingested_samples();
-                        let tail_start = tail_end.saturating_sub(
-                            tracker.open_pcm.len().saturating_sub(tail_live_start) as u64,
-                        );
-                        word_progress.on_cut_pass(
-                            tail_start..tail_end,
-                            CutReason::Pause,
-                            &fixed,
-                            was_heard,
-                            confirmed_heard,
-                            is_sparse,
-                        );
+                replay.clear_and_free();
+            } else {
+                {
+                    let mut ws = WorkerTextState {
+                        fixed: &mut fixed,
+                        open_text: &mut open_text,
+                        pending_open_shrink: &mut pending_open_shrink,
+                        confirmed_heard: &mut confirmed_heard,
+                        repeat_guard: &mut repeat_guard,
+                        word_progress: &mut word_progress,
+                        tracker: &mut tracker,
+                        shared: &shared,
+                        callback: &mut callback,
+                    };
+                    if let Err(e) = process_cuts(
+                        &mut recognizer,
+                        &mut pending_cuts,
+                        &cancel_flag,
+                        &mut ws,
+                        &mut lang_det,
+                        &mut replay,
+                    ) {
+                        break Err(e);
                     }
-                    Err(e) => break Err(e),
                 }
-                tracker.open_pcm.clear();
-                tracker.live_start = 0;
-                open_text.clear();
+                if !tracker.open_pcm.is_empty() {
+                    let had_open = !open_text.is_empty();
+                    let tail_live_start = tracker.live_start.min(tracker.open_pcm.len());
+                    match decode_cut_or_tail(
+                        &mut recognizer,
+                        &tracker.open_pcm,
+                        tail_live_start,
+                        had_open,
+                        &cancel_flag,
+                    ) {
+                        Ok(seg) => {
+                            let was_heard = confirmed_heard;
+                            let is_sparse = seg.sparse_single_word.is_some();
+                            repeat_guard.apply(seg, &mut fixed, &mut confirmed_heard);
+                            let tail_end = tracker.total_ingested_samples();
+                            let tail_start = tail_end.saturating_sub(
+                                tracker.open_pcm.len().saturating_sub(tail_live_start) as u64,
+                            );
+                            word_progress.on_cut_pass(
+                                tail_start..tail_end,
+                                CutReason::Pause,
+                                &fixed,
+                                was_heard,
+                                confirmed_heard,
+                                is_sparse,
+                            );
+                        }
+                        Err(e) => break Err(e),
+                    }
+                    tracker.open_pcm.clear();
+                    tracker.live_start = 0;
+                    open_text.clear();
+                }
+                replay.clear_and_free();
             }
+
             let _ = emit_update(
                 &shared,
                 &cancel_flag,
@@ -1620,6 +1876,8 @@ fn worker_loop(
     // release hook after the last callback has returned) before marking the worker done.
     drop(tracker);
     drop(pending_cuts);
+    drop(replay);
+    drop(lang_det);
     drop(local_in);
     drop(callback);
 
@@ -2364,5 +2622,33 @@ mod tests {
             WAY_OUT_SILENCE_MS,
             "way-out must report 2000 ms once 8 s decoded elapsed without new words"
         );
+    }
+
+    #[test]
+    fn word_progress_takeover_preserves_silence_ms_and_tracks_subsequent_words() {
+        let s = |secs: f64| (secs * SAMPLE_RATE as f64).round() as u64;
+        let mut wp = WordProgressTracker::new();
+
+        // First words at 1.0 s, then no new words up to 2.2 s -> silence_ms = 2.2 - 1.0 - 0.3 = 900 ms.
+        assert!(wp.on_live_pass(0, s(1.0), "错字错字", false, true, false));
+        assert!(!wp.on_live_pass(0, s(2.2), "错字错字", true, true, false));
+        let before = wp.silence_ms();
+        assert_eq!(before, 900);
+
+        // Takeover replaces short wrong Chinese text with much longer English text:
+        // must NOT be treated as a new word and must NOT move silence_ms.
+        wp.on_takeover("First sentence in English.", "Second clause here");
+        assert_eq!(
+            wp.silence_ms(),
+            before,
+            "takeover to longer text must never change silence_ms"
+        );
+
+        // Takeover in the opposite direction (long English -> shorter Chinese) also preserves silence_ms,
+        // and subsequent genuine new Chinese words still reset silence_ms to 0.
+        wp.on_takeover("你好。", "世界");
+        assert_eq!(wp.silence_ms(), before);
+        assert!(wp.on_live_pass(s(2.0), s(2.6), "世界很好", true, true, false));
+        assert_eq!(wp.silence_ms(), 0);
     }
 }

@@ -13,7 +13,9 @@ mod engine;
 mod error;
 mod gguf;
 mod handles;
+mod language;
 mod session;
+mod tinyasr_backend;
 
 #[cfg(any(target_os = "android", feature = "android-jni"))]
 pub mod android_jni;
@@ -25,3 +27,4 @@ pub use gguf::{ModelInfo, STRUCTURE_ID, check_model};
 #[doc(hidden)]
 pub use gguf::write_sparse_valid_model;
 pub use session::{CancelHandle, Session, Update};
+pub use tinyasr_backend::TINYASR_STRUCTURE_ID;

@@ -246,8 +246,94 @@ pub fn calm_open_text(text: &str) -> String {
     text.trim_end_matches(['。', '，', '？', '！']).to_string()
 }
 
-/// Joins two recognized text segments cleanly without introducing stray spaces inside CJK
-/// or gluing adjacent Latin words together.
+/// Returns true for characters belonging to scripts written without inter-word spaces
+/// (Chinese, Japanese, Thai, Lao, Khmer, Burmese) and fullwidth CJK punctuation.
+pub(crate) fn is_unspaced_script_char(c: char) -> bool {
+    matches!(
+        c,
+        // Thai
+        '\u{0E00}'..='\u{0E7F}'
+            // Lao
+            | '\u{0E80}'..='\u{0EFF}'
+            // Burmese (Myanmar + Extended-A/B)
+            | '\u{1000}'..='\u{109F}'
+            | '\u{A9E0}'..='\u{A9FF}'
+            | '\u{AA60}'..='\u{AA7F}'
+            // Khmer + Khmer Symbols
+            | '\u{1780}'..='\u{17FF}'
+            | '\u{19E0}'..='\u{19FF}'
+            // Chinese & Japanese: CJK Radicals, Symbols & Punctuation, Hiragana, Katakana,
+            // Bopomofo, Kanbun, Strokes, Enclosed/Compat CJK, Unified Ideographs (BMP + Ext A/B-I),
+            // Compat Ideographs/Forms, Fullwidth CJK punctuation & Halfwidth Katakana.
+            // (Hangul is intentionally excluded because Korean uses spaces.)
+            | '\u{2E80}'..='\u{312F}'
+            | '\u{3190}'..='\u{33FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF01}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
+}
+
+fn edge_is_unspaced(s: &str, from_end: bool) -> bool {
+    let mut iter = s.chars();
+    let edge = if from_end {
+        iter.next_back()
+    } else {
+        iter.next()
+    };
+    let Some(c) = edge else {
+        return false;
+    };
+    if is_unspaced_script_char(c) {
+        return true;
+    }
+    if c.is_alphanumeric() {
+        return false;
+    }
+    // Neutral punctuation/quotes at the boundary: look at the nearest alphanumeric/script char.
+    let nearest = if from_end {
+        s.chars()
+            .rev()
+            .find(|&ch| is_unspaced_script_char(ch) || ch.is_alphanumeric())
+    } else {
+        s.chars()
+            .find(|&ch| is_unspaced_script_char(ch) || ch.is_alphanumeric())
+    };
+    nearest.is_some_and(is_unspaced_script_char)
+}
+
+/// Returns true when joining trimmed non-empty strings `a` and `b` should insert a space.
+/// Never inserts a space for languages written without spaces (Chinese, Japanese, Thai, Lao,
+/// Khmer, Burmese), after opening brackets/quotes, or before closing punctuation.
+/// Inserts a space for spaced scripts (Latin, Cyrillic, Hangul, Arabic, Devanagari, etc.).
+pub(crate) fn needs_space_between(a: &str, b: &str) -> bool {
+    let Some(last) = a.chars().next_back() else {
+        return false;
+    };
+    let Some(first) = b.chars().next() else {
+        return false;
+    };
+    if matches!(last, '(' | '[' | '{' | '«' | '“' | '‘') {
+        return false;
+    }
+    if matches!(
+        first,
+        '.' | ',' | '?' | '!' | ':' | ';' | ')' | ']' | '}' | '»' | '”' | '’' | '…' | '،' | '؛' | '؟' | '।'
+    ) {
+        return false;
+    }
+    if edge_is_unspaced(a, true) || edge_is_unspaced(b, false) {
+        return false;
+    }
+    true
+}
+
+/// Joins two recognized text segments cleanly without introducing stray spaces inside
+/// unspaced scripts (Chinese, Japanese, Thai, Lao, Khmer, Burmese) while inserting spaces
+/// between pieces of spaced languages (English, Russian, Korean, French, Arabic, etc.).
 pub fn join_segments(fixed: &str, next: &str) -> String {
     let a = fixed.trim();
     let b = next.trim();
@@ -257,11 +343,7 @@ pub fn join_segments(fixed: &str, next: &str) -> String {
     if b.is_empty() {
         return a.to_string();
     }
-    let last = a.chars().next_back().unwrap();
-    let first = b.chars().next().unwrap();
-    let needs_space = last.is_ascii_alphanumeric() && first.is_ascii_alphanumeric()
-        || (matches!(last, '.' | ',' | '?' | '!' | ':' | ';') && first.is_ascii_alphanumeric());
-    if needs_space {
+    if needs_space_between(a, b) {
         format!("{a} {b}")
     } else {
         format!("{a}{b}")

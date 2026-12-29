@@ -441,12 +441,28 @@ fn expected_sensevoice_tensors() -> Vec<ExpectedTensor> {
     table
 }
 
-/// Validates a SenseVoice GGUF model by reading only its header and checking tensor bounds.
+/// Validates a SenseVoice GGUF model (header only) or a TinyASR `tinyasr-config-1` JSON config.
 pub fn check_model(path: impl AsRef<Path>) -> Result<ModelInfo, Error> {
-    let parsed = parse_model_header(path.as_ref(), false)?;
+    let path = path.as_ref();
+    let mut file = File::open(path)?;
+    let mut head = [0u8; 64];
+    let n = file.read(&mut head)?;
+    if n >= 4 && &head[..4] == GGUF_MAGIC {
+        let parsed = parse_model_header_from_file(&file, false)?;
+        return Ok(parsed.info);
+    }
+    if head[..n]
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{')
+    {
+        return crate::tinyasr_backend::check_tinyasr_config(path);
+    }
+    let parsed = parse_model_header_from_file(&file, false)?;
     Ok(parsed.info)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_model_header(path: &Path, need_vocab: bool) -> Result<ParsedModelHeader, Error> {
     let file = File::open(path)?;
     parse_model_header_from_file(&file, need_vocab)
