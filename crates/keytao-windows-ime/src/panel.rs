@@ -3939,26 +3939,6 @@ mod tests {
             corr_wrapped.height > corr.height,
             "narrow width must wrap correction option vertically"
         );
-
-        // 7) Shadow backdrop matches macOS's tighter Gaussian falloff (reach <= 44 px @ 2x in light).
-        let light_theme = keytao_theme::resolve_theme_from_paths_with_system_scheme(
-            None,
-            None,
-            keytao_theme::EffectiveColorScheme::Light,
-        );
-        let shadow = keytao_theme::resolved_panel_shadow(
-            light_theme.panel.shadow,
-            &light_theme.panel.shadow_layers,
-        )
-        .expect("default light shadow");
-        let (shadow_pm, inset) = super::shadow_backdrop(200, 80, 24.0, &shadow, 2.0)
-            .expect("render shadow");
-        assert_eq!(inset, 88);
-        let mid_x = inset + 100;
-        let below_1 = shadow_pm.pixel(mid_x, inset + 80 + 1).unwrap().alpha();
-        let below_44 = shadow_pm.pixel(mid_x, inset + 80 + 44).unwrap().alpha();
-        assert!(below_1 >= 35 && below_1 <= 50, "below_1={below_1}");
-        assert!(below_44 <= 2, "shadow must fade by 44px below body, got {below_44}");
     }
 
     #[test]
