@@ -9,12 +9,23 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-fn capture_deployment_log(user_dir: &Path) -> deployment_log::DeploymentLog {
+fn capture_deployment_log_with_table_dirs(
+    user_dir: &Path,
+    table_dirs: Vec<PathBuf>,
+) -> deployment_log::DeploymentLog {
     // glog keeps the first setup's directory across runtime switches.
     let directory = lock_ignore_poison(&RIME_SETUP_LOG_DIR)
         .clone()
         .unwrap_or_else(|| rime_log_dir(user_dir));
-    deployment_log::DeploymentLog::capture(directory)
+    deployment_log::DeploymentLog::capture_with_table_dirs(directory, table_dirs)
+}
+
+fn runtime_table_dirs(dirs: &RuntimeDirs) -> Vec<PathBuf> {
+    let mut table_dirs = vec![dirs.staging_dir.clone()];
+    if dirs.prebuilt_data_dir != dirs.staging_dir {
+        table_dirs.push(dirs.prebuilt_data_dir.clone());
+    }
+    table_dirs
 }
 
 /// Initialize and fully deploy librime.
@@ -50,7 +61,8 @@ pub fn deploy_for_process(
     );
     let _deploy = lock_ignore_poison(&DEPLOY_LOCK);
     let result = (|| {
-        let deploy_log = capture_deployment_log(control_root);
+        let deploy_log =
+            capture_deployment_log_with_table_dirs(control_root, runtime_table_dirs(&dirs));
         #[cfg(not(target_os = "android"))]
         let input_snapshot = if cfg!(target_os = "ios") {
             None
@@ -140,7 +152,8 @@ pub(crate) fn deploy_resolved_runtime(
     let user_dir = dirs.user_data_dir.as_path();
     let shared_dir = dirs.shared_data_dir.as_path();
     let package_shared = dirs.package_shared();
-    let deploy_log = capture_deployment_log(control_root);
+    let deploy_log =
+        capture_deployment_log_with_table_dirs(control_root, runtime_table_dirs(dirs));
     begin_deployment_with_invalidation(user_dir, false)?;
     #[cfg(target_os = "windows")]
     patch_windows_lua_compatibility(user_dir)?;
@@ -642,7 +655,18 @@ fn deploy_listed_schema_at(
     shared_dir: Option<&Path>,
     source: PathBuf,
 ) -> Result<bool, String> {
-    let log = capture_deployment_log(user_dir);
+    let mut table_dirs = vec![user_dir.join("build")];
+    if let Some(shared) = shared_dir {
+        table_dirs.push(shared.join("build"));
+    }
+    if let Ok(resolved) = RuntimeDirs::resolve(user_dir, shared_dir.unwrap_or(user_dir)) {
+        for dir in runtime_table_dirs(&resolved) {
+            if !table_dirs.contains(&dir) {
+                table_dirs.push(dir);
+            }
+        }
+    }
+    let log = capture_deployment_log_with_table_dirs(user_dir, table_dirs);
     let compiled = compiled_schema_path(user_dir, schema_id)?;
     // librime can leave a previous build behind when a new config fails to compile.
     if !shared_dir
