@@ -82,14 +82,7 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
           c.isAndroid &&
           c.ime?['enabled'] == false &&
           c.storage?['granted'] == false;
-      final desktopExistingUser =
-          (c.isWindows || c.isLinux) && c.hasAnyScheme;
-      final completed =
-          !androidSetupMissing &&
-          (c.initialOnboardingCompleted! || desktopExistingUser);
-      if (desktopExistingUser && !c.initialOnboardingCompleted!) {
-        unawaited(c.markExistingUserOnboardingCompleted());
-      }
+      final completed = !androidSetupMissing && c.initialOnboardingCompleted!;
       setState(() {
         _completed = completed;
         c.setOnboardingBlocking(_onboardingBlocking);

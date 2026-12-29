@@ -30,6 +30,7 @@ class _ChoiceCore extends FakeCore {
   final List<(String, bool, String?)> addonInstalls = [];
   final List<String> importedDirs = [];
   bool downloadFailOnce = false;
+  bool switchFailOnce = false;
   Completer<void>? downloadGate;
   int appUpdateChecks = 0;
   String activeKeyboardId = 'keytao.qwerty26';
@@ -69,7 +70,17 @@ class _ChoiceCore extends FakeCore {
   };
 
   final List<InstalledPackageDto> packages = [];
-  final List<IsolatedPackageDto> isolated = [];
+  // Matches crates/keytao-app-core/src/runtime_materialize.rs on a fresh install
+  // where bundled rime-data/default.yaml exists and no scheme is installed yet.
+  final List<IsolatedPackageDto> isolated = [
+    const IsolatedPackageDto(
+      packageKey: 'builtin/keytao',
+      displayName: '键道6',
+      active: false,
+      ready: false,
+      schemas: [SchemaDto(id: 'keytao', name: '键道6')],
+    ),
+  ];
 
   @override
   Future<Map<String, BigInt>> crateApiCoreSchemeDownloadSizes() async {
@@ -132,6 +143,14 @@ class _ChoiceCore extends FakeCore {
         supportsUserWords: true,
       ),
     );
+    local = LocalSchemaDto(
+      installed: true,
+      deployed: local.deployed,
+      buildAvailable: local.buildAvailable,
+      version: local.version,
+      schemas: local.schemas,
+      installedScheme: local.installedScheme,
+    );
   }
 
   @override
@@ -151,6 +170,16 @@ class _ChoiceCore extends FakeCore {
       version: installed ? '2026.01' : '',
       englishAvailable: false,
     );
+    if (installed) {
+      local = LocalSchemaDto(
+        installed: true,
+        deployed: local.deployed,
+        buildAvailable: local.buildAvailable,
+        version: local.version,
+        schemas: local.schemas,
+        installedScheme: local.installedScheme,
+      );
+    }
     return rimeIceStatus;
   }
 
@@ -197,6 +226,16 @@ class _ChoiceCore extends FakeCore {
       version: installed ? 'v17' : '',
       englishAvailable: false,
     );
+    if (installed) {
+      local = LocalSchemaDto(
+        installed: true,
+        deployed: local.deployed,
+        buildAvailable: local.buildAvailable,
+        version: local.version,
+        schemas: local.schemas,
+        installedScheme: local.installedScheme,
+      );
+    }
     return wanxiangStatus;
   }
 
@@ -232,6 +271,10 @@ class _ChoiceCore extends FakeCore {
     required FutureOr<String> Function() androidDeploy,
   }) async {
     switchedPackages.add((packageKey, schemaId));
+    if (switchFailOnce) {
+      switchFailOnce = false;
+      throw StateError('部署编译失败');
+    }
     final defaultSchema =
         schemaId ??
         schemasByKey[packageKey]?.where((s) => s.selected).firstOrNull?.id ??
@@ -373,12 +416,24 @@ class _ChoiceCore extends FakeCore {
   }
 }
 
+const _freshBuiltinKeytao = [
+  IsolatedPackageDto(
+    packageKey: 'builtin/keytao',
+    displayName: '键道6',
+    active: false,
+    ready: false,
+    schemas: [SchemaDto(id: 'keytao', name: '键道6')],
+  ),
+];
+
 void main() {
-  group('Trap 1: existing users never see the guide after update', () {
+  group('Trap 1 & Finding 1/5: onboarding gate and fresh synthetic builtin/keytao', () {
     for (final platform in const [
       BridgePlatform.macOs,
       BridgePlatform.android,
       BridgePlatform.ios,
+      BridgePlatform.windows,
+      BridgePlatform.linux,
     ]) {
       testWidgets('${platform.name} keeps saved completed=true without schemes', (
         tester,
@@ -390,7 +445,7 @@ void main() {
             schemas: [],
           )
           ..installedPackages = const []
-          ..isolatedPackages = const []
+          ..isolatedPackages = _freshBuiltinKeytao
           ..addon = missingAddon
           ..wanxiang = missingAddon
           ..initialOnboardingCompleted = true;
@@ -405,87 +460,176 @@ void main() {
       });
     }
 
-    for (final platform in const [BridgePlatform.windows, BridgePlatform.linux]) {
-      testWidgets('${platform.name} fresh user without schemes sees guide', (
-        tester,
-      ) async {
-        final c = ViewController(platform)
+    for (final platform in const [
+      BridgePlatform.windows,
+      BridgePlatform.linux,
+      BridgePlatform.macOs,
+      BridgePlatform.android,
+      BridgePlatform.ios,
+    ]) {
+      testWidgets(
+        '${platform.name} fresh install with synthetic builtin/keytao keeps 选择方案 open',
+        (tester) async {
+          final c = ViewController(platform)
+            ..local = const LocalSchemaDto(
+              installed: false,
+              deployed: false,
+              buildAvailable: false,
+              schemas: [],
+            )
+            ..installedPackages = const []
+            ..isolatedPackages = _freshBuiltinKeytao
+            ..addon = missingAddon
+            ..wanxiang = missingAddon
+            ..initialOnboardingCompleted = false;
+          if (platform == BridgePlatform.macOs) {
+            c.macosIme = const MacosImeStatusDto(
+              installed: true,
+              appPath: '/Library/Input Methods/KeyTao.app',
+              message: '',
+            );
+          } else if (platform == BridgePlatform.android) {
+            c.ime = {'enabled': true, 'selected': true, 'canShowPicker': true};
+            c.storage = {
+              'granted': true,
+              'writable': true,
+              'canOpenSettings': true,
+            };
+          } else if (platform == BridgePlatform.ios) {
+            c.iosKeyboardEnabled = true;
+            c.iosKeyboardFullAccess = true;
+          }
+          addTearDown(c.dispose);
+
+          expect(c.hasLocalScheme, isFalse);
+          expect(c.setupSchemeReady, isFalse);
+          await tester.pumpWidget(KeyTaoApp(controller: c));
+          c.notifyListeners();
+          await tester.pumpAndSettle();
+
+          expect(find.byType(OnboardingPage), findsOneWidget);
+          expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
+          expect(find.widgetWithText(AppButton, '跳过'), findsOneWidget);
+          expect(find.widgetWithText(AppButton, '完成'), findsNothing);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+  });
+
+  group('Finding 3: undeployed downloads keep step open and retry skips redownload', () {
+    testWidgets(
+      'deploy failure stays open across card taps and restart, and retries without redownloading',
+      (tester) async {
+        final core = _ChoiceCore()
           ..local = const LocalSchemaDto(
             installed: false,
             deployed: false,
+            buildAvailable: false,
             schemas: [],
           )
-          ..installedPackages = const []
-          ..isolatedPackages = const []
-          ..addon = missingAddon
-          ..wanxiang = missingAddon
-          ..initialOnboardingCompleted = false;
-        addTearDown(c.dispose);
-        expect(c.hasOnboarding, isTrue);
-        await tester.pumpWidget(KeyTaoApp(controller: c));
-        c.notifyListeners();
-        await tester.pumpAndSettle();
+          ..switchFailOnce = true;
+        RustLib.initMock(api: core);
+        addTearDown(RustLib.dispose);
 
-        expect(find.byType(OnboardingPage), findsOneWidget);
-        expect(find.text('选择方案'), findsWidgets);
-        await tester.pumpWidget(const SizedBox.shrink());
-      });
-
-      for (final kind in const ['installed', 'isolated', 'imported', 'cloud']) {
-        testWidgets(
-          '${platform.name} existing user with $kind scheme skips guide',
-          (tester) async {
-            final c = ViewController(platform)
-              ..local = const LocalSchemaDto(
-                installed: false,
-                deployed: false,
-                schemas: [],
-              )
-              ..installedPackages = const []
-              ..isolatedPackages = const []
-              ..addon = missingAddon
-              ..wanxiang = missingAddon
-              ..initialOnboardingCompleted = false;
-            switch (kind) {
-              case 'installed':
-                c.local = deployedLocal;
-              case 'isolated':
-                c.isolatedPackages = const [
-                  IsolatedPackageDto(
-                    packageKey: 'rime_ice',
-                    displayName: '雾凇拼音',
-                    active: true,
-                    ready: true,
-                    schemas: [SchemaDto(id: 'rime_ice', name: '雾凇拼音')],
-                  ),
-                ];
-              case 'imported':
-                c.installedPackages = const [
-                  InstalledPackageDto(
-                    schemeKey: 'local-custom',
-                    active: true,
-                    hasPackageZip: true,
-                    source: 'local',
-                    displayName: '自制方案',
-                  ),
-                ];
-              case 'cloud':
-                c.cloudPackages = const [
-                  {'id': '99', 'schemeKey': 'local-cloud'},
-                ];
-            }
-            addTearDown(c.dispose);
-            await tester.pumpWidget(KeyTaoApp(controller: c));
-            c.notifyListeners();
-            await tester.pumpAndSettle();
-
-            expect(find.byType(OnboardingPage), findsNothing);
-            expect(find.byType(AppShell), findsOneWidget);
-            await tester.pumpWidget(const SizedBox.shrink());
-          },
+        final c = AppController(
+          info: const BridgeInfo(
+            platform: BridgePlatform.windows,
+            appVersion: '4.0.0',
+            userRoot: '/tmp/keytao-test-win-retry',
+          ),
         );
-      }
-    }
+        addTearDown(c.dispose);
+
+        // Fresh state from core has synthetic builtin/keytao -> not ready.
+        await c.refreshState();
+        expect(c.isolatedPackages.single.packageKey, 'builtin/keytao');
+        expect(c.hasLocalScheme, isFalse);
+        expect(c.setupSchemeReady, isFalse);
+
+        // 1. CDN package (keytao): download succeeds, switchPackage fails.
+        expect(await c.installSetupScheme(), isFalse);
+        expect(core.downloadKeys, ['keytao']);
+        expect(c.installedPackageFor('keytao')?.hasPackageZip, isTrue);
+        expect(c.hasLocalScheme, isFalse);
+        expect(c.setupSchemeReady, isFalse);
+
+        // Tapping another card / switching tab clears error, but step MUST stay open.
+        c.selectSetupScheme('xmjd');
+        expect(c.setupInstallError, isNull);
+        expect(c.setupSchemeReady, isFalse);
+        c.selectSetupSchemeTab(SetupSchemeTab.pinyin);
+        expect(c.setupSchemeReady, isFalse);
+
+        // Restarting (new controller reading the same core) still sees step open.
+        final restarted = AppController(
+          info: const BridgeInfo(
+            platform: BridgePlatform.windows,
+            appVersion: '4.0.0',
+            userRoot: '/tmp/keytao-test-win-retry',
+          ),
+        );
+        addTearDown(restarted.dispose);
+        await restarted.refreshState();
+        expect(restarted.installedPackageFor('keytao')?.hasPackageZip, isTrue);
+        expect(restarted.hasLocalScheme, isFalse);
+        expect(restarted.setupSchemeReady, isFalse);
+
+        // Retry keytao: deploys without downloading again!
+        expect(await restarted.installSetupScheme(), isTrue);
+        expect(core.downloadKeys, ['keytao']);
+        expect(restarted.hasLocalScheme, isTrue);
+        expect(restarted.setupSchemeReady, isTrue);
+
+        // 2. Addon (rime_ice): download succeeds, switchPackage fails, retry skips manageRimeAddon.
+        core.local = const LocalSchemaDto(
+          installed: false,
+          deployed: false,
+          buildAvailable: false,
+          schemas: [],
+        );
+        core.isolated
+          ..clear()
+          ..addAll(_freshBuiltinKeytao);
+        core.switchFailOnce = true;
+        restarted.selectSetupSchemeTab(SetupSchemeTab.pinyin);
+        expect(restarted.setupSelectedScheme, 'rime_ice');
+        expect(await restarted.installSetupScheme(), isFalse);
+        expect(core.addonInstalls, [('rime_ice', true, null)]);
+        expect(restarted.hasLocalScheme, isFalse);
+        expect(restarted.setupSchemeReady, isFalse);
+
+        expect(await restarted.installSetupScheme(), isTrue);
+        expect(core.addonInstalls, [('rime_ice', true, null)]);
+        expect(restarted.setupSchemeReady, isTrue);
+
+        // 3. Wanxiang: download succeeds, switchPackage fails, retry skips manageWanxiang.
+        core.local = const LocalSchemaDto(
+          installed: false,
+          deployed: false,
+          buildAvailable: false,
+          schemas: [],
+        );
+        core.isolated
+          ..clear()
+          ..addAll(_freshBuiltinKeytao);
+        core.switchFailOnce = true;
+        restarted.selectSetupScheme('wanxiang');
+        expect(await restarted.installSetupScheme(), isFalse);
+        expect(
+          core.addonInstalls.where((e) => e.$1 == 'wanxiang'),
+          [('wanxiang', true, 'base')],
+        );
+        expect(restarted.setupSchemeReady, isFalse);
+
+        expect(await restarted.installSetupScheme(), isTrue);
+        expect(
+          core.addonInstalls.where((e) => e.$1 == 'wanxiang'),
+          [('wanxiang', true, 'base')],
+        );
+        expect(restarted.setupSchemeReady, isTrue);
+      },
+    );
   });
 
   group('Trap 2: existing scheme on disk makes 选择方案 complete without auto-download', () {

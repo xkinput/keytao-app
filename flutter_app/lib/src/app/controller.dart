@@ -2680,17 +2680,8 @@ class AppController extends ChangeNotifier {
             ),
       );
   bool get hasLocalScheme =>
-      local?.installed == true ||
-      installedPackages.isNotEmpty ||
-      isolatedPackages.isNotEmpty ||
-      wanxiang?.installed == true ||
-      rimeAddons.values.any((slot) => slot.installed);
-
-  bool get hasAnyScheme =>
-      hasLocalScheme ||
-      addon?.installed == true ||
-      cloudPackages.isNotEmpty ||
-      syncedSchemes.isNotEmpty;
+      (local?.installed == true && hasUsableBuild) ||
+      isolatedPackages.any((pkg) => pkg.active && pkg.ready);
 
   bool get setupBusy => busy || setupInstalling;
 
@@ -2834,12 +2825,16 @@ class AppController extends ChangeNotifier {
     try {
       bool ok;
       if (key == t9BundledScheme.packageKey) {
-        try {
-          await addBundledScheme(t9BundledScheme);
+        if (installedPackageFor(key) == null) {
+          try {
+            await addBundledScheme(t9BundledScheme);
+            ok = true;
+          } catch (failure) {
+            setupInstallError = errorText(failure);
+            ok = false;
+          }
+        } else {
           ok = true;
-        } catch (failure) {
-          setupInstallError = errorText(failure);
-          ok = false;
         }
         if (ok && !_disposed) {
           ok = await switchPackage(key);
@@ -2850,7 +2845,7 @@ class AppController extends ChangeNotifier {
         }
       } else if (key == 'wanxiang') {
         _selectedWanxiangVariant = 'base';
-        ok = await manageWanxiang(true);
+        ok = wanxiang?.installed == true ? true : await manageWanxiang(true);
         if (!ok) {
           setupInstallError = wanxiangError ?? error ?? AppStrings.installFailed;
         } else if (!_disposed) {
@@ -2861,7 +2856,9 @@ class AppController extends ChangeNotifier {
           }
         }
       } else if (rimeAddons.containsKey(key)) {
-        ok = await manageRimeAddon(key, true);
+        ok = rimeAddons[key]?.installed == true
+            ? true
+            : await manageRimeAddon(key, true);
         if (!ok) {
           setupInstallError =
               rimeAddons[key]?.error ?? error ?? AppStrings.installFailed;
@@ -2873,10 +2870,19 @@ class AppController extends ChangeNotifier {
           }
         }
       } else {
-        ok = await downloadSchemePackage(key);
+        final alreadyDownloaded =
+            installedPackageFor(key)?.hasPackageZip == true;
+        ok = alreadyDownloaded
+            ? await switchPackage(key)
+            : await downloadSchemePackage(key);
         if (!ok) {
           setupInstallError =
-              packageError ?? installError ?? error ?? AppStrings.installFailed;
+              packageError ??
+              installError ??
+              error ??
+              (alreadyDownloaded
+                  ? AppStrings.deployFailed
+                  : AppStrings.installFailed);
         }
       }
       if (!ok || _disposed) return false;
@@ -7980,16 +7986,6 @@ class AppController extends ChangeNotifier {
     await core.completeOnboarding();
     onboardingCompleted = true;
   });
-
-  Future<void> markExistingUserOnboardingCompleted() async {
-    if (_disposed || onboardingCompleted) return;
-    onboardingCompleted = true;
-    try {
-      await core.completeOnboarding();
-    } catch (_) {
-      // Best-effort persistence for existing desktop users.
-    }
-  }
 
   Future<bool> saveAndroid(Map<String, Object> patch) => _saveAndroid(patch);
 
