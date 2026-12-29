@@ -21,6 +21,8 @@ import '../library/user_words_page.dart' show openUserWords;
 import '../market/market_page.dart' show openMarket;
 import '../settings/display_page.dart' show DisplayPage;
 import '../settings/phone_pages.dart' show GesturePage, InputPage, SystemPage;
+import '../settings/speech_model_widgets.dart' show tinyAsrEngineName;
+import '../settings/tinyasr_page.dart' show openTinyAsrPage;
 import '../settings/tools_page.dart' show ToolsPage;
 import '../skin/editor/theme_fields.dart';
 import '../skin/skin_page.dart' show SkinTab, openSkin;
@@ -410,6 +412,27 @@ List<SearchEntry> buildSearchIndex(
       ),
     ]);
   }
+  if (c.bridgeReady &&
+      (mobile || c.supportsDesktopVoice) &&
+      (!c.isAndroid || c.voiceInput?['senseVoiceSupported'] != false)) {
+    entries.add(
+      SearchEntry(
+        id: 'page:tinyasr',
+        group: SearchGroup.page,
+        icon: AppIcons.microphone,
+        name: tinyAsrEngineName,
+        path: mobile
+            ? '输入设置 › ${ToolsPage.title}'
+            : '输入设置 › ${AppStrings.voiceInput}',
+        keywords: const [tinyAsrEngineName, '离线模型', '语音', '识别语言'],
+        open: (context, c) => goSubPage(
+          context,
+          c,
+          open: () => openTinyAsrPage(context, c),
+        ),
+      ),
+    );
+  }
   entries.add(
     SearchEntry(
       id: 'page:logs',
@@ -732,7 +755,7 @@ List<SearchEntry> buildSearchIndex(
           AppStrings.voiceInput,
           '输入设置 › 语音输入',
           AppIcons.microphone,
-          '语音 识别 SenseVoice 离线模型',
+          '语音 识别 SenseVoice TinyASR 离线模型',
         );
         addMainSetting(
           AppPage.settings,
@@ -746,7 +769,16 @@ List<SearchEntry> buildSearchIndex(
           AppStrings.voiceEngine,
           '输入设置 › 语音输入',
           AppIcons.microphone,
-          '语音引擎 语音 识别 SenseVoice',
+          '语音引擎 语音 识别 SenseVoice TinyASR',
+        );
+        addSubSetting(
+          'tinyasr',
+          tinyAsrEngineName,
+          AppStrings.voiceRecognitionLanguage,
+          '输入设置 › ${AppStrings.voiceInput}',
+          AppIcons.language,
+          (ctx, c) => () => openTinyAsrPage(ctx, c),
+          '语音 语言 TinyASR 简体 繁体',
         );
       }
       addMainSetting(
@@ -828,10 +860,13 @@ List<SearchEntry> buildSearchIndex(
           (
             AppStrings.voiceInputEnabled,
             AppIcons.microphone,
-            '语音 识别 SenseVoice 离线模型',
+            '语音 识别 SenseVoice TinyASR 离线模型',
           ),
-          if (c.isAndroid)
-            (AppStrings.voiceEngine, AppIcons.microphone, '语音 识别'),
+          (
+            AppStrings.voiceEngine,
+            AppIcons.microphone,
+            '语音 识别 SenseVoice TinyASR',
+          ),
           (AppStrings.voicePermission, AppIcons.microphone, '语音 麦克风'),
         ],
       ];
@@ -844,6 +879,17 @@ List<SearchEntry> buildSearchIndex(
           icon,
           (ctx, c) => openSettingsSub(ctx, c, (_) => ToolsPage(controller: c)),
           extra,
+        );
+      }
+      if (!c.isAndroid || c.voiceInput?['senseVoiceSupported'] != false) {
+        addSubSetting(
+          'tinyasr',
+          tinyAsrEngineName,
+          AppStrings.voiceRecognitionLanguage,
+          '输入设置 › ${ToolsPage.title}',
+          AppIcons.language,
+          (ctx, c) => () => openTinyAsrPage(ctx, c),
+          '语音 语言 TinyASR 简体 繁体',
         );
       }
       for (final (label, extra) in const [

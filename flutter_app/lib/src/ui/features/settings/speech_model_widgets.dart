@@ -3,7 +3,8 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/strings.dart';
-import '../../../rust/api/core.dart' show SpeechModelStatusDto;
+import '../../../rust/api/core.dart'
+    show SpeechModelStatusDto, TinyAsrLanguageDto, TinyAsrStatusDto;
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/fields.dart' show paintBar;
@@ -11,6 +12,12 @@ import '../../components/fields.dart' show paintBar;
 /// Value stored in the engine preference when SenseVoice offline speech is selected.
 const senseVoiceEngineId = 'keytao:sensevoice';
 const senseVoiceEngineName = 'SenseVoice';
+const tinyAsrEngineId = 'keytao:tinyasr';
+const tinyAsrEngineName = 'TinyASR';
+const systemDesktopEngine = 'system';
+const senseVoiceDesktopEngine = 'sensevoice';
+const tinyAsrDesktopEngine = 'tinyasr';
+const tinyAsrLanguagesSummary = '中文、粤语、英、日、韩';
 
 /// Lifecycle state of the SenseVoice offline speech model.
 enum SpeechModelPhase { none, downloading, ready, update }
@@ -118,6 +125,50 @@ String formatSpeechModelProgress(BigInt done, BigInt total) {
   return '正在下载 $doneMb / $totalMb MB';
 }
 
+/// Display name of one TinyASR language in lists and summaries.
+String tinyAsrLanguageListName(
+  TinyAsrLanguageDto language, {
+  required bool traditional,
+}) => language.id == 'zh' ? (traditional ? '繁体中文' : '简体中文') : language.name;
+
+/// Summary value and optional second line for the `识别语言` row.
+({String value, String? description}) tinyAsrSelectionSummary(
+  TinyAsrStatusDto? status,
+) {
+  final enabled = [
+    for (final lang in status?.languages ?? const <TinyAsrLanguageDto>[])
+      if (lang.enabled) lang,
+  ];
+  if (enabled.isEmpty) {
+    return (value: '未选择', description: null);
+  }
+  final traditional = status?.traditional ?? false;
+  if (enabled.length == 1) {
+    return (
+      value: tinyAsrLanguageListName(enabled.first, traditional: traditional),
+      description: null,
+    );
+  }
+  return (
+    value: '自动',
+    description: enabled
+        .map((lang) => tinyAsrLanguageListName(lang, traditional: traditional))
+        .join('、'),
+  );
+}
+
+/// Subtitle for the TinyASR row inside `离线模型`.
+String tinyAsrRowSubtitle(TinyAsrStatusDto? status) {
+  final hasInstalled =
+      status != null &&
+      (status.installedSize > BigInt.zero ||
+          status.languages.any((lang) => lang.installed));
+  if (!hasInstalled) return tinyAsrLanguagesSummary;
+  return status.installedSize > BigInt.zero
+      ? '已下载 · ${formatSpeechModelSize(status.installedSize)}'
+      : '已下载';
+}
+
 /// Confirmation dialog shown before downloading the SenseVoice model.
 Future<bool> showSenseVoiceDownloadDialog(
   BuildContext context, {
@@ -183,7 +234,7 @@ class SpeechModelRow extends StatelessWidget {
             style: subStyle,
           ),
           const SizedBox(height: AppSpace.s8),
-          _SpeechProgressBar(fraction: model.progressFraction),
+          SpeechProgressBar(fraction: model.progressFraction),
         ],
       ),
       SpeechModelPhase.update => Text(
@@ -279,8 +330,83 @@ class SpeechModelRow extends StatelessWidget {
   }
 }
 
-class _SpeechProgressBar extends StatelessWidget {
-  const _SpeechProgressBar({required this.fraction});
+/// Reusable TinyASR entry row inside `离线模型` (opens the TinyASR page).
+class TinyAsrModelRow extends StatelessWidget {
+  const TinyAsrModelRow({
+    super.key,
+    required this.status,
+    required this.onPress,
+  });
+
+  final TinyAsrStatusDto? status;
+  final VoidCallback? onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final subtitle = tinyAsrRowSubtitle(status);
+    return Pressable(
+      label: '$tinyAsrEngineName，$subtitle',
+      radius: AppRadius.lg,
+      ringInside: true,
+      bounce: false,
+      onPress: onPress,
+      builder: (context, state) {
+        final palette = AppPalette.of(context);
+        final density = AppDensity.of(context);
+        final off = state == PressState.disabled;
+        return ColoredBox(
+          color: switch (state) {
+            PressState.hovered => palette.hover,
+            PressState.pressed => palette.control,
+            _ => const Color(0x00000000),
+          },
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: density.isTouch ? 72 : 60),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppSpace.s16,
+                vertical: AppSpace.s12,
+              ),
+              child: Row(
+                spacing: AppSpace.s12,
+                children: [
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          tinyAsrEngineName,
+                          style: density.labelStyle.copyWith(
+                            color: off ? palette.unselected : palette.ink,
+                          ),
+                        ),
+                        Text(
+                          subtitle,
+                          style: AppType.caption
+                              .merge(AppType.tabular)
+                              .copyWith(color: palette.mutedControl),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Icon(
+                    AppIcons.chevronRight,
+                    size: AppIconSize.small,
+                    color: palette.mutedControl,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class SpeechProgressBar extends StatelessWidget {
+  const SpeechProgressBar({super.key, required this.fraction});
   final double fraction;
 
   @override
@@ -320,21 +446,31 @@ class _SpeechProgressPainter extends CustomPainter {
       palette != old.palette || fraction != old.fraction;
 }
 
-/// Reusable dialog choosing between system recognizers and offline SenseVoice
+/// Reusable dialog choosing between system recognizers and offline engines
 /// (no platform checks).
 Future<String?> showVoiceEngineChooser(
   BuildContext context, {
   required String selectedId,
   required List<VoiceEngineOption> systemEngines,
   required SpeechModelView model,
+  TinyAsrStatusDto? tinyAsr,
+  bool isDownloadingTinyAsr = false,
   bool showSenseVoice = true,
+  bool? showTinyAsr,
+  String senseVoiceId = senseVoiceEngineId,
+  String tinyAsrId = tinyAsrEngineId,
 }) => showAppDialog<String>(
   context,
   builder: (context) => VoiceEngineChooser(
     selectedId: selectedId,
     systemEngines: systemEngines,
     model: model,
+    tinyAsr: tinyAsr,
+    isDownloadingTinyAsr: isDownloadingTinyAsr,
     showSenseVoice: showSenseVoice,
+    showTinyAsr: showTinyAsr ?? showSenseVoice,
+    senseVoiceId: senseVoiceId,
+    tinyAsrId: tinyAsrId,
     onSelect: (id) => Navigator.pop(context, id),
     onCancel: () => Navigator.pop(context),
   ),
@@ -347,7 +483,12 @@ class VoiceEngineChooser extends StatelessWidget {
     required this.selectedId,
     required this.systemEngines,
     required this.model,
+    this.tinyAsr,
+    this.isDownloadingTinyAsr = false,
     this.showSenseVoice = true,
+    this.showTinyAsr = true,
+    this.senseVoiceId = senseVoiceEngineId,
+    this.tinyAsrId = tinyAsrEngineId,
     required this.onSelect,
     required this.onCancel,
   });
@@ -355,7 +496,12 @@ class VoiceEngineChooser extends StatelessWidget {
   final String selectedId;
   final List<VoiceEngineOption> systemEngines;
   final SpeechModelView model;
+  final TinyAsrStatusDto? tinyAsr;
+  final bool isDownloadingTinyAsr;
   final bool showSenseVoice;
+  final bool showTinyAsr;
+  final String senseVoiceId;
+  final String tinyAsrId;
   final ValueChanged<String> onSelect;
   final VoidCallback onCancel;
 
@@ -367,12 +513,18 @@ class VoiceEngineChooser extends StatelessWidget {
     final sizeText = size != null && size > BigInt.zero
         ? formatSpeechModelSize(size)
         : null;
-    final offlineSubtitle = switch (model.phase) {
+    final senseVoiceSubtitle = switch (model.phase) {
       SpeechModelPhase.downloading => '正在下载',
       SpeechModelPhase.ready || SpeechModelPhase.update => '已下载',
       SpeechModelPhase.none =>
         sizeText != null ? '需要下载 $sizeText' : '需要下载',
     };
+    final tinyAsrSubtitle =
+        isDownloadingTinyAsr || tinyAsr?.downloading != null
+        ? '正在下载'
+        : tinyAsrRowSubtitle(tinyAsr);
+    final hasSystem = systemEngines.isNotEmpty;
+    final hasOffline = showSenseVoice || showTinyAsr;
 
     return DialogPane(
       title: AppStrings.voiceChooseEngine,
@@ -381,32 +533,52 @@ class VoiceEngineChooser extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(bottom: AppSpace.s8),
-            child: Text('系统', style: labelStyle),
-          ),
-          for (final engine in systemEngines)
+          if (hasSystem) ...[
             Padding(
               padding: const EdgeInsets.only(bottom: AppSpace.s8),
-              child: _VoiceEngineChoiceCard(
-                key: ValueKey('voice-engine-option-${engine.id}'),
-                label: engine.label,
-                selected: engine.id == selectedId,
-                onPress: () => onSelect(engine.id),
+              child: Text('系统', style: labelStyle),
+            ),
+            for (final engine in systemEngines)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpace.s8),
+                child: _VoiceEngineChoiceCard(
+                  key: ValueKey('voice-engine-option-${engine.id}'),
+                  label: engine.label,
+                  selected: engine.id == selectedId,
+                  onPress: () => onSelect(engine.id),
+                ),
               ),
-            ),
-          if (showSenseVoice) ...[
-            Padding(
-              padding: const EdgeInsets.only(top: AppSpace.s4, bottom: AppSpace.s8),
-              child: Text('离线', style: labelStyle),
-            ),
-            _VoiceEngineChoiceCard(
-              key: const ValueKey('voice-engine-option-sensevoice'),
-              label: senseVoiceEngineName,
-              subtitle: offlineSubtitle,
-              selected: selectedId == senseVoiceEngineId,
-              onPress: () => onSelect(senseVoiceEngineId),
-            ),
+          ],
+          if (hasOffline) ...[
+            if (hasSystem)
+              Padding(
+                padding: const EdgeInsets.only(
+                  top: AppSpace.s4,
+                  bottom: AppSpace.s8,
+                ),
+                child: Text('离线', style: labelStyle),
+              ),
+            if (showSenseVoice)
+              Padding(
+                padding: EdgeInsets.only(
+                  bottom: showTinyAsr ? AppSpace.s8 : 0,
+                ),
+                child: _VoiceEngineChoiceCard(
+                  key: const ValueKey('voice-engine-option-sensevoice'),
+                  label: senseVoiceEngineName,
+                  subtitle: senseVoiceSubtitle,
+                  selected: selectedId == senseVoiceId,
+                  onPress: () => onSelect(senseVoiceId),
+                ),
+              ),
+            if (showTinyAsr)
+              _VoiceEngineChoiceCard(
+                key: const ValueKey('voice-engine-option-tinyasr'),
+                label: tinyAsrEngineName,
+                subtitle: tinyAsrSubtitle,
+                selected: selectedId == tinyAsrId,
+                onPress: () => onSelect(tinyAsrId),
+              ),
           ],
         ],
       ),
