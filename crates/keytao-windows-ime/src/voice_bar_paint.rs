@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use keytao_theme::{
     resolved_panel_shadow,
+    text_metrics::{fit_font_size, InkMetrics, CENTER_REF, ENVELOPE_REF},
     voice_bar::{
         layout_voice_bar, PathCmd, Rect as BarRect, Size as BarSize, VoiceBarButtonAction,
         VoiceBarInput, VoiceBarItem, VoiceBarPhase,
@@ -135,12 +136,16 @@ pub(crate) fn render_voice_bar(
         time,
         reduce_motion,
     };
+    let measure_ink = |font_size: f32, weight: FontWeight| -> InkMetrics {
+        let (_, rb, _, rt) = painter.text_bounds(CENTER_REF, font_size, weight);
+        let (_, eb, _, et) = painter.text_bounds(ENVELOPE_REF, font_size, weight);
+        InkMetrics::from_bottom_up(font_size, (rb, rt), (eb, et))
+    };
     let layout = layout_voice_bar(&input, |sample, font_size, weight| {
         let width = painter.text_width(sample, font_size, weight);
-        let (_, ink_bottom, _, ink_top) = painter.text_bounds("中", font_size, weight);
         BarSize {
             width,
-            height: (ink_top - ink_bottom).max(font_size),
+            height: measure_ink(font_size, weight).line_height(),
         }
     })?;
 
@@ -232,16 +237,20 @@ pub(crate) fn render_voice_bar(
             } => {
                 if let Some(mut text_pm) = Pixmap::new(body_w, body_h) {
                     text_pm.fill(Color::TRANSPARENT);
-                    // Center the ink vertically using `中` rather than the line box.
-                    let (_, ink_bottom, _, ink_top) = painter.text_bounds("中", *font_size, *weight);
-                    let baseline = (layout.size.height + ink_top + ink_bottom) * 0.5;
+                    let (fitted_size, _, baseline) = fit_font_size(
+                        *font_size,
+                        0.0,
+                        layout.size.height,
+                        1.5 * scale,
+                        |s| measure_ink(s, *weight),
+                    );
                     painter.draw_text(
                         &mut text_pm,
                         text,
                         *x,
                         baseline,
                         bgra(*color),
-                        *font_size,
+                        fitted_size,
                         *weight,
                     );
                     clip_and_fade_text_layer(&mut text_pm, *clip, *fade_left);
@@ -280,18 +289,23 @@ pub(crate) fn render_voice_bar(
                     *btn_bg,
                     0.0,
                 );
-                // Center the ink of the button text vertically (`中`) and horizontally.
-                let (_, ink_bottom, _, ink_top) = painter.text_bounds("中", *font_size, *weight);
-                let (btn_left, _, btn_right, _) = painter.text_bounds(label, *font_size, *weight);
+                let (fitted_size, _, baseline) = fit_font_size(
+                    *font_size,
+                    rect.y,
+                    rect.height,
+                    1.5 * scale,
+                    |s| measure_ink(s, *weight),
+                );
+                let (btn_left, _, btn_right, _) =
+                    painter.text_bounds(label, fitted_size, *weight);
                 let text_x = rect.x + (rect.width - (btn_right - btn_left)) * 0.5 - btn_left;
-                let baseline = rect.y + (rect.height + ink_top + ink_bottom) * 0.5;
                 painter.draw_text(
                     &mut body,
                     label,
                     text_x,
                     baseline,
                     bgra(*btn_fg),
-                    *font_size,
+                    fitted_size,
                     *weight,
                 );
                 button_hit = Some((*rect, *action));

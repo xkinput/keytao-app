@@ -71,7 +71,11 @@ class _SchemeBox extends StatelessWidget {
     children: [
       Row(
         children: [
-          _Tile(controller: controller, view: view),
+          SchemeLogoTile(
+            controller: controller,
+            schemeKey: view.schemeKey,
+            name: view.name,
+          ),
           const SizedBox(width: AppSpace.s12),
           Expanded(
             child: _Title(
@@ -317,7 +321,12 @@ class _SchemeCompactCard extends StatelessWidget {
             heightFactor: 1,
             child: Row(
               children: [
-                _Tile(controller: controller, view: view, size: tileSize),
+                SchemeLogoTile(
+                  controller: controller,
+                  schemeKey: view.schemeKey,
+                  name: view.name,
+                  size: tileSize,
+                ),
                 SizedBox(width: tileGap),
                 Expanded(
                   child: Column(
@@ -555,17 +564,25 @@ const _schemeMarks = {
   'jaroomaji': 'ロ',
 };
 
-class _Tile extends StatelessWidget {
-  const _Tile({required this.controller, required this.view, this.size = 40});
+/// The logo of a scheme package from disk/CDN, or its text mark when none exists.
+class SchemeLogoTile extends StatelessWidget {
+  const SchemeLogoTile({
+    super.key,
+    required this.controller,
+    required this.schemeKey,
+    required this.name,
+    this.size = 40,
+  });
   final AppController controller;
-  final SchemeView view;
+  final String schemeKey;
+  final String name;
   final double size;
 
   @override
   Widget build(BuildContext context) {
-    if (controller.effectiveSchemeLogoPath(view.schemeKey) == null) {
+    if (controller.effectiveSchemeLogoPath(schemeKey) == null) {
       return IconTile.text(
-        _schemeMarks[view.schemeKey] ?? view.name.characters.first,
+        _schemeMarks[schemeKey] ?? name.characters.first,
         size: size,
       );
     }
@@ -577,7 +594,7 @@ class _Tile extends StatelessWidget {
           child: SchemaLogo(
             controller: controller,
             size: size - 4,
-            schemeKey: view.schemeKey,
+            schemeKey: schemeKey,
             appLogoFallback: false,
           ),
         ),

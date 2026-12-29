@@ -6,8 +6,7 @@ final class ModeIndicatorPanel: NSPanel {
     private let containerView = NSView()
     private let panelContent = NSView()
     private let backdrop = PanelBackdrop()
-    private let outlineLabel = NSTextField(labelWithString: "")
-    private let label = NSTextField(labelWithString: "")
+    private let labelView = ThemeInkTextView()
     private var hideTimer: Timer?
 
     init() {
@@ -30,30 +29,29 @@ final class ModeIndicatorPanel: NSPanel {
         apply(theme)
 
         let hint = theme.modeHint
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.keytaoThemeFont(
-                family: theme.font.effectiveFamily,
-                file: theme.font.effectiveFile,
-                index: theme.font.effectiveIndex,
-                size: hint.fontSize,
-                weight: theme.font.weight
-            ),
-            .foregroundColor: hint.foreground.nsColor,
-        ]
-        label.attributedStringValue = NSAttributedString(string: modeHint.text, attributes: attributes)
-        outlineLabel.isHidden = hint.textOutlineColor == nil
-        if let outline = hint.textOutlineColor {
-            // Draw the outline behind the fill so it cannot cover thin strokes.
-            var stroke = attributes
-            stroke[.strokeColor] = outline.nsColor
-            stroke[.strokeWidth] = 8
-            outlineLabel.attributedStringValue = NSAttributedString(string: modeHint.text, attributes: stroke)
-        }
+        let font = NSFont.keytaoThemeFont(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            size: hint.fontSize,
+            weight: theme.font.weight
+        )
+        labelView.setPlainText(
+            modeHint.text,
+            font: font,
+            color: hint.foreground.nsColor,
+            alignment: .center,
+            strokeColor: hint.textOutlineColor?.nsColor,
+            strokeWidth: hint.textOutlineColor != nil ? 8 : 0
+        )
+        labelView.auditLabel = "modeHint"
+        labelView.auditBoxView = panelContent
+        labelView.auditCheckCentered = true
         let margin = theme.modeHint.shadow
             ? max(theme.modeHint.shadowStyle?.margin ?? 0, backdrop.nativeGlassScheme == nil ? 0 : GlassBackdropPolicy.liquidShadowInset)
             : 0
         let padding = theme.modeHint.fontSize / 6
-        let contentSize = label.intrinsicContentSize
+        let contentSize = labelView.naturalSize
         let bodySize = NSSize(width: max(theme.modeHint.width, contentSize.width + padding * 2), height: max(theme.modeHint.height, contentSize.height + padding * 2))
         let size = NSSize(width: bodySize.width + margin * 2, height: bodySize.height + margin * 2)
         let screen = NSScreen.screen(containing: cursorRect) ?? NSScreen.main
@@ -71,6 +69,7 @@ final class ModeIndicatorPanel: NSPanel {
 
         setFrame(NSRect(origin: origin, size: size), display: true, animate: false)
         containerView.frame = NSRect(origin: NSPoint(x: margin, y: margin), size: bodySize)
+        containerView.layoutSubtreeIfNeeded()
         let scale = screen?.backingScaleFactor ?? backingScaleFactor
         shadowBackdrop.updateGeometry(
             in: size,
@@ -106,16 +105,14 @@ final class ModeIndicatorPanel: NSPanel {
         containerView.layer?.masksToBounds = true
         backdrop.attach(to: containerView, content: panelContent, imageGravity: .center)
 
-        outlineLabel.setAccessibilityElement(false)
-        for textField in [outlineLabel, label] {
-            textField.alignment = .center
-            textField.translatesAutoresizingMaskIntoConstraints = false
-            panelContent.addSubview(textField)
-            NSLayoutConstraint.activate([
-                textField.centerXAnchor.constraint(equalTo: panelContent.centerXAnchor),
-                textField.centerYAnchor.constraint(equalTo: panelContent.centerYAnchor),
-            ])
-        }
+        labelView.translatesAutoresizingMaskIntoConstraints = false
+        panelContent.addSubview(labelView)
+        NSLayoutConstraint.activate([
+            labelView.leadingAnchor.constraint(equalTo: panelContent.leadingAnchor),
+            labelView.trailingAnchor.constraint(equalTo: panelContent.trailingAnchor),
+            labelView.topAnchor.constraint(equalTo: panelContent.topAnchor),
+            labelView.bottomAnchor.constraint(equalTo: panelContent.bottomAnchor),
+        ])
 
         rootView.wantsLayer = true
         rootView.layer?.backgroundColor = NSColor.clear.cgColor

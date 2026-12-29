@@ -27,6 +27,18 @@ internal data class TextUnitRange(
     val endExclusive: Int,
 )
 
+internal enum class PreeditPresentation {
+    FLOATING_LABEL,
+    EDITOR_COMPOSING,
+}
+
+internal data class EditorComposingAction(
+    val commitText: String?,
+    val clearHostComposing: Boolean,
+    val setComposingText: String?,
+    val nextHostComposing: Boolean,
+)
+
 /**
  * What the editor told us it does not want us to do with the text it receives.
  *
@@ -318,6 +330,106 @@ internal object KeytaoEditorPolicy {
         return inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
             inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
     }
+
+    /**
+     * Decides whether an `onUpdateSelection` report should abandon an open composition.
+     *
+     * While the code is in the floating label (`hostComposing == false`), the code
+     * belongs to the keyboard and a cursor report never drops it. While the code is
+     * in the text field (`hostComposing == true`), it stays inside the composing
+     * region and is dropped outside it.
+     */
+    fun shouldAbandonCompositionOnSelectionUpdate(
+        hostComposing: Boolean,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ): Boolean {
+        if (!hostComposing) return false
+        val insideComposition = candidatesStart >= 0 &&
+            candidatesEnd >= candidatesStart &&
+            newSelStart >= candidatesStart &&
+            newSelEnd <= candidatesEnd
+        return !insideComposition
+    }
+
+    /**
+     * Decides what `InputConnection` edits `applyState` may perform.
+     *
+     * In [PreeditPresentation.FLOATING_LABEL] mode the code never enters the text
+     * field: no `setComposingText` is emitted, and clearing an empty code never
+     * emits `commitText("", 1)` unless an old host composing span is still active
+     * (e.g. after switching from a hardware keyboard). A user selection is therefore
+     * only ever replaced by a real committed word.
+     */
+    fun resolveEditorComposingAction(
+        presentation: PreeditPresentation,
+        hostComposing: Boolean,
+        committed: String,
+        preedit: String,
+        isPackageSwitcher: Boolean,
+    ): EditorComposingAction {
+        val commitText = committed.takeIf { it.isNotEmpty() }
+        val composingAfterCommit = hostComposing && commitText == null
+        if (isPackageSwitcher) {
+            return EditorComposingAction(
+                commitText = commitText,
+                clearHostComposing = false,
+                setComposingText = null,
+                nextHostComposing = composingAfterCommit,
+            )
+        }
+        return when (presentation) {
+            PreeditPresentation.FLOATING_LABEL -> EditorComposingAction(
+                commitText = commitText,
+                clearHostComposing = composingAfterCommit,
+                setComposingText = null,
+                nextHostComposing = false,
+            )
+            PreeditPresentation.EDITOR_COMPOSING -> if (preedit.isNotEmpty()) {
+                EditorComposingAction(
+                    commitText = commitText,
+                    clearHostComposing = false,
+                    setComposingText = preedit,
+                    nextHostComposing = true,
+                )
+            } else {
+                EditorComposingAction(
+                    commitText = commitText,
+                    clearHostComposing = composingAfterCommit,
+                    setComposingText = null,
+                    nextHostComposing = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * Switches to [PreeditPresentation.EDITOR_COMPOSING] only when a non-modifier
+     * hardware key was accepted; a rejected key or a modifier tap keeps the current
+     * presentation so nothing is written into the field over selected text.
+     */
+    fun resolvePresentationAfterHardwareKey(
+        current: PreeditPresentation,
+        accepted: Boolean,
+        isModifierTap: Boolean = false,
+    ): PreeditPresentation {
+        if (isModifierTap || !accepted) return current
+        return PreeditPresentation.EDITOR_COMPOSING
+    }
+
+    /**
+     * A restart of the same field while the keyboard is shown and holding a code in
+     * the floating label keeps the code, without looking at time or cursor. Another
+     * field, a non-restarting start, or a hidden keyboard drops it.
+     */
+    fun shouldKeepFloatingCompositionOnRestart(
+        restarting: Boolean,
+        hasFloatingPreedit: Boolean,
+        sameEditor: Boolean,
+        inputViewShown: Boolean,
+    ): Boolean = restarting && hasFloatingPreedit && sameEditor && inputViewShown
 
     private fun rangesOverlap(left: TextUnitRange, right: TextUnitRange): Boolean {
         return left.start < right.endExclusive && right.start < left.endExclusive

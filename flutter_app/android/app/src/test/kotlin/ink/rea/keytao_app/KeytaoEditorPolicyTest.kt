@@ -508,6 +508,224 @@ class KeytaoEditorPolicyTest {
         )
     }
 
+    @Test
+    fun `clearing floating code never emits empty commitText that would delete selection`() {
+        // Typing a code on soft keyboard with selected text: no setComposingText, no commitText
+        val open = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertNull(open.commitText)
+        assertFalse(open.clearHostComposing)
+        assertNull(open.setComposingText)
+        assertFalse(open.nextHostComposing)
+
+        // Backspacing/clearing floating code to empty must NOT emit commitText("", 1)
+        val cleared = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = false,
+            committed = "",
+            preedit = "",
+            isPackageSwitcher = false,
+        )
+        assertNull(cleared.commitText)
+        assertFalse("Must not emit empty commitText without an editor composing region", cleared.clearHostComposing)
+        assertNull(cleared.setComposingText)
+        assertFalse(cleared.nextHostComposing)
+
+        // Choosing a real word replaces the selection
+        val chosen = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = false,
+            committed = "你",
+            preedit = "",
+            isPackageSwitcher = false,
+        )
+        assertEquals("你", chosen.commitText)
+        assertFalse(chosen.clearHostComposing)
+        assertNull(chosen.setComposingText)
+        assertFalse(chosen.nextHostComposing)
+
+        // Switching from hardware composing to soft floating label clears the old host composing region once
+        val switchedToSoft = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = true,
+            committed = "",
+            preedit = "nih",
+            isPackageSwitcher = false,
+        )
+        assertNull(switchedToSoft.commitText)
+        assertTrue(switchedToSoft.clearHostComposing)
+        assertNull(switchedToSoft.setComposingText)
+        assertFalse(switchedToSoft.nextHostComposing)
+
+        // Hardware composing keeps setComposingText as before
+        val hw = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.EDITOR_COMPOSING,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertNull(hw.commitText)
+        assertFalse(hw.clearHostComposing)
+        assertEquals("ni", hw.setComposingText)
+        assertTrue(hw.nextHostComposing)
+    }
+
+    @Test
+    fun `cursor report in label mode never drops code while field mode drops outside composing region`() {
+        // Label mode (hostComposing == false): any cursor move keeps the floating code.
+        assertFalse(
+            KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = false,
+                newSelStart = 2,
+                newSelEnd = 2,
+                candidatesStart = -1,
+                candidatesEnd = -1,
+            ),
+        )
+        assertFalse(
+            KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = false,
+                newSelStart = 2,
+                newSelEnd = 6,
+                candidatesStart = -1,
+                candidatesEnd = -1,
+            ),
+        )
+        // Field mode (hostComposing == true): inside composing region stays, outside drops.
+        assertFalse(
+            KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = true,
+                newSelStart = 7,
+                newSelEnd = 7,
+                candidatesStart = 5,
+                candidatesEnd = 9,
+            ),
+        )
+        assertTrue(
+            KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = true,
+                newSelStart = 2,
+                newSelEnd = 2,
+                candidatesStart = 5,
+                candidatesEnd = 9,
+            ),
+        )
+        assertTrue(
+            KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = true,
+                newSelStart = 5,
+                newSelEnd = 5,
+                candidatesStart = -1,
+                candidatesEnd = -1,
+            ),
+        )
+    }
+
+    @Test
+    fun `same field restart keeps floating code while other field, non-restarting, or hidden keyboard drops it`() {
+        assertTrue(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                inputViewShown = true,
+            ),
+        )
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = false,
+                inputViewShown = true,
+            ),
+        )
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = false,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                inputViewShown = true,
+            ),
+        )
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                inputViewShown = false,
+            ),
+        )
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = false,
+                sameEditor = true,
+                inputViewShown = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `rejected hardware key and shift tap keep label mode and write nothing into the field`() {
+        val afterRejected = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+            current = PreeditPresentation.FLOATING_LABEL,
+            accepted = false,
+        )
+        assertEquals(PreeditPresentation.FLOATING_LABEL, afterRejected)
+        val rejectedAction = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = afterRejected,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertNull(rejectedAction.commitText)
+        assertFalse(rejectedAction.clearHostComposing)
+        assertNull(rejectedAction.setComposingText)
+        assertFalse(rejectedAction.nextHostComposing)
+
+        for (accepted in listOf(false, true)) {
+            val afterShiftTap = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+                current = PreeditPresentation.FLOATING_LABEL,
+                accepted = accepted,
+                isModifierTap = true,
+            )
+            assertEquals(PreeditPresentation.FLOATING_LABEL, afterShiftTap)
+            val shiftAction = KeytaoEditorPolicy.resolveEditorComposingAction(
+                presentation = afterShiftTap,
+                hostComposing = false,
+                committed = "",
+                preedit = "ni",
+                isPackageSwitcher = false,
+            )
+            assertNull(shiftAction.commitText)
+            assertFalse(shiftAction.clearHostComposing)
+            assertNull(shiftAction.setComposingText)
+            assertFalse(shiftAction.nextHostComposing)
+        }
+
+        val afterAccepted = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+            current = PreeditPresentation.FLOATING_LABEL,
+            accepted = true,
+        )
+        assertEquals(PreeditPresentation.EDITOR_COMPOSING, afterAccepted)
+        val acceptedAction = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = afterAccepted,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertEquals("ni", acceptedAction.setComposingText)
+        assertTrue(acceptedAction.nextHostComposing)
+    }
+
     private fun backspace(
         hasComposition: Boolean = false,
         inputType: Int = InputType.TYPE_CLASS_TEXT,

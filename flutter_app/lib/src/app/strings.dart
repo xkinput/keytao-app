@@ -39,7 +39,6 @@ abstract final class AppStrings {
   static const nonKdeSession = '非 KDE 会话';
   static const iosOnboarding = '启用 KeyTao 键盘';
   static const fullAccess = '允许完全访问';
-  static const deployScheme = '部署方案';
   static const iosAddKeyboard = '进入 设置 > 通用 > 键盘 > 键盘 > 添加新键盘。';
   static const iosChooseKeyboard = '在第三方键盘中选择 KeyTao 输入法。';
   static const iosEnableFullAccess = '请为 KeyTao 开启“允许完全访问”。';
@@ -196,8 +195,6 @@ abstract final class AppStrings {
   static const selectKeytao = '切换到 KeyTao';
   static const selectDescription = '从系统输入法选择器中选中 KeyTao。';
   static const grantStorage = '授予文件访问权限';
-  static const installDescription = '将所选键道方案写入用户目录，安装完成后还需要手动部署。';
-  static const deployDescription = '编译并启用已安装的方案，完成后输入法才可使用。';
   static const openSystemSettings = '打开系统设置';
   static const chooseKeytao = '选择 KeyTao';
   static const authorizeStorage = '授权文件访问';

@@ -18,6 +18,7 @@ xcrun --sdk macosx swiftc \
     -Xfrontend -disable-autolink-library -Xfrontend keytao_core_ffi \
     -o "$BUILD_DIR/theme-tests" \
     "$SOURCES/KeyTaoIOSTheme.swift" \
+    "$SOURCES/KeyTaoIOSTextMetrics.swift" \
     "$SOURCES/KeyTaoIOSBundle.swift" \
     "$SOURCES/KeyTaoIOSConfig.swift" \
     "$SOURCES/KeyTaoIOSFloatingLayout.swift" \

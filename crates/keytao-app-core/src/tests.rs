@@ -512,3 +512,174 @@ fn persisted_credentials_are_private() {
     core.clear_auth().unwrap();
     assert_eq!(fs::metadata(dir.path().join("app-state.json")).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+fn open_platform_core(data_dir: &Path, platform: Platform) -> Result<Arc<Core>, CoreError> {
+    Core::new(
+        AppEnv {
+            data_dir: data_dir.to_owned(),
+            cache_dir: data_dir.join("cache"),
+            resource_dir: data_dir.join("resources"),
+            app_version: "4.0.0".into(),
+            platform,
+        },
+        Arc::new(NullSink),
+    )
+}
+
+#[test]
+fn windows_and_linux_onboarding_uses_state_file_and_persists_started() {
+    let v304_state = json!({
+        "auth_token": null,
+        "user": null,
+        "account_generation": 0,
+        "onboarding_completed": false,
+        "onboarding_initialized": true,
+        "legacy_imported": false,
+        "installed_packages": {},
+        "active_scheme": null,
+        "website_hidden": false,
+        "reduce_motion": false,
+        "dismissed_scheme_updates": {},
+        "scheme_sync_settings": null,
+        "follow_account_sync": false,
+        "synced_schemes": [],
+        "last_scheme_sync_at": null,
+        "scheme_profile_dirty": false,
+        "scheme_cloud_ids": {},
+        "last_deploy": null
+    });
+    let v400_alpha3_state = json!({
+        "auth_token": "tok",
+        "user": {"id": 42},
+        "account_generation": 1,
+        "onboarding_completed": false,
+        "onboarding_initialized": true,
+        "legacy_imported": false,
+        "installed_packages": {},
+        "active_scheme": null,
+        "website_hidden": false,
+        "reduce_motion": false,
+        "dismissed_scheme_updates": {},
+        "scheme_sync_settings": {},
+        "follow_account_sync": true,
+        "synced_schemes": [],
+        "last_scheme_sync_at": null,
+        "scheme_profile_dirty": false,
+        "upload_whole_profile": false,
+        "scheme_cloud_ids": {},
+        "last_deploy": null
+    });
+
+    for platform in [Platform::Windows, Platform::Linux] {
+        // 1. Existing 3.0.4 and 4.0.0-alpha.3 state files without onboarding_started -> completed silently.
+        for fixture in [&v304_state, &v400_alpha3_state] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join("app-state.json"),
+                serde_json::to_vec(fixture).unwrap(),
+            )
+            .unwrap();
+            let core = open_platform_core(dir.path(), platform).unwrap();
+            core.initialize_onboarding(Some(dir.path().join("ime")))
+                .unwrap();
+            assert!(
+                core.onboarding().completed,
+                "{platform:?}: existing state file without onboarding_started must count as completed"
+            );
+            let reopened = open_platform_core(dir.path(), platform).unwrap();
+            reopened
+                .initialize_onboarding(Some(dir.path().join("ime")))
+                .unwrap();
+            assert!(reopened.onboarding().completed);
+        }
+
+        // 2. No state file -> brand-new user; guide starts, persisted at once, survives restart until completed.
+        let fresh = tempfile::tempdir().unwrap();
+        let data_dir = fresh.path().join("data");
+        let ime_dir = fresh.path().join("ime");
+        let core = open_platform_core(&data_dir, platform).unwrap();
+        core.initialize_onboarding(Some(ime_dir.clone())).unwrap();
+        assert!(!core.onboarding().completed);
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(data_dir.join("app-state.json")).unwrap()).unwrap();
+        assert_eq!(persisted["onboarding_started"], json!(true));
+        assert_eq!(persisted["onboarding_completed"], json!(false));
+
+        // Settings sync export must never carry onboarding_started to another device.
+        let exported = scheme_sync::export_profile(&core).unwrap();
+        assert!(
+            !exported.to_string().contains("onboarding_started"),
+            "sync profile must not include onboarding_started: {exported}"
+        );
+
+        // Interrupted guide comes back after restart.
+        let restarted = open_platform_core(&data_dir, platform).unwrap();
+        restarted
+            .initialize_onboarding(Some(ime_dir.clone()))
+            .unwrap();
+        assert!(!restarted.onboarding().completed);
+
+        // Completing onboarding persists across restart.
+        restarted.complete_onboarding().unwrap();
+        let done = open_platform_core(&data_dir, platform).unwrap();
+        done.initialize_onboarding(Some(ime_dir)).unwrap();
+        assert!(done.onboarding().completed);
+
+        // 3. Corrupt state file -> quarantined, never leads into the guide (even after restart).
+        let corrupt = tempfile::tempdir().unwrap();
+        fs::write(corrupt.path().join("app-state.json"), b"{broken").unwrap();
+        let recovered = open_platform_core(corrupt.path(), platform).unwrap();
+        recovered
+            .initialize_onboarding(Some(corrupt.path().join("ime")))
+            .unwrap();
+        assert!(recovered.onboarding().completed);
+        let after_restart = open_platform_core(corrupt.path(), platform).unwrap();
+        after_restart
+            .initialize_onboarding(Some(corrupt.path().join("ime")))
+            .unwrap();
+        assert!(after_restart.onboarding().completed);
+
+        // 4. Unreadable state file (I/O error) -> Core::new fails, never leads into the guide.
+        let unreadable = tempfile::tempdir().unwrap();
+        fs::create_dir(unreadable.path().join("app-state.json")).unwrap();
+        assert!(matches!(
+            open_platform_core(unreadable.path(), platform),
+            Err(CoreError::Io(_))
+        ));
+    }
+}
+
+#[test]
+fn fresh_install_isolated_packages_returns_inactive_unready_builtin_keytao() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let resource_dir = dir.path().join("resources");
+    let shared = resource_dir.join("rime-data");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("default.yaml"), "schema_list:\n  - schema: keytao\n").unwrap();
+    let root = dir.path().join("ime");
+    fs::create_dir_all(&root).unwrap();
+
+    let core = Core::new(
+        AppEnv {
+            data_dir,
+            cache_dir: dir.path().join("cache"),
+            resource_dir,
+            app_version: "4.0.0".into(),
+            platform: Platform::MacOs,
+        },
+        Arc::new(NullSink),
+    )
+    .unwrap();
+
+    let local = scheme::check_local_schema(&core, Some(root.clone())).unwrap();
+    assert!(!local.installed);
+    assert!(!local.deployed);
+    assert!(!local.build_available);
+
+    let packages = runtime_materialize::isolated_packages(&core, &root).unwrap();
+    assert_eq!(packages.len(), 1);
+    assert_eq!(packages[0].package_key, "builtin/keytao");
+    assert!(!packages[0].active);
+    assert!(!packages[0].ready);
+}

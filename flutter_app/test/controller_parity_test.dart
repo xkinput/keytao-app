@@ -322,6 +322,8 @@ class FakeCore implements RustLibApi {
   Future<List<SchemeUpdateDto>> crateApiCoreCheckSchemeUpdates({String? schemeKey}) async =>
       schemeUpdates.where((row) => schemeKey == null || row.schemeKey == schemeKey).toList();
   @override
+  Future<Map<String, BigInt>> crateApiCoreSchemeDownloadSizes() async => {};
+  @override
   Future<Map<String, String>> crateApiCoreGetDismissedSchemeUpdates() async =>
       {};
   @override

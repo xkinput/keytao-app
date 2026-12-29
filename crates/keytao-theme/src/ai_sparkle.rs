@@ -1,6 +1,6 @@
 //! Shared AI 3-star sparkle badge & Scheme B twinkle animation for Linux and Windows tiny-skia panels.
 
-use keytao_theme::{ResolvedImeTheme, RgbaColor};
+use keytao_theme::RgbaColor;
 use std::{
     f32::consts::TAU,
     sync::OnceLock,
@@ -14,24 +14,6 @@ pub(super) fn ai_sparkle_phase() -> f32 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let elapsed = EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32();
     (elapsed / CYCLE_SECS).fract()
-}
-
-pub(super) fn ai_accent_color(theme: &ResolvedImeTheme) -> RgbaColor {
-    let pick = if let Some(accent) = theme.ui.accent_color.filter(|c| c.alpha >= 120) {
-        accent
-    } else if theme.candidate.selected_border_color.alpha >= 120 {
-        theme.candidate.selected_border_color
-    } else if theme.candidate.selected_label_color.alpha >= 120 {
-        theme.candidate.selected_label_color
-    } else {
-        theme.candidate.foreground
-    };
-    RgbaColor {
-        red: pick.red,
-        green: pick.green,
-        blue: pick.blue,
-        alpha: 255,
-    }
 }
 
 fn wave(phase: f32) -> f32 {

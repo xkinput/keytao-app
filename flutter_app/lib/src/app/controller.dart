@@ -17,7 +17,12 @@ import '../rust/api/core.dart' as core;
 import '../rust/api/timing.dart' show AppOperationName;
 import '../rust/api/types.dart';
 import '../settings/android_settings.dart';
-import 'builtin_schemes.dart' show bundledSchemeName, isBundledSchemePackage;
+import 'builtin_schemes.dart'
+    show
+        BuiltinSchemeLibrary,
+        bundledSchemeName,
+        isBundledSchemePackage,
+        t9BundledScheme;
 import 'keyboard_variants.dart'
     show activeVariantOf, resolveRecommendedKeyboards;
 import 'operation_timing.dart';
@@ -25,6 +30,7 @@ import 'options.dart'
     show
         AppPage,
         SchemeLibraryTag,
+        SetupSchemeTab,
         installPageUrl,
         keytaoWordPlatformUrl,
         recommendedSchemes,
@@ -342,6 +348,13 @@ String formatLogBytes(BigInt bytes) {
   return '${(bytes.toDouble() / (1024 * 1024)).toStringAsFixed(1)} MB';
 }
 
+String formatSetupDownloadSize(BigInt bytes) {
+  if (bytes < BigInt.from(950 * 1000)) {
+    return '${(bytes.toDouble() / 1000).ceil().clamp(1, 999)} KB';
+  }
+  return '${(bytes.toDouble() / (1000 * 1000)).toStringAsFixed(1)} MB';
+}
+
 String? schemeKeyFromSchemas(List<String> schemas) {
   for (final schema in schemas) {
     final name = schema.trim().toLowerCase();
@@ -545,7 +558,7 @@ class AppController extends ChangeNotifier {
   bool get isIos => info.platform == BridgePlatform.ios;
   bool get isMobile => isAndroid || isIos;
   bool get supportsSpeechModel => isMobile || supportsDesktopVoice;
-  bool get hasOnboarding => isMobile || info.platform == BridgePlatform.macOs;
+  bool get hasOnboarding => true;
   bool get showsEmbeddedComposition => !isMobile;
   bool _busy = false;
   bool _installingAppUpdate = false;
@@ -595,8 +608,14 @@ class AppController extends ChangeNotifier {
   bool get hasPendingRoute => _pendingRoute != null;
   PendingAppRoute? get pendingRoute => _pendingRoute;
 
+  bool get onboardingBlocking => _onboardingBlocking;
+
   void setOnboardingBlocking(bool value) {
+    if (_onboardingBlocking == value) return;
     _onboardingBlocking = value;
+    if (!value && _startupStarted && !_disposed) {
+      _startAppUpdateSchedule(checkNow: true);
+    }
   }
 
   void attachRouteConsumer() {
@@ -989,6 +1008,27 @@ class AppController extends ChangeNotifier {
   }) async {
     final schemas = await packageSchemas(key);
     if (schemas.length <= 2) return false;
+    if (_autoConfirmSchemaSelection) {
+      if (convert) {
+        final id =
+            (schemas.where((s) => s.selected).firstOrNull ??
+                    schemas.firstOrNull)
+                ?.id;
+        if (id != null) await _convertSchemePackage(key, schemaId: id);
+        return true;
+      }
+      final ids = [
+        for (final schema in schemas)
+          if (schema.selected) schema.id,
+      ];
+      final chosen = ids.isEmpty && schemas.isNotEmpty
+          ? [schemas.first.id]
+          : ids;
+      if (chosen.isNotEmpty) {
+        await core.setPackageSchemas(schemeKey: key, ids: chosen);
+      }
+      return false;
+    }
     _pendingSchemaSelectionPrompt = (
       packageKey: key,
       activateOnConfirm: activateOnConfirm,
@@ -1274,7 +1314,7 @@ class AppController extends ChangeNotifier {
       _activeBuildHasChanges && _attemptedAutoDeployKey != activeSchemeKey;
 
   void _deployChangedScheme() {
-    if (_disposed || busy || _resumeRefreshInFlight) return;
+    if (_disposed || busy || setupInstalling || _resumeRefreshInFlight) return;
     if (_activeLibjdNeedsAutoConvert &&
         _attemptedAutoConvertKey != activeSchemeKey) {
       final key = activeSchemeKey;
@@ -1359,7 +1399,8 @@ class AppController extends ChangeNotifier {
     final url =
         repoUrl ??
         package?.git?.repoUrl ??
-        schemeRepositoryUrls[key == 'triple_pinyin_lssp' ? 'rime_lssp' : key];
+        schemeRepositoryUrls[key == 'triple_pinyin_lssp' ? 'rime_lssp' : key] ??
+        recommendedSchemes[key]?.url;
     if (url == null || url.isEmpty) return false;
     if (addonInstalled != null &&
         _addonLogoInstalledState[key] != addonInstalled) {
@@ -1422,7 +1463,8 @@ class AppController extends ChangeNotifier {
     final url =
         repoUrl ??
         package?.git?.repoUrl ??
-        schemeRepositoryUrls[key == 'triple_pinyin_lssp' ? 'rime_lssp' : key];
+        schemeRepositoryUrls[key == 'triple_pinyin_lssp' ? 'rime_lssp' : key] ??
+        recommendedSchemes[key]?.url;
     if (url == null || url.isEmpty) return;
     if (!_remoteSchemeLogoInFlight.add(key)) return;
     try {
@@ -2613,6 +2655,7 @@ class AppController extends ChangeNotifier {
     releaseError,
     packageError,
     installError,
+    setupInstallError,
     addonError,
     wanxiangError,
     wanxiangGrammarError,
@@ -2642,16 +2685,256 @@ class AppController extends ChangeNotifier {
               schema.name.toLowerCase(),
             ),
       );
-  bool get setupReady {
+  bool get hasLocalScheme =>
+      (local?.installed == true && hasUsableBuild) ||
+      isolatedPackages.any((pkg) => pkg.active && pkg.ready);
+
+  bool get setupBusy => busy || setupInstalling;
+
+  bool get setupSchemeReady =>
+      hasLocalScheme && !setupInstalling && setupInstallError == null;
+
+  bool get systemSetupReady {
     if (isAndroid) {
       return storageReady &&
           ime?['enabled'] == true &&
           ime?['selected'] == true;
     }
     if (isIos) return iosKeyboardEnabled && iosKeyboardFullAccess == true;
-    return local?.installed == true &&
-        hasUsableBuild &&
-        (!hasOnboarding || macosIme?.installed == true);
+    if (info.platform == BridgePlatform.macOs) {
+      return macosIme?.installed == true;
+    }
+    return true;
+  }
+
+  bool get setupReady {
+    if (isMobile) return systemSetupReady;
+    return local?.installed == true && hasUsableBuild && systemSetupReady;
+  }
+
+  SetupSchemeTab _setupSchemeTab = SetupSchemeTab.jiandao;
+  String _setupSelectedJiandao = 'keytao';
+  String _setupSelectedPinyin = 'rime_ice';
+  bool setupInstalling = false;
+  String? setupInstallError;
+  bool _autoConfirmSchemaSelection = false;
+  Map<String, BigInt> schemeDownloadSizes = {};
+  bool _schemeDownloadSizesLoading = false;
+  bool _schemeDownloadSizesLoaded = false;
+
+  SetupSchemeTab get setupSchemeTab => _setupSchemeTab;
+  String get setupSelectedScheme => _setupSchemeTab == SetupSchemeTab.jiandao
+      ? _setupSelectedJiandao
+      : _setupSelectedPinyin;
+  String get setupSelectedFamily =>
+      xmjdVariantSchemes.containsKey(setupSelectedScheme)
+      ? 'xmjd'
+      : setupSelectedScheme;
+
+  void selectSetupSchemeTab(SetupSchemeTab tab) {
+    if (setupInstalling || busyOutsideDeployment || _setupSchemeTab == tab) {
+      return;
+    }
+    _setupSchemeTab = tab;
+    setupInstallError = null;
+    _changed();
+  }
+
+  void selectSetupScheme(String key) {
+    if (setupInstalling || busyOutsideDeployment) return;
+    if (schemes.containsKey(key) || xmjdVariantSchemes.containsKey(key)) {
+      _setupSchemeTab = SetupSchemeTab.jiandao;
+      if (key == 'xmjd') {
+        _setupSelectedJiandao = xmjdVariantSchemes.containsKey(
+          _setupSelectedJiandao,
+        )
+            ? _setupSelectedJiandao
+            : 'xmjd';
+      } else {
+        _setupSelectedJiandao = key;
+      }
+      scheme = _setupSelectedJiandao;
+    } else {
+      _setupSchemeTab = SetupSchemeTab.pinyin;
+      _setupSelectedPinyin = key;
+    }
+    setupInstallError = null;
+    _changed();
+  }
+
+  void selectSetupXmjdVariant(String variant) {
+    if (setupInstalling ||
+        busyOutsideDeployment ||
+        !xmjdVariantSchemes.containsKey(variant)) {
+      return;
+    }
+    _setupSchemeTab = SetupSchemeTab.jiandao;
+    _setupSelectedJiandao = variant;
+    scheme = variant;
+    setupInstallError = null;
+    _changed();
+  }
+
+  String setupSchemeName(String key) {
+    if (key == t9BundledScheme.packageKey) return t9BundledScheme.name;
+    if (xmjdVariantSchemes.containsKey(key)) return schemes['xmjd']!;
+    return schemeDisplayName(key);
+  }
+
+  String get setupInstallProgressLabel {
+    final name = setupSchemeName(setupSelectedScheme);
+    if (isDeploying || deployingSchemeKey != null) {
+      return '正在部署$name';
+    }
+    final message = installProgress?.message.trim();
+    if (message != null && message.isNotEmpty) return message;
+    if (setupSelectedScheme == t9BundledScheme.packageKey) {
+      return '正在安装$name';
+    }
+    return '正在下载$name';
+  }
+
+  double? get setupInstallProgressValue {
+    if (isDeploying || deployingSchemeKey != null) return null;
+    if (setupSelectedScheme == t9BundledScheme.packageKey) return null;
+    final percent = installProgress?.percent;
+    if (percent == null || percent <= 0) return null;
+    return percent.clamp(0, 100) / 100;
+  }
+
+  Future<void> refreshSchemeDownloadSizes({bool force = false}) async {
+    if (_disposed || _schemeDownloadSizesLoading) return;
+    if (_schemeDownloadSizesLoaded && !force) return;
+    _schemeDownloadSizesLoading = true;
+    try {
+      final sizes = await core.schemeDownloadSizes();
+      if (_disposed) return;
+      schemeDownloadSizes = sizes;
+      _schemeDownloadSizesLoaded = true;
+      _changed();
+    } catch (_) {
+      // Offline or unavailable: keep unknown sizes empty.
+    } finally {
+      _schemeDownloadSizesLoading = false;
+    }
+  }
+
+  bool _hasChosenKeyboardFile() {
+    final root = info.userRoot;
+    if (root.isEmpty) return true;
+    final path = '$root${Platform.pathSeparator}keyboard.yaml';
+    try {
+      final type = FileSystemEntity.typeSync(path, followLinks: false);
+      if (type != FileSystemEntityType.notFound) return true;
+      try {
+        final file = File(path).openSync();
+        file.closeSync();
+        return true;
+      } on PathNotFoundException {
+        return false;
+      } on FileSystemException catch (failure) {
+        final code = failure.osError?.errorCode;
+        // ENOENT (2) / ENOTDIR (20): file genuinely absent; any other error
+        // (e.g. EACCES) treats keyboard.yaml as existing so nothing is overwritten.
+        if (code == 2 || code == 20) return false;
+        return true;
+      }
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<bool> installSetupScheme() async {
+    if (setupInstalling || busy || _disposed) return false;
+    final key = setupSelectedScheme;
+    setupInstalling = true;
+    setupInstallError = null;
+    installProgress = null;
+    installFraction = null;
+    _autoConfirmSchemaSelection = true;
+    _changed();
+    try {
+      bool ok;
+      if (key == t9BundledScheme.packageKey) {
+        if (installedPackageFor(key) == null) {
+          try {
+            await addBundledScheme(t9BundledScheme);
+            ok = true;
+          } catch (failure) {
+            setupInstallError = errorText(failure);
+            ok = false;
+          }
+        } else {
+          ok = true;
+        }
+        if (ok && !_disposed) {
+          ok = await switchPackage(key);
+          if (!ok) {
+            setupInstallError =
+                packageError ?? error ?? AppStrings.deployFailed;
+          }
+        }
+      } else if (key == 'wanxiang') {
+        _selectedWanxiangVariant = 'base';
+        ok = wanxiang?.installed == true ? true : await manageWanxiang(true);
+        if (!ok) {
+          setupInstallError = wanxiangError ?? error ?? AppStrings.installFailed;
+        } else if (!_disposed) {
+          ok = await switchPackage(key);
+          if (!ok) {
+            setupInstallError =
+                packageError ?? error ?? AppStrings.deployFailed;
+          }
+        }
+      } else if (rimeAddons.containsKey(key)) {
+        ok = rimeAddons[key]?.installed == true
+            ? true
+            : await manageRimeAddon(key, true);
+        if (!ok) {
+          setupInstallError =
+              rimeAddons[key]?.error ?? error ?? AppStrings.installFailed;
+        } else if (!_disposed) {
+          ok = await switchPackage(key);
+          if (!ok) {
+            setupInstallError =
+                packageError ?? error ?? AppStrings.deployFailed;
+          }
+        }
+      } else {
+        final alreadyDownloaded =
+            installedPackageFor(key)?.hasPackageZip == true;
+        ok = alreadyDownloaded
+            ? await switchPackage(key)
+            : await downloadSchemePackage(key);
+        if (!ok) {
+          setupInstallError =
+              packageError ??
+              installError ??
+              error ??
+              (alreadyDownloaded
+                  ? AppStrings.deployFailed
+                  : AppStrings.installFailed);
+        }
+      }
+      if (!ok || _disposed) return false;
+      if (isMobile &&
+          pendingRecommendedKeyboards.isNotEmpty &&
+          !_hasChosenKeyboardFile()) {
+        final preferred = pendingRecommendedKeyboards.first.id;
+        await applyKeyboardProfile(preferred);
+      }
+      return true;
+    } catch (failure) {
+      if (!_disposed) setupInstallError = errorText(failure);
+      return false;
+    } finally {
+      _autoConfirmSchemaSelection = false;
+      setupInstalling = false;
+      if (!_disposed) {
+        _changed();
+        _resumeDeferredActions();
+      }
+    }
   }
 
   String? get releaseVersion =>
@@ -3108,7 +3391,7 @@ class AppController extends ChangeNotifier {
   }
 
   void _resumeDeferredActions() {
-    if (quickAddWindow || busy || _disposed) return;
+    if (quickAddWindow || busy || setupInstalling || _disposed) return;
     if (_refreshOnResumeWhenIdle) {
       _refreshOnResumeWhenIdle = false;
       unawaited(_refreshOnResume());
@@ -3265,7 +3548,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _refreshLiveSchemaSwitches() async {
     if (_disposed || !_foreground) return;
-    if (busy) {
+    if (busy || setupInstalling) {
       _refreshSchemasWhenIdle = true;
       return;
     }
@@ -3306,7 +3589,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> refreshSchemas() async {
     if (_disposed) return;
-    if (busy) {
+    if (busy || setupInstalling) {
       _refreshSchemasWhenIdle = true;
       return;
     }
@@ -3316,7 +3599,7 @@ class AppController extends ChangeNotifier {
       await _readInputEngineEnabled();
       final snapshot = await core.checkLocalSchema();
       if (_disposed) return;
-      if (busy) {
+      if (busy || setupInstalling) {
         _refreshSchemasWhenIdle = true;
         return;
       }
@@ -3723,6 +4006,7 @@ class AppController extends ChangeNotifier {
         unawaited(refreshSchemeUpdates(retryMissingAddonVersions: false));
       }
       unawaited(refreshRelease());
+      unawaited(refreshSchemeDownloadSizes());
     }
     if (!_disposed && !_refreshingSchemeLibrary) {
       unawaited(_checkAddonUpdates());
@@ -3933,7 +4217,11 @@ class AppController extends ChangeNotifier {
   Future<AppUpdateDto?> checkAppUpdateNow() => _checkAppUpdate();
 
   bool _shouldAutoCheckAppUpdate() {
-    if (_disposed || !_foreground || checkingAppUpdate || appUpdateBusy) {
+    if (_disposed ||
+        !_foreground ||
+        _onboardingBlocking ||
+        checkingAppUpdate ||
+        appUpdateBusy) {
       return false;
     }
     final now = appUpdateClock();
@@ -4194,7 +4482,7 @@ class AppController extends ChangeNotifier {
         unawaited(refreshAiEntitlement());
       }
     }
-    if (isMobile && busy) {
+    if ((isMobile && busy) || setupInstalling) {
       _refreshOnResumeWhenIdle = true;
     } else {
       unawaited(_refreshOnResume());
@@ -4202,7 +4490,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _refreshOnResume() async {
-    if (busy || _resumeRefreshInFlight || _disposed) return;
+    if (busy || setupInstalling || _resumeRefreshInFlight || _disposed) return;
     final span = beginAppOperation(AppOperationName.refreshOnResume);
     _resumeRefreshInFlight = true;
     try {
@@ -7725,9 +8013,12 @@ class AppController extends ChangeNotifier {
     }
   });
 
-  Future<bool> finishOnboarding() => run(() async {
+  Future<bool> finishOnboarding({bool skipScheme = false}) => run(() async {
     if (!isMobile) await _readState();
-    if (!setupReady) throw StateError(AppStrings.finishSetupFirst);
+    final ready = skipScheme
+        ? systemSetupReady
+        : (isMobile ? setupReady : (systemSetupReady && hasLocalScheme));
+    if (!ready) throw StateError(AppStrings.finishSetupFirst);
     await core.completeOnboarding();
     onboardingCompleted = true;
   });

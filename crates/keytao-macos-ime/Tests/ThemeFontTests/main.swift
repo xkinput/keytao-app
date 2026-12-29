@@ -674,4 +674,19 @@ do {
     expectRgb(pixel(gradBytes, width: 8, x: 4, y: 63), darkBottom, "gradient bottom stop")
 }
 
+// The tables of these fonts claim nearly all of the line above ("high") or below
+// ("low") the baseline; the letters are the same, so the text must sit the same.
+do {
+    let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["KEYTAO_TEST_THEME_FONTS"]!)
+    let boxHeight: CGFloat = 30
+    let baselines = ["high", "low"].map { name -> CGFloat in
+        let url = folder.appendingPathComponent("theme-font-\(name).ttf") as CFURL
+        let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url) as! [CTFontDescriptor]
+        let font = CTFontCreateWithFontDescriptor(descriptors[0], 20, nil) as NSFont
+        return ThemeFontInkMetrics.metrics(for: font).centeredBaselineY(inHeight: boxHeight)
+    }
+    expect(abs(baselines[0] - baselines[1]) <= 1, "font tables must not move the text: \(baselines)")
+    expect(baselines.allSatisfy { $0 > 5 && $0 < boxHeight - 15 }, "text must stay in its box: \(baselines)")
+}
+
 print("ThemeFontTests passed")

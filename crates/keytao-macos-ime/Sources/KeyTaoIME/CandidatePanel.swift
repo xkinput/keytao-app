@@ -18,11 +18,11 @@ class CandidatePanel: NSPanel {
     private let cloudBackdrop = PanelBackdrop()
     private let cloudSparkle = AiSparkleIndicatorView()
     private let cloudTabKeycap = NSView()
-    private let cloudTabHint = NSTextField(labelWithString: "Tab")
+    private let cloudTabHint = ThemeInkTextView()
     private let cloudDivider = NSView()
     private var cloudOptions: [CandidateOptionView] = []
     private let shadowBackdrop = PanelShadowBackdropView()
-    private let preeditField = NSTextField(labelWithString: "")
+    private let preeditField = ThemeInkTextView()
     private let candidateContent = NSView()
     private var options: [CandidateOptionView] = []
     private var separators: [NSView] = []
@@ -61,14 +61,18 @@ class CandidatePanel: NSPanel {
         containerView.wantsLayer = true
         containerView.layer?.masksToBounds = true
         backdrop.attach(to: containerView, content: panelContent)
-        preeditField.lineBreakMode = .byTruncatingTail
+        preeditField.auditLabel = "preedit"
+        preeditField.auditBoxView = panelContent
+        preeditField.auditCheckCentered = false
 
         rootView.addSubview(containerView)
         cloudCard.wantsLayer = true
         cloudCard.isHidden = true
         cloudBackdrop.attach(to: cloudCard, content: cloudContent)
         cloudContent.addSubview(cloudSparkle)
-        cloudTabHint.alignment = .center
+        cloudTabHint.auditLabel = "cloudTab"
+        cloudTabHint.auditBoxView = cloudTabKeycap
+        cloudTabHint.auditCheckCentered = false
         cloudTabKeycap.wantsLayer = true
         cloudTabKeycap.layer?.cornerRadius = 5
         cloudTabKeycap.layer?.borderWidth = 0.5
@@ -136,15 +140,17 @@ class CandidatePanel: NSPanel {
         var preeditSize = NSSize.zero
         preeditField.isHidden = model.preedit?.isEmpty ?? true
         if let preedit = model.preedit, !preedit.isEmpty {
-            if preeditField.font != fonts.preedit { preeditField.font = fonts.preedit }
-            preeditField.stringValue = preedit
-            preeditField.textColor = theme.candidate.foreground.nsColor
             if let caretRange = model.preeditCaretRange {
-                let text = NSMutableAttributedString(attributedString: preeditField.attributedStringValue)
+                let text = NSMutableAttributedString(string: preedit, attributes: [
+                    .font: fonts.preedit,
+                    .foregroundColor: theme.candidate.foreground.nsColor,
+                ])
                 text.addAttribute(.foregroundColor, value: theme.candidate.preeditCaretColor.nsColor, range: caretRange)
-                preeditField.attributedStringValue = text
+                preeditField.setAttributedText(text, primaryFont: fonts.preedit)
+            } else {
+                preeditField.setPlainText(preedit, font: fonts.preedit, color: theme.candidate.foreground.nsColor)
             }
-            preeditSize = preeditField.intrinsicContentSize
+            preeditSize = preeditField.naturalSize
             preeditSize.width = min(preeditSize.width, innerWidth)
         }
 
@@ -311,10 +317,13 @@ class CandidatePanel: NSPanel {
         let top = panelSize.height - theme.panel.paddingTop
         let panelInnerWidth = max(1, panelSize.width - horizontalPadding)
         let preeditWidthLimit = max(0, (navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth) - 2 * preeditPadding)
-        let preeditY = top - headerRowHeight + ((headerRowHeight - preeditSize.height) / 2).rounded()
-        preeditField.frame = preeditField.frame(forAlignmentRect: NSRect(
-            x: theme.panel.paddingLeft + preeditPadding, y: preeditY, width: min(preeditSize.width, preeditWidthLimit), height: preeditSize.height
-        ))
+        let preeditY = top - headerRowHeight
+        preeditField.frame = NSRect(
+            x: theme.panel.paddingLeft + preeditPadding,
+            y: preeditY,
+            width: min(preeditSize.width, preeditWidthLimit),
+            height: headerRowHeight
+        )
         candidateContent.frame = NSRect(
             x: theme.panel.paddingLeft, y: top - preeditHeight - candidateSize.height,
             width: candidateSize.width, height: candidateSize.height
@@ -406,7 +415,7 @@ class CandidatePanel: NSPanel {
         let fonts = CandidatePanelFonts(font)
         let iconWidth: CGFloat = max(16, min(font.size + 2, 24))
         let foreground = ink.nsColor
-        let aiColor = aiAccentColor(theme: theme)
+        let aiColor = VoiceBarLayoutEngine.panelAccentColor(theme: theme).nsColor
         cloudDivider.layer?.backgroundColor = foreground.withAlphaComponent(0.14).cgColor
 
         if candidates.isEmpty {
@@ -450,11 +459,15 @@ class CandidatePanel: NSPanel {
         }
 
         let active = cloudOptions.prefix(candidates.count)
-        cloudTabHint.font = .systemFont(ofSize: max(9, font.labelSize))
-        cloudTabHint.textColor = aiColor
+        cloudTabHint.setPlainText(
+            "Tab",
+            font: .systemFont(ofSize: max(9, font.labelSize)),
+            color: aiColor,
+            alignment: .center
+        )
         cloudTabKeycap.layer?.backgroundColor = foreground.withAlphaComponent(0.08).cgColor
         cloudTabKeycap.layer?.borderColor = foreground.withAlphaComponent(0.18).cgColor
-        let hintSize = cloudTabHint.intrinsicContentSize
+        let hintSize = cloudTabHint.naturalSize
         let hintWidth = ceil(hintSize.width) + 10
         let hintHeight = ceil(hintSize.height) + 4
         let innerWidth = min(maxWidth, CloudCardLayout.maximumWidth) - 2 * CloudCardLayout.padX
@@ -479,10 +492,7 @@ class CandidatePanel: NSPanel {
             cloudTabKeycap.frame = NSRect(x: origin.x, y: origin.y + (rowHeight - hintHeight) / 2,
                                           width: hintWidth, height: hintHeight)
         }
-        cloudTabHint.frame = cloudTabHint.frame(forAlignmentRect: NSRect(
-            x: (hintWidth - hintSize.width) / 2, y: (hintHeight - hintSize.height) / 2,
-            width: hintSize.width, height: hintSize.height
-        ))
+        cloudTabHint.frame = NSRect(x: 0, y: 0, width: hintWidth, height: hintHeight)
         let dividerHeight = (rowHeight * 0.52).rounded()
         cloudDivider.frame = NSRect(x: layout.dividerX, y: rowY + (rowHeight - dividerHeight) / 2,
                                      width: 1, height: dividerHeight)
@@ -612,9 +622,7 @@ private struct CandidatePanelFonts {
         correctionFixed = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size, weight: boldWeight)
         correctionArrow = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: max(10, style.size - 3), weight: .regular)
         navigation = .keytaoThemeFont(family: style.effectiveFamily, file: style.effectiveFile, index: style.effectiveIndex, size: style.size * 1.3)
-        let navigationLabel = NSTextField(labelWithString: "‹")
-        navigationLabel.font = navigation
-        navigationHeight = navigationLabel.intrinsicContentSize.height
+        navigationHeight = ThemeFontInkMetrics.metrics(for: navigation).lineHeight
         ellipsisWidth = ("…" as NSString).size(withAttributes: [.font: text]).width
     }
 
@@ -630,12 +638,16 @@ private struct CandidatePanelFonts {
 
 private final class CandidateOptionView: NSControl {
     var makeWordMenu: ((Int) -> NSMenu?)?
-    private let labelField = NSTextField(labelWithString: "")
-    private let textField = NSTextField(labelWithString: "")
-    private let commentField = NSTextField(labelWithString: "")
+    private let labelField = ThemeInkTextView()
+    private let textField = ThemeInkTextView()
+    private let commentField = ThemeInkTextView()
     private var style: ImeTheme.CandidateOption
     private var isSelectedOption = false
     private var revision: UInt = 0
+    private var labelString = ""
+    private var candidateText = ""
+    private var commentString = ""
+    private var currentFonts: CandidatePanelFonts?
     private var labelSize = NSSize.zero
     private var textSize = NSSize.zero
     private var commentSize = NSSize.zero
@@ -659,8 +671,11 @@ private final class CandidateOptionView: NSControl {
         glassRim.layerContentsRedrawPolicy = .duringViewResize
         glassRim.isHidden = true
         addSubview(glassRim)
+        labelField.auditLabel = "label"
+        textField.auditLabel = "text"
+        commentField.auditLabel = "comment"
         for field in [labelField, textField, commentField] {
-            field.lineBreakMode = .byTruncatingTail
+            field.auditBoxView = self
             addSubview(field)
         }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect],
@@ -678,29 +693,18 @@ private final class CandidateOptionView: NSControl {
         self.style = style
         self.usesNativeGlass = usesNativeGlass
         self.usesDarkGlass = usesDarkGlass
+        self.currentFonts = fonts
         isSelectedOption = candidate.selected
-        labelSize = setText(candidate.label, font: fonts.label, field: labelField, previous: labelSize)
-        let wasCorrection = replacedText != nil
+        labelString = candidate.label
+        candidateText = candidate.text
         correctionTextWidth = nil
-        textField.preferredMaxLayoutWidth = 0
-        textField.maximumNumberOfLines = 1
-        textField.lineBreakMode = .byTruncatingTail
         replacedText = candidate.replace
         correctedText = candidate.text
         correctionReplaceTail = candidate.replaceTail
         correctionFonts = fonts
-        if replacedText != nil {
-            textField.font = fonts.text
-        } else {
-            if wasCorrection { textField.stringValue = "" }
-            textSize = setText(candidate.text, font: fonts.text, field: textField, previous: textSize)
-        }
-        let comment = candidate.comment ?? ""
-        commentField.isHidden = comment.isEmpty
-        if !comment.isEmpty {
-            commentSize = setText(comment, font: fonts.comment, field: commentField, previous: commentSize)
-        }
-        stacksComment = style.commentPosition == .below && !comment.isEmpty
+        commentString = candidate.comment ?? ""
+        commentField.isHidden = commentString.isEmpty
+        stacksComment = style.commentPosition == .below && !commentString.isEmpty
         applyState()
     }
 
@@ -714,18 +718,7 @@ private final class CandidateOptionView: NSControl {
         guard replacedText != nil, naturalWidth > optionWidth else { return }
         let width = max(1, optionWidth - labelSize.width - style.inlineGap - style.paddingX * 2)
         correctionTextWidth = width
-        textField.maximumNumberOfLines = 0
-        textField.lineBreakMode = .byCharWrapping
-        textField.preferredMaxLayoutWidth = width
         applyState()
-    }
-
-    private func setText(_ text: String, font: NSFont, field: NSTextField, previous: NSSize) -> NSSize {
-        let fontChanged = field.font != font
-        guard fontChanged || field.stringValue != text else { return previous }
-        if fontChanged { field.font = font }
-        field.stringValue = text
-        return field.intrinsicContentSize
     }
 
     func applyCloudAppearance(cornerRadius: CGFloat, usesNativeGlass: Bool, usesDarkGlass: Bool) {
@@ -742,22 +735,41 @@ private final class CandidateOptionView: NSControl {
         return labelSize.width + gap + wordWidth + style.paddingX * 2
     }
 
-    private var baseline: CGFloat {
-        max(labelField.firstBaselineOffsetFromTop, textField.firstBaselineOffsetFromTop,
-            commentField.isHidden ? 0 : commentField.firstBaselineOffsetFromTop)
+    private func combinedInkEnvelope(includeComment: Bool) -> (minY: CGFloat, maxY: CGFloat) {
+        var minY = textField.inkMetrics.inkMinY
+        var maxY = textField.inkMetrics.inkMaxY
+        if !labelString.isEmpty {
+            minY = min(minY, labelField.inkMetrics.inkMinY)
+            maxY = max(maxY, labelField.inkMetrics.inkMaxY)
+        }
+        if includeComment && !commentField.isHidden {
+            minY = min(minY, commentField.inkMetrics.inkMinY)
+            maxY = max(maxY, commentField.inkMetrics.inkMaxY)
+        }
+        return (minY, maxY)
+    }
+
+    private func singleRowHeight(includeComment: Bool) -> CGFloat {
+        let env = combinedInkEnvelope(includeComment: includeComment)
+        let pad = max(1.5, textField.font.pointSize * 0.08)
+        let fromEnvelope = ceil(env.maxY - env.minY + pad)
+        let fromFields = max(
+            labelString.isEmpty ? 0 : labelSize.height,
+            textSize.height,
+            (includeComment && !commentField.isHidden) ? commentSize.height : 0
+        )
+        return max(fromEnvelope, fromFields)
     }
 
     func naturalHeight(alignsFirstRow: Bool) -> CGFloat {
         let height: CGFloat
         if stacksComment {
-            height = max(labelSize.height, textSize.height + (commentField.isHidden ? 0 : style.inlineGap * 0.5 + commentSize.height))
+            let row1 = singleRowHeight(includeComment: false)
+            height = row1 + style.inlineGap * 0.5 + commentSize.height
         } else if alignsFirstRow {
-            height = max(labelSize.height, textSize.height, commentField.isHidden ? 0 : commentSize.height)
+            height = singleRowHeight(includeComment: true)
         } else {
-            let descent = max(labelSize.height - labelField.firstBaselineOffsetFromTop,
-                              textSize.height - textField.firstBaselineOffsetFromTop,
-                              commentField.isHidden ? 0 : commentSize.height - commentField.firstBaselineOffsetFromTop)
-            height = baseline + descent
+            height = singleRowHeight(includeComment: true)
         }
         return max(style.minHeight, height + style.paddingY * 2)
     }
@@ -765,7 +777,7 @@ private final class CandidateOptionView: NSControl {
     func minimumWidth(nearSelection: Bool, font: NSFont, ellipsisWidth: CGFloat) -> CGFloat {
         let width: CGFloat
         if nearSelection {
-            let prefix = String(textField.stringValue.prefix(1))
+            let prefix = String(candidateText.prefix(1))
             width = ((prefix + "…") as NSString).size(withAttributes: [.font: font]).width
         } else {
             width = ellipsisWidth
@@ -774,9 +786,11 @@ private final class CandidateOptionView: NSControl {
     }
 
     func collapseToEllipsis() {
-        textField.stringValue = "…"
-        textSize = textField.intrinsicContentSize
+        candidateText = "…"
+        commentString = ""
         commentField.isHidden = true
+        stacksComment = false
+        applyState()
     }
 
     func placeFields(alignsFirstRow: Bool) {
@@ -799,30 +813,74 @@ private final class CandidateOptionView: NSControl {
             commentWidth = max(0, wordWidth - textWidth - gap)
         }
 
-        let top = bounds.height - style.paddingY
-        if stacksComment || alignsFirstRow {
-            place(labelField, x: padding, top: top, width: labelWidth, height: labelSize.height)
-            place(textField, x: wordX, top: top, width: textWidth, height: textSize.height)
-            if !commentField.isHidden {
-                let commentX = stacksComment ? wordX : wordX + textWidth + gap
-                let commentTop = stacksComment ? top - textSize.height - gap * 0.5 : top
-                place(commentField, x: commentX, top: commentTop, width: commentWidth, height: commentSize.height)
-            }
-        } else {
-            let baselineY = top - baseline
-            place(labelField, x: padding, top: baselineY + labelField.firstBaselineOffsetFromTop,
-                  width: labelWidth, height: labelSize.height)
-            place(textField, x: wordX, top: baselineY + textField.firstBaselineOffsetFromTop,
-                  width: textWidth, height: textSize.height)
-            if !commentField.isHidden {
-                place(commentField, x: wordX + textWidth + gap, top: baselineY + commentField.firstBaselineOffsetFromTop,
-                      width: commentWidth, height: commentSize.height)
-            }
-        }
-    }
+        labelField.auditCheckCentered = false
+        commentField.auditCheckCentered = false
 
-    private func place(_ field: NSTextField, x: CGFloat, top: CGFloat, width: CGFloat, height: CGFloat) {
-        field.frame = field.frame(forAlignmentRect: NSRect(x: x, y: top - height, width: width, height: height))
+        if stacksComment || alignsFirstRow {
+            textField.auditCheckCentered = false
+            let row1H = singleRowHeight(includeComment: !stacksComment)
+            let totalH = stacksComment ? (row1H + gap * 0.5 + commentSize.height) : row1H
+            let row1Top: CGFloat
+            if alignsFirstRow {
+                row1Top = bounds.height - style.paddingY
+            } else {
+                row1Top = bounds.height - max(style.paddingY, ((bounds.height - totalH) * 0.5).rounded())
+            }
+            let row1OriginY = max(0, row1Top - row1H)
+            let env1 = combinedInkEnvelope(includeComment: !stacksComment)
+            var row1Base = textField.inkMetrics.centeredBaselineY(inHeight: row1H)
+            if -env1.minY <= row1H - env1.maxY {
+                row1Base = min(max(row1Base, (-env1.minY).rounded(.up)), (row1H - env1.maxY).rounded(.down))
+            }
+
+            labelField.frame = NSRect(x: padding, y: row1OriginY, width: labelWidth, height: row1H)
+            labelField.customBaselineY = row1Base
+            textField.frame = NSRect(x: wordX, y: row1OriginY, width: textWidth, height: row1H)
+            textField.customBaselineY = textField.isMultiLine ? nil : row1Base
+
+            if !commentField.isHidden {
+                if stacksComment {
+                    let commentH = commentSize.height
+                    let commentOriginY = max(0, row1OriginY - gap * 0.5 - commentH)
+                    commentField.frame = NSRect(x: wordX, y: commentOriginY, width: commentWidth, height: commentH)
+                    commentField.customBaselineY = nil
+                } else {
+                    commentField.frame = NSRect(x: wordX + textWidth + gap, y: row1OriginY, width: commentWidth, height: row1H)
+                    commentField.customBaselineY = row1Base
+                }
+            }
+            return
+        }
+
+        // Single-line candidate or AI card chip (centered vertically inside bounds).
+        if textField.isMultiLine {
+            textField.auditCheckCentered = false
+            textField.frame = NSRect(x: wordX, y: 0, width: textWidth, height: bounds.height)
+            textField.customBaselineY = nil
+            let firstBaseline = textField.resolvedDrawBaselineY()
+            labelField.frame = NSRect(x: padding, y: 0, width: labelWidth, height: bounds.height)
+            labelField.customBaselineY = firstBaseline
+            if !commentField.isHidden {
+                commentField.frame = NSRect(x: wordX + textWidth + gap, y: 0, width: commentWidth, height: bounds.height)
+                commentField.customBaselineY = firstBaseline
+            }
+            return
+        }
+
+        textField.auditCheckCentered = candidateText.contains("国")
+        let env = combinedInkEnvelope(includeComment: true)
+        var baselineY = textField.inkMetrics.centeredBaselineY(inHeight: bounds.height)
+        if -env.minY <= bounds.height - env.maxY {
+            baselineY = min(max(baselineY, (-env.minY).rounded(.up)), (bounds.height - env.maxY).rounded(.down))
+        }
+        labelField.frame = NSRect(x: padding, y: 0, width: labelWidth, height: bounds.height)
+        labelField.customBaselineY = baselineY
+        textField.frame = NSRect(x: wordX, y: 0, width: textWidth, height: bounds.height)
+        textField.customBaselineY = baselineY
+        if !commentField.isHidden {
+            commentField.frame = NSRect(x: wordX + textWidth + gap, y: 0, width: commentWidth, height: bounds.height)
+            commentField.customBaselineY = baselineY
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -896,85 +954,99 @@ private final class CandidateOptionView: NSControl {
         glassRim.appearanceStyle = usesDarkGlass ? .darkSelectedPill : .lightSelectedPill
         layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
         layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
-        labelField.textColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor
+        let labelColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor
         let foreground = (pressed ? style.pressedForeground : isSelectedOption ? style.selectedForeground : style.foreground).nsColor
-        textField.textColor = foreground
-        if let replacedText, let font = textField.font {
-            let pieces = InlineCorrection.displayPieces(
-                replace: replacedText,
-                text: correctedText,
-                replaceTail: correctionReplaceTail
-            )
-            let diff = NSMutableAttributedString()
-            let contextFont = correctionFonts?.correctionContext ?? font
-            let wrongFont = correctionFonts?.correctionWrong ?? font
-            let fixedFont = correctionFonts?.correctionFixed ?? font
-            let arrowFont = correctionFonts?.correctionArrow ?? font
-            let contextAttributes: [NSAttributedString.Key: Any] = [
-                .font: contextFont,
-                .foregroundColor: foreground.withAlphaComponent(0.62),
-                .baselineOffset: 0.5,
-            ]
-            let wrongAttributes: [NSAttributedString.Key: Any] = [
-                .font: wrongFont,
-                .foregroundColor: foreground.withAlphaComponent(0.55),
-                .strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                .strikethroughColor: NSColor.systemRed.withAlphaComponent(0.88),
-                .baselineOffset: 0.3,
-            ]
-            let arrowAttributes: [NSAttributedString.Key: Any] = [
-                .font: arrowFont,
-                .foregroundColor: foreground.withAlphaComponent(0.48),
-                .baselineOffset: 0.8,
-            ]
-            let fixedAttributes: [NSAttributedString.Key: Any] = [
-                .font: fixedFont,
-                .foregroundColor: foreground,
-            ]
-            for piece in pieces {
-                switch piece {
-                case let .context(text):
-                    diff.append(NSAttributedString(string: text, attributes: contextAttributes))
-                case let .change(wrong, fixed, isWholeWord):
-                    if !wrong.isEmpty {
-                        diff.append(NSAttributedString(string: wrong, attributes: wrongAttributes))
-                    }
-                    if !wrong.isEmpty && !fixed.isEmpty {
-                        let arrow = isWholeWord ? " → " : "\u{200A}→\u{200A}"
-                        diff.append(NSAttributedString(string: arrow, attributes: arrowAttributes))
-                    }
-                    if !fixed.isEmpty {
-                        diff.append(NSAttributedString(string: fixed, attributes: fixedAttributes))
+        let commentColor = (isSelectedOption ? style.selectedCommentColor : style.commentColor).nsColor
+        if let fonts = currentFonts {
+            labelField.setPlainText(labelString, font: fonts.label, color: labelColor)
+            labelSize = labelField.naturalSize
+            if !commentField.isHidden {
+                commentField.setPlainText(commentString, font: fonts.comment, color: commentColor)
+                commentSize = commentField.naturalSize
+            } else {
+                commentSize = .zero
+            }
+            if let replacedText {
+                let pieces = InlineCorrection.displayPieces(
+                    replace: replacedText,
+                    text: correctedText,
+                    replaceTail: correctionReplaceTail
+                )
+                let diff = NSMutableAttributedString()
+                let contextFont = correctionFonts?.correctionContext ?? fonts.text
+                let wrongFont = correctionFonts?.correctionWrong ?? fonts.text
+                let fixedFont = correctionFonts?.correctionFixed ?? fonts.text
+                let arrowFont = correctionFonts?.correctionArrow ?? fonts.text
+                let contextAttributes: [NSAttributedString.Key: Any] = [
+                    .font: contextFont,
+                    .foregroundColor: foreground.withAlphaComponent(0.62),
+                    .baselineOffset: 0.5,
+                ]
+                let wrongAttributes: [NSAttributedString.Key: Any] = [
+                    .font: wrongFont,
+                    .foregroundColor: foreground.withAlphaComponent(0.55),
+                    .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                    .strikethroughColor: NSColor.systemRed.withAlphaComponent(0.88),
+                    .baselineOffset: 0.3,
+                ]
+                let arrowAttributes: [NSAttributedString.Key: Any] = [
+                    .font: arrowFont,
+                    .foregroundColor: foreground.withAlphaComponent(0.48),
+                    .baselineOffset: 0.8,
+                ]
+                let fixedAttributes: [NSAttributedString.Key: Any] = [
+                    .font: fixedFont,
+                    .foregroundColor: foreground,
+                ]
+                for piece in pieces {
+                    switch piece {
+                    case let .context(text):
+                        diff.append(NSAttributedString(string: text, attributes: contextAttributes))
+                    case let .change(wrong, fixed, isWholeWord):
+                        if !wrong.isEmpty {
+                            diff.append(NSAttributedString(string: wrong, attributes: wrongAttributes))
+                        }
+                        if !wrong.isEmpty && !fixed.isEmpty {
+                            let arrow = isWholeWord ? " → " : "\u{200A}→\u{200A}"
+                            diff.append(NSAttributedString(string: arrow, attributes: arrowAttributes))
+                        }
+                        if !fixed.isEmpty {
+                            diff.append(NSAttributedString(string: fixed, attributes: fixedAttributes))
+                        }
                     }
                 }
-            }
-            textField.attributedStringValue = diff
-            textSize = textField.intrinsicContentSize
-            if let width = correctionTextWidth {
-                textSize.width = width
-                let measured = textField.cell?.cellSize(forBounds: NSRect(
-                    x: 0, y: 0, width: width, height: .greatestFiniteMagnitude
-                )).height ?? 0
-                textSize.height = ceil(max(textSize.height, measured))
+                textField.setAttributedText(diff, primaryFont: fonts.text, wrapWidth: correctionTextWidth)
+                textSize = textField.naturalSize
+                if let width = correctionTextWidth {
+                    textSize.width = width
+                }
+            } else {
+                textField.setPlainText(candidateText, font: fonts.text, color: foreground)
+                textSize = textField.naturalSize
             }
         }
-        commentField.textColor = (isSelectedOption ? style.selectedCommentColor : style.commentColor).nsColor
         needsDisplay = true
     }
 }
 
 private final class CandidateNavigationButton: NSControl {
-    private let label = NSTextField(labelWithString: "")
+    private let symbol: String
+    private let label = ThemeInkTextView()
     private var style: ImeTheme.Navigation?
+    private var symbolFont: NSFont = .systemFont(ofSize: 16)
     private var hovered = false {
         didSet { applyState() }
     }
 
     init(symbol: String) {
+        self.symbol = symbol
         super.init(frame: .zero)
         wantsLayer = true
-        label.stringValue = symbol
-        label.alignment = .center
+        label.centersOwnGlyphInk = true
+        label.shrinksToFitHeight = true
+        label.auditLabel = "nav(\(symbol))"
+        label.auditBoxView = self
+        label.auditCheckCentered = false
         addSubview(label)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect],
                                        owner: self, userInfo: nil))
@@ -986,12 +1058,12 @@ private final class CandidateNavigationButton: NSControl {
 
     func update(_ style: ImeTheme.Navigation, font: NSFont) {
         self.style = style
-        if label.font != font { label.font = font }
+        self.symbolFont = font
         applyState()
     }
 
     func placeLabel() {
-        label.frame = label.frame(forAlignmentRect: bounds)
+        label.frame = bounds
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1010,22 +1082,8 @@ private final class CandidateNavigationButton: NSControl {
         guard let style else { return }
         layer?.backgroundColor = hovered ? style.hoverBackground.cgColor : NSColor.clear.cgColor
         layer?.cornerRadius = style.cornerRadius
-        label.textColor = style.foreground.nsColor
+        label.setPlainText(symbol, font: symbolFont, color: style.foreground.nsColor, alignment: .center)
     }
-}
-
-private func aiAccentColor(theme: ImeTheme) -> NSColor {
-    let pick = theme.candidate.selectedBorderColor.alpha >= 120
-        ? theme.candidate.selectedBorderColor
-        : (theme.candidate.selectedLabelColor.alpha >= 120
-            ? theme.candidate.selectedLabelColor
-            : theme.candidate.foreground)
-    return NSColor(
-        srgbRed: CGFloat(pick.red) / 255,
-        green: CGFloat(pick.green) / 255,
-        blue: CGFloat(pick.blue) / 255,
-        alpha: 1
-    )
 }
 
 /// Vector 3-star AI sparkle badge with Scheme B twinkle animation (main star breathe + 2 sub-stars alternating twinkle).

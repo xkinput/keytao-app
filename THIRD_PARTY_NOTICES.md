@@ -90,3 +90,7 @@ permission for app-store distribution
 TinyASR language packs, `tinylid.bin`, and `silero_vad.onnx` come from
 [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) under the
 same license and exception.
+
+## Test fonts
+
+`flutter_app/test/fixtures/fonts/theme-font-*.ttf` hold ten glyphs of [LXGW WenKai](https://github.com/lxgw/LxgwWenKai) under other names and with changed line metrics (SIL Open Font License 1.1). They are used by tests only and are not part of any package.

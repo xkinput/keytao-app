@@ -113,6 +113,8 @@ class ShotCore implements RustLibApi {
         ),
         #crateApiCoreDismissSchemeUpdate => Future<void>.value(),
         #crateApiCoreGetVoiceEngine => Future.value('sensevoice'),
+        #crateApiCoreSchemeDownloadSizes => Future.value(const <String, BigInt>{}),
+        #crateApiCoreRemoteSchemeLogo => Future.value(null),
         _ => throw StateError('No screenshot data: ${invocation.memberName}'),
       };
 
