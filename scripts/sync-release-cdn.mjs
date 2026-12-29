@@ -14,6 +14,28 @@ import {
 } from "./lib/r2-storage.mjs"
 
 export const RELEASE_INDEX_KEY = "releases/app/index.json"
+const DOWNLOAD_TABLE_START = "<!-- keytao-downloads:start -->"
+const MAX_RELEASE_NOTES_LENGTH = 8000
+
+export function formatReleaseNotes(body) {
+  if (typeof body !== "string" || !body) return ""
+  let text = body.replace(/\r\n?/g, "\n")
+  const marker = text.indexOf(DOWNLOAD_TABLE_START)
+  if (marker !== -1) text = text.slice(0, marker)
+  text = text
+    .split("\n")
+    .filter(line => {
+      const trimmed = line.trimStart()
+      return !trimmed.startsWith("**完整改动**") && !trimmed.startsWith("**Full Changelog**")
+    })
+    .join("\n")
+    .trim()
+  if (text.length > MAX_RELEASE_NOTES_LENGTH) {
+    const cut = text.lastIndexOf("\n", MAX_RELEASE_NOTES_LENGTH)
+    text = (cut > 0 ? text.slice(0, cut) : text.slice(0, MAX_RELEASE_NOTES_LENGTH)).trimEnd()
+  }
+  return text
+}
 
 const SUPPORTED_ASSET_SUFFIXES = [
   "-macos.dmg",
@@ -249,6 +271,7 @@ export async function uploadLocalReleaseAssets({
     name: releaseMeta.name || `KeyTao (${parsed.runtime === "exact" ? "Exact" : "Flutter"}) ${tag}`,
     publishedAt: releaseMeta.publishedAt || new Date().toISOString(),
     releaseUrl: releaseMeta.releaseUrl || `https://github.com/${repo}/releases/tag/${tag}`,
+    notes: typeof releaseMeta.notes === "string" ? releaseMeta.notes : "",
     assets,
   }
 }
@@ -278,7 +301,10 @@ export async function syncAppReleaseCdn({
         if (asset?.key) previousKeys.add(asset.key)
       }
       if (rel?.tag && parseAppReleaseTag(rel.tag)) {
-        byTag.set(rel.tag, rel)
+        byTag.set(rel.tag, {
+          ...rel,
+          notes: typeof rel.notes === "string" ? rel.notes : "",
+        })
       }
     }
   }
@@ -311,6 +337,8 @@ export async function syncAppReleaseCdn({
   // 1. Upload local release artifacts if provided (release.yml flow)
   if (tag && assetsDir) {
     const ghMeta = githubByTag.get(tag)
+    const ghForNotes =
+      ghMeta || githubReleases.find(rel => rel && rel.draft && rel.tag_name === tag)
     const uploaded = await uploadLocalReleaseAssets({
       storage,
       repo,
@@ -321,6 +349,7 @@ export async function syncAppReleaseCdn({
         name: ghMeta?.name,
         publishedAt: ghMeta?.published_at || ghMeta?.created_at,
         releaseUrl: ghMeta?.html_url,
+        notes: formatReleaseNotes(ghForNotes?.body),
       },
     })
     byTag.set(tag, uploaded)
@@ -399,6 +428,7 @@ export async function syncAppReleaseCdn({
           name: rel.name || info.tag,
           publishedAt: rel.published_at || rel.created_at || now(),
           releaseUrl: rel.html_url || `https://github.com/${repo}/releases/tag/${info.tag}`,
+          notes: formatReleaseNotes(rel.body),
           assets,
         })
       }
@@ -415,6 +445,7 @@ export async function syncAppReleaseCdn({
         existingEntry.name = gh.name || existingEntry.name
         existingEntry.publishedAt = gh.published_at || gh.created_at || existingEntry.publishedAt
         existingEntry.releaseUrl = gh.html_url || existingEntry.releaseUrl
+        existingEntry.notes = formatReleaseNotes(gh.body)
       }
     }
   }
