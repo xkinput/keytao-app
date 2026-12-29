@@ -2583,3 +2583,26 @@ fn android_keyboard_height_scale_matches_patch_android_settings() {
         json!({"android": {}})
     );
 }
+
+#[test]
+fn scheme_library_and_hidden_schemes_keep_japanese_and_language_addons() {
+    let cleaned = sanitize_settings(&json!({
+        "hidden_schemes": ["kagiroi", "jaroomaji", "bopomofo", "unknown_pkg"],
+        "scheme_library": {
+            "tags": ["mine", "jiandao", "pinyin", "japanese", "bogus"],
+            "order": ["mine", "jiandao", "pinyin", "wubi", "flypy", "builtin", "japanese"],
+        },
+    }));
+    assert_eq!(
+        cleaned["hidden_schemes"],
+        json!(["bopomofo", "jaroomaji", "kagiroi"])
+    );
+    assert_eq!(
+        cleaned["scheme_library"]["tags"],
+        json!(["mine", "jiandao", "pinyin", "japanese"])
+    );
+    assert_eq!(
+        cleaned["scheme_library"]["order"],
+        json!(["mine", "jiandao", "pinyin", "wubi", "flypy", "builtin", "japanese"])
+    );
+}

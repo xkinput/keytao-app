@@ -865,4 +865,47 @@ mod tests {
         assert!(!prebuilt.iter().any(|f| f.path == "build/demo.schema.yaml"));
         assert!(!prebuilt.iter().any(|f| f.path == "build/nested/demo.table.bin"));
     }
+
+    #[tokio::test]
+    async fn cancelling_kagiroi_download_stops_cleanly_without_installing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = setup_host(dir.path());
+        let zip = kagiroi_fixture_zip();
+        let cdn = TestCdn::start().await;
+        let file = cdn.file("kagiroi.zip", &zip);
+        cdn.manifest(serde_json::json!({
+            "addons": {
+                "kagiroi": {
+                    "version": "2026.08.12",
+                    "source": "https://github.com/rimeinn/rime-kagiroi",
+                    "url": file["url"],
+                    "size": file["size"],
+                    "sha256": file["sha256"],
+                },
+            }
+        }));
+        with_test_cdn_base(&cdn.base, async {
+            let core_for_cancel = host.core.clone();
+            let err = KAGIROI
+                .manage_interactive(&host.core, true, &host, |receipt| {
+                    let core = core_for_cancel.clone();
+                    let cancel_core = core.clone();
+                    async move {
+                        let pending = async move {
+                            cancel_core.cancel_download();
+                            crate::cdn::addon_package(KAGIROI_ID).await
+                        };
+                        KAGIROI
+                            .install_reporting(core, "kagiroi-download", receipt, pending)
+                            .await
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), crate::download::DOWNLOAD_CANCELLED);
+            let status = kagiroi_status(&host.core, &host.root).unwrap();
+            assert!(!status.installed && !status.deployed);
+        })
+        .await;
+    }
 }
