@@ -1865,7 +1865,10 @@ dependencies = [
  "jni",
  "libc",
  "memmap2 0.9.10",
+ "serde",
+ "serde_json",
  "tempfile",
+ "tinyasr",
 ]
 
 [[package]]
@@ -3364,6 +3367,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

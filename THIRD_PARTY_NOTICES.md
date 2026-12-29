@@ -77,3 +77,16 @@ KeyTao's offline speech recognition engine (`crates/keytao-speech`) uses:
   ([Model card](https://huggingface.co/FunAudioLLM/SenseVoiceSmall),
   [Model license](https://github.com/QwenAudio/SenseVoice/blob/main/MODEL_LICENSE.md)).
   The model notice is shipped in `flutter_app/assets/licenses/sensevoice-model-NOTICE.txt`.
+
+## TinyASR
+
+KeyTao bundles the TinyASR speech recognition and language identification library from
+[dkaraush/tinyasr](https://github.com/dkaraush/tinyasr), pinned to commit
+`8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0` and vendored unmodified in
+`crates/keytao-speech/vendor/tinyasr/`, licensed under GPL-3.0-or-later
+(`crates/keytao-speech/vendor/tinyasr/LICENSE`) with the additional Section 7
+permission for app-store distribution
+(`crates/keytao-speech/vendor/tinyasr/LICENSE-EXCEPTION.md`). Optional downloadable
+TinyASR language packs, `tinylid.bin`, and `silero_vad.onnx` come from
+[TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) under the
+same license and exception.
