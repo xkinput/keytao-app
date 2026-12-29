@@ -1,21 +1,52 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/platform/android_host.dart';
+import 'package:keytao/src/rust/api/core.dart'
+    show DesktopEnglishSwitchKeyDto, DesktopSwitcherHotkeyDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 
+import 'profile_sync_fake.dart';
+
+class AccountCloud {
+  AccountCloud([this.prefix = '2026-12-29T06:00:']);
+  final String prefix;
+  Map<String, dynamic>? profile;
+  String? updateAt;
+  int uploads = 0;
+  int _seq = 0;
+
+  String put(Map<String, dynamic> next) {
+    profile = jsonDecode(jsonEncode(next)) as Map<String, dynamic>;
+    uploads++;
+    _seq++;
+    updateAt = '$prefix${_seq.toString().padLeft(2, '0')}Z';
+    return updateAt!;
+  }
+}
+
 class SyncCore implements RustLibApi {
+  final sync = FakeProfileSyncState();
   final calls = <String>[];
-  bool enabled = false;
-  int accountId = 1;
+  bool get enabled => sync.followAccountSync;
+  set enabled(bool value) => sync.followAccountSync = value;
+  int? get accountId => sync.accountId;
+  set accountId(int? value) => sync.switchAccount(value);
   Map<String, dynamic>? cloudProfile;
   String? cloudUpdateAt;
-  String? lastSyncAt;
-  bool profileDirty = false;
-  Map<String, dynamic>? savedSettings;
+  String? get lastSyncAt => sync.lastSyncAt;
+  set lastSyncAt(String? value) => sync.lastSyncAt = value;
+  bool get profileDirty => sync.profileDirty;
+  set profileDirty(bool value) => sync.profileDirty = value;
+  Map<String, dynamic>? get savedSettings =>
+      sync.settings.isEmpty ? null : sync.settings;
+  set savedSettings(Map<String, dynamic>? value) =>
+      sync.settings = value ?? <String, dynamic>{};
+  final Map<int, AccountCloud> cloudsByAccount = {};
   final appliedThemes = <String>[];
   final syncedThemeCalls = <(String?, String?)>[];
   String? writtenAccent;
@@ -30,6 +61,15 @@ class SyncCore implements RustLibApi {
   PanelOrientationDto orientation = PanelOrientationDto.vertical;
   String? themePath;
   Set<String> knownThemes = const {};
+  Completer<void>? uiSettingsStarted;
+  Completer<void>? uiSettingsRelease;
+  Completer<void>? uploadStarted;
+  Completer<void>? uploadRelease;
+  Completer<void>? applyStarted;
+  Completer<void>? applyRelease;
+  bool failNextSettingsWrite = false;
+  bool exportFromSavedSettings = false;
+  int loginAccountId = 1;
 
   ThemeAdjustmentsDto get activeAdjustment =>
       adjustments[unchosen ? 'default' : activeTheme] ??
@@ -64,6 +104,17 @@ class SyncCore implements RustLibApi {
     final method = invocation.memberName.toString();
     calls.add(method);
     if (method.contains('GetImeUiSettings')) {
+      if (uiSettingsRelease != null) {
+        final started = uiSettingsStarted;
+        final release = uiSettingsRelease!;
+        uiSettingsStarted = null;
+        uiSettingsRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return ui;
+        }();
+      }
       return Future<ImeUiSettingsDto>.value(ui);
     }
     if (method.contains('GetThemeAdjustments')) {
@@ -163,53 +214,105 @@ class SyncCore implements RustLibApi {
       appliedThemes.add(id);
       return Future<void>.value();
     }
-    if (method.contains('GetSchemeSyncState') ||
-        method.contains('SetSchemeSyncPreferences')) {
-      if (invocation.namedArguments[#settingsJson] case final String json) {
-        final decoded = Map<String, dynamic>.from(jsonDecode(json) as Map);
-        final metaOnly = decoded.remove('_meta_only') == true;
-        final ack = decoded.remove('_ack_sync_at') as String?;
-        final dirty = decoded.remove('_sync_dirty') as bool?;
-        if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
-        if (dirty != null) profileDirty = dirty;
-        if (!metaOnly) {
-          savedSettings = decoded;
-          if (dirty == null) profileDirty = true;
-        }
+    if (method.contains('GetSchemeSyncState')) {
+      return Future<String>.value(jsonEncode(sync.syncStateJson()));
+    }
+    if (method.contains('SetSchemeSyncPreferences')) {
+      if (failNextSettingsWrite) {
+        failNextSettingsWrite = false;
+        return Future<String>.error(StateError('disk write failed'));
       }
-      return Future<String>.value(
-        jsonEncode({
-          'settings': savedSettings ?? <String, dynamic>{},
-          'follow_account_sync': enabled,
-          'synced_schemes': ['keytao'],
-          'last_sync_at': lastSyncAt,
-          'profile_dirty': profileDirty,
-        }),
+      final rawJson = invocation.namedArguments[#settingsJson] as String?;
+      final decoded = rawJson == null
+          ? null
+          : Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
+      final next = sync.setPreferences(
+        follow: invocation.namedArguments[#followAccountSync] as bool?,
+        schemeKey: invocation.namedArguments[#schemeKey] as String?,
+        sync: invocation.namedArguments[#sync_] as bool?,
+        settingsPayload: decoded,
       );
+      return Future<String>.value(jsonEncode(next));
+    }
+    if (method.contains('AccountLogin')) {
+      sync.switchAccount(loginAccountId);
+      return Future<AccountUserDto>.value(
+        AccountUserDto(id: loginAccountId, name: 'User$loginAccountId'),
+      );
+    }
+    if (method.contains('AccountLogout')) {
+      sync.switchAccount(null);
+      return Future<void>.value();
     }
     if (method.contains('AccountSession')) {
+      final id = sync.accountId;
       return Future<AccountUserDto?>.value(
-        AccountUserDto(id: accountId, name: 'User'),
+        id == null ? null : AccountUserDto(id: id, name: 'User$id'),
       );
     }
+    if (method.contains('AccountRefreshProfile')) {
+      final id = sync.accountId;
+      return Future<AccountUserDto?>.value(
+        id == null ? null : AccountUserDto(id: id, name: 'User$id'),
+      );
+    }
+    if (method.contains('AccountRefresh')) {
+      return Future<void>.value();
+    }
     if (method.contains('FetchSchemeProfile')) {
+      final cloud = sync.accountId == null ? null : cloudsByAccount[sync.accountId];
+      final remote = cloud?.profile ?? cloudProfile;
+      final ts = cloud?.updateAt ?? cloudUpdateAt;
       return Future<String>.value(
         jsonEncode({
-          'profile': cloudProfile,
-          if (cloudUpdateAt != null) 'updateAt': cloudUpdateAt,
+          'profile': remote,
+          'updateAt': ?ts,
         }),
       );
     }
     if (method.contains('ExportSchemeProfile')) {
-      return Future<String>.value(jsonEncode(profile));
+      final exported = exportFromSavedSettings
+          ? <String, dynamic>{
+              ...profile,
+              'settings': FakeProfileSyncState.sanitizeProfileSettings(
+                sync.settings,
+              ),
+            }
+          : profile;
+      return Future<String>.value(jsonEncode(exported));
     }
     if (method.contains('ApplySchemeProfile')) {
       final raw = jsonDecode(invocation.namedArguments[#profileJson] as String)
           as Map<String, dynamic>;
-      final ack = raw.remove('_cloud_update_at') as String?;
-      if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
-      profileDirty = false;
-      return Future<String>.value(jsonEncode(raw));
+      final begun = sync.beginApply(raw);
+      if (applyRelease != null) {
+        final started = applyStarted;
+        final release = applyRelease!;
+        applyStarted = null;
+        applyRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return jsonEncode(
+            sync.finishApply(
+              expectedRevision: begun.expectedRevision,
+              expectedAccount: begun.account,
+              profile: begun.profile,
+              cloudUpdateAt: begun.cloudUpdateAt,
+            ),
+          );
+        }();
+      }
+      return Future<String>.value(
+        jsonEncode(
+          sync.finishApply(
+            expectedRevision: begun.expectedRevision,
+            expectedAccount: begun.account,
+            profile: begun.profile,
+            cloudUpdateAt: begun.cloudUpdateAt,
+          ),
+        ),
+      );
     }
     if (method.contains('ListInstalledPackages')) {
       return Future<List<InstalledPackageDto>>.value([]);
@@ -221,22 +324,76 @@ class SyncCore implements RustLibApi {
       return Future<String>.value('{}');
     }
     if (method.contains('UploadSchemeProfile')) {
-      lastSyncAt = '2026-11-11T08:00:00Z';
-      profileDirty = false;
-      return Future<String>.value(
-        jsonEncode({'profile': profile, 'updateAt': lastSyncAt}),
+      final snap = sync.snapshot();
+      final exported = exportFromSavedSettings
+          ? <String, dynamic>{
+              ...profile,
+              'settings': FakeProfileSyncState.sanitizeProfileSettings(
+                sync.settings,
+              ),
+            }
+          : profile;
+      final targetCloud =
+          snap.account == null ? null : cloudsByAccount[snap.account];
+      Future<String> finish() async {
+        final ts = targetCloud?.put(exported) ?? '2026-11-11T08:00:00Z';
+        return jsonEncode(
+          sync.finishUpload(
+            expectedRevision: snap.revision,
+            expectedAccount: snap.account,
+            exported: exported,
+            updateAt: ts,
+          ),
+        );
+      }
+      if (uploadRelease != null) {
+        final started = uploadStarted;
+        final release = uploadRelease!;
+        uploadStarted = null;
+        uploadRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return finish();
+        }();
+      }
+      return finish();
+    }
+    if (method.contains('GetDesktopEnglishSwitchKey')) {
+      return Future<DesktopEnglishSwitchKeyDto>.value(
+        const DesktopEnglishSwitchKeyDto(key: 'shift', schemaKeys: []),
       );
+    }
+    if (method.contains('GetDesktopSwitcherHotkey')) {
+      return Future<DesktopSwitcherHotkeyDto>.value(
+        const DesktopSwitcherHotkeyDto(key: 'F4', schemaKeys: []),
+      );
+    }
+    if (method.contains('GetKeyboardLibrary')) {
+      return Future<List<KeyboardSummaryDto>>.value(const []);
     }
     throw StateError('Unexpected bridge call: $method');
   }
 }
 
 class SyncAndroidHost extends AndroidHost {
+  bool granted = true;
+  bool writable = true;
+
   @override
   Future<Map<String, dynamic>> storagePermissionStatus() async => {
-    'granted': true,
-    'writable': true,
+    'granted': granted,
+    'writable': writable,
   };
+
+  @override
+  Future<Map<String, dynamic>> imeStatus() async => {
+    'enabled': true,
+    'selected': true,
+  };
+
+  @override
+  Future<bool> syncSystemPalette() async => false;
 
   @override
   Future<Map<String, dynamic>> voiceInputStatus() async => {
@@ -336,6 +493,7 @@ void main() {
 
   testWidgets('account sync stays off until enabled', (tester) async {
     api.cloudProfile = {...api.profile, 'active_scheme': 'xmjd'};
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     expect(controller.pendingCloudProfile, isNull);
@@ -362,6 +520,7 @@ void main() {
           },
         },
       };
+      await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
       expect(controller.pendingCloudProfile, isNull);
@@ -387,6 +546,7 @@ void main() {
         },
       },
     };
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     expect(controller.pendingCloudProfile, isNull);
@@ -412,6 +572,7 @@ void main() {
         'android': {'swipe_threshold_dp': 34.5},
       },
     };
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     expect(controller.pendingCloudProfile, api.cloudProfile);
@@ -425,6 +586,7 @@ void main() {
   ) async {
     api.enabled = true;
     api.cloudProfile = {...api.profile, 'active_scheme': 'xmjd'};
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     controller.scheduleSchemeProfileSync(packageKey: 'keytao');
@@ -454,6 +616,7 @@ void main() {
         hasPackageZip: true,
       ),
     ];
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     controller.scheduleSchemeProfileSync(packageKey: 'keytao');
@@ -474,6 +637,7 @@ void main() {
     tester,
   ) async {
     api.enabled = true;
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     controller.scheduleSchemeProfileSync();
@@ -487,6 +651,7 @@ void main() {
     tester,
   ) async {
     api.enabled = true;
+    await controller.readStateForTest();
     controller.installedPackages = const [
       InstalledPackageDto(
         schemeKey: 'keytao',
@@ -550,6 +715,7 @@ void main() {
     api.lastSyncAt = '2026-12-04T08:00:00Z';
     api.cloudUpdateAt = '2026-12-04T08:00:00Z';
     api.cloudProfile = {...api.profile};
+    await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
     expect(controller.pendingCloudProfile, isNull);
@@ -585,6 +751,7 @@ void main() {
         },
       };
 
+      await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
       expect(controller.pendingCloudProfile, isNull);
@@ -620,6 +787,7 @@ void main() {
         },
       };
 
+      await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
       expect(controller.pendingCloudProfile, isNotNull);
@@ -648,6 +816,7 @@ void main() {
           userRoot: '/local/rime',
         ),
       );
+      await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
       expect(controller.pendingCloudProfile, isNotNull);
@@ -796,6 +965,460 @@ void main() {
       expect(await controller.applyCloudProfile(), isTrue);
       expect(api.activeTheme, 'keytao.blank');
       expect(api.activeAdjustment.accentColor, '#16A34A');
+    },
+  );
+
+  test('FakeProfileSyncState matches Rust core on shared JSON cases', () {
+    final raw = File(
+      '../crates/keytao-app-core/fixtures/profile_sync_state_cases.json',
+    ).readAsStringSync();
+    final cases = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
+    expect(cases, isNotEmpty);
+    for (final testCase in cases) {
+      final name = testCase['name'] as String;
+      final fake = FakeProfileSyncState();
+      final initAccount = (testCase['initial'] as Map)['account'] as int?;
+      fake.accountId = initAccount;
+      final snaps = <String, ({int revision, int? account})>{};
+      final steps = (testCase['steps'] as List).cast<Map<String, dynamic>>();
+      for (var i = 0; i < steps.length; i++) {
+        final step = steps[i];
+        final ctx = '$name step $i ($step)';
+        switch (step['op'] as String) {
+          case 'snapshot':
+            snaps[step['save_as'] as String] = fake.snapshot();
+          case 'set_settings':
+            final payload = Map<String, dynamic>.from(step['settings'] as Map);
+            if (step.containsKey('sync_dirty')) {
+              payload['_sync_dirty'] = step['sync_dirty'];
+            }
+            fake.setPreferences(settingsPayload: payload);
+          case 'meta':
+            final payload = <String, dynamic>{'_meta_only': true};
+            if (step.containsKey('sync_dirty')) {
+              payload['_sync_dirty'] = step['sync_dirty'];
+            }
+            if (step['ack_sync_at'] case final String ts) {
+              payload['_ack_sync_at'] = ts;
+            }
+            if (step['ack_account'] case final int acc) {
+              payload['_ack_account'] = acc;
+            }
+            fake.setPreferences(settingsPayload: payload);
+          case 'change_active_scheme':
+            fake.setActiveScheme(step['scheme'] as String?);
+          case 'install_package':
+            fake.installPackage(
+              step['scheme_key'] as String,
+              step['version'] as String?,
+            );
+          case 'switch_account':
+            fake.switchAccount(step['account'] as int?);
+          case 'logout':
+            fake.switchAccount(null);
+          case 'ack':
+            final snap = snaps[step['from'] as String]!;
+            final payload = <String, dynamic>{
+              '_meta_only': true,
+              '_ack_revision': snap.revision,
+              if (step['sync_at'] case final String ts) '_ack_sync_at': ts,
+              if (snap.account != null) '_ack_account': snap.account,
+            };
+            fake.setPreferences(settingsPayload: payload);
+          case 'assert':
+            final state = fake.syncStateJson();
+            expect(state['profile_dirty'], step['dirty'], reason: ctx);
+            expect(state['last_sync_at'], step['last_sync_at'], reason: ctx);
+            final rev = state['revision'] as int;
+            if (step['revision_gt'] case final String tag) {
+              expect(rev, greaterThan(snaps[tag]!.revision), reason: ctx);
+            }
+            if (step['revision_eq'] case final String tag) {
+              expect(rev, snaps[tag]!.revision, reason: ctx);
+            }
+          default:
+            fail('Unknown op in $ctx');
+        }
+      }
+    }
+  });
+
+  testWidgets(
+    'login before _readState ends waits and runs check once local state is read',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-early-login-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final themeFile = File('${dir.path}/theme.yaml')
+        ..writeAsStringSync(
+          'version: 2\nthemeId: keytao.peach\nui:\n  colorScheme: auto\n',
+        );
+      final uiStarted = Completer<void>();
+      final uiRelease = Completer<void>();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..themePath = themeFile.path
+        ..unchosen = false
+        ..activeTheme = 'keytao.peach'
+        ..knownThemes = {'keytao.blank', 'keytao.peach', 'keytao.macos'}
+        ..uiSettingsStarted = uiStarted
+        ..uiSettingsRelease = uiRelease
+        ..cloudUpdateAt = '2026-12-29T05:00:00Z'
+        ..cloudProfile = {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': <dynamic>[],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'desktop_english_switch_key': 'shift',
+            'desktop_switcher_hotkey': 'F4',
+            'ime_ui': {
+              'theme_id': 'keytao.macos',
+              'color_scheme': 'auto',
+              'embedded_composition': true,
+              'hide_candidate_panel': true,
+            },
+          },
+        };
+      api.sync.accountId = null;
+
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+      );
+      try {
+        // Start reading local state, pause mid-flight before uiSettings/theme load.
+        final readFuture = c.readStateForTest();
+        await uiStarted.future;
+
+        // User logs in before _readState finishes: must NOT fetch or compare yet.
+        expect(await c.login('user', 'pass'), isTrue);
+        expect(
+          api.calls.where((c) => c.contains('FetchSchemeProfile')),
+          isEmpty,
+        );
+        expect(c.pendingCloudProfile, isNull);
+
+        // Finish _readState: check runs automatically with real local keytao.peach,
+        // so old-writer keytao.macos is ignored (no false fresh-install prompt!).
+        uiRelease.complete();
+        await readFuture;
+        await tester.pump(const Duration(seconds: 2));
+        expect(
+          api.calls.where((c) => c.contains('FetchSchemeProfile')),
+          hasLength(1),
+        );
+        expect(c.pendingCloudProfile, isNull);
+        expect(api.activeTheme, 'keytao.peach');
+        expect(
+          api.calls.where((c) => c.contains('UploadSchemeProfile')),
+          isEmpty,
+        );
+      } finally {
+        c.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'Android without storage permission defers cloud check until storage is ready',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-android-perm-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final themeFile = File('${dir.path}/theme.yaml')
+        ..writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+      final androidHost = SyncAndroidHost()
+        ..granted = false
+        ..writable = false;
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.android,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+        android: androidHost,
+      );
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..themePath = themeFile.path
+        ..unchosen = true
+        ..activeTheme = 'keytao.blank'
+        ..adjustments['default'] = const ThemeAdjustmentsDto(
+          accentColor: '#D87A32',
+        )
+        ..knownThemes = {'keytao.blank', 'keytao.macos'}
+        ..cloudUpdateAt = '2026-12-29T05:00:00Z'
+        ..cloudProfile = {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': <dynamic>[],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'ime_ui': {
+              'theme_id': 'keytao.macos',
+              'color_scheme': 'auto',
+            },
+          },
+        };
+      api.sync.accountId = null;
+
+      try {
+        await c.readStateForTest();
+        expect(c.storageReady, isFalse);
+        expect(c.uiSettings, isNull);
+
+        // Login while storage permission is denied -> must NOT compare or mark checked.
+        expect(await c.login('user', 'pass'), isTrue);
+        expect(
+          api.calls.where((c) => c.contains('FetchSchemeProfile')),
+          isEmpty,
+        );
+        expect(c.pendingCloudProfile, isNull);
+
+        // User grants storage permission -> _readState reads real theme + default #D87A32,
+        // then cloud check runs automatically and sees non-empty default (NOT fresh install!).
+        androidHost
+          ..granted = true
+          ..writable = true;
+        await c.readStateForTest();
+        await tester.pump(const Duration(seconds: 2));
+        expect(c.storageReady, isTrue);
+        expect(
+          api.calls.where((c) => c.contains('FetchSchemeProfile')),
+          hasLength(1),
+        );
+        expect(c.pendingCloudProfile, isNull);
+        expect(api.activeAdjustment.accentColor, '#D87A32');
+        expect(
+          api.calls.where((c) => c.contains('UploadSchemeProfile')),
+          isEmpty,
+        );
+      } finally {
+        c.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'account A to B during upload of A writes nothing to B and uploads nothing to B cloud',
+    (tester) async {
+      final cloudA = AccountCloud('2026-12-29T06:00:');
+      final cloudB = AccountCloud('2026-12-29T07:00:');
+      final bSyncedProfile = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'desktop_english_switch_key': 'shift',
+          'desktop_switcher_hotkey': 'F4',
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'color_scheme': 'auto',
+            'theme_adjustments': <String, dynamic>{},
+            'embedded_composition': true,
+            'hide_candidate_panel': true,
+          },
+        },
+      };
+      final tB = cloudB.put(bSyncedProfile);
+      final uploadsBBefore = cloudB.uploads;
+
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloudA
+        ..cloudsByAccount[2] = cloudB
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+
+      // Pause Account A's upload in flight.
+      final uploadStarted = Completer<void>();
+      final uploadRelease = Completer<void>();
+      api
+        ..uploadStarted = uploadStarted
+        ..uploadRelease = uploadRelease;
+
+      controller.scheduleSchemeProfileSync();
+      await tester.pump(const Duration(milliseconds: 850));
+      await uploadStarted.future;
+
+      // While Account A's upload is in flight, switch to Account B (already clean).
+      api.sync.switchAccount(2);
+      api.sync.lastSyncAt = tB;
+      await controller.reloadAccountSession(checkSchemeProfile: false);
+      expect(controller.accountUser?.id, 2);
+      expect(controller.lastSchemeSyncAt, tB);
+
+      // Account A's upload finishes now!
+      uploadRelease.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+
+      expect(cloudA.uploads, 1);
+      expect(cloudB.uploads, uploadsBBefore);
+      expect(api.sync.lastSyncAt, tB);
+      expect(api.sync.profileDirty, isFalse);
+      expect(controller.lastSchemeSyncAt, tB);
+    },
+  );
+
+  testWidgets('five consecutive starts without a change perform zero uploads', (
+    tester,
+  ) async {
+    final cloud = AccountCloud();
+    api
+      ..enabled = true
+      ..exportFromSavedSettings = true
+      ..cloudsByAccount[1] = cloud
+      ..knownThemes = {'keytao.blank'};
+    api.sync.accountId = 1;
+    final initial = {
+      'version': 1,
+      'active_scheme': 'keytao',
+      'packages': <dynamic>[],
+      'settings': {
+        'selected_scheme': 'keytao',
+        'desktop_english_switch_key': 'shift',
+        'desktop_switcher_hotkey': 'F4',
+        'ime_ui': {
+          'theme_id': 'keytao.blank',
+          'color_scheme': 'auto',
+          'theme_adjustments': <String, dynamic>{},
+          'embedded_composition': true,
+          'hide_candidate_panel': true,
+        },
+      },
+    };
+    api.sync.lastSyncAt = cloud.put(initial);
+    final baselineUploads = cloud.uploads;
+
+    for (var start = 0; start < 5; start++) {
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+      );
+      try {
+        await c.readStateForTest();
+        await c.loadSchemeSyncState();
+        await c.reloadAccountSession();
+        await tester.pump(const Duration(seconds: 2));
+        expect(c.pendingCloudProfile, isNull, reason: 'start $start');
+        expect(api.sync.profileDirty, isFalse, reason: 'start $start');
+      } finally {
+        c.dispose();
+      }
+    }
+    expect(cloud.uploads, baselineUploads);
+  });
+
+  testWidgets(
+    'failed _persistSchemeSettings stops upload with error and retries on next change or restart',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+
+      expect(await controller.setThemeAdjustment('accentColor', '#D87A32'), isTrue);
+      expect(api.sync.profileDirty, isTrue);
+
+      // Fail the settings write inside uploadSchemeProfile -> upload MUST abort with error
+      // and NEVER call core.uploadSchemeProfile with stale settings.
+      api.failNextSettingsWrite = true;
+      expect(await controller.uploadSchemeProfile(), isFalse);
+      expect(controller.schemeSyncError, isNotNull);
+      expect(cloud.uploads, 0);
+      expect(api.sync.profileDirty, isTrue);
+
+      // Restarting sees profile_dirty == true from core and uploads cleanly.
+      controller.dispose();
+      controller = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+      );
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(cloud.uploads, 1);
+      expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'non-theme change during applyCloudProfile schedules a follow-up upload',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      final remote = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'auto',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
+      cloud.put(remote);
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease;
+
+      final applying = controller.applyCloudProfile();
+      await applyStarted.future;
+
+      // Non-theme change while applyCloudProfile is in flight.
+      controller.scheduleSchemeProfileSync();
+      await tester.pump();
+
+      applyRelease.complete();
+      expect(await applying, isTrue);
+      expect(api.sync.profileDirty, isTrue);
+
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(cloud.uploads, uploadsBefore + 1);
+      expect(api.sync.profileDirty, isFalse);
     },
   );
 }

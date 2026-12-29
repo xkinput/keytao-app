@@ -23,6 +23,7 @@ import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'profile_sync_fake.dart';
 import 'screenshots/shots.dart' show ShotController, loadShotFonts;
 import 'skin_fixture.dart';
 
@@ -502,6 +503,7 @@ void main() {
         c.themeAdjustments = api.activeAdjustment;
         c.desktopEnglishSwitchKey = 'shift';
         c.desktopSwitcherHotkey = 'F4';
+        await c.readStateForTest();
         await c.loadSchemeSyncState();
         await c.reloadAccountSession();
         return c;
@@ -1198,6 +1200,7 @@ void main() {
               c.themeAdjustments = api.activeAdjustment;
               c.desktopEnglishSwitchKey = 'shift';
               c.desktopSwitcherHotkey = 'F4';
+              await c.readStateForTest();
               await c.loadSchemeSyncState();
 
               if (gate == 'upload') {
@@ -1244,8 +1247,15 @@ void main() {
                 await started.future;
 
                 // User changes accentColor while the cloud check step is in flight.
-                expect(await c.setThemeAdjustment('accentColor', '#D87A32'), isTrue);
-                release.complete();
+                final editFuture = c.setThemeAdjustment('accentColor', '#D87A32');
+                if (gate == 'meta') {
+                  await tester.pump();
+                  release.complete();
+                  expect(await editFuture, isTrue);
+                } else {
+                  expect(await editFuture, isTrue);
+                  release.complete();
+                }
                 await loginFuture;
                 expect(c.pendingCloudProfile, isNull, reason: label);
 
@@ -2189,6 +2199,17 @@ class _CloudRaceSkinCore extends SkinCore {
   @override
   dynamic noSuchMethod(Invocation invocation) {
     switch (invocation.memberName) {
+      case #crateApiCoreGetSchemeSyncState:
+        return Future.value(
+          jsonEncode({
+            'settings': <String, dynamic>{},
+            'follow_account_sync': true,
+            'synced_schemes': const ['keytao'],
+            'last_sync_at': null,
+            'profile_dirty': false,
+            'revision': 0,
+          }),
+        );
       case #crateApiCoreApplySchemeProfile:
         return Future.value(
           jsonEncode({
@@ -2267,6 +2288,7 @@ class _NewDevice {
     c.themeAdjustments = api.activeAdjustment;
     c.desktopEnglishSwitchKey = 'shift';
     c.desktopSwitcherHotkey = 'F4';
+    await c.readStateForTest();
     await c.loadSchemeSyncState();
     await c.reloadAccountSession();
     return c;
@@ -2451,18 +2473,25 @@ class _OldDevice {
 class _AdjustmentSyncApi implements RustLibApi {
   _AdjustmentSyncApi({required this.themePath});
   final String themePath;
+  final sync = FakeProfileSyncState();
   final calls = <String>[];
   bool unchosen = true;
-  bool followSync = false;
+  bool get followSync => sync.followAccountSync;
+  set followSync(bool value) => sync.followAccountSync = value;
   bool omitExportAdjustments = false;
   String activeTheme = 'keytao.blank';
   UiColorSchemeDto colorScheme = UiColorSchemeDto.auto;
   final adjustments = <String, ThemeAdjustmentsDto>{};
-  Map<String, dynamic>? savedSettings;
+  Map<String, dynamic>? get savedSettings =>
+      sync.settings.isEmpty ? null : sync.settings;
+  set savedSettings(Map<String, dynamic>? value) =>
+      sync.settings = value ?? <String, dynamic>{};
   Map<String, dynamic>? cloudProfile;
   String? cloudUpdateAt;
-  String? lastSyncAt;
-  bool profileDirty = false;
+  String? get lastSyncAt => sync.lastSyncAt;
+  set lastSyncAt(String? value) => sync.lastSyncAt = value;
+  bool get profileDirty => sync.profileDirty;
+  set profileDirty(bool value) => sync.profileDirty = value;
   int uploads = 0;
   _SharedCloud? cloud;
   Completer<void>? fetchStarted;
@@ -2634,59 +2663,36 @@ class _AdjustmentSyncApi implements RustLibApi {
           invocation.namedArguments[#colorScheme] as UiColorSchemeDto;
       return Future.value(ui);
     }
-    if (method.contains('SetSchemeSyncPreferences') ||
-        method.contains('GetSchemeSyncState')) {
+    if (method.contains('GetSchemeSyncState')) {
+      return Future.value(jsonEncode(sync.syncStateJson()));
+    }
+    if (method.contains('SetSchemeSyncPreferences')) {
       final rawJson = invocation.namedArguments[#settingsJson] as String?;
-      if (rawJson != null) {
-        final decoded = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
-        final metaOnly = decoded.remove('_meta_only') == true;
-        final ack = decoded.remove('_ack_sync_at') as String?;
-        final dirty = decoded.remove('_sync_dirty') as bool?;
-        if (metaOnly && dirty == false && metaRelease != null) {
-          final started = metaStarted;
-          final release = metaRelease!;
-          metaStarted = null;
-          metaRelease = null;
-          return () async {
-            if (started != null && !started.isCompleted) started.complete();
-            await release.future;
-            if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
-            profileDirty = false;
-            return jsonEncode({
-              'settings': savedSettings ?? <String, dynamic>{},
-              'follow_account_sync': followSync,
-              'synced_schemes': ['keytao'],
-              'last_sync_at': lastSyncAt,
-              'profile_dirty': profileDirty,
-            });
-          }();
-        }
-        if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
-        if (metaOnly) {
-          if (dirty != null) profileDirty = dirty;
-        } else {
-          final prevSynced = jsonEncode(
-            _sanitizeNewProfile({...profile, 'settings': savedSettings ?? <String, dynamic>{}}),
-          );
-          savedSettings = decoded;
-          final nextSynced = jsonEncode(
-            _sanitizeNewProfile({...profile, 'settings': decoded}),
-          );
-          if (dirty != null) {
-            profileDirty = dirty;
-          } else if (nextSynced != prevSynced) {
-            profileDirty = true;
-          }
-        }
+      final decoded = rawJson == null
+          ? null
+          : Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
+      final metaOnly = decoded?['_meta_only'] == true;
+      final ackRev = decoded?['_ack_revision'];
+      if (metaOnly && ackRev != null && metaRelease != null) {
+        final started = metaStarted;
+        final release = metaRelease!;
+        metaStarted = null;
+        metaRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return jsonEncode(sync.setPreferences(settingsPayload: decoded));
+        }();
       }
       return Future.value(
-        jsonEncode({
-          'settings': savedSettings ?? <String, dynamic>{},
-          'follow_account_sync': followSync,
-          'synced_schemes': ['keytao'],
-          'last_sync_at': lastSyncAt,
-          'profile_dirty': profileDirty,
-        }),
+        jsonEncode(
+          sync.setPreferences(
+            follow: invocation.namedArguments[#followAccountSync] as bool?,
+            schemeKey: invocation.namedArguments[#schemeKey] as String?,
+            sync: invocation.namedArguments[#sync_] as bool?,
+            settingsPayload: decoded,
+          ),
+        ),
       );
     }
     if (method.contains('FetchSchemeProfile')) {
@@ -2734,6 +2740,7 @@ class _AdjustmentSyncApi implements RustLibApi {
     }
     if (method.contains('UploadSchemeProfile')) {
       uploads++;
+      final snap = sync.snapshot();
       final exported = _sanitizeNewProfile({
         ...profile,
         'settings': savedSettings == null
@@ -2749,24 +2756,53 @@ class _AdjustmentSyncApi implements RustLibApi {
           if (started != null && !started.isCompleted) started.complete();
           await release.future;
           final ts = cloud?.put(exported) ?? '2026-12-29T04:10:00Z';
-          lastSyncAt = ts;
-          profileDirty = false;
-          return jsonEncode({'profile': exported, 'updateAt': ts});
+          return jsonEncode(
+            sync.finishUpload(
+              expectedRevision: snap.revision,
+              expectedAccount: snap.account,
+              exported: exported,
+              updateAt: ts,
+            ),
+          );
         }();
       }
       final ts = cloud?.put(exported) ?? '2026-12-29T04:10:00Z';
-      lastSyncAt = ts;
-      profileDirty = false;
-      return Future.value(jsonEncode({'profile': exported, 'updateAt': ts}));
+      return Future.value(
+        jsonEncode(
+          sync.finishUpload(
+            expectedRevision: snap.revision,
+            expectedAccount: snap.account,
+            exported: exported,
+            updateAt: ts,
+          ),
+        ),
+      );
     }
     if (method.contains('ApplySchemeProfile')) {
       final raw =
           jsonDecode(invocation.namedArguments[#profileJson] as String)
               as Map<String, dynamic>;
-      final ack = raw.remove('_cloud_update_at') as String?;
-      if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
-      profileDirty = false;
-      return Future.value(jsonEncode(_sanitizeNewProfile(raw)));
+      final begun = sync.beginApply(raw);
+      return Future.value(
+        jsonEncode(
+          sync.finishApply(
+            expectedRevision: begun.expectedRevision,
+            expectedAccount: begun.account,
+            profile: _sanitizeNewProfile(begun.profile),
+            cloudUpdateAt: begun.cloudUpdateAt,
+          ),
+        ),
+      );
+    }
+    if (method.contains('GetDesktopEnglishSwitchKey')) {
+      return Future.value(
+        const DesktopEnglishSwitchKeyDto(key: 'shift', schemaKeys: []),
+      );
+    }
+    if (method.contains('GetDesktopSwitcherHotkey')) {
+      return Future.value(
+        const DesktopSwitcherHotkeyDto(key: 'F4', schemaKeys: []),
+      );
     }
     if (method.contains('ListInstalledPackages')) {
       return Future.value(const <InstalledPackageDto>[]);
