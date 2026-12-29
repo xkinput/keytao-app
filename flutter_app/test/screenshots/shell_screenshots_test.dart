@@ -158,6 +158,41 @@ const _runtime = {
   ],
 };
 
+/// Real release notes fixture (from 4.0.0-alpha.3) for update notice and dialog states.
+const _updateNotes = '''
+这是 4.0 的第三个测试版，主要更新主题、手机键盘和语音输入。日常使用请继续用 3.0.4。
+
+**语音输入**
+- 新增 SenseVoice 离线识别：在 App 里下载模型（约 254 MB）后，不联网也能用。也可以继续用系统自带的识别。
+- 边说边出字，停顿约两秒自动结束。
+- 安卓：在键盘上直接使用。
+- Windows、macOS、Linux：默认按 Ctrl+Alt+R（Mac 是 ⌃⌥R）开始，再按一次结束；屏幕上会出现一个小条显示状态和文字，用完自动消失。快捷键可以修改或关闭。
+- iPhone：长按空格会打开 KeyTao 开始录音，点左上角返回后继续说，文字直接出现在输入框里；之后 5 分钟内再说不用跳转。需要允许键盘「完全访问」。
+- 说到一半锁屏或收起键盘，已经显示的文字会留在输入框里（手机）。
+
+**主题**
+- 内置主题重新设计，共 13 个，分为「纯色」和「定制」两类。
+- 默认主题跟随平台：Windows 11、macOS、GNOME（Linux）、液态玻璃（iPhone）、Material You（安卓，手机不提供配色时用流光）。
+- 快速设置（颜色、圆角、字号等）按主题分别保存，切换主题互不影响。
+- 主题卡片同时显示候选框和键盘，以及日间和夜间效果；在线市场也一样。
+- 字重移到「字体」下面，Windows 也支持。
+
+**手机键盘**
+- 各行高度和间距统一，工具栏和字母键之间不再有多余的空隙。
+- 键盘编辑可以调整行距、列距和单个键两侧的留白。
+- 表情和符号页重新设计，版面一致，共用一个搜索，中文、英文都能搜。
+- 中英切换键改用图标，只显示当前状态；全选、复制、剪切、粘贴等图标统一。
+- 方案开关里的多选项会显示选项名称。
+
+**同步**
+- 改进设置同步：切换账号、保存失败或正在应用云端配置时，不会再丢掉刚改的设置。
+- 只有别的设备真的改了设置，才会询问是否应用；选了「暂不应用」就不会再为同一处改动询问。
+
+**安装说明**
+- 从 3.x 检查更新时，旧版本仍可能提示“先卸载”。请在下面下载安装包，直接覆盖安装；升级前建议先同步或备份自己的词。
+- Linux 安装包需要 Debian 13、Ubuntu 24.04 或更新的系统。
+''';
+
 class _Controller extends ShotController {
   _Controller(super.platform) {
     candidatePageSize = 6;
@@ -193,10 +228,11 @@ class _Controller extends ShotController {
   void update(String state) {
     appUpdate = const AppUpdateDto(
       hasUpdate: true,
-      latestVersion: '3.1.0',
+      latestVersion: '4.0.0-alpha.3',
       currentVersion: '3.0.4',
       releaseUrl: 'https://example.invalid/release',
       installMode: 'restart',
+      notes: _updateNotes,
     );
     schemeUpdates = const [
       SchemeUpdateDto(
@@ -480,9 +516,7 @@ Future<void> _frame(Shots s) async {
     final data = await loadSearchCatalogData(c);
     Future<void> shootSearch(String name, String query) async {
       final ctx = s.tester.element(find.byType(PageScaffold).first);
-      unawaited(
-        showAppSearch(ctx, c, initialQuery: query, catalogData: data),
-      );
+      unawaited(showAppSearch(ctx, c, initialQuery: query, catalogData: data));
       await s.settle();
       await s.shoot(name);
       Navigator.of(ctx).pop();
