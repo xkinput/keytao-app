@@ -1346,6 +1346,7 @@ void main() {
       expect((b.profile['packages'] as List).length, 1);
 
       // Manual 「从云端下载」 (fetchCloudProfile) applies the WHOLE cloud profile!
+      b.sync.settings['hidden_schemes'] = ['txjx'];
       RustLib.initMock(api: b);
       final cb = b.createController();
       try {
@@ -1360,6 +1361,7 @@ void main() {
         expect(await cb.applyCloudProfile(), isTrue);
         expect(b.activeTheme, 'keytao.macos');
         expect(b.colorScheme, UiColorSchemeDto.dark);
+        expect(b.sync.settings['hidden_schemes'] ?? const [], isEmpty);
         expect(cb.pendingCloudActiveScheme, 'txjx');
         expect(
           (b.profile['packages'] as List).any((p) => p['scheme_key'] == 'txjx'),

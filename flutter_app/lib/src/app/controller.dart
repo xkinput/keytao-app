@@ -6709,7 +6709,11 @@ class AppController extends ChangeNotifier {
     if (envelope['profile'] is! Map) throw StateError('云端暂无配置');
     final full = Map<String, dynamic>.from(envelope['profile'] as Map);
     pendingCloudProfile = full;
-    _pendingCloudOffer = Map<String, dynamic>.from(full);
+    // The whole profile: "nothing hidden" is stored as a missing list.
+    _pendingCloudOffer = {
+      ...full,
+      'settings': {'hidden_schemes': const [], ...?full['settings'] as Map?},
+    };
     _pendingCloudProfileUpdateAt = envelope['updateAt'] as String?;
     _pendingCloudProfileAccountId = accountUser?.id;
   }, waitForDeployment: true);
