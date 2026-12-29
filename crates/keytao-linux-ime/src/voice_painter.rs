@@ -724,9 +724,8 @@ mod tests {
     #[ignore = "renders visual contact sheet into .agent-runs/redesign/voice/linux/"]
     fn render_linux_voice_contact_sheet() {
         let ft = FreeTypeTestBackend::load_cjk().expect("CJK font required");
-        let out_dir = PathBuf::from(
-            "/Users/rea/code/keytao-org/keytao-app/.agent-runs/redesign/voice/linux",
-        );
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.agent-runs/redesign/voice/linux");
         std::fs::create_dir_all(&out_dir).unwrap();
 
         // Prepare a temporary user-theme directory containing a real bundled
