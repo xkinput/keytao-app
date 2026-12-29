@@ -164,8 +164,9 @@ class _RecommendedSchemesDialogState extends State<_RecommendedSchemesDialog> {
       );
     }
     if (schemeDownload(_c, pkg) case final dl?) {
+      final percent = _c.installProgress?.percent ?? 0;
       return (
-        job: dl.job,
+        job: dl.job ?? (percent > 0 ? downloadJob(percent) : null),
         running: true,
         cancel: _c.canCancelDownload ? _c.cancelDownload : null,
       );

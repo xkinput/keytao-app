@@ -1843,22 +1843,57 @@ class MobileKeyboardPreview extends StatelessWidget {
                     ),
                   ),
                 Expanded(
-                  child: Center(
-                    child: legendMotion(
-                      FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: icon == null
-                            ? styledKeyText(
-                                mainText,
-                                textStyle(
-                                  (mainText.length > 2 ? 13 : 17) * fontScale,
-                                  foreground,
-                                  _weight(style['fontWeight']),
-                                ),
-                              )
-                            : drawIcon(20 * fontScale, foreground),
+                  child: Row(
+                    children: [
+                      if (slots.centerLeft != null)
+                        SizedBox(
+                          width: 14,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: styledKeyText(
+                                slots.centerLeft!,
+                                textStyle(8.5, hintColor, FontWeight.w500),
+                              ),
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: Center(
+                          child: legendMotion(
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: icon == null
+                                  ? styledKeyText(
+                                      mainText,
+                                      textStyle(
+                                        (mainText.length > 2 ? 13 : 17) *
+                                            fontScale,
+                                        foreground,
+                                        _weight(style['fontWeight']),
+                                      ),
+                                    )
+                                  : drawIcon(20 * fontScale, foreground),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
+                      if (slots.centerRight != null)
+                        SizedBox(
+                          width: 14,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: styledKeyText(
+                                slots.centerRight!,
+                                textStyle(8.5, hintColor, FontWeight.w500),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
                 if (slots.bottomLines.isNotEmpty)
@@ -3689,6 +3724,8 @@ class _PreviewSlots {
     this.topLeft,
     this.topCenter,
     this.topRight,
+    this.centerLeft,
+    this.centerRight,
     this.labelSub,
     this.bottomLines = const [],
   });
@@ -3703,19 +3740,15 @@ class _PreviewSlots {
       final center = json['bottomCenter'] as String;
       if (center.isNotEmpty) lines.add(center);
     }
+    String? nonEmpty(String key) =>
+        (json[key] as String?)?.isNotEmpty == true ? json[key] as String : null;
     return _PreviewSlots(
-      topLeft: (json['topLeft'] as String?)?.isNotEmpty == true
-          ? json['topLeft'] as String
-          : null,
-      topCenter: (json['topCenter'] as String?)?.isNotEmpty == true
-          ? json['topCenter'] as String
-          : null,
-      topRight: (json['topRight'] as String?)?.isNotEmpty == true
-          ? json['topRight'] as String
-          : null,
-      labelSub: (json['labelSub'] as String?)?.isNotEmpty == true
-          ? json['labelSub'] as String
-          : null,
+      topLeft: nonEmpty('topLeft'),
+      topCenter: nonEmpty('topCenter'),
+      topRight: nonEmpty('topRight'),
+      centerLeft: nonEmpty('centerLeft'),
+      centerRight: nonEmpty('centerRight'),
+      labelSub: nonEmpty('labelSub'),
       bottomLines: lines,
     );
   }
@@ -3723,11 +3756,15 @@ class _PreviewSlots {
   final String? topLeft;
   final String? topCenter;
   final String? topRight;
+  final String? centerLeft;
+  final String? centerRight;
   final String? labelSub;
   final List<String> bottomLines;
 
   bool get hasTop => topLeft != null || topCenter != null || topRight != null;
-  bool get hasContent => hasTop || labelSub != null || bottomLines.isNotEmpty;
+  bool get hasCenter => centerLeft != null || centerRight != null;
+  bool get hasContent =>
+      hasTop || hasCenter || labelSub != null || bottomLines.isNotEmpty;
 }
 
 class _PreviewMnemonic {
