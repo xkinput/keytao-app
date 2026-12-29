@@ -20,6 +20,9 @@ import 'package:keytao/src/rust/api/core.dart'
         GrammarModelsOverviewDto,
         LuaActionDto,
         SpeechModelStatusDto,
+        TinyAsrDownloadDto,
+        TinyAsrLanguageDto,
+        TinyAsrStatusDto,
         WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -162,10 +165,63 @@ class FakeCore implements RustLibApi {
   );
   Completer<SpeechModelStatusDto>? speechModelDownloadGate;
   Completer<void>? speechModelRemoteGate;
+  String iosVoiceEngine = 'sensevoice';
+  TinyAsrStatusDto tinyAsrStatus = defaultTinyAsrStatus();
+  Completer<TinyAsrStatusDto>? tinyAsrLanguageGate;
+  Completer<void>? tinyAsrRemoteGate;
+  Future<TinyAsrStatusDto> Function(String id, bool enabled)?
+  onSetTinyAsrLanguage;
+  Future<TinyAsrStatusDto> Function(bool traditional)? onSetTinyAsrTraditional;
+  Future<TinyAsrStatusDto> Function(String pack)? onDeleteTinyAsrPack;
   void Function()? onCancelSpeechModelDownload;
   void Function(String action, String key)? onSetDesktopAiShortcut;
   void Function(String key)? onSetDesktopVoiceHotkey;
   void Function(String engine)? onSetDesktopVoiceEngine;
+
+  static TinyAsrStatusDto defaultTinyAsrStatus({
+    Set<String> enabled = const {},
+    Set<String> installedPacks = const {},
+    bool traditional = false,
+    bool withSizes = true,
+    TinyAsrDownloadDto? downloading,
+  }) {
+    const specs = [
+      ('zh', '中文', 'zh', 37248428, 49852403),
+      ('yue', '粤语', 'yue', 39728127, 44359429),
+      ('en', '英语', 'en-es-it-pt', 32201841, 36923569),
+      ('ja', '日语', 'ja', 38764152, 43302166),
+      ('ko', '韩语', 'ko', 37771646, 42241406),
+    ];
+    final packs = {...installedPacks};
+    for (final (id, _, pack, _, _) in specs) {
+      if (enabled.contains(id)) packs.add(pack);
+    }
+    var unpackedTotal = 0;
+    for (final (_, _, pack, _, unpacked) in specs) {
+      if (packs.contains(pack)) unpackedTotal += unpacked;
+    }
+    if (packs.isNotEmpty) {
+      unpackedTotal += 4443098 + 2204103;
+    }
+    return TinyAsrStatusDto(
+      languages: [
+        for (final (id, name, pack, packed, _) in specs)
+          TinyAsrLanguageDto(
+            id: id,
+            name: name,
+            pack: pack,
+            enabled: enabled.contains(id),
+            installed: packs.contains(pack),
+            size: withSizes ? BigInt.from(packed) : null,
+          ),
+      ],
+      traditional: traditional,
+      installedSize: BigInt.from(unpackedTotal),
+      downloading: downloading,
+      modelPath: enabled.isNotEmpty ? '/models/tinyasr/v1/tinyasr.json' : null,
+      version: enabled.isNotEmpty ? 'v1' : null,
+    );
+  }
 
   Future<void> emitAddonDeployProgress() async {
     if (!addonDeployProgress) return;
@@ -565,6 +621,111 @@ class FakeCore implements RustLibApi {
     return DesktopVoiceSettingsDto(
       hotkey: desktopVoiceHotkey,
       engine: desktopVoiceEngine,
+    );
+  }
+
+  @override
+  Future<String> crateApiCoreGetVoiceEngine() async {
+    calls.add('getVoiceEngine');
+    return iosVoiceEngine;
+  }
+
+  @override
+  Future<String> crateApiCoreSetVoiceEngine({required String engine}) async {
+    calls.add('setVoiceEngine:$engine');
+    iosVoiceEngine = engine;
+    return iosVoiceEngine;
+  }
+
+  @override
+  Future<TinyAsrStatusDto> crateApiCoreTinyAsrStatus({
+    required bool checkRemote,
+  }) async {
+    calls.add('tinyAsrStatus:$checkRemote');
+    final status = tinyAsrStatus;
+    if (checkRemote) await tinyAsrRemoteGate?.future;
+    return status;
+  }
+
+  @override
+  Future<TinyAsrStatusDto> crateApiCoreSetTinyAsrLanguage({
+    required String id,
+    required bool enabled,
+  }) async {
+    calls.add('setTinyAsrLanguage:$id:$enabled');
+    if (onSetTinyAsrLanguage case final handler?) {
+      return tinyAsrStatus = await handler(id, enabled);
+    }
+    if (tinyAsrLanguageGate case final gate?) {
+      tinyAsrLanguageGate = null;
+      return tinyAsrStatus = await gate.future;
+    }
+    final nextEnabled = {
+      for (final lang in tinyAsrStatus.languages)
+        if (lang.enabled) lang.id,
+    };
+    final nextPacks = {
+      for (final lang in tinyAsrStatus.languages)
+        if (lang.installed) lang.pack,
+    };
+    if (enabled) {
+      nextEnabled.add(id);
+      for (final lang in tinyAsrStatus.languages) {
+        if (lang.id == id) nextPacks.add(lang.pack);
+      }
+    } else {
+      nextEnabled.remove(id);
+    }
+    return tinyAsrStatus = defaultTinyAsrStatus(
+      enabled: nextEnabled,
+      installedPacks: nextPacks,
+      traditional: tinyAsrStatus.traditional,
+      withSizes: tinyAsrStatus.languages.any((lang) => lang.size != null),
+    );
+  }
+
+  @override
+  Future<TinyAsrStatusDto> crateApiCoreSetTinyAsrTraditional({
+    required bool traditional,
+  }) async {
+    calls.add('setTinyAsrTraditional:$traditional');
+    if (onSetTinyAsrTraditional case final handler?) {
+      return tinyAsrStatus = await handler(traditional);
+    }
+    return tinyAsrStatus = TinyAsrStatusDto(
+      languages: tinyAsrStatus.languages,
+      traditional: traditional,
+      installedSize: tinyAsrStatus.installedSize,
+      downloading: tinyAsrStatus.downloading,
+      modelPath: tinyAsrStatus.modelPath,
+      version: tinyAsrStatus.version,
+    );
+  }
+
+  @override
+  Future<TinyAsrStatusDto> crateApiCoreDeleteTinyAsrPack({
+    required String pack,
+  }) async {
+    calls.add('deleteTinyAsrPack:$pack');
+    if (onDeleteTinyAsrPack case final handler?) {
+      return tinyAsrStatus = await handler(pack);
+    }
+    if (tinyAsrStatus.languages.any((lang) => lang.pack == pack && lang.enabled)) {
+      throw StateError('无法删除使用中的语言包');
+    }
+    final nextEnabled = {
+      for (final lang in tinyAsrStatus.languages)
+        if (lang.enabled) lang.id,
+    };
+    final nextPacks = {
+      for (final lang in tinyAsrStatus.languages)
+        if (lang.installed && lang.pack != pack) lang.pack,
+    };
+    return tinyAsrStatus = defaultTinyAsrStatus(
+      enabled: nextEnabled,
+      installedPacks: nextPacks,
+      traditional: tinyAsrStatus.traditional,
+      withSizes: tinyAsrStatus.languages.any((lang) => lang.size != null),
     );
   }
 

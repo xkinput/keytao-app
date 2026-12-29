@@ -147,16 +147,15 @@ void main() {
         expect(find.text(AppStrings.voiceHotkey), findsOneWidget);
         expect(find.text(AppStrings.voiceEngine), findsOneWidget);
 
-        // Mac offers chooser between macOS 语音识别 and SenseVoice;
-        // Windows and Linux have only SenseVoice and no chooser.
+        // Mac offers system, SenseVoice, and TinyASR;
+        // Windows and Linux offer SenseVoice and TinyASR.
         final engineSelect = find.byKey(
           const ValueKey('desktop-voice-engine-select'),
         );
+        expect(engineSelect, findsOneWidget);
         if (platform == BridgePlatform.macOs) {
-          expect(engineSelect, findsOneWidget);
           expect(find.text(AppStrings.macosVoiceRecognition), findsOneWidget);
         } else {
-          expect(engineSelect, findsNothing);
           expect(find.text(senseVoiceEngineName), findsNWidgets(2));
         }
 

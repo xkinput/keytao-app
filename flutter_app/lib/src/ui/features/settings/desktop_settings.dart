@@ -11,6 +11,7 @@ import 'desktop_ime_card.dart';
 import 'key_recorder.dart';
 import 'speech_model_widgets.dart';
 import 'switch_keys.dart';
+import 'tinyasr_page.dart';
 
 class DesktopSettings extends StatelessWidget {
   const DesktopSettings({super.key, required this.controller});
@@ -182,6 +183,21 @@ class DesktopSettings extends StatelessWidget {
       totalBytes: c.speechModelTotalBytes,
       dto: c.speechModel,
     );
+    final engineOptions = isMacOs
+        ? const {
+            systemDesktopEngine: AppStrings.macosVoiceRecognition,
+            senseVoiceDesktopEngine: senseVoiceEngineName,
+            tinyAsrDesktopEngine: tinyAsrEngineName,
+          }
+        : const {
+            senseVoiceDesktopEngine: senseVoiceEngineName,
+            tinyAsrDesktopEngine: tinyAsrEngineName,
+          };
+    final selectedEngine = engineOptions.containsKey(c.desktopVoiceEngine)
+        ? c.desktopVoiceEngine
+        : engineOptions.keys.first;
+    final usesTinyAsr = selectedEngine == tinyAsrDesktopEngine;
+    final tinyAsrSummary = tinyAsrSelectionSummary(c.tinyAsr);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -211,47 +227,53 @@ class DesktopSettings extends StatelessWidget {
                   takenKeys: _conflictsFor(AppStrings.voiceInput),
                 ),
               ),
-              if (isMacOs)
-                SettingTile(
-                  label: AppStrings.voiceEngine,
-                  enabled: editable,
-                  control: SizedBox(
-                    width: 180,
-                    child: AppSelect<String>(
-                      key: const ValueKey('desktop-voice-engine-select'),
-                      label: AppStrings.voiceEngine,
-                      options: const {
-                        'system': AppStrings.macosVoiceRecognition,
-                        'sensevoice': senseVoiceEngineName,
-                      },
-                      value: c.desktopVoiceEngine,
-                      onChanged: editable
-                          ? (next) => _chooseVoiceEngine(context, next, model)
-                          : null,
-                    ),
+              SettingTile(
+                label: AppStrings.voiceEngine,
+                enabled: editable,
+                control: SizedBox(
+                  width: 180,
+                  child: AppSelect<String>(
+                    key: const ValueKey('desktop-voice-engine-select'),
+                    label: AppStrings.voiceEngine,
+                    options: engineOptions,
+                    value: selectedEngine,
+                    onChanged: editable
+                        ? (next) => _chooseVoiceEngine(context, next, model)
+                        : null,
                   ),
-                )
-              else
-                const SettingTile(
-                  label: AppStrings.voiceEngine,
-                  value: senseVoiceEngineName,
+                ),
+              ),
+              if (usesTinyAsr)
+                SettingTile.action(
+                  key: const ValueKey('voice-recognition-language'),
+                  label: AppStrings.voiceRecognitionLanguage,
+                  description: tinyAsrSummary.description,
+                  value: tinyAsrSummary.value,
+                  onPress: editable ? () => openTinyAsrPage(context, c) : null,
                 ),
               SpeechModelRow(
                 model: model,
-                busy: c.speechModelBusy,
+                busy: c.speechModelBusy || c.isDownloadingTinyAsr,
                 onDownload: () => _askAndDownloadSpeechModel(
                   context,
                   model,
-                  selectWhenDone: !isMacOs,
+                  selectWhenDone: !isMacOs && !c.isTinyAsrReady,
                 ),
                 onCancel: c.cancelSpeechModelDownload,
                 onUpdate: () => c.downloadSpeechModel(),
                 onDelete: c.deleteSpeechModel,
               ),
+              TinyAsrModelRow(
+                key: const ValueKey('tinyasr-model-row'),
+                status: c.tinyAsr,
+                onPress: () => openTinyAsrPage(context, c),
+              ),
             ],
           ),
         ),
         if (c.speechModelError case final error?)
+          NoticeBanner(tone: Tone.error, title: error),
+        if (c.tinyAsrError case final error?)
           NoticeBanner(tone: Tone.error, title: error),
       ],
     );
@@ -277,7 +299,7 @@ class DesktopSettings extends StatelessWidget {
     SpeechModelView model,
   ) async {
     if (engine == controller.desktopVoiceEngine) return;
-    if (engine == 'sensevoice') {
+    if (engine == senseVoiceDesktopEngine) {
       if (model.phase == SpeechModelPhase.none) {
         await _askAndDownloadSpeechModel(context, model, selectWhenDone: true);
         return;
@@ -286,6 +308,10 @@ class DesktopSettings extends StatelessWidget {
         await controller.downloadSpeechModel(selectWhenDone: true);
         return;
       }
+    }
+    if (engine == tinyAsrDesktopEngine && !controller.isTinyAsrReady) {
+      await openTinyAsrPage(context, controller, selectWhenReady: true);
+      return;
     }
     await controller.saveDesktopVoiceEngine(engine);
   }
