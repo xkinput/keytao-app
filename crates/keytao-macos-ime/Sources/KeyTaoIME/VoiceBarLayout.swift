@@ -210,7 +210,11 @@ enum VoiceBarLayoutEngine {
             guard let spec = VoiceBarErrorSpec.forPhase(phase) else { return nil }
             iconKind = spec.icon
             hasLevels = false
-            textStr = spec.text
+            if phase == .noModel && !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                textStr = rawText
+            } else {
+                textStr = spec.text
+            }
             buttonLabel = spec.buttonLabel
             buttonAction = spec.buttonAction
         }

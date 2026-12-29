@@ -3451,6 +3451,199 @@ func testManualStopTail() {
     realCoordinator.cancelForShutdown()
 }
 
+func testTinyAsrMacEngineSelectionMissingModelAndTakeover() {
+    // 1. KeyTaoVoiceEngine parsing, isOffline, missingModelText, and unknown -> .system.
+    check(KeyTaoVoiceEngine.fromSetting(nil) == .system)
+    check(KeyTaoVoiceEngine.fromSetting("") == .system)
+    check(KeyTaoVoiceEngine.fromSetting("system") == .system)
+    check(KeyTaoVoiceEngine.fromSetting("sensevoice") == .senseVoice)
+    check(KeyTaoVoiceEngine.fromSetting("tinyasr") == .tinyasr)
+    check(KeyTaoVoiceEngine.fromSetting("  TinyASR  ") == .tinyasr)
+    check(KeyTaoVoiceEngine.fromSetting("nonsense-engine") == .system)
+
+    check(!KeyTaoVoiceEngine.system.isOffline)
+    check(KeyTaoVoiceEngine.senseVoice.isOffline)
+    check(KeyTaoVoiceEngine.tinyasr.isOffline)
+    check(KeyTaoVoiceEngine.system.missingModelText == nil)
+    check(KeyTaoVoiceEngine.senseVoice.missingModelText == "还没有 SenseVoice 模型")
+    check(KeyTaoVoiceEngine.tinyasr.missingModelText == "还没有 TinyASR 模型")
+
+    // 2. Permissions: TinyASR needs mic only (not SFSpeechRecognizer permission).
+    check(
+        VoicePermissionPolicy.evaluate(
+            engine: .tinyasr,
+            microphone: .authorized,
+            speechRecognition: .denied
+        ) == .grant
+    )
+    check(
+        VoicePermissionPolicy.evaluate(
+            engine: .tinyasr,
+            microphone: .denied,
+            speechRecognition: .authorized
+        ) == .deny(.microphone)
+    )
+
+    // 3. KeyTaoVoiceEngineStore.refresh picks up missing / sensevoice / tinyasr / nonsense changes
+    //    between dictations without restarting the input method.
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("keytao-tinyasr-engine-store-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let settingsURL = tmpDir.appendingPathComponent("keytao-ime.json")
+
+    check(KeyTaoVoiceEngineStore.shared.refresh(userDir: tmpDir.path) == .system)
+    try! #"{"voiceEngine":"tinyasr"}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
+    check(KeyTaoVoiceEngineStore.shared.refresh(userDir: tmpDir.path) == .tinyasr)
+    try! #"{"voiceEngine":"sensevoice"}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
+    check(KeyTaoVoiceEngineStore.shared.refresh(userDir: tmpDir.path) == .senseVoice)
+    try! #"{"voiceEngine":"boguss!"}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
+    check(KeyTaoVoiceEngineStore.shared.refresh(userDir: tmpDir.path) == .system)
+    try! #"{"voiceEngine":"tinyasr"}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
+    check(KeyTaoVoiceEngineStore.shared.refresh(userDir: tmpDir.path) == .tinyasr)
+
+    // 4. VoiceBarLayoutEngine renders engine-named missing-model text and keeps fallback when empty.
+    let theme = ImeTheme.default
+    let measure: (String, CGFloat) -> NSSize = { text, size in
+        NSSize(width: CGFloat(text.count) * size * 0.6, height: size)
+    }
+    let layoutTiny = VoiceBarLayoutEngine.layout(
+        theme: theme,
+        phase: .noModel,
+        text: "还没有 TinyASR 模型",
+        measureText: measure
+    )!
+    check(layoutTiny.text == "还没有 TinyASR 模型")
+    check(layoutTiny.icon == .download)
+    check(layoutTiny.buttonLabel == "去下载")
+    check(layoutTiny.buttonAction == .openModelDownload)
+
+    let layoutFallback = VoiceBarLayoutEngine.layout(
+        theme: theme,
+        phase: .noModel,
+        text: "",
+        measureText: measure
+    )!
+    check(layoutFallback.text == "还没有语音模型")
+
+    // 5. Coordinator: .tinyasr uses offline engine, honors helper availability, shows engine name
+    //    on missing model, switches cleanly between .system / .senseVoice / .tinyasr, and supports
+    //    takeover text replacement.
+    var now: TimeInterval = 7000.0
+    var engineChoice: KeyTaoVoiceEngine = .tinyasr
+    var helperInstalled = false
+    let perms = FakePermissionChecker()
+    let sysEvents = FakeSystemEventsObserver()
+    let recorder = FakeAudioCapture()
+    let speechDriver = FakeSpeechRecognizerDriver()
+    let offlineFFI = FakeSenseVoiceFFI()
+    var panels: [FakeBarPanel] = []
+    let controller = FakeTextClientController()
+    let client = NSObject()
+    controller.currentClient = client
+
+    let coordinator = VoiceDictationCoordinator(
+        permissionChecker: perms,
+        systemEvents: sysEvents,
+        clock: { now },
+        isSecureInput: { false },
+        frontmostHostPID: { 4242 },
+        currentProcessPID: 1,
+        shortcutsProvider: { .defaults },
+        engineChoiceProvider: { _ in engineChoice },
+        helperAvailableProvider: { helperInstalled },
+        recorderFactory: { recorder },
+        systemBackendFactory: {
+            SystemVoiceEngine(driverFactory: { speechDriver }, clock: { now })
+        },
+        senseVoiceBackendFactory: {
+            SenseVoiceEngine(
+                helperPathProvider: { helperInstalled ? "/tmp/fake-keytao-voice" : nil },
+                ffi: offlineFFI,
+                clock: { now }
+            )
+        },
+        barPanelFactory: {
+            let p = FakeBarPanel()
+            panels.append(p)
+            return p
+        },
+        themeProvider: { ImeTheme.default },
+        reduceMotionProvider: { true },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: false
+    )
+    defer { coordinator.cancelForShutdown() }
+
+    // 5a. TinyASR with missing helper -> shortcut passes through untouched.
+    let ordinaryKey = VoiceKeyEvent(
+        isKeyDown: true,
+        keyCode: UInt16(kVK_ANSI_A),
+        isARepeat: false,
+        modifierFlags: [],
+        characters: "a",
+        charactersIgnoringModifiers: "a"
+    )
+    check(!coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(!coordinator.isHandlingSession)
+
+    // 5b. Helper present, TinyASR model missing -> NoModel bar with "还没有 TinyASR 模型", no mic.
+    helperInstalled = true
+    offlineFFI.missingModel = true
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(recorder.startCount == 0)
+    check(panels.last?.lastView?.phase == .noModel)
+    check(panels.last?.lastView?.text == "还没有 TinyASR 模型")
+    check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client))
+    check(!coordinator.isHandlingSession)
+
+    // 5c. Switch to SenseVoice with missing model -> NoModel bar with "还没有 SenseVoice 模型".
+    engineChoice = .senseVoice
+    now += 1.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(panels.last?.lastView?.phase == .noModel)
+    check(panels.last?.lastView?.text == "还没有 SenseVoice 模型")
+    check(!coordinator.handleKeyDown(ordinaryKey, controller: controller, client: client))
+
+    // 5d. Switch to TinyASR with model installed -> offline backend starts and handles takeover
+    //     text replacement (shorter replacement text in bar, final replacement inserted once).
+    engineChoice = .tinyasr
+    offlineFFI.missingModel = false
+    now += 1.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(speechDriver.tasks.isEmpty, "TinyASR must route to offline backend, not system")
+    offlineFFI.emitReady()
+    offlineFFI.emitUpdate("旧语言识别内容", level: 0.6)
+    coordinator.pollTick()
+    check(panels.last?.lastView?.phase == .listening)
+    check(panels.last?.lastView?.text == "旧语言识别内容")
+    // Takeover replaces previously displayed text with shorter text.
+    offlineFFI.emitUpdate("hi", level: 0.4)
+    coordinator.pollTick()
+    check(panels.last?.lastView?.text == "hi")
+    offlineFFI.emitDone("hello world")
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["hello world"])
+    check(!coordinator.isHandlingSession)
+
+    // 5e. Switch to .system between dictations -> system recognizer runs next dictation.
+    engineChoice = .system
+    now += 1.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(speechDriver.tasks.count == 1, "switching back to .system must use system backend")
+    speechDriver.tasks.last?.onResult(speechDriver.tasks.last!.id, "系统听写", true)
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["hello world", "系统听写"])
+    check(!coordinator.isHandlingSession)
+
+    print("  ok: TinyASR macOS engine selection, missing model text, switch & takeover")
+}
+
 // MARK: - Main
 
 testRustConstantsMirror()
@@ -3467,5 +3660,6 @@ testRepair3_3_RefusedTextSessionIsolation()
 testRepair3_4_ReentrantNewDictationAfterWrite()
 testRepair3_5_ErrorBarPermissionAndEngineSwitch()
 testManualStopTail()
+testTinyAsrMacEngineSelectionMissingModelAndTakeover()
 testLayoutPlacementAndRendering()
 print("macOS voice tests passed")

@@ -174,6 +174,7 @@ final class VoiceDictationCoordinator {
     private var systemBackend: VoiceRecognitionBackend?
     private var senseVoiceBackend: VoiceRecognitionBackend?
     private var activeBackend: VoiceRecognitionBackend?
+    private var activeEngineChoice: KeyTaoVoiceEngine = .system
     private var recorder: VoiceAudioCapturing?
     private var barPanel: VoiceBarPresenting?
     private var pollTimer: Timer?
@@ -585,10 +586,11 @@ final class VoiceDictationCoordinator {
             previous.cancel(now: now)
         }
         activeBackend = backend
+        activeEngineChoice = engineChoice
         sessionActive = true
 
-        if engineChoice == .senseVoice {
-            // Let SenseVoice check whether a model is installed before touching the mic.
+        if engineChoice.isOffline {
+            // Let the offline helper check whether the selected model is installed before touching the mic.
             backend.toggle(now: now)
             let postToggle = backend.view(now: now)
             if postToggle.phase == .hidden {
@@ -675,7 +677,7 @@ final class VoiceDictationCoordinator {
                 backend.setManualStopTailActive(false)
                 switch reason {
                 case let .deviceChanged(hasInputDevice):
-                    if !hasInputDevice && backend.kind == .senseVoice && currentView.text.isEmpty {
+                    if !hasInputDevice && backend.kind.isOffline && currentView.text.isEmpty {
                         backend.cancel(now: ts)
                         self.policy.setLocalError(.noMicrophone, now: ts)
                     } else {
@@ -684,7 +686,7 @@ final class VoiceDictationCoordinator {
                 case let .error(hasInputDevice), let .noDataTimeout(hasInputDevice):
                     let hadText = !currentView.text.isEmpty
                     backend.handleRecorderError(hasInputDevice: hasInputDevice, now: ts)
-                    if !hadText && backend.kind == .senseVoice {
+                    if !hadText && backend.kind.isOffline {
                         self.policy.setLocalError(hasInputDevice ? .failed : .noMicrophone, now: ts)
                     }
                 }
@@ -705,7 +707,7 @@ final class VoiceDictationCoordinator {
                 }
                 let hadText = !currentView.text.isEmpty
                 backend.handleRecorderError(hasInputDevice: result != .noMicrophone, now: ts)
-                if !hadText && backend.kind == .senseVoice {
+                if !hadText && backend.kind.isOffline {
                     self.policy.setLocalError(result == .noMicrophone ? .noMicrophone : .failed, now: ts)
                 }
                 self.pollTick()
@@ -1083,43 +1085,42 @@ final class VoiceDictationCoordinator {
     // MARK: - Engine Selection
 
     private func isVoiceAvailable(for choice: KeyTaoVoiceEngine) -> Bool {
-        switch choice {
-        case .system:
-            return true
-        case .senseVoice:
-            return helperAvailableProvider()
-        }
+        choice.isOffline ? helperAvailableProvider() : true
     }
 
     private func backendFor(_ choice: KeyTaoVoiceEngine) -> VoiceRecognitionBackend {
-        switch choice {
-        case .system:
+        if !choice.isOffline {
             if let systemBackend { return systemBackend }
             let created = systemBackendFactory()
             systemBackend = created
             return created
-        case .senseVoice:
-            if let senseVoiceBackend { return senseVoiceBackend }
-            let created = senseVoiceBackendFactory()
-            senseVoiceBackend = created
-            return created
         }
+        if let senseVoiceBackend { return senseVoiceBackend }
+        let created = senseVoiceBackendFactory()
+        senseVoiceBackend = created
+        return created
     }
 
     private func effectiveView(backendView: VoiceView) -> VoiceView {
+        var resolved: VoiceView
         if policy.localError != nil {
-            return policy.effectiveView(backendView: backendView)
-        }
-        if let tail = manualStopTail, backendView.phase == .listening {
-            return VoiceView(
+            resolved = policy.effectiveView(backendView: backendView)
+        } else if let tail = manualStopTail, backendView.phase == .listening {
+            resolved = VoiceView(
                 epoch: max(backendView.epoch, tail.epoch),
                 dictation: backendView.dictation,
                 phase: .converting,
                 text: backendView.text,
                 level: 0
             )
+        } else {
+            resolved = policy.effectiveView(backendView: backendView)
         }
-        return policy.effectiveView(backendView: backendView)
+        if resolved.phase == .noModel && resolved.text.isEmpty,
+           let missingText = activeEngineChoice.missingModelText {
+            resolved.text = missingText
+        }
+        return resolved
     }
 
     private func currentEffectivePhase() -> VoicePhase {

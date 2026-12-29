@@ -225,6 +225,68 @@ func writeFakeInstalledModel(modelsRoot: URL) {
     try! manifestJSON.write(to: manifestFile, atomically: true, encoding: .utf8)
 }
 
+@discardableResult
+func writeFakeInstalledTinyAsr(modelsRoot: URL, includeEn: Bool) -> URL {
+    func writeComponent(id: String, dir: String, file: String, data: String, format: String) {
+        let verDir = modelsRoot.appendingPathComponent(id).appendingPathComponent(dir)
+        try! FileManager.default.createDirectory(at: verDir, withIntermediateDirectories: true)
+        let payload = Data(data.utf8)
+        try! payload.write(to: verDir.appendingPathComponent(file))
+        let sha = String(repeating: "b", count: 64)
+        let manifest = """
+        {"version":"\(dir)","dir":"\(dir)","fileName":"\(file)","size":\(payload.count),"sha256":"\(sha)","format":"\(format)"}
+        """
+        try! manifest.write(
+            to: modelsRoot.appendingPathComponent(id).appendingPathComponent("installed.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+    }
+
+    writeComponent(id: "tinyasr-zh", dir: "p1", file: "zh.tzf", data: "zh-pack", format: "tinyasr-pack-1")
+    writeComponent(id: "tinyasr-lid", dir: "l1", file: "tinylid.bin", data: "lid", format: "tinyasr-lid-1")
+    writeComponent(id: "tinyasr-vad", dir: "d1", file: "silero_vad.onnx", data: "vad", format: "tinyasr-vad-1")
+    var langs = #"{"id":"zh","code":"zh-Hans","lid":"zh","pack":"tinyasr-zh/p1/zh.tzf"}"#
+    let ver = includeEn ? "2222222222222222" : "1111111111111111"
+    if includeEn {
+        writeComponent(
+            id: "tinyasr-en-es-it-pt",
+            dir: "p2",
+            file: "en-es-it-pt.tzf",
+            data: "en-pack",
+            format: "tinyasr-pack-1"
+        )
+        langs += #",{"id":"en","code":"en","lid":"en","pack":"tinyasr-en-es-it-pt/p2/en-es-it-pt.tzf"}"#
+    }
+    let cfgJSON = """
+    {"format":"tinyasr-config-1","languages":[\(langs)],"lid":"tinyasr-lid/l1/tinylid.bin","vad":"tinyasr-vad/d1/silero_vad.onnx"}
+    """
+    let cfgDir = modelsRoot.appendingPathComponent("tinyasr").appendingPathComponent(ver)
+    try! FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+    let cfgPath = cfgDir.appendingPathComponent("tinyasr.json")
+    let cfgData = Data(cfgJSON.utf8)
+    try! cfgData.write(to: cfgPath)
+    let sha = String(repeating: "c", count: 64)
+    let manifest = """
+    {"version":"\(ver)","dir":"\(ver)","fileName":"tinyasr.json","size":\(cfgData.count),"sha256":"\(sha)","format":"tinyasr-config-1"}
+    """
+    try! manifest.write(
+        to: modelsRoot.appendingPathComponent("tinyasr").appendingPathComponent("installed.json"),
+        atomically: true,
+        encoding: .utf8
+    )
+    return cfgPath
+}
+
+func writeVoiceEngineSetting(controlRoot: URL, engine: String?) {
+    let url = controlRoot.appendingPathComponent("keytao-ime.json")
+    if let engine {
+        try! #"{"voiceEngine":"\#(engine)"}"#.write(to: url, atomically: true, encoding: .utf8)
+    } else {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 func writeFakeHelper(in dir: URL, name: String, mode: String, pidFile: URL? = nil) -> URL {
     let path = dir.appendingPathComponent(name)
     let pidLine: String
@@ -638,8 +700,12 @@ func testErrorAndCrashAfterWords(tmpDir: URL) {
 
 func testNoModelDoesNotTouchMic(tmpDir: URL) {
     let emptyModels = tmpDir.appendingPathComponent("empty-models")
+    let controlRoot = tmpDir.appendingPathComponent("nomodel-control")
     try! FileManager.default.createDirectory(at: emptyModels, withIntermediateDirectories: true)
+    try! FileManager.default.createDirectory(at: controlRoot, withIntermediateDirectories: true)
+    writeVoiceEngineSetting(controlRoot: controlRoot, engine: "sensevoice")
     setenv("KEYTAO_SPEECH_MODELS_DIR", emptyModels.path, 1)
+    setenv("KEYTAO_RIME_USER_DATA_DIR", controlRoot.path, 1)
 
     let helper = writeFakeHelper(in: tmpDir, name: "helper-nomodel.py", mode: "normal")
     let h = LiveHarness(helperPath: helper.path)
@@ -649,9 +715,171 @@ func testNoModelDoesNotTouchMic(tmpDir: URL) {
     check(h.recorder.startCount == 0, "no_model: must not start audio capture when model is missing")
     check(!h.coordinator.isRecordingAudio && !h.sysEvents.isObserving)
     check(h.panels.last?.lastView?.phase == .noModel && h.panels.last?.isVisible == true)
+    check(h.panels.last?.lastView?.text == "还没有 SenseVoice 模型")
     check(!h.coordinator.handleKeyDown(makeOrdinaryKey(), controller: h.controller, client: h.client))
     check(!h.coordinator.isHandlingSession)
-    print("  ok: no_model -> no mic, shows bar, dismissed by ordinary key")
+    print("  ok: no_model -> no mic, shows bar with engine name, dismissed by ordinary key")
+}
+
+func testTinyAsrLiveFFISwitchLanguagesAndTakeover(tmpDir: URL) {
+    let models = tmpDir.appendingPathComponent("tinyasr-live-models")
+    let control = tmpDir.appendingPathComponent("tinyasr-live-control")
+    try! FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+    try! FileManager.default.createDirectory(at: control, withIntermediateDirectories: true)
+    setenv("KEYTAO_SPEECH_MODELS_DIR", models.path, 1)
+    setenv("KEYTAO_RIME_USER_DATA_DIR", control.path, 1)
+
+    let startsLog = tmpDir.appendingPathComponent("tinyasr-starts.log")
+    let helper = tmpDir.appendingPathComponent("helper-tinyasr-switch.py")
+    let script = """
+    #!/usr/bin/env python3
+    import json, struct, sys
+
+    inp = sys.stdin.buffer
+    out = sys.stdout.buffer
+    log = open(\(String(reflecting: startsLog.path)), 'a', buffering=1)
+
+    def read_frame():
+        hdr = inp.read(5)
+        if len(hdr) < 5:
+            return None
+        ft, ln = struct.unpack('<BI', hdr)
+        payload = inp.read(ln)
+        if len(payload) < ln:
+            return None
+        return ft, payload
+
+    def write_frame(ft, obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        out.write(struct.pack('<BI', ft, len(raw)) + raw)
+        out.flush()
+
+    active_id = 0
+    while True:
+        frame = read_frame()
+        if frame is None:
+            break
+        ft, payload = frame
+        if ft == 1:
+            msg = json.loads(payload.decode('utf-8'))
+            active_id = msg['id']
+            log.write(msg['model'] + '\\n')
+            write_frame(0x11, {'id': active_id})
+            write_frame(0x12, {'id': active_id, 'fixed': '旧中文', 'open': '预览', 'level': 0.5, 'heard': True})
+        elif ft == 2:
+            if active_id:
+                write_frame(0x12, {'id': active_id, 'fixed': 'hi', 'open': '', 'level': 0.4, 'heard': True})
+        elif ft == 3:
+            msg = json.loads(payload.decode('utf-8'))
+            fid = msg['id']
+            write_frame(0x13, {'id': fid, 'text': 'hi'})
+            write_frame(0x14, {'id': fid, 'text': 'hello takeover'})
+            active_id = 0
+        elif ft == 4:
+            active_id = 0
+    """
+    try! script.write(to: helper, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+
+    let perms = FakePermissionChecker()
+    let sysEvents = FakeSystemEventsObserver()
+    let recorder = FakeAudioCapture()
+    let panelBox = LiveHarness.PanelBox()
+    let controller = FakeTextClientController()
+    let client = NSObject()
+    controller.currentClient = client
+
+    let coordinator = VoiceDictationCoordinator(
+        permissionChecker: perms,
+        systemEvents: sysEvents,
+        clock: { ProcessInfo.processInfo.systemUptime },
+        isSecureInput: { false },
+        frontmostHostPID: { 4242 },
+        currentProcessPID: 1,
+        shortcutsProvider: { .defaults },
+        engineChoiceProvider: { _ in KeyTaoVoiceEngineStore.shared.refresh(userDir: control.path) },
+        helperAvailableProvider: { true },
+        recorderFactory: { recorder },
+        systemBackendFactory: { SystemVoiceEngine() },
+        senseVoiceBackendFactory: {
+            SenseVoiceEngine(
+                helperPathProvider: { helper.path },
+                ffi: LiveSenseVoiceFFI(),
+                clock: { ProcessInfo.processInfo.systemUptime }
+            )
+        },
+        barPanelFactory: {
+            let p = FakeBarPanel()
+            panelBox.panels.append(p)
+            return p
+        },
+        themeProvider: { ImeTheme.default },
+        reduceMotionProvider: { true },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: false
+    )
+    defer { coordinator.cancelForShutdown() }
+
+    func pressShortcut() {
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    }
+
+    // 1. SenseVoice installed only; TinyASR selected -> NoModel with TinyASR name (no cross-fallback).
+    writeFakeInstalledModel(modelsRoot: models)
+    let svPath = models
+        .appendingPathComponent("sensevoice-small")
+        .appendingPathComponent("2026-12-29-ffi-test")
+        .appendingPathComponent("sensevoice-small-q8.gguf").path
+    writeVoiceEngineSetting(controlRoot: control, engine: "tinyasr")
+    pressShortcut()
+    check(recorder.startCount == 0)
+    check(panelBox.panels.last?.lastView?.phase == .noModel)
+    check(panelBox.panels.last?.lastView?.text == "还没有 TinyASR 模型")
+    check(!coordinator.handleKeyDown(makeOrdinaryKey(), controller: controller, client: client))
+
+    // 2. Dictation 1: SenseVoice -> starts helper with SenseVoice path.
+    writeVoiceEngineSetting(controlRoot: control, engine: "sensevoice")
+    pressShortcut()
+    check(waitUntil(timeout: 3.0, poll: { coordinator.pollTick() }) {
+        panelBox.panels.last?.lastView?.phase == .listening
+    })
+    check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)))
+
+    // 3. Install TinyASR v1, switch setting without restart -> Dictation 2 uses TinyASR v1 + takeover text replacement.
+    let taV1 = writeFakeInstalledTinyAsr(modelsRoot: models, includeEn: false).path
+    writeVoiceEngineSetting(controlRoot: control, engine: "tinyasr")
+    pressShortcut()
+    check(waitUntil(timeout: 3.0, poll: { coordinator.pollTick() }) {
+        panelBox.panels.last?.lastView?.phase == .listening
+            && panelBox.panels.last?.lastView?.text == "旧中文预览"
+    })
+    recorder.emitAudio([Int16](repeating: 300, count: 320))
+    check(waitUntil(timeout: 3.0, poll: { coordinator.pollTick() }) {
+        panelBox.panels.last?.lastView?.text == "hi"
+    })
+    pressShortcut()
+    check(waitUntil(timeout: 3.0, poll: { coordinator.pollTick() }) {
+        controller.insertedTexts == ["hello takeover"] && !coordinator.isHandlingSession
+    })
+
+    // 4. Add English to TinyASR (v2) without restart -> Dictation 3 uses TinyASR v2.
+    let taV2 = writeFakeInstalledTinyAsr(modelsRoot: models, includeEn: true).path
+    check(taV1 != taV2)
+    pressShortcut()
+    check(waitUntil(timeout: 3.0, poll: { coordinator.pollTick() }) {
+        panelBox.panels.last?.lastView?.phase == .listening
+    })
+    check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)))
+
+    let recorded = (try? String(contentsOf: startsLog, encoding: .utf8))?
+        .split(separator: "\n")
+        .map(String.init) ?? []
+    check(recorded == [svPath, taV1, taV2], "expected \([svPath, taV1, taV2]), got \(recorded)")
+    print("  ok: TinyASR live FFI switch engine, switch languages, missing model & takeover")
 }
 
 // MARK: - Main
@@ -662,9 +890,13 @@ try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories
 defer { try? FileManager.default.removeItem(at: tmpDir) }
 
 let modelsRoot = tmpDir.appendingPathComponent("models")
+let controlRoot = tmpDir.appendingPathComponent("control")
 try! FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+try! FileManager.default.createDirectory(at: controlRoot, withIntermediateDirectories: true)
 writeFakeInstalledModel(modelsRoot: modelsRoot)
+writeVoiceEngineSetting(controlRoot: controlRoot, engine: "sensevoice")
 setenv("KEYTAO_SPEECH_MODELS_DIR", modelsRoot.path, 1)
+setenv("KEYTAO_RIME_USER_DATA_DIR", controlRoot.path, 1)
 
 print("Running macOS voice live FFI tests against real keytao-core-ffi...")
 testNormalDictationAndReentrantRetoggle(tmpDir: tmpDir)
@@ -673,4 +905,5 @@ testHelperCrash(tmpDir: tmpDir)
 testErrorAndCrashAfterWords(tmpDir: tmpDir)
 testNoReadyTimeout(tmpDir: tmpDir)
 testNoModelDoesNotTouchMic(tmpDir: tmpDir)
+testTinyAsrLiveFFISwitchLanguagesAndTakeover(tmpDir: tmpDir)
 print("macOS voice live FFI tests passed")
