@@ -1596,6 +1596,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         pendingKeystrokeStartNs = System.nanoTime()
         try {
+            val previousPresentation = preeditPresentation
             preeditPresentation = PreeditPresentation.EDITOR_COMPOSING
             val result = if (key.keyCode == AndroidKeyMapper.XK_RETURN &&
                 key.modifiers and AndroidKeyMapper.RIME_MOD_LOCK.inv() == 0
@@ -1621,6 +1622,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (!result.accepted) {
                 if (key.keyCode != AndroidKeyMapper.OPEN_PACKAGE_MENU) {
                     KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
+                }
+                if (currentState.hasComposition && !composing) {
+                    preeditPresentation = previousPresentation
                 }
                 pendingKeystrokeStartNs = 0L
                 return passKeyDownToHost(keyCode, event)
@@ -1680,6 +1684,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (bypassesComposition()) return super.onKeyUp(keyCode, event)
 
         val beforeAsciiMode = currentState.asciiMode
+        val previousPresentation = preeditPresentation
         preeditPresentation = PreeditPresentation.EDITOR_COMPOSING
         val result = KeytaoRimeInput.processModifierTap(keysym, engine::processKey, ::applyState)
         if (result.accepted || result.asciiMode != beforeAsciiMode) {
@@ -1693,6 +1698,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
         }
         KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
+        if (currentState.hasComposition && !composing) {
+            preeditPresentation = previousPresentation
+        }
         return if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
     }
 
@@ -4305,6 +4313,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (keyboardView?.rimePanelOpen == true) keyboardView?.closeOverlayPanel()
             keyboardView?.updateRimeOptions(KeytaoRimeOptionsState.EMPTY)
             keyboardView?.updateState(currentState)
+            syncFloatingCodeView()
         }
         lastReadiness = readiness
         val message = when (readiness) {
@@ -4813,6 +4822,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             engine.state().withoutTransientCommit()
         }
         keyboardView?.updateState(currentState)
+        syncFloatingCodeView()
         keyboardView?.onDirectTextCommitted()
     }
 
@@ -4853,6 +4863,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             engine.state().withoutTransientCommit()
         }
         keyboardView?.updateState(currentState)
+        syncFloatingCodeView()
         if (text.isNotEmpty()) keyboardView?.onDirectTextCommitted()
     }
 
