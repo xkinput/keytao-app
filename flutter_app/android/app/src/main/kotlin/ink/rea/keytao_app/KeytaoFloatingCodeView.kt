@@ -144,7 +144,7 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
     private var theme: KeytaoImeTheme? = null
     private var code: String = ""
     private var caretScalarOffset: Int? = null
-    private var textLayout: FixedHeightTextLayout? = null
+    private var textLayout: InkFittedText? = null
     private var lastDesiredTextPx: Float = -1f
     private var colors = FloatingCodeColors(
         background = KeytaoRgba(236, 239, 244),
@@ -212,7 +212,7 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
             resources.displayMetrics,
         ).coerceAtLeast(1f)
         lastDesiredTextPx = desiredPx
-        val layout = resolveFixedHeightTextLayout(textPaint, desiredPx, heightPx.toFloat())
+        val layout = KeytaoInkText.fitInBox(textPaint, desiredPx, heightPx.toFloat(), maxFillRatio = 0.84f)
         textPaint.textSize = layout.textSizePx
         textLayout = layout
     }
@@ -293,10 +293,10 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
 
         canvas.save()
         canvas.clipRect(clipLeft, 0f, clipRight, h)
-        canvas.drawText(code, drawX, layout.baselinePx, textPaint)
+        canvas.drawText(code, drawX, h * 0.5f + layout.baselineOffsetPx, textPaint)
         if (caretAdvance != null) {
             val caretX = (drawX + caretAdvance).coerceIn(clipLeft, (clipRight - caretWidthPx).coerceAtLeast(clipLeft))
-            val caretHeight = minOf(layout.lineHeightPx, h - 6f * density).coerceAtLeast(8f * density)
+            val caretHeight = minOf(layout.inkHeightPx + 2f * density, h - 6f * density).coerceAtLeast(8f * density)
             val caretTop = (h - caretHeight) * 0.5f
             canvas.drawRect(caretX, caretTop, caretX + caretWidthPx, caretTop + caretHeight, caretPaint)
         }
