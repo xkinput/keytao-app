@@ -313,6 +313,46 @@ do {
     expect(base.requiresTouchReset(for: heightScaleChange), true, "keyboardHeightScale change clears active touches")
 }
 
+// Section G2: Four-way slot preview text applies only to real four-way flick keys.
+do {
+    let fourWay = KeyTaoKeySpec(
+        label: "あ",
+        value: "a",
+        slots: KeyTaoKeySlots(topCenter: "う", centerLeft: "い", centerRight: "え", bottomCenter: "お"),
+        swipeUp: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "c", fallbackValue: nil),
+        swipeDown: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "e", fallbackValue: nil),
+        swipeLeft: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "b", fallbackValue: nil),
+        swipeRight: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "d", fallbackValue: nil)
+    )
+    expect(fourWay.fourWaySlotPreviewText(for: .left, english: false), "い", "4-way key previews left slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .up, english: false), "う", "4-way key previews up slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .right, english: false), "え", "4-way key previews right slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .down, english: false), "お", "4-way key previews down slot")
+    expect(fourWay.fourWaySlotPreviewText(for: .up, english: true), nil, "4-way slot preview disabled in English mode")
+
+    let verticalOnlyWithSlot = KeyTaoKeySpec(
+        label: "q",
+        value: "q",
+        slots: KeyTaoKeySlots(topCenter: "注", bottomCenter: "底"),
+        swipeUp: .input("1"),
+        swipeDown: .input("!")
+    )
+    expect(verticalOnlyWithSlot.fourWaySlotPreviewText(for: .up, english: false), nil,
+           "non-4-way key must not leak static topCenter slot into swipeUp preview")
+    expect(verticalOnlyWithSlot.fourWaySlotPreviewText(for: .down, english: false), nil,
+           "non-4-way key must not leak static bottomCenter slot into swipeDown preview")
+
+    let horizontalWithoutSideSlots = KeyTaoKeySpec(
+        label: "a",
+        value: "a",
+        slots: KeyTaoKeySlots(topCenter: "注"),
+        swipeUp: .input("1"),
+        swipeLeft: .input("2")
+    )
+    expect(horizontalWithoutSideSlots.fourWaySlotPreviewText(for: .up, english: false), nil,
+           "key without side slots must not use topCenter slot for swipeUp preview")
+}
+
 // Section H: Guard against SF Symbols (`systemName:`) and system-font icon characters across iOS IME sources.
 do {
     let sourcesDir = URL(fileURLWithPath: #filePath)

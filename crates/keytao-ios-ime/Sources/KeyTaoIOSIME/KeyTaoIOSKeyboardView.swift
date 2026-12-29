@@ -8412,19 +8412,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func slotPreviewText(for direction: KeyTaoSwipeDirection, key: KeyTaoKeySpec) -> String? {
-        guard !isEnglishMode, !state.asciiMode, let slots = key.slots else { return nil }
-        switch direction {
-        case .left where key.swipeLeft != nil:
-            return slots.centerLeft?.isEmpty == false ? slots.centerLeft : nil
-        case .up where key.swipeUp != nil:
-            return slots.topCenter?.isEmpty == false ? slots.topCenter : nil
-        case .right where key.swipeRight != nil:
-            return slots.centerRight?.isEmpty == false ? slots.centerRight : nil
-        case .down where key.swipeDown != nil:
-            return slots.bottomCenter?.isEmpty == false ? slots.bottomCenter : nil
-        default:
-            return nil
-        }
+        guard horizontalSwipeEnabled(key) else { return nil }
+        return key.fourWaySlotPreviewText(for: direction, english: isEnglishMode || state.asciiMode)
     }
 
     private func previewText(for touch: ActiveTouch) -> String? {

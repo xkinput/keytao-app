@@ -243,11 +243,14 @@ struct KeyTaoKeyboardOption: Equatable {
     var current: Bool
     var recommended: Bool
     var variants: [KeyTaoKeyboardVariantOption] = []
+    var lastVariantId: String? = nil
 
     /// Target id when tapping this keyboard tile in the options panel:
     /// - If already current, preserve its active variant.
-    /// - If switching to another keyboard and a strict subset of its variants matches
-    ///   the current schema, apply the first matching variant (`#` form).
+    /// - If switching to another keyboard and some variants match the current schema:
+    ///   - When the last used variant fits the active schema (or every variant fits),
+    ///     return the plain keyboard id so the store restores the last used variant.
+    ///   - Otherwise return the first matching variant (`#` form).
     /// - Otherwise apply the plain keyboard id so the store restores the last used variant.
     var selectionTargetID: String {
         if current {
@@ -255,8 +258,14 @@ struct KeyTaoKeyboardOption: Equatable {
         }
         if !variants.isEmpty {
             let matching = variants.filter(\.recommended)
-            if !matching.isEmpty, matching.count < variants.count {
-                return matching[0].id
+            if !matching.isEmpty {
+                if let lastVariantId,
+                   matching.contains(where: { $0.id == "\(id)#\(lastVariantId)" }) {
+                    return id
+                }
+                if matching.count < variants.count {
+                    return matching[0].id
+                }
             }
         }
         return id
@@ -865,12 +874,24 @@ final class KeyTaoIOSEngine {
             }
             let schemas = entry["recommendedSchemas"] as? [String] ?? []
             let recommended = matches(schemas) || variants.contains(where: \.recommended)
+            let lastVariantId: String? = {
+                guard let raw = entry["previewLayoutJson"] as? String,
+                      !raw.isEmpty,
+                      let previewData = raw.data(using: .utf8),
+                      let previewObj = try? JSONSerialization.jsonObject(with: previewData) as? [String: Any],
+                      let vid = previewObj["variantId"] as? String,
+                      !vid.isEmpty else {
+                    return nil
+                }
+                return vid
+            }()
             return KeyTaoKeyboardOption(
                 id: id,
                 name: name,
                 current: entry["current"] as? Bool ?? false,
                 recommended: recommended,
-                variants: variants
+                variants: variants,
+                lastVariantId: lastVariantId
             )
         }
     }

@@ -2334,6 +2334,32 @@ do {
     expect(ktForKeytao.selectionTargetID == "keytao.keytao26",
            "when all variants of 键道6 match keytao, tapping 键道6 uses plain id to preserve last used variant")
 
+    // Theoretical note 3: 3-variant keyboard where 2 variants fit active schema restores last-used matching variant.
+    let threeVariantJson = #"""
+    [
+      {"id":"custom.tri","name":"三变体","current":false,"recommendedSchemas":["s1","s2"],
+       "previewLayoutJson":"{\"id\":\"custom.tri\",\"variantId\":\"v2\"}",
+       "variants":[
+        {"id":"custom.tri#main","name":"主","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri#v2","name":"二","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri#v3","name":"三","current":false,"recommendedSchemas":["s2"]}
+      ]},
+      {"id":"custom.tri_other","name":"三变体他","current":false,"recommendedSchemas":["s1","s2"],
+       "previewLayoutJson":"{\"id\":\"custom.tri_other\",\"variantId\":\"v3\"}",
+       "variants":[
+        {"id":"custom.tri_other#main","name":"主","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri_other#v2","name":"二","current":false,"recommendedSchemas":["s1"]},
+        {"id":"custom.tri_other#v3","name":"三","current":false,"recommendedSchemas":["s2"]}
+      ]}
+    ]
+    """#
+    let triParsed = KeyTaoIOSEngine.parseKeyboardOptions(json: threeVariantJson, recommendedFor: "s1")
+    expect(triParsed[0].lastVariantId == "v2", "parses lastVariantId from previewLayoutJson")
+    expect(triParsed[0].selectionTargetID == "custom.tri",
+           "when last used variant (v2) fits active schema s1, tile uses plain id to restore v2, got \(triParsed[0].selectionTargetID)")
+    expect(triParsed[1].selectionTargetID == "custom.tri_other#main",
+           "when last used variant (v3) does not fit active schema s1, tile selects first matching variant #main, got \(triParsed[1].selectionTargetID)")
+
     // 1c. Real KeyTaoIOSKeyboardView panel: <name> 变体 directly below active keyboard's row (right col & left col).
     func openOptionsPanel(keyboards: [KeyTaoKeyboardOption]) -> (KeyTaoIOSKeyboardView, SpyDelegate, [UIAccessibilityElement]) {
         let spy = SpyDelegate()
@@ -3168,6 +3194,33 @@ do {
             vCustom.layoutSubviews()
             expect(vCustom.resolvedKeyBackgroundForTesting(label: "ˇ") == customToneBg,
                    "group: tone honors keyboard-defined keyGroups.tone colors")
+        }
+
+        // Theoretical note 2: non-4-way key with static topCenter slot does not use it for swipeUp preview.
+        do {
+            var customSlotCfg = config
+            customSlotCfg.rows = [[
+                KeyTaoKeySpec(
+                    label: "q",
+                    value: "q",
+                    slots: KeyTaoKeySlots(topCenter: "注"),
+                    action: .input("q"),
+                    swipeUp: .input("1")
+                ),
+            ]]
+            let vSlot = KeyTaoIOSKeyboardView(engine: engine, config: customSlotCfg, theme: theme, state: .empty)
+            vSlot.frame = CGRect(x: 0, y: 0, width: 390, height: customSlotCfg.keyboardHeightDp + customSlotCfg.candidateBarHeightDp)
+            vSlot.layoutSubviews()
+            let qRect = (vSlot.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "q" }!
+                .accessibilityFrameInContainerSpace
+            let tok = NSObject(); let id = ObjectIdentifier(tok)
+            vSlot.touchDownForTesting(id: id, at: CGPoint(x: qRect.midX, y: qRect.midY), timestamp: 1.0)
+            vSlot.touchMoveForTesting(id: id, at: CGPoint(x: qRect.midX, y: qRect.midY - 48))
+            expect(vSlot.previewTextForTesting(id: id) == "1",
+                   "non-4-way swipeUp previews command value '1', not static topCenter slot '注' (got \(String(describing: vSlot.previewTextForTesting(id: id))))")
+            vSlot.touchCancelForTesting(id: id)
         }
     }
 }
