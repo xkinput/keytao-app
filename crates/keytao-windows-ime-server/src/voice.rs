@@ -24,6 +24,7 @@ pub(crate) const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 const WATCHDOG_MAX_SLEEP: Duration = Duration::from_millis(500);
 const MAX_PENDING_FINISHED: usize = 8;
 
+#[cfg(test)]
 type ModelResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 type SelectedModelResolver =
     Arc<dyn Fn() -> (Option<VoiceEngine>, Option<PathBuf>) + Send + Sync>;
@@ -242,24 +243,20 @@ impl VoiceManager {
                         None,
                     );
                 };
-                let engine = read_voice_engine_for_platform(
-                    &control_root,
-                    AiShortcutPlatform::Windows,
-                );
-                let model = keytao_core::speech_models::default_models_dir()
-                    .and_then(|models_root| {
-                        keytao_core::speech_models::read_selected(
-                            &models_root,
-                            &control_root,
-                            AiShortcutPlatform::Windows,
-                        )
-                    })
-                    .map(|model| model.model_path);
+                let Some(models_root) = keytao_core::speech_models::default_models_dir() else {
+                    let engine = read_voice_engine_for_platform(
+                        &control_root,
+                        AiShortcutPlatform::Windows,
+                    );
+                    return (Some(engine), None);
+                };
+                let (engine, model) = resolve_selected_model_in(&models_root, &control_root);
                 (Some(engine), model)
             }),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_config(
         helper_spec: Option<HelperSpec>,
         silent_timeout: Duration,
