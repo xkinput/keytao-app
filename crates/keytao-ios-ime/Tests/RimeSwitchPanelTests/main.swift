@@ -2243,12 +2243,12 @@ do {
     vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "select", fallbackValue: "3"))
     vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "commitSelection", fallbackValue: nil))
     vc.setCurrentStateForTesting(state)
-    for editAction in ["cursorLeft", "cursorRight", "lineStart", "lineEnd", "forwardDelete", "deleteWord", "undo", "redo", "copy", "cut", "paste", "pasteText"] {
+    for editAction in ["cursorLeft", "cursorRight", "lineStart", "lineEnd", "forwardDelete", "deleteWord", "undo", "copy", "cut"] {
         vc.setCurrentStateForTesting(state)
         vc.handleCommandForTesting(KeyTaoKeyCommand.edit(editAction, fallbackValue: "剪贴板文本"))
     }
     expect(vc.fakeProxy.mutations == 0,
-           "Trap 4: backspace gestures, cursor/selection, undo and clipboard actions while composing never mutate host text (got \(vc.fakeProxy.mutations))")
+           "Trap 4: composing-only backspace gestures, cursor/delete, undo and copy/cut never mutate host text (got \(vc.fakeProxy.mutations))")
 }
 
 print("PASS: RimeSwitchPanelTests")

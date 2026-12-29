@@ -3694,15 +3694,21 @@ final class KeyTaoIOSKeyboardView: UIView {
                 selectedUnits: finishedTouch.backspaceGestureUnits
             ) {
                 delegate?.keyboardView(self, didTrigger: backspaceGestureCommand(command.action, count: command.count))
+            } else if isBackspaceKey(finishedTouch.key.spec) {
+                delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
             }
             settleBackspaceDeletionPreview()
             setNeedsDisplay()
             return
         }
         if handleBackspaceRelease(for: finishedTouch, at: point) {
+            delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
             settleBackspaceDeletionPreview()
             setNeedsDisplay()
             return
+        }
+        if isBackspaceKey(finishedTouch.key.spec), !usesSelectionBackspaceGesture() {
+            delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
         }
         guard !finishedTouch.longPressConsumed else {
             return
@@ -4027,8 +4033,12 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func cancelActiveTouch(_ identifier: ObjectIdentifier) {
         stopLongPressAndRepeat(for: identifier)
         guard let touch = activeTouches.cancel(identifier) else { return }
-        if touch.backspaceGestureConsumed, usesSelectionBackspaceGesture() {
-            delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("cancelSelection"))
+        if isBackspaceKey(touch.key.spec) {
+            if touch.backspaceGestureConsumed, usesSelectionBackspaceGesture() {
+                delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("cancelSelection"))
+            } else if !usesSelectionBackspaceGesture() {
+                delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
+            }
         }
         if !activeTouches.values.contains(where: { $0.keyIndex == touch.keyIndex }) {
             animateKeyPress(keyIndex: touch.keyIndex, pressed: false)
@@ -4055,6 +4065,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         if hasPressFx { pressFxGlyphTouches.removeAll(keepingCapacity: true) }
         if usesSelectionBackspaceGesture(), removedTouches.contains(where: { $0.backspaceGestureConsumed }) {
             delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("cancelSelection"))
+        } else if !usesSelectionBackspaceGesture(), removedTouches.contains(where: { isBackspaceKey($0.key.spec) }) {
+            delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
         }
         for touch in removedTouches {
             touch.longPressWorkItem?.cancel()

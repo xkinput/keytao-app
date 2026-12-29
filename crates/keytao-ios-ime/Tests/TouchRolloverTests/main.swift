@@ -188,9 +188,10 @@ struct HarnessTheme {
 enum TouchNavigationDestination { case reset(String?) }
 final class TouchDelegate {
     var events: [KeyTaoChordKeyEvent] = []
+    var commands: [KeyTaoKeyCommand] = []
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { true }
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) { events.append(event) }
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, didTrigger command: KeyTaoKeyCommand) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didTrigger command: KeyTaoKeyCommand) { commands.append(command) }
 }
 final class KeyTaoIOSKeyboardView: NSObject {
     var state = KeyTaoImeState.empty
@@ -265,7 +266,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     func resolveCommand(_ key: TouchKeySpec, deltaX: CGFloat = 0, deltaY: CGFloat, rect: CGRect? = nil, releaseY: CGFloat? = nil) -> KeyTaoKeyCommand? { applyShift(key.command) }
     func horizontalSwipeEnabled(_ key: TouchKeySpec) -> Bool { false }
     func actionForMode(_ key: TouchKeySpec) -> KeyTaoKeyCommand { key.command }
-    func isBackspaceKey(_ key: TouchKeySpec) -> Bool { false }
+    func isBackspaceKey(_ key: TouchKeySpec) -> Bool { key.command.type == KeyTaoCommandType.backspace }
     func isSpaceKey(_ key: TouchKeySpec) -> Bool { false }
     func usesSelectionBackspaceGesture() -> Bool { false }
     func stackIndex(in rect: CGRect, count: Int, y: CGFloat) -> Int { 0 }
@@ -302,7 +303,10 @@ struct ContextEngine {
     var nativeReady = true
     func reset() -> KeyTaoImeState { .empty }
 }
-struct ContextResetTracker { mutating func reset() {} }
+struct ContextResetTracker {
+    var resetCount = 0
+    mutating func reset() { resetCount += 1 }
+}
 struct KeyTaoHostTraits {
     var forcedLayer: String? = nil
     init(proxy: Int) {}
@@ -313,7 +317,6 @@ final class ContextResetHarness {
     var inputContextGeneration: UInt64 = 0
     var inputDocumentIdentifier: UUID?
     var queuedCommands: [Int] = []
-    var hostMutationTracker = KeyTaoHostMutationTracker()
     var backspaceGestureComposing = false
     var backspaceRestoreStack: [Int] = []
     var editUndoStack: [Int] = []
@@ -324,12 +327,14 @@ final class ContextResetHarness {
     var textDocumentProxy = 0
     var engine = ContextEngine()
     var currentState = KeyTaoImeState.empty
+    var cancelBackspaceSelectionCount = 0
+    var invalidateCloudCount = 0
     func releaseMemoryIfNeeded() {}
     func currentDocumentIdentifier() -> UUID? { nil }
-    func cancelBackspaceSelection() {}
+    func cancelBackspaceSelection() { cancelBackspaceSelectionCount += 1 }
     func resetClipboardState() {}
     func clearHostMarkedText() {}
-    func invalidateCloudPredictionContext() {}
+    func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
     func updateKeyboardState() { keyboardView?.update(state: currentState) }
 }
 
@@ -360,6 +365,52 @@ resetChordView.beginKeyTouch(identifier: firstIdentifier, key: KeyRect(spec: Tou
 resetChord.resetInputContextCaches(resetNavigation: true)
 expect(resetChordView.delegate?.events == [chordEvent(100), chordEvent(100, released: true)], "context reset must still release every held chord key")
 expect(resetChordView.lift(firstIdentifier) == nil, "context reset must not emit a cancelled chord as a tap")
+
+// Same-field host callback while a code is open preserves held chords, queued keys,
+// open code and candidates, while clearing caret-bound caches.
+do {
+    let view = KeyTaoIOSKeyboardView()
+    let reset = ContextResetHarness()
+    reset.keyboardView = view
+    view.state.chordComposer = true
+    var composing = KeyTaoImeState.empty
+    composing.preedit = "w"
+    composing.candidates = [KeyTaoCandidate(text: "我", comment: nil)]
+    reset.currentState = composing
+    reset.queuedCommands = [1, 2]
+    reset.editUndoStack = [10]
+    reset.editRedoStack = [20]
+    reset.backspaceRestoreStack = [30]
+    reset.lastCommittedText = "你好"
+    view.beginKeyTouch(identifier: firstIdentifier, key: KeyRect(spec: TouchKeySpec(command: .input("d"))), keyIndex: 0, point: .zero)
+    reset.resetInputContextCaches(resetNavigation: false, preserveComposition: true)
+    expect(reset.currentState.preedit == "w", "same-field callback keeps open code")
+    expect(reset.currentState.candidates.map(\.text) == ["我"], "same-field callback keeps candidates")
+    expect(reset.queuedCommands == [1, 2], "same-field callback keeps queued key presses")
+    expect(view.delegate?.events == [chordEvent(100)], "same-field callback keeps held chord keys pressed")
+    expect(reset.editUndoStack.isEmpty && reset.editRedoStack.isEmpty, "same-field callback clears undo and redo stacks")
+    expect(reset.backspaceRestoreStack.isEmpty, "same-field callback clears backspace restore stack")
+    expect(reset.lastCommittedText == nil, "same-field callback clears last committed text")
+    expect(reset.doubleSpacePeriodTracker.resetCount == 1, "same-field callback resets double-space tracker")
+    expect(reset.invalidateCloudCount == 1, "same-field callback clears cloud prediction context")
+    expect(reset.cancelBackspaceSelectionCount == 1, "same-field callback cancels open backspace selection")
+    expect(view.lift(firstIdentifier) == nil, "held chord still finishes as a chord release on lift")
+    expect(view.delegate?.events == [chordEvent(100), chordEvent(100, released: true)], "held chord releases normally after same-field callback")
+}
+
+// Immediate-mode Backspace touch sends "end" on release and on cancel so backspaceGestureComposing never sticks.
+do {
+    let view = KeyTaoIOSKeyboardView()
+    let bsKey = KeyRect(spec: TouchKeySpec(command: KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil)))
+    view.beginKeyTouch(identifier: firstIdentifier, key: bsKey, keyIndex: 0, point: .zero)
+    view.finishKeyTouch(identifier: firstIdentifier, point: .zero)
+    expect(view.delegate?.commands.last?.value == "end", "immediate-mode Backspace release must end the backspace gesture")
+
+    view.delegate?.commands.removeAll()
+    view.beginKeyTouch(identifier: secondIdentifier, key: bsKey, keyIndex: 0, point: .zero)
+    view.cancelActiveTouch(secondIdentifier)
+    expect(view.delegate?.commands.last?.value == "end", "immediate-mode Backspace cancel must end the backspace gesture")
+}
 
 for type in [KeyTaoCommandType.input, KeyTaoCommandType.rimeInput] {
     for shift in [KeyTaoShiftState.once, .locked] {
