@@ -2139,6 +2139,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     // keys through virtual nodes; they are backed by the very rectangles
     // onTouchEvent hit-tests, and activating one runs the same command path.
 
+    private data class AccessibilityCustomAction(
+        val id: Int,
+        val label: String,
+        val perform: () -> Unit,
+    )
+
     private data class AccessibilityTarget(
         val id: Int,
         val label: String,
@@ -2148,6 +2154,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val hint: String? = null,
         val className: String = Button::class.java.name,
         val scroll: ((Boolean) -> Boolean)? = null,
+        val customActions: List<AccessibilityCustomAction> = emptyList(),
         val activate: () -> Unit,
     )
 
@@ -2170,6 +2177,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun refreshAccessibilityNodes() {
         if (accessibilityManager?.isEnabled != true) return
         val signature = buildString {
+            append(config.keyboardId).append('|')
+            append(config.keyboardVariant).append('|')
             append(keyboardLayer).append('|')
             append(shiftState).append('|')
             append(isTemporaryEnglishActive()).append('|')
@@ -2413,6 +2422,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             } else {
                 null
             }
+            val flickActions = if (key.role == KeyVisualRole.KEY && hasHorizontalSwipe(key.spec)) {
+                flickAccessibilityActions(key)
+            } else {
+                emptyList()
+            }
             targets.add(
                 AccessibilityTarget(
                     accessibilityKeyNodeBase + index,
@@ -2421,10 +2435,34 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     selected = keySelected,
                     checked = if (command.type == KeyCommandTypes.SHIFT) shiftState == KeyboardShiftState.LOCKED else null,
                     hint = keyHint,
+                    customActions = flickActions,
                 ) { activateKey(key) }
             )
         }
         return targets
+    }
+
+    private fun flickAccessibilityActions(key: KeyRect): List<AccessibilityCustomAction> {
+        val directions = listOf(
+            Triple(R.id.keytao_accessibility_action_flick_left, SwipeDirection.LEFT, key.spec.swipeLeft),
+            Triple(R.id.keytao_accessibility_action_flick_up, SwipeDirection.UP, key.spec.swipeUp),
+            Triple(R.id.keytao_accessibility_action_flick_right, SwipeDirection.RIGHT, key.spec.swipeRight),
+            Triple(R.id.keytao_accessibility_action_flick_down, SwipeDirection.DOWN, key.spec.swipeDown),
+        )
+        return directions.mapNotNull { (actionId, direction, declared) ->
+            if (declared == null) return@mapNotNull null
+            val command = resolveCommandForDirection(key.spec, direction) ?: return@mapNotNull null
+            val label = previewLabelForDirection(
+                key = key.spec,
+                direction = direction,
+                command = command,
+                displayLabel = displayLabel(key.spec),
+                english = isEnglishMode,
+            ).takeIf(String::isNotBlank) ?: return@mapNotNull null
+            AccessibilityCustomAction(actionId, label) {
+                activateKeyForDirection(key, direction)
+            }
+        }
     }
 
     private inner class KeyboardAccessibilityHelper : ExploreByTouchHelper(this@KeytaoKeyboardView) {
@@ -2498,6 +2536,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
             }
+            for (customAction in target.customActions) {
+                node.addAction(
+                    AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                        customAction.id,
+                        customAction.label,
+                    ),
+                )
+            }
             node.setBoundsInParent(
                 Rect(
                     target.rect.left.roundToInt(),
@@ -2517,12 +2563,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             when (action) {
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD -> return target.scroll?.invoke(true) ?: false
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD -> return target.scroll?.invoke(false) ?: false
-                AccessibilityNodeInfoCompat.ACTION_CLICK -> Unit
-                else -> return false
+                AccessibilityNodeInfoCompat.ACTION_CLICK -> {
+                    listener?.onUserInteraction()
+                    target.activate()
+                    return true
+                }
+                else -> {
+                    val customAction = target.customActions.firstOrNull { it.id == action } ?: return false
+                    listener?.onUserInteraction()
+                    customAction.perform()
+                    return true
+                }
             }
-            listener?.onUserInteraction()
-            target.activate()
-            return true
         }
     }
 
@@ -7574,9 +7626,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     // Null only for the unset side of a key with one of swipeLeft/swipeRight: nothing is sent.
     private fun resolveCommand(key: KeySpec, deltaX: Float, deltaY: Float): KeyCommand? {
         val direction = swipeDirection(deltaX, deltaY, dp(config.swipeThresholdDp), hasHorizontalSwipe(key))
-        return resolveKeyCommand(key, direction, isEnglishMode, config.flickKeysEnabled, actionForMode(key))
-            ?.let(::applyShift)
+        return resolveCommandForDirection(key, direction)
     }
+
+    private fun resolveCommandForDirection(key: KeySpec, direction: SwipeDirection): KeyCommand? =
+        resolveKeyCommand(key, direction, isEnglishMode, config.flickKeysEnabled, actionForMode(key))
+            ?.let(::applyShift)
 
     // Space and backspace keep their built-in horizontal drags, so their swipeLeft/Right never fire.
     private fun hasHorizontalSwipe(key: KeySpec): Boolean =
@@ -10281,6 +10336,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         touch: KeyTouch? = null,
     ) {
         val command = resolveCommand(key.spec, deltaX, deltaY) ?: return
+        activateResolvedKeyCommand(command, feedbackAlreadyDelivered, touch)
+    }
+
+    private fun activateKeyForDirection(key: KeyRect, direction: SwipeDirection) {
+        val command = resolveCommandForDirection(key.spec, direction) ?: return
+        activateResolvedKeyCommand(command, feedbackAlreadyDelivered = false, touch = null)
+    }
+
+    private fun activateResolvedKeyCommand(
+        command: KeyCommand,
+        feedbackAlreadyDelivered: Boolean,
+        touch: KeyTouch?,
+    ) {
         if (!feedbackAlreadyDelivered) {
             performConfiguredHaptic(soundEffect = keySoundEffect(command))
         } else if (isConfirmationCommand(command)) {
