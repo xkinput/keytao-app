@@ -74,11 +74,20 @@ class _CandidatePanelPreviewCache {
 }
 
 extension CandidatePanelPreviewCache on AppController {
-  bool get previewSpaceVoiceAvailable =>
-      info.platform == BridgePlatform.android &&
-      voiceInput?['enabled'] == true &&
-      voiceInput?['recognitionAvailable'] == true &&
-      voiceInput?['permissionPermanentlyDenied'] != true;
+  bool get previewSpaceVoiceAvailable {
+    if (isAndroid) {
+      return voiceInput?['enabled'] == true &&
+          voiceInput?['recognitionAvailable'] == true &&
+          voiceInput?['permissionPermanentlyDenied'] != true;
+    }
+    if (isIos) {
+      return voiceInput?['enabled'] == true &&
+          isSpeechModelInstalled &&
+          iosKeyboardFullAccess == true &&
+          voiceInput?['permission'] != 'denied';
+    }
+    return false;
+  }
 
   Map<String, dynamic> cachedCandidatePanelPreview({
     required UiColorSchemeDto colorScheme,

@@ -824,9 +824,15 @@ List<SearchEntry> buildSearchIndex(
         ('提示超时', AppIcons.clipboard, '剪贴板'),
         (AppStrings.clipboardReturnAfterPaste, AppIcons.clipboard, '剪贴板'),
         (AppStrings.clipboardHideSensitive, AppIcons.clipboard, '密码 隐私'),
-        if (c.isAndroid) ...[
-          (AppStrings.voiceInputEnabled, AppIcons.microphone, '语音'),
-          (AppStrings.voiceEngine, AppIcons.microphone, '语音 识别'),
+        if (c.isMobile) ...[
+          (
+            AppStrings.voiceInputEnabled,
+            AppIcons.microphone,
+            '语音 识别 SenseVoice 离线模型',
+          ),
+          if (c.isAndroid)
+            (AppStrings.voiceEngine, AppIcons.microphone, '语音 识别'),
+          (AppStrings.voicePermission, AppIcons.microphone, '语音 麦克风'),
         ],
       ];
       for (final (label, icon, extra) in toolItems) {

@@ -526,16 +526,29 @@ void _voiceCases() {
   );
 
   testWidgets(
-    'ios shows voice input guidance without android permission controls',
+    'ios shows shared voice controls without engine picker',
     (tester) async {
-      await _pump(tester, ViewController(BridgePlatform.ios));
+      final c = ViewController(BridgePlatform.ios)
+        ..iosKeyboardEnabled = true
+        ..iosKeyboardFullAccess = true
+        ..voiceInput = const {
+          'enabled': true,
+          'permission': 'granted',
+          'warmUntil': null,
+          'recording': false,
+        };
+      await _pump(tester, c);
       await _open(tester, page);
 
       expect(find.text(AppStrings.voiceInput), findsOneWidget);
-      expect(find.text('请点击系统键盘底部的听写按钮使用语音输入'), findsOneWidget);
-      expect(find.text('iOS 第三方输入法暂不支持直接调用系统听写'), findsOneWidget);
-      expect(find.text(AppStrings.voicePermission), findsNothing);
-      expect(find.text(AppStrings.voiceRequestPermission), findsNothing);
+      expect(find.text('请点击系统键盘底部的听写按钮使用语音输入'), findsNothing);
+      expect(find.text('iOS 第三方输入法暂不支持直接调用系统听写'), findsNothing);
+      expect(find.text(AppStrings.voiceInputEnabled), findsOneWidget);
+      expect(find.text(AppStrings.voiceEngine), findsNothing);
+      expect(find.text(AppStrings.voicePermission), findsOneWidget);
+      expect(find.text(AppStrings.voicePermissionGranted), findsOneWidget);
+      expect(find.text('离线模型'), findsOneWidget);
+      expect(find.text('SenseVoice 离线模型尚未下载。'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),

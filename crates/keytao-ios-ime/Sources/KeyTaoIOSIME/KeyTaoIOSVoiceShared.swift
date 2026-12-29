@@ -1,0 +1,306 @@
+import Foundation
+import Darwin
+
+// Voice input between the keyboard and the App, compiled into both targets.
+// The keyboard sends commands, the App records, recognizes and publishes one state.
+
+enum KeyTaoVoiceConstants {
+    static let folderName = "voice"
+    static let stateFileName = "state.json"
+    static let commandFileName = "command.json"
+    static let claimsFileName = "claims.json"
+    static let claimsLockFileName = "claims.lock"
+
+    /// `UserDefaults` of the App Group. A missing value means on.
+    static let enabledKey = "voiceInputEnabled"
+    /// Host and path of `keytao://ime/dictate?id=<dictationId>`.
+    static let dictatePath = "/dictate"
+
+    static let heartbeatFreshnessSeconds: TimeInterval = 2.0
+    static let heartbeatIntervalSeconds: TimeInterval = 0.8
+    static let warmSessionSeconds: TimeInterval = 300
+    static let recognizerIdleSeconds: TimeInterval = 60
+    static let pauseAfterSpeechMs: UInt32 = 2000
+    static let noSpeechSeconds: TimeInterval = 6
+    static let maxDictationSeconds: TimeInterval = 300
+    static let maxUnclaimedFinishAgeSeconds: TimeInterval = 120
+
+    static func stateNotification(group: String) -> String { group + ".voice.state" }
+    static func commandNotification(group: String) -> String { group + ".voice.command" }
+}
+
+enum KeyTaoVoicePhase: String, Codable, Equatable {
+    case idle
+    case listening
+    case finished
+    case cancelled
+    case interrupted
+    case needsApp
+}
+
+struct KeyTaoVoiceState: Codable, Equatable {
+    var seq: UInt64
+    var dictationId: String
+    var phase: KeyTaoVoicePhase
+    var fixed: String
+    var open: String
+    var level: Float
+    var heard: Bool
+    var silenceMs: UInt32
+    var sessionAlive: Bool
+    var heartbeat: Double
+    var updatedAt: Double
+    var warmExpiresAt: Double?
+    var reason: String?
+
+    init(
+        seq: UInt64,
+        dictationId: String,
+        phase: KeyTaoVoicePhase,
+        fixed: String = "",
+        open: String = "",
+        level: Float = 0,
+        heard: Bool = false,
+        silenceMs: UInt32 = 0,
+        sessionAlive: Bool = false,
+        heartbeat: Double = 0,
+        updatedAt: Double = Date().timeIntervalSince1970,
+        warmExpiresAt: Double? = nil,
+        reason: String? = nil
+    ) {
+        self.seq = seq
+        self.dictationId = dictationId
+        self.phase = phase
+        self.fixed = fixed
+        self.open = open
+        self.level = level
+        self.heard = heard
+        self.silenceMs = silenceMs
+        self.sessionAlive = sessionAlive
+        self.heartbeat = heartbeat
+        self.updatedAt = updatedAt
+        self.warmExpiresAt = warmExpiresAt
+        self.reason = reason
+    }
+
+    var combinedText: String {
+        fixed + open
+    }
+
+    func isSessionFresh(now: Double) -> Bool {
+        guard sessionAlive, heartbeat > 0 else { return false }
+        let age = now - heartbeat
+        return age >= -2.0 && age < KeyTaoVoiceConstants.heartbeatFreshnessSeconds
+    }
+}
+
+enum KeyTaoVoiceCommandKind: String, Codable, Equatable {
+    case start
+    case finish
+    case cancel
+}
+
+struct KeyTaoVoiceCommand: Codable, Equatable {
+    var seq: UInt64
+    var kind: KeyTaoVoiceCommandKind
+    var dictationId: String
+    var requestedAt: Double
+    var keyboardInstanceId: String
+    var noJump: Bool
+    /// Only with `start`: the installed model, read by the keyboard through core.
+    var modelPath: String?
+    var modelVersion: String?
+
+    init(
+        seq: UInt64,
+        kind: KeyTaoVoiceCommandKind,
+        dictationId: String,
+        requestedAt: Double,
+        keyboardInstanceId: String,
+        noJump: Bool,
+        modelPath: String? = nil,
+        modelVersion: String? = nil
+    ) {
+        self.seq = seq
+        self.kind = kind
+        self.dictationId = dictationId
+        self.requestedAt = requestedAt
+        self.keyboardInstanceId = keyboardInstanceId
+        self.noJump = noJump
+        self.modelPath = modelPath
+        self.modelVersion = modelVersion
+    }
+}
+
+final class KeyTaoVoiceStore {
+    let baseURL: URL
+    private let inProcessLock = NSLock()
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    init(baseURL: URL) {
+        self.baseURL = baseURL
+        try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    }
+
+    var stateURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.stateFileName) }
+    var commandURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.commandFileName) }
+    var claimsURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.claimsFileName) }
+    var claimsLockURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.claimsLockFileName) }
+
+    func readState() -> KeyTaoVoiceState? {
+        guard let data = try? Data(contentsOf: stateURL) else { return nil }
+        return try? decoder.decode(KeyTaoVoiceState.self, from: data)
+    }
+
+    func writeState(_ state: KeyTaoVoiceState) throws {
+        let data = try encoder.encode(state)
+        try writeAtomically(data, to: stateURL)
+    }
+
+    func readCommand() -> KeyTaoVoiceCommand? {
+        guard let data = try? Data(contentsOf: commandURL) else { return nil }
+        return try? decoder.decode(KeyTaoVoiceCommand.self, from: data)
+    }
+
+    func writeCommand(_ command: KeyTaoVoiceCommand) throws {
+        let data = try encoder.encode(command)
+        try writeAtomically(data, to: commandURL)
+    }
+
+    func nextSeededSeq() -> UInt64 {
+        (readState()?.seq ?? 0) + 1
+    }
+
+    func nextSeededCommandSeq() -> UInt64 {
+        (readCommand()?.seq ?? 0) + 1
+    }
+
+    /// Atomically claims commit ownership for `dictationId` across threads and processes.
+    /// Returns `true` strictly for the first caller; all subsequent callers receive `false`.
+    func claimCommit(dictationId: String, now: Double) -> Bool {
+        guard !dictationId.isEmpty else { return false }
+        return withFileLock(at: claimsLockURL) {
+            var ledger = readClaimsUnlocked()
+            if ledger[dictationId] != nil {
+                return false
+            }
+            ledger[dictationId] = now
+            // Keep recent history bounded while retaining 24 hours of ids.
+            let cutoff = now - 86_400
+            ledger = ledger.filter { $0.value >= cutoff }
+            if ledger.count > 128 {
+                let sorted = ledger.sorted { $0.value > $1.value }.prefix(128)
+                ledger = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
+            }
+            if let data = try? encoder.encode(ledger) {
+                try? writeAtomically(data, to: claimsURL)
+            }
+            return true
+        }
+    }
+
+    func isCommitted(dictationId: String) -> Bool {
+        guard !dictationId.isEmpty else { return false }
+        return withFileLock(at: claimsLockURL) {
+            let ledger = readClaimsUnlocked()
+            return ledger[dictationId] != nil
+        }
+    }
+
+    private func readClaimsUnlocked() -> [String: Double] {
+        guard let data = try? Data(contentsOf: claimsURL),
+              let dict = try? decoder.decode([String: Double].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    private func writeAtomically(_ data: Data, to destination: URL) throws {
+        try data.write(to: destination, options: [.atomic])
+    }
+
+    private func withFileLock<T>(at lockURL: URL, body: () -> T) -> T {
+        inProcessLock.lock()
+        defer { inProcessLock.unlock() }
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else {
+            return body()
+        }
+        defer {
+            flock(fd, LOCK_UN)
+            close(fd)
+        }
+        flock(fd, LOCK_EX)
+        return body()
+    }
+}
+
+final class KeyTaoVoiceObserver {
+    private let name: String
+    private var boxPointer: UnsafeMutableRawPointer?
+
+    fileprivate init(name: String, boxPointer: UnsafeMutableRawPointer) {
+        self.name = name
+        self.boxPointer = boxPointer
+    }
+
+    func cancel() {
+        guard let ptr = boxPointer else { return }
+        boxPointer = nil
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterRemoveObserver(center, ptr, CFNotificationName(name as CFString), nil)
+        Unmanaged<KeyTaoVoiceObserverBox>.fromOpaque(ptr).release()
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
+private final class KeyTaoVoiceObserverBox {
+    let handler: () -> Void
+    init(handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+}
+
+private func keyTaoVoiceNotificationCallback(
+    center: CFNotificationCenter?,
+    observer: UnsafeMutableRawPointer?,
+    name: CFNotificationName?,
+    object: UnsafeRawPointer?,
+    userInfo: CFDictionary?
+) {
+    guard let observer else { return }
+    let box = Unmanaged<KeyTaoVoiceObserverBox>.fromOpaque(observer).takeUnretainedValue()
+    box.handler()
+}
+
+enum KeyTaoVoiceNotifier {
+    static func post(name: String) {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterPostNotification(
+            center,
+            CFNotificationName(name as CFString),
+            nil,
+            nil,
+            true
+        )
+    }
+
+    static func observe(name: String, handler: @escaping () -> Void) -> KeyTaoVoiceObserver {
+        let box = KeyTaoVoiceObserverBox(handler: handler)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterAddObserver(
+            center,
+            ptr,
+            keyTaoVoiceNotificationCallback,
+            name as CFString,
+            nil,
+            .deliverImmediately
+        )
+        return KeyTaoVoiceObserver(name: name, boxPointer: ptr)
+    }
+}

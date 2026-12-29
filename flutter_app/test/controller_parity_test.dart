@@ -1099,8 +1099,16 @@ void main() {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(IosHost.channel, (call) async {
-      expect(call.method, 'keyboardStatus');
-      return {'enabled': true, 'fullAccess': true};
+      return switch (call.method) {
+        'keyboardStatus' => {'enabled': true, 'fullAccess': true},
+        'voiceStatus' => {
+          'enabled': true,
+          'permission': 'granted',
+          'warmUntil': null,
+          'recording': false,
+        },
+        _ => throw StateError('Unexpected iOS method: ${call.method}'),
+      };
     });
     addTearDown(
       () => messenger.setMockMethodCallHandler(IosHost.channel, null),
