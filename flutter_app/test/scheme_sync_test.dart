@@ -86,6 +86,10 @@ class SyncCore implements RustLibApi {
   bool failNextUpload = false;
   bool clearSessionOnNextUploadFailure = false;
   bool failNextApply = false;
+  bool clearSessionOnNextApplyFailure = false;
+  String? nextApplyError;
+  void Function()? onGetSyncState;
+  void Function(Map<String, dynamic> raw)? onBeforeApplyProfile;
   bool failNextUploadCloudPackage = false;
   bool clearSessionOnNextUploadCloudPackageFailure = false;
   bool exportFromSavedSettings = false;
@@ -301,6 +305,7 @@ class SyncCore implements RustLibApi {
       return Future<void>.value();
     }
     if (method.contains('GetSchemeSyncState')) {
+      onGetSyncState?.call();
       final snapshot = jsonEncode(sync.syncStateJson());
       if (getSyncStateRelease != null) {
         final started = getSyncStateStarted;
@@ -398,11 +403,19 @@ class SyncCore implements RustLibApi {
     if (method.contains('ApplySchemeProfile')) {
       final raw = jsonDecode(invocation.namedArguments[#profileJson] as String)
           as Map<String, dynamic>;
+      onBeforeApplyProfile?.call(raw);
       final shouldFail = failNextApply;
+      final clearSession = clearSessionOnNextApplyFailure;
+      final errorMessage = nextApplyError ?? '请先登录 KeyTao 账号';
       if (shouldFail) failNextApply = false;
+      if (clearSession) clearSessionOnNextApplyFailure = false;
+      nextApplyError = null;
       final begun = shouldFail ? null : sync.beginApply(raw);
       Future<String> finish() async {
-        if (shouldFail) throw StateError('请先登录 KeyTao 账号');
+        if (shouldFail) {
+          if (clearSession) sync.switchAccount(null);
+          throw StateError(errorMessage);
+        }
         return jsonEncode(
           sync.finishApply(
             expectedRevision: begun!.expectedRevision,
@@ -2034,66 +2047,6 @@ void main() {
   );
 
   testWidgets(
-    'P1A: setThemeAdjustment started before applyCloudProfile is persisted and uploaded once',
-    (tester) async {
-      final cloud = AccountCloud();
-      api
-        ..enabled = true
-        ..exportFromSavedSettings = true
-        ..cloudsByAccount[1] = cloud
-        ..knownThemes = {'keytao.blank', 'keytao.macos'};
-      api.sync.accountId = 1;
-      // 3.0.4 cloud profile (no theme_adjustments, changes color_scheme).
-      cloud.put({
-        'version': 1,
-        'active_scheme': 'keytao',
-        'packages': <dynamic>[],
-        'settings': {
-          'selected_scheme': 'keytao',
-          'ime_ui': {
-            'theme_id': 'keytao.macos',
-            'color_scheme': 'dark',
-          },
-        },
-      });
-      final uploadsBefore = cloud.uploads;
-
-      await controller.readStateForTest();
-      await controller.loadSchemeSyncState();
-      await controller.reloadAccountSession();
-      expect(controller.pendingCloudProfile, isNotNull);
-
-      final adjStarted = Completer<void>();
-      final adjRelease = Completer<void>();
-      api
-        ..setThemeAdjustmentStarted = adjStarted
-        ..setThemeAdjustmentRelease = adjRelease;
-
-      final adjFuture = controller.setThemeAdjustment('accentColor', '#123456');
-      await adjStarted.future;
-
-      final applyFuture = controller.applyCloudProfile();
-      await tester.pump();
-
-      adjRelease.complete();
-      expect(await adjFuture, isTrue);
-      expect(await applyFuture, isTrue);
-
-      await tester.pump(const Duration(seconds: 1));
-      await tester.pump();
-
-      expect(controller.themeAdjustments.accentColor, '#123456');
-      expect(
-        ((api.sync.settings['ime_ui'] as Map?)?['theme_adjustments']
-            as Map?)?['accentColor'],
-        '#123456',
-      );
-      expect(cloud.uploads, uploadsBefore + 1);
-      expect(api.sync.profileDirty, isFalse);
-    },
-  );
-
-  testWidgets(
     'P1B: applyCloudProfile is refused while saveMobileKeySounds is in flight',
     (tester) async {
       controller.dispose();
@@ -2305,11 +2258,12 @@ void main() {
       await controller.readStateForTest();
       await listStarted.future;
 
-      expect(await controller.setFollowAccountSync(true), isTrue);
+      final enableFuture = controller.setFollowAccountSync(true);
+      await tester.pump();
       expect(controller.followAccountSync, isTrue);
 
       listRelease.complete();
-      await tester.pump();
+      expect(await enableFuture, isTrue);
       await tester.pump();
 
       expect(
@@ -2498,7 +2452,7 @@ void main() {
   );
 
   testWidgets(
-    'applyCloudProfile failing halfway still pays owed write without false upload',
+    'pre-apply setThemeAdjustment stays on disk when applyCloudProfile fails, with 0 uploads',
     (tester) async {
       final cloud = AccountCloud();
       api
@@ -2556,7 +2510,7 @@ void main() {
   );
 
   testWidgets(
-    'account switch during applyCloudProfile drops owed write for new account',
+    'account switch during applyCloudProfile never dirties or uploads to new account',
     (tester) async {
       final cloudA = AccountCloud();
       final cloudB = AccountCloud();
@@ -2677,22 +2631,20 @@ void main() {
   );
 
   testWidgets(
-    'matrix: operation finishing during _applyCloudSettings / core.applySchemeProfile / last refresh preserves screen=state.json, uploads, and clean flag',
+    'other-code writes during applyCloudProfile wait for apply to end and build from post-apply fields',
     (tester) async {
       const phases = ['applyCloudSettings', 'applySchemeProfile', 'lastRefresh'];
-      const ops = ['themeSetting', 'keySound', 'packageMark', 'libraryFilters'];
+      const ops = ['packageMark', 'libraryFilters'];
 
       for (final op in ops) {
         for (final phase in phases) {
           final row = '$op x $phase';
-          final isKeySound = op == 'keySound';
           final cloud = AccountCloud();
           final rowApi = SyncCore()
             ..enabled = true
             ..exportFromSavedSettings = true
             ..cloudsByAccount[1] = cloud
-            ..knownThemes = {'keytao.blank', 'keytao.peach', 'keytao.macos'}
-            ..androidInput = isKeySound ? SyncCore.defaultAndroidInput : null;
+            ..knownThemes = {'keytao.blank', 'keytao.peach'};
           rowApi.sync.accountId = 1;
           rowApi.sync.settings = {
             'scheme_library': {
@@ -2706,22 +2658,11 @@ void main() {
             'packages': <dynamic>[],
             'settings': {
               'selected_scheme': 'keytao',
-              if (isKeySound)
-                'android': {
-                  'haptics_enabled': false,
-                  'key_sound_enabled': true,
-                  'key_sound_volume': 70,
-                },
-              'ime_ui': op == 'themeSetting'
-                  ? {
-                      'theme_id': 'keytao.macos',
-                      'color_scheme': 'dark',
-                    }
-                  : {
-                      'theme_id': 'keytao.peach',
-                      'color_scheme': 'dark',
-                      'theme_adjustments': <String, dynamic>{},
-                    },
+              'ime_ui': {
+                'theme_id': 'keytao.peach',
+                'color_scheme': 'dark',
+                'theme_adjustments': <String, dynamic>{},
+              },
             },
           });
           final uploadsBefore = cloud.uploads;
@@ -2729,12 +2670,11 @@ void main() {
           RustLib.initMock(api: rowApi);
 
           final c = AppController(
-            info: BridgeInfo(
-              platform: isKeySound ? BridgePlatform.android : BridgePlatform.macOs,
+            info: const BridgeInfo(
+              platform: BridgePlatform.macOs,
               appVersion: 'test',
               userRoot: '/local/rime',
             ),
-            android: isKeySound ? SyncAndroidHost() : const AndroidHost(),
           );
           try {
             await c.readStateForTest();
@@ -2772,102 +2712,50 @@ void main() {
             }
             await phaseStarted.future;
 
-            // Operation completes during the target phase of applyCloudProfile.
-            if (op == 'themeSetting') {
-              c.themeAdjustments = const ThemeAdjustmentsDto(
-                accentColor: '#123456',
-              );
-              expect(
-                await c.persistSchemeSettingsForTest(markDirty: true),
-                isTrue,
-                reason: row,
-              );
-            } else if (op == 'keySound') {
-              c.mobileKeySounds = const MobileKeySoundSettingsDto(
-                enabled: true,
-                volume: 80,
-                profile: 'mechanical_blue',
-                library_: [],
-                soundsDir: '',
-                message: '',
-              );
-              expect(
-                await c.persistSchemeSettingsForTest(),
-                isTrue,
-                reason: row,
-              );
-            } else if (op == 'packageMark') {
+            Future<void>? pendingWrite;
+            var completedEarly = false;
+            if (op == 'packageMark') {
               c.scheduleSchemeProfileSync();
-            } else if (op == 'libraryFilters') {
+            } else {
               c.schemeLibraryTags
                 ..clear()
                 ..add(SchemeLibraryTag.mine);
-              await c.saveSchemeLibraryPreferences();
+              pendingWrite = c.saveSchemeLibraryPreferences().then((_) {
+                completedEarly = true;
+              });
             }
             await tester.pump();
+            expect(completedEarly, isFalse, reason: row);
 
             phaseRelease.complete();
             expect(await applying, isTrue, reason: row);
+            if (pendingWrite != null) await pendingWrite;
 
             await tester.pump(const Duration(seconds: 2));
             await tester.pump();
 
-            // Check 1: screen == state.json
-            if (op == 'themeSetting') {
-              expect(c.themeAdjustments.accentColor, '#123456', reason: row);
-              expect(
-                ((rowApi.sync.settings['ime_ui'] as Map?)?['theme_adjustments']
-                    as Map?)?['accentColor'],
-                '#123456',
-                reason: row,
-              );
-              expect(
-                (rowApi.sync.settings['ime_ui'] as Map?)?['color_scheme'],
-                'dark',
-                reason: row,
-              );
-            } else if (op == 'keySound') {
-              expect(
-                c.mobileKeySounds?.profile,
-                'mechanical_blue',
-                reason: row,
-              );
-              expect(
-                (rowApi.sync.settings['android'] as Map?)?['key_sound_profile'],
-                'mechanical_blue',
-                reason: row,
-              );
-            } else if (op == 'packageMark') {
-              expect(c.activeThemeId, 'keytao.peach', reason: row);
-              expect(
-                (rowApi.sync.settings['ime_ui'] as Map?)?['theme_id'],
-                'keytao.peach',
-                reason: row,
-              );
-            } else if (op == 'libraryFilters') {
-              expect(
-                c.schemeLibraryTags,
-                {SchemeLibraryTag.mine},
-                reason: row,
-              );
+            expect(c.activeThemeId, 'keytao.peach', reason: row);
+            expect(
+              (rowApi.sync.settings['ime_ui'] as Map?)?['theme_id'],
+              'keytao.peach',
+              reason: row,
+            );
+            expect(
+              (rowApi.sync.settings['ime_ui'] as Map?)?['color_scheme'],
+              'dark',
+              reason: row,
+            );
+            if (op == 'libraryFilters') {
+              expect(c.schemeLibraryTags, {SchemeLibraryTag.mine}, reason: row);
               expect(
                 (rowApi.sync.settings['scheme_library'] as Map?)?['tags'],
                 ['mine'],
                 reason: row,
               );
-              expect(
-                (rowApi.sync.settings['ime_ui'] as Map?)?['theme_id'],
-                'keytao.peach',
-                reason: row,
-              );
             }
-
-            // Check 2: uploads == 1 (local-only library: 0)
             final expectedUploads =
                 op == 'libraryFilters' ? uploadsBefore : uploadsBefore + 1;
             expect(cloud.uploads, expectedUploads, reason: row);
-
-            // Check 3: flag false at the end
             expect(rowApi.sync.profileDirty, isFalse, reason: row);
           } finally {
             c.dispose();
@@ -2911,6 +2799,309 @@ void main() {
       await tester.pump();
 
       expect(cloud.uploads, 1);
+      expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'R3-1: setSchemeHidden queued before applyCloudProfile (loaded & unloaded) lands on disk before base revision is read',
+    (tester) async {
+      for (final preloaded in [true, false]) {
+        final cloud = AccountCloud();
+        final c = AppController(
+          info: const BridgeInfo(
+            platform: BridgePlatform.macOs,
+            appVersion: 'test',
+            userRoot: '/local/rime',
+          ),
+        );
+        try {
+          final caseApi = SyncCore()
+            ..enabled = true
+            ..exportFromSavedSettings = true
+            ..cloudsByAccount[1] = cloud
+            ..knownThemes = {'keytao.blank', 'keytao.peach'};
+          caseApi.sync.accountId = 1;
+          cloud.put({
+            'version': 1,
+            'active_scheme': 'keytao',
+            'packages': <dynamic>[],
+            'settings': {
+              'selected_scheme': 'keytao',
+              'ime_ui': {
+                'theme_id': 'keytao.peach',
+                'color_scheme': 'dark',
+                'theme_adjustments': <String, dynamic>{},
+              },
+            },
+          });
+          RustLib.dispose();
+          RustLib.initMock(api: caseApi);
+
+          await c.readStateForTest();
+          if (preloaded) {
+            await c.loadSchemeSyncState();
+            await c.reloadAccountSession();
+          } else {
+            await c.reloadAccountSession(checkSchemeProfile: false);
+            await c.fetchCloudProfile();
+          }
+          expect(c.pendingCloudProfile, isNotNull, reason: 'preloaded=$preloaded');
+
+          final blockStarted = Completer<void>();
+          final blockRelease = Completer<void>();
+          Future<void>? blockingOp;
+          if (preloaded) {
+            caseApi
+              ..setPreferencesStarted = blockStarted
+              ..setPreferencesRelease = blockRelease;
+            blockingOp = c.saveSchemeLibraryPreferences();
+            await blockStarted.future;
+          } else {
+            caseApi
+              ..getSyncStateStarted = blockStarted
+              ..getSyncStateRelease = blockRelease;
+          }
+
+          final hideFuture = c.setSchemeHidden('xmjd', true);
+          if (!preloaded) {
+            await blockStarted.future;
+          } else {
+            await tester.pump();
+          }
+
+          List<dynamic>? hiddenAtBaseRead;
+          bool? dirtyAtBaseRead;
+          caseApi.onGetSyncState = () {
+            // Capture disk state when applyCloudProfile reads baseRevision.
+            hiddenAtBaseRead =
+                (caseApi.sync.settings['hidden_schemes'] as List?)?.toList();
+            dirtyAtBaseRead = caseApi.sync.profileDirty;
+          };
+          caseApi.failNextApply = true;
+          caseApi.nextApplyError = 'network failed';
+
+          final applying = c.applyCloudProfile();
+          await tester.pump();
+          blockRelease.complete();
+          if (blockingOp != null) await blockingOp;
+          await hideFuture;
+          expect(await applying, isFalse, reason: 'preloaded=$preloaded');
+
+          expect(hiddenAtBaseRead, ['xmjd'], reason: 'preloaded=$preloaded');
+          expect(dirtyAtBaseRead, isTrue, reason: 'preloaded=$preloaded');
+          expect(
+            caseApi.sync.settings['hidden_schemes'],
+            ['xmjd'],
+            reason: 'preloaded=$preloaded',
+          );
+          expect(c.isSchemeHidden('xmjd'), isTrue, reason: 'preloaded=$preloaded');
+        } finally {
+          c.dispose();
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'R3-2: setThemeAdjustment started before applyCloudProfile lands on disk before base revision is read',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.macos'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.macos',
+            'color_scheme': 'dark',
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      final adjStarted = Completer<void>();
+      final adjRelease = Completer<void>();
+      api
+        ..setThemeAdjustmentStarted = adjStarted
+        ..setThemeAdjustmentRelease = adjRelease;
+
+      final adjFuture = controller.setThemeAdjustment('accentColor', '#112233');
+      await adjStarted.future;
+
+      String? accentAtBaseRead;
+      bool? dirtyAtBaseRead;
+      api.onGetSyncState = () {
+        accentAtBaseRead =
+            ((api.sync.settings['ime_ui'] as Map?)?['theme_adjustments']
+                as Map?)?['accentColor'] as String?;
+        dirtyAtBaseRead = api.sync.profileDirty;
+      };
+      api.failNextApply = true;
+      api.nextApplyError = 'network failed';
+
+      final applying = controller.applyCloudProfile();
+      await tester.pump();
+      adjRelease.complete();
+
+      expect(await adjFuture, isTrue);
+      expect(await applying, isFalse);
+
+      expect(accentAtBaseRead, '#112233');
+      expect(dirtyAtBaseRead, isTrue);
+      expect(
+        ((api.sync.settings['ime_ui'] as Map?)?['theme_adjustments']
+            as Map?)?['accentColor'],
+        '#112233',
+      );
+      expect(api.sync.profileDirty, isTrue);
+      expect(cloud.uploads, uploadsBefore);
+    },
+  );
+
+  testWidgets(
+    'R3-3: setFollowAccountSync(true) during startup listCloudPackages waits for rerun and does not overwrite 3.0.4 cloud theme',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = false
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.macos'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'desktop_english_switch_key': 'shift',
+          'desktop_switcher_hotkey': 'F4',
+          'ime_ui': {
+            'theme_id': 'keytao.macos',
+            'color_scheme': 'auto',
+            'embedded_composition': true,
+            'hide_candidate_panel': true,
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      await controller.reloadAccountSession(checkSchemeProfile: false);
+      final listStarted = Completer<void>();
+      final listRelease = Completer<void>();
+      api
+        ..listCloudPackagesStarted = listStarted
+        ..listCloudPackagesRelease = listRelease;
+
+      await controller.readStateForTest();
+      await listStarted.future;
+
+      var enableCompleted = false;
+      final enableFuture = controller.setFollowAccountSync(true).then((ok) {
+        enableCompleted = true;
+        return ok;
+      });
+      await tester.pump();
+      expect(controller.followAccountSync, isTrue);
+      expect(enableCompleted, isFalse);
+
+      listRelease.complete();
+      expect(await enableFuture, isTrue);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+
+      expect(
+        api.calls.where((m) => m.contains('FetchSchemeProfile')),
+        hasLength(1),
+      );
+      expect(cloud.uploads, uploadsBefore);
+      expect(
+        (cloud.profile!['settings'] as Map)['ime_ui']['theme_id'],
+        'keytao.macos',
+      );
+      expect(controller.pendingCloudProfile, isNull);
+      expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'R3-4: programmatic saveSchemeLibraryPreferences during applyCloudProfile persists device-local filters even on 401 session expiry',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      api.sync.settings = {
+        'scheme_library': {
+          'tags': ['mine', 'jiandao', 'pinyin'],
+          'order': ['mine', 'jiandao', 'pinyin'],
+        },
+      };
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease
+        ..failNextApply = true
+        ..clearSessionOnNextApplyFailure = true;
+
+      final applying = controller.applyCloudProfile();
+      await applyStarted.future;
+
+      controller.schemeLibraryTags
+        ..clear()
+        ..add(SchemeLibraryTag.mine);
+      final saveLib = controller.saveSchemeLibraryPreferences();
+      await tester.pump();
+
+      applyRelease.complete();
+      expect(await applying, isFalse);
+      await saveLib;
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(controller.accountUser, isNull);
+      expect(controller.schemeLibraryTags, {SchemeLibraryTag.mine});
+      expect(
+        (api.sync.settings['scheme_library'] as Map?)?['tags'],
+        ['mine'],
+      );
+      expect(cloud.uploads, uploadsBefore);
       expect(api.sync.profileDirty, isFalse);
     },
   );
