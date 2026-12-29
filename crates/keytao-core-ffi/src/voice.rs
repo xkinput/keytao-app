@@ -188,7 +188,7 @@ pub extern "C" fn keytao_voice_free(handle: *mut c_void) {
 }
 
 /// Toggle dictation on `handle`: start, finish, or restart after an error.
-/// Resolves the selected offline model path in Rust before acquiring the dictation lock.
+/// Resolves the installed SenseVoice model path in Rust before acquiring the dictation lock.
 #[no_mangle]
 pub extern "C" fn keytao_voice_toggle(handle: *mut c_void) {
     guard("keytao_voice_toggle", (), || {
