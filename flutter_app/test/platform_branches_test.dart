@@ -201,6 +201,7 @@ void main() {
   final iosCalls = <String>[];
   final androidCalls = <String>[];
   late Map<String, dynamic> iosKeyboardStatus;
+  late Map<String, dynamic> iosVoiceStatus;
 
   AppController create(BridgePlatform platform) => controller = AppController(
     info: BridgeInfo(
@@ -218,6 +219,12 @@ void main() {
     iosCalls.clear();
     androidCalls.clear();
     iosKeyboardStatus = {'enabled': true, 'fullAccess': true};
+    iosVoiceStatus = {
+      'enabled': true,
+      'permission': 'granted',
+      'warmUntil': null,
+      'recording': false,
+    };
     messenger.setMockMethodCallHandler(IosHost.channel, (call) async {
       iosCalls.add(call.method);
       if (call.method == 'openUrl') {
@@ -231,6 +238,7 @@ void main() {
           'userRoot': '/ios/group/keytao',
         },
         'keyboardStatus' => iosKeyboardStatus,
+        'voiceStatus' => iosVoiceStatus,
         'openSettings' => null,
         _ => throw StateError('Unexpected iOS method: ${call.method}'),
       };
@@ -562,7 +570,7 @@ void main() {
     expect(core.mobileSettings.longPressDelayMs, 350);
     expect(await c.openInputMethodSettings(), isTrue);
     expect(await c.open('https://example.com/keytao'), isTrue);
-    expect(iosCalls, ['keyboardStatus', 'openSettings', 'openUrl']);
+    expect(iosCalls, ['keyboardStatus', 'voiceStatus', 'openSettings', 'openUrl']);
     c.latestRelease = const ReleaseInfoDto(
       version: '1',
       name: '',
@@ -687,7 +695,14 @@ void main() {
     expect(c.iosKeyboardFullAccess, isNull);
     expect(SetupStep.enable.isComplete(c), isFalse);
     expect(SetupStep.fullAccess.isComplete(c), isFalse);
-    expect(iosCalls, List.filled(5, 'keyboardStatus'));
+    expect(
+      iosCalls.where((call) => call == 'keyboardStatus'),
+      hasLength(5),
+    );
+    expect(
+      iosCalls.where((call) => call == 'voiceStatus'),
+      hasLength(5),
+    );
     expect(androidCalls, isEmpty);
     expect(c.error, isNull);
   });
