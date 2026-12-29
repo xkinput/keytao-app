@@ -701,6 +701,37 @@ internal fun keyHintInsetDp(cornerRadiusDp: Float, keyWidthDp: Float): KeyHintIn
     return KeyHintInset(x = 5f + extra * 0.45f, y = 3f + extra * 0.18f)
 }
 
+internal fun clampedCornerRadius(cornerRadiusPx: Float, widthPx: Float, heightPx: Float): Float {
+    val limit = minOf(widthPx, heightPx).coerceAtLeast(0f) / 2f
+    return cornerRadiusPx.coerceIn(0f, limit)
+}
+
+internal fun functionPanelHeaderBackground(
+    toolbarBackground: KeytaoRgba,
+    pageBackground: KeytaoRgba,
+): KeytaoRgba = if (toolbarBackground.alpha == 0) pageBackground else toolbarBackground
+
+internal fun liquidGlassHighlightColors(isDark: Boolean): IntArray = if (isDark) {
+    intArrayOf(0x18ffffff, 0x00ffffff)
+} else {
+    intArrayOf(0x38ffffff, 0x00ffffff)
+}
+
+internal fun fallbackBubbleFillColor(
+    pressedBackground: KeytaoRgba,
+    backdrop: KeytaoRgba,
+): KeytaoRgba = if (pressedBackground.alpha < 255) {
+    KeytaoColorMath.compositeOver(pressedBackground, backdrop)
+} else {
+    pressedBackground
+}
+
+internal fun shouldDrawCandidateSeparator(
+    nextLeft: Float,
+    viewportRight: Float,
+    minVisibleWidth: Float,
+): Boolean = nextLeft < viewportRight - minVisibleWidth
+
 internal fun darkenRgba(color: KeytaoRgba, factor: Float): KeytaoRgba {
     val scale = (1f - factor).coerceIn(0f, 1f)
     return KeytaoRgba(
