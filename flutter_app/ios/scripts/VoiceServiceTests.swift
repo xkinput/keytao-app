@@ -1608,6 +1608,51 @@ private func testTinyAsrPathValidationVersionReloadAndWarmLanguageChange() {
           "removing TinyASR completely ends warm session with model_removed")
 }
 
+func testLiveAudioLevelsFlowWhileDecodeBlocks() {
+    let h = TestHarness("live-level")
+    h.writeStartCommand(seq: 1, id: "d-live-level", noJump: false)
+    h.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-live-level")!)
+    h.drainQueue()
+    check(h.recognizer.startCalls == 1, "live-level dictation started recognizer")
+
+    // Feed 15 audio chunks (~30 ms apart) while recognizer emits ZERO updates (blocked decode).
+    var readLevels: [Float] = []
+    var lastTs: Double = -1
+    for i in 0..<15 {
+        let amp: Int16 = (i % 2 == 0) ? 12_000 : 1_500
+        h.audio.emit(Array(repeating: amp, count: 320))
+        h.clock.advance(0.03)
+        if let sample = h.store.readLiveLevel(dictationId: "d-live-level", now: h.clock.now),
+           sample.timestamp != lastTs {
+            lastTs = sample.timestamp
+            readLevels.append(sample.level)
+        }
+        Thread.sleep(forTimeInterval: 0.028)
+    }
+    check(readLevels.count >= 10,
+          "live audio levels flow directly to store while decode blocks (got \(readLevels.count))")
+    check(readLevels.contains(where: { $0 > 0.25 }) && readLevels.contains(where: { $0 < 0.08 }),
+          "live audio levels reflect actual recorded amplitude changes (\(readLevels))")
+
+    // Feed quiet audio (~0.03 RMS), then emit a recognizer update with bogus level 0.99 -> must NOT overwrite audio level!
+    Thread.sleep(forTimeInterval: 0.03)
+    h.audio.emit(Array(repeating: Int16(1_000), count: 320))
+    h.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "测试", open: "", level: 0.99, heard: true, silenceMs: 0))
+    h.drainQueue()
+    let publishedLevel = h.store.readState()?.level ?? 1.0
+    check(publishedLevel < 0.15,
+          "state.level uses recorded audio RMS instead of recognizer update.level (got \(publishedLevel))")
+
+    // After finish, live level is cleared.
+    try! h.store.writeCommand(KeyTaoVoiceCommand(
+        seq: 2, kind: .finish, dictationId: "d-live-level", requestedAt: h.clock.now, keyboardInstanceId: "kb-1", noJump: true
+    ))
+    h.core.handleCommandNotification()
+    h.drainQueue()
+    check(h.store.readLiveLevel(dictationId: "d-live-level", now: h.clock.now) == nil,
+          "live level is cleared when recording ends")
+}
+
 @main
 struct VoiceServiceTestRunner {
     static func main() {
@@ -1629,6 +1674,7 @@ struct VoiceServiceTestRunner {
         testHeartbeatContinuesWhileConverting()
         testDiagnosticsLogAndLevelStats()
         testTinyAsrPathValidationVersionReloadAndWarmLanguageChange()
+        testLiveAudioLevelsFlowWhileDecodeBlocks()
         testRealSenseVoiceWithZhWav()
 
         if failures == 0 {

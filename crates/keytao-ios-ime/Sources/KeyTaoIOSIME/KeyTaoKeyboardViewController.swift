@@ -4075,6 +4075,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             voiceManager = created
         }
 
+        keyboardView?.voiceLiveLevelProvider = { [weak self] in
+            self?.voiceManager?.readLiveLevelSample()
+        }
         keyboardView?.updateVoiceInput(
             featureAvailable: true,
             fieldAllowed: voiceFieldAllowed,

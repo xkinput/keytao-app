@@ -387,6 +387,7 @@ protocol KeyTaoVoiceAudioCapture: AnyObject {
 /// Tap thread never touches files, queues, or UI; while warm idle every buffer is dropped at once.
 final class KeyTaoVoiceAudioBridge {
     static let maxBufferedSamples = 30 * 16_000
+    static let levelMinIntervalNs: UInt64 = 25_000_000 // 25 ms (40 Hz)
 
     private enum Mode {
         case dropping
@@ -396,10 +397,30 @@ final class KeyTaoVoiceAudioBridge {
 
     private let lock = NSLock()
     private var mode: Mode = .dropping
+    private var lastLevelEmitNs: UInt64 = 0
+    private var onAudioLevelHandler: ((Float) -> Void)?
+
+    func setOnAudioLevel(_ handler: ((Float) -> Void)?) {
+        lock.lock()
+        onAudioLevelHandler = handler
+        lock.unlock()
+    }
+
+    static func computeRms(samples: UnsafePointer<Int16>, count: Int) -> Float {
+        guard count > 0 else { return 0 }
+        var sumSq: Double = 0
+        for i in 0..<count {
+            let v = Double(samples[i]) / 32768.0
+            sumSq += v * v
+        }
+        let rms = Float(sqrt(sumSq / Double(count)))
+        return rms.isFinite ? min(1, max(0, rms)) : 0
+    }
 
     func setDropping() {
         lock.lock()
         mode = .dropping
+        lastLevelEmitNs = 0
         lock.unlock()
     }
 
@@ -408,6 +429,7 @@ final class KeyTaoVoiceAudioBridge {
         var buffer: [Int16] = []
         buffer.reserveCapacity(16_000)
         mode = .buffering(buffer)
+        lastLevelEmitNs = 0
         lock.unlock()
     }
 
@@ -430,6 +452,7 @@ final class KeyTaoVoiceAudioBridge {
     func drainBufferAndDrop() -> [Int16] {
         lock.lock()
         defer { lock.unlock() }
+        lastLevelEmitNs = 0
         if case .buffering(let buffered) = mode {
             mode = .dropping
             return buffered
@@ -440,6 +463,10 @@ final class KeyTaoVoiceAudioBridge {
 
     func push(samples: UnsafePointer<Int16>, count: Int) {
         guard count > 0 else { return }
+        var levelCallback: ((Float) -> Void)?
+        var shouldComputeLevel = false
+        let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+
         lock.lock()
         switch mode {
         case .dropping:
@@ -453,10 +480,26 @@ final class KeyTaoVoiceAudioBridge {
                 buffer.append(contentsOf: UnsafeBufferPointer(start: samples, count: take))
             }
             mode = .buffering(buffer)
+            if let handler = onAudioLevelHandler,
+               lastLevelEmitNs == 0 || nowNs &- lastLevelEmitNs >= Self.levelMinIntervalNs {
+                lastLevelEmitNs = nowNs
+                levelCallback = handler
+                shouldComputeLevel = true
+            }
             lock.unlock()
         case .streaming(let recognizer):
+            if let handler = onAudioLevelHandler,
+               lastLevelEmitNs == 0 || nowNs &- lastLevelEmitNs >= Self.levelMinIntervalNs {
+                lastLevelEmitNs = nowNs
+                levelCallback = handler
+                shouldComputeLevel = true
+            }
             lock.unlock()
             recognizer.push(samples: samples, count: count)
+        }
+
+        if shouldComputeLevel, let cb = levelCallback {
+            cb(Self.computeRms(samples: samples, count: count))
         }
     }
 }
@@ -556,6 +599,10 @@ final class KeyTaoVoiceCore {
     private let snapshotLock = NSLock()
     private var cachedStatus: KeyTaoVoiceStatusSnapshot
     private var cachedOverlay: KeyTaoVoiceOverlayState = .hidden
+    private let audioLevelLock = NSLock()
+    private var activeAudioDictationId: String?
+    private var latestAudioLevel: Float = 0
+    private var hasLiveAudioLevel = false
     private let loadedModelLock = NSLock()
     private var loadedModelSpec: LoadedModelSpec?
 
@@ -635,6 +682,59 @@ final class KeyTaoVoiceCore {
             warmUntil: nil,
             recording: false
         )
+        self.audioBridge.setOnAudioLevel { [weak self] level in
+            self?.handleLiveAudioLevel(level)
+        }
+    }
+
+    private func setActiveAudioLevelDictation(_ dictationId: String?) {
+        audioLevelLock.lock()
+        activeAudioDictationId = dictationId
+        latestAudioLevel = 0
+        hasLiveAudioLevel = false
+        audioLevelLock.unlock()
+        if dictationId == nil {
+            store.clearLiveLevel()
+        }
+    }
+
+    private func currentAudioLevel(fallback: Float) -> Float {
+        audioLevelLock.lock()
+        let v = hasLiveAudioLevel ? latestAudioLevel : fallback
+        audioLevelLock.unlock()
+        return v
+    }
+
+    private func handleLiveAudioLevel(_ level: Float) {
+        let clamped = level.isFinite ? min(1, max(0, level)) : 0
+        audioLevelLock.lock()
+        let dictationId = activeAudioDictationId
+        if dictationId != nil {
+            latestAudioLevel = clamped
+            hasLiveAudioLevel = true
+        }
+        audioLevelLock.unlock()
+        guard let dictationId else { return }
+
+        store.writeLiveLevel(dictationId: dictationId, level: clamped, now: now())
+
+        // Update the foreground App overlay orb directly without blocking on the recognizer.
+        snapshotLock.lock()
+        let overlay = cachedOverlay
+        let shouldUpdateOverlay = (overlay.kind == .listening)
+        let nextOverlay = KeyTaoVoiceOverlayState(
+            kind: overlay.kind,
+            fixed: overlay.fixed,
+            open: overlay.open,
+            level: clamped
+        )
+        if shouldUpdateOverlay {
+            cachedOverlay = nextOverlay
+        }
+        snapshotLock.unlock()
+        if shouldUpdateOverlay {
+            onOverlayChange(nextOverlay)
+        }
     }
 
     func startup(expectingDictateURL: Bool = false) {
@@ -1266,12 +1366,14 @@ final class KeyTaoVoiceCore {
         audioRestartCount = 0
 
         // Start recording at once BEFORE loading the model; buffer up to 30s of sound.
+        setActiveAudioLevelDictation(command.dictationId)
         audioBridge.beginBuffering()
         do {
             try audio.ensureRunning { [weak self] samples, count in
                 self?.audioBridge.push(samples: samples, count: count)
             }
         } catch {
+            setActiveAudioLevelDictation(nil)
             audioBridge.setDropping()
             sessionAlive = false
             activeState = .idle
@@ -1390,6 +1492,7 @@ final class KeyTaoVoiceCore {
             where activeId == dictationId && activeGen == generation:
             if openError != nil {
                 emitDictationEndDiagnosticLocked(phase: .needsApp, reason: "model_open_failed")
+                setActiveAudioLevelDictation(nil)
                 audioBridge.setDropping()
                 activeState = .idle
                 audioRestartCount = 0
@@ -1504,6 +1607,7 @@ final class KeyTaoVoiceCore {
             audioBridge.activateStreamingAndFlush(recognizer: recognizer)
         } catch {
             emitDictationEndDiagnosticLocked(phase: .needsApp, reason: "session_start_failed")
+            setActiveAudioLevelDictation(nil)
             audioBridge.setDropping()
             activeState = .idle
             lastDictationEndedAt = now()
@@ -1537,7 +1641,15 @@ final class KeyTaoVoiceCore {
         }
 
         let heard = prevHeard || update.heard
-        recordSpeechTelemetryLocked(dictationId: activeId, update: update, heard: heard)
+        let audioLevel = currentAudioLevel(fallback: update.level)
+        let audioUpdate = KeyTaoVoiceSpeechUpdate(
+            fixed: update.fixed,
+            open: update.open,
+            level: audioLevel,
+            heard: update.heard,
+            silenceMs: update.silenceMs
+        )
+        recordSpeechTelemetryLocked(dictationId: activeId, update: audioUpdate, heard: heard)
         activeState = .listening(
             dictationId: activeId,
             generation: activeGen,
@@ -1547,7 +1659,7 @@ final class KeyTaoVoiceCore {
             heard: heard,
             fixed: update.fixed,
             open: update.open,
-            level: update.level,
+            level: audioLevel,
             silenceMs: update.silenceMs
         )
 
@@ -1556,7 +1668,7 @@ final class KeyTaoVoiceCore {
                 kind: .listening,
                 fixed: update.fixed,
                 open: update.open,
-                level: update.level
+                level: audioLevel
             ))
         }
 
@@ -1565,7 +1677,7 @@ final class KeyTaoVoiceCore {
             phase: .listening,
             fixed: update.fixed,
             open: update.open,
-            level: update.level,
+            level: audioLevel,
             heard: heard,
             silenceMs: update.silenceMs,
             reason: nil,
@@ -1586,6 +1698,7 @@ final class KeyTaoVoiceCore {
         switch activeState {
         case .listening(let id, let gen, _, _, _, _, let fixed, let open, _, _):
             snapshotRecordingEndLocked()
+            setActiveAudioLevelDictation(nil)
             audioBridge.setDropping()
             if !keepWarm {
                 teardownAudioLocked(resetEngine: false)
@@ -1657,6 +1770,7 @@ final class KeyTaoVoiceCore {
 
         case .loadingAndRecording(let id, let gen, _, _, _, _):
             snapshotRecordingEndLocked()
+            setActiveAudioLevelDictation(nil)
             let buffered = audioBridge.drainBufferAndDrop()
             if !keepWarm {
                 teardownAudioLocked(resetEngine: false)
@@ -1771,6 +1885,7 @@ final class KeyTaoVoiceCore {
         }
 
         snapshotRecordingEndLocked()
+        setActiveAudioLevelDictation(nil)
         audioBridge.setDropping()
         activeGeneration &+= 1
         recognizer.cancelSession()
@@ -1812,6 +1927,7 @@ final class KeyTaoVoiceCore {
 
     private func finishNoSpeechLocked(dictationId: String) {
         snapshotRecordingEndLocked()
+        setActiveAudioLevelDictation(nil)
         audioBridge.setDropping()
         activeGeneration &+= 1
         recognizer.cancelSession()
@@ -2007,6 +2123,7 @@ final class KeyTaoVoiceCore {
         if hadActiveDictation {
             snapshotRecordingEndLocked()
         }
+        setActiveAudioLevelDictation(nil)
         audioBridge.setDropping()
         activeGeneration &+= 1
         if hadActiveDictation {

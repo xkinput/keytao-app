@@ -865,6 +865,12 @@ private func renderPixels(_ view: KeyTaoIOSKeyboardView, scale: CGFloat = 1.0) -
     ctx.scaleBy(x: scale, y: -scale)
     UIGraphicsPushContext(ctx)
     view.draw(view.bounds)
+    if !view.voiceBarWaveView.isHidden {
+        ctx.saveGState()
+        ctx.translateBy(x: view.voiceBarWaveView.frame.origin.x, y: view.voiceBarWaveView.frame.origin.y)
+        view.voiceBarWaveView.draw(view.voiceBarWaveView.bounds)
+        ctx.restoreGState()
+    }
     UIGraphicsPopContext()
     return (width, height, bytes)
 }
@@ -1037,6 +1043,22 @@ private func testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: KeyTaoImeTheme, b
     view.layoutSubviews()
     let imgConv = renderPixels(view)
     expect(imgConv.bytes != imgWave.bytes && imgConv.bytes != imgQuiet.bytes, "converting spinner renders distinctly from waveform")
+
+    // Proof: level updates mark ONLY the isolated voice bar subview dirty, never KeyTaoIOSKeyboardView!
+    view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
+    view.layoutSubviews()
+    _ = renderPixels(view)
+    view.layer.displayIfNeeded()
+    view.voiceBarWaveView.layer.displayIfNeeded()
+    expect(!view.layer.needsDisplay(), "keyboard view clean before level updates")
+    for idx in 0..<20 {
+        view.pushVoiceLevel(idx % 2 == 0 ? 0.85 : 0.15)
+    }
+    expect(!view.layer.needsDisplay(), "level updates must NEVER mark KeyTaoIOSKeyboardView dirty")
+    expect(view.voiceBarWaveView.layer.needsDisplay(), "level updates mark only the isolated voiceBarWaveView dirty")
+    view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
+    expect(view.voiceBarWaveView.isHidden && !view.voiceBarWaveView.isAnimating,
+           "voice bar subview hides and stops animating when idle")
 
     // Verify floating, one-handed, landscape, and iPad widths keep bar height invariant and non-overlapping.
     for size in [CGSize(width: 310, height: 260), CGSize(width: 660, height: 220), CGSize(width: 820, height: 320)] {
