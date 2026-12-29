@@ -4402,6 +4402,18 @@ mod tests {
             fn publish_english_settings(&self, _: bool) -> Result<(), String> {
                 Ok(())
             }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
             #[cfg(target_os = "linux")]
             fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
                 unreachable!()
