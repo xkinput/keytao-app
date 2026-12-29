@@ -247,6 +247,9 @@ class KeytaoFloatingCodeTest {
             CloudBarBounds(180, 322, 960, 400),
             floatingCodeBounds(true, 180, 400, 960, null, 1200, 78),
         )
+        // Zero anchor leaves no room above the anchor, so no bounds are returned
+        assertNull(floatingCodeBounds(true, 0, 0, 1080, null, 120, 78))
+        assertNull(floatingCodeBounds(true, 0, 40, 1080, aiBarTop = 0, measuredWidth = 120, height = 78))
     }
 
     @Test

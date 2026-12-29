@@ -431,7 +431,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             aiPanel?.live == true && aiBounds != null -> aiBounds!!.top
             else -> null
         }
-        floatingCodeBounds(
+        val codeBounds = floatingCodeBounds(
             visible = floatingCodeView.visibility == VISIBLE,
             keyboardLeft = child.left,
             keyboardTop = child.top,
@@ -439,7 +439,12 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             aiBarTop = aiBarTop,
             measuredWidth = floatingCodeView.measuredWidth,
             height = floatingCodeHeight,
-        )?.let { floatingCodeView.layout(it.left, it.top, it.right, it.bottom) }
+        )
+        if (codeBounds != null) {
+            floatingCodeView.layout(codeBounds.left, codeBounds.top, codeBounds.right, codeBounds.bottom)
+        } else {
+            floatingCodeView.layout(0, 0, 0, 0)
+        }
         if (insetsAfterLayoutPending && width > 0 && height > 0 && child.width > 0 && child.height > 0) {
             insetsAfterLayoutPending = false
             // A single traversal after the first usable layout recomputes IME insets.

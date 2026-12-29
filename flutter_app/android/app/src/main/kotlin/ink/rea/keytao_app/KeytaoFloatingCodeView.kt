@@ -158,6 +158,7 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
         isClickable = false
         isFocusable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
     }
 
     fun updateTheme(value: KeytaoImeTheme) {
@@ -194,12 +195,12 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
         code = nextCode
         caretScalarOffset = nextCaretScalarOffset
         visibility = nextVisibility
-        contentDescription = nextCode.takeIf { visible }
         importantForAccessibility = if (visible) {
             IMPORTANT_FOR_ACCESSIBILITY_YES
         } else {
             IMPORTANT_FOR_ACCESSIBILITY_NO
         }
+        contentDescription = nextCode.takeIf { visible }
         requestLayout()
         invalidate()
     }

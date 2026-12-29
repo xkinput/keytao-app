@@ -182,20 +182,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
      * make ourselves.
      */
     private var composingRegionStart = -1
-    private var lastComposingUtf16Length = 0
     private var composing = false
         set(value) {
             field = value
             // The tracked region only describes a live composition; keeping it
             // past the end of one would aim setSelection at stale offsets.
-            if (!value) {
-                composingRegionStart = -1
-                lastComposingUtf16Length = 0
-            }
+            if (!value) composingRegionStart = -1
         }
     private var preeditPresentation = PreeditPresentation.FLOATING_LABEL
-    private var selectionExpectation = ExpectedSelectionState()
-    private var lastCommitUptimeMs = -1L
     private data class EditorIdentity(
         val packageName: String?,
         val fieldId: Int,
@@ -204,7 +198,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val hintText: String?,
     )
     private var lastEditorIdentity: EditorIdentity? = null
-    private var backspaceGestureOnComposition = false
+    private var keptFloatingRestart = false
     private var selectionModeLocked = false
     private var selectionModeActive = false
         set(value) {
@@ -534,68 +528,47 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         onEvaluateInputViewShown()
         pendingModifierTap = null
         if (restarting && configurationChanging) {
+            keptFloatingRestart = false
             applyEditorInfo(attribute, reloadIfNeeded = true)
             logStartInput("input", attribute, restarting, started)
             return
         }
-        val nextIdentity = EditorIdentity(
-            packageName = attribute?.packageName,
-            fieldId = attribute?.fieldId ?: 0,
-            inputType = attribute?.inputType ?: InputType.TYPE_NULL,
-            imeOptions = attribute?.imeOptions ?: EditorInfo.IME_ACTION_NONE,
-            hintText = attribute?.hintText?.toString(),
-        )
-        val initialSel = EditorSelection(
-            attribute?.initialSelStart ?: -1,
-            attribute?.initialSelEnd ?: -1,
-        )
+        val nextIdentity = editorIdentity(attribute)
+        val initialSelStart = attribute?.initialSelStart ?: -1
+        val initialSelEnd = attribute?.initialSelEnd ?: -1
         val hasFloatingPreedit = !composing &&
             preeditPresentation == PreeditPresentation.FLOATING_LABEL &&
+            !editorUpdatePending &&
+            inputAvailable &&
             currentState.hasComposition &&
             !currentState.isPackageSwitcher &&
             emojiSearchQuery == null &&
             quickAddPopup?.isShowing != true
-        val msSinceLastCommit = if (lastCommitUptimeMs >= 0L) {
-            (SystemClock.uptimeMillis() - lastCommitUptimeMs).coerceAtLeast(0L)
-        } else {
-            Long.MAX_VALUE
-        }
         if (KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
                 restarting = restarting,
                 hasFloatingPreedit = hasFloatingPreedit,
                 sameEditor = nextIdentity == lastEditorIdentity,
-                selectionState = selectionExpectation,
-                initialSel = initialSel,
-                msSinceLastCommit = msSinceLastCommit,
+                inputViewShown = inputViewShown,
             )
         ) {
-            if (initialSel.isKnown) {
+            keptFloatingRestart = true
+            if (initialSelStart >= 0 && initialSelEnd >= 0) {
                 hasKnownCursor = true
-                aiSelectionStart = initialSel.start
-                knownSelectionEnd = initialSel.end
-                selectionExpectation = KeytaoEditorPolicy.reconcileSelectionUpdate(
-                    state = selectionExpectation,
-                    oldSel = selectionExpectation.confirmed,
-                    newSel = initialSel,
-                ).nextState
+                aiSelectionStart = initialSelStart
+                knownSelectionEnd = initialSelEnd
             }
             syncFloatingCodeView()
             logStartInput("input", attribute, restarting, started)
             return
         }
+        keptFloatingRestart = false
         lastEditorIdentity = nextIdentity
         discardPendingHostBackspace(resetOutstanding = true)
-        backspaceGestureOnComposition = false
-        lastCommitUptimeMs = -1L
-        selectionExpectation = ExpectedSelectionState.initial(
-            attribute?.initialSelStart ?: -1,
-            attribute?.initialSelEnd ?: -1,
-        )
         preeditPresentation = defaultPreeditPresentation()
-        hasKnownCursor = initialSel.isKnown
+        hasKnownCursor = initialSelStart >= 0 && initialSelEnd >= 0
         closeAiPanel()
-        aiSelectionStart = attribute?.initialSelStart ?: -1
-        knownSelectionEnd = attribute?.initialSelEnd ?: -1
+        aiSelectionStart = initialSelStart
+        knownSelectionEnd = initialSelEnd
         onEmojiSearchRequested(false)
         backspaceSelectionSession = null
         // doStartInput() skips doFinishInput() when restarting, so a hardware
@@ -623,11 +596,20 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         doubleSpacePeriodTracker.reset()
         lastCommittedText = null
         keyboardView?.updateState(currentState)
+        syncFloatingCodeView()
         refreshVoiceInput()
         updateReloadStampObserver()
         scheduleAvailabilityRefresh()
         logStartInput("input", attribute, restarting, started)
     }
+
+    private fun editorIdentity(info: EditorInfo?) = EditorIdentity(
+        packageName = info?.packageName,
+        fieldId = info?.fieldId ?: 0,
+        inputType = info?.inputType ?: InputType.TYPE_NULL,
+        imeOptions = info?.imeOptions ?: EditorInfo.IME_ACTION_NONE,
+        hintText = info?.hintText?.toString(),
+    )
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
@@ -635,7 +617,20 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onStartInputView(info, restarting)
         applyFullHeightImeWindow()
         onEvaluateInputViewShown()
+        val keptRestart = keptFloatingRestart &&
+            restarting &&
+            inputViewShown &&
+            !configurationChanging &&
+            editorIdentity(info) == lastEditorIdentity
+        keptFloatingRestart = false
         inputViewShown = true
+        if (keptRestart) {
+            migrateOpenCompositionPresentation(defaultPreeditPresentation())
+            keyboardView?.updateState(currentState)
+            syncFloatingCodeView()
+            logStartInput("input_view", info, restarting, started)
+            return
+        }
         migrateOpenCompositionPresentation(defaultPreeditPresentation())
         windowHiddenDuringConfigChange = false
         readinessRetryCount = 0
@@ -685,7 +680,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.onKeyboardHidden()
         val started = System.nanoTime()
         discardPendingHostBackspace(resetOutstanding = true)
-        backspaceGestureOnComposition = false
+        keptFloatingRestart = false
         inputViewShown = false
         keyboardHost?.cloudBar?.updateState(KeytaoImeState.empty())
         keyboardHost?.floatingCodeView?.updateCode("", null)
@@ -1025,14 +1020,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             hasComposition = composing || currentState.hasComposition ||
                 candidatesStart >= 0 || candidatesEnd >= 0,
         )
-        val oldSel = EditorSelection(oldSelStart, oldSelEnd)
-        val newSel = EditorSelection(newSelStart, newSelEnd)
-        val selectionDecision = KeytaoEditorPolicy.reconcileSelectionUpdate(
-            state = selectionExpectation,
-            oldSel = oldSel,
-            newSel = newSel,
-        )
-        selectionExpectation = selectionDecision.nextState
         // A valid report makes buffer editing available for this input session.
         if (newSelStart >= 0 && newSelEnd >= 0) hasKnownCursor = true
         knownSelectionEnd = newSelEnd
@@ -1045,17 +1032,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         } else {
             -1
         }
-        if (!composing && (currentState.isPackageSwitcher || !currentState.hasComposition)) return
-        if (composing) {
-            val insideComposition = candidatesStart >= 0 &&
-                candidatesEnd >= candidatesStart &&
-                newSelStart >= candidatesStart &&
-                newSelEnd <= candidatesEnd
-            if (insideComposition || !selectionDecision.isForeignMove) return
-        } else if (!selectionDecision.isForeignMove) {
-            return
+        if (KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = composing,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+            )
+        ) {
+            abandonCompositionAfterExternalEdit()
         }
-        abandonCompositionAfterExternalEdit()
     }
 
     private fun abandonCompositionAfterExternalEdit() {
@@ -1063,7 +1049,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             hostInputGate.finishComposingText(currentInputConnection)
             composing = false
         }
-        backspaceGestureOnComposition = false
         backspaceRestoreStack.clear()
         editUndoStack.clear()
         editRedoStack.clear()
@@ -1136,14 +1121,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (!composing && currentState.preedit.isNotEmpty() && connection != null) {
                 connection.setComposingText(currentState.preedit, 1)
                 composing = true
-                lastComposingUtf16Length = currentState.preedit.length
-                selectionExpectation = selectionExpectation.recordCommit(currentState.preedit.length)
             }
         } else if (composing && connection != null) {
-            val previousLen = lastComposingUtf16Length
             connection.commitText("", 1)
             composing = false
-            selectionExpectation = selectionExpectation.recordDeleteBefore(previousLen)
         }
         syncFloatingCodeView()
     }
@@ -1439,10 +1420,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             currentInputConnection?.finishComposingText()
         }
         composing = false
-        backspaceGestureOnComposition = false
-        selectionExpectation = ExpectedSelectionState()
-        lastCommitUptimeMs = -1L
         lastEditorIdentity = null
+        keptFloatingRestart = false
         engine.runInBackground {
             if (engine.nativeReady) engine.clearComposition()
         }
@@ -1596,8 +1575,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         pendingKeystrokeStartNs = System.nanoTime()
         try {
-            val previousPresentation = preeditPresentation
-            preeditPresentation = PreeditPresentation.EDITOR_COMPOSING
             val result = if (key.keyCode == AndroidKeyMapper.XK_RETURN &&
                 key.modifiers and AndroidKeyMapper.RIME_MOD_LOCK.inv() == 0
             ) {
@@ -1615,6 +1592,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             inputCounts.record(if (result.accepted) "hw_accepted" else "hw_rejected")
             if (key.keyCode == AndroidKeyMapper.XK_CAPS_LOCK) {
                 // Android toggles the lock on release, so Rime receives the pre-toggle mask.
+                preeditPresentation = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+                    current = preeditPresentation,
+                    accepted = result.accepted,
+                    isModifierTap = true,
+                )
                 applyState(result)
                 return passKeyDownToHost(keyCode, event)
             }
@@ -1623,12 +1605,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 if (key.keyCode != AndroidKeyMapper.OPEN_PACKAGE_MENU) {
                     KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
                 }
-                if (currentState.hasComposition && !composing) {
-                    preeditPresentation = previousPresentation
-                }
                 pendingKeystrokeStartNs = 0L
                 return passKeyDownToHost(keyCode, event)
             }
+            preeditPresentation = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+                current = preeditPresentation,
+                accepted = true,
+            )
             val chordMetaStates = AndroidKeyMapper.consumedChordMetaStates(event.metaState)
             if (chordMetaStates != 0) {
                 // The editor never sees this chord and would latch Shift/Alt/Sym on release.
@@ -1656,8 +1639,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         hardwareChordKeys.release(keyCode)?.let { release ->
             if (!isKeyPressEnglish()) {
                 release.key?.let { key ->
-                    preeditPresentation = PreeditPresentation.EDITOR_COMPOSING
-                    applyState(engine.processKey(key.keyCode, key.modifiers))
+                    val result = engine.processKey(key.keyCode, key.modifiers)
+                    preeditPresentation = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+                        current = preeditPresentation,
+                        accepted = result.accepted,
+                    )
+                    applyState(result)
                 }
             }
             return consumedDown || !release.passToHost || if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
@@ -1684,10 +1671,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (bypassesComposition()) return super.onKeyUp(keyCode, event)
 
         val beforeAsciiMode = currentState.asciiMode
-        val previousPresentation = preeditPresentation
-        preeditPresentation = PreeditPresentation.EDITOR_COMPOSING
         val result = KeytaoRimeInput.processModifierTap(keysym, engine::processKey, ::applyState)
         if (result.accepted || result.asciiMode != beforeAsciiMode) {
+            preeditPresentation = KeytaoEditorPolicy.resolvePresentationAfterHardwareKey(
+                current = preeditPresentation,
+                accepted = result.accepted,
+                isModifierTap = true,
+            )
             applyState(result)
             val clearMetaStates = AndroidKeyMapper.modifierTapClearMetaStates(keyCode)
             if (clearMetaStates != 0) {
@@ -1698,9 +1688,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
         }
         KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
-        if (currentState.hasComposition && !composing) {
-            preeditPresentation = previousPresentation
-        }
         return if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
     }
 
@@ -1821,18 +1808,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                             discardPendingHostBackspace()
                             backspaceRestoreStack.clear()
                             rememberCommittedText(result)
-                            lastCommitUptimeMs = SystemClock.uptimeMillis()
-                            selectionExpectation = when {
-                                source.selected && !replace -> {
-                                    val end = maxOf(source.selectionStart, source.selectionEnd)
-                                    selectionExpectation.recordSetSelection(end, end).recordCommit(result.length)
-                                }
-                                !source.selected && replace -> selectionExpectation.recordCommit(
-                                    insertedUtf16Length = result.length,
-                                    deletedBeforeUtf16Length = source.text.length,
-                                )
-                                else -> selectionExpectation.recordCommit(result.length)
-                            }
                         }
                         committed
                     }
@@ -1868,9 +1843,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (deferDeploymentKey(markPressed = false) { onKeyCommand(command) }) return
         onUserInteraction()
         if (command.type != KeyCommandTypes.BACKSPACE) discardPendingHostBackspace()
-        if (command.type != KeyCommandTypes.BACKSPACE_GESTURE && command.type != KeyCommandTypes.BACKSPACE) {
-            backspaceGestureOnComposition = false
-        }
         val softTypingKey = when (command.type) {
             KeyCommandTypes.INPUT, KeyCommandTypes.RIME_INPUT,
             KeyCommandTypes.BACKSPACE, KeyCommandTypes.BACKSPACE_GESTURE,
@@ -2468,6 +2440,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private val rimeKeySink = object : KeytaoRimeKeySink {
         override val hostComposing: Boolean get() = composing
+        override val hasOpenComposition: Boolean get() = composing || currentState.hasComposition
 
         override fun canProcessText(text: String): Boolean = AndroidKeyMapper.fromText(text) != null
 
@@ -2651,6 +2624,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (result.accepted || result.hasComposition) {
                 applyState(result)
             } else if (preeditPresentation == PreeditPresentation.FLOATING_LABEL && !composing) {
+                KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
                 currentState = engine.clearComposition().withoutTransientCommit()
                 keyboardView?.updateState(currentState)
                 syncFloatingCodeView()
@@ -2691,22 +2665,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             ?.toIntOrNull()
             ?.coerceIn(1, maxBackspaceGestureBatchCount)
             ?: 1
-        if (action == "begin") {
-            backspaceGestureOnComposition = currentState.hasComposition || composing
-        }
-        if (backspaceGestureOnComposition || currentState.hasComposition || composing) {
+        if (currentState.hasComposition || composing) {
             when (action) {
+                "begin" -> backspaceGestureRestoreStart = backspaceRestoreStack.size
                 "delete" -> repeat(count) {
                     if (currentState.hasComposition || composing) handleBackspace()
                 }
-                "deleteSegment" -> if (currentState.hasComposition || composing) handleBackspace()
-                "deleteAll", "commitSelection" -> if (currentState.hasComposition || composing) {
-                    applyState(engine.clearComposition())
-                }
+                "deleteSegment" -> handleBackspace()
+                "deleteAll", "commitSelection" -> applyState(engine.clearComposition())
                 else -> Unit
-            }
-            if (action in setOf("deleteAll", "restoreAll", "restoreGesture", "commitSelection", "cancelSelection")) {
-                backspaceGestureOnComposition = false
             }
             return
         }
@@ -2774,9 +2741,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val selectionStart = session.anchor - selectedText.length
         session.selectionApplied = selectedText.isNotEmpty() &&
             selectionStart >= 0 && connection.setSelection(selectionStart, session.anchor)
-        if (session.selectionApplied) {
-            selectionExpectation = selectionExpectation.recordSetSelection(selectionStart, session.anchor)
-        }
         session.selectedText = selectedText
         selectionModeActive = session.selectionApplied
         keyboardView?.showBackspaceDeletionPreview(selectedText, pendingSelection = true)
@@ -2788,9 +2752,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (session.selectionApplied) {
-            if (hostInputGate.setSelection(currentInputConnection, session.anchor, session.anchor)) {
-                selectionExpectation = selectionExpectation.recordSetSelection(session.anchor, session.anchor)
-            }
+            hostInputGate.setSelection(currentInputConnection, session.anchor, session.anchor)
         }
         backspaceSelectionSession = null
         selectionModeActive = false
@@ -2811,9 +2773,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         backspaceGestureRestoreStart = 0
         if (session.selectionApplied) {
             if (!deleteSelectionForRestore(connection)) {
-                if (connection.setSelection(session.anchor, session.anchor)) {
-                    selectionExpectation = selectionExpectation.recordSetSelection(session.anchor, session.anchor)
-                }
+                connection.setSelection(session.anchor, session.anchor)
                 deleteBeforeCursorForRestore(textUnits(selectedText).size)
             }
         } else {
@@ -2854,7 +2814,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         restoreAllOnNextDirectionalRestore = false
         recentCommittedUnits.clear()
         connection.commitText("", 1)
-        selectionExpectation = selectionExpectation.recordCommit(0)
         selectionModeActive = false
         return true
     }
@@ -2879,12 +2838,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             backspaceRestoreStack.clear()
             deleteSurroundingCodePoints(connection, unitCount)
         } else {
-            val deletedUtf16 = deletedUnits.sumOf(String::length)
             backspaceRestoreStack.addAll(deletedUnits.asReversed())
             recordEditForUndo(EditUndoKind.DELETE_BACKWARD, deletedUnits.joinToString(""))
             discardRecentCommittedSuffix(deletedUnits)
-            connection.deleteSurroundingText(deletedUtf16, 0)
-            selectionExpectation = selectionExpectation.recordDeleteBefore(deletedUtf16)
+            connection.deleteSurroundingText(deletedUnits.sumOf(String::length), 0)
         }
         selectionModeActive = false
         return true
@@ -2912,7 +2869,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             recordEditForUndo(EditUndoKind.DELETE_BACKWARD, recoverableUnits.joinToString(""))
             recentCommittedUnits.clear()
             connection.deleteSurroundingText(beforeCursor.length, 0)
-            selectionExpectation = selectionExpectation.recordDeleteBefore(beforeCursor.length)
         }
         restoreAllOnNextDirectionalRestore = backspaceRestoreStack.isNotEmpty()
         selectionModeActive = false
@@ -2932,7 +2888,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         if (restored.isEmpty()) return false
         connection.commitText(restored, 1)
-        selectionExpectation = selectionExpectation.recordCommit(restored.length)
         rememberCommittedText(restored)
         selectionModeActive = false
         return true
@@ -2948,16 +2903,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             }
         }
         connection.commitText(restored, 1)
-        selectionExpectation = selectionExpectation.recordCommit(restored.length)
         rememberCommittedText(restored)
         selectionModeActive = false
         return true
     }
 
     private fun deleteSurroundingCodePoints(connection: android.view.inputmethod.InputConnection, count: Int): Boolean {
-        val deleted = hostInputGate.deleteSurroundingTextInCodePoints(connection, count.coerceAtLeast(1), 0)
-        if (deleted) selectionExpectation = selectionExpectation.recordUnknownMutation()
-        return deleted
+        return hostInputGate.deleteSurroundingTextInCodePoints(connection, count.coerceAtLeast(1), 0)
     }
 
     private fun discardRecentCommittedSuffix(deletedUnits: List<String>) {
@@ -3110,10 +3062,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
         connection.beginBatchEdit()
-        if (hostInputGate.commitLineBreak(connection)) {
-            selectionExpectation = selectionExpectation.recordCommit(1)
-            lastCommitUptimeMs = SystemClock.uptimeMillis()
-        }
+        hostInputGate.commitLineBreak(connection)
         rememberCommittedText("\n")
         composing = false
         selectionModeActive = false
@@ -3548,9 +3497,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val extracted = connection.getExtractedText(ExtractedTextRequest(), 0)
         val cursor = extracted?.takeIf { it.startOffset >= 0 && it.selectionEnd >= 0 }
             ?.let { it.startOffset + it.selectionEnd } ?: knownSelectionEnd
-        if (cursor >= 0 && hostInputGate.setSelection(connection, cursor, cursor)) {
-            selectionExpectation = selectionExpectation.recordSetSelection(cursor, cursor)
-        }
+        if (cursor >= 0) hostInputGate.setSelection(connection, cursor, cursor)
     }
 
     private fun selectAroundCursor(line: Boolean) {
@@ -3561,7 +3508,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val cursor = extracted?.takeIf { it.startOffset >= 0 && it.selectionEnd >= 0 }
             ?.let { it.startOffset + it.selectionEnd } ?: knownSelectionEnd
         if (cursor < 0 || !connection.setSelection(cursor, cursor)) return
-        selectionExpectation = selectionExpectation.recordSetSelection(cursor, cursor)
         val limit = selectionContextLimit
         val before = connection.getTextBeforeCursor(limit, 0)?.toString() ?: return
         val after = connection.getTextAfterCursor(limit, 0)?.toString() ?: return
@@ -3572,7 +3518,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (connection.setSelection(cursor + range.first, cursor + range.second)) {
-            selectionExpectation = selectionExpectation.recordSetSelection(cursor + range.first, cursor + range.second)
             knownSelectionEnd = cursor + range.second
             selectionModeLocked = true
             selectionModeActive = true
@@ -3608,7 +3553,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (!selected.isNullOrEmpty()) {
                 recordEditForUndo(EditUndoKind.DELETE_FORWARD, selected)
                 connection.commitText("", 1)
-                selectionExpectation = selectionExpectation.recordCommit(0)
                 selectionModeActive = false
                 return
             }
@@ -3655,35 +3599,25 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         connection.getTextBeforeCursor(entry.text.length, 0)
                     }.getOrNull()?.toString()
                     if (before == entry.text) {
-                        connection.deleteSurroundingText(entry.text.length, 0).also {
-                            if (it) selectionExpectation = selectionExpectation.recordDeleteBefore(entry.text.length)
-                        }
+                        connection.deleteSurroundingText(entry.text.length, 0)
                     } else {
                         editUndoStack.clear()
                         editRedoStack.clear()
                         false
                     }
                 }
-                EditUndoKind.DELETE_BACKWARD -> connection.commitText(entry.text, 1).also {
-                    if (it) selectionExpectation = selectionExpectation.recordCommit(entry.text.length)
-                }
-                EditUndoKind.DELETE_FORWARD -> connection.commitText(entry.text, 0).also {
-                    if (it) selectionExpectation = selectionExpectation.recordCommit(0)
-                }
+                EditUndoKind.DELETE_BACKWARD -> connection.commitText(entry.text, 1)
+                EditUndoKind.DELETE_FORWARD -> connection.commitText(entry.text, 0)
             }
         } else {
             when (entry.kind) {
-                EditUndoKind.INSERT -> connection.commitText(entry.text, 1).also {
-                    if (it) selectionExpectation = selectionExpectation.recordCommit(entry.text.length)
-                }
+                EditUndoKind.INSERT -> connection.commitText(entry.text, 1)
                 EditUndoKind.DELETE_BACKWARD -> {
                     val before = runCatching {
                         connection.getTextBeforeCursor(entry.text.length, 0)
                     }.getOrNull()?.toString()
                     if (before == entry.text) {
-                        connection.deleteSurroundingText(entry.text.length, 0).also {
-                            if (it) selectionExpectation = selectionExpectation.recordDeleteBefore(entry.text.length)
-                        }
+                        connection.deleteSurroundingText(entry.text.length, 0)
                     } else {
                         false
                     }
@@ -3730,7 +3664,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val now = SystemClock.uptimeMillis()
         hostInputGate.sendKeyEvent(connection, softKeyEvent(now, KeyEvent.ACTION_DOWN, keyCode, metaState))
         hostInputGate.sendKeyEvent(connection, softKeyEvent(now, KeyEvent.ACTION_UP, keyCode, metaState))
-        selectionExpectation = selectionExpectation.recordUnknownMutation()
     }
 
     private fun softKeyEvent(time: Long, action: Int, keyCode: Int, metaState: Int): KeyEvent {
@@ -3750,11 +3683,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun performContextAction(action: Int, fallback: () -> Unit = {}) {
         if (hostInputGate.hostConnection(currentInputConnection) == null) return
         val performed = hostInputGate.performContextMenuAction(currentInputConnection, action)
-        if (performed) {
-            selectionExpectation = selectionExpectation.recordUnknownMutation()
-        } else {
-            fallback()
-        }
+        if (!performed) fallback()
     }
 
     private fun prepareHostEdit() {
@@ -4810,8 +4739,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (hostInputGate.commitVoiceText(editorConnection, text)) {
             rememberCommittedText(text)
             lastCommittedText = text.takeIf { it.isNotEmpty() && privacyMode.allowsTextRecall }
-            lastCommitUptimeMs = SystemClock.uptimeMillis()
-            selectionExpectation = selectionExpectation.recordUnknownMutation()
         }
         composing = false
         selectionModeActive = false
@@ -4848,10 +4775,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
         connection.beginBatchEdit()
-        if (hostInputGate.commitText(connection, text, routeToSearch = false)) {
-            lastCommitUptimeMs = SystemClock.uptimeMillis()
-            selectionExpectation = selectionExpectation.recordCommit(text.length)
-        }
+        hostInputGate.commitText(connection, text, routeToSearch = false)
         rememberCommittedText(text)
         lastCommittedText = text.takeIf { it.isNotEmpty() && privacyMode.allowsTextRecall }
         composing = false
@@ -4882,7 +4806,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private data class InlineCorrectionPlan(
         val deleteUtf16: Int,
         val commitText: String,
-        val usedCodePointDelete: Boolean = false,
     )
 
     /**
@@ -4908,7 +4831,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return InlineCorrectionPlan(deleteUtf16, insertSuffix)
         }
         val deleted = connection.deleteSurroundingTextInCodePoints(state.deleteBefore, 0)
-        return if (deleted) InlineCorrectionPlan(state.deleteBefore, state.committed, usedCodePointDelete = true) else null
+        return if (deleted) InlineCorrectionPlan(state.deleteBefore, state.committed) else null
     }
 
     private fun applyState(state: KeytaoImeState) {
@@ -4953,8 +4876,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         // commitText replaces the composing region, so the next composition
                         // starts where the committed text ends.
                         var regionStart = composingRegionStart
-                        val hadHostComposing = composing
-                        val previousComposingLen = lastComposingUtf16Length
                         val correctionPlan = if (state.deleteBefore > 0) {
                             prepareInlineCorrection(connection, state)
                         } else {
@@ -4978,18 +4899,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                                 rememberCommittedText(state.committed)
                             }
                             didCommit = true
-                            lastCommitUptimeMs = SystemClock.uptimeMillis()
                             composing = false
                             selectionModeActive = false
-                            if (plan.usedCodePointDelete) {
-                                selectionExpectation = selectionExpectation.recordUnknownMutation()
-                            } else {
-                                val replacedLen = if (hadHostComposing) previousComposingLen else 0
-                                selectionExpectation = selectionExpectation.recordCommit(
-                                    insertedUtf16Length = plan.commitText.length,
-                                    deletedBeforeUtf16Length = plan.deleteUtf16 + replacedLen,
-                                )
-                            }
                             if (regionStart >= 0) {
                                 regionStart = (regionStart - plan.deleteUtf16 + plan.commitText.length).coerceAtLeast(0)
                             }
@@ -4998,18 +4909,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         if (editorAction.setComposingText != null) {
                             connection.setComposingText(editorAction.setComposingText, 1)
                             composing = true
-                            lastComposingUtf16Length = editorAction.setComposingText.length
                             composingRegionStart = regionStart
                             applyPreeditCaret(connection, state, regionStart)
-                            val replacedLen = if (hadHostComposing && !didCommit) previousComposingLen else 0
-                            selectionExpectation = selectionExpectation.recordCommit(
-                                insertedUtf16Length = editorAction.setComposingText.length,
-                                deletedBeforeUtf16Length = replacedLen,
-                            )
                         } else if (editorAction.clearHostComposing && !didCommit) {
                             connection.commitText("", 1)
                             composing = false
-                            selectionExpectation = selectionExpectation.recordDeleteBefore(previousComposingLen)
                         } else if (!editorAction.nextHostComposing) {
                             composing = false
                         }

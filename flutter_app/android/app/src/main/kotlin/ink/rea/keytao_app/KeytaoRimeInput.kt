@@ -8,6 +8,9 @@ internal interface KeytaoRimeKeySink {
     /** Whether the editor still holds a composing region we put there. */
     val hostComposing: Boolean
 
+    /** Whether the IME currently holds an open composition (in the editor or floating label). */
+    val hasOpenComposition: Boolean get() = hostComposing
+
     /** Pure mapping check; must not send a key or change the Rime session. */
     fun canProcessText(text: String): Boolean
 
@@ -45,7 +48,7 @@ internal object KeytaoRimeInput {
      * a stale composing region behind. Mirrors iOS `applyRejectedKeyFallback`.
      */
     fun applyRejectedResult(sink: KeytaoRimeKeySink, result: KeytaoImeState) {
-        if (result.committed.isEmpty() && !result.hasComposition && !sink.hostComposing) return
+        if (result.committed.isEmpty() && !result.hasComposition && !sink.hostComposing && !sink.hasOpenComposition) return
         sink.applyState(result)
     }
 
