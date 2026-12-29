@@ -1,0 +1,1029 @@
+import Foundation
+#if canImport(UIKit)
+import UIKit
+import ObjectiveC
+#endif
+
+// MARK: - Installed Speech Model & Settings
+
+struct KeyTaoVoiceInstalledModel: Equatable, Decodable {
+    let path: String
+    let version: String
+
+    static func decode(json: String?) -> KeyTaoVoiceInstalledModel? {
+        guard let json, let data = json.data(using: .utf8),
+              let model = try? JSONDecoder().decode(KeyTaoVoiceInstalledModel.self, from: data),
+              !model.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !model.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return model
+    }
+}
+
+enum KeyTaoVoiceSettings {
+    /// Reads `voiceInputEnabled` from the App Group `UserDefaults`. Missing means on.
+    static func isEnabled(in defaults: UserDefaults?) -> Bool {
+        guard let defaults else { return true }
+        guard defaults.object(forKey: KeyTaoVoiceConstants.enabledKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: KeyTaoVoiceConstants.enabledKey)
+    }
+}
+
+enum KeyTaoVoiceDisplayPhase: Equatable {
+    case idle
+    case listening
+    case converting
+}
+
+/// Complete conditions table for whether voice input is offered on the space key.
+struct KeyTaoVoiceOfferInputs: Equatable {
+    var switchEnabled: Bool
+    var modelInstalled: Bool
+    var hasFullAccess: Bool
+    var hasAppGroup: Bool
+    var hasComposition: Bool
+    var searchActive: Bool
+    var spaceHasConfiguredLongPress: Bool
+    var isSecureField: Bool
+    var isNumberOrPhonePad: Bool
+
+    var featureAvailable: Bool {
+        switchEnabled && modelInstalled && hasFullAccess && hasAppGroup
+    }
+
+    var fieldAllowsVoice: Bool {
+        !searchActive && !isSecureField && !isNumberOrPhonePad
+    }
+
+    var isOffered: Bool {
+        featureAvailable
+            && fieldAllowsVoice
+            && !hasComposition
+            && !spaceHasConfiguredLongPress
+    }
+}
+
+// MARK: - Store & Text Proxy Abstractions
+
+protocol KeyTaoVoiceStoreAccess: AnyObject {
+    func readState() -> KeyTaoVoiceState?
+    func readCommand() -> KeyTaoVoiceCommand?
+    func writeCommand(_ command: KeyTaoVoiceCommand) throws
+    func nextSeededCommandSeq() -> UInt64
+    func claimCommit(dictationId: String, now: Double) -> Bool
+    func isCommitted(dictationId: String) -> Bool
+}
+
+extension KeyTaoVoiceStore: KeyTaoVoiceStoreAccess {}
+
+protocol KeyTaoVoiceTextProxy: AnyObject {
+    func setMarkedText(_ markedText: String, selectedRange: NSRange)
+    func unmarkText()
+    func insertText(_ text: String)
+}
+
+// MARK: - In-Process Instance Lease & Document Ownership
+
+enum KeyTaoVoiceDocumentOwnership: Equatable {
+    case allowed
+    case otherField
+    case jumpWindowExpired
+}
+
+/// Coordinates which keyboard controller instance in the current process is allowed
+/// to mutate the text proxy, and tracks `documentIdentifier` ownership across
+/// instances for both no-jump and post-jump dictations.
+final class KeyTaoVoiceLeaseCoordinator {
+    static let shared = KeyTaoVoiceLeaseCoordinator()
+    static let jumpTakeoverWindowSeconds: TimeInterval = 60.0
+
+    private struct DictationBinding {
+        var boundDocument: UUID?
+        var isBound: Bool
+        var jumpRequestedAt: Double?
+        var order: UInt64
+    }
+
+    private let lock = NSLock()
+    private var activeId: String?
+    private var bindings: [String: DictationBinding] = [:]
+    private var nextOrder: UInt64 = 0
+
+    init() {}
+
+    func activate(instanceId: String) {
+        lock.lock()
+        activeId = instanceId
+        lock.unlock()
+    }
+
+    func deactivate(instanceId: String) {
+        lock.lock()
+        if activeId == instanceId {
+            activeId = nil
+        }
+        lock.unlock()
+    }
+
+    func isActive(instanceId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeId == instanceId
+    }
+
+    /// Binds a no-jump dictation immediately to the starting `documentIdentifier`.
+    func bindNoJump(dictationId: String, documentId: UUID?) {
+        guard !dictationId.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        nextOrder &+= 1
+        bindings[dictationId] = DictationBinding(
+            boundDocument: documentId,
+            isBound: true,
+            jumpRequestedAt: nil,
+            order: nextOrder
+        )
+        pruneLocked()
+    }
+
+    /// Marks a jump-based dictation as unbound until the first eligible text field
+    /// takes it over within 60 s.
+    func registerJump(dictationId: String, requestedAt: Double) {
+        guard !dictationId.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        nextOrder &+= 1
+        bindings[dictationId] = DictationBinding(
+            boundDocument: nil,
+            isBound: false,
+            jumpRequestedAt: requestedAt,
+            order: nextOrder
+        )
+        pruneLocked()
+    }
+
+    func boundDocument(for dictationId: String) -> (isBound: Bool, document: UUID?)? {
+        guard !dictationId.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = bindings[dictationId] else { return nil }
+        return (entry.isBound, entry.boundDocument)
+    }
+
+    /// Evaluates or establishes document ownership for `dictationId` in `currentDocument`.
+    func checkOrBind(
+        dictationId: String,
+        currentDocument: UUID?,
+        now: Double,
+        commandLookup: () -> KeyTaoVoiceCommand?
+    ) -> KeyTaoVoiceDocumentOwnership {
+        guard !dictationId.isEmpty else { return .allowed }
+        lock.lock()
+        if let entry = bindings[dictationId] {
+            if entry.isBound {
+                let matches = entry.boundDocument == currentDocument
+                lock.unlock()
+                return matches ? .allowed : .otherField
+            }
+            if let requestedAt = entry.jumpRequestedAt,
+               (now - requestedAt) > Self.jumpTakeoverWindowSeconds {
+                lock.unlock()
+                return .jumpWindowExpired
+            }
+            nextOrder &+= 1
+            bindings[dictationId] = DictationBinding(
+                boundDocument: currentDocument,
+                isBound: true,
+                jumpRequestedAt: entry.jumpRequestedAt,
+                order: nextOrder
+            )
+            pruneLocked()
+            lock.unlock()
+            return .allowed
+        }
+        lock.unlock()
+
+        // First time this process sees `dictationId` (for example after an App jump
+        // restarted the extension process). Inspect `command.json` once.
+        let command = commandLookup()
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = bindings[dictationId] {
+            if entry.isBound {
+                return entry.boundDocument == currentDocument ? .allowed : .otherField
+            }
+            if let requestedAt = entry.jumpRequestedAt,
+               (now - requestedAt) > Self.jumpTakeoverWindowSeconds {
+                return .jumpWindowExpired
+            }
+            nextOrder &+= 1
+            bindings[dictationId] = DictationBinding(
+                boundDocument: currentDocument,
+                isBound: true,
+                jumpRequestedAt: entry.jumpRequestedAt,
+                order: nextOrder
+            )
+            pruneLocked()
+            return .allowed
+        }
+
+        if let command, command.dictationId == dictationId, command.kind == .start, !command.noJump {
+            if (now - command.requestedAt) > Self.jumpTakeoverWindowSeconds {
+                nextOrder &+= 1
+                bindings[dictationId] = DictationBinding(
+                    boundDocument: nil,
+                    isBound: false,
+                    jumpRequestedAt: command.requestedAt,
+                    order: nextOrder
+                )
+                pruneLocked()
+                return .jumpWindowExpired
+            }
+            nextOrder &+= 1
+            bindings[dictationId] = DictationBinding(
+                boundDocument: currentDocument,
+                isBound: true,
+                jumpRequestedAt: command.requestedAt,
+                order: nextOrder
+            )
+            pruneLocked()
+            return .allowed
+        }
+
+        nextOrder &+= 1
+        bindings[dictationId] = DictationBinding(
+            boundDocument: currentDocument,
+            isBound: true,
+            jumpRequestedAt: nil,
+            order: nextOrder
+        )
+        pruneLocked()
+        return .allowed
+    }
+
+    private func pruneLocked() {
+        guard bindings.count > 128 else { return }
+        let kept = bindings.sorted { $0.value.order > $1.value.order }.prefix(64)
+        bindings = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+    }
+}
+
+// MARK: - Text Synchronizer
+
+struct KeyTaoVoiceSyncSummary: Equatable {
+    var didSetMarked: Bool = false
+    var didCommit: Bool = false
+    var didCancelClear: Bool = false
+    var didRejectOtherField: Bool = false
+    var adoptedNewDictation: Bool = false
+    var committedText: String? = nil
+    var committedLength: Int = 0
+    var markedLength: Int = 0
+    var ignoredReason: String? = nil
+}
+
+/// Applies `KeyTaoVoiceState` updates to a `KeyTaoVoiceTextProxy` with live marked text,
+/// `documentIdentifier` ownership, single-commit guarantees via `claimCommit`, seamless
+/// adoption after keyboard recreation (replacing any residual marked text without doubling),
+/// and duplicate suppression across multiple live instances.
+final class KeyTaoVoiceDictationSynchronizer {
+    let instanceId: String
+    private let store: KeyTaoVoiceStoreAccess
+    private let lease: KeyTaoVoiceLeaseCoordinator
+    private let nowProvider: () -> Double
+
+    private(set) var activeDictationId: String?
+    private(set) var lastAppliedSeq: UInt64 = 0
+    private(set) var currentMarkedText: String?
+    private(set) var hasMarkedInProxy: Bool = false
+
+    init(
+        instanceId: String,
+        store: KeyTaoVoiceStoreAccess,
+        lease: KeyTaoVoiceLeaseCoordinator = .shared,
+        nowProvider: @escaping () -> Double = { Date().timeIntervalSince1970 }
+    ) {
+        self.instanceId = instanceId
+        self.store = store
+        self.lease = lease
+        self.nowProvider = nowProvider
+    }
+
+    func apply(
+        state: KeyTaoVoiceState,
+        proxy: KeyTaoVoiceTextProxy,
+        currentDocument: UUID?,
+        fieldAllowsVoice: Bool = true
+    ) -> KeyTaoVoiceSyncSummary {
+        guard lease.isActive(instanceId: instanceId) else {
+            return KeyTaoVoiceSyncSummary(ignoredReason: "inactive_instance")
+        }
+
+        guard !state.dictationId.isEmpty else {
+            if state.seq > lastAppliedSeq {
+                lastAppliedSeq = state.seq
+            }
+            return KeyTaoVoiceSyncSummary(ignoredReason: "empty_dictation_id")
+        }
+
+        if state.phase == .idle || state.phase == .needsApp {
+            if state.seq > lastAppliedSeq {
+                lastAppliedSeq = state.seq
+            }
+            return KeyTaoVoiceSyncSummary(ignoredReason: "non_dictation_phase")
+        }
+
+        if state.seq < lastAppliedSeq {
+            return KeyTaoVoiceSyncSummary(ignoredReason: "stale_seq")
+        }
+
+        if state.seq == lastAppliedSeq && activeDictationId == state.dictationId {
+            return KeyTaoVoiceSyncSummary(ignoredReason: "duplicate_seq")
+        }
+
+        if store.isCommitted(dictationId: state.dictationId) {
+            if hasMarkedInProxy && activeDictationId == state.dictationId {
+                let bound = lease.boundDocument(for: state.dictationId)
+                if bound == nil || (bound?.isBound == true && bound?.document == currentDocument) {
+                    clearMarked(proxy: proxy)
+                } else {
+                    resetLocalProxyTracking()
+                }
+            }
+            if activeDictationId == state.dictationId {
+                activeDictationId = nil
+            }
+            lastAppliedSeq = max(lastAppliedSeq, state.seq)
+            return KeyTaoVoiceSyncSummary(ignoredReason: "already_committed")
+        }
+
+        guard fieldAllowsVoice else {
+            return KeyTaoVoiceSyncSummary(
+                didRejectOtherField: true,
+                ignoredReason: "field_disallowed"
+            )
+        }
+
+        let now = nowProvider()
+        switch lease.checkOrBind(
+            dictationId: state.dictationId,
+            currentDocument: currentDocument,
+            now: now,
+            commandLookup: { [store] in store.readCommand() }
+        ) {
+        case .allowed:
+            break
+        case .otherField:
+            return KeyTaoVoiceSyncSummary(
+                didRejectOtherField: true,
+                ignoredReason: "other_field"
+            )
+        case .jumpWindowExpired:
+            lastAppliedSeq = max(lastAppliedSeq, state.seq)
+            return KeyTaoVoiceSyncSummary(ignoredReason: "jump_window_expired")
+        }
+
+        switch state.phase {
+        case .listening:
+            let adopted = (activeDictationId != state.dictationId)
+            if adopted && hasMarkedInProxy {
+                clearMarked(proxy: proxy)
+            }
+            activeDictationId = state.dictationId
+            let combined = state.combinedText
+            var didSet = false
+            if combined.isEmpty {
+                if hasMarkedInProxy {
+                    clearMarked(proxy: proxy)
+                    didSet = true
+                }
+            } else if !hasMarkedInProxy || currentMarkedText != combined {
+                proxy.setMarkedText(
+                    combined,
+                    selectedRange: NSRange(location: combined.utf16.count, length: 0)
+                )
+                currentMarkedText = combined
+                hasMarkedInProxy = true
+                didSet = true
+            }
+            lastAppliedSeq = max(lastAppliedSeq, state.seq)
+            return KeyTaoVoiceSyncSummary(
+                didSetMarked: didSet,
+                adoptedNewDictation: adopted,
+                markedLength: combined.count
+            )
+
+        case .finished, .interrupted:
+            if activeDictationId != state.dictationId &&
+                (now - state.updatedAt) > KeyTaoVoiceConstants.maxUnclaimedFinishAgeSeconds {
+                lastAppliedSeq = max(lastAppliedSeq, state.seq)
+                return KeyTaoVoiceSyncSummary(ignoredReason: "stale_unclaimed_finish")
+            }
+
+            let claimed = store.claimCommit(dictationId: state.dictationId, now: now)
+            guard claimed else {
+                if hasMarkedInProxy && activeDictationId == state.dictationId {
+                    clearMarked(proxy: proxy)
+                }
+                activeDictationId = nil
+                lastAppliedSeq = max(lastAppliedSeq, state.seq)
+                return KeyTaoVoiceSyncSummary(ignoredReason: "already_claimed")
+            }
+
+            let finalText = state.combinedText
+            if finalText.isEmpty {
+                clearMarked(proxy: proxy)
+                activeDictationId = nil
+                lastAppliedSeq = max(lastAppliedSeq, state.seq)
+                return KeyTaoVoiceSyncSummary(didCommit: false, committedLength: 0)
+            }
+
+            // Replacing marked text directly via `insertText` matches UIKit's
+            // `UITextDocumentProxy` contract and replaces any residual marked text
+            // left by a recreated prior keyboard instance without doubling.
+            proxy.insertText(finalText)
+            hasMarkedInProxy = false
+            currentMarkedText = nil
+            activeDictationId = nil
+            lastAppliedSeq = max(lastAppliedSeq, state.seq)
+            return KeyTaoVoiceSyncSummary(
+                didCommit: true,
+                committedText: finalText,
+                committedLength: finalText.count
+            )
+
+        case .cancelled:
+            _ = store.claimCommit(dictationId: state.dictationId, now: now)
+            clearMarked(proxy: proxy)
+            activeDictationId = nil
+            lastAppliedSeq = max(lastAppliedSeq, state.seq)
+            return KeyTaoVoiceSyncSummary(didCancelClear: true)
+
+        case .idle, .needsApp:
+            return KeyTaoVoiceSyncSummary(ignoredReason: "non_dictation_phase")
+        }
+    }
+
+    func cancelLocally(dictationId: String, proxy: KeyTaoVoiceTextProxy, clearProxy: Bool = true) {
+        if !dictationId.isEmpty {
+            _ = store.claimCommit(dictationId: dictationId, now: nowProvider())
+        }
+        if clearProxy && lease.isActive(instanceId: instanceId) {
+            clearMarked(proxy: proxy)
+        } else {
+            resetLocalProxyTracking()
+        }
+        if activeDictationId == dictationId || dictationId.isEmpty {
+            activeDictationId = nil
+        }
+    }
+
+    func resetLocalProxyTracking() {
+        hasMarkedInProxy = false
+        currentMarkedText = nil
+    }
+
+    private func clearMarked(proxy: KeyTaoVoiceTextProxy) {
+        proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        proxy.unmarkText()
+        hasMarkedInProxy = false
+        currentMarkedText = nil
+    }
+}
+
+// MARK: - Session Manager (Start, 1.5 s Fallback, Polling, Notifications)
+
+enum KeyTaoVoiceStartOutcome: Equatable {
+    case startedNoJump(dictationId: String)
+    case openedApp(dictationId: String, url: URL)
+    case failedToOpenApp(dictationId: String)
+}
+
+/// Manages the keyboard-side voice dictation lifecycle:
+/// - reads `state.json` only at `viewWillAppear`, on Darwin notification, at start,
+///   and during active polling (while dictating or within 60 s after a jump);
+/// - falls back from no-jump to opening `keytao://ime/dictate?id=<id>` after 1.5 s
+///   if no `.listening` state arrives for the started id;
+/// - coordinates `KeyTaoVoiceDictationSynchronizer`, `KeyTaoVoiceLeaseCoordinator`,
+///   and UI phase/level updates.
+final class KeyTaoVoiceSessionManager {
+    static let noJumpFallbackSeconds: TimeInterval = 1.5
+    static let pollIntervalSeconds: TimeInterval = 0.1
+    static let jumpPollWindowSeconds: TimeInterval = 60.0
+    static let openAppFailureMessage = "无法打开 KeyTao"
+
+    private struct PendingNoJump {
+        let dictationId: String
+        let requestedAt: Double
+        let model: KeyTaoVoiceInstalledModel
+    }
+
+    let instanceId: String
+    let store: KeyTaoVoiceStoreAccess
+    let lease: KeyTaoVoiceLeaseCoordinator
+    let synchronizer: KeyTaoVoiceDictationSynchronizer
+    private let nowProvider: () -> Double
+    private let postCommandNotification: () -> Void
+    private let openAppURL: (_ url: URL, _ completion: @escaping (_ success: Bool) -> Void) -> Void
+
+    private(set) var displayPhase: KeyTaoVoiceDisplayPhase = .idle
+    private(set) var currentLevel: Float = 0
+    private(set) var isPolling: Bool = false
+    private(set) var activeSessionDictationId: String?
+    private(set) var finishingDictationId: String?
+    private var pendingNoJump: PendingNoJump?
+    private var jumpPollUntil: Double?
+    private var lastCommandSeq: UInt64 = 0
+    private var commandSeqSeeded = false
+
+    var onDisplayStateChanged: ((KeyTaoVoiceDisplayPhase, Float) -> Void)?
+    var onVoiceLevelSample: ((Float) -> Void)?
+    var onPollingChanged: ((Bool) -> Void)?
+    var onCommittedText: ((String) -> Void)?
+    var onOpenAppFailed: ((String) -> Void)?
+
+    var isActive: Bool {
+        displayPhase != .idle || pendingNoJump != nil || synchronizer.hasMarkedInProxy
+    }
+
+    init(
+        instanceId: String = "kb-\(UUID().uuidString.prefix(8))",
+        store: KeyTaoVoiceStoreAccess,
+        lease: KeyTaoVoiceLeaseCoordinator = .shared,
+        nowProvider: @escaping () -> Double = { Date().timeIntervalSince1970 },
+        postCommandNotification: @escaping () -> Void,
+        openAppURL: @escaping (_ url: URL, _ completion: @escaping (_ success: Bool) -> Void) -> Void
+    ) {
+        self.instanceId = instanceId
+        self.store = store
+        self.lease = lease
+        self.nowProvider = nowProvider
+        self.postCommandNotification = postCommandNotification
+        self.openAppURL = openAppURL
+        self.synchronizer = KeyTaoVoiceDictationSynchronizer(
+            instanceId: instanceId,
+            store: store,
+            lease: lease,
+            nowProvider: nowProvider
+        )
+    }
+
+    static func dictateURL(for dictationId: String) -> URL {
+        var components = URLComponents()
+        components.scheme = "keytao"
+        components.host = "ime"
+        components.path = KeyTaoVoiceConstants.dictatePath
+        components.queryItems = [URLQueryItem(name: "id", value: dictationId)]
+        return components.url!
+    }
+
+    func activate() {
+        lease.activate(instanceId: instanceId)
+    }
+
+    func deactivate() {
+        lease.deactivate(instanceId: instanceId)
+        setPolling(false)
+    }
+
+    /// Reads `state.json` once when the keyboard appears (only called when voice is enabled
+    /// and a model is installed). Starts polling only if a dictation is running or a jump
+    /// happened within the last 60 s.
+    @discardableResult
+    func syncOnAppear(
+        proxy: KeyTaoVoiceTextProxy,
+        currentDocument: UUID?,
+        fieldAllowsVoice: Bool
+    ) -> KeyTaoVoiceSyncSummary? {
+        activate()
+        let state = store.readState()
+        let summary = applyState(
+            state,
+            proxy: proxy,
+            currentDocument: currentDocument,
+            fieldAllowsVoice: fieldAllowsVoice
+        )
+        if displayPhase == .idle && pendingNoJump == nil {
+            let now = nowProvider()
+            if let command = store.readCommand(),
+               command.kind == .start,
+               !command.noJump,
+               !command.dictationId.isEmpty,
+               (now - command.requestedAt) >= -5.0,
+               (now - command.requestedAt) <= Self.jumpPollWindowSeconds,
+               !store.isCommitted(dictationId: command.dictationId) {
+                if lease.boundDocument(for: command.dictationId) == nil {
+                    lease.registerJump(dictationId: command.dictationId, requestedAt: command.requestedAt)
+                }
+                activeSessionDictationId = command.dictationId
+                jumpPollUntil = command.requestedAt + Self.jumpPollWindowSeconds
+            }
+        }
+        updatePollingState()
+        return summary
+    }
+
+    /// Reads `state.json` once (triggered by a Darwin notification or a 100 ms poll tick).
+    @discardableResult
+    func syncFromStore(
+        proxy: KeyTaoVoiceTextProxy,
+        currentDocument: UUID?,
+        fieldAllowsVoice: Bool
+    ) -> KeyTaoVoiceSyncSummary? {
+        let state = store.readState()
+        let summary = applyState(
+            state,
+            proxy: proxy,
+            currentDocument: currentDocument,
+            fieldAllowsVoice: fieldAllowsVoice
+        )
+        checkNoJumpFallbackIfDue(state: state)
+        updatePollingState()
+        return summary
+    }
+
+    /// Starts a new dictation. Reads `state.json` once to decide no-jump vs App jump.
+    @discardableResult
+    func startDictation(
+        model: KeyTaoVoiceInstalledModel,
+        currentDocument: UUID?,
+        dictationId: String = UUID().uuidString
+    ) -> KeyTaoVoiceStartOutcome {
+        activate()
+        let now = nowProvider()
+        let currentState = store.readState()
+        let fresh = currentState?.isSessionFresh(now: now) ?? false
+
+        if fresh {
+            lease.bindNoJump(dictationId: dictationId, documentId: currentDocument)
+            sendCommand(
+                kind: .start,
+                dictationId: dictationId,
+                requestedAt: now,
+                noJump: true,
+                model: model
+            )
+            pendingNoJump = PendingNoJump(dictationId: dictationId, requestedAt: now, model: model)
+            activeSessionDictationId = dictationId
+            finishingDictationId = nil
+            jumpPollUntil = nil
+            setDisplay(phase: .listening, level: 0)
+            updatePollingState()
+            return .startedNoJump(dictationId: dictationId)
+        }
+
+        let url = Self.dictateURL(for: dictationId)
+        lease.registerJump(dictationId: dictationId, requestedAt: now)
+        sendCommand(
+            kind: .start,
+            dictationId: dictationId,
+            requestedAt: now,
+            noJump: false,
+            model: model
+        )
+        pendingNoJump = nil
+        activeSessionDictationId = dictationId
+        finishingDictationId = nil
+        jumpPollUntil = now + Self.jumpPollWindowSeconds
+        updatePollingState()
+
+        var syncFailed = false
+        openAppURL(url) { [weak self] success in
+            guard let self else { return }
+            if !success {
+                syncFailed = true
+                self.handleOpenAppFailure(dictationId: dictationId)
+            }
+        }
+        return syncFailed ? .failedToOpenApp(dictationId: dictationId) : .openedApp(dictationId: dictationId, url: url)
+    }
+
+    /// Requests the App to finish recognizing and enters the `.converting` UI state.
+    func finishDictation() {
+        guard displayPhase == .listening else { return }
+        let dictId = synchronizer.activeDictationId
+            ?? pendingNoJump?.dictationId
+            ?? activeSessionDictationId
+            ?? ""
+        pendingNoJump = nil
+        if !dictId.isEmpty {
+            sendCommand(
+                kind: .finish,
+                dictationId: dictId,
+                requestedAt: nowProvider(),
+                noJump: true
+            )
+            finishingDictationId = dictId
+            activeSessionDictationId = dictId
+        }
+        setDisplay(phase: .converting, level: 0)
+        updatePollingState()
+    }
+
+    /// Cancels any active dictation (from the cross button, another key press, or a field change).
+    func cancelDictation(proxy: KeyTaoVoiceTextProxy, clearProxyMarkedText: Bool = true) {
+        let dictId = synchronizer.activeDictationId
+            ?? finishingDictationId
+            ?? pendingNoJump?.dictationId
+            ?? activeSessionDictationId
+            ?? ""
+        let hadWork = !dictId.isEmpty || isActive || jumpPollUntil != nil
+        guard hadWork else { return }
+
+        pendingNoJump = nil
+        finishingDictationId = nil
+        activeSessionDictationId = nil
+        jumpPollUntil = nil
+        synchronizer.cancelLocally(dictationId: dictId, proxy: proxy, clearProxy: clearProxyMarkedText)
+        if !dictId.isEmpty {
+            sendCommand(
+                kind: .cancel,
+                dictationId: dictId,
+                requestedAt: nowProvider(),
+                noJump: true
+            )
+        }
+        setDisplay(phase: .idle, level: 0)
+        updatePollingState()
+    }
+
+    /// Ends an active dictation bound to a previous text field without touching the new field's proxy.
+    func handleFieldChanged(
+        to newDocument: UUID?,
+        fieldAllowsVoice: Bool,
+        proxy: KeyTaoVoiceTextProxy
+    ) {
+        guard let dictId = synchronizer.activeDictationId
+            ?? finishingDictationId
+            ?? pendingNoJump?.dictationId
+            ?? activeSessionDictationId,
+              !dictId.isEmpty else {
+            return
+        }
+        if !fieldAllowsVoice {
+            if displayPhase != .idle || pendingNoJump != nil || synchronizer.activeDictationId != nil {
+                cancelDictation(proxy: proxy, clearProxyMarkedText: false)
+            }
+            return
+        }
+        if let bound = lease.boundDocument(for: dictId), bound.isBound, bound.document != newDocument {
+            cancelDictation(proxy: proxy, clearProxyMarkedText: false)
+        }
+    }
+
+    /// Checks whether a pending no-jump start has exceeded 1.5 s without `.listening`
+    /// and falls back to opening `keytao://ime/dictate?id=<id>`.
+    @discardableResult
+    func checkNoJumpFallbackIfDue(state: KeyTaoVoiceState? = nil) -> Bool {
+        guard let pending = pendingNoJump else { return false }
+        let now = nowProvider()
+        guard now - pending.requestedAt >= Self.noJumpFallbackSeconds else { return false }
+
+        let latestState = state ?? store.readState()
+        if latestState?.dictationId == pending.dictationId && latestState?.phase == .listening {
+            pendingNoJump = nil
+            return false
+        }
+
+        pendingNoJump = nil
+        lease.registerJump(dictationId: pending.dictationId, requestedAt: now)
+        sendCommand(
+            kind: .start,
+            dictationId: pending.dictationId,
+            requestedAt: now,
+            noJump: false,
+            model: pending.model
+        )
+        jumpPollUntil = now + Self.jumpPollWindowSeconds
+        setDisplay(phase: .idle, level: 0)
+        updatePollingState()
+
+        let url = Self.dictateURL(for: pending.dictationId)
+        openAppURL(url) { [weak self] success in
+            guard let self else { return }
+            if !success {
+                self.handleOpenAppFailure(dictationId: pending.dictationId)
+            }
+        }
+        return true
+    }
+
+    private func handleOpenAppFailure(dictationId: String) {
+        if activeSessionDictationId == dictationId || activeSessionDictationId == nil {
+            pendingNoJump = nil
+            finishingDictationId = nil
+            activeSessionDictationId = nil
+            jumpPollUntil = nil
+            _ = store.claimCommit(dictationId: dictationId, now: nowProvider())
+            setDisplay(phase: .idle, level: 0)
+            updatePollingState()
+        }
+        onOpenAppFailed?(Self.openAppFailureMessage)
+    }
+
+    private func applyState(
+        _ state: KeyTaoVoiceState?,
+        proxy: KeyTaoVoiceTextProxy,
+        currentDocument: UUID?,
+        fieldAllowsVoice: Bool
+    ) -> KeyTaoVoiceSyncSummary? {
+        guard let state else { return nil }
+        let summary = synchronizer.apply(
+            state: state,
+            proxy: proxy,
+            currentDocument: currentDocument,
+            fieldAllowsVoice: fieldAllowsVoice
+        )
+
+        if summary.didRejectOtherField {
+            if state.phase == .listening || state.dictationId == finishingDictationId {
+                _ = store.claimCommit(dictationId: state.dictationId, now: nowProvider())
+                sendCommand(
+                    kind: .cancel,
+                    dictationId: state.dictationId,
+                    requestedAt: nowProvider(),
+                    noJump: true
+                )
+            }
+            if activeSessionDictationId == state.dictationId {
+                activeSessionDictationId = nil
+            }
+            if finishingDictationId == state.dictationId {
+                finishingDictationId = nil
+            }
+            if pendingNoJump?.dictationId == state.dictationId {
+                pendingNoJump = nil
+            }
+            jumpPollUntil = nil
+            setDisplay(phase: .idle, level: 0)
+            return summary
+        }
+
+        switch state.phase {
+        case .listening:
+            if summary.ignoredReason == nil {
+                if pendingNoJump?.dictationId == state.dictationId {
+                    pendingNoJump = nil
+                }
+                activeSessionDictationId = state.dictationId
+                jumpPollUntil = nil
+                if finishingDictationId == state.dictationId {
+                    setDisplay(phase: .converting, level: 0)
+                } else {
+                    setDisplay(phase: .listening, level: state.level)
+                    let clamped = state.level.isFinite ? min(1, max(0, state.level)) : 0
+                    onVoiceLevelSample?(clamped)
+                }
+            }
+
+        case .finished, .interrupted:
+            if pendingNoJump?.dictationId == state.dictationId {
+                pendingNoJump = nil
+            }
+            if activeSessionDictationId == state.dictationId || finishingDictationId == state.dictationId || summary.didCommit {
+                finishingDictationId = nil
+                activeSessionDictationId = nil
+                jumpPollUntil = nil
+                setDisplay(phase: .idle, level: 0)
+            }
+            if summary.didCommit, let text = summary.committedText, !text.isEmpty {
+                onCommittedText?(text)
+            }
+
+        case .cancelled:
+            if pendingNoJump?.dictationId == state.dictationId {
+                pendingNoJump = nil
+            }
+            if activeSessionDictationId == state.dictationId || finishingDictationId == state.dictationId || summary.didCancelClear {
+                finishingDictationId = nil
+                activeSessionDictationId = nil
+                jumpPollUntil = nil
+                setDisplay(phase: .idle, level: 0)
+            }
+
+        case .idle, .needsApp:
+            if let finishing = finishingDictationId,
+               state.dictationId == finishing || state.dictationId.isEmpty {
+                finishingDictationId = nil
+                activeSessionDictationId = nil
+                jumpPollUntil = nil
+                setDisplay(phase: .idle, level: 0)
+            } else if displayPhase == .listening, pendingNoJump == nil,
+                      state.dictationId == activeSessionDictationId || state.dictationId.isEmpty {
+                activeSessionDictationId = nil
+                setDisplay(phase: .idle, level: 0)
+            }
+        }
+
+        return summary
+    }
+
+    private func sendCommand(
+        kind: KeyTaoVoiceCommandKind,
+        dictationId: String,
+        requestedAt: Double,
+        noJump: Bool,
+        model: KeyTaoVoiceInstalledModel? = nil
+    ) {
+        if !commandSeqSeeded {
+            lastCommandSeq = store.nextSeededCommandSeq()
+            commandSeqSeeded = true
+        } else {
+            lastCommandSeq = max(lastCommandSeq + 1, store.nextSeededCommandSeq())
+        }
+        let command = KeyTaoVoiceCommand(
+            seq: lastCommandSeq,
+            kind: kind,
+            dictationId: dictationId,
+            requestedAt: requestedAt,
+            keyboardInstanceId: instanceId,
+            noJump: noJump,
+            modelPath: model?.path,
+            modelVersion: model?.version
+        )
+        try? store.writeCommand(command)
+        postCommandNotification()
+    }
+
+    private func setDisplay(phase: KeyTaoVoiceDisplayPhase, level: Float) {
+        let clampedLevel = level.isFinite ? min(1, max(0, level)) : 0
+        let changed = (displayPhase != phase) || (phase == .listening && currentLevel != clampedLevel)
+        displayPhase = phase
+        currentLevel = phase == .listening ? clampedLevel : 0
+        if changed {
+            onDisplayStateChanged?(displayPhase, currentLevel)
+        }
+    }
+
+    private func updatePollingState() {
+        let now = nowProvider()
+        if let until = jumpPollUntil, now >= until {
+            jumpPollUntil = nil
+        }
+        let shouldPoll = lease.isActive(instanceId: instanceId)
+            && (displayPhase != .idle || pendingNoJump != nil || jumpPollUntil != nil)
+        setPolling(shouldPoll)
+    }
+
+    private func setPolling(_ active: Bool) {
+        guard isPolling != active else { return }
+        isPolling = active
+        onPollingChanged?(active)
+    }
+}
+
+// MARK: - Responder Chain URL Opener (never deprecated 1-arg openURL:)
+
+#if canImport(UIKit)
+enum KeyTaoVoiceResponderOpener {
+    /// Opens a URL from a keyboard extension by locating `UIApplication` on the
+    /// responder chain and invoking `openURL:options:completionHandler:`.
+    /// Never uses the deprecated single-argument `openURL:` selector.
+    static func openURL(
+        _ url: URL,
+        from startResponder: UIResponder,
+        completion: @escaping (_ responderFound: Bool, _ success: Bool) -> Void
+    ) {
+        var current: UIResponder? = startResponder
+        var applicationResponder: NSObject?
+        while let candidate = current {
+            if candidate is UIApplication {
+                applicationResponder = candidate
+                break
+            }
+            current = candidate.next
+        }
+
+        guard let app = applicationResponder else {
+            completion(false, false)
+            return
+        }
+
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        guard app.responds(to: selector),
+              let imp = class_getMethodImplementation(type(of: app), selector) else {
+            completion(true, false)
+            return
+        }
+
+        typealias OpenURLIMP = @convention(c) (
+            AnyObject,
+            Selector,
+            NSURL,
+            NSDictionary,
+            (@convention(block) (Bool) -> Void)?
+        ) -> Void
+
+        let fn = unsafeBitCast(imp, to: OpenURLIMP.self)
+        let callback: @convention(block) (Bool) -> Void = { ok in
+            DispatchQueue.main.async {
+                completion(true, ok)
+            }
+        }
+        fn(app, selector, url as NSURL, [:] as NSDictionary, callback)
+    }
+}
+#endif

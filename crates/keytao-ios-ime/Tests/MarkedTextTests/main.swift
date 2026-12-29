@@ -158,6 +158,7 @@ final class MarkedTextHarness {
     let textDocumentProxy: FakeTextDocumentProxy
     var document = UUID()
     var pendingKeystrokeStarted: TimeInterval?
+    var isVoiceDictationActive = false
     var runtimeMetricsEnabled = false
     var applyHistogram = HistogramStub()
     var inputContextGeneration: UInt64 = 0

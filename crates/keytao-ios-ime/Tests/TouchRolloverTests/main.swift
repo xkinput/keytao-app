@@ -412,6 +412,7 @@ final class ChordGateHarness {
         onRefresh()
         return false
     }
+    func handleVoiceUserInteraction() {}
 }
 
 let gate = ChordGateHarness()
