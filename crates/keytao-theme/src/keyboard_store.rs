@@ -6,7 +6,8 @@
 
 use crate::{
     mobile_layout::{
-        mobile_layout_json, mobile_layout_preview_json, resolve_mobile_layout_from_yaml_with_built_in,
+        mobile_layout_json, mobile_layout_preview_json, parse_mobile_layout_yaml_strict,
+        resolve_mobile_layout_from_partial, resolve_mobile_layout_from_yaml_with_built_in,
         MobileLayout, PartialMobileLayout, DEFAULT_KEYBOARD_ID, KEYBOARD_SOURCE_VERSION,
     },
     share::THEME_SHARE_FILE_THRESHOLD,
@@ -665,7 +666,14 @@ fn validate_key_json(val: &Value, path: &str) -> Result<(), String> {
         if let Some(lines) = m_obj.get("bottomLines") {
             expect_string_array_value(lines, &field_path(&m_path, "bottomLines"))?;
         }
-        expect_opt_bool(m_obj, &m_path, "hideRegularSlots")?;
+        if let Some(val) = m_obj.get("hideRegularSlots") {
+            if !val.is_boolean() {
+                return Err(format!(
+                    "字段 {} 类型错误：应为布尔值",
+                    field_path(&m_path, "hideRegularSlots")
+                ));
+            }
+        }
     }
     for cmd in [
         "action",
@@ -704,7 +712,11 @@ fn validate_key_json(val: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_rows_field_json(val: &Value, path: &str) -> Result<(), String> {
+fn validate_rows_field_json(
+    val: &Value,
+    path: &str,
+    reject_empty_inner: bool,
+) -> Result<(), String> {
     let rows = val
         .as_array()
         .ok_or_else(|| format!("字段 {path} 类型错误：应为二维按键数组"))?;
@@ -712,6 +724,9 @@ fn validate_rows_field_json(val: &Value, path: &str) -> Result<(), String> {
         let keys = row
             .as_array()
             .ok_or_else(|| format!("字段 {path}[{r}] 类型错误：应为按键数组"))?;
+        if reject_empty_inner && keys.is_empty() {
+            return Err(format!("字段 {path}[{r}] 不能为空按键行"));
+        }
         for (k, key) in keys.iter().enumerate() {
             validate_key_json(key, &format!("{path}[{r}][{k}]"))?;
         }
@@ -750,11 +765,7 @@ fn validate_key_groups_field_json(
     Ok(())
 }
 
-fn validate_layers_field_json(
-    val: &Value,
-    path: &str,
-    allow_null_deletions: bool,
-) -> Result<(), String> {
+fn validate_layers_field_json(val: &Value, path: &str) -> Result<(), String> {
     let map = val
         .as_object()
         .ok_or_else(|| format!("字段 {path} 类型错误：应为对象"))?;
@@ -762,7 +773,7 @@ fn validate_layers_field_json(
         if name.trim().is_empty() {
             return Err(format!("字段 {path} 包含空层名"));
         }
-        if allow_null_deletions && layer.is_null() {
+        if layer.is_null() {
             continue;
         }
         let l_path = field_path(path, name);
@@ -770,9 +781,9 @@ fn validate_layers_field_json(
             let rows = layer_obj.get("rows").ok_or_else(|| {
                 format!("字段 {l_path} 类型错误：应为按键行数组或包含 rows 的对象")
             })?;
-            validate_rows_field_json(rows, &field_path(&l_path, "rows"))?;
+            validate_rows_field_json(rows, &field_path(&l_path, "rows"), true)?;
         } else if layer.is_array() {
-            validate_rows_field_json(layer, &l_path)?;
+            validate_rows_field_json(layer, &l_path, true)?;
         } else {
             return Err(format!(
                 "字段 {l_path} 类型错误：应为按键行数组或包含 rows 的对象"
@@ -811,9 +822,23 @@ fn validate_toolbar_buttons_field_json(val: &Value, path: &str) -> Result<(), St
             .as_object()
             .ok_or_else(|| format!("字段 {item_path} 类型错误：应为对象"))?;
         expect_req_string(obj, &item_path, "id")?;
-        expect_opt_string(obj, &item_path, "label")?;
+        if let Some(val) = obj.get("label") {
+            if !val.is_string() {
+                return Err(format!(
+                    "字段 {} 类型错误：应为字符串",
+                    field_path(&item_path, "label")
+                ));
+            }
+        }
         expect_opt_string(obj, &item_path, "icon")?;
-        expect_opt_bool(obj, &item_path, "enabled")?;
+        if let Some(val) = obj.get("enabled") {
+            if !val.is_boolean() {
+                return Err(format!(
+                    "字段 {} 类型错误：应为布尔值",
+                    field_path(&item_path, "enabled")
+                ));
+            }
+        }
         for cmd in ["action", "longPress"] {
             if let Some(v) = obj.get(cmd) {
                 validate_command_json(v, &field_path(&item_path, cmd))?;
@@ -914,10 +939,15 @@ fn validate_keyboard_object(
     if let Some(phrases) = obj.get("phrases").filter(|v| !v.is_null()) {
         expect_string_array_value(phrases, &field_path(prefix, "phrases"))?;
     }
-    if let Some(rec) = obj.get("recommendedSchemas") {
-        if !(allow_null_deletions && rec.is_null()) {
-            expect_string_array_value(rec, &field_path(prefix, "recommendedSchemas"))?;
-        }
+    if let Some(rec) = obj.get("recommendedSchemas").filter(|v| !v.is_null()) {
+        expect_string_array_value(rec, &field_path(prefix, "recommendedSchemas"))?;
+    }
+    if let Some(kb) = obj.get("keyboard").filter(|v| !v.is_null()) {
+        let kb_path = field_path(prefix, "keyboard");
+        let kb_obj = kb
+            .as_object()
+            .ok_or_else(|| format!("字段 {kb_path} 类型错误：应为对象"))?;
+        validate_keyboard_object(kb_obj, &kb_path, allow_null_deletions)?;
     }
     if let Some(tb) = obj.get("toolbarButtons").filter(|v| !v.is_null()) {
         validate_toolbar_buttons_field_json(tb, &field_path(prefix, "toolbarButtons"))?;
@@ -928,28 +958,41 @@ fn validate_keyboard_object(
     if let Some(groups) = obj.get("keyGroups").filter(|v| !v.is_null()) {
         validate_key_groups_field_json(groups, &field_path(prefix, "keyGroups"), allow_null_deletions)?;
     }
-    for field in ["rows", "asciiRows", "numberRows", "symbolRows"] {
+    if let Some(rows) = obj.get("rows").filter(|v| !v.is_null()) {
+        validate_rows_field_json(rows, &field_path(prefix, "rows"), true)?;
+    }
+    for field in ["asciiRows", "numberRows", "symbolRows"] {
         if let Some(rows) = obj.get(field).filter(|v| !v.is_null()) {
-            validate_rows_field_json(rows, &field_path(prefix, field))?;
+            validate_rows_field_json(rows, &field_path(prefix, field), false)?;
         }
     }
     for field in ["layers", "pages", "keyboards"] {
         if let Some(layers) = obj.get(field).filter(|v| !v.is_null()) {
-            validate_layers_field_json(layers, &field_path(prefix, field), allow_null_deletions)?;
+            validate_layers_field_json(layers, &field_path(prefix, field))?;
         }
     }
 
     Ok(())
 }
 
+fn parse_strict_main_partial(value: &Value) -> Result<(Value, PartialMobileLayout), String> {
+    let obj = value.as_object().ok_or("键盘配置根节点必须是对象")?;
+    validate_keyboard_object(obj, "", false)?;
+    let main_merged = strip_source_non_merged_fields(value);
+    let main_yaml = serde_yaml::to_string(&main_merged).map_err(|e| e.to_string())?;
+    let partial = parse_mobile_layout_yaml_strict(&main_yaml)?;
+    if !partial.has_valid_rows() {
+        return Err("键盘配置缺少有效的按键行（rows）".into());
+    }
+    Ok((main_merged, partial))
+}
+
 /// Validates field types on a keyboard document or resolved layout JSON, returning
-/// a clear Chinese error naming the offending field. Shared by share-text/file
-/// import, market preview/install/share, and saving.
+/// a clear Chinese error naming the offending field, then runs the same strict
+/// parser the keyboard process uses. Shared by share-text/file import, market
+/// preview/install/share, and saving.
 pub fn validate_keyboard_layout_value(value: &Value) -> Result<(), String> {
-    let obj = value
-        .as_object()
-        .ok_or("键盘配置根节点必须是对象")?;
-    validate_keyboard_object(obj, "", false)
+    parse_strict_main_partial(value).map(|_| ())
 }
 
 /// Validates field types on a keyboard variant object (allowing `null` deletions
@@ -961,42 +1004,15 @@ pub fn validate_keyboard_variant_value(value: &Value) -> Result<(), String> {
     validate_keyboard_object(obj, "", true)
 }
 
-fn validate_rows_matrix_json(value: &Value, require_non_empty: bool) -> Result<(), String> {
-    let rows = value.as_array().ok_or("按键行必须是数组")?;
-    if require_non_empty && rows.is_empty() {
-        return Err("缺少有效的按键行（rows）".into());
-    }
-    for row in rows {
-        let keys = row.as_array().ok_or("每一行必须是按键数组")?;
-        if require_non_empty && keys.is_empty() {
-            return Err("按键行不能为空".into());
-        }
-        for key in keys {
-            let obj = key.as_object().ok_or("按键必须是对象")?;
-            if !obj.get("label").is_some_and(Value::is_string) {
-                return Err("按键缺少字符串 label 字段".into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_layers_json(value: &Value, allow_null_deletions: bool) -> Result<(), String> {
-    let map = value.as_object().ok_or("layers 必须是对象")?;
-    for (name, layer) in map {
-        if name.trim().is_empty() {
-            return Err("layers 名称不能为空".into());
-        }
-        if allow_null_deletions && layer.is_null() {
-            continue;
-        }
-        if let Some(rows) = layer.as_object().and_then(|m| m.get("rows")) {
-            validate_rows_matrix_json(rows, false)?;
-        } else {
-            validate_rows_matrix_json(layer, false)?;
-        }
-    }
-    Ok(())
+/// Validates a keyboard variant object merged onto its main keyboard through
+/// both the field check and the strict keyboard layout parser.
+pub fn validate_keyboard_variant_against_main(
+    main_value: &Value,
+    variant_value: &Value,
+) -> Result<(), String> {
+    let variant_obj = variant_value.as_object().ok_or("键盘变体必须是对象")?;
+    let main_merged = strip_source_non_merged_fields(main_value);
+    merge_variant_value(&main_merged, variant_obj).map(|_| ())
 }
 
 fn default_layer_names() -> BTreeSet<String> {
@@ -1009,7 +1025,7 @@ fn default_layer_names() -> BTreeSet<String> {
 fn merge_variant_value(
     main_merged: &Value,
     variant_obj: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<(Value, PartialMobileLayout), String> {
     validate_keyboard_object(variant_obj, "", true)?;
     let mut merged = main_merged
         .as_object()
@@ -1078,8 +1094,7 @@ fn merge_variant_value(
                 }
             }
             "layers" => {
-                validate_layers_json(val, true)?;
-                let incoming = val.as_object().unwrap();
+                let incoming = val.as_object().ok_or("变体 layers 必须是对象")?;
                 let default_layers = default_layer_names();
                 let target = merged
                     .entry("layers")
@@ -1104,11 +1119,12 @@ fn merge_variant_value(
                 }
             }
             "rows" => {
-                validate_rows_matrix_json(val, true)?;
+                if val.as_array().is_none_or(Vec::is_empty) {
+                    return Err("变体缺少有效的按键行（rows）".into());
+                }
                 merged.insert(key.clone(), val.clone());
             }
             "asciiRows" | "numberRows" | "symbolRows" => {
-                validate_rows_matrix_json(val, false)?;
                 merged.insert(key.clone(), val.clone());
             }
             _ => {
@@ -1120,9 +1136,11 @@ fn merge_variant_value(
     let merged_value = Value::Object(merged);
     canonical_keyboard_json(&merged_value)?;
     let yaml = serde_yaml::to_string(&merged_value).map_err(|e| e.to_string())?;
-    serde_yaml::from_str::<PartialMobileLayout>(&yaml)
-        .map_err(|e| format!("变体字段解析失败: {e}"))?;
-    Ok(merged_value)
+    let partial = parse_mobile_layout_yaml_strict(&yaml)?;
+    if !partial.has_valid_rows() {
+        return Err("变体缺少有效的按键行（rows）".into());
+    }
+    Ok((merged_value, partial))
 }
 
 fn parse_stored_keyboard(
@@ -1136,19 +1154,8 @@ fn parse_stored_keyboard(
         return Err("键盘配置根节点必须是对象".into());
     }
     sanitize_json_key_gaps(&mut raw_value);
-    validate_keyboard_layout_value(&raw_value)?;
-
-    let main_merged = strip_source_non_merged_fields(&raw_value);
-    let has_rows = main_merged
-        .get("rows")
-        .or_else(|| main_merged.pointer("/keyboard/rows"))
-        .and_then(Value::as_array)
-        .is_some_and(|rows| !rows.is_empty() && rows.iter().any(|r| r.as_array().is_some_and(|k| !k.is_empty())));
-    if !has_rows {
-        return Err("键盘配置缺少有效的按键行（rows）".into());
-    }
-    let main_yaml = serde_yaml::to_string(&main_merged).map_err(|e| e.to_string())?;
-    let mut main_layout = resolve_mobile_layout_from_yaml_with_built_in(&main_yaml, built_in);
+    let (main_merged, main_partial) = parse_strict_main_partial(&raw_value)?;
+    let mut main_layout = resolve_mobile_layout_from_partial(main_partial, built_in);
     if main_layout.rows.is_empty() {
         return Err("键盘配置缺少有效的按键行（rows）".into());
     }
@@ -1208,16 +1215,9 @@ fn parse_stored_keyboard(
                     continue;
                 };
                 match merge_variant_value(&main_merged, variant_obj) {
-                    Ok(merged_value) => {
-                        let merged_yaml = match serde_yaml::to_string(&merged_value) {
-                            Ok(y) => y,
-                            Err(e) => {
-                                warnings.push(format!("已跳过变体 {variant_id}（{e}）"));
-                                continue;
-                            }
-                        };
+                    Ok((merged_value, variant_partial)) => {
                         let mut layout =
-                            resolve_mobile_layout_from_yaml_with_built_in(&merged_yaml, built_in);
+                            resolve_mobile_layout_from_partial(variant_partial, built_in);
                         if layout.rows.is_empty() || layout.rows.iter().any(Vec::is_empty) {
                             warnings.push(format!("已跳过变体 {variant_id}（按键行为空）"));
                             continue;
@@ -2037,17 +2037,6 @@ fn decode_keyboard_source(text: &str) -> Result<(Value, MobileLayout, Vec<String
             .and_then(|m| m.get("id"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        if let Some(rows) = object.get("rows") {
-            validate_rows_matrix_json(rows, true)?;
-        }
-        for optional_rows in ["asciiRows", "numberRows", "symbolRows"] {
-            if let Some(rows) = object.get(optional_rows).filter(|v| !v.is_null()) {
-                validate_rows_matrix_json(rows, false)?;
-            }
-        }
-        if let Some(layers) = object.get("layers").filter(|v| !v.is_null()) {
-            validate_layers_json(layers, false)?;
-        }
         (version, raw_id_opt)
     };
     if version > KEYBOARD_SOURCE_VERSION as u64 {
@@ -2869,10 +2858,8 @@ fn diff_variant_against_main(
 
     // Only write asciiRows if omitting it does not already resolve to the same English rows.
     if let Some(edited_ascii) = edited_fields.get("asciiRows") {
-        let without_ascii = merge_variant_value(main_merged_value, &variant)?;
-        let without_yaml = serde_yaml::to_string(&without_ascii).map_err(|e| e.to_string())?;
-        let resolved_without =
-            resolve_mobile_layout_from_yaml_with_built_in(&without_yaml, false);
+        let (_, resolved_partial) = merge_variant_value(main_merged_value, &variant)?;
+        let resolved_without = resolve_mobile_layout_from_partial(resolved_partial, false);
         let resolved_without_ascii =
             serde_json::to_value(&resolved_without.ascii_rows).map_err(|e| e.to_string())?;
         if &resolved_without_ascii != edited_ascii {
@@ -6290,6 +6277,177 @@ variants:
         assert_eq!(renamed.name, "改名中文键盘");
         delete_keyboard(&path, "我的键盘").unwrap();
         assert!(!dir_kb.join("我的键盘.yaml").exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finding5_strict_parser_catches_bypasses_and_keeps_released_null_compat() {
+        let (dir, path) = temp_keyboard_path("finding5-strict");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        let bypass_cases: Vec<(&str, Value)> = vec![
+            (
+                "toolbarButtons.label null",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b1", "name": "B1" },
+                    "toolbarButtons": [{"id": "rime", "label": null}],
+                    "rows": [[{"label": "X", "value": "x"}]]
+                }),
+            ),
+            (
+                "toolbarButtons.enabled null",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b2", "name": "B2" },
+                    "toolbarButtons": [{"id": "rime", "enabled": null}],
+                    "rows": [[{"label": "X", "value": "x"}]]
+                }),
+            ),
+            (
+                "mnemonic.hideRegularSlots null",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b3", "name": "B3" },
+                    "rows": [[{"label": "X", "mnemonic": {"hideRegularSlots": null}}]]
+                }),
+            ),
+            (
+                "keyboard wrapper bad height",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b4", "name": "B4" },
+                    "rows": [[{"label": "X", "value": "x"}]],
+                    "keyboard": { "height": "TALL", "rows": [[{"label": "Y"}]] }
+                }),
+            ),
+            (
+                "duplicate aliased height",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b5", "name": "B5" },
+                    "height": 240,
+                    "keyboardHeightDp": 250,
+                    "rows": [[{"label": "X", "value": "x"}]]
+                }),
+            ),
+            (
+                "duplicate aliased layers",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b5b", "name": "B5B" },
+                    "layers": { "a": [[{"label": "1"}]] },
+                    "pages": { "b": [[{"label": "2"}]] },
+                    "rows": [[{"label": "X", "value": "x"}]]
+                }),
+            ),
+            (
+                "missing rows",
+                serde_json::json!({
+                    "version": 2,
+                    "meta": { "id": "my.b6", "name": "B6" }
+                }),
+            ),
+        ];
+
+        for (label, doc) in &bypass_cases {
+            let json_str = doc.to_string();
+            let share_str = encode_test_share_string(&json_str);
+            assert!(
+                preview_keyboard_import(&path, &json_str).is_err(),
+                "file preview must refuse {label}"
+            );
+            assert!(
+                preview_keyboard_import(&path, &share_str).is_err(),
+                "share preview must refuse {label}"
+            );
+            assert!(
+                import_keyboard(&path, &json_str, false).is_err(),
+                "file import must refuse {label}"
+            );
+            assert!(
+                save_keyboard_document(&path, "my.save_check", &json_str, false).is_err(),
+                "save must refuse {label}"
+            );
+        }
+
+        // Variant with malformed keyboard wrapper must NOT silently become QWERTY26.
+        let bad_variant = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.bvar", "name": "BadVar", "variantName": "主" },
+            "rows": [[{"label": "M", "value": "m"}]],
+            "variants": [{
+                "id": "v1",
+                "name": "坏变体",
+                "keyboard": { "height": "TALL" }
+            }]
+        });
+        let preview = preview_keyboard_import(&path, &bad_variant.to_string()).unwrap();
+        assert!(
+            !preview.warnings.is_empty(),
+            "malformed variant must produce warning, not silently become QWERTY26"
+        );
+        let imp = import_keyboard(&path, &bad_variant.to_string(), false).unwrap();
+        let loaded = list_keyboards(&path)
+            .unwrap()
+            .into_iter()
+            .find(|k| k.id == imp.id)
+            .unwrap();
+        assert!(
+            loaded.variants.is_empty(),
+            "malformed variant must be skipped, never replaced by QWERTY26"
+        );
+
+        // Released reader compatibility: main-level recommendedSchemas: null and layers: { x: null } stay accepted.
+        let compat_kb = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.compat_null", "name": "Compat Null" },
+            "recommendedSchemas": null,
+            "layers": { "symbols_math": null },
+            "rows": [[{"label": "C", "value": "c"}]]
+        });
+        fs::write(
+            dir_kb.join("my.compat_null.yaml"),
+            serde_yaml::to_string(&compat_kb).unwrap(),
+        )
+        .unwrap();
+        let list = list_keyboards(&path).unwrap();
+        assert!(
+            list.iter().any(|k| k.id == "my.compat_null"),
+            "released null fields must remain readable in list_keyboards"
+        );
+        assert!(preview_keyboard_import(&path, &compat_kb.to_string()).is_ok());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finding7b_empty_inner_row_in_layer_is_refused_on_save_and_import() {
+        let (dir, path) = temp_keyboard_path("finding7b-empty-layer-row");
+        let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+        let mut edited: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        edited["layers"]["my_empty_row"] = serde_json::json!([[]]);
+        assert!(
+            save_keyboard_document(&path, &doc.id, &edited.to_string(), false).is_err(),
+            "save must refuse empty inner row inside layers"
+        );
+
+        let import_doc = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.empty_layer_row", "name": "Empty Layer Row" },
+            "rows": [[{"label": "a", "value": "a"}]],
+            "layers": { "custom": [[]] }
+        });
+        assert!(
+            preview_keyboard_import(&path, &import_doc.to_string()).is_err(),
+            "preview_keyboard_import must refuse empty inner row inside layers"
+        );
+        assert!(
+            import_keyboard(&path, &import_doc.to_string(), false).is_err(),
+            "import_keyboard must refuse empty inner row inside layers"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -1236,7 +1236,8 @@ fn validate_keyboard_rows_and_layers(
             .as_object()
             .ok_or_else(|| MarketError::invalid("键盘 layers 必须是 JSON 对象"))?;
         for layer_val in layers.values() {
-            if allow_null_layer_deletions && layer_val.is_null() {
+            let _ = allow_null_layer_deletions;
+            if layer_val.is_null() {
                 continue;
             }
             let layer_rows = layer_val
@@ -1385,7 +1386,7 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
                         return Err(MarketError::invalid("变体 keyGroups 必须是对象"));
                     }
                 }
-                keyboard_store::validate_keyboard_variant_value(variant)
+                keyboard_store::validate_keyboard_variant_against_main(value, variant)
                     .map_err(MarketError::invalid)?;
                 validate_keyboard_rows_and_layers(
                     variant_obj,
