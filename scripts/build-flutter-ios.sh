@@ -172,7 +172,8 @@ app_speech_symbols="$(xcrun nm -jU "$VERIFY_DIR/Payload/KeyTao.app/KeyTao" 2>/de
 grep -Fxq '_keytao_speech_open' <<<"$app_speech_symbols" || \
     die "KeyTao.app binary in finished IPA is missing _keytao_speech_open"
 kb_speech_symbols="$(xcrun nm -jU "$VERIFY_DIR/Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard" 2>/dev/null || true)"
-if grep -Fq 'keytao_speech_' <<<"$kb_speech_symbols" || \
+# keytao_speech_installed_model_json is core's model lookup, not the recognizer.
+if grep -Fxq '_keytao_speech_open' <<<"$kb_speech_symbols" || \
    strings "$VERIFY_DIR/Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard" | grep -Fq 'keytao_speech_open'; then
     die "KeyTaoKeyboard.appex must never link libkeytao_speech.a"
 fi
