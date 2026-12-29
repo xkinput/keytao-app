@@ -149,7 +149,32 @@ pub(crate) fn extract_archive(
     primary_schema: Option<&str>,
     max_expanded_bytes: u64,
 ) -> Result<Vec<InstalledFile>, String> {
-    let result = extract_archive_inner(archive_path, stage, primary_schema, max_expanded_bytes);
+    extract_archive_with_options(archive_path, stage, primary_schema, max_expanded_bytes, false)
+}
+
+pub(crate) fn extract_archive_prebuilt(
+    archive_path: &Path,
+    stage: &Path,
+    primary_schema: Option<&str>,
+    max_expanded_bytes: u64,
+) -> Result<Vec<InstalledFile>, String> {
+    extract_archive_with_options(archive_path, stage, primary_schema, max_expanded_bytes, true)
+}
+
+fn extract_archive_with_options(
+    archive_path: &Path,
+    stage: &Path,
+    primary_schema: Option<&str>,
+    max_expanded_bytes: u64,
+    allow_prebuilt_tables: bool,
+) -> Result<Vec<InstalledFile>, String> {
+    let result = extract_archive_inner(
+        archive_path,
+        stage,
+        primary_schema,
+        max_expanded_bytes,
+        allow_prebuilt_tables,
+    );
     if result.is_err() {
         let _ = fs::remove_dir_all(stage);
     }
@@ -161,6 +186,7 @@ fn extract_archive_inner(
     stage: &Path,
     primary_schema: Option<&str>,
     max_expanded_bytes: u64,
+    allow_prebuilt_tables: bool,
 ) -> Result<Vec<InstalledFile>, String> {
     let file = File::open(archive_path).map_err(|e| format!("无法打开压缩包：{e}"))?;
     let mut archive =
@@ -231,19 +257,29 @@ fn extract_archive_inner(
     let mut selected = Vec::new();
     for (index, relative) in mapped {
         let lower = relative.to_ascii_lowercase();
-        if lower.starts_with("build/")
-            && !is_orphan_prebuilt_bin(
-                &relative,
-                |candidate| all_non_build.contains(&candidate.to_ascii_lowercase()),
-                None::<&str>,
-            )
-        {
-            log_skipped_file(
-                primary_schema.unwrap_or("generic_rime"),
-                &relative,
-                "build_artifact",
-            );
-            continue;
+        if lower.starts_with("build/") {
+            let keep_prebuilt = if allow_prebuilt_tables {
+                let name = lower.strip_prefix("build/").unwrap_or("");
+                let stem = name.split('.').next().unwrap_or("");
+                !name.contains('/')
+                    && name.ends_with(".bin")
+                    && !stem.is_empty()
+                    && !all_non_build.contains(&format!("{stem}.dict.yaml"))
+            } else {
+                is_orphan_prebuilt_bin(
+                    &relative,
+                    |candidate| all_non_build.contains(&candidate.to_ascii_lowercase()),
+                    None::<&str>,
+                )
+            };
+            if !keep_prebuilt {
+                log_skipped_file(
+                    primary_schema.unwrap_or("generic_rime"),
+                    &relative,
+                    "build_artifact",
+                );
+                continue;
+            }
         }
         if selected.len() >= MAX_FILES {
             return Err("方案压缩包文件过多".into());

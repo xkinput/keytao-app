@@ -139,6 +139,10 @@ pub struct CdnEntry {
     pub source: String,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default, rename = "licenseNote")]
+    pub license_note: Option<String>,
     #[serde(default, rename = "unpackedSize")]
     pub unpacked_size: Option<u64>,
     #[serde(default, rename = "unpackedSha256")]
@@ -410,9 +414,14 @@ pub(crate) async fn wanxiang_package(variant: &str) -> Result<RemotePackage, Str
 }
 
 pub(crate) async fn addon_package(id: &str) -> Result<RemotePackage, String> {
+    let entry = addon_entry(id).await?;
+    package(entry.version, entry.source, entry.file).ok_or_else(|| MISSING_ENTRY.into())
+}
+
+pub(crate) async fn addon_entry(id: &str) -> Result<CdnEntry, String> {
     find(|mut manifest| {
         let entry = manifest.addons.entries.remove(id)?;
-        package(entry.version, entry.source, entry.file)
+        (!entry.version.trim().is_empty()).then_some(entry)
     })
     .await
 }
