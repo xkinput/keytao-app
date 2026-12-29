@@ -1242,7 +1242,7 @@ class KeytaoAnyFontInstrumentedTest {
                 permanentlyDenied = false,
                 voiceState = KeytaoVoiceInput.State.RECORDING,
             )
-            updateVoiceLevel(6f)
+            voiceBarView?.updateVoiceLevel(6f)
         }
         val (voiceBmp, voiceRecs) = renderView(voiceView, portraitWidthPx, totalDefH, iconTf)
         val voiceBarH = baseConfig.candidateBarHeightDp * density
