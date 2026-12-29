@@ -722,6 +722,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var keyGlassViews: [UIVisualEffectView] = []
     private final class FeedbackOverlayView: UIView {
         weak var owner: KeyTaoIOSKeyboardView?
+        var recordInvalidationsForTesting = false
+        var invalidatedRectsForTesting: [CGRect] = []
+        var fullRedrawCountForTesting = 0
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -735,13 +738,43 @@ final class KeyTaoIOSKeyboardView: UIView {
 
         required init?(coder: NSCoder) { nil }
 
+        override func setNeedsDisplay() {
+            if recordInvalidationsForTesting {
+                fullRedrawCountForTesting += 1
+            }
+            super.setNeedsDisplay()
+        }
+
+        override func setNeedsDisplay(_ rect: CGRect) {
+            if recordInvalidationsForTesting {
+                invalidatedRectsForTesting.append(rect)
+            }
+            super.setNeedsDisplay(rect)
+        }
+
         override func draw(_ rect: CGRect) {
-            owner?.drawKeyFeedbackOverlays()
+            owner?.drawKeyFeedbackOverlays(in: rect)
         }
     }
 
     private let dismissKeyboardButton = UIButton(type: .system)
     private let feedbackOverlayView = FeedbackOverlayView()
+    private var feedbackOverlayState = KeyTaoFeedbackOverlayDirtyState()
+    var recordInvalidationsForTesting = false {
+        didSet {
+            feedbackOverlayView.recordInvalidationsForTesting = recordInvalidationsForTesting
+            if recordInvalidationsForTesting {
+                keyboardInvalidatedRectsForTesting.removeAll()
+                keyboardFullRedrawCountForTesting = 0
+                feedbackOverlayView.invalidatedRectsForTesting.removeAll()
+                feedbackOverlayView.fullRedrawCountForTesting = 0
+            }
+        }
+    }
+    private(set) var keyboardInvalidatedRectsForTesting: [CGRect] = []
+    private(set) var keyboardFullRedrawCountForTesting = 0
+    var overlayInvalidatedRectsForTesting: [CGRect] { feedbackOverlayView.invalidatedRectsForTesting }
+    var overlayFullRedrawCountForTesting: Int { feedbackOverlayView.fullRedrawCountForTesting }
     private var alternatePanelTapTouch: (tapID: ObjectIdentifier, ownerID: ObjectIdentifier)?
     var replacesToolbarWithCloudBar = false {
         didSet {
@@ -2000,32 +2033,51 @@ final class KeyTaoIOSKeyboardView: UIView {
         let frame = host === self ? bounds : convert(bounds, to: host)
         if feedbackOverlayView.frame != frame {
             feedbackOverlayView.frame = frame
+            feedbackOverlayState.reset()
         }
     }
 
-    private var hasKeyFeedbackOverlay: Bool {
-        guard !candidatePanelExpanded else { return false }
-        return activeTouches.values.contains { touch in
-            touch.alternatePanel != nil || previewText(for: touch) != nil
-        }
+    private func alternatePanelDrawingBounds(_ rect: CGRect) -> CGRect {
+        let base = keyDrawingBounds(rect)
+        return base.union(base.offsetBy(dx: 0, dy: 6))
     }
 
-    private func syncFeedbackOverlay(dirtyRect: CGRect? = nil) {
-        let visible = hasKeyFeedbackOverlay
-        let wasHidden = feedbackOverlayView.isHidden
-        feedbackOverlayView.isHidden = !visible
-        guard visible else { return }
-        syncFeedbackOverlayFrame()
-        if let host = feedbackOverlayView.superview {
-            if host === self {
-                bringSubviewToFront(feedbackOverlayView)
+    private func currentFeedbackOverlayRect() -> CGRect? {
+        guard !candidatePanelExpanded else { return nil }
+        var unionRect: CGRect?
+        for touch in activeTouches.values {
+            let rect: CGRect
+            if let panel = touch.alternatePanel {
+                rect = alternatePanelDrawingBounds(panel.rect)
+            } else if previewText(for: touch) != nil {
+                rect = bubbleDrawingBounds(keyPreviewRect(for: touch.key))
             } else {
-                host.bringSubviewToFront(feedbackOverlayView)
+                continue
             }
+            unionRect = unionRect.map { $0.union(rect) } ?? rect
         }
-        if wasHidden || dirtyRect == nil {
-            feedbackOverlayView.setNeedsDisplay()
-        } else if let dirtyRect {
+        return unionRect
+    }
+
+    private func syncFeedbackOverlay() {
+        let transition = feedbackOverlayState.sync(currentRect: currentFeedbackOverlayRect())
+        if transition.isHidden {
+            if let dirtyRect = transition.dirtyRect {
+                feedbackOverlayView.setNeedsDisplay(dirtyRect)
+            }
+            if !feedbackOverlayView.isHidden {
+                feedbackOverlayView.isHidden = true
+            }
+            return
+        }
+        syncFeedbackOverlayFrame()
+        if feedbackOverlayView.isHidden {
+            feedbackOverlayView.isHidden = false
+        }
+        if let host = feedbackOverlayView.superview, host.subviews.last !== feedbackOverlayView {
+            host.bringSubviewToFront(feedbackOverlayView)
+        }
+        if let dirtyRect = transition.dirtyRect {
             feedbackOverlayView.setNeedsDisplay(dirtyRect)
         }
     }
@@ -2415,13 +2467,17 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     override func setNeedsDisplay() {
+        if recordInvalidationsForTesting {
+            keyboardFullRedrawCountForTesting += 1
+        }
         super.setNeedsDisplay()
-        syncFeedbackOverlay()
     }
 
     override func setNeedsDisplay(_ rect: CGRect) {
+        if recordInvalidationsForTesting {
+            keyboardInvalidatedRectsForTesting.append(rect)
+        }
         super.setNeedsDisplay(rect)
-        syncFeedbackOverlay(dirtyRect: rect)
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -2553,7 +2609,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             activeTouches[id] = touch
             dispatchKeyCommand(resolveLongPressCommand(touch.key.spec))
         }
-        setNeedsDisplay()
+        syncFeedbackOverlay()
+        setNeedsDisplay(keyDrawingBounds(touch.key.rect))
     }
 
     func tapForTesting(at point: CGPoint, timestamp: TimeInterval = 1.0) {
@@ -2791,6 +2848,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         backgroundColor = .clear
         rebuildInteractiveRects()
         layoutCandidateBackdrop()
+        syncFeedbackOverlay()
         setNeedsDisplay()
     }
 
@@ -3773,13 +3831,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 if keyChanged || previousPreview != updatedPreview {
                     #if canImport(UIKit)
                     prunePressFxSnapshots()
+                    syncFeedbackOverlay()
                     #endif
-                    if previousPreview != nil {
-                        setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: currentTouch.key)))
-                    }
-                    if updatedPreview != nil {
-                        setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: updatedTouch.key)))
-                    }
                 }
             } else {
                 invalidateKeyTouchFeedback(currentTouch)
@@ -3791,7 +3844,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let panel = currentTouch.alternatePanel {
             updateAlternateSelection(identifier: identifier, at: point)
             if panel.selectedIndex != activeTouches[identifier]?.alternatePanel?.selectedIndex {
-                setNeedsDisplay(keyDrawingBounds(panel.rect))
+                #if canImport(UIKit)
+                syncFeedbackOverlay()
+                #endif
             }
             return
         }
@@ -3846,7 +3901,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         defer { if hasPressFx { wakePressFxReleases() } }
         #endif
         if touch.stackDrag != nil { updateKeyTouchMove(identifier: identifier, point: point) }
-        invalidateKeyTouchFeedback(touch)
+        setNeedsDisplay(keyDrawingBounds(touch.key.rect))
         activeTouches.move(identifier) { $0.currentTouchPoint = point }
         if activeTouches[identifier]?.backspaceGestureConsumed == true {
             _ = handleBackspaceDrag(identifier: identifier, at: point)
@@ -4246,31 +4301,29 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func updateAlternatePanelTapSelection(ownerID: ObjectIdentifier, at point: CGPoint) {
         var changed = false
-        var dirtyRect: CGRect?
+        var needsOverlaySync = false
         activeTouches.move(ownerID) { touch in
             guard var panel = touch.alternatePanel else { return }
             let nextIndex = alternatePanelItemIndex(in: panel, at: point)
             if panel.selectedIndex != nextIndex {
                 panel.selectedIndex = nextIndex
                 changed = nextIndex != nil
-                dirtyRect = keyDrawingBounds(panel.rect)
+                needsOverlaySync = true
             }
             touch.alternatePanel = panel
         }
         if changed {
             performSelectionFeedback()
         }
-        if let dirtyRect {
-            setNeedsDisplay(dirtyRect)
+        if needsOverlaySync {
+            syncFeedbackOverlay()
         }
     }
 
     private func finishAlternatePanelTap(ownerID: ObjectIdentifier, at point: CGPoint) {
         var committedCommand: KeyTaoKeyCommand?
-        var dirtyRect: CGRect?
         activeTouches.move(ownerID) { touch in
             guard let panel = touch.alternatePanel else { return }
-            dirtyRect = keyDrawingBounds(panel.rect)
             if let index = alternatePanelItemIndex(in: panel, at: point) {
                 committedCommand = panel.options[index].command
                 touch.alternatePanel = nil
@@ -4281,9 +4334,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             performSelectionFeedback(playSound: false)
             dispatchKeyCommand(command)
             clearOneShotShift(after: command)
-        }
-        if let dirtyRect {
-            setNeedsDisplay(dirtyRect)
         }
         syncFeedbackOverlay()
     }
@@ -8334,11 +8384,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func drawKeyFeedbackOverlays() {
+    private func drawKeyFeedbackOverlays(in dirtyRect: CGRect) {
+        feedbackOverlayState.didDraw(rect: dirtyRect, currentRect: currentFeedbackOverlayRect())
+        guard !candidatePanelExpanded else { return }
         for touch in activeTouches.values {
             if let panel = touch.alternatePanel {
+                guard dirtyRect.intersects(alternatePanelDrawingBounds(panel.rect)) else { continue }
                 drawAlternatePanel(panel)
             } else if let text = previewText(for: touch) {
+                guard dirtyRect.intersects(bubbleDrawingBounds(keyPreviewRect(for: touch.key))) else { continue }
                 drawKeyPreview(for: touch.key, text: text, isEditAction: previewIsEditAction(for: touch))
             }
         }
@@ -8451,11 +8505,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func invalidateKeyTouchFeedback(_ touch: ActiveTouch) {
         setNeedsDisplay(keyDrawingBounds(touch.key.rect))
-        if let panel = touch.alternatePanel {
-            setNeedsDisplay(keyDrawingBounds(panel.rect))
-        } else if previewText(for: touch) != nil {
-            setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: touch.key)))
-        }
+        syncFeedbackOverlay()
     }
 
     private func keyPreviewRect(for key: KeyRect) -> CGRect {
@@ -11358,7 +11408,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     @objc private func stepMotionAnimations(_ displayLink: CADisplayLink) {
         let now = CACurrentMediaTime()
         var needsAnotherFrame = false
-        if contentTransitionProgress < 1 {
+        let hadContentTransition = contentTransitionProgress < 1
+        if hadContentTransition {
             let elapsed = max(0, now - contentTransitionStartTime)
             if contentTransitionDuration <= 0 || elapsed >= contentTransitionDuration {
                 contentTransitionProgress = 1
@@ -11369,6 +11420,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
         let popupDuration = theme.mobile.keyboard.resolvedPopupEnterDuration
+        let hasOpenAlternatePanel = activeTouches.values.contains { $0.alternatePanel != nil }
         let popupAnimating = popupDuration > 0 && activeTouches.values.contains { touch in
             guard let panel = touch.alternatePanel else { return false }
             return (now - panel.openedAt) < popupDuration
@@ -11376,7 +11428,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         if popupAnimating {
             needsAnotherFrame = true
         }
-        setNeedsDisplay()
+        if hadContentTransition {
+            setNeedsDisplay()
+        }
+        if hasOpenAlternatePanel {
+            syncFeedbackOverlay()
+        }
         if !needsAnotherFrame {
             stopMotionDisplayLink()
         }
@@ -12285,6 +12342,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         activeTouches.begin(touch, for: id)
         keyPressAnimations[index] = KeyPressAnimationState(progress: 1, startProgress: 1, target: 1, elapsed: 1)
+        syncFeedbackOverlay()
         setNeedsDisplay()
     }
 
@@ -12593,7 +12651,10 @@ final class KeyTaoIOSKeyboardView: UIView {
                 self.clearOneShotShift(after: command)
             }
             self.performConfiguredHaptic(strong: true, playSound: false)
-            self.setNeedsDisplay()
+            self.syncFeedbackOverlay()
+            if options.isEmpty {
+                self.setNeedsDisplay()
+            }
         }
         touch.longPressWorkItem = workItem
         activeTouches[identifier] = touch

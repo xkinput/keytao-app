@@ -3034,6 +3034,74 @@ do {
             let dakutenElem = keyElems.first { $0.accessibilityLabel == "浊音、半浊音、小假名" }!
             expect((dakutenElem.accessibilityCustomActions ?? []).isEmpty, "non-4-way key has no flick custom actions")
         }
+
+        // Fault 5: overlay redraws only dirty union rects, keyboard view never mirrors setNeedsDisplay(_:)
+        // or invalidates bubble rects, and fittedFont is cached across frames.
+        do {
+            for (width, height, device) in [(CGFloat(393), CGFloat(288), "iPhone"), (CGFloat(1024), CGFloat(330), "iPad")] {
+                let spy = SpyDelegate()
+                var cfg = config
+                cfg.keyboardHeightDp = height - 50
+                cfg.candidateBarHeightDp = 50
+                cfg.keyPreviewEnabled = true
+                let v = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+                v.delegate = spy
+                v.frame = CGRect(x: 0, y: 0, width: width, height: height)
+                v.layoutSubviews()
+                let keys = (v.accessibilityElements ?? [])
+                    .compactMap { $0 as? UIAccessibilityElement }
+                    .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+                let aRect = keys.first { $0.accessibilityLabel == "a" }!.accessibilityFrameInContainerSpace
+                let kRect = keys.first { $0.accessibilityLabel == "k" }!.accessibilityFrameInContainerSpace
+
+                v.recordInvalidationsForTesting = true
+                // Mirrored setNeedsDisplay(_:) on keyboard view must NOT touch overlay.
+                v.setNeedsDisplay(CGRect(x: 0, y: 0, width: 120, height: 40))
+                expect(v.overlayInvalidatedRectsForTesting.isEmpty && v.overlayFullRedrawCountForTesting == 0,
+                       "[\(device)] setNeedsDisplay(_:) on keyboard view must not mirror into overlay")
+
+                // Single key tap: zero full redraws; keyboard invalidates key only; overlay invalidates bubble only.
+                v.recordInvalidationsForTesting = true
+                let t1 = NSObject(); let id1 = ObjectIdentifier(t1)
+                v.touchDownForTesting(id: id1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 1.0)
+                let bubbleRect = v.previewRectForTesting(id: id1)!
+                let kbDownArea = v.keyboardInvalidatedRectsForTesting.reduce(CGFloat(0)) { $0 + $1.width * $1.height }
+                let ovDownArea = v.overlayInvalidatedRectsForTesting.reduce(CGFloat(0)) { $0 + $1.width * $1.height }
+                expect(v.overlayFullRedrawCountForTesting == 0 && v.keyboardFullRedrawCountForTesting == 0,
+                       "[\(device)] key DOWN triggers zero full-view redraws")
+                expect(v.keyboardInvalidatedRectsForTesting.allSatisfy { $0.minY >= aRect.minY - 12 },
+                       "[\(device)] keyboard view does not invalidate the bubble rect above key 'a'")
+                expect(!v.overlayInvalidatedRectsForTesting.isEmpty && v.overlayInvalidatedRectsForTesting.allSatisfy { $0.contains(bubbleRect) && $0.width * $0.height < 12000 },
+                       "[\(device)] overlay DOWN invalidates only bubble bounds (got \(v.overlayInvalidatedRectsForTesting))")
+
+                v.touchUpForTesting(id: id1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 1.05)
+                expect(v.overlayFullRedrawCountForTesting == 0 && v.keyboardFullRedrawCountForTesting == 0,
+                       "[\(device)] key UP triggers zero full-view redraws")
+                expect(v.feedbackOverlayViewForTesting.isHidden, "[\(device)] overlay hides on release")
+
+                // Two-thumb rollover: release of thumb 1 while thumb 2 is held never full-redraws overlay.
+                v.recordInvalidationsForTesting = true
+                let r1 = NSObject(); let rid1 = ObjectIdentifier(r1)
+                let r2 = NSObject(); let rid2 = ObjectIdentifier(r2)
+                v.touchDownForTesting(id: rid1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 2.0)
+                v.touchDownForTesting(id: rid2, at: CGPoint(x: kRect.midX, y: kRect.midY), timestamp: 2.02)
+                v.touchUpForTesting(id: rid1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 2.05)
+                v.touchUpForTesting(id: rid2, at: CGPoint(x: kRect.midX, y: kRect.midY), timestamp: 2.08)
+                expect(v.overlayFullRedrawCountForTesting == 0,
+                       "[\(device)] two-thumb rollover triggers zero full-view overlay redraws")
+            }
+
+            // fittedFont caches by (text, font, width, height) so repeated preview draws do 0 re-measurements.
+            let sampleFont = UIFont.systemFont(ofSize: 24, weight: .regular)
+            let sampleRect = CGRect(x: 0, y: 0, width: 42, height: 52)
+            _ = KeyTaoIOSTextMetrics.fittedFont("゛゜小", font: sampleFont, in: sampleRect)
+            let countAfterFirst = KeyTaoIOSTextMetrics.uncachedFittedFontCount
+            for _ in 0..<20 {
+                _ = KeyTaoIOSTextMetrics.fittedFont("゛゜小", font: sampleFont, in: sampleRect)
+            }
+            expect(KeyTaoIOSTextMetrics.uncachedFittedFontCount == countAfterFirst,
+                   "fittedFont cache must prevent re-measuring on repeated frames")
+        }
     }
 }
 
