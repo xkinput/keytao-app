@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/platform/android_host.dart';
 import 'package:keytao/src/rust/api/core.dart'
     show DesktopEnglishSwitchKeyDto, DesktopSwitcherHotkeyDto;
@@ -67,9 +68,28 @@ class SyncCore implements RustLibApi {
   Completer<void>? uploadRelease;
   Completer<void>? applyStarted;
   Completer<void>? applyRelease;
+  Completer<void>? setPreferencesStarted;
+  Completer<void>? setPreferencesRelease;
+  Completer<void>? applySettingsStarted;
+  Completer<void>? applySettingsRelease;
+  Completer<void>? cloudPredStarted;
+  Completer<void>? cloudPredRelease;
+  Completer<void>? listCloudPackagesStarted;
+  Completer<void>? listCloudPackagesRelease;
   bool failNextSettingsWrite = false;
+  bool failNextUpload = false;
+  bool failNextApply = false;
+  bool failNextUploadCloudPackage = false;
   bool exportFromSavedSettings = false;
   int loginAccountId = 1;
+  MobileKeySoundSettingsDto keySounds = const MobileKeySoundSettingsDto(
+    enabled: false,
+    volume: 100,
+    profile: 'system',
+    library_: [],
+    soundsDir: '',
+    message: '',
+  );
 
   ThemeAdjustmentsDto get activeAdjustment =>
       adjustments[unchosen ? 'default' : activeTheme] ??
@@ -202,6 +222,17 @@ class SyncCore implements RustLibApi {
           invocation.namedArguments[#colorScheme] as UiColorSchemeDto;
       writtenAccent = invocation.namedArguments[#accentColor] as String?;
       writtenChangedFields = invocation.namedArguments[#changedFields] as int?;
+      if (applySettingsRelease != null) {
+        final started = applySettingsStarted;
+        final release = applySettingsRelease!;
+        applySettingsStarted = null;
+        applySettingsRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return ui;
+        }();
+      }
       return Future<ImeUiSettingsDto>.value(ui);
     }
     if (method.contains('ApplyTheme')) {
@@ -218,21 +249,37 @@ class SyncCore implements RustLibApi {
       return Future<String>.value(jsonEncode(sync.syncStateJson()));
     }
     if (method.contains('SetSchemeSyncPreferences')) {
-      if (failNextSettingsWrite) {
-        failNextSettingsWrite = false;
-        return Future<String>.error(StateError('disk write failed'));
-      }
       final rawJson = invocation.namedArguments[#settingsJson] as String?;
       final decoded = rawJson == null
           ? null
           : Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
-      final next = sync.setPreferences(
-        follow: invocation.namedArguments[#followAccountSync] as bool?,
-        schemeKey: invocation.namedArguments[#schemeKey] as String?,
-        sync: invocation.namedArguments[#sync_] as bool?,
-        settingsPayload: decoded,
-      );
-      return Future<String>.value(jsonEncode(next));
+      final follow = invocation.namedArguments[#followAccountSync] as bool?;
+      final schemeKey = invocation.namedArguments[#schemeKey] as String?;
+      final syncArg = invocation.namedArguments[#sync_] as bool?;
+      final shouldFail = failNextSettingsWrite;
+      if (shouldFail) failNextSettingsWrite = false;
+      Future<String> finish() async {
+        if (shouldFail) throw StateError('disk write failed');
+        final next = sync.setPreferences(
+          follow: follow,
+          schemeKey: schemeKey,
+          sync: syncArg,
+          settingsPayload: decoded,
+        );
+        return jsonEncode(next);
+      }
+      if (setPreferencesRelease != null) {
+        final started = setPreferencesStarted;
+        final release = setPreferencesRelease!;
+        setPreferencesStarted = null;
+        setPreferencesRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return finish();
+        }();
+      }
+      return finish();
     }
     if (method.contains('AccountLogin')) {
       sync.switchAccount(loginAccountId);
@@ -284,7 +331,20 @@ class SyncCore implements RustLibApi {
     if (method.contains('ApplySchemeProfile')) {
       final raw = jsonDecode(invocation.namedArguments[#profileJson] as String)
           as Map<String, dynamic>;
-      final begun = sync.beginApply(raw);
+      final shouldFail = failNextApply;
+      if (shouldFail) failNextApply = false;
+      final begun = shouldFail ? null : sync.beginApply(raw);
+      Future<String> finish() async {
+        if (shouldFail) throw StateError('请先登录 KeyTao 账号');
+        return jsonEncode(
+          sync.finishApply(
+            expectedRevision: begun!.expectedRevision,
+            expectedAccount: begun.account,
+            profile: begun.profile,
+            cloudUpdateAt: begun.cloudUpdateAt,
+          ),
+        );
+      }
       if (applyRelease != null) {
         final started = applyStarted;
         final release = applyRelease!;
@@ -293,38 +353,52 @@ class SyncCore implements RustLibApi {
         return () async {
           if (started != null && !started.isCompleted) started.complete();
           await release.future;
-          return jsonEncode(
-            sync.finishApply(
-              expectedRevision: begun.expectedRevision,
-              expectedAccount: begun.account,
-              profile: begun.profile,
-              cloudUpdateAt: begun.cloudUpdateAt,
-            ),
-          );
+          return finish();
         }();
       }
-      return Future<String>.value(
-        jsonEncode(
-          sync.finishApply(
-            expectedRevision: begun.expectedRevision,
-            expectedAccount: begun.account,
-            profile: begun.profile,
-            cloudUpdateAt: begun.cloudUpdateAt,
-          ),
-        ),
-      );
+      return finish();
     }
     if (method.contains('ListInstalledPackages')) {
       return Future<List<InstalledPackageDto>>.value([]);
     }
     if (method.contains('ListCloudPackages')) {
+      if (listCloudPackagesRelease != null) {
+        final started = listCloudPackagesStarted;
+        final release = listCloudPackagesRelease!;
+        listCloudPackagesStarted = null;
+        listCloudPackagesRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return '[]';
+        }();
+      }
       return Future<String>.value('[]');
     }
     if (method.contains('UploadCloudPackage')) {
-      return Future<String>.value('{}');
+      final shouldFail = failNextUploadCloudPackage;
+      if (shouldFail) failNextUploadCloudPackage = false;
+      Future<String> finish() async {
+        if (shouldFail) throw StateError('请先登录 KeyTao 账号');
+        return '{}';
+      }
+      if (uploadRelease != null) {
+        final started = uploadStarted;
+        final release = uploadRelease!;
+        uploadStarted = null;
+        uploadRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return finish();
+        }();
+      }
+      return finish();
     }
     if (method.contains('UploadSchemeProfile')) {
       final snap = sync.snapshot();
+      final shouldFail = failNextUpload;
+      if (shouldFail) failNextUpload = false;
       final exported = exportFromSavedSettings
           ? <String, dynamic>{
               ...profile,
@@ -336,6 +410,7 @@ class SyncCore implements RustLibApi {
       final targetCloud =
           snap.account == null ? null : cloudsByAccount[snap.account];
       Future<String> finish() async {
+        if (shouldFail) throw StateError('请先登录 KeyTao 账号');
         final ts = targetCloud?.put(exported) ?? '2026-11-11T08:00:00Z';
         return jsonEncode(
           sync.finishUpload(
@@ -358,6 +433,42 @@ class SyncCore implements RustLibApi {
         }();
       }
       return finish();
+    }
+    if (method.contains('GetCloudPredictionSettings')) {
+      const dto = CloudPredictionSettingsDto(
+        enabled: true,
+        composing: true,
+        trigger: CloudPredictionTriggerDto.auto,
+        delayMs: 300,
+        digitSelect: false,
+        contextChars: 4,
+      );
+      if (cloudPredRelease != null) {
+        final started = cloudPredStarted;
+        final release = cloudPredRelease!;
+        cloudPredStarted = null;
+        cloudPredRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return dto;
+        }();
+      }
+      return Future<CloudPredictionSettingsDto>.value(dto);
+    }
+    if (method.contains('SetMobileKeySoundSettings')) {
+      keySounds = MobileKeySoundSettingsDto(
+        enabled: invocation.namedArguments[#enabled] as bool,
+        volume: invocation.namedArguments[#volume] as int,
+        profile: invocation.namedArguments[#profile] as String,
+        library_: const [],
+        soundsDir: '',
+        message: '',
+      );
+      return Future<MobileKeySoundSettingsDto>.value(keySounds);
+    }
+    if (method.contains('GetMobileKeySoundSettings')) {
+      return Future<MobileKeySoundSettingsDto>.value(keySounds);
     }
     if (method.contains('GetDesktopEnglishSwitchKey')) {
       return Future<DesktopEnglishSwitchKeyDto>.value(
@@ -992,7 +1103,10 @@ void main() {
             if (step.containsKey('sync_dirty')) {
               payload['_sync_dirty'] = step['sync_dirty'];
             }
-            fake.setPreferences(settingsPayload: payload);
+            final res = fake.setPreferences(settingsPayload: payload);
+            if (step.containsKey('expect_was_dirty')) {
+              expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+            }
           case 'meta':
             final payload = <String, dynamic>{'_meta_only': true};
             if (step.containsKey('sync_dirty')) {
@@ -1004,7 +1118,10 @@ void main() {
             if (step['ack_account'] case final int acc) {
               payload['_ack_account'] = acc;
             }
-            fake.setPreferences(settingsPayload: payload);
+            final res = fake.setPreferences(settingsPayload: payload);
+            if (step.containsKey('expect_was_dirty')) {
+              expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+            }
           case 'change_active_scheme':
             fake.setActiveScheme(step['scheme'] as String?);
           case 'install_package':
@@ -1018,13 +1135,35 @@ void main() {
             fake.switchAccount(null);
           case 'ack':
             final snap = snaps[step['from'] as String]!;
+            final omitAccount = step['omit_account'] == true;
             final payload = <String, dynamic>{
               '_meta_only': true,
               '_ack_revision': snap.revision,
               if (step['sync_at'] case final String ts) '_ack_sync_at': ts,
-              if (snap.account != null) '_ack_account': snap.account,
+              if (!omitAccount && snap.account != null)
+                '_ack_account': snap.account,
             };
-            fake.setPreferences(settingsPayload: payload);
+            final res = fake.setPreferences(settingsPayload: payload);
+            if (step.containsKey('expect_was_dirty')) {
+              expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+            }
+          case 'apply':
+            final rawProfile = <String, dynamic>{
+              'version': 1,
+              'active_scheme': null,
+              'packages': const <dynamic>[],
+              'settings': Map<String, dynamic>.from(step['settings'] as Map),
+              if (step['base_from'] case final String tag)
+                '_base_revision': snaps[tag]!.revision,
+              if (step['sync_at'] case final String ts) '_cloud_update_at': ts,
+            };
+            final begun = fake.beginApply(rawProfile);
+            fake.finishApply(
+              expectedRevision: begun.expectedRevision,
+              expectedAccount: begun.account,
+              profile: begun.profile,
+              cloudUpdateAt: begun.cloudUpdateAt,
+            );
           case 'assert':
             final state = fake.syncStateJson();
             expect(state['profile_dirty'], step['dirty'], reason: ctx);
@@ -1419,6 +1558,379 @@ void main() {
       await tester.pump();
       expect(cloud.uploads, uploadsBefore + 1);
       expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'scheduleSchemeProfileSync during _applyCloudSettings keeps dirty via _base_revision',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      final settingsStarted = Completer<void>();
+      final settingsRelease = Completer<void>();
+      api
+        ..applySettingsStarted = settingsStarted
+        ..applySettingsRelease = settingsRelease;
+
+      final applying = controller.applyCloudProfile();
+      await settingsStarted.future;
+
+      // Foreign mark arrives during _applyCloudSettings (BEFORE core.applySchemeProfile).
+      controller.scheduleSchemeProfileSync();
+      await tester.pump();
+
+      settingsRelease.complete();
+      expect(await applying, isTrue);
+      expect(api.sync.profileDirty, isTrue);
+
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(cloud.uploads, uploadsBefore + 1);
+      expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'edits during applyCloudProfile: setSchemeHidden and key sounds refused, library filters wait and persist',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      api.sync.settings = {
+        'hidden_schemes': ['xmjd'],
+      };
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'hidden_schemes': ['xmjd'],
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'auto',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+      expect(controller.hiddenSchemes, contains('xmjd'));
+
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease;
+
+      final applying = controller.applyCloudProfile();
+      await applyStarted.future;
+
+      // 1. Unhiding during applyCloudProfile must be refused (never shown as done then lost).
+      await controller.setSchemeHidden('xmjd', false);
+      expect(controller.hiddenSchemes, contains('xmjd'));
+
+      // 2. Key sounds during applyCloudProfile must be refused.
+      expect(
+        await controller.saveMobileKeySounds(
+          enabled: true,
+          volume: 80,
+          profile: 'mechanical_blue',
+        ),
+        isFalse,
+      );
+      expect(api.keySounds.profile, 'system');
+
+      // 3. Library filter edit waits for applyCloudProfile to finish and writes on top.
+      controller.schemeLibraryTags
+        ..clear()
+        ..add(SchemeLibraryTag.mine);
+      final saveFilters = controller.saveSchemeLibraryPreferences();
+      await tester.pump();
+
+      applyRelease.complete();
+      expect(await applying, isTrue);
+      await saveFilters;
+
+      expect(controller.hiddenSchemes, contains('xmjd'));
+      expect(api.sync.settings['hidden_schemes'], ['xmjd']);
+      expect(
+        (api.sync.settings['scheme_library'] as Map?)?['tags'],
+        ['mine'],
+      );
+      expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'checkCloudProfileAfterLogin uses hydrating write was_dirty so queued edit is not cleared',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.macos'};
+      api.sync.accountId = 1;
+      // Old-writer cloud profile (no theme_adjustments).
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'desktop_english_switch_key': 'shift',
+          'desktop_switcher_hotkey': 'F4',
+          'ime_ui': {
+            'theme_id': 'keytao.macos',
+            'color_scheme': 'auto',
+            'embedded_composition': true,
+            'hide_candidate_panel': true,
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      // Hold Write 1 (library prefs) in _schemeSettingsWrite.
+      final write1Started = Completer<void>();
+      final write1Release = Completer<void>();
+      api
+        ..setPreferencesStarted = write1Started
+        ..setPreferencesRelease = write1Release;
+      final write1 = controller.saveSchemeLibraryPreferences();
+      await write1Started.future;
+
+      // Queue Write 2 (theme adjustment) behind Write 1 before login check runs.
+      final write2 = controller.setThemeAdjustment('accentColor', '#D87A32');
+      await tester.pump();
+
+      // Start login check while Write 1 still holds the queue (core is still clean!).
+      final check = controller.reloadAccountSession();
+      await tester.pump();
+
+      // Release Write 1 -> Write 2 marks core dirty -> Write 3 hydrates and sees was_dirty=true.
+      write1Release.complete();
+      await Future.wait([write1, write2, check]);
+
+      expect(api.sync.profileDirty, isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(cloud.uploads, uploadsBefore + 1);
+      expect(api.sync.profileDirty, isFalse);
+      expect(
+        ((api.sync.settings['ime_ui'] as Map?)?['theme_adjustments']
+            as Map?)?['accentColor'],
+        '#D87A32',
+      );
+    },
+  );
+
+  testWidgets(
+    '_schemeCloudAction does not leak error onto another account after switch',
+    (tester) async {
+      final cloudA = AccountCloud();
+      final cloudB = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloudA
+        ..cloudsByAccount[2] = cloudB
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+
+      // 1. Non-modal upload fails after A -> B switch: B must see schemeSyncError == null.
+      final uploadStarted = Completer<void>();
+      final uploadRelease = Completer<void>();
+      api
+        ..failNextUpload = true
+        ..uploadStarted = uploadStarted
+        ..uploadRelease = uploadRelease;
+      final uploading = controller.uploadSchemeProfile();
+      await uploadStarted.future;
+
+      api.sync.switchAccount(2);
+      await controller.reloadAccountSession(checkSchemeProfile: false);
+      expect(controller.accountUser?.id, 2);
+
+      uploadRelease.complete();
+      expect(await uploading, isFalse);
+      expect(controller.accountUser?.id, 2);
+      expect(controller.schemeSyncError, isNull);
+
+      // 2. Modal uploadCloudPackage fails after B -> A switch: A must see cloudTransferError == null.
+      final modalStarted = Completer<void>();
+      final modalRelease = Completer<void>();
+      api
+        ..failNextUploadCloudPackage = true
+        ..uploadStarted = modalStarted
+        ..uploadRelease = modalRelease;
+      final uploadingPkg = controller.uploadCloudPackage('xmjd');
+      await modalStarted.future;
+
+      api.sync.switchAccount(1);
+      await controller.reloadAccountSession(checkSchemeProfile: false);
+      expect(controller.accountUser?.id, 1);
+
+      modalRelease.complete();
+      expect(await uploadingPkg, isFalse);
+      expect(controller.accountUser?.id, 1);
+      expect(controller.cloudTransferError, isNull);
+    },
+  );
+
+  testWidgets(
+    'checkCloudProfileAfterLogin reads followAccountSync from core when _readState wins race with login',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      api.sync.accountId = null;
+
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+      );
+      try {
+        // Pause login() right after _setAccountUser (before loadSchemeSyncState()),
+        // while c.followAccountSync is still false in memory (true in core).
+        // Also hold ListCloudPackages so _readState's checkCloudProfileAfterLogin
+        // holds _checkingSchemeSyncAccount while login() runs loadSchemeSyncState + check.
+        final predStarted = Completer<void>();
+        final predRelease = Completer<void>();
+        final listStarted = Completer<void>();
+        final listRelease = Completer<void>();
+        api
+          ..cloudPredStarted = predStarted
+          ..cloudPredRelease = predRelease
+          ..listCloudPackagesStarted = listStarted
+          ..listCloudPackagesRelease = listRelease;
+
+        final loginFuture = c.login('user', 'pass');
+        await predStarted.future;
+        expect(c.accountUser?.id, 1);
+        expect(c.followAccountSync, isFalse);
+
+        // _readState finishes while login() is paused -> starts checkCloudProfileAfterLogin().
+        await c.readStateForTest();
+        await listStarted.future;
+
+        // Now login() resumes, runs loadSchemeSyncState() + checkCloudProfileAfterLogin()
+        // while _readState's check still holds _checkingSchemeSyncAccount!
+        predRelease.complete();
+        expect(await loginFuture, isTrue);
+
+        listRelease.complete();
+        await tester.pump();
+
+        expect(c.followAccountSync, isTrue);
+        expect(
+          api.calls.where((m) => m.contains('FetchSchemeProfile')),
+          hasLength(1),
+        );
+        expect(c.pendingCloudProfile, isNotNull);
+      } finally {
+        c.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'failed write in _enqueueSchemeWrite does not block the next queued write',
+    (tester) async {
+      api
+        ..enabled = false
+        ..exportFromSavedSettings = true
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+
+      // Pause a failing setFollowAccountSync (calls _enqueueSchemeWrite directly).
+      final firstStarted = Completer<void>();
+      final firstRelease = Completer<void>();
+      api
+        ..failNextSettingsWrite = true
+        ..setPreferencesStarted = firstStarted
+        ..setPreferencesRelease = firstRelease;
+
+      final firstWrite = controller.setFollowAccountSync(true);
+      await firstStarted.future;
+
+      // Queue a second write behind the failing first write while it is still in flight.
+      controller.schemeLibraryTags
+        ..clear()
+        ..add(SchemeLibraryTag.mine);
+      final secondWrite = controller.saveSchemeLibraryPreferences();
+      await tester.pump();
+
+      // First write fails; second write MUST still run and persist.
+      firstRelease.complete();
+      expect(await firstWrite, isFalse);
+      await secondWrite;
+
+      expect(
+        (api.sync.settings['scheme_library'] as Map?)?['tags'],
+        ['mine'],
+      );
     },
   );
 }

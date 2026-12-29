@@ -679,14 +679,14 @@ fn desktop_voice_and_ai_shortcuts_are_excluded_from_synced_settings() {
     }
 }
 
-#[test]
-fn shared_profile_sync_state_json_cases() {
+#[tokio::test]
+async fn shared_profile_sync_state_json_cases() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../fixtures/profile_sync_state_cases.json")).unwrap();
     assert!(!cases.is_empty());
     for case in cases {
         let name = case["name"].as_str().unwrap();
-        let (_dir, core) = fixture();
+        let (dir, core) = fixture();
         if let Some(account) = case["initial"]["account"].as_i64() {
             core.update_state(|state| {
                 state.auth_token = Some(format!("token-{account}"));
@@ -710,7 +710,10 @@ fn shared_profile_sync_state_json_cases() {
                     if let Some(dirty) = step.get("sync_dirty").and_then(Value::as_bool) {
                         payload["_sync_dirty"] = json!(dirty);
                     }
-                    set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                    let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                    if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
+                        assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                    }
                 }
                 "meta" => {
                     let mut payload = json!({"_meta_only": true});
@@ -723,7 +726,10 @@ fn shared_profile_sync_state_json_cases() {
                     if let Some(acc) = step.get("ack_account").and_then(Value::as_i64) {
                         payload["_ack_account"] = json!(acc);
                     }
-                    set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                    let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                    if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
+                        assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                    }
                 }
                 "change_active_scheme" => {
                     let scheme = step["scheme"].as_str().map(str::to_owned);
@@ -753,6 +759,10 @@ fn shared_profile_sync_state_json_cases() {
                 }
                 "ack" => {
                     let (rev, acc) = snaps[step["from"].as_str().unwrap()];
+                    let omit_account = step
+                        .get("omit_account")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let mut payload = json!({
                         "_meta_only": true,
                         "_ack_revision": rev,
@@ -760,10 +770,32 @@ fn shared_profile_sync_state_json_cases() {
                     if let Some(ts) = step.get("sync_at").and_then(Value::as_str) {
                         payload["_ack_sync_at"] = json!(ts);
                     }
-                    if let Some(acc) = acc {
+                    if !omit_account
+                        && let Some(acc) = acc
+                    {
                         payload["_ack_account"] = json!(acc);
                     }
-                    set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                    let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                    if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
+                        assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                    }
+                }
+                "apply" => {
+                    let mut profile = json!({
+                        "version": 1,
+                        "active_scheme": null,
+                        "packages": [],
+                        "settings": step["settings"].clone(),
+                    });
+                    if let Some(tag) = step.get("base_from").and_then(Value::as_str) {
+                        profile["_base_revision"] = json!(snaps[tag].0);
+                    }
+                    if let Some(ts) = step.get("sync_at").and_then(Value::as_str) {
+                        profile["_cloud_update_at"] = json!(ts);
+                    }
+                    apply_profile_at(&core, profile, dir.path(), "http://127.0.0.1:1")
+                        .await
+                        .unwrap();
                 }
                 "assert" => {
                     let mem = sync_state(&core);
@@ -1320,4 +1352,184 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
             }
         }
     }
+}
+
+fn test_jwt_for(id: i64, iat: u64, exp: u64) -> String {
+    let source = json!({"id": id, "iat": iat, "exp": exp}).to_string();
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut output = String::new();
+    let mut bits = 0u32;
+    let mut count = 0;
+    for byte in source.bytes() {
+        bits = (bits << 8) | u32::from(byte);
+        count += 8;
+        while count >= 6 {
+            count -= 6;
+            output.push(alphabet[((bits >> count) & 63) as usize] as char);
+        }
+    }
+    if count > 0 {
+        output.push(alphabet[((bits << (6 - count)) & 63) as usize] as char);
+    }
+    format!("e30.{output}.sig")
+}
+
+#[tokio::test]
+async fn upload_401_account_switch_during_refresh_never_sends_a_with_b_token() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let tok_a1 = test_jwt_for(7, now.saturating_sub(60), now + 3600);
+    let tok_a2 = test_jwt_for(7, now, now + 7200);
+    let tok_b = test_jwt_for(8, now, now + 3600);
+
+    let (_dir, core) = fixture();
+    core.update_state(|state| {
+        state.auth_token = Some(tok_a1.clone());
+        state.user = Some(json!({"id": 7}));
+    })
+    .unwrap();
+    set_preferences(&core, Some(true), None, None, Some(json!({"selected_scheme": "xmjd"})))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let put_count = Arc::new(AtomicUsize::new(0));
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let core_srv = Arc::clone(&core);
+    let seen_srv = Arc::clone(&seen);
+    let put_srv = Arc::clone(&put_count);
+    let refresh_srv = Arc::clone(&refresh_count);
+    let tok_a2_srv = tok_a2.clone();
+    let tok_b_srv = tok_b.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(600), listener.accept()).await
+            else {
+                break;
+            };
+            let req = read_http_request(&mut stream).await;
+            seen_srv.lock().unwrap().push(req.clone());
+            let (status, body) = if req.starts_with("PUT /api/user/scheme-profile ") {
+                put_srv.fetch_add(1, Ordering::SeqCst);
+                ("401 Unauthorized", json!({"error": "expired"}).to_string())
+            } else if req.starts_with("POST /api/auth/refresh ") {
+                refresh_srv.fetch_add(1, Ordering::SeqCst);
+                // Switch account A (id=7) -> B (id=8) while refresh is in flight.
+                core_srv
+                    .update_state(|state| {
+                        state.auth_token = Some(tok_b_srv.clone());
+                        state.user = Some(json!({"id": 8}));
+                    })
+                    .unwrap();
+                ("200 OK", json!({"token": tok_a2_srv}).to_string())
+            } else {
+                panic!("unexpected request: {req}");
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let err = upload_profile_at(&core, &url).await.unwrap_err();
+    server.await.unwrap();
+    assert!(matches!(err, CoreError::Permission(_)), "expected Permission, got {err:?}");
+    assert_eq!(put_count.load(Ordering::SeqCst), 1, "attempt 1 must not send");
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+    let reqs = seen.lock().unwrap();
+    assert!(
+        reqs.iter().all(|r| !r.contains(&tok_b)),
+        "account A upload must never use account B's token"
+    );
+    let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(disk.user.as_ref().unwrap()["id"], 8);
+    assert_eq!(disk.auth_token.as_deref(), Some(tok_b.as_str()));
+    assert_eq!(disk.last_scheme_sync_at, None);
+    assert!(!disk.scheme_profile_dirty);
+}
+
+#[tokio::test]
+async fn upload_401_account_switch_during_put_stops_before_refresh() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Expired token for A: if the post-401 account check is missing, refresh()
+    // rejects it as "登录已过期，请重新登录" instead of aborting on account switch.
+    let tok_a = test_jwt_for(7, now.saturating_sub(120), now.saturating_sub(10));
+    let tok_b = test_jwt_for(8, now, now + 3600);
+
+    let (_dir, core) = fixture();
+    core.update_state(|state| {
+        state.auth_token = Some(tok_a);
+        state.user = Some(json!({"id": 7}));
+    })
+    .unwrap();
+    set_preferences(&core, Some(true), None, None, Some(json!({"selected_scheme": "xmjd"})))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let core_srv = Arc::clone(&core);
+    let refresh_srv = Arc::clone(&refresh_count);
+    let tok_b_srv = tok_b.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut stream).await;
+        assert!(req.starts_with("PUT /api/user/scheme-profile "));
+        // Switch account A (id=7) -> B (id=8) while initial PUT is in flight, before 401 arrives.
+        core_srv
+            .update_state(|state| {
+                state.auth_token = Some(tok_b_srv.clone());
+                state.user = Some(json!({"id": 8}));
+            })
+            .unwrap();
+        let body = json!({"error": "expired"}).to_string();
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        if let Ok(Ok((mut extra, _))) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await
+        {
+            let extra_req = read_http_request(&mut extra).await;
+            if extra_req.starts_with("POST /api/auth/refresh ") {
+                refresh_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let err = upload_profile_at(&core, &url).await.unwrap_err();
+    server.await.unwrap();
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 0);
+    // Must abort at the post-401 account check ("请先登录 KeyTao 账号"), not enter refresh() ("登录状态已更改").
+    assert!(
+        matches!(&err, CoreError::Permission(msg) if msg == "请先登录 KeyTao 账号"),
+        "expected post-401 account check error, got {err:?}"
+    );
+    let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(disk.user.as_ref().unwrap()["id"], 8);
+    assert_eq!(disk.auth_token.as_deref(), Some(tok_b.as_str()));
 }

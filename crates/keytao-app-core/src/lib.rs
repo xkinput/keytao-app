@@ -349,8 +349,8 @@ impl Core {
             || synced_settings_changed
         {
             next.scheme_profile_dirty = true;
-            if next.scheme_profile_revision == before_revision {
-                next.scheme_profile_revision = next.scheme_profile_revision.wrapping_add(1);
+            if next.scheme_profile_revision.get() == before_revision.get() {
+                next.scheme_profile_revision.bump();
             }
         }
         let auth_account_changed =
@@ -366,9 +366,9 @@ impl Core {
             next.scheme_cloud_ids.clear();
             next.last_scheme_sync_at = None;
             next.scheme_profile_dirty = false;
-            next.scheme_profile_revision = next.scheme_profile_revision.wrapping_add(1);
+            next.scheme_profile_revision.bump();
         }
-        let delta = next.scheme_profile_revision.wrapping_sub(before_revision);
+        let delta = next.scheme_profile_revision.delta_since(before_revision);
         if next != *state || delta != 0 {
             next.save(&self.env.data_dir)?;
             if next.auth_token != state.auth_token {

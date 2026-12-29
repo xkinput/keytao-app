@@ -424,7 +424,7 @@ fn acknowledge_in_state(
     if let Some(ts) = sync_at.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 64) {
         state.last_scheme_sync_at = Some(ts.to_owned());
     }
-    if state.scheme_profile_revision == expected_revision {
+    if state.scheme_profile_revision.get() == expected_revision {
         state.scheme_profile_dirty = false;
     }
     AckOutcome {
@@ -456,7 +456,7 @@ fn sync_state_from(state: &crate::AppState) -> Value {
         "synced_schemes": state.synced_schemes,
         "last_sync_at": state.last_scheme_sync_at,
         "profile_dirty": state.scheme_profile_dirty,
-        "revision": state.scheme_profile_revision,
+        "revision": state.scheme_profile_revision.get(),
     })
 }
 
@@ -474,7 +474,9 @@ pub fn set_preferences(
     if let Some(key) = scheme_key {
         crate::scheme::validate_scheme_key(key).map_err(CoreError::Other)?;
     }
+    let mut was_dirty = false;
     let snapshot = core.update_state_and_snapshot(|state| {
+        was_dirty = state.scheme_profile_dirty;
         if let Some(follow) = follow {
             state.follow_account_sync = follow;
         }
@@ -511,8 +513,7 @@ pub fn set_preferences(
             }
             if meta_only {
                 if let Some(rev) = ack_revision {
-                    let expected_account = ack_account.or_else(|| state.authenticated_account_id());
-                    acknowledge_in_state(state, rev, expected_account, ack_sync_at.as_deref());
+                    acknowledge_in_state(state, rev, ack_account, ack_sync_at.as_deref());
                 } else {
                     if let Some(expected) = ack_account
                         && state.authenticated_account_id() != Some(expected)
@@ -524,8 +525,7 @@ pub fn set_preferences(
                     }
                     if mark_dirty {
                         state.scheme_profile_dirty = true;
-                        state.scheme_profile_revision =
-                            state.scheme_profile_revision.wrapping_add(1);
+                        state.scheme_profile_revision.bump();
                     }
                 }
             } else {
@@ -537,12 +537,14 @@ pub fn set_preferences(
                 state.scheme_sync_settings = sanitize_settings(&settings);
                 if mark_dirty {
                     state.scheme_profile_dirty = true;
-                    state.scheme_profile_revision = state.scheme_profile_revision.wrapping_add(1);
+                    state.scheme_profile_revision.bump();
                 }
             }
         }
     })?;
-    Ok(sync_state_from(&snapshot))
+    let mut output = sync_state_from(&snapshot);
+    output["was_dirty"] = json!(was_dirty);
+    Ok(output)
 }
 
 fn checked_profile(profile: Value) -> Result<SchemeProfile, CoreError> {
@@ -594,8 +596,12 @@ pub async fn apply_profile_at(
         .and_then(|map| map.remove("_cloud_update_at"))
         .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
         .filter(|value| !value.is_empty() && value.len() <= 64);
+    let base_revision = profile
+        .as_object_mut()
+        .and_then(|map| map.remove("_base_revision"))
+        .and_then(|value| value.as_u64());
     let profile = checked_profile(profile)?;
-    let after_settings = core.update_state_and_snapshot(|state| {
+    let (after_settings, settings_delta) = core.update_state_with_revision_delta(|state| {
         let mut settings = profile.settings.clone();
         for key in ["custom_git_schemes", "scheme_library"] {
             if let Some(local) = state.scheme_sync_settings.get(key) {
@@ -605,7 +611,10 @@ pub async fn apply_profile_at(
         state.scheme_sync_settings = settings;
     })?;
     let account = after_settings.authenticated_account_id();
-    let mut expected_revision = after_settings.scheme_profile_revision;
+    let mut expected_revision = match base_revision {
+        Some(base) => base.wrapping_add(settings_delta),
+        None => after_settings.scheme_profile_revision.get(),
+    };
     let mut skipped = Vec::new();
     let mut cloud_packages = None;
     for package in profile.packages {
@@ -682,7 +691,7 @@ pub(crate) async fn upload_profile_at(core: &Core, api_base: &str) -> Result<Val
         let exported = export_profile_from_state(core, &state)?;
         (
             exported,
-            state.scheme_profile_revision,
+            state.scheme_profile_revision.get(),
             state.authenticated_account_id(),
         )
     };
