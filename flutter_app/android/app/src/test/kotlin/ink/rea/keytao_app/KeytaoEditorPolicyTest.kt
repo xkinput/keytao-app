@@ -749,6 +749,31 @@ class KeytaoEditorPolicyTest {
         )
     }
 
+    @Test
+    fun `trap1 sustained thirty key dinggong burst with delayed and coalesced reports never drops code`() {
+        var state = ExpectedSelectionState.initial(0, 0)
+        // Simulate 10 automatic 顶功 commits (30 keys total) arriving in 3 waves with coalesced reports
+        repeat(4) { state = state.recordCommit(1) } // expected 4
+        var d = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(0, 0), EditorSelection(2, 2))
+        assertFalse(d.isForeignMove)
+        state = d.nextState
+
+        repeat(3) { state = state.recordCommit(2) } // expected 10
+        d = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(2, 2), EditorSelection(4, 4))
+        assertFalse(d.isForeignMove)
+        state = d.nextState
+
+        repeat(3) { state = state.recordCommit(1) } // expected 13
+        d = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(4, 4), EditorSelection(8, 8))
+        assertFalse(d.isForeignMove)
+        state = d.nextState
+
+        d = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(8, 8), EditorSelection(13, 13))
+        assertFalse(d.isForeignMove)
+        assertEquals(EditorSelection(13, 13), d.nextState.expected)
+        assertTrue(d.nextState.pending.isEmpty())
+    }
+
     private fun backspace(
         hasComposition: Boolean = false,
         inputType: Int = InputType.TYPE_CLASS_TEXT,

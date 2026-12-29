@@ -145,6 +145,7 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
     private var code: String = ""
     private var caretScalarOffset: Int? = null
     private var textLayout: FixedHeightTextLayout? = null
+    private var lastDesiredTextPx: Float = -1f
     private var colors = FloatingCodeColors(
         background = KeytaoRgba(236, 239, 244),
         foreground = KeytaoRgba(38, 52, 66),
@@ -209,13 +210,25 @@ internal class KeytaoFloatingCodeView(context: Context) : View(context) {
             TEXT_SIZE_SP,
             resources.displayMetrics,
         ).coerceAtLeast(1f)
+        lastDesiredTextPx = desiredPx
         val layout = resolveFixedHeightTextLayout(textPaint, desiredPx, heightPx.toFloat())
         textPaint.textSize = layout.textSizePx
         textLayout = layout
     }
 
+    private fun ensureTextMetrics() {
+        val desiredPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            TEXT_SIZE_SP,
+            resources.displayMetrics,
+        ).coerceAtLeast(1f)
+        if (textLayout == null || desiredPx != lastDesiredTextPx) {
+            recomputeTextMetrics()
+        }
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        if (textLayout == null) recomputeTextMetrics()
+        ensureTextMetrics()
         val maxWidth = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(0)
         val textWidth = if (code.isEmpty()) 0f else textPaint.measureText(code)
         val caretAllowance = if (caretScalarOffset != null) caretWidthPx else 0f

@@ -636,6 +636,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         applyFullHeightImeWindow()
         onEvaluateInputViewShown()
         inputViewShown = true
+        migrateOpenCompositionPresentation(defaultPreeditPresentation())
         windowHiddenDuringConfigChange = false
         readinessRetryCount = 0
         readinessRetryDelayMs = 500L
