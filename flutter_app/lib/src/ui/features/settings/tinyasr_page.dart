@@ -72,8 +72,9 @@ class _TinyAsrPageState extends State<TinyAsrPage> {
       final status = c.tinyAsr;
       final languages = status?.languages ?? const <TinyAsrLanguageDto>[];
       final downloadingId = c.tinyAsrDownloadingLanguage;
-      final anyDownloading = c.isAnySpeechModelDownloading;
-      final mutating = c.tinyAsrMutating;
+      // The core does one thing at a time: a change made now would wait for
+      // the whole download.
+      final busy = c.tinyAsrMutating || c.isAnySpeechModelDownloading;
 
       return PageScaffold(
         title: tinyAsrEngineName,
@@ -102,11 +103,8 @@ class _TinyAsrPageState extends State<TinyAsrPage> {
                                 (other) =>
                                     other.pack == lang.pack && other.enabled,
                               ),
-                          switchEnabled: downloadingId == lang.id
-                              ? true
-                              : !mutating &&
-                                    (lang.installed || !anyDownloading),
-                          actionsEnabled: !mutating,
+                          switchEnabled: downloadingId == lang.id || !busy,
+                          actionsEnabled: !busy,
                           onToggle: (next) => c.setTinyAsrLanguage(lang.id, next),
                           onTraditionalChanged: (value) =>
                               c.setTinyAsrTraditional(value),

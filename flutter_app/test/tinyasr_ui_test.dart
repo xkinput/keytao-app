@@ -591,7 +591,7 @@ void main() {
     );
 
     testWidgets(
-      'single speech download lock disables missing TinyASR switches during SenseVoice download and SenseVoice button during TinyASR download',
+      'single speech download lock disables the TinyASR switches during SenseVoice download and SenseVoice button during TinyASR download',
       (tester) async {
         final (c, _, _) = _createAndroid(
           speechModel: _senseVoice('downloading', done: 50000000, total: _senseVoiceBytes),
@@ -599,7 +599,7 @@ void main() {
         );
         await _pumpPage(tester, c, (_) => TinyAsrPage(controller: c));
 
-        // SenseVoice downloading -> missing zh switch disabled, installed yue switch stays enabled.
+        // SenseVoice downloading -> no language can be switched, installed or not.
         expect(
           tester
               .widget<AppSwitch>(find.byKey(const ValueKey('tinyasr-switch-zh')))
@@ -610,7 +610,7 @@ void main() {
           tester
               .widget<AppSwitch>(find.byKey(const ValueKey('tinyasr-switch-yue')))
               .onChanged,
-          isNotNull,
+          isNull,
         );
 
         // Now SenseVoice idle and TinyASR downloading -> SenseVoice download button disabled.
@@ -694,7 +694,7 @@ void main() {
         expect(api.calls, contains('setTinyAsrTraditional:true'));
         expect(c.tinyAsr?.traditional, isTrue);
 
-        // Start downloading 英语 -> switch is ON, shows progress bar, 日语/韩语 switches disabled, 粤语 (installed) stays enabled!
+        // Start downloading 英语 -> switch is ON, shows progress bar, every other switch is disabled.
         final downloadGate = Completer<TinyAsrStatusDto>();
         api.tinyAsrLanguageGate = downloadGate;
         await tester.tap(find.byKey(const ValueKey('tinyasr-switch-en')));
@@ -724,7 +724,7 @@ void main() {
                 find.byKey(const ValueKey('tinyasr-switch-yue')),
               )
               .onChanged,
-          isNotNull,
+          isNull,
         );
 
         // Emit progress event -> shows 正在下载 16 / 32 MB.
