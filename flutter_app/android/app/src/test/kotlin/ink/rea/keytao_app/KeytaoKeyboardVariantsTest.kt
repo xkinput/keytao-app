@@ -352,8 +352,28 @@ class KeytaoKeyboardVariantsTest {
         assertEquals("keytao.bopomofo", bopomofo.keyboardId)
         assertEquals("hidden", bopomofo.numberRowMode)
         assertEquals(5, bopomofo.rows.size)
-        assertNotNull("tone group must be parsed", bopomofo.keyGroups["tone"]?.light)
-        assertNotNull("tone dark group must be parsed", bopomofo.keyGroups["tone"]?.dark)
+        assertNull("built-in bopomofo must not fix keyGroups.tone colors", bopomofo.keyGroups["tone"])
+        assertTrue(
+            "group: tone without own keyGroups.tone falls back to function key style",
+            isSemanticFunctionGroup("tone", bopomofo.keyGroups["tone"]?.resolve(isDark = false)),
+        )
+        assertTrue(
+            "group: tone without own keyGroups.tone falls back to function key style in dark mode",
+            isSemanticFunctionGroup("tone", bopomofo.keyGroups["tone"]?.resolve(isDark = true)),
+        )
+        val userToneGroup = KeyGroup(
+            light = KeyGroupStyle(background = "#FFEEAA"),
+            dark = KeyGroupStyle(background = "#443311"),
+        )
+        assertFalse(
+            "user keyGroups.tone must win over function key fallback",
+            isSemanticFunctionGroup("tone", userToneGroup.resolve(isDark = false)),
+        )
+        assertFalse(
+            "user keyGroups.tone must win over function key fallback in dark mode",
+            isSemanticFunctionGroup("tone", userToneGroup.resolve(isDark = true)),
+        )
+        assertFalse(isSemanticFunctionGroup("row1", null))
 
         val expectedBopomofoCodes = listOf(
             listOf("ㄅ" to "1", "ㄉ" to "2", "ˇ" to "3", "ˋ" to "4", "ㄓ" to "5", "ˊ" to "6", "˙" to "7", "ㄚ" to "8", "ㄞ" to "9", "ㄢ" to "0", "ㄦ" to "-"),

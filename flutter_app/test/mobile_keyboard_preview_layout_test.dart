@@ -1658,6 +1658,82 @@ void main() {
     expect(backgroundFor('球'), equals(funcBg));
   });
 
+  testWidgets('mobile keyboard preview paints tone group as function key unless user defines keyGroups.tone', (tester) async {
+    for (final fixture in [
+      '../crates/keytao-theme/tests/fixtures/default-ios-light.json',
+      '../crates/keytao-theme/tests/fixtures/default-ios-dark.json',
+    ]) {
+      final baseTheme = jsonDecode(File(fixture).readAsStringSync()) as Map<String, dynamic>;
+      final funcBg = themePreviewColor(
+        baseTheme['mobile']['keyboard']['keyTypes']['function']['background'] as Map<String, dynamic>,
+      );
+      final charBg = themePreviewColor(
+        baseTheme['mobile']['keyboard']['key']['background'] as Map<String, dynamic>,
+      );
+      expect(funcBg, isNot(equals(charBg)));
+
+      Future<Color?> pumpAndReadBg(Map<String, dynamic> layout, String label) async {
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            platform: BridgePlatform.android,
+            home: FScaffold(
+              childPad: false,
+              child: SizedBox(
+                width: 390,
+                child: MobileKeyboardPreview(
+                  theme: baseTheme,
+                  schemeName: '注音',
+                  layoutOverride: layout,
+                  asciiMode: false,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final textFinder = find.text(label);
+        expect(textFinder, findsOneWidget, reason: '$fixture missing key label $label');
+        final containers = tester.widgetList<Container>(
+          find.ancestor(of: textFinder, matching: find.byType(Container)),
+        );
+        for (final container in containers) {
+          final decoration = container.decoration;
+          if (decoration is BoxDecoration && decoration.color != null) {
+            return decoration.color;
+          }
+        }
+        return null;
+      }
+
+      final defaultToneLayout = <String, dynamic>{
+        'id': 'keytao.bopomofo',
+        'name': '注音',
+        'height': 220.0,
+        'rows': [
+          [
+            {'label': 'ㄅ', 'value': '1', 'rimeValue': '1'},
+            {'label': 'ˇ', 'value': '3', 'rimeValue': '3', 'group': 'tone'},
+          ],
+        ],
+      };
+      expect(await pumpAndReadBg(defaultToneLayout, 'ㄅ'), equals(charBg), reason: fixture);
+      expect(await pumpAndReadBg(defaultToneLayout, 'ˇ'), equals(funcBg), reason: fixture);
+
+      final customToneLayout = <String, dynamic>{
+        ...defaultToneLayout,
+        'keyGroups': {
+          'tone': {
+            'light': {'background': '#FFEEAA'},
+            'dark': {'background': '#334455'},
+          },
+        },
+      };
+      final isDark = (baseTheme['ui'] as Map<String, dynamic>)['effectiveColorScheme'] == 'dark';
+      final expectedCustom = Color(isDark ? 0xFF334455 : 0xFFFFEEAA);
+      expect(await pumpAndReadBg(customToneLayout, 'ˇ'), equals(expectedCustom), reason: fixture);
+    }
+  });
+
   test('flutter UI sources use AppIcons instead of Material/Cupertino icons or raw keyboard icon glyphs', () {
     final uiDir = Directory('lib/src/ui');
     final forbiddenIcons = RegExp(

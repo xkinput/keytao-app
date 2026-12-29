@@ -6761,9 +6761,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val groupName = activeMnemonic?.group ?: key.group
         val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
         val style = if (fx == null) {
-            resolvedKeyStyle(key, command).withGroupStyle(groupStyle, theme.backgroundOpacity)
+            resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
         } else {
-            resolvedKeyStyle(key, command, groupStyle)
+            resolvedKeyStyle(key, command, groupStyle, groupName = groupName)
         }
         if (slot != null) {
             keyRect.offset(0f, dp(slot.offsetY(style.shadowBlur, style.shadowOffsetY)))
@@ -10907,15 +10907,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         key: KeySpec,
         command: KeyCommand = actionForMode(key),
         group: KeyGroupStyle? = null,
-    ): KeytaoKeyStyle = theme.keyStyle(
-        command.type,
-        key.style == "accent",
-        isActiveKey(command),
-        isShiftKeyHighlighted(),
-        group,
-        key.row.takeIf { keyboardLayer == "letters" && command.type != KeyCommandTypes.SHIFT },
-        valueForMode(key),
-    )
+        groupName: String? = key.group,
+    ): KeytaoKeyStyle {
+        val resolvedGroup = group ?: groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
+        return theme.keyStyle(
+            command.type,
+            key.style == "accent",
+            isActiveKey(command),
+            isShiftKeyHighlighted(),
+            group,
+            key.row.takeIf { keyboardLayer == "letters" && command.type != KeyCommandTypes.SHIFT },
+            valueForMode(key),
+            functionFallback = isSemanticFunctionGroup(groupName, resolvedGroup),
+        )
+    }
 
     private fun keyShadowLayers(
         style: KeytaoKeyStyle,

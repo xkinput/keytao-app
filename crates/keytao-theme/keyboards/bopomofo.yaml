@@ -13,11 +13,6 @@ inheritsDefaultLayers: true
 numberRow: hidden
 height: 268
 
-keyGroups:
-  tone:
-    light: { background: "#E9EFFC", foreground: "#111827", hintForeground: "#66718A", borderColor: "#CBD7F0" }
-    dark:  { background: "#2A3447", foreground: "#E5ECFA", hintForeground: "#9AA9C6", borderColor: "#3D4B66" }
-
 rows:
   - [
       { label: "ㄅ", accessibilityLabel: "ㄅ", value: "1", rimeValue: "1", hint: "1", longPress: { type: directInput, value: "1" }, alternates: [ { label: "1", action: { type: directInput, value: "1" } }, { label: "!", action: { type: directInput, value: "!" } } ] },
