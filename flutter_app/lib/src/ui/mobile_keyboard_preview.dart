@@ -1170,9 +1170,22 @@ class MobileKeyboardPreview extends StatelessWidget {
         'nextInputMethod',
       },
     };
+    Map<String, dynamic>? resolveGroup(String? groupName) {
+      if (groupName == null || groupName.isEmpty) return null;
+      final group = rawKeyGroups[groupName];
+      if (group is! Map<String, dynamic>) return null;
+      final preferred = group[isDarkTheme ? 'dark' : 'light'];
+      if (preferred is Map<String, dynamic>) return preferred;
+      final fallback = group[isDarkTheme ? 'light' : 'dark'];
+      return fallback is Map<String, dynamic> ? fallback : null;
+    }
+
     String targetForSpec(_PreviewKey spec, {bool accentSampleFlag = false}) {
       final act = asciiMode ? (spec.asciiAction ?? spec.action) : spec.action;
-      final fn = functionCommands.contains(act);
+      final groupName = (showMnemonics ? spec.mnemonic?.group : null) ?? spec.group;
+      final fn =
+          functionCommands.contains(act) ||
+          (groupName == 'tone' && resolveGroup(groupName) == null);
       return switch ((spec.accent || accentSampleFlag, act)) {
         (true, _) => 'mobile.keyboard.keyClasses.accent.',
         (_, 'space') => 'mobile.keyboard.keyTypes.space.',
@@ -1247,16 +1260,6 @@ class MobileKeyboardPreview extends StatelessWidget {
           height: 1,
           color: color,
         );
-
-    Map<String, dynamic>? resolveGroup(String? groupName) {
-      if (groupName == null || groupName.isEmpty) return null;
-      final group = rawKeyGroups[groupName];
-      if (group is! Map<String, dynamic>) return null;
-      final preferred = group[isDarkTheme ? 'dark' : 'light'];
-      if (preferred is Map<String, dynamic>) return preferred;
-      final fallback = group[isDarkTheme ? 'light' : 'dark'];
-      return fallback is Map<String, dynamic> ? fallback : null;
-    }
 
     Widget wrapInteractiveKey(
       Widget Function(bool, [_PressFrame?]) buildKey,
@@ -1480,14 +1483,17 @@ class MobileKeyboardPreview extends StatelessWidget {
           ? (spec.asciiActionValue ?? spec.actionValue)
           : spec.actionValue;
       final shiftedLabel = labelOf(spec);
-      final function = functionCommands.contains(action);
+      final activeMnemonic = showMnemonics ? spec.mnemonic : null;
+      final groupName = activeMnemonic?.group ?? spec.group;
+      final groupStyle = resolveGroup(groupName);
+      final function =
+          functionCommands.contains(action) ||
+          (groupName == 'tone' && groupStyle == null);
       final label = switch (action) {
         'space' when schemeName.isNotEmpty => schemeName,
         'mode' => shiftedLabel,
         _ => shiftedLabel,
       };
-      final activeMnemonic = showMnemonics ? spec.mnemonic : null;
-      final groupStyle = resolveGroup(activeMnemonic?.group ?? spec.group);
       final pressed = isPressed(spec);
       final selected =
           spec == activePlainSample &&

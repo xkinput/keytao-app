@@ -6,7 +6,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.customview.widget.ExploreByTouchHelper
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -460,5 +464,275 @@ class KeytaoKeyboardVariantsInstrumentedTest {
         }
         savePng(sheet, outFile)
         sheet.recycle()
+    }
+
+    @Test
+    fun verifyReviewFixesTypingAndBopomofoThemes() {
+        val args = InstrumentationRegistry.getArguments()
+        val baseContext = InstrumentationRegistry.getInstrumentation().targetContext
+        assertTrue("KeytaoNativeBridge must be loaded", KeytaoNativeBridge.loaded)
+
+        val outDir = File(
+            args.getString("outDir")
+                ?: File(baseContext.getExternalFilesDir("keyboard-variants") ?: baseContext.cacheDir, "review").absolutePath,
+        ).apply { mkdirs() }
+        val schemesDir = args.getString("schemesDir")?.let(::File)
+
+        val defaultRoot = JSONObject(
+            baseContext.resources.openRawResource(R.raw.keytao_android_ime).bufferedReader().use { it.readText() },
+        )
+        val tempDir = File(baseContext.cacheDir, "kv-review-work").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val themeFile = File(tempDir, "theme.yaml")
+        val kbFile = File(tempDir, "keyboard.yaml")
+
+        var thrown: Throwable? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            try {
+                val density = baseContext.resources.displayMetrics.density
+                val dp = { v: Float -> v * density }
+                val portraitWidthPx = dp(412f).roundToInt()
+
+                // 1. Japanese 12-key: live MotionEvent taps, short slips, 4-way flicks, second-finger alternate panel,
+                //    layout change touch clearing, and TalkBack flick actions.
+                val jp12Cfg = loadBuiltInConfig(baseContext, kbFile, defaultRoot, "keytao.japanese#main")
+                    .fittedToDefaultHeight(screenHeightDp = 892, wide = false)
+                val jp26Cfg = loadBuiltInConfig(baseContext, kbFile, defaultRoot, "keytao.japanese#romaji")
+                    .fittedToDefaultHeight(screenHeightDp = 892, wide = false)
+                val flowLight = resolveTheme(baseContext, themeFile, "keytao.flow", "light")
+                val kbH = dp(jp12Cfg.effectiveKeyboardHeightDp + jp12Cfg.candidateBarHeightDp).roundToInt()
+
+                val view = KeytaoKeyboardView(baseContext)
+                view.updateTheme(flowLight)
+                view.updateConfig(jp12Cfg)
+                val dispatched = mutableListOf<KeyCommand>()
+                val jpDir = schemesDir?.let { File(it, "kagiroi") }?.takeIf { it.isDirectory }
+                val flickSession = jpDir?.let { deployAndStartSession(it, "kagiroi_flick") }
+                var latestState = KeytaoImeState.empty().copy(schemaName = "カギロイ")
+                view.listener = object : KeytaoKeyboardView.Listener {
+                    override fun onUserInteraction() {}
+                    override fun onVoiceInputRequested(): Boolean = false
+                    override fun onBeforeDirectInsertPage() {}
+                    override fun onKeyCommand(command: KeyCommand) {
+                        dispatched.add(command)
+                        if (flickSession != null && command.type == KeyCommandTypes.RIME_INPUT) {
+                            val code = command.value ?: return
+                            val key = AndroidKeyMapper.fromText(code) ?: return
+                            latestState = KeytaoNativeBridge.processKey(flickSession, key.keyCode, key.modifiers)
+                                ?.copy(schemaName = "カギロイ") ?: latestState
+                            view.updateState(latestState)
+                        }
+                    }
+                    override fun allowsChordInput(): Boolean = false
+                    override fun onChordKey(text: String, released: Boolean) {}
+                    override fun onCandidate(index: Int, global: Boolean) {}
+                    override fun onCandidateIsUserPhrase(index: Int): Boolean = false
+                    override fun candidateWordTarget(index: Int): CandidateWordTarget? = null
+                    override fun onCandidateWordAction(index: Int, target: CandidateWordTarget, action: String) {}
+                    override fun onDeleteCandidate(index: Int): Boolean = false
+                    override fun onDismissKeyboard() {}
+                    override fun onRequestExpandCandidates(callback: (List<KeytaoCandidate>) -> Unit) {}
+                    override fun onRequestClipboardHistory(callback: (List<ClipboardEntry>) -> Unit) {}
+                    override fun onDeleteClipboardEntry(key: String, media: Boolean) {}
+                    override fun onToggleClipboardPin(key: String, media: Boolean) {}
+                    override fun onIsClipboardEntryPinned(key: String, media: Boolean): Boolean = false
+                    override fun onClearClipboardHistory() {}
+                    override fun onCommitClipboardMedia(key: String) {}
+                    override fun onEmojiSearchRequested(active: Boolean) {}
+                    override fun onUnifiedSearchClearQuery() {}
+                    override fun onUnifiedSearchToggleLanguage() {}
+                    override fun onEmojiSearchResult(emoji: String) {}
+                    override fun onSettingPreview(key: String, value: String) {}
+                    override fun onSettingChanged(key: String, value: String) {}
+                }
+
+                try {
+                    renderView(view, portraitWidthPx, kbH).recycle()
+                    val hitLayout = getPrivateField(view, "keyHitLayout") as ImmediateHitLayout<*>
+                    val aKeyObj = hitLayout.items[1]!!
+                    val aRect = getPrivateField(aKeyObj, "rect") as RectF
+                    val kbTop = (invokePrivate(view, "keyboardTop") as Float)
+
+                    var now = SystemClock.uptimeMillis() + 10_000L
+                    fun sendSingleGesture(downX: Float, downY: Float, endX: Float, endY: Float): Pair<String, KeyCommand>? {
+                        now += 200L
+                        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, downX, downY, 0)
+                        view.onTouchEvent(down)
+                        down.recycle()
+                        now += 20L
+                        val move = MotionEvent.obtain(now - 20L, now, MotionEvent.ACTION_MOVE, endX, endY, 0)
+                        view.onTouchEvent(move)
+                        move.recycle()
+                        val touches = getPrivateField(view, "activeKeyTouches") as PerPointerLongPressDispatcher<*>
+                        val active = touches[0]
+                        @Suppress("UNCHECKED_CAST")
+                        val preview = active?.let { invokePrivate(view, "previewContent", it) as? Pair<String, KeyCommand> }
+                        now += 20L
+                        val up = MotionEvent.obtain(now - 40L, now, MotionEvent.ACTION_UP, endX, endY, 0)
+                        view.onTouchEvent(up)
+                        up.recycle()
+                        return preview
+                    }
+
+                    // 1a. Type あいうえお using: short slip across key border (あ) + 4 flicks (い う え お).
+                    val slipPreview = sendSingleGesture(aRect.right - dp(2f), aRect.centerY(), aRect.right + dp(12f), aRect.centerY())
+                    assertEquals("short slip across key border must keep preview あ", "あ", slipPreview?.first)
+                    val leftPreview = sendSingleGesture(aRect.centerX(), aRect.centerY(), aRect.centerX() - dp(44f), aRect.centerY())
+                    assertEquals("い", leftPreview?.first)
+                    val upPreview = sendSingleGesture(aRect.centerX(), aRect.centerY(), aRect.centerX(), aRect.centerY() - dp(44f))
+                    assertEquals("う", upPreview?.first)
+                    val rightPreview = sendSingleGesture(aRect.centerX(), aRect.centerY(), aRect.centerX() + dp(44f), aRect.centerY())
+                    assertEquals("え", rightPreview?.first)
+                    val downPreview = sendSingleGesture(aRect.centerX(), aRect.centerY(), aRect.centerX(), aRect.centerY() + dp(44f))
+                    assertEquals("お", downPreview?.first)
+
+                    assertEquals(listOf("a", "b", "c", "d", "e"), dispatched.map { it.value })
+                    if (flickSession != null) {
+                        val preedit = latestState.candidatePanel.preedit ?: latestState.preedit
+                        assertEquals("real kagiroi_flick preedit must be あいうえお", "あいうえお", preedit)
+                    }
+
+                    // Capture PNG of 日语 12 键 with あいうえお typed and live short-slip preview held on あ.
+                    now += 200L
+                    val holdDown = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, aRect.right - dp(2f), aRect.centerY(), 0)
+                    view.onTouchEvent(holdDown)
+                    holdDown.recycle()
+                    val holdMove = MotionEvent.obtain(now, now + 16L, MotionEvent.ACTION_MOVE, aRect.right + dp(12f), aRect.centerY(), 0)
+                    view.onTouchEvent(holdMove)
+                    holdMove.recycle()
+                    val jpShot = renderView(view, portraitWidthPx, kbH)
+                    savePng(jpShot, File(outDir, "japanese-12key-aiueo.png"))
+                    jpShot.recycle()
+
+                    // 1b. Non-layout config reload keeps the active touch; variant switch clears it (Fault 7).
+                    val touches = getPrivateField(view, "activeKeyTouches") as PerPointerLongPressDispatcher<*>
+                    assertTrue("active touch should be held", touches.isNotEmpty())
+                    view.updateConfig(jp12Cfg.copy(hapticsEnabled = !jp12Cfg.hapticsEnabled))
+                    assertTrue("non-layout reload must preserve active touch", touches.isNotEmpty())
+                    view.updateConfig(jp26Cfg)
+                    assertFalse("variant switch must clear active touch", touches.isNotEmpty())
+                    view.updateConfig(jp12Cfg)
+                    renderView(view, portraitWidthPx, kbH).recycle()
+
+                    // 1c. Short slip 5dp above top keyboard border keeps preview and types あ (Fault 1).
+                    dispatched.clear()
+                    val topSlipPreview = sendSingleGesture(aRect.centerX(), aRect.top + dp(2f), aRect.centerX(), kbTop - dp(5f))
+                    assertEquals("short slip above keyboard must keep preview あ", "あ", topSlipPreview?.first)
+                    assertEquals(listOf("a"), dispatched.map { it.value })
+
+                    // 1c-2. Second finger on open alternate panel in candidate-bar area picks item and suppresses owner release (Fault 8).
+                    dispatched.clear()
+                    now += 200L
+                    val lpDown = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, aRect.centerX(), aRect.centerY(), 0)
+                    view.onTouchEvent(lpDown)
+                    lpDown.recycle()
+                    val ownerTouch = touches[0]!!
+                    val options = invokePrivate(view, "explicitAlternates", aKeyObj.let { getPrivateField(it, "spec") }) as List<*>
+                    val panel = invokePrivate(view, "createAlternatePanel", aKeyObj, options, aRect.centerX())!!
+                    setPrivateField(ownerTouch, "alternatePanel", panel)
+                    setPrivateField(ownerTouch, "longPressConsumed", true)
+                    val panelRect = getPrivateField(panel, "rect") as RectF
+                    assertTrue("row-0 alternate panel sits in candidate bar area", panelRect.top < kbTop)
+                    val item2X = panelRect.left + panelRect.width() * (2.5f / 5f)
+                    val item2Y = panelRect.centerY()
+                    val p0 = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+                    val p1 = MotionEvent.PointerProperties().apply { id = 1; toolType = MotionEvent.TOOL_TYPE_FINGER }
+                    val c0 = MotionEvent.PointerCoords().apply { x = aRect.centerX(); y = aRect.centerY(); pressure = 1f; size = 1f }
+                    val c1 = MotionEvent.PointerCoords().apply { x = item2X; y = item2Y; pressure = 1f; size = 1f }
+                    val ptrDown = MotionEvent.obtain(
+                        now, now + 40L,
+                        MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                        2, arrayOf(p0, p1), arrayOf(c0, c1), 0, 0, 1f, 1f, 0, 0, 0, 0,
+                    )
+                    view.onTouchEvent(ptrDown)
+                    ptrDown.recycle()
+                    val ptrUp = MotionEvent.obtain(
+                        now, now + 80L,
+                        MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                        2, arrayOf(p0, p1), arrayOf(c0, c1), 0, 0, 1f, 1f, 0, 0, 0, 0,
+                    )
+                    view.onTouchEvent(ptrUp)
+                    ptrUp.recycle()
+                    assertEquals("second finger must pick う (code c)", listOf("c"), dispatched.map { it.value })
+                    assertEquals("owner alternatePanel must close", null, getPrivateField(ownerTouch, "alternatePanel"))
+                    val ownerUp = MotionEvent.obtain(now, now + 120L, MotionEvent.ACTION_UP, aRect.centerX(), aRect.centerY(), 0)
+                    view.onTouchEvent(ownerUp)
+                    ownerUp.recycle()
+                    assertEquals("owner release must type nothing more", listOf("c"), dispatched.map { it.value })
+
+                    // 1d. TalkBack custom flick actions on あ (Fault 4).
+                    dispatched.clear()
+                    val helper = getPrivateField(view, "accessibilityHelper") as ExploreByTouchHelper
+                    val node = AccessibilityNodeInfoCompat.obtain()
+                    try {
+                        val virtualId = 5_000 + 1
+                        invokePrivate(helper, "onPopulateNodeForVirtualView", virtualId, node)
+                        val customLabels = node.actionList
+                            .filter {
+                                it.id in setOf(
+                                    R.id.keytao_accessibility_action_flick_left,
+                                    R.id.keytao_accessibility_action_flick_up,
+                                    R.id.keytao_accessibility_action_flick_right,
+                                    R.id.keytao_accessibility_action_flick_down,
+                                )
+                            }
+                            .map { it.label?.toString() }
+                        assertEquals(listOf("い", "う", "え", "お"), customLabels)
+                        val performed = invokePrivate(
+                            helper,
+                            "onPerformActionForVirtualView",
+                            virtualId,
+                            R.id.keytao_accessibility_action_flick_left,
+                            null,
+                        ) as Boolean
+                        assertTrue(performed)
+                        assertEquals(listOf("b"), dispatched.map { it.value })
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        node.recycle()
+                    }
+                } finally {
+                    if (flickSession != null) {
+                        KeytaoNativeBridge.destroySession(flickSession)
+                    }
+                }
+
+                // 2. Bopomofo in 3 distinct themes, light and dark (Fault 9).
+                val bopCfg = loadBuiltInConfig(baseContext, kbFile, defaultRoot, "keytao.bopomofo")
+                    .fittedToDefaultHeight(screenHeightDp = 892, wide = false)
+                assertEquals(null, bopCfg.keyGroups["tone"])
+                val bopH = dp(bopCfg.effectiveKeyboardHeightDp + bopCfg.candidateBarHeightDp).roundToInt()
+                val themes = listOf(
+                    "peach" to "keytao.peach",
+                    "leaves" to "keytao.leaves",
+                    "ridge" to "keytao.ridge",
+                )
+                val bopState = KeytaoImeState.empty().copy(schemaName = "注音")
+                for ((slug, themeId) in themes) {
+                    for (scheme in listOf("light", "dark")) {
+                        val theme = resolveTheme(baseContext, themeFile, themeId, scheme)
+                        val bopView = KeytaoKeyboardView(baseContext)
+                        bopView.updateTheme(theme)
+                        bopView.updateConfig(bopCfg)
+                        bopView.updateState(bopState)
+                        val toneKey = bopCfg.rows[0][2] // ˇ (group: tone)
+                        val fnKey = bopCfg.rows[4][0] // 123 (keyboardMode -> function)
+                        val toneStyle = invokePrivate(bopView, "resolvedKeyStyle", toneKey, bopCfg.rows[0][2].action, null, toneKey.group) as KeytaoKeyStyle
+                        val fnStyle = invokePrivate(bopView, "resolvedKeyStyle", fnKey, fnKey.action, null, fnKey.group) as KeytaoKeyStyle
+                        assertEquals("$themeId/$scheme tone background must match function key", fnStyle.background, toneStyle.background)
+                        assertEquals("$themeId/$scheme tone foreground must match function key", fnStyle.foreground, toneStyle.foreground)
+                        val bmp = renderView(bopView, portraitWidthPx, bopH)
+                        savePng(bmp, File(outDir, "bopomofo-$slug-$scheme.png"))
+                        bmp.recycle()
+                    }
+                }
+            } catch (t: Throwable) {
+                thrown = t
+            }
+        }
+        thrown?.let { throw it }
+        tempDir.deleteRecursively()
     }
 }

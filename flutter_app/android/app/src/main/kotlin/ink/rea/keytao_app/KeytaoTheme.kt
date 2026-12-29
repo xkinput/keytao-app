@@ -253,6 +253,9 @@ data class KeytaoKeyStyle(
     }
 }
 
+internal fun isSemanticFunctionGroup(groupName: String?, groupStyle: KeyGroupStyle?): Boolean =
+    groupName == "tone" && groupStyle == null
+
 class KeytaoImeTheme private constructor(
     root: JSONObject,
     context: Context,
@@ -365,6 +368,7 @@ class KeytaoImeTheme private constructor(
         var group: KeyGroupStyle? = null,
         var row: Int? = null,
         var id: String? = null,
+        var functionFallback: Boolean = false,
     )
 
     private val keyStyleCache = mutableMapOf<KeyStyleCacheKey, KeytaoKeyStyle>()
@@ -382,9 +386,10 @@ class KeytaoImeTheme private constructor(
         group: KeyGroupStyle? = null,
         row: Int? = null,
         id: String? = null,
+        functionFallback: Boolean = false,
     ): KeytaoKeyStyle {
         // D11: rows tint the keyIds domain only (one a-z or 0-9), never function keys.
-        val function = type in functionCommands
+        val function = functionFallback || type in functionCommands
         val rowStyle = if (
             row != null && id != null && id.length == 1 && (id[0] in 'a'..'z' || id[0] in '0'..'9') &&
             !function
@@ -394,7 +399,15 @@ class KeytaoImeTheme private constructor(
         val idKey = id.takeIf { idStyle != null }
         val lookup = pressFxLookupKey
         val cacheKey = if (lookup == null) {
-            KeyStyleCacheKey(type, accent, selected, shiftOn, row = rowKey, id = idKey)
+            KeyStyleCacheKey(
+                type,
+                accent,
+                selected,
+                shiftOn,
+                row = rowKey,
+                id = idKey,
+                functionFallback = functionFallback,
+            )
         } else {
             lookup.type = type
             lookup.accent = accent
@@ -403,6 +416,7 @@ class KeytaoImeTheme private constructor(
             lookup.group = group
             lookup.row = rowKey
             lookup.id = idKey
+            lookup.functionFallback = functionFallback
             keyStyleCache[lookup]?.let { return it }
             // Only the lookup key is mutable after insertion.
             lookup.copy()

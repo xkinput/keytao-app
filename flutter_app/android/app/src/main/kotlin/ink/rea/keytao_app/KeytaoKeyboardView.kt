@@ -126,7 +126,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val rect: RectF,
         val drawingRect: RectF,
     )
-    private data class ActiveRowSpan(val weight: Float, var remainingRows: Int)
     private data class KeyTouch(
         var key: KeyRect,
         var keyIndex: Int,
@@ -557,6 +556,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         postDelayed = { runnable, delayMs -> longPressHandler.postDelayed(runnable, delayMs) },
         removeCallbacks = { runnable -> longPressHandler.removeCallbacks(runnable) },
     )
+    private val alternatePanelTapTracker = AlternatePanelTapTracker()
     private val touchBounceTracker = PerPointerBounceTracker<Int>()
     private val chordTouches = KeytaoChordTouches()
     private var panelGesturePointerId: Int? = null
@@ -740,7 +740,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val symbolInkBounds = android.graphics.Rect()
 
     fun updateConfig(next: KeytaoAndroidImeConfig) {
-        if (config.keyboardHeightScale != next.keyboardHeightScale ||
+        if (config.layoutChangedFrom(next) ||
             activeKeyTouches.values.any { it.key.spec.stack.isNotEmpty() }) {
             clearActiveKeyTouches()
             keyRects = emptyList()
@@ -2139,6 +2139,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     // keys through virtual nodes; they are backed by the very rectangles
     // onTouchEvent hit-tests, and activating one runs the same command path.
 
+    private data class AccessibilityCustomAction(
+        val id: Int,
+        val label: String,
+        val perform: () -> Unit,
+    )
+
     private data class AccessibilityTarget(
         val id: Int,
         val label: String,
@@ -2148,6 +2154,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val hint: String? = null,
         val className: String = Button::class.java.name,
         val scroll: ((Boolean) -> Boolean)? = null,
+        val customActions: List<AccessibilityCustomAction> = emptyList(),
         val activate: () -> Unit,
     )
 
@@ -2170,6 +2177,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun refreshAccessibilityNodes() {
         if (accessibilityManager?.isEnabled != true) return
         val signature = buildString {
+            append(config.keyboardId).append('|')
+            append(config.keyboardVariant).append('|')
             append(keyboardLayer).append('|')
             append(shiftState).append('|')
             append(isTemporaryEnglishActive()).append('|')
@@ -2413,6 +2422,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             } else {
                 null
             }
+            val flickActions = if (key.role == KeyVisualRole.KEY && hasHorizontalSwipe(key.spec)) {
+                flickAccessibilityActions(key)
+            } else {
+                emptyList()
+            }
             targets.add(
                 AccessibilityTarget(
                     accessibilityKeyNodeBase + index,
@@ -2421,10 +2435,34 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     selected = keySelected,
                     checked = if (command.type == KeyCommandTypes.SHIFT) shiftState == KeyboardShiftState.LOCKED else null,
                     hint = keyHint,
+                    customActions = flickActions,
                 ) { activateKey(key) }
             )
         }
         return targets
+    }
+
+    private fun flickAccessibilityActions(key: KeyRect): List<AccessibilityCustomAction> {
+        val directions = listOf(
+            Triple(R.id.keytao_accessibility_action_flick_left, SwipeDirection.LEFT, key.spec.swipeLeft),
+            Triple(R.id.keytao_accessibility_action_flick_up, SwipeDirection.UP, key.spec.swipeUp),
+            Triple(R.id.keytao_accessibility_action_flick_right, SwipeDirection.RIGHT, key.spec.swipeRight),
+            Triple(R.id.keytao_accessibility_action_flick_down, SwipeDirection.DOWN, key.spec.swipeDown),
+        )
+        return directions.mapNotNull { (actionId, direction, declared) ->
+            if (declared == null) return@mapNotNull null
+            val command = resolveCommandForDirection(key.spec, direction) ?: return@mapNotNull null
+            val label = previewLabelForDirection(
+                key = key.spec,
+                direction = direction,
+                command = command,
+                displayLabel = displayLabel(key.spec),
+                english = isEnglishMode,
+            ).takeIf(String::isNotBlank) ?: return@mapNotNull null
+            AccessibilityCustomAction(actionId, label) {
+                activateKeyForDirection(key, direction)
+            }
+        }
     }
 
     private inner class KeyboardAccessibilityHelper : ExploreByTouchHelper(this@KeytaoKeyboardView) {
@@ -2498,6 +2536,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
                 node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
             }
+            for (customAction in target.customActions) {
+                node.addAction(
+                    AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                        customAction.id,
+                        customAction.label,
+                    ),
+                )
+            }
             node.setBoundsInParent(
                 Rect(
                     target.rect.left.roundToInt(),
@@ -2517,12 +2563,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             when (action) {
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD -> return target.scroll?.invoke(true) ?: false
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD -> return target.scroll?.invoke(false) ?: false
-                AccessibilityNodeInfoCompat.ACTION_CLICK -> Unit
-                else -> return false
+                AccessibilityNodeInfoCompat.ACTION_CLICK -> {
+                    listener?.onUserInteraction()
+                    target.activate()
+                    return true
+                }
+                else -> {
+                    val customAction = target.customActions.firstOrNull { it.id == action } ?: return false
+                    listener?.onUserInteraction()
+                    customAction.perform()
+                    return true
+                }
             }
-            listener?.onUserInteraction()
-            target.activate()
-            return true
         }
     }
 
@@ -2827,6 +2879,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (isBounceDown(pointerId, event.eventTime, x, y)) {
                     return true
                 }
+                openAlternatePanelOwner(x, y)?.let { ownerPointerId ->
+                    alternatePanelTapTracker.begin(pointerId, ownerPointerId)
+                    updateAlternatePanelTapSelection(ownerPointerId, x, y)
+                    invalidate()
+                    return true
+                }
                 if (
                     keyboardScrollTouchActive &&
                     keyboardDragging &&
@@ -2858,6 +2916,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 updatePanelGestureMove(event)
+                for (pointerIndex in 0 until event.pointerCount) {
+                    val pointerId = event.getPointerId(pointerIndex)
+                    val ownerPointerId = alternatePanelTapTracker.ownerForTap(pointerId) ?: continue
+                    updateAlternatePanelTapSelection(ownerPointerId, event.getX(pointerIndex), event.getY(pointerIndex))
+                    invalidate()
+                }
                 if (activeKeyTouches.isNotEmpty()) {
                     updateKeyTouchMove(event)
                 }
@@ -2869,7 +2933,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val x = event.getX(pointerIndex)
                 val y = event.getY(pointerIndex)
                 if (recordPointerUp(pointerId, event.eventTime, x, y)) {
+                    alternatePanelTapTracker.clearForPointer(pointerId)
                     if (pointerId == panelGesturePointerId) panelGesturePointerId = null
+                    invalidate()
+                    return true
+                }
+                alternatePanelTapTracker.finishTap(pointerId)?.let { ownerPointerId ->
+                    finishAlternatePanelTap(ownerPointerId, x, y)
                     invalidate()
                     return true
                 }
@@ -2887,6 +2957,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
                 if (recordPointerUp(pointerId, event.eventTime, event.x, event.y)) {
+                    alternatePanelTapTracker.clearForPointer(pointerId)
+                    panelGesturePointerId = null
+                    invalidate()
+                    return true
+                }
+                alternatePanelTapTracker.finishTap(pointerId)?.let { ownerPointerId ->
+                    finishAlternatePanelTap(ownerPointerId, event.x, event.y)
                     panelGesturePointerId = null
                     invalidate()
                     return true
@@ -6684,9 +6761,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val groupName = activeMnemonic?.group ?: key.group
         val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
         val style = if (fx == null) {
-            resolvedKeyStyle(key, command).withGroupStyle(groupStyle, theme.backgroundOpacity)
+            resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
         } else {
-            resolvedKeyStyle(key, command, groupStyle)
+            resolvedKeyStyle(key, command, groupStyle, groupName = groupName)
         }
         if (slot != null) {
             keyRect.offset(0f, dp(slot.offsetY(style.shadowBlur, style.shadowOffsetY)))
@@ -7356,8 +7433,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = if (swiping) touch.originKey else touch.key
         if (!isCharacterKey(key.spec)) return null
         if (!swiping) {
-            val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
-            if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
+            if (!hasHorizontalSwipe(key.spec)) {
+                val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+                if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
+            }
         } else if (
             (direction == SwipeDirection.UP || direction == SwipeDirection.DOWN) &&
             !key.rect.contains(touch.currentX, touch.currentY) &&
@@ -7547,9 +7626,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     // Null only for the unset side of a key with one of swipeLeft/swipeRight: nothing is sent.
     private fun resolveCommand(key: KeySpec, deltaX: Float, deltaY: Float): KeyCommand? {
         val direction = swipeDirection(deltaX, deltaY, dp(config.swipeThresholdDp), hasHorizontalSwipe(key))
-        return resolveKeyCommand(key, direction, isEnglishMode, config.flickKeysEnabled, actionForMode(key))
-            ?.let(::applyShift)
+        return resolveCommandForDirection(key, direction)
     }
+
+    private fun resolveCommandForDirection(key: KeySpec, direction: SwipeDirection): KeyCommand? =
+        resolveKeyCommand(key, direction, isEnglishMode, config.flickKeysEnabled, actionForMode(key))
+            ?.let(::applyShift)
 
     // Space and backspace keep their built-in horizontal drags, so their swipeLeft/Right never fire.
     private fun hasHorizontalSwipe(key: KeySpec): Boolean =
@@ -7677,6 +7759,51 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (next != previous && next != null) {
             performConfiguredVibration(strong = false, hapticConstant = HapticFeedbackConstants.CLOCK_TICK)
         }
+    }
+
+    private fun openAlternatePanelOwner(x: Float, y: Float): Int? {
+        if (candidatePanelExpanded || functionPanelActive) return null
+        return activeKeyTouches.firstKeyOrNull { touch ->
+            touch.alternatePanel?.rect?.contains(x, y) == true
+        }
+    }
+
+    private fun updateAlternatePanelTapSelection(ownerPointerId: Int, x: Float, y: Float) {
+        val touch = activeKeyTouches[ownerPointerId] ?: return
+        val panel = touch.alternatePanel ?: return
+        val previous = panel.selectedIndex
+        val next = alternatePanelItemIndex(
+            x = x,
+            y = y,
+            panelLeft = panel.rect.left,
+            panelTop = panel.rect.top,
+            panelRight = panel.rect.right,
+            panelBottom = panel.rect.bottom,
+            itemCount = panel.options.size,
+        )
+        panel.selectedIndex = next
+        if (next != previous && next != null) {
+            performConfiguredVibration(strong = false, hapticConstant = HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun finishAlternatePanelTap(ownerPointerId: Int, x: Float, y: Float) {
+        val touch = activeKeyTouches[ownerPointerId] ?: return
+        val panel = touch.alternatePanel ?: return
+        val index = alternatePanelItemIndex(
+            x = x,
+            y = y,
+            panelLeft = panel.rect.left,
+            panelTop = panel.rect.top,
+            panelRight = panel.rect.right,
+            panelBottom = panel.rect.bottom,
+            itemCount = panel.options.size,
+        ) ?: return
+        val option = panel.options[index]
+        touch.alternatePanel = null
+        touch.longPressConsumed = true
+        performConfiguredSelectionFeedback(playSound = false)
+        dispatchKeyCommand(option.command)
     }
 
     private fun applyShift(command: KeyCommand): KeyCommand {
@@ -7833,54 +7960,38 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             verticalGap: Float,
             sticky: Boolean,
         ): Float {
-            var y = startY
-            var activeLeadingSpans = mutableListOf<ActiveRowSpan>()
-            var activeTrailingSpans = mutableListOf<ActiveRowSpan>()
-            for ((localRowIndex, row) in layoutRows.withIndex()) {
-                val rowIndex = rowIndexOffset + localRowIndex
-                if (row.isEmpty()) {
-                    activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-                    activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
-                    y += rowHeight + verticalGap
-                    continue
-                }
-                val hasActiveSpans = activeLeadingSpans.isNotEmpty() || activeTrailingSpans.isNotEmpty()
-                val placements = KeytaoRowLayout.layoutRowHorizontally(
-                    row = row,
-                    viewWidth = width.toFloat(),
-                    maximumRowWidth = maximumRowWidth,
-                    referenceUnitWidth = referenceUnitWidth,
-                    horizontalGap = horizontalGap,
-                    fillWidth = keyboardRowShouldFillWidth(row, rowIndex, rows, hasActiveSpans),
-                    leadingSpanWeights = activeLeadingSpans.map { it.weight },
-                    trailingSpanWeights = activeTrailingSpans.map { it.weight },
-                    ignoreGaps = categorizedSymbols,
-                )
-                val nextLeadingSpans = mutableListOf<ActiveRowSpan>()
-                var leadingCount = 0
-                while (leadingCount < row.size && keyRowSpan(row[leadingCount]) > 1) {
-                    val key = row[leadingCount]
-                    nextLeadingSpans.add(ActiveRowSpan(KeytaoRowLayout.slotWeight(key, categorizedSymbols), keyRowSpan(key) - 1))
-                    leadingCount++
-                }
-                val nextTrailingSpans = row.drop(leadingCount)
-                    .takeLastWhile { keyRowSpan(it) > 1 }
-                    .map { ActiveRowSpan(KeytaoRowLayout.slotWeight(it, categorizedSymbols), keyRowSpan(it) - 1) }
-                for (index in row.indices) {
-                    val key = row[index]
-                    val placement = placements[index]
-                    val spanRows = keyRowSpan(key)
-                    val keyHeight = rowHeight * spanRows + verticalGap * (spanRows - 1)
-                    val rect = RectF(placement.left, y, placement.right, y + keyHeight)
-                    nextRects.add(KeyRect(key, rect, sticky = sticky))
-                }
-                activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-                activeLeadingSpans.addAll(nextLeadingSpans)
-                activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
-                activeTrailingSpans.addAll(nextTrailingSpans)
-                y += rowHeight + verticalGap
+            val (placements, endY) = KeytaoRowLayout.layoutRows(
+                rows = layoutRows,
+                rowIndexOffset = rowIndexOffset,
+                startY = startY,
+                rowHeight = rowHeight,
+                verticalGap = verticalGap,
+                viewWidth = width.toFloat(),
+                maximumRowWidth = maximumRowWidth,
+                referenceUnitWidth = referenceUnitWidth,
+                horizontalGap = horizontalGap,
+                ignoreGaps = categorizedSymbols,
+            ) { row, rowIndex, hasActiveSpans ->
+                keyboardRowShouldFillWidth(row, rowIndex, rows, hasActiveSpans)
             }
-            return y
+            for (placement in placements) {
+                val rect = RectF(placement.left, placement.top, placement.right, placement.bottom)
+                nextRects.add(
+                    KeyRect(
+                        spec = placement.key,
+                        rect = rect,
+                        sticky = sticky,
+                        hitBox = KeyHitBox(
+                            left = placement.left,
+                            top = placement.top,
+                            right = placement.right,
+                            bottom = placement.bottom,
+                            isRowSpan = placement.spanRows > 1,
+                        ),
+                    ),
+                )
+            }
+            return endY
         }
 
         val density = resources.displayMetrics.density
@@ -10065,7 +10176,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 continue
             }
             if (touch.alternatePanel != null) {
-                updateAlternateSelection(touch, x, y)
+                if (!alternatePanelTapTracker.isOwnerControlled(pointerId)) {
+                    updateAlternateSelection(touch, x, y)
+                }
                 continue
             }
             if (handleBackspaceDrag(touch, pointerId, x, y)) {
@@ -10099,6 +10212,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun finishKeyTouch(pointerId: Int, x: Float, y: Float, releasedAt: Long): Boolean {
         // Do not reintroduce release-time duration filtering; bounce suppression happens only on DOWN.
         stopLongPressAndRepeat(pointerId)
+        alternatePanelTapTracker.clearForPointer(pointerId)
         val touch = activeKeyTouches.finish(pointerId) ?: return false
         val fxTouch = currentPressFxTouch(touch)
         releaseKeyFeedback(touch, releasedAt)
@@ -10222,6 +10336,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         touch: KeyTouch? = null,
     ) {
         val command = resolveCommand(key.spec, deltaX, deltaY) ?: return
+        activateResolvedKeyCommand(command, feedbackAlreadyDelivered, touch)
+    }
+
+    private fun activateKeyForDirection(key: KeyRect, direction: SwipeDirection) {
+        val command = resolveCommandForDirection(key.spec, direction) ?: return
+        activateResolvedKeyCommand(command, feedbackAlreadyDelivered = false, touch = null)
+    }
+
+    private fun activateResolvedKeyCommand(
+        command: KeyCommand,
+        feedbackAlreadyDelivered: Boolean,
+        touch: KeyTouch?,
+    ) {
         if (!feedbackAlreadyDelivered) {
             performConfiguredHaptic(soundEffect = keySoundEffect(command))
         } else if (isConfirmationCommand(command)) {
@@ -10306,6 +10433,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         activeKeyTouches.clear()
+        alternatePanelTapTracker.clear()
         chordTouches.releaseAll().forEach { event -> listener?.onChordKey(event.text, event.released) }
     }
 
@@ -10317,6 +10445,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun cancelKeyTouch(pointerId: Int?) {
         val resolvedPointerId = pointerId ?: return
         stopLongPressAndRepeat(resolvedPointerId)
+        alternatePanelTapTracker.clearForPointer(resolvedPointerId)
         val touch = activeKeyTouches.finish(resolvedPointerId) ?: return
         if (touch.backspaceGestureConsumed && usesSelectionBackspaceGesture()) {
             listener?.onKeyCommand(backspaceGestureCommand("cancelSelection"))
@@ -10741,6 +10870,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = touch.key
         val composingSpace = isSpaceKey(key.spec) && hasActiveComposition()
         val capSlop = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+        val horizontalSwipeEnabled = touch.keyIndex == touch.originKeyIndex && hasHorizontalSwipe(touch.originKey.spec)
         if (!usesCategorizedSymbolKeyboard()) {
             return KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = touch.keyIndex,
@@ -10755,13 +10885,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 surface = keyTouchSurface(),
                 capSlopPx = capSlop,
                 minVerticalSwipeHorizontalLimitPx = touchSlop * 2f,
+                horizontalSwipeEnabled = horizontalSwipeEnabled,
             )
         }
         if (composingSpace) return true
         if (isInKeyTouchArea(touch.keyIndex, key, x, y, capSlop)) return true
         when (touchSwipeDirection(touch, x, y)) {
             SwipeDirection.LEFT, SwipeDirection.RIGHT -> return true
-            SwipeDirection.TAP -> return false
+            SwipeDirection.TAP -> return horizontalSwipeEnabled
             else -> Unit
         }
         return acceptsVerticalSwipeRelease(
@@ -10776,15 +10907,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         key: KeySpec,
         command: KeyCommand = actionForMode(key),
         group: KeyGroupStyle? = null,
-    ): KeytaoKeyStyle = theme.keyStyle(
-        command.type,
-        key.style == "accent",
-        isActiveKey(command),
-        isShiftKeyHighlighted(),
-        group,
-        key.row.takeIf { keyboardLayer == "letters" && command.type != KeyCommandTypes.SHIFT },
-        valueForMode(key),
-    )
+        groupName: String? = key.group,
+    ): KeytaoKeyStyle {
+        val resolvedGroup = group ?: groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
+        return theme.keyStyle(
+            command.type,
+            key.style == "accent",
+            isActiveKey(command),
+            isShiftKeyHighlighted(),
+            group,
+            key.row.takeIf { keyboardLayer == "letters" && command.type != KeyCommandTypes.SHIFT },
+            valueForMode(key),
+            functionFallback = isSemanticFunctionGroup(groupName, resolvedGroup),
+        )
+    }
 
     private fun keyShadowLayers(
         style: KeytaoKeyStyle,
@@ -10916,13 +11052,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun keyRowSpan(key: KeySpec): Int {
         return key.rowSpan.coerceIn(1, 8)
-    }
-
-    private fun advanceRowSpans(spans: List<ActiveRowSpan>): MutableList<ActiveRowSpan> {
-        return spans.mapNotNull { span ->
-            span.remainingRows -= 1
-            if (span.remainingRows > 0) span else null
-        }.toMutableList()
     }
 
     private fun keyboardOuterInset(): Float {

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="keytao_accessibility_action_flick_left" type="id" />
+    <item name="keytao_accessibility_action_flick_up" type="id" />
+    <item name="keytao_accessibility_action_flick_right" type="id" />
+    <item name="keytao_accessibility_action_flick_down" type="id" />
+</resources>

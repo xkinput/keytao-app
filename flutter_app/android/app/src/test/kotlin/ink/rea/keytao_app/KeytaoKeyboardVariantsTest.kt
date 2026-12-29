@@ -352,8 +352,28 @@ class KeytaoKeyboardVariantsTest {
         assertEquals("keytao.bopomofo", bopomofo.keyboardId)
         assertEquals("hidden", bopomofo.numberRowMode)
         assertEquals(5, bopomofo.rows.size)
-        assertNotNull("tone group must be parsed", bopomofo.keyGroups["tone"]?.light)
-        assertNotNull("tone dark group must be parsed", bopomofo.keyGroups["tone"]?.dark)
+        assertNull("built-in bopomofo must not fix keyGroups.tone colors", bopomofo.keyGroups["tone"])
+        assertTrue(
+            "group: tone without own keyGroups.tone falls back to function key style",
+            isSemanticFunctionGroup("tone", bopomofo.keyGroups["tone"]?.resolve(isDark = false)),
+        )
+        assertTrue(
+            "group: tone without own keyGroups.tone falls back to function key style in dark mode",
+            isSemanticFunctionGroup("tone", bopomofo.keyGroups["tone"]?.resolve(isDark = true)),
+        )
+        val userToneGroup = KeyGroup(
+            light = KeyGroupStyle(background = "#FFEEAA"),
+            dark = KeyGroupStyle(background = "#443311"),
+        )
+        assertFalse(
+            "user keyGroups.tone must win over function key fallback",
+            isSemanticFunctionGroup("tone", userToneGroup.resolve(isDark = false)),
+        )
+        assertFalse(
+            "user keyGroups.tone must win over function key fallback in dark mode",
+            isSemanticFunctionGroup("tone", userToneGroup.resolve(isDark = true)),
+        )
+        assertFalse(isSemanticFunctionGroup("row1", null))
 
         val expectedBopomofoCodes = listOf(
             listOf("ㄅ" to "1", "ㄉ" to "2", "ˇ" to "3", "ˋ" to "4", "ㄓ" to "5", "ˊ" to "6", "˙" to "7", "ㄚ" to "8", "ㄞ" to "9", "ㄢ" to "0", "ㄦ" to "-"),
@@ -493,5 +513,36 @@ class KeytaoKeyboardVariantsTest {
         )
         assertEquals(KeyCommand.input("-"), jp26.rows[2][1].swipeUp)
         assertTrue(jp26.rows.flatten().all { !it.accessibilityLabel.isNullOrBlank() })
+    }
+
+    @Test
+    fun `layoutChangedFrom clears touches on keyboard, variant, or row changes but ignores non-layout reloads`() {
+        val jp12 = KeytaoAndroidImeConfig.parse(goldenLayoutJson("keytao.japanese#main ime"))
+        val jp26 = KeytaoAndroidImeConfig.parse(goldenLayoutJson("keytao.japanese#romaji ime"))
+        val stroke = KeytaoAndroidImeConfig.parse(goldenLayoutJson("keytao.stroke ime"))
+
+        // Non-layout settings reload keeps touches alive.
+        val nonLayoutReload = jp12.copy(
+            hapticsEnabled = !jp12.hapticsEnabled,
+            keySoundEnabled = !jp12.keySoundEnabled,
+            keyPreviewEnabled = !jp12.keyPreviewEnabled,
+            keyHintVisible = !jp12.keyHintVisible,
+            deleteSpeed = "fast",
+        )
+        assertFalse(jp12.layoutChangedFrom(jp12.copy()))
+        assertFalse(jp12.layoutChangedFrom(nonLayoutReload))
+
+        // Keyboard, variant, scale, number-row, and row edits all clear active touches.
+        assertTrue(jp12.layoutChangedFrom(stroke))
+        assertTrue(jp12.layoutChangedFrom(jp26))
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(keyboardVariant = "other")))
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(keyboardHeightScale = jp12.keyboardHeightScale + 10)))
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(numberRowEnabled = !jp12.numberRowEnabled)))
+        val editedRows = jp12.rows.mapIndexed { idx, row ->
+            if (idx == 0) row.mapIndexed { col, k -> if (col == 1) k.copy(label = "ア") else k } else row
+        }
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(rows = editedRows)))
+        val editedAscii = jp12.asciiRows.dropLast(1)
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(asciiRows = editedAscii)))
     }
 }
