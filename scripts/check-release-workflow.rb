@@ -69,7 +69,7 @@ check(sync_commit && !sync_commit.key?('if'), 'Nix release sync must push the ch
   check(sync_commit['run'].include?(command), "Missing Nix sync check/commit command: #{command}")
 end
 
-paths = source.scan(%r{scripts/[\w.-]+\.(?:sh|ps1|mjs)\b}).uniq
+paths = source.scan(%r{(?:[\w.-]+/)*scripts/[\w.-]+\.(?:sh|ps1|mjs)\b}).uniq
 paths.each { |path| check(File.file?(path), "Missing referenced script: #{path}") }
 version = '${{ needs.prepare.outputs.version }}'
 rust = '${{ needs.prepare.outputs.rust-toolchain }}'
@@ -137,6 +137,7 @@ end
 android = jobs.fetch('build-android')
 ios = jobs.fetch('build-ios')
 check(ios['steps'].any? { |s| s['run'] == 'bash crates/keytao-ios-ime/test-interaction-policy.sh' }, 'iOS must run keyboard interaction regressions before packaging')
+check(ios['steps'].any? { |s| s['run'] == 'bash flutter_app/ios/scripts/test-voice-service.sh' }, 'iOS must run voice service regressions before packaging')
 check(ios['steps'].any? { |s| s['run'] == 'bash crates/keytao-ios-ime/check-swift-sdk.sh' }, 'iOS must typecheck production keyboard sources with the device SDK before packaging')
 check(android['runs-on'] == 'ubuntu-latest' && ios['runs-on'] == 'macos-26', 'Wrong mobile runners')
 android_run = android['steps'].map { |s| s.fetch('run', '') }.join("\n")
@@ -159,7 +160,7 @@ output, status = Open3.capture2e('node', '--input-type=module', '-e', <<~'JS', *
   if (missing.length) throw new Error(`Not copied to the CDN: ${missing}`)
 JS
 check(status.success?, "Every release asset must have a CDN copy: #{output}")
-%w[build-ios-librime.sh build-flutter-ios.sh].each do |script|
+%w[build-ios-librime.sh build-ios-speech.sh build-flutter-ios.sh].each do |script|
   check(ios['steps'].any? { |s| s.fetch('run', '').include?("scripts/#{script}") }, "Missing iOS entrypoint: #{script}")
 end
 

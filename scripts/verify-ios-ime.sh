@@ -5,7 +5,9 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IOS_IME_DIR="$PROJECT_DIR/crates/keytao-ios-ime"
 HEADER="$PROJECT_DIR/crates/keytao-core-ffi/include/keytao_core.h"
 IOS_INFO_PLIST="$PROJECT_DIR/flutter_app/ios/Runner/Info.plist"
+IOS_PRIVACY_PLIST="$PROJECT_DIR/flutter_app/ios/Runner/PrivacyInfo.xcprivacy"
 KEYBOARD_INFO_PLIST="$PROJECT_DIR/flutter_app/ios/KeyTaoKeyboard/Info.plist"
+KEYBOARD_PRIVACY_PLIST="$PROJECT_DIR/flutter_app/ios/KeyTaoKeyboard/PrivacyInfo.xcprivacy"
 APP_ENTITLEMENTS="$PROJECT_DIR/flutter_app/ios/Runner/Runner.entitlements"
 KEYBOARD_ENTITLEMENTS="$PROJECT_DIR/flutter_app/ios/KeyTaoKeyboard/KeyTaoKeyboard.entitlements"
 SDK="${KEYTAO_IOS_SDK:-iphonesimulator}"
@@ -34,7 +36,16 @@ fi
 SDKROOT="$(xcrun --sdk "$SDK" --show-sdk-path)"
 
 if command -v plutil >/dev/null 2>&1; then
-    plutil -lint "$IOS_INFO_PLIST" "$KEYBOARD_INFO_PLIST" "$APP_ENTITLEMENTS" "$KEYBOARD_ENTITLEMENTS" >/dev/null
+    plutil -lint "$IOS_INFO_PLIST" "$IOS_PRIVACY_PLIST" "$KEYBOARD_INFO_PLIST" "$KEYBOARD_PRIVACY_PLIST" "$APP_ENTITLEMENTS" "$KEYBOARD_ENTITLEMENTS" >/dev/null
+fi
+
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$IOS_INFO_PLIST" 2>/dev/null || true)" != "用于语音输入，声音只在本机识别" ]; then
+    echo "ERROR: Runner Info.plist is missing the expected NSMicrophoneUsageDescription." >&2
+    exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' "$IOS_INFO_PLIST" 2>/dev/null | grep -Fq 'audio'; then
+    echo "ERROR: Runner Info.plist UIBackgroundModes must include audio." >&2
+    exit 1
 fi
 
 echo "Checking Swift iOS keyboard sources"
@@ -50,6 +61,7 @@ echo "Checking Swift iOS keyboard sources"
 "$IOS_IME_DIR/test-touch-rollover.sh"
 "$IOS_IME_DIR/test-interaction-policy.sh"
 "$IOS_IME_DIR/test-floating-layout.sh"
+KEYTAO_VOICE_UNIT_ONLY=1 "$PROJECT_DIR/flutter_app/ios/scripts/test-voice-service.sh"
 APP_GROUP_TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$APP_GROUP_TEST_DIR"' EXIT
 cat > "$APP_GROUP_TEST_DIR/main.c" <<'EOF'

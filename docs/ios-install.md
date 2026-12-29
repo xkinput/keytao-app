@@ -92,10 +92,11 @@ iOS 工程已保存在 `flutter_app/ios`。使用自定义 Bundle ID 时，还�
 
 ### 3. 构建运行库并打开 Xcode
 
-先构建带 Lua、Octagram 和水杉候选重排组件的 iOS librime，并导入到 `vendor/librime/ios/iphoneos-arm64`。`build-flutter-ios.sh` 会构建键盘 FFI、Flutter App 和未签名 IPA。用户可以在 App 的「语法模型」中按需下载模型数据，再按输入方案启用。
+先构建带 Lua、Octagram 和水杉候选重排组件的 iOS librime，并导入到 `vendor/librime/ios/iphoneos-arm64`。`build-flutter-ios.sh` 会构建键盘 FFI、离线语音静态库 `libkeytao_speech.a`（若未预建）、Flutter App 和未签名 IPA。直接用 Xcode 构建真机或模拟器前，可先单独构建对应目标的 `libkeytao_speech.a`（仅主 App 链接，键盘扩展不链接）。用户可以在 App 中按需下载语法模型和离线语音模型。
 
 ```bash
 scripts/build-ios-librime.sh --target aarch64-apple-ios
+scripts/build-ios-speech.sh --target aarch64-apple-ios
 scripts/build-flutter-ios.sh
 open flutter_app/ios/Runner.xcworkspace
 ```

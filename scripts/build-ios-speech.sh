@@ -62,9 +62,13 @@ build_one() {
     (
         cd "$PROJECT_DIR"
         touch crates/keytao-speech/src/lib.rs crates/keytao-speech/build.rs 2>/dev/null || true
+        cargo_extra_flags=(--locked)
+        if [ "${KEYTAO_SPEECH_OFFLINE:-0}" = "1" ]; then
+            cargo_extra_flags+=(--offline)
+        fi
         SDKROOT="$sdkroot" \
         IPHONEOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}" \
-        cargo rustc -p keytao-speech --offline --target "$target" $profile_flag --lib -- --crate-type staticlib
+        cargo rustc -p keytao-speech "${cargo_extra_flags[@]}" --target "$target" $profile_flag --lib -- --crate-type staticlib
     )
 
     local target_dir="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}"
