@@ -8,6 +8,7 @@ enum KeyTaoVoiceConstants {
     static let folderName = "voice"
     static let stateFileName = "state.json"
     static let commandFileName = "command.json"
+    static let bindingFileName = "binding.json"
     static let claimsFileName = "claims.json"
     static let claimsLockFileName = "claims.lock"
 
@@ -132,6 +133,38 @@ struct KeyTaoVoiceCommand: Codable, Equatable {
     }
 }
 
+struct KeyTaoVoiceBinding: Codable, Equatable {
+    var dictationId: String
+    var document: String?
+    var writtenAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case dictationId
+        case document
+        case writtenAt
+    }
+
+    init(dictationId: String, document: String?, writtenAt: Double) {
+        self.dictationId = dictationId
+        self.document = document
+        self.writtenAt = writtenAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        dictationId = try container.decode(String.self, forKey: .dictationId)
+        document = try container.decodeIfPresent(String.self, forKey: .document)
+        writtenAt = try container.decode(Double.self, forKey: .writtenAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(dictationId, forKey: .dictationId)
+        try container.encode(document, forKey: .document)
+        try container.encode(writtenAt, forKey: .writtenAt)
+    }
+}
+
 final class KeyTaoVoiceStore {
     let baseURL: URL
     private let inProcessLock = NSLock()
@@ -145,6 +178,7 @@ final class KeyTaoVoiceStore {
 
     var stateURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.stateFileName) }
     var commandURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.commandFileName) }
+    var bindingURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.bindingFileName) }
     var claimsURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.claimsFileName) }
     var claimsLockURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.claimsLockFileName) }
 
@@ -166,6 +200,20 @@ final class KeyTaoVoiceStore {
     func writeCommand(_ command: KeyTaoVoiceCommand) throws {
         let data = try encoder.encode(command)
         try writeAtomically(data, to: commandURL)
+    }
+
+    func readBinding() -> KeyTaoVoiceBinding? {
+        guard let data = try? Data(contentsOf: bindingURL) else { return nil }
+        return try? decoder.decode(KeyTaoVoiceBinding.self, from: data)
+    }
+
+    func writeBinding(_ binding: KeyTaoVoiceBinding) throws {
+        let data = try encoder.encode(binding)
+        try writeAtomically(data, to: bindingURL)
+    }
+
+    func removeBinding() {
+        try? FileManager.default.removeItem(at: bindingURL)
     }
 
     func nextSeededSeq() -> UInt64 {

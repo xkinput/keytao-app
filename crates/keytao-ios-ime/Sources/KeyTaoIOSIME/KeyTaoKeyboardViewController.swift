@@ -4018,7 +4018,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// (`viewDidAppear`), when `textDocumentProxy.documentIdentifier` has settled.
     private func activateVoiceOnDidAppear() {
         voiceDidAppear = true
-        guard keyboardVisible, voiceFeatureAvailable, let group = voiceAppGroup, let voiceManager else { return }
+        guard keyboardVisible else { return }
+        guard voiceFeatureAvailable, let group = voiceAppGroup, let voiceManager else {
+            voiceManager?.cancelForFeatureUnavailable(
+                proxy: voiceProxyAdapter,
+                currentDocument: currentDocumentIdentifier()
+            )
+            keyboardView?.updateVoiceInput(
+                featureAvailable: false,
+                fieldAllowed: voiceFieldAllowed,
+                phase: .idle
+            )
+            return
+        }
 
         voiceStateObserver?.cancel()
         let stateNotification = KeyTaoVoiceConstants.stateNotification(group: group.identifier)

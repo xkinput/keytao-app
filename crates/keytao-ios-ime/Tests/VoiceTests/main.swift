@@ -98,6 +98,7 @@ private final class FakeClock {
 private final class FakeVoiceStore: KeyTaoVoiceStoreAccess {
     var state: KeyTaoVoiceState?
     var command: KeyTaoVoiceCommand?
+    var binding: KeyTaoVoiceBinding?
     var writtenCommands: [KeyTaoVoiceCommand] = []
     var claimedIds: [String: Double] = [:]
     private(set) var stateReadCount = 0
@@ -116,6 +117,18 @@ private final class FakeVoiceStore: KeyTaoVoiceStoreAccess {
     func writeCommand(_ command: KeyTaoVoiceCommand) throws {
         self.command = command
         writtenCommands.append(command)
+    }
+
+    func readBinding() -> KeyTaoVoiceBinding? {
+        binding
+    }
+
+    func writeBinding(_ binding: KeyTaoVoiceBinding) throws {
+        self.binding = binding
+    }
+
+    func removeBinding() {
+        binding = nil
     }
 
     func nextSeededCommandSeq() -> UInt64 {
@@ -235,6 +248,7 @@ private func testSingleInsertAndClaimCommitAcrossProcesses() {
     let sync2 = KeyTaoVoiceDictationSynchronizer(instanceId: "proc-2", store: realStore, lease: lease2, nowProvider: { clock.now })
     let proxy = FakeTextDocumentProxy()
 
+    try! realStore.writeBinding(KeyTaoVoiceBinding(dictationId: "d-once", document: doc.uuidString, writtenAt: clock.now))
     let fin = KeyTaoVoiceState(seq: 5, dictationId: "d-once", phase: .finished, fixed: "只插入一次", open: "", updatedAt: clock.now)
     let a = sync1.apply(state: fin, proxy: proxy, currentDocument: doc)
     let b = sync2.apply(state: fin, proxy: proxy, currentDocument: doc)
@@ -257,6 +271,7 @@ private func testTwoLiveInstancesNeverDuplicate() {
 
     sharedLease.activate(instanceId: "kb-A")
     sharedLease.activate(instanceId: "kb-B")
+    sharedLease.bindNoJump(dictationId: "d-two", documentId: doc, startedAt: clock.now)
 
     let live = KeyTaoVoiceState(seq: 1, dictationId: "d-two", phase: .listening, fixed: "双实例", open: "测试", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
     let rA = kbA.apply(state: live, proxy: proxy, currentDocument: doc)
@@ -431,6 +446,8 @@ private func testStaleFinishAndCancelAndLostNotification() {
         let doc = UUID()
         let proxy = FakeTextDocumentProxy()
         lease.activate(instanceId: "kb-stale")
+        lease.bindNoJump(dictationId: "d-stale", documentId: doc, startedAt: clock.now - 121)
+        lease.bindNoJump(dictationId: "d-fresh", documentId: doc, startedAt: clock.now - 60)
         let sync = KeyTaoVoiceDictationSynchronizer(instanceId: "kb-stale", store: store, lease: lease, nowProvider: { clock.now })
 
         let stale = KeyTaoVoiceState(seq: 1, dictationId: "d-stale", phase: .finished, fixed: "过期的词", open: "", updatedAt: clock.now - 121)
@@ -460,6 +477,7 @@ private func testStaleFinishAndCancelAndLostNotification() {
             openAppURL: { _, cb in cb(true) }
         )
         mgr.activate()
+        lease.bindNoJump(dictationId: "d-c1", documentId: doc, startedAt: clock.now)
         store.state = KeyTaoVoiceState(seq: 1, dictationId: "d-c1", phase: .listening, fixed: "取消我", open: "吧", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
         _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
         expect(proxy.renderedDocument == "取消我吧", "marked before cancel")
@@ -476,6 +494,7 @@ private func testStaleFinishAndCancelAndLostNotification() {
         // Server-driven cancel clears residual marked text from a prior instance in the same field.
         let proxy2 = FakeTextDocumentProxy()
         proxy2.setMarkedText("旧实例残留", selectedRange: NSRange(location: 5, length: 0))
+        lease.bindNoJump(dictationId: "d-c2", documentId: doc, startedAt: clock.now + 2)
         store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-c2", phase: .cancelled, fixed: "", open: "", updatedAt: clock.now + 2)
         let sc = mgr.syncFromStore(proxy: proxy2, currentDocument: doc, fieldAllowsVoice: true)
         expect(sc?.didCancelClear == true && proxy2.renderedDocument == "", "server cancel clears residual marked text")
