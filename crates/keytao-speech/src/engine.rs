@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString, c_char};
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -12,6 +13,7 @@ use crate::audio::{
 };
 use crate::error::Error;
 use crate::gguf::{ModelInfo, parse_model_header_from_file};
+use crate::tinyasr_backend::TinyAsrBackend;
 
 #[repr(C)]
 struct KeytaoSvHandle {
@@ -381,11 +383,8 @@ fn c_err_string(buf: &[c_char]) -> String {
         .into_owned()
 }
 
-/// Offline SenseVoiceSmall speech recognizer backed by a zero-copy mmap'd GGUF model.
-pub struct Recognizer {
-    info: ModelInfo,
+struct SenseVoiceBackend {
     vocab: Vec<String>,
-    threads: usize,
     // Kept open alongside the mmap so we can fstat the mapped inode before each run
     // to detect in-place truncation or modification (preventing SIGBUS on Unix).
     file: File,
@@ -399,12 +398,11 @@ pub struct Recognizer {
     frame_scratch: Vec<KeytaoSvFrameToken>,
 }
 
-// SAFETY: `Recognizer` owns its ggml handle and mmap exclusively; `&mut self` is required
-// for transcription, so moving a `Recognizer` across threads (e.g. into a `Session` worker)
-// is sound.
-unsafe impl Send for Recognizer {}
+// SAFETY: `SenseVoiceBackend` owns its ggml handle and mmap exclusively; `&mut self` is required
+// for transcription, so moving it across threads (e.g. into a `Session` worker) is sound.
+unsafe impl Send for SenseVoiceBackend {}
 
-impl Drop for Recognizer {
+impl Drop for SenseVoiceBackend {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             unsafe {
@@ -413,6 +411,18 @@ impl Drop for Recognizer {
             self.handle = std::ptr::null_mut();
         }
     }
+}
+
+enum Backend {
+    SenseVoice(Box<SenseVoiceBackend>),
+    TinyAsr(Box<TinyAsrBackend>),
+}
+
+/// Offline speech recognizer supporting both SenseVoiceSmall (GGUF) and TinyASR (`tinyasr-config-1`).
+pub struct Recognizer {
+    info: ModelInfo,
+    threads: usize,
+    backend: Backend,
 }
 
 /// One SenseVoice LFR frame = 6 STFT hops of 160 samples = 960 samples (60 ms).
@@ -605,16 +615,9 @@ pub(crate) fn find_localized_speech_span(chunk: &[i16]) -> Option<(usize, usize)
     }
 }
 
-impl Recognizer {
-    /// Opens a validated SenseVoiceSmall GGUF model using `recommended_threads()` threads.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open_with_threads(path, recommended_threads())
-    }
-
-    /// Opens a validated SenseVoiceSmall GGUF model with an explicit thread count (`>= 1`).
-    pub fn open_with_threads(path: impl AsRef<Path>, threads: usize) -> Result<Self, Error> {
-        let threads = threads.max(1);
-        let file = open_model_file(path.as_ref())?;
+impl SenseVoiceBackend {
+    fn open(path: &Path, threads: usize) -> Result<(Self, ModelInfo), Error> {
+        let file = open_model_file(path)?;
         let meta = file.metadata()?;
         let expected_len = meta.len();
         let expected_mtime = meta.modified().ok();
@@ -689,32 +692,21 @@ impl Recognizer {
             return Err(Error::Engine(c_err_string(&err_buf)));
         }
 
-        Ok(Self {
-            info: parsed.info,
-            vocab: parsed.vocab,
-            threads,
-            file,
-            expected_len,
-            expected_mtime,
-            handle,
-            _mmap: mmap,
-            id_scratch: vec![0i32; 2048],
-            frame_scratch: vec![KeytaoSvFrameToken::default(); 1024],
-        })
+        Ok((
+            Self {
+                vocab: parsed.vocab,
+                file,
+                expected_len,
+                expected_mtime,
+                handle,
+                _mmap: mmap,
+                id_scratch: vec![0i32; 2048],
+                frame_scratch: vec![KeytaoSvFrameToken::default(); 1024],
+            },
+            parsed.info,
+        ))
     }
 
-    pub fn model_info(&self) -> &ModelInfo {
-        &self.info
-    }
-
-    pub fn threads(&self) -> usize {
-        self.threads
-    }
-
-    /// Checks that the open mapped inode has not been truncated or modified in place.
-    /// Note: on Unix, unlinking the path leaves the open inode intact and continues working;
-    /// truncating or overwriting the open inode is detected here before touching mapped pages
-    /// so we return a clean error instead of taking SIGBUS.
     fn verify_mapping_intact(&self) -> Result<(), Error> {
         let meta = self.file.metadata()?;
         if meta.len() != self.expected_len {
@@ -734,7 +726,7 @@ impl Recognizer {
         Ok(())
     }
 
-    pub(crate) fn transcribe_chunk_with_content_stats(
+    fn transcribe_chunk_with_content_stats(
         &mut self,
         samples: &[i16],
         cancel: &AtomicBool,
@@ -788,19 +780,7 @@ impl Recognizer {
         Ok((self.id_scratch[..out_len].to_vec(), content, stats))
     }
 
-    /// Runs a single <= 30 s chunk through SenseVoice and returns the raw greedy CTC token IDs
-    /// (including leading `<|lang|>`, `<|emo|>`, `<|event|>`, `<|itn|>` tags, matching `reference-cli --ids`).
-    pub fn transcribe_chunk_ids(
-        &mut self,
-        samples: &[i16],
-        cancel: &AtomicBool,
-    ) -> Result<Vec<i32>, Error> {
-        let (ids, _content, _raw) = self.transcribe_chunk_with_content_stats(samples, cancel)?;
-        Ok(ids)
-    }
-
-    /// Converts raw CTC token IDs into UTF-8 text with `<|...|>` metadata tags stripped.
-    pub fn detokenize(&self, ids: &[i32]) -> String {
+    fn detokenize(&self, ids: &[i32]) -> String {
         let mut s = String::new();
         for &id in ids {
             if id < 0 || (id as usize) >= self.vocab.len() {
@@ -817,6 +797,236 @@ impl Recognizer {
         }
         let replaced = s.replace('\u{2581}', " ");
         replaced.trim().to_string()
+    }
+
+    fn decode_single_chunk(
+        &mut self,
+        chunk: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<SegmentDecode, Error> {
+        if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(chunk) {
+            return Ok(SegmentDecode::default());
+        }
+
+        let (ids1, stats1, _raw1) = self.transcribe_chunk_with_content_stats(chunk, cancel)?;
+        let text1 = self.detokenize(&ids1);
+
+        if stats1.written_tokens == 0 {
+            if let Some((s0, s1)) = find_localized_speech_span(chunk) {
+                let (ids2, stats2, _raw2) =
+                    self.transcribe_chunk_with_content_stats(&chunk[s0..s1], cancel)?;
+                let text2 = self.detokenize(&ids2);
+                if Recognizer::accept_decoded_speech(&stats2, &text2) {
+                    let key = sparse_single_word_key(&text2, chunk.len(), &stats1, &stats2);
+                    return Ok(SegmentDecode {
+                        text: text2,
+                        sparse_single_word: key,
+                    });
+                }
+            }
+            return Ok(SegmentDecode::default());
+        }
+
+        if !is_doubtful_first_pass(&stats1) {
+            return Ok(SegmentDecode {
+                text: text1,
+                sparse_single_word: None,
+            });
+        }
+
+        let p1_accepted = Recognizer::accept_decoded_speech(&stats1, &text1);
+        let allow_second_pass = !p1_accepted || chunk.len() >= SAMPLE_RATE * 2;
+        if allow_second_pass
+            && let (Some(f0), Some(f1)) = (stats1.first_content_frame, stats1.last_content_frame)
+            && let Some((s0, s1)) = compute_second_pass_span(chunk.len(), f0, f1)
+        {
+            let (ids2, stats2, _raw2) =
+                self.transcribe_chunk_with_content_stats(&chunk[s0..s1], cancel)?;
+            let text2 = self.detokenize(&ids2);
+            if Recognizer::accept_decoded_speech(&stats2, &text2) {
+                let key = sparse_single_word_key(&text2, chunk.len(), &stats1, &stats2);
+                return Ok(SegmentDecode {
+                    text: text2,
+                    sparse_single_word: key,
+                });
+            }
+            if p1_accepted && should_keep_accepted_pass1(&stats1, &text2) {
+                let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
+                return Ok(SegmentDecode {
+                    text: text1,
+                    sparse_single_word: key,
+                });
+            }
+            return Ok(SegmentDecode::default());
+        }
+
+        if p1_accepted {
+            let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
+            Ok(SegmentDecode {
+                text: text1,
+                sparse_single_word: key,
+            })
+        } else {
+            Ok(SegmentDecode::default())
+        }
+    }
+
+    fn transcribe_segment(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<SegmentDecode, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        self.verify_mapping_intact()?;
+        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(samples) {
+            return Ok(SegmentDecode::default());
+        }
+        let chunks = split_long_audio(samples);
+        let mut results: Vec<SegmentDecode> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let seg = self.decode_single_chunk(chunk, cancel)?;
+            if !seg.text.is_empty() {
+                results.push(seg);
+            }
+        }
+        if results.is_empty() {
+            return Ok(SegmentDecode::default());
+        }
+        if results.len() >= 2
+            && let Some(first_key) = results[0].sparse_single_word.as_deref()
+            && results
+                .iter()
+                .all(|r| r.sparse_single_word.as_deref() == Some(first_key))
+        {
+            return Ok(SegmentDecode::default());
+        }
+        if results.len() == 1 {
+            return Ok(results.pop().unwrap());
+        }
+        let mut combined = String::new();
+        for r in results {
+            combined = join_segments(&combined, &r.text);
+        }
+        Ok(SegmentDecode {
+            text: combined,
+            sparse_single_word: None,
+        })
+    }
+}
+
+fn looks_like_json_config(path: &Path) -> Result<bool, Error> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; 64];
+    let n = file.read(&mut head)?;
+    if n >= 4 && &head[..4] == b"GGUF" {
+        return Ok(false);
+    }
+    Ok(head[..n]
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{'))
+}
+
+impl Recognizer {
+    /// Opens a validated SenseVoiceSmall GGUF model or TinyASR JSON config using
+    /// `recommended_threads()` threads.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with_threads(path, recommended_threads())
+    }
+
+    /// Opens a validated SenseVoiceSmall GGUF model or TinyASR JSON config with an explicit
+    /// thread count (`>= 1`).
+    pub fn open_with_threads(path: impl AsRef<Path>, threads: usize) -> Result<Self, Error> {
+        let threads = threads.max(1);
+        let path = path.as_ref();
+        if looks_like_json_config(path)? {
+            let (ta, info) = TinyAsrBackend::open(path, threads)?;
+            Ok(Self {
+                info,
+                threads,
+                backend: Backend::TinyAsr(Box::new(ta)),
+            })
+        } else {
+            let (sv, info) = SenseVoiceBackend::open(path, threads)?;
+            Ok(Self {
+                info,
+                threads,
+                backend: Backend::SenseVoice(Box::new(sv)),
+            })
+        }
+    }
+
+    pub fn model_info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Returns the active language id for TinyASR recognizers, or `None` for SenseVoice.
+    pub fn active_language(&self) -> Option<&str> {
+        match &self.backend {
+            Backend::SenseVoice(_) => None,
+            Backend::TinyAsr(ta) => Some(ta.active_language_id()),
+        }
+    }
+
+    pub(crate) fn prepare_dictation_language(&mut self) -> bool {
+        match &mut self.backend {
+            Backend::SenseVoice(_) => false,
+            Backend::TinyAsr(ta) => {
+                ta.reset_for_new_dictation();
+                ta.has_multi_language()
+            }
+        }
+    }
+
+    pub(crate) fn tinyasr_backend_mut(&mut self) -> Option<&mut TinyAsrBackend> {
+        match &mut self.backend {
+            Backend::SenseVoice(_) => None,
+            Backend::TinyAsr(ta) => Some(ta),
+        }
+    }
+
+    /// Returns the number of language packs currently loaded in memory (TinyASR only, `<= 2`).
+    #[doc(hidden)]
+    pub fn loaded_pack_count(&self) -> usize {
+        match &self.backend {
+            Backend::SenseVoice(_) => 0,
+            Backend::TinyAsr(ta) => ta.loaded_pack_count(),
+        }
+    }
+
+    /// Runs a single <= 30 s chunk through SenseVoice and returns the raw greedy CTC token IDs
+    /// (including leading `<|lang|>`, `<|emo|>`, `<|event|>`, `<|itn|>` tags, matching `reference-cli --ids`).
+    pub fn transcribe_chunk_ids(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<i32>, Error> {
+        match &mut self.backend {
+            Backend::SenseVoice(sv) => {
+                let (ids, _content, _raw) = sv.transcribe_chunk_with_content_stats(samples, cancel)?;
+                Ok(ids)
+            }
+            Backend::TinyAsr(_) => Err(Error::Engine(
+                "transcribe_chunk_ids is only supported by SenseVoice".into(),
+            )),
+        }
+    }
+
+    /// Converts raw CTC token IDs into UTF-8 text with `<|...|>` metadata tags stripped.
+    pub fn detokenize(&self, ids: &[i32]) -> String {
+        match &self.backend {
+            Backend::SenseVoice(sv) => sv.detokenize(ids),
+            Backend::TinyAsr(_) => String::new(),
+        }
     }
 
     /// Evaluates SenseVoice's own language tag (`<|nospeech|>`), content-only blank-frame share,
@@ -850,91 +1060,6 @@ impl Recognizer {
         true
     }
 
-    /// Decodes a single `<= 30 s` chunk with optional second-pass span re-decoding when Pass 1
-    /// is doubtful (or empty on a long noisy chunk with a localized speech burst).
-    fn decode_single_chunk(
-        &mut self,
-        chunk: &[i16],
-        cancel: &AtomicBool,
-    ) -> Result<SegmentDecode, Error> {
-        if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(chunk) {
-            return Ok(SegmentDecode::default());
-        }
-
-        let (ids1, stats1, _raw1) = self.transcribe_chunk_with_content_stats(chunk, cancel)?;
-        let text1 = self.detokenize(&ids1);
-
-        if stats1.written_tokens == 0 {
-            // Pass 1 emitted no content tokens; on long noisy chunks check for a localized
-            // speech burst so a quiet short answer after 3-8 s of room noise is not lost.
-            if let Some((s0, s1)) = find_localized_speech_span(chunk) {
-                let (ids2, stats2, _raw2) =
-                    self.transcribe_chunk_with_content_stats(&chunk[s0..s1], cancel)?;
-                let text2 = self.detokenize(&ids2);
-                if Self::accept_decoded_speech(&stats2, &text2) {
-                    let key = sparse_single_word_key(&text2, chunk.len(), &stats1, &stats2);
-                    return Ok(SegmentDecode {
-                        text: text2,
-                        sparse_single_word: key,
-                    });
-                }
-            }
-            return Ok(SegmentDecode::default());
-        }
-
-        // Fast path: clear ordinary speech never triggers a second pass.
-        if !is_doubtful_first_pass(&stats1) {
-            return Ok(SegmentDecode {
-                text: text1,
-                sparse_single_word: None,
-            });
-        }
-
-        // Doubtful first pass with words: if the piece is much longer than the word span + margins,
-        // re-decode the cropped span and judge/use that second result.
-        // Skip cropping very short (< 2 s) pieces whose Pass 1 already passes the acceptance rule,
-        // so short zero-wait utterances with a 1 s tail are not over-cropped.
-        let p1_accepted = Self::accept_decoded_speech(&stats1, &text1);
-        let allow_second_pass = !p1_accepted || chunk.len() >= SAMPLE_RATE * 2;
-        if allow_second_pass
-            && let (Some(f0), Some(f1)) = (stats1.first_content_frame, stats1.last_content_frame)
-            && let Some((s0, s1)) = compute_second_pass_span(chunk.len(), f0, f1)
-        {
-            let (ids2, stats2, _raw2) =
-                self.transcribe_chunk_with_content_stats(&chunk[s0..s1], cancel)?;
-            let text2 = self.detokenize(&ids2);
-            if Self::accept_decoded_speech(&stats2, &text2) {
-                let key = sparse_single_word_key(&text2, chunk.len(), &stats1, &stats2);
-                return Ok(SegmentDecode {
-                    text: text2,
-                    sparse_single_word: key,
-                });
-            }
-            // Keep an accepted Pass 1 when Pass 2 fails due to an empty crop, multi-token inner
-            // pause, or high-confidence single-syllable language flip, while still allowing Pass 2
-            // to reject single-token (< 0.94) music/hum hallucinations.
-            if p1_accepted && should_keep_accepted_pass1(&stats1, &text2) {
-                let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
-                return Ok(SegmentDecode {
-                    text: text1,
-                    sparse_single_word: key,
-                });
-            }
-            return Ok(SegmentDecode::default());
-        }
-
-        // Piece is already compact (no second pass needed): judge Pass 1 directly.
-        if p1_accepted {
-            let key = sparse_single_word_key(&text1, chunk.len(), &stats1, &stats1);
-            Ok(SegmentDecode {
-                text: text1,
-                sparse_single_word: key,
-            })
-        } else {
-            Ok(SegmentDecode::default())
-        }
-    }
-
     /// Transcribes a segment (possibly > 30 s) and returns both text and whether the entire
     /// segment reduced to a single sparse short-word candidate (used by `Session` for cross-cut
     /// repetition suppression).
@@ -943,48 +1068,10 @@ impl Recognizer {
         samples: &[i16],
         cancel: &AtomicBool,
     ) -> Result<SegmentDecode, Error> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
+        match &mut self.backend {
+            Backend::SenseVoice(sv) => sv.transcribe_segment(samples, cancel),
+            Backend::TinyAsr(ta) => ta.transcribe_segment(samples, cancel),
         }
-        self.verify_mapping_intact()?;
-        if samples.len() < MIN_TRANSCRIBE_SAMPLES || !has_audible_signal(samples) {
-            return Ok(SegmentDecode::default());
-        }
-        let chunks = split_long_audio(samples);
-        let mut results: Vec<SegmentDecode> = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            let seg = self.decode_single_chunk(chunk, cancel)?;
-            if !seg.text.is_empty() {
-                results.push(seg);
-            }
-        }
-        if results.is_empty() {
-            return Ok(SegmentDecode::default());
-        }
-        // Repetitions of one single short word over many long sparse pieces ("The. The. The.")
-        // are a sign of no speech (e.g. 60 s instrumental music).
-        if results.len() >= 2
-            && let Some(first_key) = results[0].sparse_single_word.as_deref()
-            && results
-                .iter()
-                .all(|r| r.sparse_single_word.as_deref() == Some(first_key))
-        {
-            return Ok(SegmentDecode::default());
-        }
-        if results.len() == 1 {
-            return Ok(results.pop().unwrap());
-        }
-        let mut combined = String::new();
-        for r in results {
-            combined = join_segments(&combined, &r.text);
-        }
-        Ok(SegmentDecode {
-            text: combined,
-            sparse_single_word: None,
-        })
     }
 
     /// Transcribes 16 kHz mono PCM16 audio into text with metadata tags removed.
@@ -992,7 +1079,10 @@ impl Recognizer {
     /// - Audio shorter than 0.3 s or containing only silence/noise/clicks returns `Ok("")`.
     /// - Audio longer than 30 s is split at the quietest point between 20 s and 30 s and joined.
     pub fn transcribe(&mut self, samples: &[i16], cancel: &AtomicBool) -> Result<String, Error> {
-        Ok(self.transcribe_segment(samples, cancel)?.text)
+        match &mut self.backend {
+            Backend::SenseVoice(sv) => Ok(sv.transcribe_segment(samples, cancel)?.text),
+            Backend::TinyAsr(ta) => ta.transcribe(samples, cancel),
+        }
     }
 }
 

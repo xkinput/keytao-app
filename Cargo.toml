@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 # Native builds check out independent Cargo packages under these directories.
-exclude = [".cache", "target"]
+exclude = [".cache", "target", "crates/keytao-speech/vendor/tinyasr"]
 members = [
   "crates/keytao-app-core",
   "crates/keytao-app-bridge",
@@ -31,3 +31,6 @@ tokio = { version = "1", features = ["full"] }
 
 [patch.crates-io]
 librime-sys = { path = "crates/librime-sys" }
+
+[profile.dev.package.tinyasr]
+opt-level = 3
