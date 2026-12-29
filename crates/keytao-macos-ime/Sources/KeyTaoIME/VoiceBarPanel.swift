@@ -31,10 +31,25 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
     private let textView = VoiceBarTextView()
     private let actionButton = VoiceBarActionButton()
 
+    private struct LevelOnlyFastPathKey: Equatable {
+        let phase: VoicePhase
+        let text: String
+        let reduceMotion: Bool
+        let cursorRect: NSRect?
+        let windowLevel: NSWindow.Level
+        let panelBackground: ThemeColor
+        let candidateForeground: ThemeColor
+        let accentColor: ThemeColor?
+        let colorScheme: EffectiveThemeColorScheme
+        let fontSize: CGFloat
+    }
+
     private var chromeInset: CGFloat = 0
     private var visibilityToken: UInt64 = 0
     private var currentButtonAction: VoiceBarButtonAction?
     private var isShowingLogical = false
+    private var lastFastPathKey: LevelOnlyFastPathKey?
+    private var lastAppliedAccentColor: NSColor?
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -94,6 +109,33 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
         }
 
         if level != windowLevel { level = windowLevel }
+
+        let fastKey = LevelOnlyFastPathKey(
+            phase: view.phase,
+            text: view.text,
+            reduceMotion: reduceMotion,
+            cursorRect: cursorRect,
+            windowLevel: windowLevel,
+            panelBackground: theme.panel.background,
+            candidateForeground: theme.candidate.foreground,
+            accentColor: theme.ui.accentColor,
+            colorScheme: theme.ui.effectiveColorScheme,
+            fontSize: theme.font.size
+        )
+
+        // Fast path: when already showing `.listening` and only the audio level changed,
+        // update only `levelBarsView` without re-running layout, theme backdrop, shadow, or text.
+        if isShowingLogical && isVisible && view.phase == .listening,
+           lastFastPathKey == fastKey,
+           let accent = lastAppliedAccentColor {
+            levelBarsView.update(
+                level: view.level,
+                reduceMotion: reduceMotion,
+                color: accent
+            )
+            return
+        }
+
         let layout = applyContent(
             view: view,
             theme: theme,
@@ -104,6 +146,8 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
             hide(animated: false)
             return
         }
+        lastFastPathKey = fastKey
+        lastAppliedAccentColor = layout.colors.accent.nsColor
 
         let anchor: NSRect
         if let cursorRect, Self.isUsableCaretRect(cursorRect) {
@@ -154,6 +198,8 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
         let wasVisible = isShowingLogical || isVisible
         isShowingLogical = false
         currentButtonAction = nil
+        lastFastPathKey = nil
+        lastAppliedAccentColor = nil
         iconView.stopAnimating()
         levelBarsView.stopAnimating()
 
@@ -577,7 +623,11 @@ private final class VoiceBarIconView: NSView {
 private final class VoiceBarLevelView: NSView {
     private var barLayers: [CALayer] = []
     private var isAnimating = false
-    private var lastAnimatedAmplitude: CGFloat = -1
+    private var targetLevel: Float = 0
+    private var displayedLevel: Float = 0
+    private var animStartTime: TimeInterval = 0
+    private var lastFrameTime: TimeInterval = 0
+    private var animTimer: Timer?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -599,6 +649,10 @@ private final class VoiceBarLevelView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    deinit {
+        stopAnimating()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func layout() {
@@ -619,26 +673,15 @@ private final class VoiceBarLevelView: NSView {
             return
         }
 
-        let clamped = level.isFinite ? CGFloat(min(max(level, 0), 1)) : 0
-        let targetMax = VoiceBarMetrics.levelBarMinHeight
-            + (VoiceBarMetrics.levelBarMaxHeight - VoiceBarMetrics.levelBarMinHeight) * (0.25 + 0.75 * clamped)
-        let quantized = (targetMax * 2).rounded() / 2
-        if !isAnimating || abs(quantized - lastAnimatedAmplitude) >= 1.5 {
+        targetLevel = level.isFinite ? min(max(level, 0), 1) : 0
+        if !isAnimating {
             isAnimating = true
-            lastAnimatedAmplitude = quantized
             let now = CACurrentMediaTime()
-            for (index, bar) in barLayers.enumerated() {
-                bar.bounds = CGRect(x: 0, y: 0, width: VoiceBarMetrics.levelBarWidth, height: VoiceBarMetrics.levelBarMinHeight)
-                let anim = CABasicAnimation(keyPath: "bounds.size.height")
-                anim.fromValue = VoiceBarMetrics.levelBarMinHeight
-                anim.toValue = quantized
-                anim.duration = VoiceBarMetrics.levelBarCycleSeconds * 0.5
-                anim.autoreverses = true
-                anim.repeatCount = .infinity
-                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                anim.beginTime = now - VoiceBarMetrics.levelBarDelaysSeconds[index]
-                bar.add(anim, forKey: "levelPulse")
-            }
+            animStartTime = now
+            lastFrameTime = now
+            displayedLevel = targetLevel
+            renderFrame(now: now)
+            startTimer()
         }
     }
 
@@ -657,10 +700,40 @@ private final class VoiceBarLevelView: NSView {
 
     func stopAnimating() {
         isAnimating = false
-        lastAnimatedAmplitude = -1
+        animTimer?.invalidate()
+        animTimer = nil
+        targetLevel = 0
+        displayedLevel = 0
         for bar in barLayers {
             bar.removeAnimation(forKey: "levelPulse")
         }
+    }
+
+    private func startTimer() {
+        guard animTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            guard let self, self.isAnimating, !self.isHidden else {
+                self?.stopAnimating()
+                return
+            }
+            self.renderFrame(now: CACurrentMediaTime())
+        }
+        animTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func renderFrame(now: TimeInterval) {
+        let dt = min(max(now - lastFrameTime, 0.001), 0.064)
+        lastFrameTime = now
+        let tau = targetLevel >= displayedLevel ? 0.025 : 0.095
+        let alpha = Float(1.0 - exp(-dt / tau))
+        displayedLevel = min(1, max(0, displayedLevel + (targetLevel - displayedLevel) * alpha))
+        let heights = VoiceBarLayoutEngine.levelBarHeights(
+            level: displayedLevel,
+            timeSeconds: max(0, now - animStartTime),
+            reduceMotion: false
+        )
+        setStaticHeights(heights)
     }
 
     private func positionBars() {
