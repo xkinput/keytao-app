@@ -1952,7 +1952,6 @@ final class KeyTaoVoiceCore {
     private func expireConvertingLocked(dictationId: String, generation: UInt64) {
         guard case .converting(let activeId, let activeGen, let fixed, let open, _, _, _, _) = activeState,
               activeId == dictationId && activeGen == generation else {
-            endConvertingBackgroundTaskLocked()
             return
         }
         let wordsSoFar = fixed + open
@@ -2057,6 +2056,7 @@ final class KeyTaoVoiceCore {
             heard: heard,
             silenceMs: silenceMs,
             sessionAlive: publishedAlive,
+            audioReady: sessionAlive && audio.isRunning,
             heartbeat: publishedAlive ? t : 0,
             updatedAt: t,
             warmExpiresAt: sessionAlive ? warmExpiresAt : nil,
