@@ -598,4 +598,87 @@ class KeytaoVoiceInputTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun `voice bar wave model eases smoothly between levels and stops when idle`() {
+        val wave = KeytaoVoiceBarWaveModel()
+        assertFalse(wave.shouldAnimate)
+
+        wave.setState(KeytaoVoiceInput.State.RECORDING)
+        assertTrue(wave.shouldAnimate)
+        assertTrue(wave.pushRmsDb(10f)) // normalized = 1.0 at newest slot
+
+        // After one 16 ms frame, newest bar moves partway toward 1.0 (eased, not an instant jump).
+        wave.stepEasing(16L)
+        val afterOne = wave.displayedLevel(wave.barCount - 1)
+        assertTrue("Expected eased attack in (0.1, 0.9), got $afterOne", afterOne > 0.1f && afterOne < 0.9f)
+
+        // Continued frames converge smoothly toward target.
+        repeat(10) { wave.stepEasing(16L) }
+        val converged = wave.displayedLevel(wave.barCount - 1)
+        assertTrue("Expected convergence > 0.95, got $converged", converged > 0.95f)
+
+        // Transitioning back to IDLE resets and stops animation completely.
+        wave.setState(KeytaoVoiceInput.State.IDLE)
+        assertFalse(wave.shouldAnimate)
+        assertEquals(0f, wave.displayedLevel(wave.barCount - 1), 1e-6f)
+    }
+
+    @Test
+    fun `second finger on close cancels and close circle beats floating resize edge inside circle`() {
+        val closeLeft = 246f
+        val closeTop = 4f
+        val closeRight = 294f
+        val closeBottom = 34f
+        // Second finger (ACTION_POINTER_DOWN) on close cancels both while recording and transcribing.
+        assertEquals(
+            KeytaoVoiceBarHitTest.TouchAction.CANCEL,
+            KeytaoVoiceBarHitTest.touchActionForEvent(
+                actionMasked = android.view.MotionEvent.ACTION_POINTER_DOWN,
+                x = 270f,
+                y = 19f,
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+                voiceState = KeytaoVoiceInput.State.TRANSCRIBING,
+            ),
+        )
+        assertEquals(
+            KeytaoVoiceBarHitTest.TouchAction.STOP,
+            KeytaoVoiceBarHitTest.touchActionForEvent(
+                actionMasked = android.view.MotionEvent.ACTION_DOWN,
+                x = 120f,
+                y = 19f,
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+                voiceState = KeytaoVoiceInput.State.RECORDING,
+            ),
+        )
+
+        // Floating 18 dp top/right resize overlap: inside the drawn close circle wins for X,
+        // while the outer top-right corner outside the circle still belongs to floating resize.
+        assertTrue(
+            KeytaoVoiceBarHitTest.isInsideCloseCircle(
+                x = 270f,
+                y = 10f, // inside 18 dp top band AND inside circle (center 270,19 r=15)
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+            ),
+        )
+        assertFalse(
+            KeytaoVoiceBarHitTest.isInsideCloseCircle(
+                x = 298f,
+                y = 2f, // top-right corner outside circle -> floating resize still wins
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+            ),
+        )
+    }
 }

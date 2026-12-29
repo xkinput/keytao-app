@@ -559,6 +559,8 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
     private let lock = NSLock()
     private var handle: UnsafeMutableRawPointer?
     private var fallbackCompletedText: String?
+    private var liveAudioLevel: Float = 0
+    private var hasLiveAudioLevel = false
 
     init(
         helperPathProvider: @escaping () -> String? = { VoiceHelperLocator.resolvedHelperPath() },
@@ -590,14 +592,21 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
 
     func toggle(now: TimeInterval) {
         guard let h = ensureHandle() else { return }
+        lock.lock()
+        liveAudioLevel = 0
+        hasLiveAudioLevel = false
+        lock.unlock()
         ffi.toggle(h)
         _ = view(now: now)
     }
 
     func pushAudio(samples: UnsafeBufferPointer<Int16>, level: Float) {
         guard !samples.isEmpty, let base = samples.baseAddress else { return }
+        let clamped = level.isFinite ? min(max(level, 0), 1) : 0
         lock.lock()
         let h = handle
+        liveAudioLevel = clamped
+        hasLiveAudioLevel = true
         lock.unlock()
         guard let h else { return }
         ffi.push(h, samples: base, count: samples.count)
@@ -607,6 +616,8 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
         lock.lock()
         let h = handle
         fallbackCompletedText = nil
+        liveAudioLevel = 0
+        hasLiveAudioLevel = false
         lock.unlock()
         guard let h else { return }
         ffi.cancel(h)
@@ -626,6 +637,8 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
     func view(now: TimeInterval) -> VoiceView {
         lock.lock()
         let h = handle
+        let audioLevel = liveAudioLevel
+        let useAudioLevel = hasLiveAudioLevel
         lock.unlock()
         guard let h else { return .hidden }
         guard let json = ffi.viewJSON(h),
@@ -635,12 +648,18 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
         let resolvedPhase: VoicePhase = (decoded.phase == .hidden && decoded.active == true)
             ? .starting
             : decoded.phase
+        let level: Float
+        if resolvedPhase == .listening && useAudioLevel {
+            level = audioLevel
+        } else {
+            level = decoded.level
+        }
         return VoiceView(
             epoch: decoded.epoch,
             dictation: decoded.dictation,
             phase: resolvedPhase,
             text: decoded.text,
-            level: decoded.level
+            level: level
         )
     }
 
@@ -691,6 +710,8 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
         let h = handle
         handle = nil
         fallbackCompletedText = nil
+        liveAudioLevel = 0
+        hasLiveAudioLevel = false
         lock.unlock()
         if let h {
             ffi.free(h)

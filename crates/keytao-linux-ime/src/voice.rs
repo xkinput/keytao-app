@@ -18,8 +18,8 @@ use std::{
 use keytao_core::ai_shortcuts::{AiShortcutPlatform, VoiceEngine, read_voice_engine_for_platform};
 use keytao_theme::{
     voice_bar::{
-        self, fade_state, layout_voice_bar, Size, VoiceBarButtonAction, VoiceBarInput,
-        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
+        self, fade_state, layout_voice_bar, LevelMeter, Size, VoiceBarButtonAction,
+        VoiceBarInput, VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
         VOICE_MODEL_DOWNLOAD_URI,
     },
     FontWeight,
@@ -527,6 +527,7 @@ struct VoiceInner {
     shown_since: Option<Instant>,
     fade: FadeState,
     last_visible: Option<VisibleContent>,
+    level_meter: LevelMeter,
     reduce_motion: bool,
     next_monitor_gen: u64,
     monitor_active_gen: Option<u64>,
@@ -544,6 +545,7 @@ impl Default for VoiceInner {
             shown_since: None,
             fade: FadeState::Hidden,
             last_visible: None,
+            level_meter: LevelMeter::default(),
             reduce_motion: false,
             next_monitor_gen: 1,
             monitor_active_gen: None,
@@ -1327,6 +1329,7 @@ impl DaemonVoice {
         inner.fade = FadeState::Hidden;
         inner.last_visible = None;
         inner.shown_since = None;
+        inner.level_meter = LevelMeter::default();
     }
 
     fn begin_fade_out_or_hide(inner: &mut VoiceInner, now: Instant, immediate: bool) {
@@ -1409,11 +1412,17 @@ impl DaemonVoice {
         };
         let reduce_motion = inner.reduce_motion;
         if target_visible {
+            let level = if view.phase == Phase::Listening {
+                inner.level_meter.step(view.level, now)
+            } else {
+                inner.level_meter = LevelMeter::default();
+                0.0
+            };
             let content = VisibleContent {
                 dictation: view.dictation,
                 phase: phase_to_bar_phase(view.phase),
                 text: resolved_text.clone(),
-                level: view.level,
+                level,
             };
             inner.last_visible = Some(content);
             if inner.shown_since.is_none() {

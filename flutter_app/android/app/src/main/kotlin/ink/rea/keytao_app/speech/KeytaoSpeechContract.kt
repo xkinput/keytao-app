@@ -39,7 +39,7 @@ internal object KeytaoSpeechContract {
 
     const val IDLE_UNBIND_DELAY_MS = 60_000L
     const val SAMPLE_RATE_HZ = 16_000
-    const val CHUNK_SAMPLES = 640 // 40 ms at 16 kHz
+    const val CHUNK_SAMPLES = 640 // 40 ms max read at 16 kHz
     const val MAX_PRELOAD_BUFFER_SAMPLES = SAMPLE_RATE_HZ * 30 // 30 s
     const val MAX_SESSION_SAMPLES = SAMPLE_RATE_HZ * 300 // 5 minutes
     const val SPEECH_PAUSE_END_MS = 2_000
@@ -48,7 +48,7 @@ internal object KeytaoSpeechContract {
     const val AUDIO_POLL_PAUSE_MS = 10L
     const val STOP_TAIL_MS = 150L
     const val SILENCED_ZERO_SAMPLES = SAMPLE_RATE_HZ * 2 // 2 s of all-zero PCM
-    const val RMS_EMIT_MIN_INTERVAL_MS = 50L
+    const val RMS_EMIT_MIN_INTERVAL_MS = 25L
 
     fun levelToRmsDb(level: Float): Float {
         if (!level.isFinite() || level <= 0f) return -2f

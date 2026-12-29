@@ -53,6 +53,11 @@ class KeytaoSpeechService : Service() {
             onRecordingThreadStart = {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             },
+            onEngineThreadStart = {
+                // Slightly below UI (0) / RenderThread (-4), strictly below THREAD_PRIORITY_BACKGROUND (10)
+                // so Android keeps inference out of the throttled background cgroup.
+                runCatching { Process.setThreadPriority(5) }
+            },
         )
         messenger = Messenger(IncomingHandler(Looper.getMainLooper()))
     }

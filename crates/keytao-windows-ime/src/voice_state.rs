@@ -14,7 +14,7 @@ use std::{
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 
-pub(crate) const VOICE_POLL_INTERVAL_MS: u32 = 80;
+pub(crate) const VOICE_POLL_INTERVAL_MS: u32 = 33;
 pub(crate) const VOICE_ANIM_INTERVAL_MS: u32 = 16;
 pub(crate) const VOICE_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const VOICE_FIELD_UNKNOWN_TIMEOUT: Duration = Duration::from_millis(300);

@@ -185,7 +185,8 @@ internal class WavSpeechAudioSource(
     override fun read(buffer: ShortArray): Int {
         if (position >= totalSamples) return SpeechAudioSource.EOF
         if (realTimePacing && System.nanoTime() < nextEmitAtNs) return 0
-        val count = minOf(buffer.size, totalSamples - position)
+        val maxStep = if (realTimePacing) minOf(buffer.size, REAL_TIME_PACING_SAMPLES) else buffer.size
+        val count = minOf(maxStep, totalSamples - position)
         for (i in 0 until count) {
             val idx = position + i
             buffer[i] = if (idx < samples.size) samples[idx] else 0
@@ -205,6 +206,9 @@ internal class WavSpeechAudioSource(
     }
 
     companion object {
+        // ~30 ms chunks (~33 Hz) when pacing real-time WAV playback, matching live mic cadence.
+        private const val REAL_TIME_PACING_SAMPLES = KeytaoSpeechContract.SAMPLE_RATE_HZ / 33
+
         fun readPcm16Mono16kWav(file: File): ShortArray {
             val bytes = file.readBytes()
             if (bytes.size < 44) throw IOException("WAV file too small: ${file.name}")

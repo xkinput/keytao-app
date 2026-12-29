@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     f32::consts::{FRAC_PI_2, TAU},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -465,6 +465,37 @@ fn scale_shadow(shadow: PanelShadow, scale: f32) -> PanelShadow {
             blur_radius: layer.blur_radius * scale,
         }),
         themed: shadow.themed,
+    }
+}
+
+/// Turns the loudness of the microphone (RMS, `0.0..=1.0`) into the level the bars show.
+///
+/// Speech reaches only a few percent of the full amplitude, so the level follows decibels
+/// (-50 dB..-10 dB, the same range on every platform). It rises fast and falls slowly, which
+/// keeps the bars smooth between two updates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LevelMeter {
+    shown: f32,
+    last: Option<Instant>,
+}
+
+impl LevelMeter {
+    pub fn step(&mut self, rms: f32, now: Instant) -> f32 {
+        let target = if rms.is_finite() && rms > 0.0 {
+            ((20.0 * rms.log10() + 50.0) / 40.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.shown = match self.last {
+            None => target,
+            Some(last) => {
+                let elapsed = now.saturating_duration_since(last).as_secs_f32().min(0.064);
+                let time_constant = if target >= self.shown { 0.025 } else { 0.095 };
+                self.shown + (target - self.shown) * (1.0 - (-elapsed / time_constant).exp())
+            }
+        };
+        self.last = Some(now);
+        self.shown
     }
 }
 
@@ -1154,6 +1185,21 @@ mod tests {
             width,
             height: font_size * 1.2,
         }
+    }
+
+    #[test]
+    fn level_meter_shows_normal_speech_and_moves_without_jumps() {
+        let start = Instant::now();
+        let frame = Duration::from_millis(16);
+        let mut meter = LevelMeter::default();
+        assert_eq!(meter.step(0.0, start), 0.0);
+        // Normal speech (RMS 0.05) must use a good part of the bar, not 5 %.
+        let first = meter.step(0.05, start + frame);
+        assert!(first > 0.1 && first < 0.4, "one frame jumped to {first}");
+        let settled = (2..20).fold(0.0, |_, i| meter.step(0.05, start + frame * i));
+        assert!((settled - 0.6).abs() < 0.02, "speech settled at {settled}");
+        let falling = meter.step(f32::NAN, start + frame * 20);
+        assert!(falling > 0.4 && falling < settled, "fell to {falling}");
     }
 
     #[test]

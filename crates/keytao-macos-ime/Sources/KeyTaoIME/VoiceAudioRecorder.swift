@@ -566,8 +566,8 @@ final class VoiceAudioRecorder: VoiceAudioCapturing {
             sumSq += v * v
         }
         let rms = sqrt(sumSq / Double(samples.count))
-        let scaled = Float(rms * 4.5)
-        return min(max(scaled, 0), 1)
+        // Same range as every other platform: -50 dB..-10 dB.
+        return rms > 0 ? Float(min(max((20 * log10(rms) + 50) / 40, 0), 1)) : 0
     }
 
     // MARK: - Private

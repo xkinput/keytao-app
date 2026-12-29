@@ -729,13 +729,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var voiceFeatureAvailable = false
     private var voiceFieldAllowed = true
     private(set) var voiceDisplayPhase: KeyTaoVoiceDisplayPhase = .idle
-    private var voiceLevels: [CGFloat] = Array(repeating: 0, count: 24)
-    private var voiceLevelIndex = 0
-    private var voiceLevelLastRedrawUptime: TimeInterval = 0
+    internal let voiceBarWaveView = KeyTaoVoiceBarWaveView()
     private var voiceBarTouchIdentifier: ObjectIdentifier?
     private var voiceClosePressed = false
     private var voiceLongPressSuppressed = false
-    private var voiceSpinnerAngleOverride: CGFloat?
+    var voiceLiveLevelProvider: (() -> (level: Float, timestamp: Double)?)? {
+        get { voiceBarWaveView.liveLevelProvider }
+        set { voiceBarWaveView.liveLevelProvider = newValue }
+    }
     private static let backgroundImageQueue = DispatchQueue(label: "ink.rea.keytao.keyboard.background", qos: .utility)
     private var state: KeyTaoImeState
     private var layoutPresentation = KeyTaoIOSKeyboardLayoutPresentation(
@@ -1395,11 +1396,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         voiceFeatureAvailable = featureAvailable
         voiceFieldAllowed = fieldAllowed
         if phaseChanged {
-            if phase != .converting {
-                voiceLevels = Array(repeating: 0, count: voiceLevels.count)
-                voiceLevelIndex = 0
-                voiceLevelLastRedrawUptime = 0
-            }
             if phase != .idle {
                 dismissSwitchHint()
                 if backspacePreviewText != nil {
@@ -1420,23 +1416,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
         voiceDisplayPhase = phase
-        if phase == .converting {
-            startMotionDisplayLink()
-        }
+        syncVoiceBarWaveView()
         accessibilityElementsDirty = true
         invalidateLayoutAndDisplay()
     }
 
-    func pushVoiceLevel(_ level: Float) {
-        guard voiceDisplayPhase == .listening, level.isFinite else { return }
-        let clamped = CGFloat(min(1, max(0, level)))
-        voiceLevels[voiceLevelIndex] = clamped
-        voiceLevelIndex = (voiceLevelIndex + 1) % voiceLevels.count
-        let now = ProcessInfo.processInfo.systemUptime
-        if window == nil || now - voiceLevelLastRedrawUptime >= 0.033 {
-            voiceLevelLastRedrawUptime = now
-            setNeedsDisplay(voiceBarRect())
-        }
+    func setVoiceAnimationVisible(_ visible: Bool) {
+        voiceBarWaveView.setHostVisible(visible)
     }
 
     func setVoiceDisplayForTesting(
@@ -1444,21 +1430,32 @@ final class KeyTaoIOSKeyboardView: UIView {
         levels: [CGFloat]? = nil,
         spinnerAngle: CGFloat? = nil
     ) {
-        voiceSpinnerAngleOverride = spinnerAngle
         updateVoiceInput(
             featureAvailable: true,
             fieldAllowed: true,
             phase: phase
         )
-        if let levels, !levels.isEmpty {
-            voiceLevels = Array(repeating: 0, count: 24)
-            let start = max(0, voiceLevels.count - levels.count)
-            for (offset, value) in levels.suffix(voiceLevels.count).enumerated() {
-                voiceLevels[start + offset] = min(1, max(0, value))
-            }
-            voiceLevelIndex = 0
-            setNeedsDisplay(voiceBarRect())
+        let bar = voiceBarRect()
+        voiceBarWaveView.frame = bar
+        voiceBarWaveView.setTestingState(
+            phase: phase,
+            accentColor: voiceBarAccentColor(),
+            closeMinX: voiceCloseRect().minX - bar.minX,
+            levels: levels,
+            spinnerAngle: spinnerAngle
+        )
+    }
+
+    private func syncVoiceBarWaveView() {
+        let bar = voiceBarRect()
+        if voiceBarWaveView.frame != bar {
+            voiceBarWaveView.frame = bar
         }
+        voiceBarWaveView.configure(
+            phase: voiceDisplayPhase,
+            accentColor: voiceBarAccentColor(),
+            closeMinX: voiceCloseRect().minX - bar.minX
+        )
     }
 
     func resetSpaceKeyAfterVoiceOpenFailure(_ message: String) {
@@ -1953,6 +1950,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         rebuildInteractiveRects()
         layoutCandidateBackdrop()
+        syncVoiceBarWaveView()
     }
 
     /// Keeps sibling host-attached backdrops and the iOS 26 Liquid Glass container
@@ -2559,6 +2557,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         dismissKeyboardButton.accessibilityIdentifier = "keytao-toolbar-dismiss-keyboard"
         dismissKeyboardButton.addTarget(self, action: #selector(dismissKeyboard), for: .touchUpInside)
         addSubview(dismissKeyboardButton)
+        addSubview(voiceBarWaveView)
         let secondaryClick = UITapGestureRecognizer(target: self, action: #selector(secondaryCandidateClick(_:)))
         secondaryClick.buttonMaskRequired = .secondary
         secondaryClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
@@ -4961,7 +4960,6 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func drawVoiceInputBar() {
-        let bar = voiceBarRect()
         let close = voiceCloseRect()
         if voiceClosePressed {
             drawToolbarSurface(close, pressed: true, active: false, selected: false)
@@ -4971,56 +4969,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             color: theme.mobile.keyboard.toolbar.foreground.uiColor,
             size: min(18, close.width, close.height)
         )
-
-        let accent = voiceBarAccentColor()
-        let centerX = (bar.minX + close.minX) / 2
-        let centerY = bar.midY
-
-        if voiceDisplayPhase == .converting {
-            let radius = min(9, bar.height * 0.2)
-            let startAngle: CGFloat
-            if let override = voiceSpinnerAngleOverride {
-                startAngle = override
-            } else if UIAccessibility.isReduceMotionEnabled {
-                startAngle = -.pi / 2
-            } else {
-                startAngle = CGFloat(CACurrentMediaTime().truncatingRemainder(dividingBy: 1.0)) * 2 * .pi
-            }
-            let endAngle = startAngle + (250.0 * .pi / 180.0)
-            let path = UIBezierPath(
-                arcCenter: CGPoint(x: centerX, y: centerY),
-                radius: radius,
-                startAngle: startAngle,
-                endAngle: endAngle,
-                clockwise: true
-            )
-            path.lineWidth = 3
-            path.lineCapStyle = .round
-            accent.setStroke()
-            path.stroke()
-            return
-        }
-
-        let count = voiceLevels.count
-        guard count > 0 else { return }
-        let waveformWidth = max(0, (close.minX - bar.minX) * 0.72)
-        let spacing = waveformWidth / CGFloat(count)
-        let barWidth = min(5, max(2, spacing * 0.55))
-        let maxHeight = bar.height * 0.55
-        let minHeight = min(barWidth, maxHeight)
-        accent.setFill()
-        for index in 0..<count {
-            let level = voiceLevels[(voiceLevelIndex + index) % count]
-            let barHeight = minHeight + level * (maxHeight - minHeight)
-            let x = centerX - waveformWidth / 2 + spacing * (CGFloat(index) + 0.5)
-            let pill = CGRect(
-                x: x - barWidth / 2,
-                y: centerY - barHeight / 2,
-                width: barWidth,
-                height: barHeight
-            )
-            UIBezierPath(roundedRect: pill, cornerRadius: barWidth / 2).fill()
-        }
     }
 
     private func drawVoiceHintIcon(in keyRect: CGRect, style: KeyTaoImeTheme.KeyStyle) {
@@ -10908,9 +10856,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             return (now - panel.openedAt) < popupDuration
         }
         if popupAnimating {
-            needsAnotherFrame = true
-        }
-        if voiceDisplayPhase == .converting && !UIAccessibility.isReduceMotionEnabled {
             needsAnotherFrame = true
         }
         setNeedsDisplay()
