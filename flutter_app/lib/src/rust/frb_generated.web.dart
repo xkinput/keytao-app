@@ -202,6 +202,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  TinyAsrDownloadDto dco_decode_box_autoadd_tiny_asr_download_dto(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
@@ -483,6 +486,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ThemeSummaryDto> dco_decode_list_theme_summary_dto(dynamic raw);
 
   @protected
+  List<TinyAsrLanguageDto> dco_decode_list_tiny_asr_language_dto(dynamic raw);
+
+  @protected
   List<UserDictionaryDeletionDto> dco_decode_list_user_dictionary_deletion_dto(
     dynamic raw,
   );
@@ -639,6 +645,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  TinyAsrDownloadDto? dco_decode_opt_box_autoadd_tiny_asr_download_dto(
+    dynamic raw,
+  );
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
 
   @protected
@@ -777,6 +788,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ThemeSummaryDto dco_decode_theme_summary_dto(dynamic raw);
+
+  @protected
+  TinyAsrDownloadDto dco_decode_tiny_asr_download_dto(dynamic raw);
+
+  @protected
+  TinyAsrLanguageDto dco_decode_tiny_asr_language_dto(dynamic raw);
+
+  @protected
+  TinyAsrStatusDto dco_decode_tiny_asr_status_dto(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -1030,6 +1050,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MarketItemStatusDto sse_decode_box_autoadd_market_item_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TinyAsrDownloadDto sse_decode_box_autoadd_tiny_asr_download_dto(
     SseDeserializer deserializer,
   );
 
@@ -1407,6 +1432,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<TinyAsrLanguageDto> sse_decode_list_tiny_asr_language_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<UserDictionaryDeletionDto> sse_decode_list_user_dictionary_deletion_dto(
     SseDeserializer deserializer,
   );
@@ -1603,6 +1633,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  TinyAsrDownloadDto? sse_decode_opt_box_autoadd_tiny_asr_download_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
@@ -1779,6 +1814,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ThemeSummaryDto sse_decode_theme_summary_dto(SseDeserializer deserializer);
+
+  @protected
+  TinyAsrDownloadDto sse_decode_tiny_asr_download_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TinyAsrLanguageDto sse_decode_tiny_asr_language_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TinyAsrStatusDto sse_decode_tiny_asr_status_dto(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -2108,6 +2156,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_market_item_status_dto(
     MarketItemStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_tiny_asr_download_dto(
+    TinyAsrDownloadDto self,
     SseSerializer serializer,
   );
 
@@ -2572,6 +2626,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_tiny_asr_language_dto(
+    List<TinyAsrLanguageDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_user_dictionary_deletion_dto(
     List<UserDictionaryDeletionDto> self,
     SseSerializer serializer,
@@ -2811,6 +2871,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_tiny_asr_download_dto(
+    TinyAsrDownloadDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
 
   @protected
@@ -3036,6 +3102,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_theme_summary_dto(
     ThemeSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_tiny_asr_download_dto(
+    TinyAsrDownloadDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_tiny_asr_language_dto(
+    TinyAsrLanguageDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_tiny_asr_status_dto(
+    TinyAsrStatusDto self,
     SseSerializer serializer,
   );
 

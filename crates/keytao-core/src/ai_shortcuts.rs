@@ -28,6 +28,7 @@ pub const VOICE_SHORTCUT_LABEL: &str = "语音输入";
 pub enum VoiceEngine {
     System,
     SenseVoice,
+    TinyAsr,
 }
 
 impl VoiceEngine {
@@ -44,13 +45,24 @@ impl VoiceEngine {
         match self {
             Self::System => "system",
             Self::SenseVoice => "sensevoice",
+            Self::TinyAsr => "tinyasr",
+        }
+    }
+
+    pub const fn offline_model_id(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::SenseVoice => Some(crate::speech_models::SENSEVOICE_SMALL_ID),
+            Self::TinyAsr => Some(crate::speech_models::TINYASR_ID),
         }
     }
 
     pub const fn normalize_for_platform(self, platform: AiShortcutPlatform) -> Self {
         match (self, platform) {
             (Self::System, AiShortcutPlatform::MacOs) => Self::System,
-            _ => Self::SenseVoice,
+            (Self::System, _) => Self::SenseVoice,
+            (Self::SenseVoice, _) => Self::SenseVoice,
+            (Self::TinyAsr, _) => Self::TinyAsr,
         }
     }
 
@@ -58,6 +70,7 @@ impl VoiceEngine {
         match value.trim().to_ascii_lowercase().as_str() {
             "system" if platform == AiShortcutPlatform::MacOs => Self::System,
             "sensevoice" => Self::SenseVoice,
+            "tinyasr" => Self::TinyAsr,
             _ => Self::default_for_platform(platform),
         }
     }

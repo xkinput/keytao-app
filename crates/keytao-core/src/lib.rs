@@ -131,6 +131,7 @@ use runtime_log::Level;
 pub mod engine_choice;
 pub mod libjd;
 pub mod speech_models;
+pub mod tinyasr;
 
 #[cfg(any(
     target_os = "macos",

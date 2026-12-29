@@ -2583,6 +2583,17 @@ pub async fn set_desktop_voice_engine(engine: String) -> Result<DesktopVoiceSett
     )
 }
 
+pub fn get_voice_engine() -> Result<String, String> {
+    keytao_app_core::ime_settings::get_voice_engine(runtime::state()?.host.clone())
+        .map_err(|error| error.to_string())
+}
+
+pub async fn set_voice_engine(engine: String) -> Result<String, String> {
+    keytao_app_core::ime_settings::set_voice_engine(runtime::state()?.host.clone(), engine)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 pub fn get_candidate_page_size() -> Result<Option<u8>, String> {
     Ok(keytao_app_core::ime_settings::read_candidate_page_size(
         &runtime::state()?.host.user_root()?,
@@ -2965,6 +2976,95 @@ pub async fn delete_speech_model() -> Result<SpeechModelStatusDto, String> {
     keytao_app_core::speech_models::delete(&state.core, user_root.as_deref())
         .await
         .map(speech_model_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+#[flutter_rust_bridge::frb]
+pub struct TinyAsrLanguageDto {
+    pub id: String,
+    pub name: String,
+    pub pack: String,
+    pub enabled: bool,
+    pub installed: bool,
+    pub size: Option<u64>,
+}
+
+#[flutter_rust_bridge::frb]
+pub struct TinyAsrDownloadDto {
+    pub language: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[flutter_rust_bridge::frb]
+pub struct TinyAsrStatusDto {
+    pub languages: Vec<TinyAsrLanguageDto>,
+    pub traditional: bool,
+    pub installed_size: u64,
+    pub downloading: Option<TinyAsrDownloadDto>,
+    pub model_path: Option<String>,
+    pub version: Option<String>,
+}
+
+fn tiny_asr_status_dto(status: keytao_app_core::tinyasr::TinyAsrStatus) -> TinyAsrStatusDto {
+    TinyAsrStatusDto {
+        languages: status
+            .languages
+            .into_iter()
+            .map(|lang| TinyAsrLanguageDto {
+                id: lang.id,
+                name: lang.name,
+                pack: lang.pack,
+                enabled: lang.enabled,
+                installed: lang.installed,
+                size: lang.size,
+            })
+            .collect(),
+        traditional: status.traditional,
+        installed_size: status.installed_size,
+        downloading: status.downloading.map(|d| TinyAsrDownloadDto {
+            language: d.language,
+            done: d.done,
+            total: d.total,
+        }),
+        model_path: status.model_path,
+        version: status.version,
+    }
+}
+
+pub async fn tiny_asr_status(check_remote: bool) -> Result<TinyAsrStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::tinyasr::status(&state.core, user_root.as_deref(), check_remote)
+        .await
+        .map(tiny_asr_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub async fn set_tiny_asr_language(id: String, enabled: bool) -> Result<TinyAsrStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::tinyasr::set_language(&state.core, user_root.as_deref(), id, enabled)
+        .await
+        .map(tiny_asr_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub async fn set_tiny_asr_traditional(traditional: bool) -> Result<TinyAsrStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::tinyasr::set_traditional(&state.core, user_root.as_deref(), traditional)
+        .await
+        .map(tiny_asr_status_dto)
+        .map_err(|error| error.to_string())
+}
+
+pub async fn delete_tiny_asr_pack(pack: String) -> Result<TinyAsrStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::tinyasr::delete_pack(&state.core, user_root.as_deref(), pack)
+        .await
+        .map(tiny_asr_status_dto)
         .map_err(|error| error.to_string())
 }
 

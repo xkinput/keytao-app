@@ -1202,6 +1202,7 @@ fn parse_voice_engine(value: &str) -> Result<keytao_core::ai_shortcuts::VoiceEng
     match value.trim().to_ascii_lowercase().as_str() {
         "system" => Ok(VoiceEngine::System),
         "sensevoice" => Ok(VoiceEngine::SenseVoice),
+        "tinyasr" => Ok(VoiceEngine::TinyAsr),
         other => Err(format!("未知的语音引擎：{other}")),
     }
 }
@@ -1317,6 +1318,60 @@ pub async fn set_desktop_voice_engine(
     engine: String,
 ) -> Result<DesktopVoiceSettings, CoreError> {
     set_desktop_voice_engine_for_platform(
+        host,
+        keytao_core::ai_shortcuts::AiShortcutPlatform::current(),
+        engine,
+    )
+    .await
+}
+
+pub fn get_voice_engine_for_platform(
+    host: impl ImeHost,
+    platform: keytao_core::ai_shortcuts::AiShortcutPlatform,
+) -> Result<String, CoreError> {
+    let result: Result<_, String> = (|| {
+        let root = host.user_root()?;
+        Ok(keytao_core::ai_shortcuts::read_voice_engine_for_platform(&root, platform)
+            .as_str()
+            .to_owned())
+    })();
+    result.map_err(CoreError::Other)
+}
+
+pub fn get_voice_engine(host: impl ImeHost) -> Result<String, CoreError> {
+    get_voice_engine_for_platform(
+        host,
+        keytao_core::ai_shortcuts::AiShortcutPlatform::current(),
+    )
+}
+
+pub async fn set_voice_engine_for_platform(
+    host: impl ImeHost,
+    platform: keytao_core::ai_shortcuts::AiShortcutPlatform,
+    engine: String,
+) -> Result<String, CoreError> {
+    let result: Result<_, String> = async {
+        tokio::task::spawn_blocking(move || {
+            use keytao_core::ai_shortcuts::write_voice_engine_for_platform;
+            #[cfg(target_os = "windows")]
+            use keytao_core::english_mode::{EnglishMode, read_english_mode};
+            let root = host.user_root()?;
+            let parsed = parse_voice_engine(&engine)?;
+            let effective = write_voice_engine_for_platform(&root, platform, parsed)?;
+            #[cfg(target_os = "windows")]
+            host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
+            host.write_reload_stamp(&root)?;
+            Ok(effective.as_str().to_owned())
+        })
+        .await
+        .map_err(|e| format!("保存语音引擎失败：{e}"))?
+    }
+    .await;
+    result.map_err(CoreError::Other)
+}
+
+pub async fn set_voice_engine(host: impl ImeHost, engine: String) -> Result<String, CoreError> {
+    set_voice_engine_for_platform(
         host,
         keytao_core::ai_shortcuts::AiShortcutPlatform::current(),
         engine,

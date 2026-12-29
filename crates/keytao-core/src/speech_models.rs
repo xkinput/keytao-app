@@ -18,6 +18,9 @@ pub const INSTALLED_MANIFEST_FILE: &str = "installed.json";
 pub const SENSEVOICE_SMALL_ID: &str = "sensevoice-small";
 pub const SENSEVOICE_SMALL_FORMAT: &str = "sensevoice-small-1";
 pub const SENSEVOICE_SMALL_FILE: &str = "sensevoice-small-q8.gguf";
+pub const TINYASR_ID: &str = crate::tinyasr::TINYASR_ID;
+pub const TINYASR_CONFIG_FORMAT: &str = crate::tinyasr::TINYASR_CONFIG_FORMAT;
+pub const TINYASR_CONFIG_FILE: &str = crate::tinyasr::TINYASR_CONFIG_FILE;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -156,6 +159,24 @@ pub fn read_installed(models_root: &Path, model_id: &str) -> Option<InstalledSpe
         if record.format != SENSEVOICE_SMALL_FORMAT {
             return None;
         }
+    } else if model_id == TINYASR_ID {
+        if record.format != TINYASR_CONFIG_FORMAT {
+            return None;
+        }
+    } else if model_id == crate::tinyasr::TINYASR_LID_ID {
+        if record.format != crate::tinyasr::TINYASR_LID_FORMAT {
+            return None;
+        }
+    } else if model_id == crate::tinyasr::TINYASR_VAD_ID {
+        if record.format != crate::tinyasr::TINYASR_VAD_FORMAT {
+            return None;
+        }
+    } else if let Some(pack) = model_id.strip_prefix("tinyasr-") {
+        if !crate::tinyasr::is_known_pack(pack)
+            || record.format != crate::tinyasr::TINYASR_PACK_FORMAT
+        {
+            return None;
+        }
     } else if record.format.trim().is_empty() {
         return None;
     }
@@ -172,6 +193,9 @@ pub fn read_installed(models_root: &Path, model_id: &str) -> Option<InstalledSpe
     {
         return None;
     }
+    if model_id == TINYASR_ID && crate::tinyasr::read_config_from_path(&model_path).is_err() {
+        return None;
+    }
     Some(InstalledSpeechModel {
         version: record.version,
         dir: record.dir,
@@ -181,6 +205,19 @@ pub fn read_installed(models_root: &Path, model_id: &str) -> Option<InstalledSpe
         format: record.format,
         model_path,
     })
+}
+
+/// Reads the installed offline speech model for the engine selected in `control_root`.
+/// Returns `None` when the selected engine is `System` or when that engine's own model
+/// is not installed; SenseVoice and TinyASR never stand in for one another.
+pub fn read_selected(
+    models_root: &Path,
+    control_root: &Path,
+    platform: crate::ai_shortcuts::AiShortcutPlatform,
+) -> Option<InstalledSpeechModel> {
+    let engine = crate::ai_shortcuts::read_voice_engine_for_platform(control_root, platform);
+    let model_id = engine.offline_model_id()?;
+    read_installed(models_root, model_id)
 }
 
 /// Reads the installed model from the default desktop speech-models folder.
@@ -278,5 +315,163 @@ mod tests {
         assert!(model_dir(root, ".hidden").is_none());
         assert!(version_dir(root, SENSEVOICE_SMALL_ID, "a/b").is_none());
         assert!(version_dir(root, SENSEVOICE_SMALL_ID, "..").is_none());
+    }
+
+    #[test]
+    fn read_selected_and_read_installed_handle_tinyasr_without_cross_fallback() {
+        use crate::ai_shortcuts::{
+            AiShortcutPlatform, VoiceEngine, write_voice_engine_for_platform,
+        };
+        use crate::tinyasr::{
+            TINYASR_LID_FILE, TINYASR_LID_FORMAT, TINYASR_LID_ID, TINYASR_PACK_FORMAT,
+            TINYASR_VAD_FILE, TINYASR_VAD_FORMAT, TINYASR_VAD_ID, TinyAsrConfig,
+            TinyAsrConfigLanguage, ZH_SIMPLIFIED_CODE, write_config_to_path,
+        };
+
+        assert_eq!(VoiceEngine::System.offline_model_id(), None);
+        assert_eq!(
+            VoiceEngine::SenseVoice.offline_model_id(),
+            Some(SENSEVOICE_SMALL_ID)
+        );
+        assert_eq!(VoiceEngine::TinyAsr.offline_model_id(), Some(TINYASR_ID));
+        assert_eq!(VoiceEngine::TinyAsr.as_str(), "tinyasr");
+        for platform in [
+            AiShortcutPlatform::MacOs,
+            AiShortcutPlatform::Windows,
+            AiShortcutPlatform::Linux,
+            AiShortcutPlatform::Unsupported,
+        ] {
+            assert_eq!(
+                VoiceEngine::TinyAsr.normalize_for_platform(platform),
+                VoiceEngine::TinyAsr
+            );
+            assert_eq!(
+                VoiceEngine::from_setting("tinyasr", platform),
+                VoiceEngine::TinyAsr
+            );
+        }
+
+        let root = temp_root("selected");
+        let models_root = models_dir(&root);
+        let control_root = root.join("rime");
+        fs::create_dir_all(&control_root).unwrap();
+
+        // Install SenseVoice only.
+        let sv_dir = version_dir(&models_root, SENSEVOICE_SMALL_ID, "v1").unwrap();
+        fs::create_dir_all(&sv_dir).unwrap();
+        fs::write(sv_dir.join(SENSEVOICE_SMALL_FILE), b"sv-bytes").unwrap();
+        fs::write(
+            manifest_path(&models_root, SENSEVOICE_SMALL_ID).unwrap(),
+            serde_json::to_vec(&InstalledSpeechModelManifest {
+                version: "v1".into(),
+                dir: "v1".into(),
+                file_name: SENSEVOICE_SMALL_FILE.into(),
+                size: 8,
+                sha256: "a".repeat(64),
+                format: SENSEVOICE_SMALL_FORMAT.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Selecting TinyASR must NOT fall back to installed SenseVoice.
+        write_voice_engine_for_platform(&control_root, AiShortcutPlatform::MacOs, VoiceEngine::TinyAsr)
+            .unwrap();
+        assert_eq!(
+            read_selected(&models_root, &control_root, AiShortcutPlatform::MacOs),
+            None
+        );
+
+        // Install TinyASR pack, lid, vad, and config.
+        let zh_dir = version_dir(&models_root, "tinyasr-zh", "p1").unwrap();
+        let lid_dir = version_dir(&models_root, TINYASR_LID_ID, "l1").unwrap();
+        let vad_dir = version_dir(&models_root, TINYASR_VAD_ID, "d1").unwrap();
+        fs::create_dir_all(&zh_dir).unwrap();
+        fs::create_dir_all(&lid_dir).unwrap();
+        fs::create_dir_all(&vad_dir).unwrap();
+        fs::write(zh_dir.join("zh.tzf"), b"zh-pack").unwrap();
+        fs::write(lid_dir.join(TINYASR_LID_FILE), b"lid").unwrap();
+        fs::write(vad_dir.join(TINYASR_VAD_FILE), b"vad").unwrap();
+        for (id, dir, file, size, format) in [
+            ("tinyasr-zh", "p1", "zh.tzf", 7u64, TINYASR_PACK_FORMAT),
+            (TINYASR_LID_ID, "l1", TINYASR_LID_FILE, 3, TINYASR_LID_FORMAT),
+            (TINYASR_VAD_ID, "d1", TINYASR_VAD_FILE, 3, TINYASR_VAD_FORMAT),
+        ] {
+            fs::write(
+                manifest_path(&models_root, id).unwrap(),
+                serde_json::to_vec(&InstalledSpeechModelManifest {
+                    version: dir.into(),
+                    dir: dir.into(),
+                    file_name: file.into(),
+                    size,
+                    sha256: "b".repeat(64),
+                    format: format.into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(read_installed(&models_root, id).is_some(), "{id}");
+        }
+
+        let cfg = TinyAsrConfig {
+            format: TINYASR_CONFIG_FORMAT.into(),
+            languages: vec![TinyAsrConfigLanguage {
+                id: "zh".into(),
+                code: ZH_SIMPLIFIED_CODE.into(),
+                lid: "zh".into(),
+                pack: "tinyasr-zh/p1/zh.tzf".into(),
+            }],
+            lid: format!("{TINYASR_LID_ID}/l1/{TINYASR_LID_FILE}"),
+            vad: format!("{TINYASR_VAD_ID}/d1/{TINYASR_VAD_FILE}"),
+        };
+        let (bytes, version, sha256) = cfg.content_version().unwrap();
+        let cfg_dir = version_dir(&models_root, TINYASR_ID, &version).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        write_config_to_path(&cfg, &cfg_dir.join(TINYASR_CONFIG_FILE)).unwrap();
+        fs::write(
+            manifest_path(&models_root, TINYASR_ID).unwrap(),
+            serde_json::to_vec(&InstalledSpeechModelManifest {
+                version: version.clone(),
+                dir: version.clone(),
+                file_name: TINYASR_CONFIG_FILE.into(),
+                size: bytes.len() as u64,
+                sha256,
+                format: TINYASR_CONFIG_FORMAT.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let selected = read_selected(&models_root, &control_root, AiShortcutPlatform::MacOs)
+            .expect("TinyASR config should be selected");
+        assert_eq!(selected.version, version);
+        assert_eq!(selected.format, TINYASR_CONFIG_FORMAT);
+
+        // System on macOS returns None even when both offline models are installed.
+        write_voice_engine_for_platform(&control_root, AiShortcutPlatform::MacOs, VoiceEngine::System)
+            .unwrap();
+        assert_eq!(
+            read_selected(&models_root, &control_root, AiShortcutPlatform::MacOs),
+            None
+        );
+
+        // Selecting SenseVoice returns SenseVoice, not TinyASR.
+        write_voice_engine_for_platform(
+            &control_root,
+            AiShortcutPlatform::Windows,
+            VoiceEngine::SenseVoice,
+        )
+        .unwrap();
+        let sv = read_selected(&models_root, &control_root, AiShortcutPlatform::Windows).unwrap();
+        assert_eq!(sv.format, SENSEVOICE_SMALL_FORMAT);
+
+        // Removing SenseVoice must not fall back to TinyASR.
+        fs::remove_file(manifest_path(&models_root, SENSEVOICE_SMALL_ID).unwrap()).unwrap();
+        assert_eq!(
+            read_selected(&models_root, &control_root, AiShortcutPlatform::Windows),
+            None
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

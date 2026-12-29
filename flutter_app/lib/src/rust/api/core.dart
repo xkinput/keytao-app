@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'types.dart';
 
-// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `user_fonts_dir`
+// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `tiny_asr_status_dto`, `user_fonts_dir`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 
 /// Creates the process-wide Core, or returns its existing info when the resolved
@@ -1045,6 +1045,12 @@ Future<DesktopVoiceSettingsDto> setDesktopVoiceEngine({
   required String engine,
 }) => RustLib.instance.api.crateApiCoreSetDesktopVoiceEngine(engine: engine);
 
+Future<String> getVoiceEngine() =>
+    RustLib.instance.api.crateApiCoreGetVoiceEngine();
+
+Future<String> setVoiceEngine({required String engine}) =>
+    RustLib.instance.api.crateApiCoreSetVoiceEngine(engine: engine);
+
 Future<int?> getCandidatePageSize() =>
     RustLib.instance.api.crateApiCoreGetCandidatePageSize();
 
@@ -1188,6 +1194,25 @@ Future<void> cancelSpeechModelDownload() =>
 
 Future<SpeechModelStatusDto> deleteSpeechModel() =>
     RustLib.instance.api.crateApiCoreDeleteSpeechModel();
+
+Future<TinyAsrStatusDto> tinyAsrStatus({required bool checkRemote}) =>
+    RustLib.instance.api.crateApiCoreTinyAsrStatus(checkRemote: checkRemote);
+
+Future<TinyAsrStatusDto> setTinyAsrLanguage({
+  required String id,
+  required bool enabled,
+}) => RustLib.instance.api.crateApiCoreSetTinyAsrLanguage(
+  id: id,
+  enabled: enabled,
+);
+
+Future<TinyAsrStatusDto> setTinyAsrTraditional({required bool traditional}) =>
+    RustLib.instance.api.crateApiCoreSetTinyAsrTraditional(
+      traditional: traditional,
+    );
+
+Future<TinyAsrStatusDto> deleteTinyAsrPack({required String pack}) =>
+    RustLib.instance.api.crateApiCoreDeleteTinyAsrPack(pack: pack);
 
 Future<AddonStatusDto> rimeIceStatus() =>
     RustLib.instance.api.crateApiCoreRimeIceStatus();
@@ -1759,6 +1784,108 @@ class SpeechModelStatusDto {
           availableVersion == other.availableVersion &&
           availableSize == other.availableSize &&
           modelPath == other.modelPath;
+}
+
+class TinyAsrDownloadDto {
+  final String language;
+  final BigInt done;
+  final BigInt total;
+
+  const TinyAsrDownloadDto({
+    required this.language,
+    required this.done,
+    required this.total,
+  });
+
+  @override
+  int get hashCode => language.hashCode ^ done.hashCode ^ total.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TinyAsrDownloadDto &&
+          runtimeType == other.runtimeType &&
+          language == other.language &&
+          done == other.done &&
+          total == other.total;
+}
+
+class TinyAsrLanguageDto {
+  final String id;
+  final String name;
+  final String pack;
+  final bool enabled;
+  final bool installed;
+  final BigInt? size;
+
+  const TinyAsrLanguageDto({
+    required this.id,
+    required this.name,
+    required this.pack,
+    required this.enabled,
+    required this.installed,
+    this.size,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      pack.hashCode ^
+      enabled.hashCode ^
+      installed.hashCode ^
+      size.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TinyAsrLanguageDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          pack == other.pack &&
+          enabled == other.enabled &&
+          installed == other.installed &&
+          size == other.size;
+}
+
+class TinyAsrStatusDto {
+  final List<TinyAsrLanguageDto> languages;
+  final bool traditional;
+  final BigInt installedSize;
+  final TinyAsrDownloadDto? downloading;
+  final String? modelPath;
+  final String? version;
+
+  const TinyAsrStatusDto({
+    required this.languages,
+    required this.traditional,
+    required this.installedSize,
+    this.downloading,
+    this.modelPath,
+    this.version,
+  });
+
+  @override
+  int get hashCode =>
+      languages.hashCode ^
+      traditional.hashCode ^
+      installedSize.hashCode ^
+      downloading.hashCode ^
+      modelPath.hashCode ^
+      version.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TinyAsrStatusDto &&
+          runtimeType == other.runtimeType &&
+          languages == other.languages &&
+          traditional == other.traditional &&
+          installedSize == other.installedSize &&
+          downloading == other.downloading &&
+          modelPath == other.modelPath &&
+          version == other.version;
 }
 
 class WanxiangGrammarStatusDto {

@@ -64,6 +64,7 @@ mod remove_filter;
 mod grammar_hint;
 pub mod grammar_models;
 pub mod speech_models;
+pub mod tinyasr;
 mod candidate_page_size;
 mod managed_custom;
 pub mod runtime_materialize;
