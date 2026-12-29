@@ -135,6 +135,178 @@ struct KeyTaoVoiceStatusSnapshot: Equatable {
     }
 }
 
+/// Privacy-safe summary emitted at the end of a dictation.
+/// Contains only counts, timings, levels, phase/reason names, and generic route port types —
+/// never recognized words, dictation IDs, document IDs, file paths, or device names.
+struct KeyTaoVoiceEndDiagnostic: Equatable {
+    let phase: KeyTaoVoicePhase
+    let reason: String
+    let seconds: Double
+    let heard: Bool
+    let lastSilenceMs: UInt32
+    let level3sMin: Float?
+    let level3sMedian: Float?
+    let level3sMax: Float?
+    let level3sCount: Int
+    let audioRoute: String
+}
+
+/// Appends structured JSONL voice end diagnostics to `<userRoot>/log/keytao-ios-voice.log`,
+/// which is picked up automatically by the App's runtime log viewer (`crates/keytao-app-core/src/logs.rs`).
+final class KeyTaoVoiceRuntimeLogWriter {
+    static let fileName = "keytao-ios-voice.log"
+    private static let settingsFileName = "runtime-log.json"
+    private static let rotateBytes: UInt64 = 2 * 1024 * 1024
+
+    let userRoot: URL
+    var logDirectory: URL { userRoot.appendingPathComponent("log", isDirectory: true) }
+    var logFileURL: URL { logDirectory.appendingPathComponent(Self.fileName, isDirectory: false) }
+    private var settingsURL: URL { userRoot.appendingPathComponent(Self.settingsFileName, isDirectory: false) }
+
+    private let lock = NSLock()
+    private let nowProvider: () -> Date
+
+    init(userRoot: URL, nowProvider: @escaping () -> Date = { Date() }) {
+        self.userRoot = userRoot
+        self.nowProvider = nowProvider
+        prepareDirectoryAndProtection()
+    }
+
+    func writeDictationEnd(_ diagnostic: KeyTaoVoiceEndDiagnostic) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isRuntimeLogEnabledLocked() else { return }
+        guard let line = Self.formatLine(diagnostic, timestamp: nowProvider()) else { return }
+        appendLineLocked(line)
+    }
+
+    static func formatLine(_ diagnostic: KeyTaoVoiceEndDiagnostic, timestamp: Date) -> Data? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var object: [String: Any] = [
+            "ts": formatter.string(from: timestamp),
+            "lvl": "info",
+            "cat": "ipc",
+            "ev": "voice_end",
+            "tag": "ios-voice",
+            "pid": ProcessInfo.processInfo.processIdentifier,
+            "phase": diagnostic.phase.rawValue,
+            "reason": diagnostic.reason,
+            "seconds": roundTo2(diagnostic.seconds),
+            "heard": diagnostic.heard,
+            "last_silence_ms": diagnostic.lastSilenceMs,
+            "level_3s_count": diagnostic.level3sCount,
+            "route": diagnostic.audioRoute,
+        ]
+        object["level_3s_min"] = diagnostic.level3sMin.map { roundTo4(Double($0)) } ?? NSNull()
+        object["level_3s_median"] = diagnostic.level3sMedian.map { roundTo4(Double($0)) } ?? NSNull()
+        object["level_3s_max"] = diagnostic.level3sMax.map { roundTo4(Double($0)) } ?? NSNull()
+        guard var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return nil
+        }
+        data.append(0x0A)
+        return data
+    }
+
+    private func isRuntimeLogEnabledLocked() -> Bool {
+        guard let data = try? Data(contentsOf: settingsURL) else {
+            return true
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let enabled = raw["enabled"] as? Bool else {
+            return true
+        }
+        return enabled
+    }
+
+    private func prepareDirectoryAndProtection() {
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            at: logDirectory,
+            withIntermediateDirectories: true,
+            attributes: Self.protectionAttributes
+        )
+        Self.ensureProtection(at: logDirectory)
+        Self.ensureProtection(at: logFileURL)
+    }
+
+    private func appendLineLocked(_ data: Data) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: logDirectory.path) {
+            try? fm.createDirectory(
+                at: logDirectory,
+                withIntermediateDirectories: true,
+                attributes: Self.protectionAttributes
+            )
+            Self.ensureProtection(at: logDirectory)
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: logFileURL.path),
+           let size = attrs[.size] as? UInt64,
+           size + UInt64(data.count) > Self.rotateBytes,
+           size > 0 {
+            rotateLocked()
+        }
+        if !fm.fileExists(atPath: logFileURL.path) {
+            #if os(iOS)
+            try? data.write(to: logFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try? data.write(to: logFileURL, options: [.atomic])
+            #endif
+            return
+        }
+        guard let handle = try? FileHandle(forWritingTo: logFileURL) else { return }
+        defer { try? handle.close() }
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+        } catch {
+            // Diagnostics never break dictation.
+        }
+    }
+
+    private func rotateLocked() {
+        let fm = FileManager.default
+        func rotated(_ index: Int) -> URL {
+            logDirectory.appendingPathComponent("\(Self.fileName).\(index)", isDirectory: false)
+        }
+        try? fm.removeItem(at: rotated(3))
+        if fm.fileExists(atPath: rotated(2).path) {
+            try? fm.moveItem(at: rotated(2), to: rotated(3))
+        }
+        if fm.fileExists(atPath: rotated(1).path) {
+            try? fm.moveItem(at: rotated(1), to: rotated(2))
+        }
+        if fm.fileExists(atPath: logFileURL.path) {
+            try? fm.moveItem(at: logFileURL, to: rotated(1))
+        }
+    }
+
+    private static func roundTo2(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return (max(0, value) * 100.0).rounded() / 100.0
+    }
+
+    private static func roundTo4(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return (value * 10_000.0).rounded() / 10_000.0
+    }
+
+    #if os(iOS)
+    private static let protectionAttributes: [FileAttributeKey: Any] = [
+        .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+    ]
+    private static func ensureProtection(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.setAttributes(protectionAttributes, ofItemAtPath: url.path)
+    }
+    #else
+    private static let protectionAttributes: [FileAttributeKey: Any]? = nil
+    private static func ensureProtection(at url: URL) {
+        _ = url
+    }
+    #endif
+}
+
 protocol KeyTaoVoiceRecognizer: AnyObject {
     var isOpen: Bool { get }
     var loadedModelPath: String? { get }
@@ -282,6 +454,16 @@ final class KeyTaoVoiceCore {
         let failedAt: Double
     }
 
+    private struct DictationTelemetry {
+        let dictationId: String
+        let startedAt: Double
+        var heard: Bool = false
+        var lastSilenceMs: UInt32 = 0
+        var levelSamples: [(time: Double, level: Float)] = []
+        var recordingEndedAt: Double?
+        var routeAtEnd: String?
+    }
+
     let queue: DispatchQueue
     let store: KeyTaoVoiceStore
     let modelsRoot: URL
@@ -291,6 +473,7 @@ final class KeyTaoVoiceCore {
 
     private static let queueKey = DispatchSpecificKey<UInt8>()
     private static let maxStartedIdHistory = 256
+    private static let levelWindowSeconds: TimeInterval = 3.0
 
     private let now: () -> Double
     private let isEnabled: () -> Bool
@@ -303,6 +486,8 @@ final class KeyTaoVoiceCore {
     private let onCommandPollNeededChange: ((Bool) -> Void)?
     private let beginBackgroundTask: ((@escaping () -> Void) -> () -> Void)?
     private let runBackground: (@escaping () -> Void) -> Void
+    private let audioRouteProvider: () -> String
+    private let onDictationEnded: ((KeyTaoVoiceEndDiagnostic) -> Void)?
 
     private let snapshotLock = NSLock()
     private var cachedStatus: KeyTaoVoiceStatusSnapshot
@@ -327,6 +512,7 @@ final class KeyTaoVoiceCore {
     private var startedDictationIds: Set<String> = []
     private var startedDictationOrder: [String] = []
     private var endConvertingBackgroundTask: (() -> Void)?
+    private var dictationTelemetry: DictationTelemetry?
 
     init(
         queue: DispatchQueue = DispatchQueue(label: "ink.rea.keytao-app.voice.core", qos: .userInitiated),
@@ -344,7 +530,9 @@ final class KeyTaoVoiceCore {
         onMaintenanceNeededChange: @escaping (Bool) -> Void = { _ in },
         onCommandPollNeededChange: ((Bool) -> Void)? = nil,
         beginBackgroundTask: ((@escaping () -> Void) -> () -> Void)? = nil,
-        runBackground: ((@escaping () -> Void) -> Void)? = nil
+        runBackground: ((@escaping () -> Void) -> Void)? = nil,
+        audioRouteProvider: @escaping () -> String = { "unknown" },
+        onDictationEnded: ((KeyTaoVoiceEndDiagnostic) -> Void)? = nil
     ) {
         self.queue = queue
         self.queue.setSpecific(key: Self.queueKey, value: 1)
@@ -362,6 +550,8 @@ final class KeyTaoVoiceCore {
         self.onMaintenanceNeededChange = onMaintenanceNeededChange
         self.onCommandPollNeededChange = onCommandPollNeededChange
         self.beginBackgroundTask = beginBackgroundTask
+        self.audioRouteProvider = audioRouteProvider
+        self.onDictationEnded = onDictationEnded
         if let runBackground {
             self.runBackground = runBackground
         } else {
@@ -600,12 +790,15 @@ final class KeyTaoVoiceCore {
             guard let self else { return }
             switch self.activeState {
             case .loadingAndRecording, .listening:
-                // Screen locked while recording: cancelled, no text, warm ended.
-                self.cancelActiveDictationLocked(reason: "screen_locked", endWarm: true)
+                // Amendment 4: stop the microphone immediately and finish with the sound
+                // so far (as `finished`, not warm, protected by a background task).
+                self.beginFinishLocked(reason: "screen_locked", keepWarm: false, targetPhase: .finished)
                 self.setOverlayLocked(.hidden)
             case .converting(let id, let gen, let fixed, let open, _, let targetPhase, let reason, let buffered):
-                // Screen locked while converting: still finishes, but warm ends early.
+                // Screen locked while converting: stop audio immediately and finish, not warm.
+                self.snapshotRecordingEndLocked()
                 self.teardownAudioLocked(resetEngine: false)
+                self.setOverlayLocked(.hidden)
                 self.activeState = .converting(
                     dictationId: id,
                     generation: gen,
@@ -644,18 +837,35 @@ final class KeyTaoVoiceCore {
                     )
                 } else if self.sessionAlive {
                     self.teardownAudioLocked(resetEngine: false)
-                    self.terminalText = nil
-                    self.publishStateLocked(
-                        dictationId: "",
-                        phase: .needsApp,
-                        fixed: "",
-                        open: "",
-                        level: 0,
-                        heard: false,
-                        silenceMs: 0,
-                        reason: "screen_locked",
-                        bumpSeq: true
-                    )
+                    let currentTime = self.now()
+                    if let term = self.terminalText,
+                       !self.store.isCommitted(dictationId: term.dictationId),
+                       (currentTime - term.publishedAt) < KeyTaoVoiceConstants.maxUnclaimedFinishAgeSeconds {
+                        self.publishStateLocked(
+                            dictationId: term.dictationId,
+                            phase: term.phase,
+                            fixed: term.fixed,
+                            open: "",
+                            level: 0,
+                            heard: false,
+                            silenceMs: 0,
+                            reason: term.reason,
+                            bumpSeq: false
+                        )
+                    } else {
+                        self.terminalText = nil
+                        self.publishStateLocked(
+                            dictationId: "",
+                            phase: .needsApp,
+                            fixed: "",
+                            open: "",
+                            level: 0,
+                            heard: false,
+                            silenceMs: 0,
+                            reason: "screen_locked",
+                            bumpSeq: true
+                        )
+                    }
                 }
             }
             self.syncSnapshotsLocked()
@@ -908,7 +1118,27 @@ final class KeyTaoVoiceCore {
                 syncSnapshotsLocked()
                 return
             }
-            guard matchesActiveDictation(cmd.dictationId) else { return }
+            if !matchesActiveDictation(cmd.dictationId) {
+                if let term = terminalText,
+                   !cmd.dictationId.isEmpty,
+                   term.dictationId == cmd.dictationId,
+                   store.isCommitted(dictationId: cmd.dictationId) {
+                    terminalText = nil
+                    publishStateLocked(
+                        dictationId: "",
+                        phase: sessionAlive ? .idle : .needsApp,
+                        fixed: "",
+                        open: "",
+                        level: 0,
+                        heard: false,
+                        silenceMs: 0,
+                        reason: "claimed",
+                        bumpSeq: false
+                    )
+                    syncSnapshotsLocked()
+                }
+                return
+            }
             switch activeState {
             case .loadingAndRecording, .listening:
                 cancelActiveDictationLocked(reason: "user_cancel", endWarm: false)
@@ -949,9 +1179,11 @@ final class KeyTaoVoiceCore {
         // Cancel any lingering dictation first.
         switch activeState {
         case .loadingAndRecording, .listening:
+            emitDictationEndDiagnosticLocked(phase: .cancelled, reason: "superseded")
             audioBridge.setDropping()
             recognizer.cancelSession()
         case .converting:
+            emitDictationEndDiagnosticLocked(phase: .cancelled, reason: "superseded")
             audioBridge.setDropping()
             recognizer.cancelSession()
             endConvertingBackgroundTaskLocked()
@@ -1003,6 +1235,7 @@ final class KeyTaoVoiceCore {
 
         sessionAlive = true
         recordStartedDictationIdLocked(command.dictationId)
+        dictationTelemetry = DictationTelemetry(dictationId: command.dictationId, startedAt: startedAt)
         let noSpeechOrigin: Double? = (startedByJump && isAppForeground()) ? nil : startedAt
         activeState = .loadingAndRecording(
             dictationId: command.dictationId,
@@ -1073,6 +1306,7 @@ final class KeyTaoVoiceCore {
         case .loadingAndRecording(let activeId, let activeGen, _, _, _, _)
             where activeId == dictationId && activeGen == generation:
             if openError != nil {
+                emitDictationEndDiagnosticLocked(phase: .needsApp, reason: "model_open_failed")
                 audioBridge.setDropping()
                 activeState = .idle
                 audioRestartCount = 0
@@ -1186,6 +1420,7 @@ final class KeyTaoVoiceCore {
             )
             audioBridge.activateStreamingAndFlush(recognizer: recognizer)
         } catch {
+            emitDictationEndDiagnosticLocked(phase: .needsApp, reason: "session_start_failed")
             audioBridge.setDropping()
             activeState = .idle
             lastDictationEndedAt = now()
@@ -1219,6 +1454,7 @@ final class KeyTaoVoiceCore {
         }
 
         let heard = prevHeard || update.heard
+        recordSpeechTelemetryLocked(dictationId: activeId, update: update, heard: heard)
         activeState = .listening(
             dictationId: activeId,
             generation: activeGen,
@@ -1266,7 +1502,11 @@ final class KeyTaoVoiceCore {
     ) {
         switch activeState {
         case .listening(let id, let gen, _, _, _, _, let fixed, let open, _, _):
+            snapshotRecordingEndLocked()
             audioBridge.setDropping()
+            if !keepWarm {
+                teardownAudioLocked(resetEngine: false)
+            }
             let fallbackText = fixed + open
             activeState = .converting(
                 dictationId: id,
@@ -1333,7 +1573,11 @@ final class KeyTaoVoiceCore {
             }
 
         case .loadingAndRecording(let id, let gen, _, _, _, _):
+            snapshotRecordingEndLocked()
             let buffered = audioBridge.drainBufferAndDrop()
+            if !keepWarm {
+                teardownAudioLocked(resetEngine: false)
+            }
             activeState = .converting(
                 dictationId: id,
                 generation: gen,
@@ -1425,6 +1669,7 @@ final class KeyTaoVoiceCore {
             reason: reason,
             bumpSeq: true
         )
+        emitDictationEndDiagnosticLocked(phase: targetPhase, reason: reason)
         endConvertingBackgroundTaskLocked()
         syncSnapshotsLocked()
     }
@@ -1442,6 +1687,7 @@ final class KeyTaoVoiceCore {
             return
         }
 
+        snapshotRecordingEndLocked()
         audioBridge.setDropping()
         activeGeneration &+= 1
         recognizer.cancelSession()
@@ -1473,6 +1719,7 @@ final class KeyTaoVoiceCore {
             reason: reason,
             bumpSeq: true
         )
+        emitDictationEndDiagnosticLocked(phase: .cancelled, reason: reason)
         endConvertingBackgroundTaskLocked()
     }
 
@@ -1481,6 +1728,7 @@ final class KeyTaoVoiceCore {
     }
 
     private func finishNoSpeechLocked(dictationId: String) {
+        snapshotRecordingEndLocked()
         audioBridge.setDropping()
         activeGeneration &+= 1
         recognizer.cancelSession()
@@ -1514,6 +1762,7 @@ final class KeyTaoVoiceCore {
             reason: "no_speech_6s",
             bumpSeq: true
         )
+        emitDictationEndDiagnosticLocked(phase: .finished, reason: "no_speech_6s")
         syncSnapshotsLocked()
     }
 
@@ -1546,6 +1795,7 @@ final class KeyTaoVoiceCore {
             }
             return
         }
+        snapshotRecordingEndLocked()
         teardownAudioLocked(resetEngine: resetEngine)
         switch activeState {
         case .listening:
@@ -1569,6 +1819,7 @@ final class KeyTaoVoiceCore {
                 reason: reason,
                 bumpSeq: true
             )
+            emitDictationEndDiagnosticLocked(phase: .interrupted, reason: reason)
         case .converting(let id, let gen, let fixed, let open, _, _, _, let buffered):
             activeState = .converting(
                 dictationId: id,
@@ -1648,14 +1899,21 @@ final class KeyTaoVoiceCore {
             activeId = pendingAudioStart?.command.dictationId
         }
 
+        let hadActiveDictation = !isIdleLocked()
+        if hadActiveDictation {
+            snapshotRecordingEndLocked()
+        }
         audioBridge.setDropping()
         activeGeneration &+= 1
-        if !isIdleLocked() {
+        if hadActiveDictation {
             recognizer.cancelSession()
         }
         activeState = .idle
         let hadWarm = sessionAlive || audio.isRunning
         teardownAudioLocked(resetEngine: false)
+        if hadActiveDictation {
+            emitDictationEndDiagnosticLocked(phase: .cancelled, reason: reason)
+        }
         let hadTerminalText = terminalText != nil
         terminalText = nil
         pendingPermissionDictationId = nil
@@ -1991,9 +2249,85 @@ final class KeyTaoVoiceCore {
             reason: "bg_task_expired",
             bumpSeq: true
         )
+        emitDictationEndDiagnosticLocked(phase: .interrupted, reason: "bg_task_expired")
         recognizer.cancelSession()
         endConvertingBackgroundTaskLocked()
         syncSnapshotsLocked()
+    }
+
+    private func recordSpeechTelemetryLocked(
+        dictationId: String,
+        update: KeyTaoVoiceSpeechUpdate,
+        heard: Bool
+    ) {
+        guard var telemetry = dictationTelemetry, telemetry.dictationId == dictationId else {
+            return
+        }
+        let t = now()
+        telemetry.heard = telemetry.heard || heard
+        telemetry.lastSilenceMs = update.silenceMs
+        let clampedLevel: Float = update.level.isFinite ? min(1, max(0, update.level)) : 0
+        telemetry.levelSamples.append((time: t, level: clampedLevel))
+        let cutoff = t - Self.levelWindowSeconds
+        if let firstKept = telemetry.levelSamples.firstIndex(where: { $0.time >= cutoff }),
+           firstKept > 0 {
+            telemetry.levelSamples.removeFirst(firstKept)
+        }
+        if telemetry.levelSamples.count > 256 {
+            telemetry.levelSamples.removeFirst(telemetry.levelSamples.count - 256)
+        }
+        dictationTelemetry = telemetry
+    }
+
+    private func snapshotRecordingEndLocked() {
+        guard var telemetry = dictationTelemetry else { return }
+        if telemetry.recordingEndedAt == nil {
+            telemetry.recordingEndedAt = now()
+        }
+        if telemetry.routeAtEnd == nil {
+            telemetry.routeAtEnd = audioRouteProvider()
+        }
+        dictationTelemetry = telemetry
+    }
+
+    private func emitDictationEndDiagnosticLocked(phase: KeyTaoVoicePhase, reason: String) {
+        guard let telemetry = dictationTelemetry else { return }
+        dictationTelemetry = nil
+        guard let onDictationEnded else { return }
+
+        let endTime = now()
+        let windowEnd = telemetry.recordingEndedAt ?? endTime
+        let cutoff = windowEnd - Self.levelWindowSeconds
+        let levels = telemetry.levelSamples
+            .filter { $0.time >= cutoff && $0.time <= windowEnd + 0.05 }
+            .map(\.level)
+            .sorted()
+
+        let minLevel = levels.first
+        let maxLevel = levels.last
+        let medianLevel: Float?
+        if levels.isEmpty {
+            medianLevel = nil
+        } else if levels.count % 2 == 1 {
+            medianLevel = levels[levels.count / 2]
+        } else {
+            medianLevel = (levels[levels.count / 2 - 1] + levels[levels.count / 2]) / 2.0
+        }
+
+        let route = telemetry.routeAtEnd ?? audioRouteProvider()
+        let diagnostic = KeyTaoVoiceEndDiagnostic(
+            phase: phase,
+            reason: reason,
+            seconds: max(0, endTime - telemetry.startedAt),
+            heard: telemetry.heard,
+            lastSilenceMs: telemetry.lastSilenceMs,
+            level3sMin: minLevel,
+            level3sMedian: medianLevel,
+            level3sMax: maxLevel,
+            level3sCount: levels.count,
+            audioRoute: route
+        )
+        onDictationEnded(diagnostic)
     }
 
     private func teardownAudioLocked(resetEngine: Bool) {

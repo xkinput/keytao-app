@@ -211,7 +211,15 @@ final class KeyTaoVoiceStore {
 
     init(baseURL: URL) {
         self.baseURL = baseURL
-        try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: baseURL,
+            withIntermediateDirectories: true,
+            attributes: Self.protectionAttributes
+        )
+        Self.ensureUnlockedAfterFirstAuthProtection(at: baseURL)
+        for fileURL in [stateURL, commandURL, bindingURL, claimsURL, claimsLockURL] {
+            Self.ensureUnlockedAfterFirstAuthProtection(at: fileURL)
+        }
     }
 
     var stateURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.stateFileName) }
@@ -303,7 +311,7 @@ final class KeyTaoVoiceStore {
     }
 
     private func writeAtomically(_ data: Data, to destination: URL) throws {
-        try data.write(to: destination, options: [.atomic])
+        try data.write(to: destination, options: Self.atomicWriteOptions)
     }
 
     private func withFileLock<T>(at lockURL: URL, body: () -> T) -> T {
@@ -313,6 +321,7 @@ final class KeyTaoVoiceStore {
         guard fd >= 0 else {
             return body()
         }
+        Self.ensureUnlockedAfterFirstAuthProtection(at: lockURL)
         defer {
             flock(fd, LOCK_UN)
             close(fd)
@@ -320,6 +329,28 @@ final class KeyTaoVoiceStore {
         flock(fd, LOCK_EX)
         return body()
     }
+
+    #if os(iOS)
+    static let atomicWriteOptions: Data.WritingOptions = [
+        .atomic,
+        .completeFileProtectionUntilFirstUserAuthentication,
+    ]
+    private static let protectionAttributes: [FileAttributeKey: Any] = [
+        .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+    ]
+
+    private static func ensureUnlockedAfterFirstAuthProtection(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.setAttributes(protectionAttributes, ofItemAtPath: url.path)
+    }
+    #else
+    static let atomicWriteOptions: Data.WritingOptions = [.atomic]
+    private static let protectionAttributes: [FileAttributeKey: Any]? = nil
+
+    private static func ensureUnlockedAfterFirstAuthProtection(at url: URL) {
+        _ = url
+    }
+    #endif
 }
 
 final class KeyTaoVoiceObserver {
