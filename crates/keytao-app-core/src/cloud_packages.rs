@@ -535,6 +535,17 @@ pub(crate) async fn download_at(
     user_root: &Path,
     api_base: &str,
 ) -> Result<(), CoreError> {
+    download_at_tracked(core, id, user_root, api_base)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn download_at_tracked(
+    core: &Core,
+    id: &str,
+    user_root: &Path,
+    api_base: &str,
+) -> Result<u64, CoreError> {
     AppOperation::run_async(
         "download_cloud_package",
         download_at_inner(core, id, user_root, api_base),
@@ -547,7 +558,7 @@ async fn download_at_inner(
     id: &str,
     user_root: &Path,
     api_base: &str,
-) -> Result<(), CoreError> {
+) -> Result<u64, CoreError> {
     use futures_util::StreamExt;
     use std::io::{BufReader, Seek, Write};
     let account = account_id(core);
@@ -610,7 +621,7 @@ async fn download_at_inner(
     }
     ensure_account(core, account)?;
     archive.rewind()?;
-    let scheme_key = crate::packages::store_cloud_archive_reader(
+    let (scheme_key, revision_delta) = crate::packages::store_cloud_archive_reader_tracked(
         core,
         &package.scheme_key,
         package.version.as_deref(),
@@ -621,7 +632,7 @@ async fn download_at_inner(
         Some(&url),
     )?;
     record_reference(core, account, &scheme_key, id, &package.sha256)?;
-    Ok(())
+    Ok(revision_delta)
 }
 
 pub async fn download(core: &Core, id: &str, user_root: &Path) -> Result<(), CoreError> {

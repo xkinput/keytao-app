@@ -678,3 +678,646 @@ fn desktop_voice_and_ai_shortcuts_are_excluded_from_synced_settings() {
         assert!(!text.contains(forbidden), "synced profile leaked {forbidden}");
     }
 }
+
+#[test]
+fn shared_profile_sync_state_json_cases() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/profile_sync_state_cases.json")).unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let (_dir, core) = fixture();
+        if let Some(account) = case["initial"]["account"].as_i64() {
+            core.update_state(|state| {
+                state.auth_token = Some(format!("token-{account}"));
+                state.user = Some(json!({"id": account}));
+            })
+            .unwrap();
+        }
+        let mut snaps: std::collections::HashMap<String, (u64, Option<i64>)> =
+            std::collections::HashMap::new();
+        for (idx, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let ctx = format!("{name} step {idx} ({step})");
+            match step["op"].as_str().unwrap() {
+                "snapshot" => {
+                    let s = sync_state(&core);
+                    let rev = s["revision"].as_u64().unwrap();
+                    let acc = core.state().authenticated_account_id();
+                    snaps.insert(step["save_as"].as_str().unwrap().to_owned(), (rev, acc));
+                }
+                "set_settings" => {
+                    let mut payload = step["settings"].clone();
+                    if let Some(dirty) = step.get("sync_dirty").and_then(Value::as_bool) {
+                        payload["_sync_dirty"] = json!(dirty);
+                    }
+                    set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                }
+                "meta" => {
+                    let mut payload = json!({"_meta_only": true});
+                    if let Some(dirty) = step.get("sync_dirty").and_then(Value::as_bool) {
+                        payload["_sync_dirty"] = json!(dirty);
+                    }
+                    if let Some(ts) = step.get("ack_sync_at").and_then(Value::as_str) {
+                        payload["_ack_sync_at"] = json!(ts);
+                    }
+                    if let Some(acc) = step.get("ack_account").and_then(Value::as_i64) {
+                        payload["_ack_account"] = json!(acc);
+                    }
+                    set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                }
+                "change_active_scheme" => {
+                    let scheme = step["scheme"].as_str().map(str::to_owned);
+                    core.update_state(|state| state.active_scheme = scheme)
+                        .unwrap();
+                }
+                "install_package" => {
+                    let key = step["scheme_key"].as_str().unwrap().to_owned();
+                    let version = step["version"].as_str().map(str::to_owned);
+                    core.update_state(|state| {
+                        state
+                            .installed_packages
+                            .insert(key, crate::state::InstalledPackage { version });
+                    })
+                    .unwrap();
+                }
+                "switch_account" => {
+                    let account = step["account"].as_i64().unwrap();
+                    core.update_state(|state| {
+                        state.auth_token = Some(format!("token-{account}"));
+                        state.user = Some(json!({"id": account}));
+                    })
+                    .unwrap();
+                }
+                "logout" => {
+                    core.clear_auth().unwrap();
+                }
+                "ack" => {
+                    let (rev, acc) = snaps[step["from"].as_str().unwrap()];
+                    let mut payload = json!({
+                        "_meta_only": true,
+                        "_ack_revision": rev,
+                    });
+                    if let Some(ts) = step.get("sync_at").and_then(Value::as_str) {
+                        payload["_ack_sync_at"] = json!(ts);
+                    }
+                    if let Some(acc) = acc {
+                        payload["_ack_account"] = json!(acc);
+                    }
+                    set_preferences(&core, None, None, None, Some(payload)).unwrap();
+                }
+                "assert" => {
+                    let mem = sync_state(&core);
+                    let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+                    let expected_dirty = step["dirty"].as_bool().unwrap();
+                    let expected_sync_at = step["last_sync_at"].as_str().map(str::to_owned);
+                    assert_eq!(mem["profile_dirty"], json!(expected_dirty), "{ctx}");
+                    assert_eq!(disk.scheme_profile_dirty, expected_dirty, "{ctx} (disk)");
+                    assert_eq!(
+                        mem["last_sync_at"].as_str().map(str::to_owned),
+                        expected_sync_at,
+                        "{ctx}"
+                    );
+                    assert_eq!(disk.last_scheme_sync_at, expected_sync_at, "{ctx} (disk)");
+                    let rev = mem["revision"].as_u64().unwrap();
+                    if let Some(tag) = step.get("revision_gt").and_then(Value::as_str) {
+                        assert!(rev > snaps[tag].0, "{ctx}: rev {rev} not > {}", snaps[tag].0);
+                    }
+                    if let Some(tag) = step.get("revision_eq").and_then(Value::as_str) {
+                        assert_eq!(rev, snaps[tag].0, "{ctx}");
+                    }
+                }
+                other => panic!("unknown step op {other} in {ctx}"),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct DirModeGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl DirModeGuard {
+    fn read_only(path: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn minimal_package_zip() -> (Vec<u8>, String) {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        zip.start_file("xmjd.schema.yaml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"schema:\n  schema_id: xmjd\n").unwrap();
+        zip.finish().unwrap();
+    }
+    let bytes = cursor.into_inner();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    (bytes, sha)
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    loop {
+        let mut buffer = [0; 2048];
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert_ne!(count, 0, "HTTP request ended early");
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map(|v| v.parse::<usize>().unwrap())
+                .unwrap_or(0);
+            if bytes.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn profile_sync_moment_phase_matrix_persists_to_disk() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Moment {
+        None,
+        Change,
+        AccountChange,
+        Logout,
+        FailedRequest,
+        FailedWrite,
+    }
+
+    const INITIAL_SYNC_AT: &str = "2026-12-28T00:00:00Z";
+    const NEW_SYNC_AT: &str = "2026-12-29T10:00:00Z";
+
+    fn setup_dirty_account() -> (tempfile::TempDir, Arc<Core>) {
+        let (dir, core) = fixture();
+        core.update_state(|state| {
+            state.last_scheme_sync_at = Some(INITIAL_SYNC_AT.into());
+        })
+        .unwrap();
+        set_preferences(
+            &core,
+            Some(true),
+            None,
+            None,
+            Some(json!({"selected_scheme": "xmjd"})),
+        )
+        .unwrap();
+        assert!(crate::AppState::load(&core.env().data_dir).unwrap().scheme_profile_dirty);
+        (dir, core)
+    }
+
+    // 1. Phase: during upload (all 5 moments + baseline)
+    for moment in [
+        Moment::None,
+        Moment::Change,
+        Moment::AccountChange,
+        Moment::Logout,
+        Moment::FailedRequest,
+        Moment::FailedWrite,
+    ] {
+        let (_dir, core) = setup_dirty_account();
+        let exported = export_profile(&core).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived_tx, arrived_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let status = if matches!(moment, Moment::FailedRequest) {
+            "500 Internal Server Error"
+        } else {
+            "200 OK"
+        };
+        let body = if matches!(moment, Moment::FailedRequest) {
+            json!({"error": "server failed"}).to_string()
+        } else {
+            json!({"profile": exported, "updateAt": NEW_SYNC_AT}).to_string()
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let _ = arrived_tx.send(());
+            let _ = release_rx.await;
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let core_upload = Arc::clone(&core);
+        let url_upload = url.clone();
+        let upload_task = tokio::spawn(async move { upload_profile_at(&core_upload, &url_upload).await });
+        arrived_rx.await.unwrap();
+
+        #[cfg(unix)]
+        let mut _ro_guard = None;
+        match moment {
+            Moment::None | Moment::FailedRequest => {}
+            Moment::Change => {
+                set_preferences(
+                    &core,
+                    None,
+                    None,
+                    None,
+                    Some(json!({"selected_scheme": "txjx"})),
+                )
+                .unwrap();
+            }
+            Moment::AccountChange => {
+                core.update_state(|state| {
+                    state.auth_token = Some("token-8".into());
+                    state.user = Some(json!({"id": 8}));
+                })
+                .unwrap();
+            }
+            Moment::Logout => {
+                core.clear_auth().unwrap();
+            }
+            Moment::FailedWrite => {
+                #[cfg(unix)]
+                {
+                    _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
+                }
+            }
+        }
+        let _ = release_tx.send(());
+        let result = upload_task.await.unwrap();
+        server.await.unwrap();
+        #[cfg(unix)]
+        drop(_ro_guard);
+
+        let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+        let label = format!("during upload / {moment:?}");
+        match moment {
+            Moment::None => {
+                let value = result.expect(&label);
+                assert_eq!(value["dirty"], json!(false), "{label}");
+                assert_eq!(value["account_changed"], json!(false), "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(NEW_SYNC_AT), "{label}");
+            }
+            Moment::Change => {
+                let value = result.expect(&label);
+                assert_eq!(value["dirty"], json!(true), "{label}");
+                assert_eq!(value["account_changed"], json!(false), "{label}");
+                assert!(disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(NEW_SYNC_AT), "{label}");
+                assert_eq!(disk.scheme_sync_settings["selected_scheme"], "txjx", "{label}");
+            }
+            Moment::AccountChange => {
+                let value = result.expect(&label);
+                assert_eq!(value["account_changed"], json!(true), "{label}");
+                assert_eq!(value["dirty"], json!(false), "{label}");
+                assert_eq!(disk.user.as_ref().unwrap()["id"], 8, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at, None, "{label}");
+            }
+            Moment::Logout => {
+                let value = result.expect(&label);
+                assert_eq!(value["account_changed"], json!(true), "{label}");
+                assert_eq!(value["dirty"], json!(false), "{label}");
+                assert_eq!(disk.user, None, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at, None, "{label}");
+            }
+            Moment::FailedRequest | Moment::FailedWrite => {
+                assert!(result.is_err(), "{label}: expected error, got {result:?}");
+                assert!(disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(INITIAL_SYNC_AT), "{label}");
+            }
+        }
+    }
+
+    // 2. Phase: between fetch and acknowledge (all 5 moments + baseline)
+    for moment in [
+        Moment::None,
+        Moment::Change,
+        Moment::AccountChange,
+        Moment::Logout,
+        Moment::FailedRequest,
+        Moment::FailedWrite,
+    ] {
+        let (_dir, core) = setup_dirty_account();
+        let exported = export_profile(&core).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let status = if matches!(moment, Moment::FailedRequest) {
+            "500 Internal Server Error"
+        } else {
+            "200 OK"
+        };
+        let body = if matches!(moment, Moment::FailedRequest) {
+            json!({"error": "fetch failed"}).to_string()
+        } else {
+            json!({"profile": exported, "updateAt": NEW_SYNC_AT}).to_string()
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let fetched = fetch_profile_at(&core, &url).await;
+        server.await.unwrap();
+        let label = format!("between fetch and acknowledge / {moment:?}");
+        if matches!(moment, Moment::FailedRequest) {
+            assert!(fetched.is_err(), "{label}");
+            let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+            assert!(disk.scheme_profile_dirty, "{label}");
+            assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(INITIAL_SYNC_AT), "{label}");
+            continue;
+        }
+        let fetched = fetched.expect(&label);
+        let rev_before_export = sync_state(&core)["revision"].as_u64().unwrap();
+        let account_before = core.state().authenticated_account_id().unwrap();
+        let _local = export_profile(&core).unwrap();
+
+        #[cfg(unix)]
+        let mut _ro_guard = None;
+        match moment {
+            Moment::None | Moment::FailedRequest => {}
+            Moment::Change => {
+                set_preferences(
+                    &core,
+                    None,
+                    None,
+                    None,
+                    Some(json!({"selected_scheme": "txjx"})),
+                )
+                .unwrap();
+            }
+            Moment::AccountChange => {
+                core.update_state(|state| {
+                    state.auth_token = Some("token-8".into());
+                    state.user = Some(json!({"id": 8}));
+                })
+                .unwrap();
+            }
+            Moment::Logout => {
+                core.clear_auth().unwrap();
+            }
+            Moment::FailedWrite => {
+                #[cfg(unix)]
+                {
+                    _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
+                }
+            }
+        }
+
+        let ack_result = set_preferences(
+            &core,
+            None,
+            None,
+            None,
+            Some(json!({
+                "_meta_only": true,
+                "_ack_sync_at": fetched["updateAt"],
+                "_ack_revision": rev_before_export,
+                "_ack_account": account_before,
+            })),
+        );
+        #[cfg(unix)]
+        drop(_ro_guard);
+
+        let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+        match moment {
+            Moment::None => {
+                let value = ack_result.expect(&label);
+                assert_eq!(value["profile_dirty"], json!(false), "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(NEW_SYNC_AT), "{label}");
+            }
+            Moment::Change => {
+                let value = ack_result.expect(&label);
+                assert_eq!(value["profile_dirty"], json!(true), "{label}");
+                assert!(disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(NEW_SYNC_AT), "{label}");
+            }
+            Moment::AccountChange => {
+                let value = ack_result.expect(&label);
+                assert_eq!(value["profile_dirty"], json!(false), "{label}");
+                assert_eq!(disk.user.as_ref().unwrap()["id"], 8, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at, None, "{label}");
+            }
+            Moment::Logout => {
+                let value = ack_result.expect(&label);
+                assert_eq!(value["profile_dirty"], json!(false), "{label}");
+                assert_eq!(disk.user, None, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at, None, "{label}");
+            }
+            Moment::FailedWrite => {
+                assert!(ack_result.is_err(), "{label}");
+                assert!(disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(INITIAL_SYNC_AT), "{label}");
+            }
+            Moment::FailedRequest => unreachable!(),
+        }
+    }
+
+    // 3. Phase: during apply (with a real cloud package install; all 5 moments + baseline)
+    let (zip_bytes, zip_sha) = minimal_package_zip();
+    for moment in [
+        Moment::None,
+        Moment::Change,
+        Moment::AccountChange,
+        Moment::Logout,
+        Moment::FailedRequest,
+        Moment::FailedWrite,
+    ] {
+        let (dir, core) = setup_dirty_account();
+        let user_root = dir.path().join("rime");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let (arrived_tx, arrived_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let zip_clone = zip_bytes.clone();
+        let sha_clone = zip_sha.clone();
+        let fail_req = matches!(moment, Moment::FailedRequest);
+        let server = tokio::spawn(async move {
+            let mut arrived_tx = Some(arrived_tx);
+            let mut release_rx = Some(release_rx);
+            // apply_profile_at requests: 1) list packages, 2) download_at list packages,
+            // 3) 302 download_url, 4) GET /pkg.zip
+            for _ in 0..4 {
+                let Ok(Ok((mut stream, _))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    listener.accept(),
+                )
+                .await
+                else {
+                    break;
+                };
+                let req = read_http_request(&mut stream).await;
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if path == "/api/user/scheme-packages" {
+                    let body = json!({"packages":[{
+                        "id": 1,
+                        "schemeKey": "xmjd",
+                        "name": "xmjd",
+                        "version": "v1",
+                        "size": zip_clone.len(),
+                        "sha256": sha_clone,
+                        "createAt": "2026-12-28T00:00:00Z",
+                    }]})
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if path == "/api/user/scheme-packages/1" {
+                    let loc = format!("http://{addr}/pkg.zip");
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if path == "/pkg.zip" {
+                    if let Some(tx) = arrived_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.take() {
+                        let _ = rx.await;
+                    }
+                    if fail_req {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zip_clone.len()
+                        );
+                        stream.write_all(header.as_bytes()).await.unwrap();
+                        stream.write_all(&zip_clone).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let remote_profile = json!({
+            "version": 1,
+            "active_scheme": "xmjd",
+            "packages": [{"scheme_key": "xmjd", "version": "v1", "source": "cloud:1"}],
+            "settings": {"selected_scheme": "xmjd", "download_source": "github"},
+            "_cloud_update_at": NEW_SYNC_AT,
+        });
+        let core_apply = Arc::clone(&core);
+        let root_apply = user_root.clone();
+        let url_apply = url.clone();
+        let apply_task = tokio::spawn(async move {
+            apply_profile_at(&core_apply, remote_profile, &root_apply, &url_apply).await
+        });
+        arrived_rx.await.unwrap();
+
+        #[cfg(unix)]
+        let mut _ro_guard = None;
+        match moment {
+            Moment::None | Moment::FailedRequest => {}
+            Moment::Change => {
+                set_preferences(
+                    &core,
+                    None,
+                    None,
+                    None,
+                    Some(json!({"selected_scheme": "txjx"})),
+                )
+                .unwrap();
+            }
+            Moment::AccountChange => {
+                core.update_state(|state| {
+                    state.auth_token = Some("token-8".into());
+                    state.user = Some(json!({"id": 8}));
+                })
+                .unwrap();
+            }
+            Moment::Logout => {
+                core.clear_auth().unwrap();
+            }
+            Moment::FailedWrite => {
+                #[cfg(unix)]
+                {
+                    _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
+                }
+            }
+        }
+        let _ = release_tx.send(());
+        let result = apply_task.await.unwrap();
+        server.await.unwrap();
+        #[cfg(unix)]
+        drop(_ro_guard);
+
+        let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+        let label = format!("during apply / {moment:?}");
+        match moment {
+            Moment::None => {
+                let value = result.expect(&label);
+                assert_eq!(value["dirty"], json!(false), "{label}");
+                assert_eq!(value["account_changed"], json!(false), "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(NEW_SYNC_AT), "{label}");
+                assert!(disk.installed_packages.contains_key("xmjd"), "{label}");
+            }
+            Moment::Change => {
+                let value = result.expect(&label);
+                assert_eq!(value["dirty"], json!(true), "{label}");
+                assert_eq!(value["account_changed"], json!(false), "{label}");
+                assert!(disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(NEW_SYNC_AT), "{label}");
+                assert!(disk.installed_packages.contains_key("xmjd"), "{label}");
+            }
+            Moment::AccountChange => {
+                assert!(result.is_err(), "{label}: expected permission error on account switch");
+                assert_eq!(disk.user.as_ref().unwrap()["id"], 8, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at, None, "{label}");
+                assert!(!disk.installed_packages.contains_key("xmjd"), "{label}");
+            }
+            Moment::Logout => {
+                assert!(result.is_err(), "{label}: expected permission error on logout");
+                assert_eq!(disk.user, None, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at, None, "{label}");
+                assert!(!disk.installed_packages.contains_key("xmjd"), "{label}");
+            }
+            Moment::FailedRequest | Moment::FailedWrite => {
+                assert!(result.is_err(), "{label}: expected error, got {result:?}");
+                assert!(disk.scheme_profile_dirty, "{label}");
+                assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(INITIAL_SYNC_AT), "{label}");
+            }
+        }
+    }
+}

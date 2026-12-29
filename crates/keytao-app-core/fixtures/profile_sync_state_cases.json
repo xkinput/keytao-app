@@ -1,0 +1,138 @@
+[
+  {
+    "name": "synced_settings_change_marks_dirty_and_raises_revision",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "assert", "dirty": true, "last_sync_at": null, "revision_gt": "s0" }
+    ]
+  },
+  {
+    "name": "unsynced_settings_only_keeps_clean_and_same_revision",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "set_settings",
+        "settings": { "scheme_library": { "tags": ["mine"], "order": ["mine"] } }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "revision_eq": "s0" }
+    ]
+  },
+  {
+    "name": "plain_sync_dirty_false_has_no_effect",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" }, "sync_dirty": false },
+      { "op": "assert", "dirty": true, "last_sync_at": null, "revision_eq": "s1" },
+      { "op": "meta", "sync_dirty": false },
+      { "op": "assert", "dirty": true, "last_sync_at": null, "revision_eq": "s1" }
+    ]
+  },
+  {
+    "name": "meta_sync_dirty_true_marks_dirty_and_raises_revision",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      { "op": "meta", "sync_dirty": true },
+      { "op": "assert", "dirty": true, "last_sync_at": null, "revision_gt": "s0" },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "meta", "sync_dirty": true },
+      { "op": "assert", "dirty": true, "last_sync_at": null, "revision_gt": "s1" }
+    ]
+  },
+  {
+    "name": "ack_matching_revision_and_account_clears_dirty_and_sets_sync_at",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "ack", "from": "s1", "sync_at": "2026-12-29T01:00:00Z" },
+      { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T01:00:00Z", "revision_eq": "s1" }
+    ]
+  },
+  {
+    "name": "ack_stale_revision_same_account_sets_sync_at_but_keeps_dirty",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "set_settings", "settings": { "selected_scheme": "txjx" } },
+      { "op": "snapshot", "save_as": "s2" },
+      { "op": "ack", "from": "s1", "sync_at": "2026-12-29T01:00:00Z" },
+      { "op": "assert", "dirty": true, "last_sync_at": "2026-12-29T01:00:00Z", "revision_eq": "s2" }
+    ]
+  },
+  {
+    "name": "ack_after_account_switch_writes_nothing",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "switch_account", "account": 8 },
+      { "op": "snapshot", "save_as": "b0" },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "revision_gt": "s1" },
+      { "op": "ack", "from": "s1", "sync_at": "2026-12-29T01:00:00Z" },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "revision_eq": "b0" }
+    ]
+  },
+  {
+    "name": "ack_after_logout_writes_nothing",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "logout" },
+      { "op": "snapshot", "save_as": "out" },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "revision_gt": "s1" },
+      { "op": "ack", "from": "s1", "sync_at": "2026-12-29T01:00:00Z" },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "revision_eq": "out" }
+    ]
+  },
+  {
+    "name": "active_scheme_and_package_changes_block_stale_ack",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      { "op": "change_active_scheme", "scheme": "xmjd" },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "assert", "dirty": true, "last_sync_at": null, "revision_gt": "s0" },
+      { "op": "ack", "from": "s0", "sync_at": "2026-12-29T01:00:00Z" },
+      { "op": "assert", "dirty": true, "last_sync_at": "2026-12-29T01:00:00Z", "revision_eq": "s1" },
+      { "op": "install_package", "scheme_key": "txjx", "version": "v1" },
+      { "op": "snapshot", "save_as": "s2" },
+      { "op": "ack", "from": "s1", "sync_at": "2026-12-29T02:00:00Z" },
+      { "op": "assert", "dirty": true, "last_sync_at": "2026-12-29T02:00:00Z", "revision_eq": "s2" },
+      { "op": "ack", "from": "s2", "sync_at": "2026-12-29T03:00:00Z" },
+      { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T03:00:00Z", "revision_eq": "s2" }
+    ]
+  },
+  {
+    "name": "ack_with_null_sync_at_clears_dirty_without_erasing_last_sync_at",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      { "op": "ack", "from": "s1", "sync_at": "2026-12-29T01:00:00Z" },
+      { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T01:00:00Z", "revision_eq": "s1" },
+      { "op": "meta", "sync_dirty": true },
+      { "op": "snapshot", "save_as": "s2" },
+      { "op": "ack", "from": "s2", "sync_at": null },
+      { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T01:00:00Z", "revision_eq": "s2" }
+    ]
+  },
+  {
+    "name": "dismiss_meta_with_wrong_account_writes_nothing",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "a0" },
+      { "op": "switch_account", "account": 8 },
+      { "op": "snapshot", "save_as": "b0" },
+      { "op": "meta", "sync_dirty": true, "ack_sync_at": "2026-12-29T05:00:00Z", "ack_account": 7 },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "revision_eq": "b0" }
+    ]
+  }
+]

@@ -104,7 +104,7 @@ async fn download_scheme_package_with<Fetch, FetchFuture, Download, DownloadFutu
     user_root: &Path,
     fetch: Fetch,
     download: Download,
-) -> Result<(), CoreError>
+) -> Result<u64, CoreError>
 where
     Fetch: FnOnce() -> FetchFuture,
     FetchFuture: std::future::Future<Output = Result<(String, String), CoreError>>,
@@ -115,7 +115,7 @@ where
     let (version, url) = fetch().await?;
     let archive_path = download(url.clone()).await?;
     let result = (|| {
-        store_cloud_archive_reader(
+        let (_, revision_delta) = store_cloud_archive_reader_tracked(
             core,
             scheme_key,
             Some(&version),
@@ -132,7 +132,7 @@ where
                 message: "下载完成！".into(),
             },
         ));
-        Ok(())
+        Ok(revision_delta)
     })();
     let _ = crate::package_fs::remove_file(Path::new(&archive_path));
     result
@@ -144,6 +144,16 @@ pub async fn download_scheme_package(
     scheme_key: &str,
     user_root: &Path,
 ) -> Result<(), CoreError> {
+    download_scheme_package_tracked(core, scheme_key, user_root)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn download_scheme_package_tracked(
+    core: &Core,
+    scheme_key: &str,
+    user_root: &Path,
+) -> Result<u64, CoreError> {
     let scope = AppOperation::scope("download_scheme_package");
     scope.finish(download_scheme_package_inner(core, scheme_key, user_root).await)
 }
@@ -152,18 +162,19 @@ async fn download_scheme_package_inner(
     core: &Core,
     scheme_key: &str,
     user_root: &Path,
-) -> Result<(), CoreError> {
-    crate::package_migration::ensure_before_write(core, user_root).await?;
+) -> Result<u64, CoreError> {
+    let migration_delta = crate::package_migration::ensure_before_write_tracked(core, user_root).await?;
     if crate::scheme::is_local_scheme_key(scheme_key) {
         if let Some(recommendation) = git_import::recommended_scheme(scheme_key)
             && PackageStore::new(core).read_meta(scheme_key)?.is_none()
         {
-            return recommendation.install(core, user_root).await;
+            recommendation.install(core, user_root).await?;
+            return Ok(migration_delta);
         }
         sync_git_scheme(core, user_root, scheme_key).await?;
-        return Ok(());
+        return Ok(migration_delta);
     }
-    download_scheme_package_with(
+    let install_delta = download_scheme_package_with(
         core,
         scheme_key,
         user_root,
@@ -173,7 +184,8 @@ async fn download_scheme_package_inner(
         },
         |url| crate::download::download_to_temp(core, url),
     )
-    .await
+    .await?;
+    Ok(migration_delta.wrapping_add(install_delta))
 }
 
 async fn check_scheme_updates_with<Fetch, FetchFuture>(
@@ -400,6 +412,7 @@ pub(crate) fn store_cloud_archive(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_cloud_archive_reader(
     core: &Core,
     scheme_key: &str,
@@ -410,6 +423,30 @@ pub(crate) fn store_cloud_archive_reader(
     user_root: &Path,
     origin: Option<&str>,
 ) -> Result<String, CoreError> {
+    store_cloud_archive_reader_tracked(
+        core,
+        scheme_key,
+        version,
+        source,
+        display_name,
+        reader,
+        user_root,
+        origin,
+    )
+    .map(|(key, _)| key)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_cloud_archive_reader_tracked(
+    core: &Core,
+    scheme_key: &str,
+    version: Option<&str>,
+    source: &str,
+    display_name: Option<&str>,
+    reader: impl Read + Seek,
+    user_root: &Path,
+    origin: Option<&str>,
+) -> Result<(String, u64), CoreError> {
     AppOperation::run("store_cloud_archive", || {
         store_cloud_archive_reader_inner(
             core,
@@ -434,7 +471,7 @@ fn store_cloud_archive_reader_inner(
     reader: impl Read + Seek,
     user_root: &Path,
     origin: Option<&str>,
-) -> Result<String, CoreError> {
+) -> Result<(String, u64), CoreError> {
     let scheme_key = crate::scheme::validate_scheme_key(scheme_key).map_err(CoreError::Other)?;
     let store = PackageStore::new(core);
     let dir = store.checked_root()?;
@@ -538,7 +575,7 @@ fn store_cloud_archive_reader_inner(
     };
     fs::create_dir_all(&dir)?;
     store.write_downloaded_archive(reader, &meta, origin)?;
-    core.update_state(|state| {
+    let (_, revision_delta) = core.update_state_with_revision_delta(|state| {
         state.installed_packages.insert(
             scheme_key.into(),
             crate::state::InstalledPackage {
@@ -551,7 +588,7 @@ fn store_cloud_archive_reader_inner(
     })?;
     drop(store_guard);
     crate::user_words::remember_reconciliation(core, scheme_key, user_root, false);
-    Ok(key)
+    Ok((key, revision_delta))
 }
 
 pub(crate) fn excluded_from_manifest(relative: &str) -> bool {
