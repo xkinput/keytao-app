@@ -56,6 +56,8 @@ Map<String, dynamic> _androidStatus({
     {'label': 'Google 语音服务', 'component': 'com.google.android.tts/.Svc'},
   ],
   String? preferred,
+  bool senseVoiceSupported = true,
+  bool tinyAsrSupported = true,
   bool senseVoiceInstalled = false,
   bool tinyAsrInstalled = false,
   bool permissionGranted = true,
@@ -67,24 +69,31 @@ Map<String, dynamic> _androidStatus({
   final ready =
       permissionGranted &&
       (usesSenseVoice
-          ? senseVoiceInstalled
+          ? senseVoiceSupported && senseVoiceInstalled
           : usesTinyAsr
-          ? tinyAsrInstalled
+          ? tinyAsrSupported && tinyAsrInstalled
           : systemAvailable);
   return {
     'enabled': true,
     'ready': ready,
     'recognitionAvailable': ready,
-    'engineInstalled': systemAvailable || senseVoiceInstalled || tinyAsrInstalled,
+    'engineInstalled':
+        systemAvailable ||
+        (senseVoiceSupported && senseVoiceInstalled) ||
+        (tinyAsrSupported && tinyAsrInstalled),
     'engineSelected': usesOffline ? ready : systemAvailable,
     'usesSystemDefault': preferred == null && systemAvailable,
     'usesSenseVoice': usesSenseVoice,
     'usesTinyAsr': usesTinyAsr,
-    'senseVoiceSupported': true,
-    'senseVoiceInstalled': senseVoiceInstalled,
-    'tinyAsrInstalled': tinyAsrInstalled,
-    'selectionInvalid': false,
+    'senseVoiceSupported': senseVoiceSupported,
+    'tinyAsrSupported': tinyAsrSupported,
+    'senseVoiceInstalled': senseVoiceSupported && senseVoiceInstalled,
+    'tinyAsrInstalled': tinyAsrSupported && tinyAsrInstalled,
+    'selectionInvalid':
+        (usesSenseVoice && !senseVoiceSupported) ||
+        (usesTinyAsr && !tinyAsrSupported),
     'preferredEngineComponent': preferred,
+    'selectedEngineComponent': preferred,
     'selectedEngineName': usesSenseVoice
         ? senseVoiceEngineName
         : usesTinyAsr
@@ -517,6 +526,66 @@ void main() {
         await tester.tap(find.text('使用 TinyASR'));
         await tester.pumpAndSettle();
         expect(android.selectedVoiceEngines, [tinyAsrEngineId]);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'Android hides TinyASR from chooser, 离线模型 row, and search when tinyAsrSupported is false',
+      (tester) async {
+        final (c, _, _) = _createAndroid(
+          voiceStatus: _androidStatus(
+            senseVoiceSupported: true,
+            tinyAsrSupported: false,
+          ),
+          speechModel: _senseVoice('none'),
+          tinyAsr: FakeCore.defaultTinyAsrStatus(),
+        );
+        await _pumpPage(
+          tester,
+          c,
+          (_) => SettingsSubPage(
+            title: ToolsPage.title,
+            children: [VoiceSection(controller: c)],
+          ),
+        );
+
+        expect(find.byKey(const ValueKey('tinyasr-model-row')), findsNothing);
+        expect(find.byKey(const ValueKey('speech-model-download')), findsOneWidget);
+
+        await tester.tap(find.text(AppStrings.voiceEngine));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('voice-engine-option-sensevoice')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('voice-engine-option-tinyasr')),
+          findsNothing,
+        );
+        await tester.tap(find.text(AppStrings.cancel));
+        await tester.pumpAndSettle();
+
+        final index = buildSearchIndex(c);
+        expect(
+          filterSearchEntries(index, 'TinyASR', isPhone: true, fromSkin: false)
+              .expand((g) => g.entries)
+              .where((e) => e.id == 'page:tinyasr'),
+          isEmpty,
+        );
+
+        // Selected keytao:tinyasr on unsupported ABI shows 已失效 and hides 识别语言.
+        c.voiceInput = _androidStatus(
+          preferred: tinyAsrEngineId,
+          tinyAsrSupported: false,
+        );
+        c.notifyListeners();
+        await tester.pump();
+        expect(find.text('已失效'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('voice-recognition-language')),
+          findsNothing,
+        );
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );

@@ -96,16 +96,23 @@ class VoiceSection extends StatelessWidget {
     final busy = c.voiceInputBusy;
     bool flag(String name) => status?[name] == true;
     final enabled = status?['enabled'] != false;
-    final offlineSupported = isIos || status?['senseVoiceSupported'] != false;
-    final model = _modelView(status, senseVoiceSupported: offlineSupported);
+    final senseVoiceSupported =
+        isIos || status?['senseVoiceSupported'] != false;
+    final tinyAsrSupported =
+        isIos ||
+        (status?['tinyAsrSupported'] ?? status?['senseVoiceSupported']) !=
+            false;
+    final model = _modelView(status, senseVoiceSupported: senseVoiceSupported);
     final usesTinyAsr = isIos
         ? c.iosVoiceEngine == tinyAsrDesktopEngine
         : flag('usesTinyAsr') ||
-              status?['preferredEngineComponent'] == tinyAsrEngineId;
+              status?['preferredEngineComponent'] == tinyAsrEngineId ||
+              status?['selectedEngineComponent'] == tinyAsrEngineId;
     final usesSenseVoice = isIos
         ? !usesTinyAsr
         : flag('usesSenseVoice') ||
-              status?['preferredEngineComponent'] == senseVoiceEngineId;
+              status?['preferredEngineComponent'] == senseVoiceEngineId ||
+              status?['selectedEngineComponent'] == senseVoiceEngineId;
     final usesOffline = usesSenseVoice || usesTinyAsr;
     final senseVoiceInstalled =
         model.isInstalled ||
@@ -124,7 +131,8 @@ class VoiceSection extends StatelessWidget {
     final invalid =
         !isIos &&
         ((!usesOffline && flag('selectionInvalid')) ||
-            (usesOffline && !offlineSupported));
+            (usesSenseVoice && !senseVoiceSupported) ||
+            (usesTinyAsr && !tinyAsrSupported));
     final hasSettings = !isIos && !usesOffline && flag('hasModelSettings');
     final permission = status?['permission'];
     final granted = isIos ? permission == 'granted' : flag('permissionGranted');
@@ -136,7 +144,8 @@ class VoiceSection extends StatelessWidget {
 
     final engine = status == null
         ? AppStrings.checking
-        : usesOffline && !offlineSupported
+        : (usesSenseVoice && !senseVoiceSupported) ||
+              (usesTinyAsr && !tinyAsrSupported)
         ? '已失效'
         : usesTinyAsr
         ? tinyAsrEngineName
@@ -155,24 +164,28 @@ class VoiceSection extends StatelessWidget {
         : '已选择';
 
     final canChooseEngine =
-        isIos || hasSystemEngine || offlineSupported || usesOffline;
+        isIos ||
+        hasSystemEngine ||
+        senseVoiceSupported ||
+        tinyAsrSupported ||
+        usesOffline;
     final pick = busy || status == null || !enabled || !canChooseEngine
         ? null
         : () => _chooseEngine(
             context,
             status,
             model,
-            offlineSupported: offlineSupported,
+            senseVoiceSupported: senseVoiceSupported,
+            tinyAsrSupported: tinyAsrSupported,
           );
     final (state, tone) = controllerVoiceState(c);
     final isDownloadingSenseVoice = model.phase == SpeechModelPhase.downloading;
     final isDownloadingTinyAsr = c.isDownloadingTinyAsr;
-    final showOfflineModelSection =
-        offlineSupported ||
-        model.isInstalled ||
-        isDownloadingSenseVoice ||
-        tinyAsrInstalled ||
-        isDownloadingTinyAsr;
+    final showSenseVoiceRow =
+        senseVoiceSupported || model.isInstalled || isDownloadingSenseVoice;
+    final showTinyAsrRow =
+        tinyAsrSupported || tinyAsrInstalled || isDownloadingTinyAsr;
+    final showOfflineModelSection = showSenseVoiceRow || showTinyAsrRow;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -195,7 +208,9 @@ class VoiceSection extends StatelessWidget {
             ],
             children: [
               if (status != null && enabled)
-                if (usesSenseVoice && offlineSupported && !senseVoiceInstalled)
+                if (usesSenseVoice &&
+                    senseVoiceSupported &&
+                    !senseVoiceInstalled)
                   NoticeBanner(
                     tone: Tone.warning,
                     title: '$senseVoiceEngineName 离线模型尚未下载。',
@@ -214,7 +229,7 @@ class VoiceSection extends StatelessWidget {
                         ),
                     ],
                   )
-                else if (usesTinyAsr && offlineSupported && !tinyAsrReady)
+                else if (usesTinyAsr && tinyAsrSupported && !tinyAsrReady)
                   NoticeBanner(
                     tone: Tone.warning,
                     title: '$tinyAsrEngineName 离线模型尚未下载。',
@@ -232,16 +247,18 @@ class VoiceSection extends StatelessWidget {
                     ],
                   )
                 else if (!usesOffline && !hasSystemEngine)
-                  offlineSupported
+                  (senseVoiceSupported || tinyAsrSupported)
                       ? NoticeBanner(
                           tone: Tone.warning,
-                          title: senseVoiceInstalled
+                          title: senseVoiceSupported && senseVoiceInstalled
                               ? '未检测到系统语音引擎，可切换为离线模型 $senseVoiceEngineName。'
-                              : tinyAsrReady
+                              : tinyAsrSupported && tinyAsrReady
                               ? '未检测到系统语音引擎，可切换为离线模型 $tinyAsrEngineName。'
-                              : '未检测到系统语音引擎，可下载离线模型 $senseVoiceEngineName 使用。',
+                              : senseVoiceSupported
+                              ? '未检测到系统语音引擎，可下载离线模型 $senseVoiceEngineName 使用。'
+                              : '未检测到系统语音引擎，可下载离线模型 $tinyAsrEngineName 使用。',
                           actions: [
-                            if (senseVoiceInstalled)
+                            if (senseVoiceSupported && senseVoiceInstalled)
                               AppButton(
                                 '使用 $senseVoiceEngineName',
                                 rank: ButtonRank.primary,
@@ -250,7 +267,7 @@ class VoiceSection extends StatelessWidget {
                                     : () =>
                                           c.setVoiceEngine(senseVoiceEngineId),
                               )
-                            else if (tinyAsrReady)
+                            else if (tinyAsrSupported && tinyAsrReady)
                               AppButton(
                                 '使用 $tinyAsrEngineName',
                                 rank: ButtonRank.primary,
@@ -258,7 +275,8 @@ class VoiceSection extends StatelessWidget {
                                     ? null
                                     : () => c.setVoiceEngine(tinyAsrEngineId),
                               )
-                            else if (!isDownloadingSenseVoice)
+                            else if (senseVoiceSupported &&
+                                !isDownloadingSenseVoice)
                               AppButton(
                                 '下载 $senseVoiceEngineName',
                                 rank: ButtonRank.primary,
@@ -269,6 +287,16 @@ class VoiceSection extends StatelessWidget {
                                         model,
                                         selectWhenDone: true,
                                       ),
+                              )
+                            else if (tinyAsrSupported && !isDownloadingTinyAsr)
+                              AppButton(
+                                '下载 $tinyAsrEngineName',
+                                rank: ButtonRank.primary,
+                                onPress: () => openTinyAsrPage(
+                                  context,
+                                  c,
+                                  selectWhenReady: true,
+                                ),
                               ),
                           ],
                         )
@@ -324,7 +352,7 @@ class VoiceSection extends StatelessWidget {
                     value: engine,
                     onPress: pick,
                   ),
-                  if (usesTinyAsr && offlineSupported)
+                  if (usesTinyAsr && tinyAsrSupported)
                     SettingTile.action(
                       key: const ValueKey('voice-recognition-language'),
                       label: AppStrings.voiceRecognitionLanguage,
@@ -389,26 +417,25 @@ class VoiceSection extends StatelessWidget {
             children: [
               SettingGroup(
                 children: [
-                  SpeechModelRow(
-                    model: model,
-                    busy: c.speechModelBusy || isDownloadingTinyAsr,
-                    onDownload: offlineSupported
-                        ? () => _askAndDownload(
-                            context,
-                            model,
-                            selectWhenDone: !tinyAsrReady &&
-                                (isIos || !hasSystemEngine),
-                          )
-                        : null,
-                    onCancel: c.cancelSpeechModelDownload,
-                    onUpdate: offlineSupported
-                        ? () => c.downloadSpeechModel()
-                        : null,
-                    onDelete: c.deleteSpeechModel,
-                  ),
-                  if (offlineSupported ||
-                      tinyAsrInstalled ||
-                      isDownloadingTinyAsr)
+                  if (showSenseVoiceRow)
+                    SpeechModelRow(
+                      model: model,
+                      busy: c.speechModelBusy || isDownloadingTinyAsr,
+                      onDownload: senseVoiceSupported
+                          ? () => _askAndDownload(
+                              context,
+                              model,
+                              selectWhenDone:
+                                  !tinyAsrReady && (isIos || !hasSystemEngine),
+                            )
+                          : null,
+                      onCancel: c.cancelSpeechModelDownload,
+                      onUpdate: senseVoiceSupported
+                          ? () => c.downloadSpeechModel()
+                          : null,
+                      onDelete: c.deleteSpeechModel,
+                    ),
+                  if (showTinyAsrRow)
                     TinyAsrModelRow(
                       key: const ValueKey('tinyasr-model-row'),
                       status: c.tinyAsr,
@@ -444,7 +471,8 @@ class VoiceSection extends StatelessWidget {
     BuildContext context,
     Map<String, dynamic> status,
     SpeechModelView model, {
-    required bool offlineSupported,
+    required bool senseVoiceSupported,
+    required bool tinyAsrSupported,
   }) async {
     final isIos = controller.isIos;
     final senseVoiceId = isIos ? senseVoiceDesktopEngine : senseVoiceEngineId;
@@ -470,8 +498,8 @@ class VoiceSection extends StatelessWidget {
       model: model,
       tinyAsr: controller.tinyAsr,
       isDownloadingTinyAsr: controller.isDownloadingTinyAsr,
-      showSenseVoice: offlineSupported,
-      showTinyAsr: offlineSupported,
+      showSenseVoice: senseVoiceSupported,
+      showTinyAsr: tinyAsrSupported,
       senseVoiceId: senseVoiceId,
       tinyAsrId: tinyAsrId,
     );

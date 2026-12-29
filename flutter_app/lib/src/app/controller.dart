@@ -2285,7 +2285,8 @@ class AppController extends ChangeNotifier {
       : isIos
       ? iosVoiceEngine == 'tinyasr'
       : voiceInput?['usesTinyAsr'] == true ||
-            voiceInput?['preferredEngineComponent'] == 'keytao:tinyasr';
+            voiceInput?['preferredEngineComponent'] == 'keytao:tinyasr' ||
+            voiceInput?['selectedEngineComponent'] == 'keytao:tinyasr';
   bool get isSenseVoiceSelected => !isMobile
       ? desktopVoiceEngine == 'sensevoice'
       : isIos

@@ -414,7 +414,10 @@ List<SearchEntry> buildSearchIndex(
   }
   if (c.bridgeReady &&
       (mobile || c.supportsDesktopVoice) &&
-      (!c.isAndroid || c.voiceInput?['senseVoiceSupported'] != false)) {
+      (!c.isAndroid ||
+          (c.voiceInput?['tinyAsrSupported'] ??
+                  c.voiceInput?['senseVoiceSupported']) !=
+              false)) {
     entries.add(
       SearchEntry(
         id: 'page:tinyasr',
@@ -881,7 +884,10 @@ List<SearchEntry> buildSearchIndex(
           extra,
         );
       }
-      if (!c.isAndroid || c.voiceInput?['senseVoiceSupported'] != false) {
+      if (!c.isAndroid ||
+          (c.voiceInput?['tinyAsrSupported'] ??
+                  c.voiceInput?['senseVoiceSupported']) !=
+              false) {
         addSubSetting(
           'tinyasr',
           tinyAsrEngineName,
