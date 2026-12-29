@@ -702,14 +702,16 @@ mod tests {
 
     fn make_dummy_layout() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
-        let root = dir.path();
+        let root = dir.path().join("models");
         fs::create_dir_all(root.join("tinyasr/v1")).unwrap();
         fs::create_dir_all(root.join("tinyasr-zh/v1")).unwrap();
         fs::create_dir_all(root.join("tinyasr-lid/v1")).unwrap();
         fs::create_dir_all(root.join("tinyasr-vad/v1")).unwrap();
+        fs::create_dir_all(dir.path().join("escape")).unwrap();
         let mut tzf = b"TZF6".to_vec();
         tzf.resize(128, 0);
         fs::write(root.join("tinyasr-zh/v1/zh.tzf"), &tzf).unwrap();
+        fs::write(dir.path().join("escape/evil.tzf"), &tzf).unwrap();
         let mut lid = b"TLID".to_vec();
         lid.resize(64, 0);
         fs::write(root.join("tinyasr-lid/v1/tinylid.bin"), &lid).unwrap();
@@ -723,7 +725,7 @@ mod tests {
     #[test]
     fn config_path_validation_refuses_traversal_absolute_symlink_and_unknown_format() {
         let (dir, cfg_path) = make_dummy_layout();
-        let root = dir.path();
+        let root = dir.path().join("models");
 
         // Valid baseline passes check_tinyasr_config
         let info = check_tinyasr_config(&cfg_path).expect("valid config passes");
@@ -753,8 +755,10 @@ mod tests {
             Err(Error::InvalidModel(_))
         ));
 
-        // Path traversal (..), absolute path, wrong segment count, backslash, colon -> all refused
+        // Path traversal (.. including a real 3-segment target outside models_root), absolute path,
+        // wrong segment count, backslash, colon -> all refused
         for bad_pack in [
+            "../escape/evil.tzf",
             "../tinyasr-zh/zh.tzf",
             "tinyasr-zh/../zh.tzf",
             "tinyasr-zh/v1/..",
