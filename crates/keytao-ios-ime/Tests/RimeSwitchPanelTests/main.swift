@@ -2454,9 +2454,9 @@ do {
                "upgraded keytao.lssp_4x4 resolves as keytao.lssp_3x5#4x4 with adaptiveHeight=true")
         expect(lssp4x4Cfg.rows[0].first?.rowSpan == 3, "lssp 4x4 preserves leading rowSpan=3 symbol column")
 
-        // New built-ins carry builtIn=true, adaptiveHeight=true, variantId, keyGroups.tone.
-        expect(bopoCfg.builtIn && bopoCfg.adaptiveHeight && bopoCfg.keyGroups["tone"] != nil,
-               "bopomofo carries builtIn, adaptiveHeight, and keyGroups.tone")
+        // New built-ins carry builtIn=true and adaptiveHeight=true.
+        expect(bopoCfg.builtIn && bopoCfg.adaptiveHeight,
+               "bopomofo carries builtIn and adaptiveHeight")
         expect(strokeCfg.builtIn && strokeCfg.adaptiveHeight, "stroke carries builtIn and adaptiveHeight")
         expect(jp12Cfg.builtIn && jp12Cfg.adaptiveHeight && jp12Cfg.variantId == "main", "japanese 12-key metadata")
         expect(jp26Cfg.builtIn && jp26Cfg.adaptiveHeight && jp26Cfg.variantId == "romaji", "japanese 26-key metadata")
@@ -3144,6 +3144,30 @@ do {
             v.update(config: strokeCfg)
             expect(!v.hasActiveKeyTouchForTesting && v.alternatePanelRectForTesting(id: panelID) == nil && v.feedbackOverlayViewForTesting.isHidden,
                    "keyboard switch must clear open alternate panel and hide overlay")
+        }
+
+        // Fault 9: group: tone falls back to theme function key colors only when keyGroups.tone is absent.
+        do {
+            let funcBg = theme.mobile.keyboard.keyTypes["function"]?.background ?? theme.mobile.keyboard.key.background
+            var noToneGroupCfg = bopoCfg
+            noToneGroupCfg.keyGroups.removeValue(forKey: "tone")
+            let vDefault = KeyTaoIOSKeyboardView(engine: engine, config: noToneGroupCfg, theme: theme, state: .empty)
+            vDefault.frame = CGRect(x: 0, y: 0, width: 390, height: noToneGroupCfg.keyboardHeightDp + noToneGroupCfg.candidateBarHeightDp)
+            vDefault.layoutSubviews()
+            expect(vDefault.resolvedKeyBackgroundForTesting(label: "ˇ") == funcBg,
+                   "group: tone without keyGroups.tone takes theme function key background")
+
+            var customToneCfg = noToneGroupCfg
+            let customToneBg = KeyTaoThemeColor.from(hex: "#FDE68A")!
+            customToneCfg.keyGroups["tone"] = KeyTaoKeyGroup(
+                light: KeyTaoKeyGroupStyle(background: "#FDE68A", foreground: nil, hintForeground: nil, borderColor: nil),
+                dark: nil
+            )
+            let vCustom = KeyTaoIOSKeyboardView(engine: engine, config: customToneCfg, theme: theme, state: .empty)
+            vCustom.frame = CGRect(x: 0, y: 0, width: 390, height: customToneCfg.keyboardHeightDp + customToneCfg.candidateBarHeightDp)
+            vCustom.layoutSubviews()
+            expect(vCustom.resolvedKeyBackgroundForTesting(label: "ˇ") == customToneBg,
+                   "group: tone honors keyboard-defined keyGroups.tone colors")
         }
     }
 }

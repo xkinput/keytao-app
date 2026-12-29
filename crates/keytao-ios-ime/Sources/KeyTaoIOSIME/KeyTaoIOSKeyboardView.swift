@@ -13480,11 +13480,11 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func keyboardKeyStyle(_ key: KeyTaoKeySpec, mnemonic: KeyTaoKeyMnemonic?) -> KeyTaoImeTheme.KeyStyle {
         let groupName = mnemonic?.group ?? key.group
-        if groupName == "tone" {
-            return resolvedKeyStyle(key, selected: isActiveKey(key), forceFunctionStyle: true)
-        }
         let isDark = theme.ui.effectiveColorScheme == "dark"
         let groupStyle = groupName.flatMap { config.keyGroups[$0]?.resolve(isDark: isDark) }
+        if groupName == "tone", groupStyle == nil {
+            return resolvedKeyStyle(key, selected: isActiveKey(key), forceFunctionStyle: true)
+        }
         return resolvedKeyStyle(key, selected: isActiveKey(key)).applying(
             groupStyle: groupStyle, backgroundOpacity: theme.mobile.keyboard.backgroundOpacity ?? 1
         )
