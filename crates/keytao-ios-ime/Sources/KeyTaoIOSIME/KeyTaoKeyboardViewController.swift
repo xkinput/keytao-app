@@ -214,6 +214,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var voiceStateObserver: KeyTaoVoiceObserver?
     private var voicePollTimer: Timer?
     private var voiceFallbackWorkItem: DispatchWorkItem?
+    private var voiceDidAppear = false
     private lazy var voiceProxyAdapter = KeyTaoVoiceProxyAdapter(controller: self)
 
     private var isVoiceDictationActive: Bool {
@@ -396,6 +397,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         super.viewWillDisappear(animated)
         keyboardVisible = false
+        voiceDidAppear = false
         stopVoicePolling()
         voiceFallbackWorkItem?.cancel()
         voiceFallbackWorkItem = nil
@@ -430,12 +432,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
         }
         refreshCurrentClipboardText(automatic: true)
-        if voiceFeatureAvailable, let voiceManager {
-            voiceManager.activate()
-            if voiceManager.isActive || voiceManager.isPolling {
-                syncVoiceFromStore()
-            }
-        }
+        activateVoiceOnDidAppear()
         KeyTaoLog.event("lifecycle", "view_did_appear", duration: (KeyTaoLog.now() - started) * 1000)
     }
 
@@ -3924,6 +3921,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func refreshVoiceFeatureOnAppear() {
+        voiceDidAppear = false
         let group = KeyTaoIOSAppGroup.resolve()
         voiceAppGroup = group
         let enabled = KeyTaoVoiceSettings.isEnabled(in: group?.defaults)
@@ -3950,9 +3948,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
 
         let voiceDir = group.container.appendingPathComponent(KeyTaoVoiceConstants.folderName, isDirectory: true)
-        let manager: KeyTaoVoiceSessionManager
         if let existing = voiceManager, (existing.store as? KeyTaoVoiceStore)?.baseURL == voiceDir {
-            manager = existing
+            // Keep existing manager; jump binding and `state.json` sync happen in `viewDidAppear`.
         } else {
             let store = KeyTaoVoiceStore(baseURL: voiceDir)
             let commandNotification = KeyTaoVoiceConstants.commandNotification(group: group.identifier)
@@ -4008,8 +4005,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self?.keyboardView?.resetSpaceKeyAfterVoiceOpenFailure(message)
             }
             voiceManager = created
-            manager = created
         }
+
+        keyboardView?.updateVoiceInput(
+            featureAvailable: true,
+            fieldAllowed: voiceFieldAllowed,
+            phase: voiceManager?.displayPhase ?? .idle
+        )
+    }
+
+    /// Binds a jump dictation and reads `state.json` once the keyboard has appeared
+    /// (`viewDidAppear`), when `textDocumentProxy.documentIdentifier` has settled.
+    private func activateVoiceOnDidAppear() {
+        voiceDidAppear = true
+        guard keyboardVisible, voiceFeatureAvailable, let group = voiceAppGroup, let voiceManager else { return }
 
         voiceStateObserver?.cancel()
         let stateNotification = KeyTaoVoiceConstants.stateNotification(group: group.identifier)
@@ -4019,7 +4028,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
         }
 
-        manager.syncOnAppear(
+        voiceManager.syncOnAppear(
             proxy: voiceProxyAdapter,
             currentDocument: currentDocumentIdentifier(),
             fieldAllowsVoice: voiceFieldAllowed && !currentState.hasComposition
@@ -4027,13 +4036,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView?.updateVoiceInput(
             featureAvailable: true,
             fieldAllowed: voiceFieldAllowed,
-            phase: manager.displayPhase
+            phase: voiceManager.displayPhase
         )
         updateCloudBar()
     }
 
     private func syncVoiceFromStore() {
-        guard keyboardVisible, voiceFeatureAvailable, let voiceManager else { return }
+        guard keyboardVisible, voiceDidAppear, voiceFeatureAvailable, let voiceManager else { return }
         voiceManager.syncFromStore(
             proxy: voiceProxyAdapter,
             currentDocument: currentDocumentIdentifier(),

@@ -163,7 +163,7 @@ private func testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling() {
         instanceId: "kb-old", store: store, lease: lease, nowProvider: { clock.now }
     )
     let r0 = oldSync.apply(
-        state: KeyTaoVoiceState(seq: 1, dictationId: "d-run", phase: .listening, fixed: "你好", open: "", updatedAt: clock.now),
+        state: KeyTaoVoiceState(seq: 1, dictationId: "d-run", phase: .listening, fixed: "你好", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now),
         proxy: proxy,
         currentDocument: docA
     )
@@ -177,7 +177,7 @@ private func testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling() {
     )
     clock.advance(by: 1)
     let r1 = newSync.apply(
-        state: KeyTaoVoiceState(seq: 2, dictationId: "d-run", phase: .listening, fixed: "你好", open: "世界", updatedAt: clock.now),
+        state: KeyTaoVoiceState(seq: 2, dictationId: "d-run", phase: .listening, fixed: "你好", open: "世界", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now),
         proxy: proxy,
         currentDocument: docA
     )
@@ -258,7 +258,7 @@ private func testTwoLiveInstancesNeverDuplicate() {
     sharedLease.activate(instanceId: "kb-A")
     sharedLease.activate(instanceId: "kb-B")
 
-    let live = KeyTaoVoiceState(seq: 1, dictationId: "d-two", phase: .listening, fixed: "双实例", open: "测试", updatedAt: clock.now)
+    let live = KeyTaoVoiceState(seq: 1, dictationId: "d-two", phase: .listening, fixed: "双实例", open: "测试", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
     let rA = kbA.apply(state: live, proxy: proxy, currentDocument: doc)
     let rB = kbB.apply(state: live, proxy: proxy, currentDocument: doc)
     expect(rA.ignoredReason == "inactive_instance", "inactive live instance A blocked during listening")
@@ -332,7 +332,7 @@ private func testOtherFieldAndJumpWindowDocumentIdentifierRules() {
             openAppURL: { _, cb in cb(true) }
         )
         mgr.activate()
-        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-other-sync", phase: .listening, fixed: "别的框", open: "", updatedAt: clock.now)
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-other-sync", phase: .listening, fixed: "别的框", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
         let summary = mgr.syncFromStore(proxy: proxyB, currentDocument: docB, fieldAllowsVoice: true)
         expect(summary?.didRejectOtherField == true && summary?.ignoredReason == "other_field", "apply rejects other field")
         expect(proxyB.calls.isEmpty, "other field proxy untouched")
@@ -363,12 +363,12 @@ private func testOtherFieldAndJumpWindowDocumentIdentifierRules() {
             postCommandNotification: {},
             openAppURL: { _, cb in cb(true) }
         )
-        store.state = KeyTaoVoiceState(seq: 4, dictationId: "d-jump-takeover", phase: .listening, fixed: "第一栏接管", open: "", updatedAt: clock.now)
+        store.state = KeyTaoVoiceState(seq: 4, dictationId: "d-jump-takeover", phase: .listening, fixed: "第一栏接管", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
         let taken = mgr.syncOnAppear(proxy: proxy1, currentDocument: doc1, fieldAllowsVoice: true)
         expect(taken?.didSetMarked == true && proxy1.renderedDocument == "第一栏接管", "first field within 60 s takes over jump dictation")
 
         // Moving to doc2 now rejects and cancels!
-        store.state = KeyTaoVoiceState(seq: 5, dictationId: "d-jump-takeover", phase: .listening, fixed: "第一栏接管第二句", open: "", updatedAt: clock.now + 1)
+        store.state = KeyTaoVoiceState(seq: 5, dictationId: "d-jump-takeover", phase: .listening, fixed: "第一栏接管第二句", open: "", sessionAlive: true, heartbeat: clock.now + 1, updatedAt: clock.now + 1)
         let rejected = mgr.syncFromStore(proxy: proxy2, currentDocument: doc2, fieldAllowsVoice: true)
         expect(rejected?.didRejectOtherField == true && proxy2.calls.isEmpty, "second field after jump takeover is rejected and untouched")
         expect(store.writtenCommands.last?.kind == .cancel, "second field after jump takeover cancels dictation")
@@ -416,7 +416,7 @@ private func testOtherFieldAndJumpWindowDocumentIdentifierRules() {
             postCommandNotification: {},
             openAppURL: { _, cb in cb(true) }
         )
-        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-pwd", phase: .listening, fixed: "密码框不应写", open: "", updatedAt: clock.now)
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-pwd", phase: .listening, fixed: "密码框不应写", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
         let res = mgr.syncOnAppear(proxy: proxyPwd, currentDocument: docPwd, fieldAllowsVoice: false)
         expect(res?.ignoredReason == "field_disallowed" && proxyPwd.calls.isEmpty, "disallowed field never receives voice text")
     }
@@ -460,7 +460,7 @@ private func testStaleFinishAndCancelAndLostNotification() {
             openAppURL: { _, cb in cb(true) }
         )
         mgr.activate()
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "d-c1", phase: .listening, fixed: "取消我", open: "吧", updatedAt: clock.now)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "d-c1", phase: .listening, fixed: "取消我", open: "吧", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
         _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
         expect(proxy.renderedDocument == "取消我吧", "marked before cancel")
 
@@ -1011,6 +1011,503 @@ private func testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: KeyTaoImeTheme, b
     }
 }
 
+// MARK: - 5. Amendment 1 & Review Repairs (Dead App Heartbeat, Late documentIdentifier, Cancel-by-Typing Order)
+
+private func testDeadAppHeartbeatEndsListeningAndConverting() {
+    // 1. Live listening -> App dies (heartbeat freezes, seq freezes) -> after 2 s commits words so far once, hides bar, stops polling.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(20_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        var committed: [String] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-dead-listen",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        mgr.onCommittedText = { committed.append($0) }
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-dead-listen")
+
+        // App responds alive with partial text.
+        clock.advance(by: 0.3)
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-dead-listen", phase: .listening, fixed: "半句话", open: "还没说完", level: 0.4, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.renderedDocument == "半句话还没说完" && mgr.displayPhase == .listening && mgr.isPolling,
+               "live listening marks text and polls")
+
+        // Still fresh at +1.5 s.
+        clock.advance(by: 1.5)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(mgr.displayPhase == .listening && mgr.isPolling && proxy.committedText.isEmpty,
+               "still alive at 1.5 s heartbeat age")
+
+        // App crashed: seq and heartbeat never change; at +2.1 s total heartbeat age -> ends like interrupted!
+        clock.advance(by: 0.6)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.committedText == "半句话还没说完" && proxy.markedText == nil,
+               "dead App while listening commits words so far once, got '\(proxy.renderedDocument)'")
+        expect(committed == ["半句话还没说完"], "onCommittedText fired once on dead listening")
+        expect(mgr.displayPhase == .idle && !mgr.isPolling, "bar dismissed and polling stopped after App died while listening")
+        expect(store.isCommitted(dictationId: "d-dead-listen"), "dead dictation claimed in store")
+
+        // Next keyboard appearance sees the same dead state -> does not re-adopt or double-insert.
+        let mgr2 = KeyTaoVoiceSessionManager(
+            instanceId: "kb-dead-listen-2",
+            store: store,
+            lease: KeyTaoVoiceLeaseCoordinator(),
+            nowProvider: { clock.now + 5 },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        _ = mgr2.syncOnAppear(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.committedText == "半句话还没说完" && mgr2.displayPhase == .idle && !mgr2.isPolling,
+               "next appearance ignores already-claimed dead dictation")
+    }
+
+    // 2. Converting phase: App dies after finish (heartbeat stops updating, seq frozen) -> commits words so far, ends converting, stops polling.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(21_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-dead-conv",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-dead-conv")
+
+        clock.advance(by: 0.2)
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-dead-conv", phase: .listening, fixed: "收尾前的话", open: "", level: 0.5, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+
+        mgr.finishDictation()
+        expect(mgr.displayPhase == .converting && mgr.isPolling, "entered converting phase")
+
+        // Heartbeat continues while converting (0.8 s later): stays converting.
+        clock.advance(by: 0.8)
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-dead-conv", phase: .listening, fixed: "收尾前的话", open: "", level: 0, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(mgr.displayPhase == .converting && mgr.isPolling, "converting continues while heartbeat stays fresh")
+
+        // Now App crashes while converting; 2.1 s pass with frozen state -> ends converting, commits words so far, stops polling.
+        clock.advance(by: 2.1)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.committedText == "收尾前的话" && proxy.markedText == nil,
+               "dead App while converting commits words so far, got '\(proxy.renderedDocument)'")
+        expect(mgr.displayPhase == .idle && !mgr.isPolling, "converting bar dismissed and polling stopped after App died")
+    }
+
+    // 3. Keyboard appears and finds an old dead listening state it NEVER saw alive -> claims it, writes NOTHING.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(22_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        store.state = KeyTaoVoiceState(
+            seq: 9, dictationId: "d-unseen-dead", phase: .listening,
+            fixed: "崩溃前别人说的", open: "", sessionAlive: true,
+            heartbeat: clock.now - 10.0, updatedAt: clock.now - 10.0
+        )
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-unseen",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        _ = mgr.syncOnAppear(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(store.isCommitted(dictationId: "d-unseen-dead"), "unseen dead listening state is claimed")
+        expect(proxy.calls.isEmpty && proxy.renderedDocument == "", "unseen dead listening state writes nothing")
+        expect(mgr.displayPhase == .idle && !mgr.isPolling, "unseen dead listening state leaves bar hidden and polling off")
+    }
+
+    // 4. Within 1.5 s after start, a missing heartbeat does not kill the dictation prematurely.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(23_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-grace",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-grace")
+
+        clock.advance(by: 0.5)
+        // App wrote initial listening state before heartbeat populated (heartbeat=0) within 1.5 s grace window.
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-grace", phase: .listening, fixed: "", open: "", sessionAlive: false, heartbeat: 0, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(!store.isCommitted(dictationId: "d-grace") && mgr.displayPhase == .listening,
+               "missing heartbeat within 1.5 s after start does not prematurely kill dictation")
+    }
+}
+
+private func testJumpAndNilDocumentIdentifierLateBindingAndRebindWindow() {
+    // 1. Jump dictation: appears with nil documentIdentifier -> works while nil, then upgrades to first real UUID without cancelling!
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(30_000)
+        let proxy = FakeTextDocumentProxy()
+
+        store.command = KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-jump-nil", requestedAt: clock.now,
+            keyboardInstanceId: "kb-0", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+        )
+        clock.advance(by: 5)
+
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-jump-nil",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-jump-nil", phase: .listening, fixed: "", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncOnAppear(proxy: proxy, currentDocument: nil, fieldAllowsVoice: true)
+        expect(mgr.displayPhase == .listening, "jump dictation adopted when documentIdentifier is initially nil")
+
+        // Real documentIdentifier arrives 0.8 s later -> replaces nil binding instead of cancelling!
+        let docReal = UUID()
+        clock.advance(by: 0.8)
+        mgr.handleFieldChanged(to: docReal, fieldAllowsVoice: true, proxy: proxy)
+        expect(mgr.displayPhase == .listening, "nil binding upgraded to first real documentIdentifier without cancelling")
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-jump-nil", phase: .listening, fixed: "已绑定", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        let s = mgr.syncFromStore(proxy: proxy, currentDocument: docReal, fieldAllowsVoice: true)
+        expect(s?.didSetMarked == true && proxy.renderedDocument == "已绑定", "dictation writes into upgraded real document")
+
+        // Subsequent switch to a different real document cancels!
+        let docOther = UUID()
+        let proxyOther = FakeTextDocumentProxy()
+        mgr.handleFieldChanged(to: docOther, fieldAllowsVoice: true, proxy: proxyOther)
+        expect(mgr.displayPhase == .idle && proxyOther.calls.isEmpty, "switching away from real bound document cancels without touching other field")
+    }
+
+    // 2. Host that NEVER gives a documentIdentifier (nil throughout) keeps working cleanly.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(31_000)
+        let proxy = FakeTextDocumentProxy()
+
+        store.command = KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-always-nil", requestedAt: clock.now,
+            keyboardInstanceId: "kb-0", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+        )
+        clock.advance(by: 3)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-always-nil",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-always-nil", phase: .listening, fixed: "无ID宿主", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncOnAppear(proxy: proxy, currentDocument: nil, fieldAllowsVoice: true)
+        expect(proxy.renderedDocument == "无ID宿主", "nil-only host marks text")
+        clock.advance(by: 1)
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-always-nil", phase: .finished, fixed: "无ID宿主完成", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: nil, fieldAllowsVoice: true)
+        expect(proxy.committedText == "无ID宿主完成" && proxy.markedText == nil, "nil-only host commits cleanly")
+    }
+
+    // 3. Second documentIdentifier change within 0.5 s after appear BEFORE any text was written -> rebinds instead of cancelling!
+    //    Once text IS written (even within 0.5 s) OR after 0.5 s -> cancels instead of rebinding!
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(32_000)
+        let docFormer = UUID()
+        let docActual = UUID()
+        let docThird = UUID()
+        let proxy = FakeTextDocumentProxy()
+        let proxyThird = FakeTextDocumentProxy()
+
+        store.command = KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-rebind", requestedAt: clock.now,
+            keyboardInstanceId: "kb-0", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+        )
+        clock.advance(by: 4)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-rebind",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        // Appears while proxy still reports former document, before any text arrived.
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-rebind", phase: .listening, fixed: "", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncOnAppear(proxy: proxy, currentDocument: docFormer, fieldAllowsVoice: true)
+        expect(mgr.displayPhase == .listening, "adopted on appear with former doc")
+
+        // 0.2 s later (within 0.5 s, before any text written), real docActual arrives -> rebinds!
+        clock.advance(by: 0.2)
+        mgr.handleFieldChanged(to: docActual, fieldAllowsVoice: true, proxy: proxy)
+        expect(mgr.displayPhase == .listening && store.writtenCommands.isEmpty,
+               "change within 0.5 s before any text was written rebinds instead of cancelling")
+
+        // Text now arrives and writes into docActual.
+        clock.advance(by: 0.1)
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-rebind", phase: .listening, fixed: "已经出字", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        let s = mgr.syncFromStore(proxy: proxy, currentDocument: docActual, fieldAllowsVoice: true)
+        expect(s?.didSetMarked == true && proxy.renderedDocument == "已经出字", "text written to rebound docActual")
+
+        // Still within 0.5 s (0.35 s since appear), but text WAS already written -> switching to docThird MUST cancel!
+        clock.advance(by: 0.05)
+        mgr.handleFieldChanged(to: docThird, fieldAllowsVoice: true, proxy: proxyThird)
+        expect(mgr.displayPhase == .idle && store.writtenCommands.last?.kind == .cancel && proxyThird.calls.isEmpty,
+               "after text was written, field change even within 0.5 s cancels and writes nothing to new field")
+    }
+
+    // 4. Change AFTER 0.5 s (even before text was written) MUST cancel!
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(33_000)
+        let doc1 = UUID()
+        let doc2 = UUID()
+        let proxy1 = FakeTextDocumentProxy()
+        let proxy2 = FakeTextDocumentProxy()
+
+        store.command = KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-after-half", requestedAt: clock.now,
+            keyboardInstanceId: "kb-0", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+        )
+        clock.advance(by: 4)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-after-half",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-after-half", phase: .listening, fixed: "", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncOnAppear(proxy: proxy1, currentDocument: doc1, fieldAllowsVoice: true)
+
+        clock.advance(by: 0.6) // > 0.5 s
+        mgr.handleFieldChanged(to: doc2, fieldAllowsVoice: true, proxy: proxy2)
+        expect(mgr.displayPhase == .idle && store.writtenCommands.last?.kind == .cancel && proxy2.calls.isEmpty,
+               "field change after 0.5 s cancels even if no text was written yet")
+    }
+
+    // 5. No-jump dictation that started with nil documentIdentifier follows the same late-bind & 0.5 s rebind rules.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(34_000)
+        let doc1 = UUID()
+        let doc2 = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-nojump-nil",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        _ = mgr.startDictation(model: sampleModel, currentDocument: nil, dictationId: "d-nj-nil")
+        // First real id arrives at +0.1 s -> replaces nil.
+        clock.advance(by: 0.1)
+        mgr.handleFieldChanged(to: doc1, fieldAllowsVoice: true, proxy: proxy)
+        expect(mgr.displayPhase == .listening, "no-jump started with nil upgrades to doc1")
+        // Second change within 0.5 s before any text -> rebinds to doc2!
+        clock.advance(by: 0.15)
+        mgr.handleFieldChanged(to: doc2, fieldAllowsVoice: true, proxy: proxy)
+        expect(mgr.displayPhase == .listening, "no-jump started with nil rebinds within 0.5 s before text")
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-nj-nil", phase: .listening, fixed: "免跳转出字", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        let s = mgr.syncFromStore(proxy: proxy, currentDocument: doc2, fieldAllowsVoice: true)
+        expect(s?.didSetMarked == true && proxy.renderedDocument == "免跳转出字", "no-jump writes to rebound doc2")
+    }
+}
+
+private func testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: KeyTaoImeTheme, baseConfig: KeyTaoIOSImeConfig) {
+    final class OrderedProxy: KeyTaoVoiceTextProxy {
+        var events: [String] = []
+        private(set) var markedText: String? = nil
+        private(set) var committedText: String = ""
+        var rimeComposing = false
+        var voiceActiveProvider: () -> Bool = { false }
+        var overlapDetected = false
+
+        private func checkInvariant() {
+            if voiceActiveProvider() && rimeComposing {
+                overlapDetected = true
+            }
+        }
+
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+            checkInvariant()
+            events.append("proxy:setMarked(\(markedText))")
+            self.markedText = markedText
+        }
+
+        func unmarkText() {
+            checkInvariant()
+            events.append("proxy:unmark")
+            if let marked = markedText {
+                committedText += marked
+                markedText = nil
+            }
+        }
+
+        func insertText(_ text: String) {
+            checkInvariant()
+            events.append("proxy:insert(\(text))")
+            markedText = nil
+            committedText += text
+        }
+
+        func rimeSetPreedit(_ preedit: String) {
+            rimeComposing = !preedit.isEmpty
+            checkInvariant()
+            events.append("rime:setMarked(\(preedit))")
+            self.markedText = preedit
+        }
+    }
+
+    final class CoexistenceDelegate: KeyTaoIOSKeyboardViewDelegate {
+        let proxy: OrderedProxy
+        let voiceManager: KeyTaoVoiceSessionManager
+        var events: [String] { proxy.events }
+
+        init(proxy: OrderedProxy, voiceManager: KeyTaoVoiceSessionManager) {
+            self.proxy = proxy
+            self.voiceManager = voiceManager
+        }
+
+        private func cancelVoiceOnUserInteraction() {
+            guard voiceManager.isActive else { return }
+            proxy.events.append("controller:cancelVoice")
+            voiceManager.cancelDictation(proxy: proxy, clearProxyMarkedText: true)
+        }
+
+        func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView) {
+            cancelVoiceOnUserInteraction()
+        }
+
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, didTrigger command: KeyTaoKeyCommand) {
+            if voiceManager.isActive {
+                proxy.events.append("controller:lateCancelInCommand")
+                cancelVoiceOnUserInteraction()
+            }
+            if command.type == KeyTaoCommandType.input, let val = command.value {
+                proxy.events.append("rime:key(\(val))")
+                proxy.rimeSetPreedit(val)
+            }
+        }
+
+        func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+        func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, candidateIsUserPhrase index: Int) -> Bool { false }
+        func candidateWordRequest(globalIndex: Int, word: String, schema: String) -> KeyTaoCandidateWordRequest? { nil }
+        func performCandidateWordAction(globalIndex: Int, request: KeyTaoCandidateWordRequest, action: String) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteCandidate index: Int) -> Bool { false }
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, requestExpandedCandidates completion: @escaping ([KeyTaoCandidate]) -> Void) { completion([]) }
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, requestClipboardHistory completion: @escaping ([ClipboardEntry]) -> Void) { completion([]) }
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteClipboardEntry key: String, media: Bool) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, toggleClipboardPin key: String) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {}
+        func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, searchLanguageDidChange english: Bool, dropComposition: Bool) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, searchDidEnd restoreEnglish: Bool) {}
+        func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, previewSetting key: String, value: String) {}
+        func keyboardView(_ view: KeyTaoIOSKeyboardView, persistSetting key: String, value: String) {}
+        func keyboardViewCanUndo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+        func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+        func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {}
+        func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {}
+    }
+
+    let store = FakeVoiceStore()
+    let lease = KeyTaoVoiceLeaseCoordinator()
+    let clock = FakeClock(40_000)
+    let doc = UUID()
+    let proxy = OrderedProxy()
+
+    store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+    let mgr = KeyTaoVoiceSessionManager(
+        instanceId: "kb-coexist",
+        store: store,
+        lease: lease,
+        nowProvider: { clock.now },
+        postCommandNotification: {},
+        openAppURL: { _, cb in cb(true) }
+    )
+    proxy.voiceActiveProvider = { mgr.isActive }
+
+    let engine = KeyTaoIOSEngine()
+    let view = KeyTaoIOSKeyboardView(engine: engine, config: baseConfig, theme: theme, state: .empty)
+    let delegate = CoexistenceDelegate(proxy: proxy, voiceManager: mgr)
+    view.delegate = delegate
+    mgr.onDisplayStateChanged = { phase, _ in
+        view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: phase)
+    }
+    view.frame = CGRect(x: 0, y: 0, width: 390, height: baseConfig.candidateBarHeightDp + baseConfig.keyboardHeightDp)
+    view.layoutSubviews()
+
+    // Start dictation and put voice marked text on screen.
+    _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-type-cancel")
+    clock.advance(by: 0.2)
+    store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-type-cancel", phase: .listening, fixed: "语音预览", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+    _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+    expect(proxy.markedText == "语音预览" && view.voiceDisplayPhase == .listening, "voice marked text visible before typing")
+    proxy.events.removeAll()
+
+    // Tap letter 'q' on the real keyboard view while voice marked text is on screen.
+    guard let qElem = accessibilityElement(in: view, matching: { $0.accessibilityLabel == "q" }) else {
+        expect(false, "letter q element must exist")
+        return
+    }
+    let qCenter = CGPoint(x: qElem.accessibilityFrameInContainerSpace.midX, y: qElem.accessibilityFrameInContainerSpace.midY)
+    view.tapForTesting(at: qCenter, timestamp: 10.0)
+
+    expect(!proxy.overlapDetected, "voice marked text and Rime composition never overlap")
+    expect(proxy.events == [
+        "controller:cancelVoice",
+        "proxy:setMarked()",
+        "proxy:unmark",
+        "rime:key(q)",
+        "rime:setMarked(q)",
+    ], "exact order: clear voice marked text first, then key reaches Rime, got \(proxy.events)")
+    expect(proxy.committedText == "" && proxy.markedText == "q", "only Rime composition remains on screen")
+    expect(store.writtenCommands.last?.kind == .cancel && !mgr.isActive, "voice dictation cancelled and inactive")
+}
+
 // MARK: - Optional Screenshot Renderer (--render-shots <manifest-json> <out-dir>)
 
 private struct ShotSpec: Decodable {
@@ -1154,6 +1651,9 @@ testStaleFinishAndCancelAndLostNotification()
 testStartFreshStaleDeadAnd1500msFallback()
 testConditionsTable()
 testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: theme, baseConfig: config)
+testDeadAppHeartbeatEndsListeningAndConverting()
+testJumpAndNilDocumentIdentifierLateBindingAndRebindWindow()
+testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: theme, baseConfig: config)
 
 if failed > 0 {
     fputs("FAILED: \(failed) failed, \(passed) passed\n", stderr)
