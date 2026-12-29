@@ -598,4 +598,56 @@ class KeytaoVoiceInputTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun `voice level updates route only to isolated voice bar sink without redrawing keyboard`() {
+        val received = mutableListOf<Float>()
+        val sink = object : KeytaoVoiceBarSink {
+            override fun updateState(nextState: KeytaoVoiceInput.State, candidateBarHeightDp: Float) {}
+            override fun updateVoiceLevel(rmsdB: Float) {
+                received.add(rmsdB)
+            }
+        }
+        var keyboardRedraws = 0
+        repeat(60) { i ->
+            val handled = KeytaoKeyboardView.routeVoiceLevelToBar(
+                voiceState = KeytaoVoiceInput.State.RECORDING,
+                rmsdB = (i % 10).toFloat(),
+                sink = sink,
+            )
+            if (!handled) keyboardRedraws++
+        }
+        assertEquals(60, received.size)
+        assertEquals(0, keyboardRedraws)
+
+        // Idle or non-finite levels never trigger bar updates or keyboard redraws.
+        assertTrue(KeytaoKeyboardView.routeVoiceLevelToBar(KeytaoVoiceInput.State.IDLE, 5f, sink))
+        assertTrue(KeytaoKeyboardView.routeVoiceLevelToBar(KeytaoVoiceInput.State.RECORDING, Float.NaN, sink))
+        assertEquals(60, received.size)
+    }
+
+    @Test
+    fun `voice bar wave model eases smoothly between levels and stops when idle`() {
+        val wave = KeytaoVoiceBarWaveModel()
+        assertFalse(wave.shouldAnimate)
+
+        wave.setState(KeytaoVoiceInput.State.RECORDING)
+        assertTrue(wave.shouldAnimate)
+        assertTrue(wave.pushRmsDb(10f)) // normalized = 1.0 at newest slot
+
+        // After one 16 ms frame, newest bar moves partway toward 1.0 (eased, not an instant jump).
+        wave.stepEasing(16L)
+        val afterOne = wave.displayedLevel(wave.barCount - 1)
+        assertTrue("Expected eased attack in (0.1, 0.9), got $afterOne", afterOne > 0.1f && afterOne < 0.9f)
+
+        // Continued frames converge smoothly toward target.
+        repeat(10) { wave.stepEasing(16L) }
+        val converged = wave.displayedLevel(wave.barCount - 1)
+        assertTrue("Expected convergence > 0.95, got $converged", converged > 0.95f)
+
+        // Transitioning back to IDLE resets and stops animation completely.
+        wave.setState(KeytaoVoiceInput.State.IDLE)
+        assertFalse(wave.shouldAnimate)
+        assertEquals(0f, wave.displayedLevel(wave.barCount - 1), 1e-6f)
+    }
 }

@@ -54,6 +54,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private val dockThresholdPx = DOCK_THRESHOLD_DP * resources.displayMetrics.density
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     internal val cloudBar = KeytaoCloudBar(context)
+    internal val voiceBarView = KeytaoVoiceBarView(context)
     private val cloudBarHeight = (36f * resources.displayMetrics.density).roundToInt()
     private val aiLiveBarHeight = (40f * resources.displayMetrics.density).roundToInt()
     private val cloudBarGap = (6f * resources.displayMetrics.density).roundToInt()
@@ -193,6 +194,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             ),
         )
         addView(cloudBar)
+        addView(voiceBarView)
         cloudBar.onGeometryChanged = { requestLayout() }
     }
 
@@ -251,6 +253,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     fun updateTheme(theme: KeytaoImeTheme) {
         sideSwitchView.updateTheme(theme)
         cloudBar.updateTheme(theme)
+        voiceBarView.updateTheme(theme)
         aiPanel?.updateTheme(theme)
     }
 
@@ -331,6 +334,12 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             MeasureSpec.makeMeasureSpec((targetWidth - cloudBarSideMargin * 2).coerceAtLeast(0), MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(cloudBarHeight, MeasureSpec.EXACTLY),
         )
+        if (voiceBarView.visibility != GONE) {
+            voiceBarView.measure(
+                MeasureSpec.makeMeasureSpec(targetWidth, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(voiceBarView.desiredHeightPx(child.measuredHeight), MeasureSpec.EXACTLY),
+            )
+        }
         aiPanel?.let { panel ->
             panel.measure(
                 MeasureSpec.makeMeasureSpec(targetWidth, MeasureSpec.EXACTLY),
@@ -413,6 +422,10 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             cloudBarSideMargin, cloudBarGap, cloudBarHeight,
         )
         cloudBounds?.let { cloudBar.layout(it.left, it.top, it.right, it.bottom) }
+        voiceBarView.setCompactMode(layoutState.mode != KeyboardLayoutMode.FULL)
+        if (voiceBarView.visibility != GONE) {
+            voiceBarView.layout(child.left, child.top, child.right, child.top + voiceBarView.measuredHeight)
+        }
         aiBounds = aiPanel?.let { panel ->
             val panelTop = if (panel.live) (child.top - aiLiveBarHeight).coerceAtLeast(0) else child.top
             CloudBarBounds(child.left, panelTop, child.right, panelTop + panel.measuredHeight)

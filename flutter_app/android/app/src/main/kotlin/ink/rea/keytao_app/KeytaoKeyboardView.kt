@@ -329,6 +329,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private enum class VerticalScrollSurface { EXPANDED_PANEL, SYMBOL_KEYBOARD }
 
     var listener: Listener? = null
+    internal var voiceBarView: KeytaoVoiceBarSink? = null
     private var voiceRecognitionAvailable = false
     private var voicePrivacyAllowed = false
     private var voicePermanentlyDenied = false
@@ -345,6 +346,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         permanentlyDenied: Boolean,
         voiceState: KeytaoVoiceInput.State,
     ) {
+        val changed = voiceRecognitionAvailable != available ||
+            voicePrivacyAllowed != privacyAllowed ||
+            voicePermanentlyDenied != permanentlyDenied ||
+            this.voiceState != voiceState
         voiceRecognitionAvailable = available
         voicePrivacyAllowed = privacyAllowed
         voicePermanentlyDenied = permanentlyDenied
@@ -354,12 +359,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             voiceLevelRedrawAtMs = 0L
         }
         this.voiceState = voiceState
+        voiceBarView?.updateState(voiceState, config.candidateBarHeightDp.toFloat())
+        val targetLayerType = if (voiceBarView != null && voiceState != KeytaoVoiceInput.State.IDLE) {
+            LAYER_TYPE_HARDWARE
+        } else {
+            LAYER_TYPE_NONE
+        }
+        if (layerType != targetLayerType) {
+            setLayerType(targetLayerType, null)
+        }
+        if (!changed) return
         accessibilityTargetCache = null
         refreshAccessibilityNodes()
         invalidate()
     }
 
     fun updateVoiceLevel(rmsdB: Float) {
+        if (routeVoiceLevelToBar(voiceState, rmsdB, voiceBarView)) return
         if (voiceState != KeytaoVoiceInput.State.RECORDING || !rmsdB.isFinite()) return
         voiceLevels[voiceLevelIndex] = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         voiceLevelIndex = (voiceLevelIndex + 1) % voiceLevels.size
@@ -3017,7 +3033,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawCandidateBar(canvas: Canvas) {
         if (voiceState != KeytaoVoiceInput.State.IDLE) {
-            drawVoiceInputBar(canvas)
+            if (voiceBarView == null) drawVoiceInputBar(canvas)
             return
         }
         val barHeight = dp(config.candidateBarHeightDp)
@@ -11042,6 +11058,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private val keywordExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "keytao-keywords").apply { isDaemon = true }
         }
+        internal fun routeVoiceLevelToBar(
+            voiceState: KeytaoVoiceInput.State,
+            rmsdB: Float,
+            sink: KeytaoVoiceBarSink?,
+        ): Boolean {
+            if (voiceState != KeytaoVoiceInput.State.RECORDING || !rmsdB.isFinite()) return true
+            if (sink != null) {
+                sink.updateVoiceLevel(rmsdB)
+                return true
+            }
+            return false
+        }
+
         private const val fontSizeSp = 20f
         private const val labelSizeSp = 15f
         private const val commentSizeSp = 16f
