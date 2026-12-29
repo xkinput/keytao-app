@@ -332,11 +332,23 @@ class _KeySurfaceDecoration extends BoxDecoration {
     super.color,
     super.border,
     required BorderRadius super.borderRadius,
-    super.gradient,
+    Gradient? gradient,
     ({List<BoxShadow> layers, bool legacy})? shadows,
     this.ripple,
   }) : _legacyShadows = shadows?.legacy ?? true,
        super(
+         // BoxDecoration drops the colour when a gradient is set.
+         gradient: gradient is LinearGradient && color != null
+             ? LinearGradient(
+                 begin: gradient.begin,
+                 end: gradient.end,
+                 stops: gradient.stops,
+                 colors: [
+                   for (final stop in gradient.colors)
+                     Color.alphaBlend(stop, color),
+                 ],
+               )
+             : gradient,
          boxShadow: shadows == null || shadows.layers.isEmpty
              ? null
              : shadows.layers,

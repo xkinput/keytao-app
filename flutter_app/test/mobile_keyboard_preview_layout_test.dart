@@ -207,6 +207,58 @@ void main() {
     variant: platform,
   );
 
+  testWidgets('glass keys keep their own colour under the highlight', (
+    tester,
+  ) async {
+    final look =
+        (jsonDecode(
+                  utf8.decode(
+                    gzip.decode(
+                      File('test/fixtures/themes.json.gz').readAsBytesSync(),
+                    ),
+                  ),
+                )['themes']
+                as List)
+            .firstWhere((t) => t['id'] == 'keytao.liquid-glass')['light'];
+    configureScreen(tester);
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.ios,
+        home: FScaffold(
+          childPad: false,
+          child: MobileKeyboardPreview(
+            theme: look as Map<String, dynamic>,
+            schemeName: '键道6',
+            layoutOverride: const {
+              'rows': [
+                [
+                  {'label': 'a', 'value': 'a'},
+                  {'label': '!', 'value': '!', 'style': 'accent'},
+                ],
+              ],
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    BoxDecoration face(String label) =>
+        tester
+                .widget<Container>(
+                  find.byKey(ValueKey('keyboard-preview-key-$label')),
+                )
+                .decoration!
+            as BoxDecoration;
+    expect(face('!').color, isNot(face('a').color));
+    for (final label in const ['a', '!']) {
+      final colors = face(label).gradient!.colors;
+      // The middle stop is clear, so the plain key colour shows there.
+      expect(colors[1], face(label).color, reason: 'label "$label"');
+      expect(colors.first, isNot(colors[1]), reason: 'label "$label"');
+    }
+  }, variant: platform);
+
   testWidgets('the default look keeps its own bubble, arrow and selection', (
     tester,
   ) async {
