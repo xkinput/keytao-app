@@ -327,6 +327,93 @@ class FakeProfileSyncState {
     return fromParts(baseParts);
   }
 
+  static bool _partMatchesOffered(
+    String key,
+    bool hasDev,
+    Object? dev,
+    bool hasOff,
+    Object? off,
+  ) {
+    if (_optionValuesEqual(hasDev, dev, hasOff, off)) return true;
+    if (key == _lookKey &&
+        hasDev &&
+        hasOff &&
+        dev is Map &&
+        off is Map &&
+        !off.containsKey('theme_adjustments')) {
+      final devAdj = dev['theme_adjustments'];
+      return _optionValuesEqual(
+            dev.containsKey('theme_id'),
+            dev['theme_id'],
+            off.containsKey('theme_id'),
+            off['theme_id'],
+          ) &&
+          (devAdj is! Map || devAdj.isEmpty);
+    }
+    return false;
+  }
+
+  static ({bool hasOwnChange, Map<String, dynamic>? base})
+  reconcilePendingSettings(
+    Map<String, dynamic> savedSettings,
+    Map<String, dynamic> deviceSettings,
+    Map offer,
+    Map<String, dynamic>? base,
+  ) {
+    final savedParts = SplayTreeMap<String, Object?>();
+    _insertSettingsParts(sanitizeProfileSettings(savedSettings), savedParts);
+    final deviceParts = SplayTreeMap<String, Object?>();
+    _insertSettingsParts(sanitizeProfileSettings(deviceSettings), deviceParts);
+    final rawOfferSettings = offer['settings'];
+    final offerSettings = rawOfferSettings is Map
+        ? sanitizeProfileSettings(Map<String, dynamic>.from(rawOfferSettings))
+        : <String, dynamic>{};
+    final offerHasHidden = offerSettings.containsKey('hidden_schemes');
+    final offerParts = SplayTreeMap<String, Object?>();
+    _insertSettingsParts(offerSettings, offerParts);
+
+    final allKeys = SplayTreeSet<String>()
+      ..addAll(savedParts.keys)
+      ..addAll(deviceParts.keys);
+    final adopted = <(String, bool, Object?)>[];
+    var hasOwnChange = false;
+    for (final key in allKeys) {
+      final hasS = savedParts.containsKey(key);
+      final hasD = deviceParts.containsKey(key);
+      if (_optionValuesEqual(hasD, deviceParts[key], hasS, savedParts[key])) {
+        continue;
+      }
+      final offered =
+          offerParts.containsKey(key) ||
+          (key == _hiddenSchemesKey && offerHasHidden);
+      if (offered &&
+          _partMatchesOffered(
+            key,
+            hasD,
+            deviceParts[key],
+            offerParts.containsKey(key),
+            offerParts[key],
+          )) {
+        adopted.add((key, hasD, deviceParts[key]));
+      } else {
+        hasOwnChange = true;
+      }
+    }
+    var nextBase = base;
+    if (adopted.isNotEmpty && base != null) {
+      final baseParts = parts(base);
+      for (final (key, hasVal, val) in adopted) {
+        if (hasVal) {
+          baseParts[key] = _clone(val);
+        } else {
+          baseParts.remove(key);
+        }
+      }
+      nextBase = fromParts(baseParts);
+    }
+    return (hasOwnChange: hasOwnChange, base: nextBase);
+  }
+
   static Map<String, dynamic> overlayOfferSettings(
     Map<String, dynamic> localSettings,
     Map offer,
@@ -824,6 +911,8 @@ class FakeProfileSyncState {
             ackAccount > 0 &&
             accountId == ackAccount;
 
+        final reconcilePending =
+            !metaOnly && pendingApply != null && accountId != null;
         if (!metaOnly) {
           final prevSynced = jsonEncode(
             _canonical(sanitizeProfileSettings(settings)),
@@ -831,6 +920,9 @@ class FakeProfileSyncState {
           final nextSynced = jsonEncode(
             _canonical(sanitizeProfileSettings(copy)),
           );
+          if (reconcilePending) {
+            pendingApply = null;
+          }
           settings = copy;
           if (nextSynced != prevSynced) {
             profileDirty = true;
@@ -848,6 +940,25 @@ class FakeProfileSyncState {
         if (markDirty) {
           profileDirty = true;
           revision++;
+        }
+        if (reconcilePending && beforePending != null) {
+          final rawOffer = beforePending['offer'];
+          final offerMap = rawOffer is Map ? rawOffer : const <String, dynamic>{};
+          final reconciled = reconcilePendingSettings(
+            beforeSettings,
+            settings,
+            offerMap,
+            lastLocalProfile,
+          );
+          lastLocalProfile = reconciled.base;
+          final forceDirty = markDirty || (uploadWhole && accountOk);
+          if (!reconciled.hasOwnChange && !forceDirty) {
+            profileDirty = beforeDirty;
+            revision = beforeRev;
+          } else {
+            profileDirty = true;
+            if (revision == beforeRev) revision++;
+          }
         }
 
         if (baseOffer != null && accountOk) {

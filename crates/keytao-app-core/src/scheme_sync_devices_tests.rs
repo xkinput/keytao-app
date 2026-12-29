@@ -37,9 +37,11 @@ struct CloudAccountStore {
 
 #[derive(Default)]
 struct CloudFaults {
+    offline: bool,
     fail_next_put_500: bool,
     fail_pkg_id_once: Option<String>,
     pause_pkg_id_once: Option<(String, oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pause_put_once: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 struct CloudServerState {
@@ -115,6 +117,10 @@ impl LocalCloud {
                         })
                         .unwrap_or_default();
 
+                    if srv_state.lock().unwrap().faults.offline {
+                        drop(stream);
+                        return;
+                    }
                     if method == "GET" && path == "/api/user/scheme-profile" {
                         let resp_body = {
                             let mut st = srv_state.lock().unwrap();
@@ -131,6 +137,11 @@ impl LocalCloud {
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "PUT" && path == "/api/user/scheme-profile" {
+                        let pause = srv_state.lock().unwrap().faults.pause_put_once.take();
+                        if let Some((arrived, release)) = pause {
+                            let _ = arrived.send(());
+                            let _ = release.await;
+                        }
                         let payload: Value =
                             serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                         let data = payload["data"].clone();
@@ -870,47 +881,15 @@ impl RealDevice {
         if st["follow_account_sync"] != json!(true) {
             return Ok(false);
         }
-        // Rule 5: finish saved pending_apply BEFORE hydration, no network needed.
-        if st["pending_apply"].is_object() {
-            let pending = st["pending_apply"].clone();
-            self.pending_profile = Some(pending["profile"].clone());
-            self.pending_offer = Some(pending["offer"].clone());
-            self.pending_update_at = pending["update_at"].as_str().map(str::to_owned);
-            let rev = st["revision"].as_u64().unwrap();
-            self.accept_step_b();
-            let step_c_res = self.accept_step_c_without_upload(rev, false).await;
-            if step_c_res.is_err() {
-                let _ = set_preferences(
-                    &self.core,
-                    None,
-                    None,
-                    None,
-                    Some(json!({
-                        "_meta_only": true,
-                        "_clear_pending_apply": true,
-                        "_ack_account": self.account_id,
-                    })),
-                );
-                self.pending_profile = None;
-                self.pending_offer = None;
-                self.pending_update_at = None;
-            }
-        }
-        let st = sync_state(&self.core);
         let known_sync_at = st["last_sync_at"].as_str().map(str::to_owned);
         let seen_profile = st
             .get("last_cloud_profile")
             .filter(|v| v.is_object())
             .cloned();
         let prev_settings = st["settings"].clone();
-        let env = fetch_profile_at(&self.core, &self.api_base).await?;
-        let hydrated = set_preferences(
-            &self.core,
-            None,
-            None,
-            None,
-            Some(self.snapshot_settings()),
-        )?;
+        let mut snap = self.snapshot_settings();
+        snap["_ack_account"] = json!(self.account_id);
+        let hydrated = set_preferences(&self.core, None, None, None, Some(snap))?;
         if hydrated["was_dirty"] != json!(true)
             && hydrated["profile_dirty"] == json!(true)
             && self.is_hydration_only(
@@ -932,6 +911,7 @@ impl RealDevice {
                 })),
             )?;
         }
+        let env = fetch_profile_at(&self.core, &self.api_base).await?;
         let local = export_profile(&self.core)?;
         let opened_dialog = self.evaluate_fetched(
             &env["profile"],
@@ -1388,11 +1368,13 @@ async fn app_killed_after_step_a_and_after_step_b_loses_nothing() {
             .scheme_profile_dirty,
         "after kill post-a, dirty must still be false"
     );
-    // Rule 5: next start finishes pending_apply (steps b & c) without a dialog and without uploading!
-    assert!(!phone.open().await.unwrap());
+    // Amendment 5: step b did not run yet, so next start clears pending_apply and asks again!
+    assert!(phone.open().await.unwrap());
+    assert_eq!(phone.color_scheme, "light");
+    assert!(AppState::load(&phone.env.data_dir).unwrap().pending_apply.is_none());
+    phone.accept(false).await.unwrap();
     assert_eq!(phone.color_scheme, "dark");
     assert_eq!(phone.theme_id.as_deref(), Some("keytao.mist"));
-    assert!(AppState::load(&phone.env.data_dir).unwrap().pending_apply.is_none());
     assert_eq!(cloud.put_count(tok), puts_before);
 
     // 2. Kill after step b (native OS settings already have auto, step c never ran).
@@ -1406,7 +1388,8 @@ async fn app_killed_after_step_a_and_after_step_b_loses_nothing() {
     assert_eq!(phone.color_scheme, "auto");
     phone.restart();
 
-    // Rule 5: next start finishes pending_apply before hydration -> no dialog, cloud unchanged!
+    // Amendment 5: hydration recognizes auto from pending_apply (saved+base take it, not dirty),
+    // nothing is missing -> silent ack, 0 dialogs, cloud unchanged!
     assert!(!phone.open().await.unwrap());
     assert_eq!(phone.color_scheme, "auto");
     assert_eq!(phone.theme_id.as_deref(), Some("keytao.mist"));
@@ -2388,5 +2371,532 @@ async fn review6_regressions_datadir_full_after_pkg1_and_first_sync_concurrent_s
             json!(true),
             "concurrent own change during Step a must reach cloud"
         );
+    }
+}
+
+/// Amendment 5 Rule 6 (R7-FI5): an in-flight non-whole PUT finishing after `_upload_whole`
+/// was set mid-flight must leave `upload_whole_profile=true`.
+#[tokio::test]
+async fn r7_fi5_in_flight_non_whole_put_keeps_upload_whole_flag() {
+    let cloud = LocalCloud::start().await;
+    let tok = "tok-r7-fi5";
+    let mut phone = RealDevice::new(Platform::Android, &cloud.base_url, 1, tok);
+    phone.color_scheme = "dark".into();
+    phone.persist_local_change();
+
+    let (atx, arx) = oneshot::channel();
+    let (rtx, rrx) = oneshot::channel();
+    cloud.state.lock().unwrap().faults.pause_put_once = Some((atx, rrx));
+
+    let core_up = Arc::clone(&phone.core);
+    let url_up = cloud.base_url.clone();
+    let upload_task = tokio::spawn(async move { upload_profile_at(&core_up, &url_up).await });
+    arx.await.unwrap();
+
+    // User taps 「上传配置」 while the earlier non-whole PUT is still in-flight.
+    set_preferences(
+        &phone.core,
+        None,
+        None,
+        None,
+        Some(json!({"_meta_only": true, "_upload_whole": true, "_ack_account": 1})),
+    )
+    .unwrap();
+    rtx.send(()).unwrap();
+    upload_task.await.unwrap().unwrap();
+
+    let disk = AppState::load(&phone.env.data_dir).unwrap();
+    assert!(
+        disk.upload_whole_profile,
+        "non-whole PUT finishing must not clear upload_whole_profile set mid-flight"
+    );
+    assert!(disk.scheme_profile_dirty);
+}
+
+/// Amendment 5 Rule 6 (R7-FI7): `cloud_packages::download_at_tracked(..., from_sync=true)`
+/// updates `base["package:<key>"].source` to `cloud:<id>` via `record_reference`.
+#[tokio::test]
+async fn r7_fi7_sync_cloud_package_download_records_cloud_id_in_base() {
+    let cloud = LocalCloud::start().await;
+    let tok = "tok-r7-fi7";
+    cloud.seed_package(tok, "707", "xmjd");
+
+    let mut mac = RealDevice::new(Platform::MacOs, &cloud.base_url, 1, tok);
+    let mut phone = RealDevice::new(Platform::Android, &cloud.base_url, 1, tok);
+    mac.color_scheme = "light".into();
+    mac.persist_local_change();
+    mac.auto_upload().await.unwrap();
+    assert!(phone.open().await.unwrap());
+    phone.accept(false).await.unwrap();
+
+    crate::cloud_packages::download_at_tracked(
+        &phone.core,
+        "707",
+        &phone.user_root,
+        &cloud.base_url,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let disk = AppState::load(&phone.env.data_dir).unwrap();
+    assert!(!disk.scheme_profile_dirty);
+    let base_parts = profile_parts::parts(disk.last_local_profile.as_ref().unwrap());
+    assert_eq!(
+        base_parts["package:xmjd"]["source"],
+        json!("cloud:707"),
+        "record_reference(from_sync=true) must update base source from cloud-sha256 to cloud:<id>"
+    );
+}
+
+/// Amendment 5 Prove (a)-(f): interrupted accept killed at every write (and mid-Step-b),
+/// with outside same-setting change, outside different-setting change, cloud moving on
+/// (refuse & accept), re-kill during next start, and offline next start + App edit + online.
+#[tokio::test]
+async fn amendment5_interrupted_accept_scenarios_a_through_f() {
+    let cloud = LocalCloud::start().await;
+
+    // Helper: create synced Mac & Phone at T1 (cs=light, haptics=true, nr=false),
+    // then Mac pushes T2 (cs=dark, haptics=false, xmjd) and Phone taps Accept.
+    async fn prepare_t2(
+        cloud: &LocalCloud,
+        tok: &str,
+        pkg_id: &str,
+    ) -> (RealDevice, RealDevice) {
+        cloud.seed_package(tok, pkg_id, "xmjd");
+        let mut mac = RealDevice::new(Platform::MacOs, &cloud.base_url, 1, tok);
+        let mut phone = RealDevice::new(Platform::Android, &cloud.base_url, 1, tok);
+        mac.desktop_english_mode = "ascii".into();
+        mac.theme_id = Some("keytao.peach".into());
+        mac.color_scheme = "light".into();
+        mac.persist_local_change();
+        mac.auto_upload().await.unwrap();
+
+        phone.theme_id = Some("keytao.mist".into());
+        phone.color_scheme = "light".into();
+        assert!(phone.open().await.unwrap());
+        phone.refuse().await.unwrap();
+        // Record phone android baseline in cloud.
+        phone.mnemonic_hints_enabled = true;
+        phone.persist_local_change();
+        phone.auto_upload().await.unwrap();
+
+        mac.install_package_local("xmjd", "1.0.0", Some(pkg_id));
+        mac.color_scheme = "dark".into();
+        mac.persist_local_change();
+        mac.auto_upload().await.unwrap();
+        // Also put haptics_enabled=false into cloud T2 (simulating another phone pushing T2).
+        {
+            let mut st = cloud.state.lock().unwrap();
+            let acct = st.accounts.get_mut(tok).unwrap();
+            acct.profile.as_mut().unwrap()["settings"]["android"]["haptics_enabled"] = json!(false);
+        }
+        assert!(phone.open().await.unwrap());
+        (mac, phone)
+    }
+
+    // (a) Same setting changed outside before next start (after Step a, after partial Step b, after full Step b),
+    // tested with both user refusing (keeps & uploads own change) and user accepting (takes cloud).
+    for (stage, user_accepts) in [
+        ("after_a", false),
+        ("after_a", true),
+        ("after_b", false),
+        ("after_b", true),
+    ] {
+        let tok = format!("a5-a-{stage}-{user_accepts}");
+        let (_mac, mut phone) = prepare_t2(&cloud, &tok, "501").await;
+        let _ = phone.accept_step_a().await.unwrap();
+        if stage == "after_b" {
+            phone.accept_step_b();
+        }
+        phone.restart();
+        // Owner changes the SAME setting (`color_scheme=auto`) outside the App!
+        phone.color_scheme = "auto".into();
+
+        assert!(phone.open().await.unwrap(), "{tok}: must ask again (dark != auto)");
+        assert_eq!(phone.color_scheme, "auto", "{tok}: own change must not be overwritten before dialog");
+        assert!(AppState::load(&phone.env.data_dir).unwrap().pending_apply.is_none());
+        if user_accepts {
+            phone.accept(false).await.unwrap();
+            assert_eq!(phone.color_scheme, "dark", "{tok}: explicit accept applies dark");
+        } else {
+            phone.refuse().await.unwrap();
+            assert_eq!(phone.color_scheme, "auto", "{tok}: refuse keeps own auto");
+            assert_eq!(
+                cloud.current_profile(&tok).unwrap()["settings"]["ime_ui"]["color_scheme"],
+                json!("auto"),
+                "{tok}: own outside change auto reaches cloud on refuse"
+            );
+        }
+        // Quiet afterwards!
+        phone.restart();
+        let puts_before = cloud.put_count(&tok);
+        assert!(!phone.open().await.unwrap(), "{tok}: quiet after recovery");
+        assert_eq!(cloud.put_count(&tok), puts_before, "{tok}: 0 extra puts");
+    }
+
+    // (b) Another setting (`number_row_enabled=true`) changed outside before next start.
+    for (stage, user_accepts) in [
+        ("after_a", true),
+        ("after_a", false),
+        ("after_b", true),
+    ] {
+        let tok = format!("a5-b-{stage}-{user_accepts}");
+        let (_mac, mut phone) = prepare_t2(&cloud, &tok, "502").await;
+        let _ = phone.accept_step_a().await.unwrap();
+        if stage == "after_b" {
+            phone.accept_step_b();
+        }
+        phone.restart();
+        phone.number_row_enabled = true;
+
+        let opened = phone.open().await.unwrap();
+        if stage == "after_b" {
+            assert!(!opened, "{tok}: nothing missing after full Step b -> silent ack");
+        } else {
+            assert!(opened, "{tok}: missing settings -> dialog asks again");
+            if user_accepts {
+                phone.accept(false).await.unwrap();
+            } else {
+                phone.refuse().await.unwrap();
+            }
+        }
+        assert!(phone.number_row_enabled, "{tok}: own change preserved locally");
+        let cp = cloud.current_profile(&tok).unwrap();
+        assert_eq!(
+            cp["settings"]["android"]["number_row_enabled"],
+            json!(true),
+            "{tok}: own change to different setting must reach cloud"
+        );
+        assert_eq!(
+            cp["settings"]["ime_ui"]["color_scheme"],
+            json!("dark"),
+            "{tok}: cloud color_scheme must not be reverted"
+        );
+        phone.restart();
+        let puts_before = cloud.put_count(&tok);
+        assert!(!phone.open().await.unwrap(), "{tok}: quiet afterwards");
+        assert_eq!(cloud.put_count(&tok), puts_before);
+    }
+
+    // (c) Cloud moved on (Mac sets `color_scheme=auto`) and user refuses / accepts.
+    for (stage, user_accepts) in [
+        ("after_a", false),
+        ("after_a", true),
+        ("after_b", false),
+        ("after_b", true),
+    ] {
+        let tok = format!("a5-c-{stage}-{user_accepts}");
+        let (mut mac, mut phone) = prepare_t2(&cloud, &tok, "503").await;
+        let _ = phone.accept_step_a().await.unwrap();
+        if stage == "after_b" {
+            phone.accept_step_b();
+        }
+        phone.restart();
+
+        mac.color_scheme = "auto".into();
+        mac.persist_local_change();
+        mac.auto_upload().await.unwrap();
+        let puts_after_mac = cloud.put_count(&tok);
+
+        assert!(phone.open().await.unwrap(), "{tok}: newer cloud auto asks");
+        if user_accepts {
+            phone.accept(false).await.unwrap();
+            assert_eq!(phone.color_scheme, "auto", "{tok}: accept applies newer auto");
+        } else {
+            phone.refuse().await.unwrap();
+            assert_eq!(
+                cloud.put_count(&tok),
+                puts_after_mac,
+                "{tok}: refuse must not upload old dark over newer auto"
+            );
+            assert_eq!(
+                cloud.current_profile(&tok).unwrap()["settings"]["ime_ui"]["color_scheme"],
+                json!("auto"),
+                "{tok}: cloud stays newer auto"
+            );
+        }
+        phone.restart();
+        let puts_before = cloud.put_count(&tok);
+        assert!(!phone.open().await.unwrap(), "{tok}: quiet afterwards");
+        assert_eq!(cloud.put_count(&tok), puts_before);
+    }
+
+    // (d) Killed in the MIDDLE of Step b (color_scheme=dark written, haptics_enabled=false NOT written).
+    for user_accepts in [true, false] {
+        let tok = format!("a5-d-mid-b-{user_accepts}");
+        let (_mac, mut phone) = prepare_t2(&cloud, &tok, "504").await;
+        let _ = phone.accept_step_a().await.unwrap();
+        // Partial Step b: only color_scheme written natively; haptics_enabled stays true!
+        phone.color_scheme = "dark".into();
+        phone.restart();
+
+        let puts_before = cloud.put_count(&tok);
+        assert!(phone.open().await.unwrap(), "{tok}: missing haptics_enabled asks again");
+        let disk_mid = AppState::load(&phone.env.data_dir).unwrap();
+        assert!(!disk_mid.scheme_profile_dirty, "{tok}: partial Step b value dark is not dirty");
+        assert!(disk_mid.pending_apply.is_none());
+        if user_accepts {
+            phone.accept(false).await.unwrap();
+            assert_eq!(phone.color_scheme, "dark");
+            assert!(!phone.haptics_enabled);
+        } else {
+            phone.refuse().await.unwrap();
+            assert_eq!(phone.color_scheme, "dark");
+            assert!(phone.haptics_enabled);
+        }
+        assert_eq!(cloud.put_count(&tok), puts_before, "{tok}: 0 puts");
+        phone.restart();
+        assert!(!phone.open().await.unwrap(), "{tok}: quiet afterwards");
+        assert_eq!(cloud.put_count(&tok), puts_before);
+    }
+
+    // (e) Killed AGAIN at every single state write during the next start (both before & after each write).
+    for (stage, kill_before) in [
+        ("partial_b", true),
+        ("partial_b", false),
+        ("full_b", true),
+        ("full_b", false),
+    ] {
+        let tok = format!("a5-e-rekill-{stage}-{kill_before}");
+        let (_mac, mut phone) = prepare_t2(&cloud, &tok, "505").await;
+        let _ = phone.accept_step_a().await.unwrap();
+        if stage == "full_b" {
+            phone.accept_step_b();
+        } else {
+            phone.color_scheme = "dark".into();
+        }
+        phone.restart();
+
+        // Kill during the 1st state write of next start (the hydration + pending_apply reconcile write).
+        let (sb, sa) = if kill_before { (Some(1), None) } else { (None, Some(1)) };
+        phone.core.reset_test_write_hook(sb, sa);
+        let err = phone.open().await.expect_err("{tok}: expected kill during next start");
+        phone.core.clear_test_write_hook();
+        assert!(err.to_string().contains(crate::TEST_STATE_WRITE_KILL));
+
+        let disk_after_rekill = AppState::load(&phone.env.data_dir).unwrap();
+        assert_eq!(
+            disk_after_rekill.pending_apply.is_some(),
+            kill_before,
+            "{tok}: kill_before preserves pending_apply; kill_after already reconciled & cleared it"
+        );
+        assert!(!disk_after_rekill.scheme_profile_dirty, "{tok}: never falsely dirty");
+
+        // Second restart recovers cleanly!
+        phone.restart();
+        let puts_before = cloud.put_count(&tok);
+        let opened = phone.open().await.unwrap();
+        if stage == "full_b" {
+            assert!(!opened, "{tok}: full_b recovers silently with 0 dialogs");
+        } else {
+            assert!(opened, "{tok}: partial_b asks once for missing haptics_enabled");
+            phone.accept(false).await.unwrap();
+        }
+        assert_eq!(cloud.put_count(&tok), puts_before);
+        assert_eq!(phone.color_scheme, "dark");
+        assert!(!phone.haptics_enabled);
+        phone.restart();
+        assert!(!phone.open().await.unwrap(), "{tok}: quiet afterwards");
+    }
+
+    // (f) Offline at the next start, a setting changed in the App (both another setting AND reverting
+    // the same setting), then online!
+    for change_same in [false, true] {
+        let tok = format!("a5-f-offline-{change_same}");
+        let (_mac, mut phone) = prepare_t2(&cloud, &tok, "506").await;
+        let _ = phone.accept_step_a().await.unwrap();
+        phone.accept_step_b();
+        phone.restart();
+
+        // Next start is offline: hydration reconciles pending_apply, fetch fails, 0 uploads!
+        let puts_before = cloud.put_count(&tok);
+        cloud.state.lock().unwrap().faults.offline = true;
+        assert!(phone.open().await.is_err(), "{tok}: offline fetch fails");
+        let disk_off = AppState::load(&phone.env.data_dir).unwrap();
+        assert!(disk_off.pending_apply.is_none(), "{tok}: reconciled offline");
+        assert!(!disk_off.scheme_profile_dirty, "{tok}: clean before user edit");
+
+        // User changes a setting in the App while offline!
+        if change_same {
+            phone.color_scheme = "light".into();
+        } else {
+            phone.number_row_enabled = true;
+        }
+        phone.persist_local_change();
+        assert_eq!(cloud.put_count(&tok), puts_before, "{tok}: no upload while offline");
+
+        // Back online!
+        cloud.state.lock().unwrap().faults.offline = false;
+        let opened = phone.open().await.unwrap();
+        if change_same {
+            assert!(opened, "{tok}: changing cs back to light vs cloud dark asks once");
+            phone.refuse().await.unwrap();
+            assert_eq!(phone.color_scheme, "light");
+            assert_eq!(
+                cloud.current_profile(&tok).unwrap()["settings"]["ime_ui"]["color_scheme"],
+                json!("light"),
+                "{tok}: own offline change light reaches cloud"
+            );
+        } else {
+            assert!(!opened, "{tok}: all cloud settings already applied -> silent ack + upload");
+            assert_eq!(
+                cloud.current_profile(&tok).unwrap()["settings"]["android"]["number_row_enabled"],
+                json!(true),
+                "{tok}: own offline change number_row_enabled reaches cloud"
+            );
+            assert_eq!(
+                cloud.current_profile(&tok).unwrap()["settings"]["ime_ui"]["color_scheme"],
+                json!("dark"),
+                "{tok}: synced dark stays in cloud"
+            );
+        }
+        phone.restart();
+        let puts_quiet = cloud.put_count(&tok);
+        assert!(!phone.open().await.unwrap(), "{tok}: quiet afterwards");
+        assert_eq!(cloud.put_count(&tok), puts_quiet);
+    }
+
+    // Normal accept dialog still never comes back across restarts!
+    {
+        let tok = "a5-normal-accept-quiet";
+        let (_mac, mut phone) = prepare_t2(&cloud, &tok, "507").await;
+        phone.accept(false).await.unwrap();
+        let puts_after = cloud.put_count(&tok);
+        for _ in 0..3 {
+            phone.restart();
+            assert!(!phone.open().await.unwrap());
+            assert_eq!(cloud.put_count(&tok), puts_after);
+        }
+    }
+}
+
+/// Kill-at-every-write matrix for `AcceptSynced` combined with:
+/// (a) same setting changed outside, (b) another setting changed outside,
+/// (c) cloud moved on and user accepts (complementing `kill_matrix_accept_synced` which refuses).
+#[tokio::test]
+async fn kill_matrix_accept_synced_with_outside_changes_and_cloud_move_accept() {
+    let cloud = LocalCloud::start().await;
+    #[derive(Clone, Copy, Debug)]
+    enum Variant {
+        OutsideSameRefuse,
+        OutsideDiffAccept,
+        CloudMovedAccept,
+    }
+    let count_tok = "tok-km-a5-count";
+    cloud.seed_package(count_tok, "91", "xmjd");
+    cloud.seed_package(count_tok, "92", "txjx");
+    let total_writes = {
+        let mut mac = RealDevice::new(Platform::MacOs, &cloud.base_url, 1, count_tok);
+        let mut phone = RealDevice::new(Platform::Android, &cloud.base_url, 1, count_tok);
+        mac.color_scheme = "light".into();
+        mac.install_package_local("xmjd", "1.0.0", Some("91"));
+        mac.persist_local_change();
+        mac.auto_upload().await.unwrap();
+        assert!(phone.open().await.unwrap());
+        phone.refuse().await.unwrap();
+        mac.install_package_local("txjx", "1.0.0", Some("92"));
+        mac.color_scheme = "dark".into();
+        mac.persist_local_change();
+        mac.auto_upload().await.unwrap();
+        assert!(phone.open().await.unwrap());
+        phone.core.reset_test_write_hook(None, None);
+        phone.accept(false).await.unwrap();
+        let n = phone.core.test_write_count();
+        phone.core.clear_test_write_hook();
+        n
+    };
+    assert!(total_writes >= 4);
+
+    for variant in [
+        Variant::OutsideSameRefuse,
+        Variant::OutsideDiffAccept,
+        Variant::CloudMovedAccept,
+    ] {
+        for w in 1..=total_writes {
+            for kill_before in [true, false] {
+                let tok = format!("tok-km-a5-{variant:?}-{w}-{kill_before}");
+                cloud.seed_package(&tok, "91", "xmjd");
+                cloud.seed_package(&tok, "92", "txjx");
+                let mut mac = RealDevice::new(Platform::MacOs, &cloud.base_url, 1, &tok);
+                let mut phone = RealDevice::new(Platform::Android, &cloud.base_url, 1, &tok);
+                mac.desktop_english_mode = "ascii".into();
+                mac.theme_id = Some("keytao.peach".into());
+                mac.color_scheme = "light".into();
+                mac.install_package_local("xmjd", "1.0.0", Some("91"));
+                mac.persist_local_change();
+                mac.auto_upload().await.unwrap();
+
+                phone.theme_id = Some("keytao.mist".into());
+                phone.color_scheme = "light".into();
+                assert!(phone.open().await.unwrap());
+                phone.refuse().await.unwrap();
+
+                mac.install_package_local("txjx", "1.0.0", Some("92"));
+                mac.color_scheme = "dark".into();
+                mac.persist_local_change();
+                mac.auto_upload().await.unwrap();
+                assert!(phone.open().await.unwrap());
+
+                let (sb, sa) = if kill_before { (Some(w), None) } else { (None, Some(w)) };
+                phone.core.reset_test_write_hook(sb, sa);
+                let err = phone.accept(false).await.expect_err("expected kill");
+                phone.core.clear_test_write_hook();
+                assert!(err.to_string().contains(crate::TEST_STATE_WRITE_KILL));
+
+                phone.restart();
+                match variant {
+                    Variant::OutsideSameRefuse => phone.color_scheme = "auto".into(),
+                    Variant::OutsideDiffAccept => phone.number_row_enabled = true,
+                    Variant::CloudMovedAccept => {
+                        mac.color_scheme = "auto".into();
+                        mac.persist_local_change();
+                        mac.auto_upload().await.unwrap();
+                    }
+                }
+
+                let opened = phone.open().await.unwrap();
+                if opened {
+                    match variant {
+                        Variant::OutsideSameRefuse => phone.refuse().await.unwrap(),
+                        Variant::OutsideDiffAccept | Variant::CloudMovedAccept => {
+                            phone.accept(false).await.unwrap();
+                        }
+                    }
+                }
+                let final_cloud = cloud.current_profile(&tok).unwrap();
+                match variant {
+                    Variant::OutsideSameRefuse => {
+                        assert_eq!(phone.color_scheme, "auto", "{tok}: own auto preserved");
+                        assert_eq!(
+                            final_cloud["settings"]["ime_ui"]["color_scheme"],
+                            json!("auto"),
+                            "{tok}: own auto reached cloud"
+                        );
+                    }
+                    Variant::OutsideDiffAccept => {
+                        assert!(phone.number_row_enabled, "{tok}: own nr preserved");
+                        assert_eq!(
+                            final_cloud["settings"]["android"]["number_row_enabled"],
+                            json!(true),
+                            "{tok}: own nr reached cloud"
+                        );
+                    }
+                    Variant::CloudMovedAccept => {
+                        assert_eq!(phone.color_scheme, "auto", "{tok}: accepted newer auto");
+                        assert_eq!(
+                            final_cloud["settings"]["ime_ui"]["color_scheme"],
+                            json!("auto"),
+                            "{tok}: cloud stays newer auto"
+                        );
+                    }
+                }
+                // Quiet on next restart.
+                phone.restart();
+                let puts_before = cloud.put_count(&tok);
+                assert!(!phone.open().await.unwrap(), "{tok}: quiet afterwards");
+                assert_eq!(cloud.put_count(&tok), puts_before, "{tok}: 0 extra puts");
+            }
+        }
     }
 }
