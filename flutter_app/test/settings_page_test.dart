@@ -526,7 +526,7 @@ void _voiceCases() {
   );
 
   testWidgets(
-    'ios shows shared voice controls without engine picker',
+    'ios shows shared voice controls with offline engine picker',
     (tester) async {
       final c = ViewController(BridgePlatform.ios)
         ..iosKeyboardEnabled = true
@@ -544,7 +544,7 @@ void _voiceCases() {
       expect(find.text('请点击系统键盘底部的听写按钮使用语音输入'), findsNothing);
       expect(find.text('iOS 第三方输入法暂不支持直接调用系统听写'), findsNothing);
       expect(find.text(AppStrings.voiceInputEnabled), findsOneWidget);
-      expect(find.text(AppStrings.voiceEngine), findsNothing);
+      expect(find.text(AppStrings.voiceEngine), findsOneWidget);
       expect(find.text(AppStrings.voicePermission), findsOneWidget);
       expect(find.text(AppStrings.voicePermissionGranted), findsOneWidget);
       expect(find.text('离线模型'), findsOneWidget);
