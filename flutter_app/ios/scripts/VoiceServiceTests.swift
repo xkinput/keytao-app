@@ -1653,6 +1653,291 @@ func testLiveAudioLevelsFlowWhileDecodeBlocks() {
           "live level is cleared when recording ends")
 }
 
+private func testAudioLevelOverlayRaceNeverReopensDismissedOverlay() {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("keytao-voice-overlay-race-\(UUID().uuidString)", isDirectory: true)
+    let modelsRoot = dir.appendingPathComponent("speech-models", isDirectory: true)
+    let verDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+    try! FileManager.default.createDirectory(at: verDir, withIntermediateDirectories: true)
+    let modelURL = verDir.appendingPathComponent("sensevoice-small-q8.gguf")
+    try! Data("gguf".utf8).write(to: modelURL)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = KeyTaoVoiceStore(baseURL: dir.appendingPathComponent("voice", isDirectory: true))
+    let clock = FakeClock()
+    let audio = FakeAudioCapture()
+    let recognizer = FakeRecognizer()
+    let coreQueue = DispatchQueue(label: "test.voice.overlay.race")
+    let queueKey = DispatchSpecificKey<UInt8>()
+    coreQueue.setSpecific(key: queueKey, value: 1)
+
+    let stateLock = NSLock()
+    var overlayHistory: [KeyTaoVoiceOverlayState] = []
+    var overlayLevelsDuringListening: [Float] = []
+    var overlayLevelsAfterCancel = 0
+    var cancelledFlag = false
+    var offQueueOverlayCalls = 0
+    let enteredOffQueueOverlay = DispatchSemaphore(value: 0)
+    let allowOffQueueOverlayResume = DispatchSemaphore(value: 0)
+    let enteredLevelCallback = DispatchSemaphore(value: 0)
+    var armHook = false
+
+    let core = KeyTaoVoiceCore(
+        queue: coreQueue,
+        store: store,
+        modelsRoot: modelsRoot,
+        recognizer: recognizer,
+        audio: audio,
+        now: { clock.now },
+        isAppForeground: { true },
+        onOverlayChange: { state in
+            let onCoreQueue = (DispatchQueue.getSpecific(key: queueKey) != nil)
+            if !onCoreQueue {
+                stateLock.lock()
+                offQueueOverlayCalls += 1
+                let shouldPause = armHook
+                armHook = false
+                stateLock.unlock()
+                if shouldPause {
+                    enteredOffQueueOverlay.signal()
+                    _ = allowOffQueueOverlayResume.wait(timeout: .now() + 0.5)
+                }
+            }
+            stateLock.lock()
+            overlayHistory.append(state)
+            stateLock.unlock()
+        },
+        onOverlayLevelChange: { level in
+            stateLock.lock()
+            let wasCancelled = cancelledFlag
+            if wasCancelled {
+                overlayLevelsAfterCancel += 1
+            } else {
+                overlayLevelsDuringListening.append(level)
+            }
+            stateLock.unlock()
+            enteredLevelCallback.signal()
+            Thread.sleep(forTimeInterval: 0.03)
+        },
+        runBackground: { work in work() }
+    )
+
+    try! store.writeCommand(KeyTaoVoiceCommand(
+        seq: 1, kind: .start, dictationId: "d-overlay-race", requestedAt: clock.now,
+        keyboardInstanceId: "kb-race", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+    ))
+    core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-overlay-race")!)
+    coreQueue.sync {}
+    coreQueue.sync {}
+
+    stateLock.lock()
+    armHook = true
+    stateLock.unlock()
+
+    let audioDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        audio.emit(Array(repeating: Int16(12_000), count: 320))
+        audioDone.signal()
+    }
+
+    _ = enteredLevelCallback.wait(timeout: .now() + 0.5)
+    let hitOffQueue = (enteredOffQueueOverlay.wait(timeout: .now() + 0.02) == .success)
+    core.handleUserCancelFromOverlay()
+    coreQueue.sync {}
+    coreQueue.sync {}
+    stateLock.lock()
+    cancelledFlag = true
+    stateLock.unlock()
+    if hitOffQueue {
+        allowOffQueueOverlayResume.signal()
+    }
+    _ = audioDone.wait(timeout: .now() + 1.0)
+    Thread.sleep(forTimeInterval: 0.06)
+
+    stateLock.lock()
+    let finalKind = overlayHistory.last?.kind
+    let offQueueCount = offQueueOverlayCalls
+    let levelsBeforeCancel = overlayLevelsDuringListening
+    let levelsAfterCancel = overlayLevelsAfterCancel
+    stateLock.unlock()
+
+    check(offQueueCount == 0,
+          "live audio level must never invoke onOverlayChange off core queue (count=\(offQueueCount))")
+    check(finalKind == .hidden,
+          "dismissed overlay must stay hidden after concurrent audio level (final=\(String(describing: finalKind)))")
+    check(levelsBeforeCancel.contains(where: { $0 > 0.25 }),
+          "dedicated onOverlayLevelChange receives live audio level while listening (\(levelsBeforeCancel))")
+    check(levelsAfterCancel == 0,
+          "no stale onOverlayLevelChange callback may fire after cancel returns (got \(levelsAfterCancel))")
+}
+
+private func testAudioLevelWriteAfterClearRaceNeverRepopulatesLevelBin() {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("keytao-voice-clear-race-\(UUID().uuidString)", isDirectory: true)
+    let modelsRoot = dir.appendingPathComponent("speech-models", isDirectory: true)
+    let verDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+    try! FileManager.default.createDirectory(at: verDir, withIntermediateDirectories: true)
+    let modelURL = verDir.appendingPathComponent("sensevoice-small-q8.gguf")
+    try! Data("gguf".utf8).write(to: modelURL)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = KeyTaoVoiceStore(baseURL: dir.appendingPathComponent("voice", isDirectory: true))
+    let clock = FakeClock()
+    let audio = FakeAudioCapture()
+    let recognizer = FakeRecognizer()
+    let coreQueue = DispatchQueue(label: "test.voice.clear.race")
+    let queueKey = DispatchSpecificKey<UInt8>()
+    coreQueue.setSpecific(key: queueKey, value: 1)
+
+    let hookLock = NSLock()
+    var armNowDelay = false
+    let enteredOffQueueNow = DispatchSemaphore(value: 0)
+
+    let core = KeyTaoVoiceCore(
+        queue: coreQueue,
+        store: store,
+        modelsRoot: modelsRoot,
+        recognizer: recognizer,
+        audio: audio,
+        now: {
+            let onCoreQueue = (DispatchQueue.getSpecific(key: queueKey) != nil)
+            if !onCoreQueue {
+                hookLock.lock()
+                let shouldDelay = armNowDelay
+                armNowDelay = false
+                hookLock.unlock()
+                if shouldDelay {
+                    enteredOffQueueNow.signal()
+                    Thread.sleep(forTimeInterval: 0.08)
+                }
+            }
+            return clock.now
+        },
+        isAppForeground: { true },
+        runBackground: { work in work() }
+    )
+
+    try! store.writeCommand(KeyTaoVoiceCommand(
+        seq: 1, kind: .start, dictationId: "d-clear-race", requestedAt: clock.now,
+        keyboardInstanceId: "kb-race", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+    ))
+    core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-clear-race")!)
+    coreQueue.sync {}
+    coreQueue.sync {}
+
+    hookLock.lock()
+    armNowDelay = true
+    hookLock.unlock()
+
+    let emitElapsedLock = NSLock()
+    var emitDurationMs: Double = -1
+    let audioDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        audio.emit(Array(repeating: Int16(12_000), count: 320))
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+        emitElapsedLock.lock()
+        emitDurationMs = elapsed
+        emitElapsedLock.unlock()
+        audioDone.signal()
+    }
+
+    check(enteredOffQueueNow.wait(timeout: .now() + 1.0) == .success,
+          "live audio level write entered off core queue")
+
+    // Cancel while the level write is in flight.
+    core.handleUserCancelFromOverlay()
+    coreQueue.sync {}
+    coreQueue.sync {}
+
+    let rightAfterCancel = store.readLiveLevel(dictationId: "d-clear-race", now: clock.now)
+    _ = audioDone.wait(timeout: .now() + 1.0)
+    Thread.sleep(forTimeInterval: 0.12)
+    let afterStaleWindow = store.readLiveLevel(dictationId: "d-clear-race", now: clock.now)
+
+    emitElapsedLock.lock()
+    let audioThreadMs = emitDurationMs
+    emitElapsedLock.unlock()
+
+    check(audioThreadMs >= 0 && audioThreadMs < 35.0,
+          "audio callback must not block on level file write (took \(audioThreadMs) ms)")
+    check(rightAfterCancel == nil,
+          "level.bin must be empty right after cancel (got \(String(describing: rightAfterCancel)))")
+    check(afterStaleWindow == nil,
+          "stale audio write must never repopulate level.bin after cancel (got \(String(describing: afterStaleWindow)))")
+}
+
+private func testLiveLevelStoreRecoversAfterUnlinkRecreateAndClearsWithoutPriorWrite() {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("keytao-voice-store-level-\(UUID().uuidString)", isDirectory: true)
+    let voiceDir = dir.appendingPathComponent("voice", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let now: Double = 20_000.0
+    let writer = KeyTaoVoiceStore(baseURL: voiceDir)
+    let reader = KeyTaoVoiceStore(baseURL: voiceDir)
+
+    writer.writeLiveLevel(dictationId: "d-1", level: 0.42, now: now)
+    let initial = reader.readLiveLevel(dictationId: "d-1", now: now)
+    check(initial != nil && abs(initial!.level - 0.42) < 0.001,
+          "initial level.bin write/read works (got \(String(describing: initial)))")
+
+    // Unlink and recreate level.bin externally; next dictation must reopen both writer and reader.
+    try! FileManager.default.removeItem(at: writer.levelURL)
+    try! Data().write(to: writer.levelURL)
+
+    // Old writer writing a new dictation must write to the recreated file, visible to a fresh reader.
+    writer.writeLiveLevel(dictationId: "d-2", level: 0.65, now: now + 0.1)
+    let freshReader1 = KeyTaoVoiceStore(baseURL: voiceDir)
+    let freshReadAfterRecreate = freshReader1.readLiveLevel(dictationId: "d-2", now: now + 0.1)
+    check(freshReadAfterRecreate != nil && abs(freshReadAfterRecreate!.level - 0.65) < 0.001,
+          "old writer recovers after level.bin unlink and recreate (got \(String(describing: freshReadAfterRecreate)))")
+
+    // Old reader reading a new dictation must reopen and read the recreated file.
+    let oldReaderAfterRecreate = reader.readLiveLevel(dictationId: "d-2", now: now + 0.1)
+    check(oldReaderAfterRecreate != nil && abs(oldReaderAfterRecreate!.level - 0.65) < 0.001,
+          "old reader recovers after level.bin unlink and recreate (got \(String(describing: oldReaderAfterRecreate)))")
+
+    // Truncating level.bin causes a short pread -> reader closes fd and recovers when replaced.
+    try! Data().write(to: writer.levelURL)
+    check(reader.readLiveLevel(dictationId: "d-2", now: now + 0.15) == nil,
+          "truncated level.bin returns nil and drops cached reader fd")
+    try! FileManager.default.removeItem(at: writer.levelURL)
+    let writerFresh = KeyTaoVoiceStore(baseURL: voiceDir)
+    writerFresh.writeLiveLevel(dictationId: "d-2", level: 0.51, now: now + 0.2)
+    let afterShortRead = reader.readLiveLevel(dictationId: "d-2", now: now + 0.2)
+    check(afterShortRead != nil && abs(afterShortRead!.level - 0.51) < 0.001,
+          "reader reopens after short pread (got \(String(describing: afterShortRead)))")
+
+    // Clear without prior write on a fresh store must zero existing level.bin.
+    writerFresh.writeLiveLevel(dictationId: "d-3", level: 0.88, now: now + 0.25)
+    let freshCleaner = KeyTaoVoiceStore(baseURL: voiceDir)
+    freshCleaner.clearLiveLevel()
+    let freshReader2 = KeyTaoVoiceStore(baseURL: voiceDir)
+    check(freshReader2.readLiveLevel(dictationId: "d-3", now: now + 0.25) == nil,
+          "clearLiveLevel clears level.bin even without a prior write on this store")
+
+    // App startup must clear stale level.bin left by a previous process.
+    writerFresh.writeLiveLevel(dictationId: "d-4", level: 0.77, now: now + 0.3)
+    let modelsRoot = dir.appendingPathComponent("speech-models", isDirectory: true)
+    try! FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+    let startupStore = KeyTaoVoiceStore(baseURL: voiceDir)
+    let startupCore = KeyTaoVoiceCore(
+        queue: DispatchQueue(label: "test.voice.startup.clear"),
+        store: startupStore,
+        modelsRoot: modelsRoot,
+        recognizer: FakeRecognizer(),
+        audio: FakeAudioCapture(),
+        now: { now + 0.3 },
+        runBackground: { work in work() }
+    )
+    startupCore.startup(expectingDictateURL: false)
+    startupCore.queue.sync {}
+    let freshReader3 = KeyTaoVoiceStore(baseURL: voiceDir)
+    check(freshReader3.readLiveLevel(dictationId: "d-4", now: now + 0.3) == nil,
+          "App startup clears stale level.bin without prior write")
+}
+
 @main
 struct VoiceServiceTestRunner {
     static func main() {
@@ -1675,6 +1960,9 @@ struct VoiceServiceTestRunner {
         testDiagnosticsLogAndLevelStats()
         testTinyAsrPathValidationVersionReloadAndWarmLanguageChange()
         testLiveAudioLevelsFlowWhileDecodeBlocks()
+        testAudioLevelOverlayRaceNeverReopensDismissedOverlay()
+        testAudioLevelWriteAfterClearRaceNeverRepopulatesLevelBin()
+        testLiveLevelStoreRecoversAfterUnlinkRecreateAndClearsWithoutPriorWrite()
         testRealSenseVoiceWithZhWav()
 
         if failures == 0 {

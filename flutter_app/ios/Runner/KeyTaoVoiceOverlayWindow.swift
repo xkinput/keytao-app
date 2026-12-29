@@ -503,6 +503,11 @@ private final class KeyTaoVoiceOverlayViewController: UIViewController {
         }
     }
 
+    func updateLiveLevel(_ level: Float) {
+        guard currentKind == .listening else { return }
+        orbView.update(level: keyTaoVoiceDisplayLevel(rms: level), muted: false)
+    }
+
     @objc private func didTapCancel() {
         onCancel?()
     }
@@ -553,6 +558,30 @@ final class KeyTaoVoiceOverlayWindowPresenter {
         }
         presentIfNeeded()
         viewController?.apply(state: state)
+    }
+
+    /// Updates only the orb level of an already-shown listening overlay; never shows a window
+    /// and never changes the overlay phase.
+    func updateLiveLevel(_ level: Float) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateLiveLevel(level)
+            }
+            return
+        }
+        guard latestState.kind == .listening,
+              let window, !window.isHidden,
+              let viewController else {
+            return
+        }
+        let clamped = level.isFinite ? min(1, max(0, level)) : 0
+        latestState = KeyTaoVoiceOverlayState(
+            kind: latestState.kind,
+            fixed: latestState.fixed,
+            open: latestState.open,
+            level: clamped
+        )
+        viewController.updateLiveLevel(clamped)
     }
 
     private func presentIfNeeded() {

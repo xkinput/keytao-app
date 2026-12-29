@@ -219,7 +219,9 @@ final class KeyTaoVoiceStore {
     private let inProcessLock = NSLock()
     private let levelLock = NSLock()
     private var levelWriteFd: Int32 = -1
+    private var levelWriteDictationHash: UInt64 = 0
     private var levelReadFd: Int32 = -1
+    private var levelReadDictationHash: UInt64 = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -231,6 +233,9 @@ final class KeyTaoVoiceStore {
             attributes: Self.protectionAttributes
         )
         Self.ensureUnlockedAfterFirstAuthProtection(at: baseURL)
+        if !FileManager.default.fileExists(atPath: levelURL.path) {
+            try? Data(repeating: 0, count: 24).write(to: levelURL, options: Self.createLiveLevelOptions)
+        }
         for fileURL in [stateURL, commandURL, bindingURL, claimsURL, claimsLockURL, levelURL] {
             Self.ensureUnlockedAfterFirstAuthProtection(at: fileURL)
         }
@@ -248,7 +253,39 @@ final class KeyTaoVoiceStore {
     var claimsLockURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.claimsLockFileName) }
     var levelURL: URL { baseURL.appendingPathComponent(KeyTaoVoiceConstants.levelFileName) }
 
-    /// Writes a 24-byte audio-thread RMS level sample in place (`pwrite`, no JSON or temp rename)
+    func resetLiveLevelWriter() {
+        levelLock.lock()
+        if levelWriteFd >= 0 {
+            close(levelWriteFd)
+            levelWriteFd = -1
+        }
+        levelWriteDictationHash = 0
+        levelLock.unlock()
+    }
+
+    func resetLiveLevelReader() {
+        levelLock.lock()
+        if levelReadFd >= 0 {
+            close(levelReadFd)
+            levelReadFd = -1
+        }
+        levelReadDictationHash = 0
+        levelLock.unlock()
+    }
+
+    private func openLevelFileForWriteLocked() -> Int32 {
+        if !FileManager.default.fileExists(atPath: levelURL.path) {
+            try? Data(repeating: 0, count: 24).write(to: levelURL, options: Self.createLiveLevelOptions)
+        }
+        var fd = open(levelURL.path, O_RDWR)
+        if fd < 0 {
+            try? Data(repeating: 0, count: 24).write(to: levelURL, options: Self.createLiveLevelOptions)
+            fd = open(levelURL.path, O_RDWR)
+        }
+        return fd
+    }
+
+    /// Writes a 24-byte RMS level sample in place (`pwrite`, no JSON or temp rename)
     /// so the keyboard extension can sample 30-60 Hz voice levels without rewriting `state.json`.
     func writeLiveLevel(dictationId: String, level: Float, now: Double) {
         let clamped = level.isFinite ? min(1, max(0, level)) : 0
@@ -261,16 +298,24 @@ final class KeyTaoVoiceStore {
 
         levelLock.lock()
         defer { levelLock.unlock() }
-        if levelWriteFd < 0 {
-            let fd = open(levelURL.path, O_CREAT | O_RDWR, 0o644)
-            guard fd >= 0 else { return }
-            Self.ensureUnlockedAfterFirstAuthProtection(at: levelURL)
-            levelWriteFd = fd
+        if levelWriteFd >= 0 && levelWriteDictationHash != hash {
+            close(levelWriteFd)
+            levelWriteFd = -1
         }
-        buf.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                _ = pwrite(levelWriteFd, base, 24, 0)
-            }
+        if levelWriteFd < 0 {
+            let fd = openLevelFileForWriteLocked()
+            guard fd >= 0 else { return }
+            levelWriteFd = fd
+            levelWriteDictationHash = hash
+        }
+        let n = buf.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return pwrite(levelWriteFd, base, 24, 0)
+        }
+        if n != 24 {
+            close(levelWriteFd)
+            levelWriteFd = -1
+            levelWriteDictationHash = 0
         }
     }
 
@@ -278,42 +323,56 @@ final class KeyTaoVoiceStore {
         let zeros = [UInt8](repeating: 0, count: 24)
         levelLock.lock()
         defer { levelLock.unlock() }
+        if levelWriteFd < 0 {
+            levelWriteFd = openLevelFileForWriteLocked()
+        }
         if levelWriteFd >= 0 {
             zeros.withUnsafeBytes { raw in
                 if let base = raw.baseAddress {
                     _ = pwrite(levelWriteFd, base, 24, 0)
                 }
             }
+            close(levelWriteFd)
+            levelWriteFd = -1
         }
+        levelWriteDictationHash = 0
     }
 
     func readLiveLevel(dictationId: String, now: Double) -> (level: Float, timestamp: Double)? {
         guard !dictationId.isEmpty else { return nil }
+        let hash = Self.fnv1a64(dictationId)
         var buf = [UInt8](repeating: 0, count: 24)
         levelLock.lock()
+        if levelReadFd >= 0 && levelReadDictationHash != hash {
+            close(levelReadFd)
+            levelReadFd = -1
+        }
         if levelReadFd < 0 {
             let fd = open(levelURL.path, O_RDONLY)
             if fd < 0 {
+                levelReadDictationHash = 0
                 levelLock.unlock()
                 return nil
             }
             levelReadFd = fd
+            levelReadDictationHash = hash
         }
         let n = buf.withUnsafeMutableBytes { raw -> Int in
             guard let base = raw.baseAddress else { return -1 }
             return pread(levelReadFd, base, 24, 0)
         }
-        if n < 0 {
+        if n != 24 {
             close(levelReadFd)
             levelReadFd = -1
+            levelReadDictationHash = 0
         }
         levelLock.unlock()
         guard n == 24 else { return nil }
 
         let magic = Self.getUInt32LE(buf, at: 0)
         guard magic == Self.levelMagic else { return nil }
-        let hash = Self.getUInt64LE(buf, at: 16)
-        guard hash == Self.fnv1a64(dictationId) else { return nil }
+        let fileHash = Self.getUInt64LE(buf, at: 16)
+        guard fileHash == hash else { return nil }
         let level = Float(bitPattern: Self.getUInt32LE(buf, at: 4))
         let ts = Double(bitPattern: Self.getUInt64LE(buf, at: 8))
         guard level.isFinite, ts.isFinite else { return nil }
@@ -466,6 +525,10 @@ final class KeyTaoVoiceStore {
         .atomic,
         .completeFileProtectionUntilFirstUserAuthentication,
     ]
+    private static let createLiveLevelOptions: Data.WritingOptions = [
+        .withoutOverwriting,
+        .completeFileProtectionUntilFirstUserAuthentication,
+    ]
     private static let protectionAttributes: [FileAttributeKey: Any] = [
         .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
     ]
@@ -476,6 +539,7 @@ final class KeyTaoVoiceStore {
     }
     #else
     static let atomicWriteOptions: Data.WritingOptions = [.atomic]
+    private static let createLiveLevelOptions: Data.WritingOptions = [.withoutOverwriting]
     private static let protectionAttributes: [FileAttributeKey: Any]? = nil
 
     private static func ensureUnlockedAfterFirstAuthProtection(at url: URL) {

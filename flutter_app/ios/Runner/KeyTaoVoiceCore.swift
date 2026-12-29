@@ -589,6 +589,7 @@ final class KeyTaoVoiceCore {
     private let isAppActive: () -> Bool
     private let postStateNotification: () -> Void
     private let onOverlayChange: (KeyTaoVoiceOverlayState) -> Void
+    private let onOverlayLevelChange: (Float) -> Void
     private let onMaintenanceNeededChange: (Bool) -> Void
     private let onCommandPollNeededChange: ((Bool) -> Void)?
     private let beginBackgroundTask: ((@escaping () -> Void) -> () -> Void)?
@@ -599,10 +600,16 @@ final class KeyTaoVoiceCore {
     private let snapshotLock = NSLock()
     private var cachedStatus: KeyTaoVoiceStatusSnapshot
     private var cachedOverlay: KeyTaoVoiceOverlayState = .hidden
+    private let levelQueue = DispatchQueue(label: "ink.rea.keytao-app.voice.level", qos: .userInitiated)
     private let audioLevelLock = NSLock()
     private var activeAudioDictationId: String?
+    private var audioLevelGeneration: UInt64 = 0
     private var latestAudioLevel: Float = 0
     private var hasLiveAudioLevel = false
+    private var pendingAudioLevel: Float = 0
+    private var pendingAudioLevelDictationId: String?
+    private var pendingAudioLevelGeneration: UInt64 = 0
+    private var levelDrainScheduled = false
     private let loadedModelLock = NSLock()
     private var loadedModelSpec: LoadedModelSpec?
 
@@ -640,6 +647,7 @@ final class KeyTaoVoiceCore {
         isAppActive: @escaping () -> Bool = { true },
         postStateNotification: @escaping () -> Void = {},
         onOverlayChange: @escaping (KeyTaoVoiceOverlayState) -> Void = { _ in },
+        onOverlayLevelChange: @escaping (Float) -> Void = { _ in },
         onMaintenanceNeededChange: @escaping (Bool) -> Void = { _ in },
         onCommandPollNeededChange: ((Bool) -> Void)? = nil,
         beginBackgroundTask: ((@escaping () -> Void) -> () -> Void)? = nil,
@@ -660,6 +668,7 @@ final class KeyTaoVoiceCore {
         self.isAppActive = isAppActive
         self.postStateNotification = postStateNotification
         self.onOverlayChange = onOverlayChange
+        self.onOverlayLevelChange = onOverlayLevelChange
         self.onMaintenanceNeededChange = onMaintenanceNeededChange
         self.onCommandPollNeededChange = onCommandPollNeededChange
         self.beginBackgroundTask = beginBackgroundTask
@@ -689,12 +698,22 @@ final class KeyTaoVoiceCore {
 
     private func setActiveAudioLevelDictation(_ dictationId: String?) {
         audioLevelLock.lock()
+        audioLevelGeneration &+= 1
         activeAudioDictationId = dictationId
         latestAudioLevel = 0
         hasLiveAudioLevel = false
+        pendingAudioLevelDictationId = nil
+        pendingAudioLevelGeneration = 0
         audioLevelLock.unlock()
-        if dictationId == nil {
-            store.clearLiveLevel()
+
+        // Drain the serial level queue synchronously so once this returns, no older
+        // job can write to level.bin or deliver a stale overlay level callback.
+        levelQueue.sync {
+            if dictationId == nil {
+                store.clearLiveLevel()
+            } else {
+                store.resetLiveLevelWriter()
+            }
         }
     }
 
@@ -705,41 +724,64 @@ final class KeyTaoVoiceCore {
         return v
     }
 
+    /// Runs on the CoreAudio tap thread: stores only the newest level under one short lock
+    /// and schedules at most one waiting drain job on `levelQueue` (no file I/O or overlay calls).
     private func handleLiveAudioLevel(_ level: Float) {
         let clamped = level.isFinite ? min(1, max(0, level)) : 0
+        var shouldSchedule = false
         audioLevelLock.lock()
-        let dictationId = activeAudioDictationId
-        if dictationId != nil {
+        if let dictationId = activeAudioDictationId {
             latestAudioLevel = clamped
             hasLiveAudioLevel = true
+            pendingAudioLevel = clamped
+            pendingAudioLevelDictationId = dictationId
+            pendingAudioLevelGeneration = audioLevelGeneration
+            if !levelDrainScheduled {
+                levelDrainScheduled = true
+                shouldSchedule = true
+            }
         }
         audioLevelLock.unlock()
-        guard let dictationId else { return }
-
-        store.writeLiveLevel(dictationId: dictationId, level: clamped, now: now())
-
-        // Update the foreground App overlay orb directly without blocking on the recognizer.
-        snapshotLock.lock()
-        let overlay = cachedOverlay
-        let shouldUpdateOverlay = (overlay.kind == .listening)
-        let nextOverlay = KeyTaoVoiceOverlayState(
-            kind: overlay.kind,
-            fixed: overlay.fixed,
-            open: overlay.open,
-            level: clamped
-        )
-        if shouldUpdateOverlay {
-            cachedOverlay = nextOverlay
+        if shouldSchedule {
+            levelQueue.async { [weak self] in
+                self?.drainPendingAudioLevel()
+            }
         }
+    }
+
+    private func drainPendingAudioLevel() {
+        audioLevelLock.lock()
+        levelDrainScheduled = false
+        let dictationId = pendingAudioLevelDictationId
+        let generation = pendingAudioLevelGeneration
+        let level = pendingAudioLevel
+        pendingAudioLevelDictationId = nil
+        let isValid = (dictationId != nil
+            && dictationId == activeAudioDictationId
+            && generation == audioLevelGeneration)
+        audioLevelLock.unlock()
+        guard isValid, let dictationId else { return }
+
+        store.writeLiveLevel(dictationId: dictationId, level: level, now: now())
+
+        audioLevelLock.lock()
+        let stillActive = (dictationId == activeAudioDictationId
+            && generation == audioLevelGeneration)
+        audioLevelLock.unlock()
+        guard stillActive else { return }
+
+        snapshotLock.lock()
+        let isListeningOverlay = (cachedOverlay.kind == .listening)
         snapshotLock.unlock()
-        if shouldUpdateOverlay {
-            onOverlayChange(nextOverlay)
+        if isListeningOverlay {
+            onOverlayLevelChange(level)
         }
     }
 
     func startup(expectingDictateURL: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.setActiveAudioLevelDictation(nil)
             self.currentSeq = self.store.nextSeededSeq()
             if !expectingDictateURL {
                 self.lastHandledCommandSeq = self.store.readCommand()?.seq ?? 0
@@ -2000,6 +2042,7 @@ final class KeyTaoVoiceCore {
         case .listening:
             beginFinishLocked(reason: reason, keepWarm: false, targetPhase: .interrupted)
         case .loadingAndRecording(let id, _, _, _, _, _):
+            setActiveAudioLevelDictation(nil)
             audioBridge.setDropping()
             activeGeneration &+= 1
             recognizer.cancelSession()
