@@ -409,6 +409,8 @@ export const FORBIDDEN_SHARED_FILES = new Set([
   "symbols.yaml",
 ])
 
+const MODIFIED_BY_KEYTAO = `# Modified by KeyTao on ${KEYTAO_MODIFICATION_DATE}`
+
 export function patchKagiroiSchema(content) {
   const updated = content.replace(
     /(\n  dependencies:\n)(?:[ \t]+(?:- |# - )[^\n]*\n)+/,
@@ -417,7 +419,7 @@ export function patchKagiroiSchema(content) {
   if (updated === content) {
     throw new Error("Failed to patch schema/dependencies in kagiroi.schema.yaml")
   }
-  return updated
+  return `${MODIFIED_BY_KEYTAO}: schema/dependencies.\n${updated}`
 }
 
 export function patchKagiroiFlickSchema(content) {
@@ -435,7 +437,7 @@ export function patchKagiroiFlickSchema(content) {
   if (withRecognizer === updated) {
     throw new Error("Failed to patch recognizer/patterns/uppercase in kagiroi_flick.schema.yaml")
   }
-  return withRecognizer
+  return `${MODIFIED_BY_KEYTAO}: schema/dependencies and recognizer/patterns/uppercase.\n${withRecognizer}`
 }
 
 export function patchJaroomajiSchema(content) {
@@ -446,7 +448,7 @@ export function patchJaroomajiSchema(content) {
   if (updated === content) {
     throw new Error("Failed to patch ascii_mode reset in jaroomaji.schema.yaml")
   }
-  return updated
+  return `${MODIFIED_BY_KEYTAO}: ascii_mode starts at 0 (Japanese input).\n${updated}`
 }
 
 function inspectZipCentralDirectory(zipPath) {
@@ -707,12 +709,18 @@ async function createCorrespondingSourceZip({
   for (const { name, filePath } of modifiedFiles) {
     copyRequiredFile(filePath, path.join(srcStage, "modified", name))
   }
-  copyRequiredFile(SELF_PATH, path.join(srcStage, "build-scripts", "prebuilt-schemes.mjs"))
-  copyRequiredFile(RIME_DEPLOY_C_PATH, path.join(srcStage, "build-scripts", "rime-deploy.c"))
-  copyRequiredFile(
+  // Same folders as in the repository, so the script finds its files and runs from the archive.
+  for (const filePath of [
+    SELF_PATH,
+    path.join(SCRIPT_DIR, "r2-storage.mjs"),
+    MOZC_LICENSE_PATH,
+    GPL3_LICENSE_PATH,
+    APACHE2_LICENSE_PATH,
+    RIME_DEPLOY_C_PATH,
     LIBRIME_VERSIONS_ENV_PATH,
-    path.join(srcStage, "build-scripts", "librime-versions.env")
-  )
+  ]) {
+    copyRequiredFile(filePath, path.join(srcStage, "build-scripts", path.relative(REPO_ROOT, filePath)))
+  }
   await createZipFromDir(srcStage, outputSourceZipPath)
 }
 
@@ -768,8 +776,13 @@ export async function runRimeDeploy({
   if (verify) {
     args.push(verify.schema, verify.keys, verify.expected)
   }
+  // The verification runs Lua code of the upstream projects: it must not see upload keys.
   const childEnv = {
-    ...env,
+    ...Object.fromEntries(
+      ["PATH", "HOME", "TMPDIR", "LANG", "LD_LIBRARY_PATH"]
+        .filter(name => env[name] !== undefined)
+        .map(name => [name, env[name]])
+    ),
     RIME_LIB: rime.rimeLib,
     ...(rime.luaLib ? { RIME_LUA_LIB: rime.luaLib } : {}),
     DEPLOY: "1",

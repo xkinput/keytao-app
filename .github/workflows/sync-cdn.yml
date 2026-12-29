@@ -101,7 +101,9 @@ jobs:
         id: image
         if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' && steps.prebuilt.outputs.needed == 'true' }}
         continue-on-error: true
-        run: printf 'os=%s\nversion=%s\n' "${ImageOS:?}" "${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+        run: |
+          trap '[ $? -eq 0 ] || echo "::warning::Failed to read the runner image version; librime is built without a cache."' EXIT
+          printf 'os=%s\nversion=%s\n' "${ImageOS:?}" "${ImageVersion:?}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Linux librime
         id: linux-librime
@@ -120,7 +122,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          trap 'echo "::warning::Linux librime preparation failed; skipping prebuilt scheme compilation while continuing other CDN sync steps."' ERR
+          trap '[ $? -eq 0 ] || echo "::warning::Linux librime preparation failed; skipping prebuilt scheme compilation while continuing other CDN sync steps."' EXIT
           prefix="$RUNNER_TEMP/keytao-librime"
           if [[ "${{ steps.linux-librime.outputs.cache-hit }}" != true || ! -f "$prefix/lib/librime.so.1" ]]; then
             for attempt in 1 2 3; do
@@ -149,6 +151,8 @@ jobs:
           data_root="$RUNNER_TEMP/keytao-rime-shared"
           rm -rf "$data_root"
           scripts/fetch-librime.sh --platform linux --destination "$data_root"
+          # librime stores the times of the shared files in the tables.
+          find "$data_root" -exec touch -d '2026-01-01T00:00:00Z' {} +
           deploy_bin="$RUNNER_TEMP/keytao-rime-deploy"
           cc -O2 -o "$deploy_bin" scripts/rime-deploy.c -I"$prefix/include" -ldl
           {
