@@ -38,6 +38,7 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     var searchLanguageChanges: [(english: Bool, dropComposition: Bool)] = []
     var searchEndRestores: [Bool] = []
     var selectedCandidates: [(index: Int, global: Bool)] = []
+    var persistedSettings: [(key: String, value: String)] = []
 
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { true }
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
@@ -69,7 +70,9 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, previewSetting key: String, value: String) {}
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, persistSetting key: String, value: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, persistSetting key: String, value: String) {
+        persistedSettings.append((key: key, value: value))
+    }
     func keyboardViewCanUndo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {}
@@ -2249,6 +2252,423 @@ do {
     }
     expect(vc.fakeProxy.mutations == 0,
            "Trap 4: composing-only backspace gestures, cursor/delete, undo and copy/cut never mutate host text (got \(vc.fakeProxy.mutations))")
+}
+
+// =========================================================================
+// Keyboard variants & new keyboards (Part 5 iOS):
+// 1. Panel entries, store order, exact recommendation (no word search),
+//    <name> 变体 directly below active row (left col & right col), commands,
+//    panel stays open.
+// 2. Trailing rowSpan=2 on Japanese 12-key (iPhone, iPad, with globe key).
+// 3. Japanese 12-key flick direction, diagonal main direction, short slip,
+//    preview bubble shows kana, long-press 5 alternates, two-thumb rollover,
+//    26-key '-' -> rimeInput('-'), English mode returns to chosen variant.
+// 4. Every key code & accessibilityLabel of 注音, 笔画, 日语 12/26 verified
+//    against the YAML and resolved golden layouts, plus old IDs upgrade.
+// =========================================================================
+do {
+    let listJson = #"""
+    [
+      {"id":"keytao.qwerty26","name":"标准 26 键","current":false,"recommendedSchemas":["rime_ice","wanxiang","luna_pinyin"],"variants":[]},
+      {"id":"keytao.keytao26","name":"键道6","current":true,"recommendedSchemas":["keytao","xmjd6"],"variants":[
+        {"id":"keytao.keytao26#main","name":"26 键","current":false,"recommendedSchemas":["keytao","xmjd6"]},
+        {"id":"keytao.keytao26#semicolon","name":"分号键盘","current":true,"recommendedSchemas":["keytao","xmjd6"]}
+      ]},
+      {"id":"keytao.keydo30","name":"Colemak DH","current":false,"recommendedSchemas":["keydo"],"variants":[]},
+      {"id":"keytao.pinyin9","name":"九键拼音","current":false,"recommendedSchemas":["keytao_pinyin_t9","t9"],"variants":[]},
+      {"id":"keytao.lssp_3x5","name":"李氏三拼","current":false,"recommendedSchemas":["triple_pinyin_lssp"],"variants":[
+        {"id":"keytao.lssp_3x5#main","name":"3×5","current":false,"recommendedSchemas":["triple_pinyin_lssp"]},
+        {"id":"keytao.lssp_3x5#4x4","name":"4×4","current":false,"recommendedSchemas":["triple_pinyin_lssp"]}
+      ]},
+      {"id":"keytao.bopomofo","name":"注音","current":false,"recommendedSchemas":["bopomofo","bopomofo_tw"],"variants":[]},
+      {"id":"keytao.stroke","name":"笔画","current":false,"recommendedSchemas":["stroke","rime_frost_stroke_t9"],"variants":[]},
+      {"id":"keytao.japanese","name":"日语","current":false,"recommendedSchemas":["kagiroi_flick","kagiroi","jaroomaji"],"variants":[
+        {"id":"keytao.japanese#main","name":"12 键","current":false,"recommendedSchemas":["kagiroi_flick"]},
+        {"id":"keytao.japanese#romaji","name":"26 键","current":false,"recommendedSchemas":["kagiroi","jaroomaji"]}
+      ]}
+    ]
+    """#
+
+    // 1a. Store order and exact case-insensitive recommendation (no substring word search!).
+    let forKeytao = KeyTaoIOSEngine.parseKeyboardOptions(json: listJson, recommendedFor: "KEYTAO")
+    expect(forKeytao.map(\.id) == [
+        "keytao.qwerty26", "keytao.keytao26", "keytao.keydo30", "keytao.pinyin9",
+        "keytao.lssp_3x5", "keytao.bopomofo", "keytao.stroke", "keytao.japanese",
+    ], "keyboard list keeps exact store order")
+    expect(forKeytao.filter(\.recommended).map(\.id) == ["keytao.keytao26"], "exact case-insensitive match for KEYTAO")
+
+    for fakeSchema in ["my_custom_pinyin", "some_shuangpin", "wanxiang_fork", "rime_ice_custom", "rime_frost_unknown"] {
+        let parsed = KeyTaoIOSEngine.parseKeyboardOptions(json: listJson, recommendedFor: fakeSchema)
+        expect(parsed.allSatisfy { !$0.recommended }, "word-search fallback must be gone for '\(fakeSchema)'")
+    }
+
+    // 1b. Tap target on another keyboard: recommended variant (# form) vs last-used (plain id).
+    let forKagiroi = KeyTaoIOSEngine.parseKeyboardOptions(json: listJson, recommendedFor: "kagiroi")
+    let jpKagiroi = forKagiroi.first { $0.id == "keytao.japanese" }!
+    expect(jpKagiroi.recommended, "日语 recommended for kagiroi")
+    expect(!jpKagiroi.variants[0].recommended && jpKagiroi.variants[1].recommended, "only 26 键 variant recommended for kagiroi")
+    expect(jpKagiroi.selectionTargetID == "keytao.japanese#romaji",
+           "tapping 日语 under kagiroi applies recommended #romaji variant, got \(jpKagiroi.selectionTargetID)")
+
+    let forFlick = KeyTaoIOSEngine.parseKeyboardOptions(json: listJson, recommendedFor: "kagiroi_flick")
+    let jpFlick = forFlick.first { $0.id == "keytao.japanese" }!
+    expect(jpFlick.selectionTargetID == "keytao.japanese#main",
+           "tapping 日语 under kagiroi_flick applies recommended #main variant, got \(jpFlick.selectionTargetID)")
+
+    let jpForKeytao = forKeytao.first { $0.id == "keytao.japanese" }!
+    expect(jpForKeytao.selectionTargetID == "keytao.japanese",
+           "tapping 日语 with no matching variant applies plain id (last used), got \(jpForKeytao.selectionTargetID)")
+
+    // When all variants of another keyboard match (keytao matches both 26 键 & 分号键盘), plain id preserves last-used variant.
+    let keytaoNotActiveJson = listJson
+        .replacingOccurrences(of: #"{"id":"keytao.qwerty26","name":"标准 26 键","current":false"#,
+                              with: #"{"id":"keytao.qwerty26","name":"标准 26 键","current":true"#)
+        .replacingOccurrences(of: #"{"id":"keytao.keytao26","name":"键道6","current":true"#,
+                              with: #"{"id":"keytao.keytao26","name":"键道6","current":false"#)
+    let ktForKeytao = KeyTaoIOSEngine.parseKeyboardOptions(json: keytaoNotActiveJson, recommendedFor: "keytao")
+        .first { $0.id == "keytao.keytao26" }!
+    expect(ktForKeytao.selectionTargetID == "keytao.keytao26",
+           "when all variants of 键道6 match keytao, tapping 键道6 uses plain id to preserve last used variant")
+
+    // 1c. Real KeyTaoIOSKeyboardView panel: <name> 变体 directly below active keyboard's row (right col & left col).
+    func openOptionsPanel(keyboards: [KeyTaoKeyboardOption]) -> (KeyTaoIOSKeyboardView, SpyDelegate, [UIAccessibilityElement]) {
+        let spy = SpyDelegate()
+        let v = KeyTaoIOSKeyboardView(engine: engine, config: config, theme: theme, state: .empty)
+        v.delegate = spy
+        v.frame = CGRect(x: 0, y: 0, width: 390, height: 640)
+        v.layoutSubviews()
+        let rimeBtn = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+            .first { ($0.accessibilityIdentifier ?? "").contains("rime") || $0.accessibilityLabel == "Rime" }!
+        expect(rimeBtn.accessibilityActivate(), "open 选项 panel")
+        v.update(rimeOptions: KeyTaoRimeOptionsState(
+            schemas: [], currentSchema: nil, englishSchemaID: nil,
+            switches: [], options: [:], packages: [],
+            keyboards: keyboards, themes: []
+        ))
+        v.layoutSubviews()
+        let els = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        return (v, spy, els)
+    }
+
+    // Active in right column (index 1: 键道6) -> 键道6 变体 directly under row 0 (标准 26 键 / 键道6) and above row 1 (Colemak DH / 九键拼音).
+    do {
+        let (v, spy, els) = openOptionsPanel(keyboards: forKeytao)
+        func el(_ label: String) -> UIAccessibilityElement? {
+            els.first { $0.accessibilityLabel == label }
+        }
+        let qwertyTile = el("标准 26 键")!
+        let keytaoTile = el("键道6，推荐")!
+        let varTitle = el("键道6 变体")!
+        let var26 = el("26 键")!
+        let varSemi = el("分号键盘")!
+        let colemakTile = el("Colemak DH")!
+        expect(keytaoTile.accessibilityTraits.contains(.selected), "active 键道6 tile is selected")
+        expect(abs(qwertyTile.accessibilityFrameInContainerSpace.minY - keytaoTile.accessibilityFrameInContainerSpace.minY) < 1,
+               "标准 26 键 and 键道6 share row 0")
+        expect(varTitle.accessibilityFrameInContainerSpace.minY > keytaoTile.accessibilityFrameInContainerSpace.maxY,
+               "键道6 变体 sits directly below row 0")
+        expect(colemakTile.accessibilityFrameInContainerSpace.minY > varTitle.accessibilityFrameInContainerSpace.maxY,
+               "Colemak DH sits below 键道6 变体")
+        expect(abs(var26.accessibilityFrameInContainerSpace.minY - varSemi.accessibilityFrameInContainerSpace.minY) < 1,
+               "26 键 and 分号键盘 sit side-by-side in one segmented bar")
+        expect(!var26.accessibilityTraits.contains(.selected) && varSemi.accessibilityTraits.contains(.selected),
+               "分号键盘 is the active variant")
+
+        // Tap 26 键 variant -> switches at once via persistSetting("keyboardProfile", "keytao.keytao26#main") & panel stays open!
+        expect(var26.accessibilityActivate(), "activate 26 键 variant")
+        expect(spy.persistedSettings.last?.key == "keyboardProfile" && spy.persistedSettings.last?.value == "keytao.keytao26#main",
+               "tapping 26 键 sends keyboardProfile=keytao.keytao26#main, got \(String(describing: spy.persistedSettings.last))")
+        expect(v.isRimeMenuOpen, "options panel stays open after variant tap")
+
+        // Tap another keyboard (日语 under kagiroi -> #romaji) -> panel stays open!
+        v.update(rimeOptions: KeyTaoRimeOptionsState(
+            schemas: [], currentSchema: nil, englishSchemaID: nil,
+            switches: [], options: [:], packages: [],
+            keyboards: forKagiroi, themes: []
+        ))
+        v.layoutSubviews()
+        let jpTile = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+            .first { $0.accessibilityLabel == "日语，推荐" }!
+        expect(jpTile.accessibilityActivate(), "activate 日语 tile")
+        expect(spy.persistedSettings.last?.key == "keyboardProfile" && spy.persistedSettings.last?.value == "keytao.japanese#romaji",
+               "tapping 日语 under kagiroi sends keytao.japanese#romaji, got \(String(describing: spy.persistedSettings.last))")
+        expect(v.isRimeMenuOpen, "options panel stays open after keyboard tap")
+    }
+
+    // Active in left column (index 4: 李氏三拼) -> row 2 still keeps 李氏三拼 + 注音 together, then 李氏三拼 变体 below row 2 and above row 3 (笔画).
+    do {
+        var leftActive = forKeytao
+        leftActive[1].current = false
+        leftActive[1].variants[1].current = false
+        leftActive[4].current = true
+        leftActive[4].variants[0].current = true
+        let (_, _, els) = openOptionsPanel(keyboards: leftActive)
+        let lsspTile = els.first { $0.accessibilityLabel == "李氏三拼" }!
+        let bopoTile = els.first { $0.accessibilityLabel == "注音" }!
+        let varTitle = els.first { $0.accessibilityLabel == "李氏三拼 变体" }!
+        let var3x5 = els.first { $0.accessibilityLabel == "3×5" }!
+        let var4x4 = els.first { $0.accessibilityLabel == "4×4" }!
+        let strokeTile = els.first { $0.accessibilityLabel == "笔画" }!
+        expect(abs(lsspTile.accessibilityFrameInContainerSpace.minY - bopoTile.accessibilityFrameInContainerSpace.minY) < 1,
+               "李氏三拼 (col 0) and 注音 (col 1) stay on the same row")
+        expect(varTitle.accessibilityFrameInContainerSpace.minY > bopoTile.accessibilityFrameInContainerSpace.maxY,
+               "李氏三拼 变体 sits directly below the row containing 李氏三拼")
+        expect(strokeTile.accessibilityFrameInContainerSpace.minY > varTitle.accessibilityFrameInContainerSpace.maxY,
+               "笔画 row follows below 李氏三拼 变体")
+        expect(var3x5.accessibilityTraits.contains(.selected) && !var4x4.accessibilityTraits.contains(.selected),
+               "3×5 selected in 李氏三拼 变体")
+    }
+
+    // 2–4. Load real golden layouts (from Rust keytao-theme) and verify geometry, flicks, YAML codes, and legacy upgrades.
+    if CommandLine.arguments.count >= 5 {
+        let goldenPath = CommandLine.arguments[3]
+        let keyboardsDir = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
+        let goldenText = try String(contentsOfFile: goldenPath, encoding: .utf8)
+        var golden: [String: String] = [:]
+        for line in goldenText.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(separator: "\t", maxSplits: 1)
+            if parts.count == 2 {
+                golden[String(parts[0])] = String(parts[1])
+            }
+        }
+
+        let bopoCfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.bopomofo ime"]!, userConfigURL: nil)!
+        let strokeCfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.stroke ime"]!, userConfigURL: nil)!
+        let jp12Cfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.japanese#main ime"]!, userConfigURL: nil)!
+        let jp26Cfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.japanese#romaji ime"]!, userConfigURL: nil)!
+        let ktSemiCfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.keytao26#semicolon ime"]!, userConfigURL: nil)!
+        let lssp4x4Cfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.lssp_3x5#4x4 ime"]!, userConfigURL: nil)!
+
+        // Legacy/upgrade checks: keytao30 -> keytao26#semicolon, lssp_4x4 -> lssp_3x5#4x4.
+        expect(ktSemiCfg.id == "keytao.keytao26" && ktSemiCfg.variantId == "semicolon" && ktSemiCfg.builtIn && ktSemiCfg.adaptiveHeight,
+               "upgraded keytao.keytao30 resolves as keytao.keytao26#semicolon with adaptiveHeight=true")
+        expect(ktSemiCfg.rows[1].contains { $0.label == ";" }, "semicolon variant preserves ';' key on row 1")
+        expect(lssp4x4Cfg.id == "keytao.lssp_3x5" && lssp4x4Cfg.variantId == "4x4" && lssp4x4Cfg.builtIn && lssp4x4Cfg.adaptiveHeight,
+               "upgraded keytao.lssp_4x4 resolves as keytao.lssp_3x5#4x4 with adaptiveHeight=true")
+        expect(lssp4x4Cfg.rows[0].first?.rowSpan == 3, "lssp 4x4 preserves leading rowSpan=3 symbol column")
+
+        // New built-ins carry builtIn=true, adaptiveHeight=true, variantId, keyGroups.tone.
+        expect(bopoCfg.builtIn && bopoCfg.adaptiveHeight && bopoCfg.keyGroups["tone"] != nil,
+               "bopomofo carries builtIn, adaptiveHeight, and keyGroups.tone")
+        expect(strokeCfg.builtIn && strokeCfg.adaptiveHeight, "stroke carries builtIn and adaptiveHeight")
+        expect(jp12Cfg.builtIn && jp12Cfg.adaptiveHeight && jp12Cfg.variantId == "main", "japanese 12-key metadata")
+        expect(jp26Cfg.builtIn && jp26Cfg.adaptiveHeight && jp26Cfg.variantId == "romaji", "japanese 26-key metadata")
+
+        // Trailing rowSpan=2 on Japanese 12-key: iPhone (390pt), iPad (768pt), and with globe key visible!
+        for (width, showGlobe, desc) in [
+            (CGFloat(390), false, "iPhone without globe"),
+            (CGFloat(390), true, "iPhone with globe"),
+            (CGFloat(768), false, "iPad without globe"),
+            (CGFloat(768), true, "iPad with globe"),
+        ] {
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+            v.updateInputModeSwitchKey(visible: showGlobe)
+            v.frame = CGRect(x: 0, y: 0, width: width, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let keyElems = (v.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+            let enter = keyElems.first { $0.accessibilityLabel == "换行" }!.accessibilityFrameInContainerSpace
+            let row2Left = keyElems.first { $0.accessibilityLabel == "切换英文" }!.accessibilityFrameInContainerSpace
+            let row2Ra = keyElems.first { $0.accessibilityLabel == "ら行" }!.accessibilityFrameInContainerSpace
+            let row3Punct = keyElems.first { $0.accessibilityLabel == "顿号和标点" }!.accessibilityFrameInContainerSpace
+            let row3Emoji = keyElems.first { $0.accessibilityLabel == "表情" }!.accessibilityFrameInContainerSpace
+
+            expectNear(enter.minY, row2Left.minY, "[\(desc)] Enter top aligns with row 2")
+            expectNear(enter.maxY, row3Punct.maxY, "[\(desc)] Enter bottom aligns with row 3")
+            expect(enter.height > row2Left.height * 1.9, "[\(desc)] Enter spans 2 rows vertically")
+            expect(row3Punct.maxX < enter.minX - 1, "[\(desc)] row 3 rightmost key does not overlap Enter")
+            if !showGlobe {
+                expectNear(row3Punct.minX, row2Ra.minX, "[\(desc)] row 3 aligns cleanly under row 2")
+                expectNear(row3Emoji.minX, row2Left.minX, "[\(desc)] row 3 col 0 aligns under row 2 col 0")
+            }
+            // No two keys in the entire layout may overlap!
+            for i in 0..<keyElems.count {
+                for j in (i + 1)..<keyElems.count {
+                    let a = keyElems[i].accessibilityFrameInContainerSpace.insetBy(dx: 0.5, dy: 0.5)
+                    let b = keyElems[j].accessibilityFrameInContainerSpace.insetBy(dx: 0.5, dy: 0.5)
+                    expect(!a.intersects(b),
+                           "[\(desc)] keys '\(keyElems[i].accessibilityLabel ?? "")' and '\(keyElems[j].accessibilityLabel ?? "")' overlap: \(a) vs \(b)")
+                }
+            }
+        }
+
+        // Japanese 12-key flick direction, diagonal main direction, short slip, preview bubble, long-press 5 alternates, two-thumb rollover.
+        do {
+            let spy = SpyDelegate()
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+            v.delegate = spy
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let keyElems = (v.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+            func centerOf(_ a11yLabel: String) -> CGPoint {
+                let r = keyElems.first { $0.accessibilityLabel == a11yLabel }!.accessibilityFrameInContainerSpace
+                return CGPoint(x: r.midX, y: r.midY)
+            }
+            let aRect = keyElems.first { $0.accessibilityLabel == "あ行" }!.accessibilityFrameInContainerSpace
+            let aCenter = CGPoint(x: aRect.midX, y: aRect.midY)
+            let kaCenter = centerOf("か行")
+
+            func flick(_ start: CGPoint, dx: CGFloat, dy: CGFloat, expectedPreview: String, expectedCode: String, desc: String) {
+                spy.triggeredCommands.removeAll()
+                let tok = NSObject()
+                let id = ObjectIdentifier(tok)
+                v.touchDownForTesting(id: id, at: start, timestamp: 1.0)
+                if dx != 0 || dy != 0 {
+                    v.touchMoveForTesting(id: id, at: CGPoint(x: start.x + dx, y: start.y + dy))
+                }
+                let preview = v.previewTextForTesting(id: id)
+                expect(preview == expectedPreview, "[\(desc)] preview expected '\(expectedPreview)', got '\(preview ?? "nil")'")
+                v.touchUpForTesting(id: id, at: CGPoint(x: start.x + dx, y: start.y + dy), timestamp: 1.05)
+                expect(spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: expectedCode, fallbackValue: expectedCode == "a" ? "a" : nil),
+                       "[\(desc)] expected rimeInput(\(expectedCode)), got \(String(describing: spy.triggeredCommands.last))")
+            }
+
+            flick(aCenter, dx: 0, dy: 0, expectedPreview: "あ", expectedCode: "a", desc: "tap あ")
+            flick(aCenter, dx: -42, dy: 0, expectedPreview: "い", expectedCode: "b", desc: "left い")
+            flick(aCenter, dx: 0, dy: -42, expectedPreview: "う", expectedCode: "c", desc: "up う")
+            flick(aCenter, dx: 42, dy: 0, expectedPreview: "え", expectedCode: "d", desc: "right え")
+            flick(aCenter, dx: 0, dy: 42, expectedPreview: "お", expectedCode: "e", desc: "down お")
+            // Diagonal: main direction wins
+            flick(aCenter, dx: -46, dy: -36, expectedPreview: "い", expectedCode: "b", desc: "diagonal left>up -> い")
+            flick(aCenter, dx: -36, dy: -46, expectedPreview: "う", expectedCode: "c", desc: "diagonal up>left -> う")
+            // Short slip even starting near the left edge of the key stays a tap (never dropped)
+            let aNearLeftEdge = CGPoint(x: aRect.minX + 3, y: aRect.midY)
+            flick(aNearLeftEdge, dx: -16, dy: 6, expectedPreview: "あ", expectedCode: "a", desc: "short slip across left edge stays tap")
+
+            // Long press shows all 5 kana alternates and commits the dragged selection
+            spy.triggeredCommands.removeAll()
+            let lpTok = NSObject()
+            let lpId = ObjectIdentifier(lpTok)
+            v.touchDownForTesting(id: lpId, at: aCenter, timestamp: 2.0)
+            v.triggerLongPressForTesting(id: lpId)
+            expect(v.alternateLabelsForTesting(id: lpId) == ["あ", "い", "う", "え", "お"],
+                   "long press on あ exposes all 5 kana alternates, got \(String(describing: v.alternateLabelsForTesting(id: lpId)))")
+            v.touchUpForTesting(id: lpId, at: aCenter, timestamp: 2.4)
+            expect(spy.triggeredCommands.last?.type == KeyTaoCommandType.rimeInput && spy.triggeredCommands.last?.value == "a",
+                   "releasing long-press alternate panel commits selected kana")
+
+            // Two-thumb fast overlapping typing loses nothing
+            spy.triggeredCommands.removeAll()
+            let t1 = NSObject(); let id1 = ObjectIdentifier(t1)
+            let t2 = NSObject(); let id2 = ObjectIdentifier(t2)
+            v.touchDownForTesting(id: id1, at: aCenter, timestamp: 3.0)
+            v.touchDownForTesting(id: id2, at: kaCenter, timestamp: 3.02)
+            v.touchMoveForTesting(id: id1, at: CGPoint(x: aCenter.x - 42, y: aCenter.y))
+            v.touchUpForTesting(id: id1, at: CGPoint(x: aCenter.x - 42, y: aCenter.y), timestamp: 3.05)
+            v.touchMoveForTesting(id: id2, at: CGPoint(x: kaCenter.x, y: kaCenter.y + 42))
+            v.touchUpForTesting(id: id2, at: CGPoint(x: kaCenter.x, y: kaCenter.y + 42), timestamp: 3.08)
+            expect(spy.triggeredCommands.map(\.value) == ["b", "k"],
+                   "two-thumb rollover commits both flicks (い then こ), got \(spy.triggeredCommands)")
+
+            // Backspace, space, enter keys dispatch expected commands
+            for (a11y, expectedType) in [("删除", KeyTaoCommandType.backspace), ("空格", KeyTaoCommandType.space), ("换行", KeyTaoCommandType.enter)] {
+                spy.triggeredCommands.removeAll()
+                let pt = centerOf(a11y)
+                v.tapForTesting(at: pt, timestamp: 4.0)
+                expect(spy.triggeredCommands.contains { $0.type == expectedType },
+                       "tapping \(a11y) dispatches \(expectedType), got \(spy.triggeredCommands)")
+            }
+
+            // English mode shows standard 26 keys and turning it off returns to Japanese 12-key
+            var enState = KeyTaoImeState.empty
+            enState.asciiMode = true
+            v.update(state: enState)
+            v.layoutSubviews()
+            let enKeyLabels = Set((v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }.compactMap(\.accessibilityLabel))
+            expect(enKeyLabels.contains("q") && enKeyLabels.contains("p") && !enKeyLabels.contains("あ行"),
+                   "English mode shows standard 26 keys")
+            enState.asciiMode = false
+            v.update(state: enState)
+            v.layoutSubviews()
+            let backLabels = Set((v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }.compactMap(\.accessibilityLabel))
+            expect(backLabels.contains("あ行") && backLabels.contains("顿号和标点"),
+                   "leaving English mode returns to Japanese 12-key variant")
+        }
+
+        // Japanese 26-key: '-' gives ー (rimeInput("-")) in Japanese mode and input("-") in English mode.
+        do {
+            let spy = SpyDelegate()
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp26Cfg, theme: theme, state: .empty)
+            v.delegate = spy
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: jp26Cfg.keyboardHeightDp + jp26Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let dashElem = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityLabel == "长音符号" }!
+            let dashCenter = CGPoint(x: dashElem.accessibilityFrameInContainerSpace.midX, y: dashElem.accessibilityFrameInContainerSpace.midY)
+            v.tapForTesting(at: dashCenter, timestamp: 5.0)
+            expect(spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "-", fallbackValue: "-"),
+                   "26-key ー dispatches rimeInput('-') in Japanese mode, got \(String(describing: spy.triggeredCommands.last))")
+        }
+
+        // Verify EVERY key code & accessibilityLabel of 注音, 笔画, 日语 (12-key & 26-key) against the YAML files!
+        func verifyYamlCodes(yamlFile: String, cfg: KeyTaoIOSImeConfig, variantSection: Bool = false) throws {
+            let raw = try String(contentsOf: keyboardsDir.appendingPathComponent(yamlFile), encoding: .utf8)
+            let slice: String
+            if let range = raw.range(of: "\nvariants:") {
+                slice = variantSection ? String(raw[range.upperBound...]) : String(raw[..<range.lowerBound])
+            } else {
+                slice = raw
+            }
+            // Extract every inline key object `{ label: ... }` line from the YAML rows section.
+            let lines = slice.split(separator: "\n").map(String.init).filter { $0.contains("{ label:") }
+            let flatKeys = cfg.rows.flatMap { $0 }
+            expect(lines.count == flatKeys.count,
+                   "\(yamlFile) (variant=\(variantSection)) key count mismatch: YAML \(lines.count) vs decoded \(flatKeys.count)")
+            func firstMatch(_ pattern: String, in line: String) -> String? {
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let m = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                      let r = Range(m.range(at: 1), in: line) else { return nil }
+                return String(line[r]).replacingOccurrences(of: "\\\"", with: "\"")
+            }
+            for (idx, line) in lines.enumerated() {
+                let k = flatKeys[idx]
+                if let expectedLabel = firstMatch(#"\{ label: "((?:[^"\\]|\\.)*)""#, in: line) {
+                    expect(k.label == expectedLabel, "\(yamlFile)[\(idx)] label expected '\(expectedLabel)', got '\(k.label)'")
+                }
+                if let expectedA11y = firstMatch(#"accessibilityLabel: "((?:[^"\\]|\\.)*)""#, in: line) {
+                    expect(k.accessibilityLabel == expectedA11y,
+                           "\(yamlFile)[\(idx)] accessibilityLabel expected '\(expectedA11y)', got '\(k.accessibilityLabel ?? "nil")'")
+                }
+                if let expectedRime = firstMatch(#"(?<!alternates.*)\brimeValue: "((?:[^"\\]|\\.)*)""#, in: line) {
+                    expect(k.rimeValue == expectedRime,
+                           "\(yamlFile)[\(idx)] (\(k.label)) rimeValue expected '\(expectedRime)', got '\(k.rimeValue ?? "nil")'")
+                }
+                for (dirName, actualCmd) in [
+                    ("swipeLeft", k.swipeLeft),
+                    ("swipeUp", k.swipeUp),
+                    ("swipeRight", k.swipeRight),
+                    ("swipeDown", k.swipeDown),
+                ] {
+                    if let expectedVal = firstMatch(dirName + #": \{ type: [a-zA-Z]+, value: "((?:[^"\\]|\\.)*)""#, in: line) {
+                        expect(actualCmd?.value == expectedVal,
+                               "\(yamlFile)[\(idx)] (\(k.label)) \(dirName) expected '\(expectedVal)', got '\(actualCmd?.value ?? "nil")'")
+                    }
+                }
+            }
+            // Verify VoiceOver exposes every authored accessibilityLabel on the rendered view.
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: cfg.keyboardHeightDp + cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let voLabels = Set((v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }.compactMap(\.accessibilityLabel))
+            for k in flatKeys {
+                if let a11y = k.accessibilityLabel, !a11y.isEmpty {
+                    expect(voLabels.contains(a11y),
+                           "\(yamlFile) VoiceOver missing accessibilityLabel '\(a11y)' for key '\(k.label)'")
+                }
+            }
+        }
+
+        try verifyYamlCodes(yamlFile: "bopomofo.yaml", cfg: bopoCfg)
+        try verifyYamlCodes(yamlFile: "stroke.yaml", cfg: strokeCfg)
+        try verifyYamlCodes(yamlFile: "japanese.yaml", cfg: jp12Cfg, variantSection: false)
+        try verifyYamlCodes(yamlFile: "japanese.yaml", cfg: jp26Cfg, variantSection: true)
+    }
 }
 
 print("PASS: RimeSwitchPanelTests")
