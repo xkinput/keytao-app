@@ -919,7 +919,14 @@ impl SenseVoiceBackend {
     }
 }
 
-fn looks_like_json_config(path: &Path) -> Result<bool, Error> {
+/// The content tells the two engines apart. A linked config is not opened for that: its own
+/// check refuses it.
+pub(crate) fn looks_like_json_config(path: &Path) -> Result<bool, Error> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && std::fs::symlink_metadata(path)?.file_type().is_symlink()
+    {
+        return Ok(true);
+    }
     let mut file = File::open(path)?;
     let mut head = [0u8; 64];
     let n = file.read(&mut head)?;

@@ -444,22 +444,10 @@ fn expected_sensevoice_tensors() -> Vec<ExpectedTensor> {
 /// Validates a SenseVoice GGUF model (header only) or a TinyASR `tinyasr-config-1` JSON config.
 pub fn check_model(path: impl AsRef<Path>) -> Result<ModelInfo, Error> {
     let path = path.as_ref();
-    let mut file = File::open(path)?;
-    let mut head = [0u8; 64];
-    let n = file.read(&mut head)?;
-    if n >= 4 && &head[..4] == GGUF_MAGIC {
-        let parsed = parse_model_header_from_file(&file, false)?;
-        return Ok(parsed.info);
-    }
-    if head[..n]
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|&b| b == b'{')
-    {
+    if crate::engine::looks_like_json_config(path)? {
         return crate::tinyasr_backend::check_tinyasr_config(path);
     }
-    let parsed = parse_model_header_from_file(&file, false)?;
-    Ok(parsed.info)
+    Ok(parse_model_header_from_file(&File::open(path)?, false)?.info)
 }
 
 #[cfg(test)]

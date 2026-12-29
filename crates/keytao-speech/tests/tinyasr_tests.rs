@@ -1016,3 +1016,92 @@ fn tinyasr_long_unsure_dictation_keeps_every_word() {
     });
     assert!(switched > 0, "no recording made the language switch");
 }
+
+/// A kept-open recognizer loads the second pack only when the language changes: folders or files
+/// replaced by links since then must not lead it outside the models folder.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires TinyASR test data (KEYTAO_TINYASR_DIR)"]
+fn tinyasr_paths_are_checked_again_when_a_pack_is_loaded_late() {
+    let Some(data_dir) = tinyasr_data_dir() else {
+        return;
+    };
+    let en = read_wav_pcm16(&sorted_wavs(&data_dir.join("fleurs/en/dev"))[0]);
+    let run = |link: Option<&str>| {
+        let (tmp, cfg_path) = build_tinyasr_layout(&data_dir, &[FIVE_LANGS[0], FIVE_LANGS[2]], true);
+        let outside = TempDir::new().unwrap();
+        fs::write(tmp.path().join("tinyasr/last-language"), "zh").unwrap();
+        let rec = Recognizer::open_with_threads(&cfg_path, 2).expect("open");
+        if let Some(rel) = link {
+            let moved = outside.path().join("moved");
+            fs::rename(tmp.path().join(rel), &moved).expect("move away");
+            std::os::unix::fs::symlink(&moved, tmp.path().join(rel)).expect("link");
+        }
+        let mut sess = Session::new(rec);
+        for chunk in en.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        sess.finish().expect("finish");
+        sess.into_recognizer().active_language().unwrap().to_owned()
+    };
+    assert_eq!(run(None), "en");
+    for rel in ["tinyasr-en-es-it-pt", "tinyasr-en-es-it-pt/v1", "tinyasr-vad/v1/silero_vad.onnx"] {
+        assert_eq!(run(Some(rel)), "zh", "{rel} was followed");
+    }
+}
+
+/// A short first word that the last language does not understand comes back once the right
+/// language is found.
+#[test]
+#[ignore = "requires TinyASR test data (KEYTAO_TINYASR_DIR)"]
+fn tinyasr_short_first_word_survives_the_language_change() {
+    let Some(data_dir) = tinyasr_data_dir() else {
+        return;
+    };
+    let (zh, en) = (FIVE_LANGS[0], FIVE_LANGS[2]);
+    let open = |langs: &[(&str, &str, &str, &str)]| {
+        let (tmp, cfg_path) = build_tinyasr_layout(&data_dir, langs, true);
+        fs::write(tmp.path().join("tinyasr/last-language"), langs[0].0).unwrap();
+        (Recognizer::open_with_threads(&cfg_path, 2).expect("open"), tmp)
+    };
+    let dictate = |langs: &[(&str, &str, &str, &str)], pcm: &[i16]| {
+        let (rec, _tmp) = open(langs);
+        let mut sess = Session::new(rec);
+        for chunk in pcm.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        sess.finish().expect("finish")
+    };
+    let ((mut zh_rec, _a), (mut en_rec, _b)) = (open(&[zh]), open(&[en]));
+    let cancel = AtomicBool::new(false);
+    let wavs: Vec<_> = sorted_wavs(&data_dir.join("fleurs/en/dev"))
+        .iter()
+        .take(6)
+        .map(|p| read_wav_pcm16(p))
+        .collect();
+    let mut cases = 0;
+    for clip in &wavs {
+        for start_ms in (0..3000).step_by(100) {
+            for dur_ms in [220, 260, 320] {
+                let (from, len) = (SAMPLE_RATE * start_ms / 1000, SAMPLE_RATE * dur_ms / 1000);
+                if from + len > clip.len() || cases == 6 {
+                    continue;
+                }
+                let mut pcm = vec![0i16; SAMPLE_RATE / 5];
+                pcm.extend_from_slice(&clip[from..from + len]);
+                pcm.extend(std::iter::repeat_n(0i16, SAMPLE_RATE));
+                if en_rec.transcribe(&pcm, &cancel).unwrap().trim().is_empty()
+                    || !zh_rec.transcribe(&pcm, &cancel).unwrap().trim().is_empty()
+                {
+                    continue;
+                }
+                cases += 1;
+                pcm.extend_from_slice(&wavs[0]);
+                let (got, want) = (dictate(&[zh, en], &pcm), dictate(&[en], &pcm));
+                println!("SHORT_FIRST_WORD | {start_ms} ms + {dur_ms} ms: {got}");
+                assert_eq!(got, want);
+            }
+        }
+    }
+    assert!(cases > 0, "no short word that only one language understands");
+}

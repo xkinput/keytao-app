@@ -117,7 +117,6 @@ pub(crate) struct IncrementalSpeechVad {
     active_stretch: Vec<f32>,
     active_speech_len: usize,
     active_quiet_len: usize,
-    heard_since_mark: bool,
 }
 
 impl IncrementalSpeechVad {
@@ -132,7 +131,6 @@ impl IncrementalSpeechVad {
             active_stretch: Vec::new(),
             active_speech_len: 0,
             active_quiet_len: 0,
-            heard_since_mark: false,
         }
     }
 
@@ -194,9 +192,6 @@ impl IncrementalSpeechVad {
             if p > VAD_OFF {
                 self.active_speech_len += self.active_quiet_len + VAD_CHUNK;
                 self.active_quiet_len = 0;
-                if self.active_speech_len >= VAD_MIN_SPEECH {
-                    self.heard_since_mark = true;
-                }
             } else {
                 self.active_quiet_len += VAD_CHUNK;
                 if self.active_quiet_len >= VAD_MIN_SILENCE {
@@ -205,7 +200,6 @@ impl IncrementalSpeechVad {
                         self.append_to_speech(&stretch);
                         self.post_pad_rem = VAD_PAD.saturating_sub(self.active_quiet_len);
                         self.pre_roll.clear();
-                        self.heard_since_mark = true;
                     } else {
                         // Short click/cough (< 250 ms): discard, keeping trailing pre-roll.
                         let stretch = std::mem::take(&mut self.active_stretch);
@@ -267,13 +261,6 @@ impl IncrementalSpeechVad {
             out.extend_from_slice(&self.active_stretch[..take]);
         }
         out
-    }
-
-    pub(crate) fn take_heard_since_mark(&mut self) -> bool {
-        let h = self.heard_since_mark
-            || (self.in_speech && self.active_speech_len >= VAD_MIN_SPEECH);
-        self.heard_since_mark = false;
-        h
     }
 
     pub(crate) fn release_buffers(&mut self) {
@@ -354,14 +341,6 @@ impl LanguageDetector {
     /// Once false, the caller should drop any retained dictation audio to keep memory bounded.
     pub(crate) fn can_takeover(&self) -> bool {
         self.takeover_possible
-    }
-
-    /// True if Silero VAD detected speech since the previous call (used to avoid retaining
-    /// pure noise/music/silence cuts in the replay buffer).
-    pub(crate) fn take_heard_speech_in_cut(&mut self) -> bool {
-        self.vad
-            .as_mut()
-            .is_some_and(IncrementalSpeechVad::take_heard_since_mark)
     }
 
     pub(crate) fn stop_tracking(&mut self) {

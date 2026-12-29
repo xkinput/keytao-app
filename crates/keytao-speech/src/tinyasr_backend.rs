@@ -65,6 +65,7 @@ pub(crate) struct ValidatedTinyAsrConfig {
     pub(crate) tinyasr_dir: PathBuf,
     pub(crate) languages: Vec<TinyAsrLanguage>,
     pub(crate) lid_path: Option<PathBuf>,
+    pub(crate) vad_rel: String,
     pub(crate) vad_path: PathBuf,
     pub(crate) file_size: u64,
 }
@@ -302,6 +303,7 @@ pub(crate) fn parse_and_validate_config(path: &Path) -> Result<ValidatedTinyAsrC
         tinyasr_dir: tinyasr_dir.to_path_buf(),
         languages,
         lid_path,
+        vad_rel: vad_rel.to_owned(),
         vad_path,
         file_size,
     })
@@ -527,7 +529,6 @@ impl TinyAsrBackend {
     fn ensure_pack_loaded(&mut self, lang_idx: usize) -> Result<(), Error> {
         let lang = &self.config.languages[lang_idx];
         let pack_rel = lang.pack_rel.clone();
-        let pack_path = lang.pack_path.clone();
         let lang_code = lang.code.clone();
 
         if let Some(pos) = self.packs.iter().position(|(k, _)| k == &pack_rel) {
@@ -536,14 +537,12 @@ impl TinyAsrBackend {
             return Ok(());
         }
 
-        // Verify the pack file is still a regular non-symlink before loading.
-        let meta = fs::symlink_metadata(&pack_path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(Error::InvalidModel(format!(
-                "pack path is not a regular file: {}",
-                pack_path.display()
-            )));
-        }
+        // A recognizer stays open for a long time: check the whole paths again before loading.
+        let models_root = self.config.tinyasr_dir.parent().ok_or_else(|| {
+            Error::InvalidModel("tinyasr config missing models root directory".into())
+        })?;
+        let pack_path = resolve_safe_model_path(models_root, &pack_rel, "pack")?;
+        let vad_path = resolve_safe_model_path(models_root, &self.config.vad_rel, "vad")?;
 
         // Keep the current active pack as MRU (back of vec) and evict only the LRU non-current
         // pack BEFORE loading so at most 2 packs exist in memory even during a load.
@@ -556,7 +555,6 @@ impl TinyAsrBackend {
             self.packs.remove(0);
         }
 
-        let vad_path = self.config.vad_path.clone();
         let threads = self.threads;
         let mut models = catch_tinyasr("Models::load_file", || {
             tinyasr::Models::load_file(&pack_path, &vad_path)
@@ -844,6 +842,24 @@ mod tests {
             check_tinyasr_config(&p_bad).is_err(),
             "damaged pack magic must be refused"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_is_refused_before_it_is_opened() {
+        let (dir, cfg_path) = make_dummy_layout();
+        // What the link points to would pass as a model of the other engine.
+        let outside = dir.path().join("escape/model.gguf");
+        fs::write(&outside, b"GGUF").unwrap();
+        fs::remove_file(&cfg_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &cfg_path).unwrap();
+        for result in [
+            crate::check_model(&cfg_path).map(|_| ()),
+            crate::Recognizer::open(&cfg_path).map(|_| ()),
+        ] {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("must not be a symlink"), "{message}");
+        }
     }
 
     #[test]
