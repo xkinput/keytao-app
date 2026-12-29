@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod mic;
+mod model_check;
 
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -9,12 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use keytao_speech::audio::{SAMPLE_RATE, rms_level};
-use keytao_speech::{Error as SpeechError, Recognizer, Session, check_model};
+use keytao_speech::{Error as SpeechError, Recognizer, Session};
 use keytao_voice::{
     ClientMessage, ErrorCode, HelperMessage, join_text, read_client_frame, write_helper_frame,
 };
 
 use crate::mic::{AudioChunk, AudioStream, MicError, PendingMic, start_open_audio};
+use crate::model_check::check_model;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PRE_BUFFER_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s
@@ -1226,10 +1228,10 @@ fn push_audio_samples(
     if samples.is_empty() {
         return;
     }
+    *last_level = rms_level(samples);
     if let Some(sess) = session {
         sess.push(samples);
     } else {
-        *last_level = rms_level(samples);
         let remaining = MAX_PRE_BUFFER_SAMPLES.saturating_sub(pre_buffer.len());
         if remaining > 0 {
             let take = remaining.min(samples.len());
@@ -1725,5 +1727,134 @@ mod tests {
             eof_elapsed < Duration::from_millis(100),
             "EOF must not wait for computation, took {eof_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn finish_takeover_keeps_converting_alive_and_replaces_preview_text() {
+        let model_path = PathBuf::from("/fake/tinyasr/0123456789abcdef/tinyasr.json");
+        let mut model_slot = ModelSlot::Empty;
+        let (_stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        let mut out = Vec::new();
+        let mut last_sent = Instant::now();
+        let limits = DictationLimits {
+            converting_heartbeat: Duration::from_millis(30),
+            ..DictationLimits::default()
+        };
+
+        // Simulates an end-of-dictation TinyASR language takeover: a second pack is loaded and
+        // the recording is recognized again, returning text that completely replaces the preview.
+        let outcome = drive_finish_wait(
+            10,
+            "错误语言的旧预览文字",
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &model_path,
+            &mut model_slot,
+            limits,
+            &mut last_sent,
+            || {
+                let (tx, rx) = mpsc::sync_channel(1);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(160));
+                    let _ = tx.send((Ok("hello".to_string()), None));
+                });
+                Ok(FinishTask { rx, cancel: || {} })
+            },
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        let frames = decode_all_frames(&out);
+        let heartbeats = frames
+            .iter()
+            .filter(|f| matches!(f, HelperMessage::Converting { id: 10, .. }))
+            .count();
+        assert!(
+            heartbeats >= 3,
+            "expected >=3 Converting heartbeats during takeover, got {heartbeats}: {frames:?}"
+        );
+        assert_eq!(
+            frames.last(),
+            Some(&HelperMessage::Done {
+                id: 10,
+                text: "hello".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn run_dictation_precheck_accepts_tinyasr_config_and_keeps_heartbeat_during_stall() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "keytao-helper-tinyasr-run-{}-{now}",
+            std::process::id()
+        ));
+        let models_root = root.join("speech-models");
+        for (rel, payload) in [
+            ("tinyasr-zh/v1/zh.tzf", b"zh-pack".as_slice()),
+            ("tinyasr-lid/v1/tinylid.bin", b"lid"),
+            ("tinyasr-vad/v1/silero_vad.onnx", b"vad"),
+        ] {
+            let p = models_root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, payload).unwrap();
+        }
+        let cfg_path = models_root.join("tinyasr/0123456789abcdef/tinyasr.json");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            r#"{"format":"tinyasr-config-1","languages":[{"id":"zh","code":"zh-Hans","lid":"zh","pack":"tinyasr-zh/v1/zh.tzf"}],"lid":"tinyasr-lid/v1/tinylid.bin","vad":"tinyasr-vad/v1/silero_vad.onnx"}"#,
+        )
+        .unwrap();
+
+        // Pre-check accepts the config and emits Ready + periodic Update heartbeats while audio
+        // arrives even if recognition has not emitted an update yet (e.g. cold load / takeover).
+        let (_model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: cfg_path.clone(),
+            rx: model_rx,
+        });
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        let feeder = thread::spawn(move || {
+            for _ in 0..25 {
+                if stdin_tx
+                    .send(StdinEvent::Message(ClientMessage::Audio(vec![4000i16; 320])))
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+            let _ = stdin_tx.send(StdinEvent::Message(ClientMessage::Cancel { id: 11 }));
+        });
+        let mut out = Vec::new();
+        let outcome = run_dictation(
+            11,
+            cfg_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            DictationLimits::default(),
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        let _ = feeder.join();
+
+        let frames = decode_all_frames(&out);
+        assert!(matches!(frames.first(), Some(HelperMessage::Ready { id: 11 })));
+        let updates = frames
+            .iter()
+            .filter(|f| matches!(f, HelperMessage::Update { id: 11, .. }))
+            .count();
+        assert!(
+            updates >= 2,
+            "expected >=2 Update heartbeats during ~875 ms audio stream, got {updates}: {frames:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

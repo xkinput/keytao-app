@@ -14,15 +14,59 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use keytao_core::ai_shortcuts::{AiShortcutPlatform, VoiceEngine, read_voice_engine_for_platform};
 use keytao_theme::{
     voice_bar::{
         self, fade_state, layout_voice_bar, Size, VoiceBarButtonAction, VoiceBarInput,
-        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
+        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_ITEM_GAP, BAR_MAX_WIDTH, BAR_PADDING_X,
         VOICE_MODEL_DOWNLOAD_URI,
     },
     FontWeight,
 };
 use keytao_voice::{Dictation, HelperSpec, Phase};
+
+/// Offline voice engine selected on Linux (`SenseVoice` or `TinyASR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedVoiceEngine {
+    SenseVoice,
+    TinyAsr,
+}
+
+impl SelectedVoiceEngine {
+    /// Missing-model bar text naming the selected offline engine.
+    pub const fn missing_model_text(self) -> &'static str {
+        match self {
+            Self::TinyAsr => "还没有 TinyASR 模型",
+            Self::SenseVoice => "还没有 SenseVoice 模型",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const fn from_core(engine: VoiceEngine) -> Self {
+        match engine {
+            VoiceEngine::TinyAsr => Self::TinyAsr,
+            VoiceEngine::SenseVoice | VoiceEngine::System => Self::SenseVoice,
+        }
+    }
+}
+
+/// Resolve the selected Linux voice engine and its installed model path from
+/// `models_root` and `control_root` without cross-engine fallback.
+#[cfg(target_os = "linux")]
+pub fn resolve_selected_model_in(
+    models_root: &Path,
+    control_root: &Path,
+) -> (SelectedVoiceEngine, Option<PathBuf>) {
+    let engine = read_voice_engine_for_platform(control_root, AiShortcutPlatform::Linux);
+    let model = keytao_core::speech_models::read_selected(
+        models_root,
+        control_root,
+        AiShortcutPlatform::Linux,
+    )
+    .map(|installed| installed.model_path);
+    (SelectedVoiceEngine::from_core(engine), model)
+}
 
 /// Executable name of the offline speech recognition helper sitting beside
 /// `keytao-ime`.
@@ -211,7 +255,14 @@ pub fn auxiliary_text_for_bar_phase(phase: VoiceBarPhase, text: &str) -> Option<
             }
         }
         VoiceBarPhase::NoPermission => Some("🎤 没有麦克风权限".to_owned()),
-        VoiceBarPhase::NoModel => Some("🎤 还没有语音模型".to_owned()),
+        VoiceBarPhase::NoModel => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Some("🎤 还没有语音模型".to_owned())
+            } else {
+                Some(format!("🎤 {trimmed}"))
+            }
+        }
         VoiceBarPhase::NoMicrophone => Some("🎤 没有找到麦克风".to_owned()),
         VoiceBarPhase::Failed => Some("🎤 没有识别成功".to_owned()),
     }
@@ -219,15 +270,107 @@ pub fn auxiliary_text_for_bar_phase(phase: VoiceBarPhase, text: &str) -> Option<
 
 /// Lay out the voice bar for Linux using the shared `keytao_theme::voice_bar`
 /// layout, omitting the `[去开启]` button on `NoPermission` because Linux has
-/// no common microphone permission settings page.
+/// no common microphone permission settings page, and applying engine-specific
+/// missing-model text when supplied on `NoModel`.
 pub fn layout_linux_voice_bar<F>(
     input: &VoiceBarInput<'_>,
-    measure_text: F,
+    mut measure_text: F,
 ) -> Option<VoiceBarLayout>
 where
     F: FnMut(&str, f32, FontWeight) -> Size,
 {
-    let mut layout = layout_voice_bar(input, measure_text)?;
+    let mut layout = layout_voice_bar(input, &mut measure_text)?;
+    let s = if input.scale.is_finite() && input.scale > 0.0 {
+        input.scale
+    } else {
+        1.0
+    };
+    if input.phase == VoiceBarPhase::NoModel {
+        let custom = input
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !custom.is_empty() {
+            let btn_w = layout
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    VoiceBarItem::Button { rect, .. } => Some(rect.width),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let pad_x = BAR_PADDING_X * s;
+            let item_gap = BAR_ITEM_GAP * s;
+            let max_w = BAR_MAX_WIDTH * s;
+            let right_pad = if btn_w > 0.0 {
+                (pad_x + voice_bar::BUTTON_MARGIN_RIGHT * s).max(0.0)
+            } else {
+                pad_x
+            };
+            let mut delta = 0.0f32;
+            for item in &mut layout.items {
+                if let VoiceBarItem::Text {
+                    text,
+                    x,
+                    y,
+                    width,
+                    height,
+                    clip,
+                    fade_left,
+                    font_size,
+                    weight,
+                    ..
+                } = item
+                {
+                    if *text == custom {
+                        break;
+                    }
+                    let raw = measure_text(&custom, *font_size, *weight);
+                    let measured_w = if raw.width.is_finite() && raw.width > 0.0 {
+                        raw.width
+                    } else {
+                        0.0
+                    };
+                    let measured_h = if raw.height.is_finite() && raw.height > 0.0 {
+                        raw.height.max(*font_size)
+                    } else {
+                        *font_size
+                    };
+                    let trailing = if btn_w > 0.0 {
+                        item_gap + btn_w + right_pad
+                    } else {
+                        pad_x
+                    };
+                    let available = (max_w - clip.x - trailing).max(0.0);
+                    let new_slot = measured_w.min(available);
+                    delta = new_slot - clip.width;
+                    *text = custom.clone();
+                    *width = measured_w;
+                    *height = measured_h;
+                    *y = (layout.size.height - measured_h) * 0.5;
+                    clip.width = new_slot;
+                    if measured_w > new_slot + 0.25 {
+                        *x = clip.x + clip.width - measured_w;
+                        *fade_left = (voice_bar::TEXT_FADE_LEFT_WIDTH * s).min(clip.width);
+                    } else {
+                        *x = clip.x;
+                        *fade_left = 0.0;
+                    }
+                    break;
+                }
+            }
+            if delta.abs() > 1e-4 {
+                for item in &mut layout.items {
+                    if let VoiceBarItem::Button { rect, text_x, .. } = item {
+                        rect.x += delta;
+                        *text_x += delta;
+                    }
+                }
+                layout.size.width = (layout.size.width + delta).clamp(1.0, max_w);
+            }
+        }
+    }
     if input.phase == VoiceBarPhase::NoPermission {
         let before_len = layout.items.len();
         layout.items.retain(|item| {
@@ -240,11 +383,6 @@ where
             )
         });
         if layout.items.len() != before_len {
-            let s = if input.scale.is_finite() && input.scale > 0.0 {
-                input.scale
-            } else {
-                1.0
-            };
             let pad_x = BAR_PADDING_X * s;
             let max_w = BAR_MAX_WIDTH * s;
             let mut content_right = pad_x;
@@ -469,6 +607,7 @@ struct PendingText {
 struct VoiceInner {
     dictation: Option<Dictation>,
     owner: Option<FieldId>,
+    selected_engine: Option<SelectedVoiceEngine>,
     composition_open: bool,
     pending_texts: VecDeque<PendingText>,
     next_pending_id: u64,
@@ -485,6 +624,7 @@ impl Default for VoiceInner {
         Self {
             dictation: None,
             owner: None,
+            selected_engine: None,
             composition_open: false,
             pending_texts: VecDeque::new(),
             next_pending_id: 1,
@@ -521,7 +661,7 @@ impl SessionMonitor for crate::session_watch::DbusSessionMonitor {
 pub struct DaemonVoice {
     inner: Mutex<VoiceInner>,
     helper_resolver: Box<dyn Fn() -> Option<HelperSpec> + Send + Sync>,
-    model_resolver: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    model_resolver: Box<dyn Fn() -> (Option<SelectedVoiceEngine>, Option<PathBuf>) + Send + Sync>,
     reduce_motion_resolver: Box<dyn Fn() -> bool + Send + Sync>,
     session_monitor: Option<Arc<dyn SessionMonitor>>,
     monitor_sync: Mutex<Option<u64>>,
@@ -605,7 +745,7 @@ impl DaemonVoice {
                 );
                 global().cancel_for_system_event(generation);
             }));
-        Self::with_resolvers_and_monitor(
+        Self::with_selected_resolvers_and_monitor(
             || {
                 #[cfg(test)]
                 if let Some((ref helper, _)) = *TEST_RESOLVERS
@@ -622,12 +762,18 @@ impl DaemonVoice {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                 {
-                    return model.clone();
+                    return (None, model.clone());
                 }
-                keytao_core::speech_models::read_default_installed(
-                    keytao_core::speech_models::SENSEVOICE_SMALL_ID,
-                )
-                .map(|installed| installed.model_path)
+                let Some(control_root) = keytao_core::default_user_data_dir() else {
+                    return (Some(SelectedVoiceEngine::SenseVoice), None);
+                };
+                let Some(models_root) = keytao_core::speech_models::default_models_dir() else {
+                    let engine =
+                        read_voice_engine_for_platform(&control_root, AiShortcutPlatform::Linux);
+                    return (Some(SelectedVoiceEngine::from_core(engine)), None);
+                };
+                let (engine, model) = resolve_selected_model_in(&models_root, &control_root);
+                (Some(engine), model)
             },
             system_reduce_motion,
             Some(monitor),
@@ -644,6 +790,26 @@ impl DaemonVoice {
         Self::with_resolvers_and_monitor(helper_resolver, model_resolver, reduce_motion, None)
     }
 
+    #[cfg(test)]
+    pub fn with_selected_resolvers<H, M, R>(
+        helper_resolver: H,
+        model_resolver: M,
+        reduce_motion: R,
+    ) -> Self
+    where
+        H: Fn() -> Option<HelperSpec> + Send + Sync + 'static,
+        M: Fn() -> (Option<SelectedVoiceEngine>, Option<PathBuf>) + Send + Sync + 'static,
+        R: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self::with_selected_resolvers_and_monitor(
+            helper_resolver,
+            model_resolver,
+            reduce_motion,
+            None,
+        )
+    }
+
+    #[cfg(test)]
     pub fn with_resolvers_and_monitor<H, M, R>(
         helper_resolver: H,
         model_resolver: M,
@@ -653,6 +819,25 @@ impl DaemonVoice {
     where
         H: Fn() -> Option<HelperSpec> + Send + Sync + 'static,
         M: Fn() -> Option<PathBuf> + Send + Sync + 'static,
+        R: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self::with_selected_resolvers_and_monitor(
+            helper_resolver,
+            move || (None, model_resolver()),
+            reduce_motion,
+            session_monitor,
+        )
+    }
+
+    pub fn with_selected_resolvers_and_monitor<H, M, R>(
+        helper_resolver: H,
+        model_resolver: M,
+        reduce_motion: R,
+        session_monitor: Option<Arc<dyn SessionMonitor>>,
+    ) -> Self
+    where
+        H: Fn() -> Option<HelperSpec> + Send + Sync + 'static,
+        M: Fn() -> (Option<SelectedVoiceEngine>, Option<PathBuf>) + Send + Sync + 'static,
         R: Fn() -> bool + Send + Sync + 'static,
     {
         Self {
@@ -879,7 +1064,7 @@ impl DaemonVoice {
             None
         };
         let reduce_motion = (self.reduce_motion_resolver)();
-        let model = (self.model_resolver)();
+        let (selected_engine, model) = (self.model_resolver)();
 
         let (outcome, sync_monitor) = {
             let mut inner = self.lock();
@@ -900,6 +1085,7 @@ impl DaemonVoice {
             }
             inner.reduce_motion = reduce_motion;
             inner.owner = Some(field);
+            inner.selected_engine = selected_engine;
             inner.composition_open = false;
             if let Some(d) = inner.dictation.as_mut() {
                 d.toggle(model.as_deref());
@@ -1263,12 +1449,21 @@ impl DaemonVoice {
         }
 
         let target_visible = view.phase != Phase::Hidden && !composition_open;
+        let resolved_text = if view.phase == Phase::NoModel && view.text.is_empty() {
+            inner
+                .selected_engine
+                .map(SelectedVoiceEngine::missing_model_text)
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            view.text.clone()
+        };
         let reduce_motion = inner.reduce_motion;
         if target_visible {
             let content = VisibleContent {
                 dictation: view.dictation,
                 phase: phase_to_bar_phase(view.phase),
-                text: view.text.clone(),
+                text: resolved_text.clone(),
                 level: view.level,
             };
             inner.last_visible = Some(content);
@@ -1352,7 +1547,7 @@ impl DaemonVoice {
         };
 
         let auxiliary_text = if target_visible {
-            auxiliary_text(view.phase, &view.text)
+            auxiliary_text(view.phase, &resolved_text)
         } else {
             None
         };
@@ -2536,6 +2731,410 @@ if f:
         assert_eq!(monitor.stops.load(Ordering::Acquire), 2);
 
         voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_manifest_json(
+        models_root: &Path,
+        id: &str,
+        version: &str,
+        dir: &str,
+        file_name: &str,
+        size: u64,
+        sha256: &str,
+        format: &str,
+    ) {
+        let json = format!(
+            r#"{{"version":"{version}","dir":"{dir}","fileName":"{file_name}","size":{size},"sha256":"{sha256}","format":"{format}"}}"#
+        );
+        std::fs::write(
+            keytao_core::speech_models::manifest_path(models_root, id).unwrap(),
+            json,
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_test_sensevoice(models_root: &Path) -> PathBuf {
+        use keytao_core::speech_models::{
+            SENSEVOICE_SMALL_FILE, SENSEVOICE_SMALL_FORMAT, SENSEVOICE_SMALL_ID, version_dir,
+        };
+        let ver = version_dir(models_root, SENSEVOICE_SMALL_ID, "sv1").unwrap();
+        std::fs::create_dir_all(&ver).unwrap();
+        let file = ver.join(SENSEVOICE_SMALL_FILE);
+        std::fs::write(&file, b"sv-model").unwrap();
+        write_manifest_json(
+            models_root,
+            SENSEVOICE_SMALL_ID,
+            "sv1",
+            "sv1",
+            SENSEVOICE_SMALL_FILE,
+            8,
+            &"a".repeat(64),
+            SENSEVOICE_SMALL_FORMAT,
+        );
+        file
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_test_tinyasr(models_root: &Path, include_en: bool) -> PathBuf {
+        use keytao_core::speech_models::{
+            TINYASR_CONFIG_FILE, TINYASR_CONFIG_FORMAT, TINYASR_ID, version_dir,
+        };
+        use keytao_core::tinyasr::{
+            TINYASR_LID_FILE, TINYASR_LID_FORMAT, TINYASR_LID_ID, TINYASR_PACK_FORMAT,
+            TINYASR_VAD_FILE, TINYASR_VAD_FORMAT, TINYASR_VAD_ID, TinyAsrConfig,
+            TinyAsrConfigLanguage, ZH_SIMPLIFIED_CODE, write_config_to_path,
+        };
+        let mut items: Vec<(&str, &str, &str, &[u8], &str)> = vec![
+            ("tinyasr-zh", "p1", "zh.tzf", b"zh-pack", TINYASR_PACK_FORMAT),
+            (TINYASR_LID_ID, "l1", TINYASR_LID_FILE, b"lid", TINYASR_LID_FORMAT),
+            (TINYASR_VAD_ID, "d1", TINYASR_VAD_FILE, b"vad", TINYASR_VAD_FORMAT),
+        ];
+        if include_en {
+            items.push((
+                "tinyasr-en-es-it-pt",
+                "p2",
+                "en-es-it-pt.tzf",
+                b"en-pack",
+                TINYASR_PACK_FORMAT,
+            ));
+        }
+        let sha_b = "b".repeat(64);
+        for (id, d, f, payload, fmt) in items {
+            let ver = version_dir(models_root, id, d).unwrap();
+            std::fs::create_dir_all(&ver).unwrap();
+            std::fs::write(ver.join(f), payload).unwrap();
+            write_manifest_json(models_root, id, d, d, f, payload.len() as u64, &sha_b, fmt);
+        }
+        let mut languages = vec![TinyAsrConfigLanguage {
+            id: "zh".into(),
+            code: ZH_SIMPLIFIED_CODE.into(),
+            lid: "zh".into(),
+            pack: "tinyasr-zh/p1/zh.tzf".into(),
+        }];
+        if include_en {
+            languages.push(TinyAsrConfigLanguage {
+                id: "en".into(),
+                code: "en".into(),
+                lid: "en".into(),
+                pack: "tinyasr-en-es-it-pt/p2/en-es-it-pt.tzf".into(),
+            });
+        }
+        let cfg = TinyAsrConfig {
+            format: TINYASR_CONFIG_FORMAT.into(),
+            languages,
+            lid: format!("{TINYASR_LID_ID}/l1/{TINYASR_LID_FILE}"),
+            vad: format!("{TINYASR_VAD_ID}/d1/{TINYASR_VAD_FILE}"),
+        };
+        let (bytes, version, sha256) = cfg.content_version().unwrap();
+        let ver = version_dir(models_root, TINYASR_ID, &version).unwrap();
+        std::fs::create_dir_all(&ver).unwrap();
+        let cfg_path = ver.join(TINYASR_CONFIG_FILE);
+        write_config_to_path(&cfg, &cfg_path).unwrap();
+        write_manifest_json(
+            models_root,
+            TINYASR_ID,
+            &version,
+            &version,
+            TINYASR_CONFIG_FILE,
+            bytes.len() as u64,
+            &sha256,
+            TINYASR_CONFIG_FORMAT,
+        );
+        cfg_path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_voice_setting(control_root: &Path, raw: Option<&str>) {
+        let p = control_root.join("keytao-ime.json");
+        match raw {
+            None => {
+                let _ = std::fs::remove_file(&p);
+            }
+            Some(v) => std::fs::write(&p, format!(r#"{{"voiceEngine":"{v}"}}"#)).unwrap(),
+        }
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-linux-voice-{label}-{}-{now}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_core_selection_matrix_covers_missing_sensevoice_tinyasr_nonsense() {
+        let dir = temp_test_dir("linux-tinyasr-matrix");
+        let control = dir.join("control");
+        let m_none = dir.join("m-none");
+        let m_sv = dir.join("m-sv");
+        let m_ta = dir.join("m-ta");
+        let m_both = dir.join("m-both");
+        for d in [&control, &m_none, &m_sv, &m_ta, &m_both] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sv_only = write_test_sensevoice(&m_sv);
+        let ta_only = write_test_tinyasr(&m_ta, false);
+        let sv_both = write_test_sensevoice(&m_both);
+        let ta_both = write_test_tinyasr(&m_both, false);
+
+        for (setting, exp_eng, exp_none, exp_sv, exp_ta, exp_both) in [
+            (
+                None,
+                SelectedVoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("sensevoice"),
+                SelectedVoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("nonsense"),
+                SelectedVoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("system"),
+                SelectedVoiceEngine::SenseVoice,
+                None,
+                Some(sv_only.clone()),
+                None,
+                Some(sv_both.clone()),
+            ),
+            (
+                Some("tinyasr"),
+                SelectedVoiceEngine::TinyAsr,
+                None,
+                None,
+                Some(ta_only.clone()),
+                Some(ta_both.clone()),
+            ),
+        ] {
+            write_voice_setting(&control, setting);
+            assert_eq!(resolve_selected_model_in(&m_none, &control), (exp_eng, exp_none));
+            assert_eq!(resolve_selected_model_in(&m_sv, &control), (exp_eng, exp_sv));
+            assert_eq!(resolve_selected_model_in(&m_ta, &control), (exp_eng, exp_ta));
+            assert_eq!(resolve_selected_model_in(&m_both, &control), (exp_eng, exp_both));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_layout_missing_model_switch_between_dictations_and_takeover_replacement() {
+        let dir = temp_test_dir("linux-tinyasr-live");
+
+        // 1. Linux bar layout & GNOME auxiliary text include the chosen engine name on NoModel.
+        let theme = keytao_theme::ResolvedImeTheme::default();
+        let layout_ta = layout_linux_voice_bar(
+            &VoiceBarInput {
+                theme: &theme,
+                scale: 1.0,
+                phase: VoiceBarPhase::NoModel,
+                text: SelectedVoiceEngine::TinyAsr.missing_model_text(),
+                level: 0.0,
+                time: Duration::ZERO,
+                reduce_motion: true,
+            },
+            |s, px, _| Size {
+                width: s.chars().count() as f32 * (px * 0.6),
+                height: px,
+            },
+        )
+        .unwrap();
+        let text_item = layout_ta.items.iter().find_map(|item| match item {
+            VoiceBarItem::Text { text, clip, .. } => Some((text.clone(), *clip)),
+            _ => None,
+        });
+        let btn_item = layout_ta.items.iter().find_map(|item| match item {
+            VoiceBarItem::Button { rect, action, .. } => Some((*rect, *action)),
+            _ => None,
+        });
+        assert_eq!(
+            text_item.as_ref().map(|(t, _)| t.as_str()),
+            Some("还没有 TinyASR 模型")
+        );
+        let (_, text_clip) = text_item.unwrap();
+        let (btn_rect, btn_action) = btn_item.unwrap();
+        assert_eq!(btn_action, VoiceBarButtonAction::OpenModelDownload);
+        assert!(btn_rect.x >= text_clip.right());
+        assert!(layout_ta.size.width <= BAR_MAX_WIDTH);
+        assert_eq!(
+            auxiliary_text(Phase::NoModel, "还没有 TinyASR 模型").as_deref(),
+            Some("🎤 还没有 TinyASR 模型")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::NoModel, "还没有 SenseVoice 模型").as_deref(),
+            Some("🎤 还没有 SenseVoice 模型")
+        );
+        assert_eq!(
+            auxiliary_text(Phase::NoModel, "").as_deref(),
+            Some("🎤 还没有语音模型")
+        );
+
+        // 2. Live DaemonVoice: missing model engine names, switch engine & TinyASR language
+        //    config path between dictations without restart, and takeover text replacement.
+        let log_path = dir.join("starts.log");
+        let log_str = log_path.to_string_lossy().replace('\\', "\\\\");
+        let body = format!(
+            r#"{}log = open(r'{log_str}', 'a', buffering=1)
+while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        log.write(msg['model'] + '\n')
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': '旧中文', 'open': '草稿', 'level': 0.5, 'heard': True}})
+        time.sleep(0.03)
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': 'hi', 'open': '', 'level': 0.4, 'heard': True}})
+    elif kind == FRAME_FINISH:
+        did = msg['id']
+        send_frame(FRAME_CONVERTING, {{'id': did, 'text': 'hi'}})
+        send_frame(FRAME_DONE, {{'id': did, 'text': 'hello takeover'}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (helper_dir, script) = fake_helper_script(&body);
+        let script_cl = script.clone();
+        let selected: Arc<Mutex<(Option<SelectedVoiceEngine>, Option<PathBuf>)>> =
+            Arc::new(Mutex::new((Some(SelectedVoiceEngine::SenseVoice), None)));
+        let selected_cl = Arc::clone(&selected);
+        let voice = DaemonVoice::with_selected_resolvers(
+            move || Some(helper_spec(&script_cl)),
+            move || selected_cl.lock().unwrap().clone(),
+            || true,
+        );
+
+        // Missing SenseVoice -> names SenseVoice in both bar and GNOME auxiliary text.
+        let ToggleOutcome::Handled(t_sv_missing) = voice.on_voice_toggle(FIELD_A, true, true)
+        else {
+            panic!("expected Handled");
+        };
+        assert_eq!(
+            t_sv_missing.bar.as_ref().map(|b| b.phase),
+            Some(VoiceBarPhase::NoModel)
+        );
+        assert_eq!(
+            t_sv_missing.bar.as_ref().map(|b| b.text.as_str()),
+            Some("还没有 SenseVoice 模型")
+        );
+        assert_eq!(
+            t_sv_missing.auxiliary_text.as_deref(),
+            Some("🎤 还没有 SenseVoice 模型")
+        );
+        voice.end_field(FIELD_A);
+
+        // Missing TinyASR -> names TinyASR in both bar and GNOME auxiliary text.
+        *selected.lock().unwrap() = (Some(SelectedVoiceEngine::TinyAsr), None);
+        let ToggleOutcome::Handled(t_ta_missing) = voice.on_voice_toggle(FIELD_A, true, true)
+        else {
+            panic!("expected Handled");
+        };
+        assert_eq!(
+            t_ta_missing.bar.as_ref().map(|b| b.phase),
+            Some(VoiceBarPhase::NoModel)
+        );
+        assert_eq!(
+            t_ta_missing.bar.as_ref().map(|b| b.text.as_str()),
+            Some("还没有 TinyASR 模型")
+        );
+        assert_eq!(
+            t_ta_missing.auxiliary_text.as_deref(),
+            Some("🎤 还没有 TinyASR 模型")
+        );
+        voice.end_field(FIELD_A);
+
+        let sv_path = dir.join("sensevoice-small/sv1/sensevoice-small-q8.gguf");
+        let ta_v1 = dir.join("tinyasr/1111111111111111/tinyasr.json");
+        let ta_v2 = dir.join("tinyasr/2222222222222222/tinyasr.json");
+
+        // Dictation 1: SenseVoice + takeover text replacement.
+        *selected.lock().unwrap() = (Some(SelectedVoiceEngine::SenseVoice), Some(sv_path.clone()));
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        let listening = wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening && b.text == "hi")
+        });
+        assert_eq!(listening.auxiliary_text.as_deref(), Some("🎤 hi"));
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        let done = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
+        let Some(VoiceCommitAction::WriteText { id, text }) = done.commit else {
+            panic!("expected WriteText");
+        };
+        assert_eq!(text, "hello takeover");
+        voice.report_commit_result(FIELD_A, id, true);
+
+        // Dictation 2: switch to TinyASR (v1) without restarting DaemonVoice.
+        *selected.lock().unwrap() = (Some(SelectedVoiceEngine::TinyAsr), Some(ta_v1.clone()));
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        voice.end_field(FIELD_A);
+
+        // Dictation 3: TinyASR languages changed (v2) without restarting DaemonVoice.
+        *selected.lock().unwrap() = (Some(SelectedVoiceEngine::TinyAsr), Some(ta_v2.clone()));
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        voice.end_field(FIELD_A);
+
+        voice.shutdown();
+
+        let starts: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                sv_path.to_string_lossy().into_owned(),
+                ta_v1.to_string_lossy().into_owned(),
+                ta_v2.to_string_lossy().into_owned(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&helper_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -269,12 +269,40 @@ final class KeyTaoAiShortcutsStore {
 enum KeyTaoVoiceEngine: String, Equatable {
     case system = "system"
     case senseVoice = "sensevoice"
+    case tinyasr = "tinyasr"
+
+    var isOffline: Bool {
+        switch self {
+        case .system:
+            return false
+        case .senseVoice, .tinyasr:
+            return true
+        }
+    }
+
+    var missingModelText: String? {
+        switch self {
+        case .system:
+            return nil
+        case .senseVoice:
+            return "还没有 SenseVoice 模型"
+        case .tinyasr:
+            return "还没有 TinyASR 模型"
+        }
+    }
 
     static func fromSetting(_ raw: String?) -> KeyTaoVoiceEngine {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
             return .system
         }
-        return trimmed == "sensevoice" ? .senseVoice : .system
+        switch trimmed {
+        case "sensevoice":
+            return .senseVoice
+        case "tinyasr":
+            return .tinyasr
+        default:
+            return .system
+        }
     }
 
     static func read(fromUserDir userDir: String) -> KeyTaoVoiceEngine {
@@ -296,9 +324,30 @@ enum KeyTaoVoiceEngine: String, Equatable {
 final class KeyTaoVoiceEngineStore {
     static let shared = KeyTaoVoiceEngineStore()
 
+    private struct FileStamp {
+        let path: String
+        let mtime: Date?
+        let size: Int?
+        let fileID: NSObject?
+
+        func matches(path: String, mtime: Date?, size: Int?, fileID: NSObject?) -> Bool {
+            guard self.path == path, self.mtime == mtime, self.size == size else {
+                return false
+            }
+            switch (self.fileID, fileID) {
+            case (nil, nil):
+                return true
+            case let (lhs?, rhs?):
+                return lhs.isEqual(rhs)
+            default:
+                return false
+            }
+        }
+    }
+
     private let lock = NSLock()
     private var engine: KeyTaoVoiceEngine = .system
-    private var lastStamp: (path: String, mtime: Date?, size: Int?)?
+    private var lastStamp: FileStamp?
 
     private init() {}
 
@@ -321,12 +370,16 @@ final class KeyTaoVoiceEngineStore {
     func refresh(userDir: String) -> KeyTaoVoiceEngine {
         let path = (userDir as NSString).appendingPathComponent("keytao-ime.json")
         let url = URL(fileURLWithPath: path)
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let values = try? url.resourceValues(
+            forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey]
+        )
         let mtime = values?.contentModificationDate
         let size = values?.fileSize
+        let fileID = values?.fileResourceIdentifier as? NSObject
 
         lock.lock()
-        if let stamp = lastStamp, stamp.path == path, stamp.mtime == mtime, stamp.size == size {
+        if let stamp = lastStamp,
+           stamp.matches(path: path, mtime: mtime, size: size, fileID: fileID) {
             let cached = engine
             lock.unlock()
             return cached
@@ -336,7 +389,7 @@ final class KeyTaoVoiceEngineStore {
         let resolved = KeyTaoVoiceEngine.read(fromUserDir: userDir)
         lock.lock()
         engine = resolved
-        lastStamp = (path, mtime, size)
+        lastStamp = FileStamp(path: path, mtime: mtime, size: size, fileID: fileID)
         lock.unlock()
         return resolved
     }
