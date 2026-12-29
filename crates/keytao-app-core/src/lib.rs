@@ -136,6 +136,12 @@ fn test_write_hooks() -> &'static Mutex<BTreeMap<PathBuf, TestWriteHook>> {
     HOOKS.get_or_init(Mutex::default)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveSpeechDownload {
+    SenseVoice { done: u64, total: u64 },
+    TinyAsr { language: String, done: u64, total: u64 },
+}
+
 pub struct Core {
     self_ref: Weak<Self>,
     env: AppEnv,
@@ -145,7 +151,7 @@ pub struct Core {
     prediction_auth_root: Mutex<Option<PathBuf>>,
     download_cancel: tokio::sync::watch::Sender<u64>,
     speech_download_cancel: tokio::sync::watch::Sender<u64>,
-    speech_download_progress: Mutex<Option<(u64, u64)>>,
+    speech_download_progress: Mutex<Option<ActiveSpeechDownload>>,
     pub(crate) speech_model_lock: tokio::sync::Mutex<()>,
     app_update_package: tokio::sync::Mutex<Option<update::VerifiedPackage>>,
     pub(crate) pending_package: Mutex<()>,
@@ -266,17 +272,52 @@ impl Core {
     }
 
     pub(crate) fn speech_download_progress(&self) -> Option<(u64, u64)> {
-        *self
+        match self
             .speech_download_progress
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            Some(ActiveSpeechDownload::SenseVoice { done, total }) => Some((*done, *total)),
+            _ => None,
+        }
     }
 
     pub(crate) fn set_speech_download_progress(&self, progress: Option<(u64, u64)>) {
         *self
             .speech_download_progress
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = progress;
+            .unwrap_or_else(|error| error.into_inner()) = progress
+            .map(|(done, total)| ActiveSpeechDownload::SenseVoice { done, total });
+    }
+
+    pub(crate) fn tinyasr_download_progress(&self) -> Option<(String, u64, u64)> {
+        match self
+            .speech_download_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            Some(ActiveSpeechDownload::TinyAsr {
+                language,
+                done,
+                total,
+            }) => Some((language.clone(), *done, *total)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_tinyasr_download_progress(&self, progress: Option<(String, u64, u64)>) {
+        *self
+            .speech_download_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = progress.map(|(language, done, total)| {
+            ActiveSpeechDownload::TinyAsr {
+                language,
+                done,
+                total,
+            }
+        });
     }
 
     pub fn state(&self) -> AppState {

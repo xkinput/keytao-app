@@ -38,18 +38,19 @@ use crate::{
 pub const DOWNLOAD_STAGE: &str = "speech-model-download";
 pub const DONE_STAGE: &str = "speech-model-done";
 
-const MAX_SPEECH_MODEL_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_SPEECH_MODEL_BYTES: u64 = 1024 * 1024 * 1024;
 const DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const MODEL_LOCK_FILE: &str = ".lock";
+pub(crate) const TINYASR_TX_LOCK_FILE: &str = ".tx.lock";
 const STAGING_PREFIX: &str = ".staging-";
 
 static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 static MODEL_DIR_LOCKS: OnceLock<InProcessLocks> = OnceLock::new();
 static STAGING_DIR_LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
-type DirRemover = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+pub(crate) type DirRemover = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
-fn default_dir_remover() -> DirRemover {
+pub(crate) fn default_dir_remover() -> DirRemover {
     Arc::new(|path: &Path| fs::remove_dir_all(path))
 }
 
@@ -119,18 +120,22 @@ fn classify_try_lock_result(result: Result<(), TryLockError>) -> io::Result<Opti
     }
 }
 
-struct ModelDirLock {
+pub(crate) struct ModelDirLock {
     file: Option<fs::File>,
     _in_process: InProcessLockGuard,
 }
 
 impl ModelDirLock {
-    fn lock(model_dir: &Path) -> Result<Self, String> {
+    pub(crate) fn lock(model_dir: &Path) -> Result<Self, String> {
+        Self::lock_named(model_dir, MODEL_LOCK_FILE)
+    }
+
+    pub(crate) fn lock_named(model_dir: &Path, lock_name: &str) -> Result<Self, String> {
         fs::create_dir_all(model_dir)
             .map_err(|_| "无法创建语音模型目录，请检查存储权限".to_owned())?;
-        let key = normalize_lock_key(model_dir);
+        let key = normalize_lock_key(model_dir).join(lock_name);
         let in_process = model_dir_locks().lock(key);
-        let lock_path = model_dir.join(MODEL_LOCK_FILE);
+        let lock_path = model_dir.join(lock_name);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -146,13 +151,17 @@ impl ModelDirLock {
         })
     }
 
-    fn try_lock(model_dir: &Path) -> Option<Self> {
+    pub(crate) fn try_lock(model_dir: &Path) -> Option<Self> {
+        Self::try_lock_named(model_dir, MODEL_LOCK_FILE)
+    }
+
+    pub(crate) fn try_lock_named(model_dir: &Path, lock_name: &str) -> Option<Self> {
         if !model_dir.is_dir() {
             return None;
         }
-        let key = normalize_lock_key(model_dir);
+        let key = normalize_lock_key(model_dir).join(lock_name);
         let in_process = model_dir_locks().try_lock(key)?;
-        let lock_path = model_dir.join(MODEL_LOCK_FILE);
+        let lock_path = model_dir.join(lock_name);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -217,14 +226,31 @@ pub fn models_root(core: &Core, user_root: Option<&Path>) -> PathBuf {
 pub fn prune_stale_files(core: &Core, user_root: Option<&Path>) {
     let root = models_root(core, user_root);
     prune_stale_files_in(&root, SENSEVOICE_SMALL_ID);
+    crate::tinyasr::prune_stale_files_in(&root);
 }
 
-fn prune_stale_files_in(models_root: &Path, model_id: &str) {
+pub(crate) fn prune_stale_files_in(models_root: &Path, model_id: &str) {
     prune_stale_files_in_with(models_root, model_id, &|path: &Path| fs::remove_dir_all(path));
 }
 
-fn prune_stale_files_in_with<R>(models_root: &Path, model_id: &str, remove_dir: &R)
+pub(crate) fn prune_stale_files_in_with<R>(models_root: &Path, model_id: &str, remove_dir: &R)
 where
+    R: Fn(&Path) -> io::Result<()> + ?Sized,
+{
+    prune_stale_files_in_for_table_with(
+        models_root,
+        model_id,
+        keytao_core::tinyasr::LANGUAGES,
+        remove_dir,
+    );
+}
+
+pub(crate) fn prune_stale_files_in_for_table_with<R>(
+    models_root: &Path,
+    model_id: &str,
+    table: &[keytao_core::tinyasr::TinyAsrLanguage],
+    remove_dir: &R,
+) where
     R: Fn(&Path) -> io::Result<()> + ?Sized,
 {
     let Some(model_dir) = core_speech::model_dir(models_root, model_id) else {
@@ -233,7 +259,7 @@ where
     let Some(_lock) = ModelDirLock::try_lock(&model_dir) else {
         return;
     };
-    prune_stale_files_locked(models_root, model_id, &model_dir, remove_dir);
+    prune_stale_files_locked_for(models_root, model_id, &model_dir, table, remove_dir);
 }
 
 fn is_staging_dir_live(path: &Path) -> bool {
@@ -262,10 +288,11 @@ fn is_staging_dir_live(path: &Path) -> bool {
     }
 }
 
-fn prune_stale_files_locked<R>(
+pub(crate) fn prune_stale_files_locked_for<R>(
     models_root: &Path,
     model_id: &str,
     model_dir: &Path,
+    table: &[keytao_core::tinyasr::TinyAsrLanguage],
     remove_dir: &R,
 ) where
     R: Fn(&Path) -> io::Result<()> + ?Sized,
@@ -273,7 +300,7 @@ fn prune_stale_files_locked<R>(
     let Ok(entries) = fs::read_dir(model_dir) else {
         return;
     };
-    let active_dir = core_speech::read_installed(models_root, model_id).map(|m| m.dir);
+    let active_dir = core_speech::read_installed_for(models_root, model_id, table).map(|m| m.dir);
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -281,6 +308,9 @@ fn prune_stale_files_locked<R>(
         };
         if name_str == INSTALLED_MANIFEST_FILE
             || name_str == MODEL_LOCK_FILE
+            || name_str == TINYASR_TX_LOCK_FILE
+            || (model_id == core_speech::TINYASR_ID
+                && name_str == keytao_core::tinyasr::TINYASR_LAST_LANGUAGE_FILE)
             || active_dir.as_deref() == Some(name_str)
         {
             continue;
@@ -571,7 +601,43 @@ fn commit_staging_dir<R>(
 where
     R: Fn(&Path) -> io::Result<()> + ?Sized,
 {
+    commit_staging_dir_for(
+        models_root,
+        SENSEVOICE_SMALL_ID,
+        model_dir,
+        stage_guard,
+        version,
+        file_name,
+        expected_size,
+        expected_sha256,
+        format,
+        keytao_core::tinyasr::LANGUAGES,
+        remove_dir,
+        &|_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_staging_dir_for<R, W>(
+    models_root: &Path,
+    model_id: &str,
+    model_dir: &Path,
+    stage_guard: &mut StagingDirGuard,
+    version: &str,
+    file_name: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    format: &str,
+    table: &[keytao_core::tinyasr::TinyAsrLanguage],
+    remove_dir: &R,
+    before_write: &W,
+) -> Result<String, String>
+where
+    R: Fn(&Path) -> io::Result<()> + ?Sized,
+    W: Fn(&str) -> Result<(), String> + ?Sized,
+{
     let _dir_lock = ModelDirLock::lock(model_dir)?;
+    before_write("rename_staging")?;
     let staging_path = stage_guard.prepare_for_rename()?;
     let dir_name = choose_available_version_dir(model_dir, version, expected_sha256)?;
     let target_dir = model_dir.join(&dir_name);
@@ -579,6 +645,7 @@ where
         .map_err(|_| "保存语音模型失败，请检查存储空间后重试".to_owned())?;
     stage_guard.disarm();
 
+    before_write("write_manifest")?;
     let manifest = InstalledSpeechModelManifest {
         version: version.to_owned(),
         dir: dir_name.clone(),
@@ -589,7 +656,7 @@ where
     };
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).map_err(|_| "保存语音模型记录失败".to_owned())?;
-    let manifest_file = core_speech::manifest_path(models_root, SENSEVOICE_SMALL_ID)
+    let manifest_file = core_speech::manifest_path(models_root, model_id)
         .ok_or_else(|| "语音模型记录路径无效".to_owned())?;
     if let Err(error) = keytao_core::write_file_atomic(&manifest_file, &manifest_bytes) {
         let _ = remove_dir(&target_dir);
@@ -597,10 +664,104 @@ where
         return Err("保存语音模型记录失败，请重试".into());
     }
 
+    before_write("prune_after_commit")?;
     // Best-effort removal of superseded versions and unlocked staging folders;
     // on Windows an open/mapped old file is left for startup cleanup.
-    prune_stale_files_locked(models_root, SENSEVOICE_SMALL_ID, model_dir, remove_dir);
+    prune_stale_files_locked_for(models_root, model_id, model_dir, table, remove_dir);
     Ok(dir_name)
+}
+
+pub(crate) fn delete_model_dir_with<R, W>(
+    models_root: &Path,
+    model_id: &str,
+    table: &[keytao_core::tinyasr::TinyAsrLanguage],
+    remove_dir: &R,
+    before_write: &W,
+) -> Result<(), String>
+where
+    R: Fn(&Path) -> io::Result<()> + ?Sized,
+    W: Fn(&str) -> Result<(), String> + ?Sized,
+{
+    let model_dir = core_speech::model_dir(models_root, model_id)
+        .ok_or_else(|| "语音模型目录无效".to_owned())?;
+    if !model_dir.is_dir() {
+        return Ok(());
+    }
+    let _dir_lock = ModelDirLock::lock(&model_dir)?;
+    before_write("remove_manifest")?;
+    let manifest_file = core_speech::manifest_path(models_root, model_id)
+        .ok_or_else(|| "语音模型记录路径无效".to_owned())?;
+    match fs::remove_file(&manifest_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err("删除语音模型失败，请重试".into()),
+    }
+    before_write("prune_after_delete")?;
+    prune_stale_files_locked_for(models_root, model_id, &model_dir, table, remove_dir);
+    Ok(())
+}
+
+/// Streams a gzip file into `dest_path`, never writing more than `expected_size`
+/// unpacked bytes, then verifies exact unpacked size and SHA-256.
+pub(crate) fn unpack_gzip_verified(
+    packed: &mut fs::File,
+    dest_path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    use flate2::read::MultiGzDecoder;
+    use io::{BufReader, Read, Seek, Write};
+    use sha2::{Digest, Sha256};
+
+    if expected_size == 0 || expected_size > MAX_SPEECH_MODEL_BYTES {
+        return Err(crate::cdn::INVALID_FILE.into());
+    }
+    let expected_digest = crate::cdn::parse_sha256_hex(expected_sha256)
+        .ok_or_else(|| crate::cdn::INVALID_FILE.to_owned())?;
+    packed
+        .seek(io::SeekFrom::Start(0))
+        .map_err(|_| "读取下载临时文件失败，请重试".to_owned())?;
+
+    let mut decoder = MultiGzDecoder::new(BufReader::new(packed));
+    let mut dest = fs::File::create(dest_path)
+        .map_err(|_| "保存语音模型失败，请检查存储空间后重试".to_owned())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+
+    loop {
+        let remaining = expected_size - written;
+        if remaining == 0 {
+            let extra = decoder
+                .read(&mut buf[..1])
+                .map_err(|_| "下载文件解压失败，请重试".to_owned())?;
+            if extra > 0 {
+                return Err("下载文件超过预期大小，已中止".into());
+            }
+            break;
+        }
+        let max_read = remaining.min(buf.len() as u64) as usize;
+        let n = decoder
+            .read(&mut buf[..max_read])
+            .map_err(|_| "下载文件解压失败，请重试".to_owned())?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        hasher.update(&buf[..n]);
+        dest.write_all(&buf[..n])
+            .map_err(|_| "保存语音模型失败，请检查存储空间后重试".to_owned())?;
+    }
+
+    if written != expected_size {
+        return Err("下载文件解压大小与发布记录不符，请重试".into());
+    }
+    if hasher.finalize().as_slice() != expected_digest.as_slice() {
+        return Err(crate::cdn::DIGEST_MISMATCH.into());
+    }
+    dest.sync_all()
+        .map_err(|_| "保存语音模型失败，请检查存储空间后重试".to_owned())?;
+    Ok(())
 }
 
 /// Deletes the installed SenseVoice model.
@@ -619,21 +780,13 @@ async fn delete_with_remover(
     let _guard = core.speech_model_lock.lock().await;
     let root = models_root(core, user_root);
     let result: Result<(), String> = tokio::task::spawn_blocking(move || {
-        let model_dir = core_speech::model_dir(&root, SENSEVOICE_SMALL_ID)
-            .ok_or_else(|| "语音模型目录无效".to_owned())?;
-        if !model_dir.is_dir() {
-            return Ok(());
-        }
-        let _dir_lock = ModelDirLock::lock(&model_dir)?;
-        let manifest_file = core_speech::manifest_path(&root, SENSEVOICE_SMALL_ID)
-            .ok_or_else(|| "语音模型记录路径无效".to_owned())?;
-        match fs::remove_file(&manifest_file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err("删除语音模型失败，请重试".into()),
-        }
-        prune_stale_files_locked(&root, SENSEVOICE_SMALL_ID, &model_dir, &*remove_dir);
-        Ok(())
+        delete_model_dir_with(
+            &root,
+            SENSEVOICE_SMALL_ID,
+            keytao_core::tinyasr::LANGUAGES,
+            &*remove_dir,
+            &|_| Ok(()),
+        )
     })
     .await
     .map_err(|_| CoreError::Other("删除语音模型失败，请重试".into()))?;
@@ -641,7 +794,7 @@ async fn delete_with_remover(
     status(core, user_root, true).await
 }
 
-fn available_space_for_path(path: &Path) -> Result<u64, String> {
+pub(crate) fn available_space_for_path(path: &Path) -> Result<u64, String> {
     let mut probe = path;
     while !probe.exists() {
         let Some(parent) = probe.parent() else {
@@ -655,7 +808,7 @@ fn available_space_for_path(path: &Path) -> Result<u64, String> {
     wanxiang::available_disk_space(probe)
 }
 
-fn verify_free_space<F>(path: &Path, expected_size: u64, free_space: &F) -> Result<(), String>
+pub(crate) fn verify_free_space<F>(path: &Path, expected_size: u64, free_space: &F) -> Result<(), String>
 where
     F: Fn(&Path) -> Result<u64, String>,
 {
@@ -670,14 +823,14 @@ where
     Ok(())
 }
 
-fn progress_percent(done: u64, total: u64) -> u32 {
+pub(crate) fn progress_percent(done: u64, total: u64) -> u32 {
     done.saturating_mul(100)
         .checked_div(total)
         .unwrap_or(0)
         .min(100) as u32
 }
 
-fn emit_download_progress(core: &Core, done: u64, total: u64) {
+pub(crate) fn emit_download_progress(core: &Core, done: u64, total: u64) {
     let total_mb = total.div_ceil(1_000_000).max(1);
     let done_mb = ((done as f64) / 1_000_000.0).round() as u64;
     let done_mb = done_mb.min(total_mb);
@@ -688,7 +841,7 @@ fn emit_download_progress(core: &Core, done: u64, total: u64) {
     }));
 }
 
-fn short_chinese_error(error: String) -> String {
+pub(crate) fn short_chinese_error(error: String) -> String {
     if error == DOWNLOAD_CANCELLED {
         return error;
     }
@@ -812,7 +965,7 @@ fn choose_available_version_dir(
     Err("保存语音模型失败，请检查存储空间后重试".to_owned())
 }
 
-fn create_staging_dir(model_dir: &Path) -> Result<StagingDirGuard, String> {
+pub(crate) fn create_staging_dir(model_dir: &Path) -> Result<StagingDirGuard, String> {
     let _dir_lock = ModelDirLock::lock(model_dir)?;
     let pid = std::process::id();
     for _ in 0..32 {
@@ -879,14 +1032,14 @@ fn persist_or_copy(mut temp: tempfile::NamedTempFile, destination: &Path) -> Res
     }
 }
 
-struct StagingDirGuard {
+pub(crate) struct StagingDirGuard {
     path: Option<PathBuf>,
     lock_key: Option<PathBuf>,
     lock_file: Option<fs::File>,
 }
 
 impl StagingDirGuard {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.path.as_deref().expect("staging dir already disarmed")
     }
 

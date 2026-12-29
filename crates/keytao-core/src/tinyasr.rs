@@ -369,11 +369,20 @@ pub fn write_config_to_path(config: &TinyAsrConfig, config_path: &Path) -> Resul
     write_config_to_path_for(config, config_path, LANGUAGES)
 }
 
+/// Reads the installed TinyASR record and its validated config under `models_root`
+/// using `table`.
+pub fn read_installed_config_for(
+    models_root: &Path,
+    table: &[TinyAsrLanguage],
+) -> Option<(InstalledSpeechModel, TinyAsrConfig)> {
+    let installed = speech_models::read_installed_for(models_root, TINYASR_ID, table)?;
+    let config = read_config_from_path_for(&installed.model_path, table).ok()?;
+    Some((installed, config))
+}
+
 /// Reads the installed TinyASR record and its validated config under `models_root`.
 pub fn read_installed_config(models_root: &Path) -> Option<(InstalledSpeechModel, TinyAsrConfig)> {
-    let installed = speech_models::read_installed(models_root, TINYASR_ID)?;
-    let config = read_config_from_path(&installed.model_path).ok()?;
-    Some((installed, config))
+    read_installed_config_for(models_root, LANGUAGES)
 }
 
 #[cfg(test)]

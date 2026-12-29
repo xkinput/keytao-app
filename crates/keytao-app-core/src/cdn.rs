@@ -137,6 +137,10 @@ pub struct CdnEntry {
     pub source: String,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default, rename = "unpackedSize")]
+    pub unpacked_size: Option<u64>,
+    #[serde(default, rename = "unpackedSha256")]
+    pub unpacked_sha256: Option<String>,
     #[serde(flatten)]
     pub file: CdnFile,
 }
@@ -147,6 +151,8 @@ pub(crate) struct SpeechModelPackage {
     pub(crate) file_name: String,
     pub(crate) format: String,
     pub(crate) file: CdnFile,
+    pub(crate) unpacked_size: Option<u64>,
+    pub(crate) unpacked_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -335,6 +341,15 @@ pub(crate) async fn schemes_manifest() -> Result<SchemesManifest, String> {
     fetch_manifest_cached(&SCHEMES_CACHE, SCHEMES_MANIFEST_PATH).await
 }
 
+/// Returns the cached schemes manifest if fresh, without making a network request.
+pub(crate) async fn cached_schemes_manifest() -> Option<SchemesManifest> {
+    let base = base_url().ok()?;
+    let guard = SCHEMES_CACHE.lock().await;
+    let entry = guard.get(&base)?;
+    let (fetched_at, value) = entry.snapshot.as_ref()?;
+    (fetched_at.elapsed() < MANIFEST_CACHE_TTL).then(|| value.clone())
+}
+
 /// A failed download may come from an outdated manifest; the retry reads a new one.
 pub(crate) async fn forget_manifests() {
     let Ok(base) = base_url() else { return };
@@ -431,7 +446,39 @@ pub(crate) async fn speech_model_package(
         file_name: entry.file_name.trim().to_owned(),
         format: expected_format.to_owned(),
         file: entry.file,
+        unpacked_size: entry.unpacked_size,
+        unpacked_sha256: entry.unpacked_sha256,
     }))
+}
+
+/// Extracts a gzip-packed speech model package from a fetched manifest.
+/// An entry without `unpackedSize` (> 0), valid `unpackedSha256`, valid `CdnFile`,
+/// or with another `format` counts as not available (`None`).
+pub(crate) fn extract_packed_speech_model(
+    manifest: &SchemesManifest,
+    id: &str,
+    expected_format: &str,
+) -> Option<SpeechModelPackage> {
+    let entry = manifest.models.get(id)?;
+    let unpacked_size = entry.unpacked_size.filter(|&size| size > 0)?;
+    let unpacked_sha256 = entry
+        .unpacked_sha256
+        .as_deref()
+        .filter(|sha| parse_sha256_hex(sha).is_some())?;
+    if entry.format.as_deref() != Some(expected_format)
+        || entry.version.trim().is_empty()
+        || entry.file.request().is_err()
+    {
+        return None;
+    }
+    Some(SpeechModelPackage {
+        version: entry.version.trim().to_owned(),
+        file_name: entry.file_name.trim().to_owned(),
+        format: expected_format.to_owned(),
+        file: entry.file.clone(),
+        unpacked_size: Some(unpacked_size),
+        unpacked_sha256: Some(unpacked_sha256.to_ascii_lowercase()),
+    })
 }
 
 pub(crate) async fn git_package(repo_url: &str) -> Result<RemotePackage, String> {

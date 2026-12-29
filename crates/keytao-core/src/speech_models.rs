@@ -132,21 +132,50 @@ pub fn version_dir(models_root: &Path, model_id: &str, dir_name: &str) -> Option
 /// format, points to a symlink or missing file, or if the file size does not
 /// match the recorded byte size.
 pub fn read_installed(models_root: &Path, model_id: &str) -> Option<InstalledSpeechModel> {
+    read_installed_for(models_root, model_id, crate::tinyasr::LANGUAGES)
+}
+
+/// Reads and verifies the installed record for `model_id` under `models_root`,
+/// validating any TinyASR config or pack against `table`.
+pub fn read_installed_for(
+    models_root: &Path,
+    model_id: &str,
+    table: &[crate::tinyasr::TinyAsrLanguage],
+) -> Option<InstalledSpeechModel> {
     let manifest_file = manifest_path(models_root, model_id)?;
-    let meta = fs::symlink_metadata(&manifest_file).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_MANIFEST_BYTES {
-        return None;
+    let mut prev_bytes: Option<Vec<u8>> = None;
+    for _ in 0..4 {
+        let meta = fs::symlink_metadata(&manifest_file).ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_MANIFEST_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&manifest_file)
+            .ok()?
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return None;
+        }
+        if prev_bytes.as_deref() == Some(bytes.as_slice()) {
+            return None;
+        }
+        if let Some(installed) = verify_installed_manifest(models_root, model_id, table, &bytes) {
+            return Some(installed);
+        }
+        prev_bytes = Some(bytes);
     }
-    let mut bytes = Vec::new();
-    fs::File::open(&manifest_file)
-        .ok()?
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    let record: InstalledSpeechModelManifest = serde_json::from_slice(&bytes).ok()?;
+    None
+}
+
+fn verify_installed_manifest(
+    models_root: &Path,
+    model_id: &str,
+    table: &[crate::tinyasr::TinyAsrLanguage],
+    bytes: &[u8],
+) -> Option<InstalledSpeechModel> {
+    let record: InstalledSpeechModelManifest = serde_json::from_slice(bytes).ok()?;
     if record.version.trim().is_empty()
         || !is_safe_segment(&record.dir)
         || !is_safe_segment(&record.file_name)
@@ -172,7 +201,7 @@ pub fn read_installed(models_root: &Path, model_id: &str) -> Option<InstalledSpe
             return None;
         }
     } else if let Some(pack) = model_id.strip_prefix("tinyasr-") {
-        if !crate::tinyasr::is_known_pack(pack)
+        if !crate::tinyasr::is_known_pack_in(table, pack)
             || record.format != crate::tinyasr::TINYASR_PACK_FORMAT
         {
             return None;
@@ -193,7 +222,9 @@ pub fn read_installed(models_root: &Path, model_id: &str) -> Option<InstalledSpe
     {
         return None;
     }
-    if model_id == TINYASR_ID && crate::tinyasr::read_config_from_path(&model_path).is_err() {
+    if model_id == TINYASR_ID
+        && crate::tinyasr::read_config_from_path_for(&model_path, table).is_err()
+    {
         return None;
     }
     Some(InstalledSpeechModel {

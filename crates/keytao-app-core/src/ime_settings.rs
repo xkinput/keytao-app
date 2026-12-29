@@ -4375,4 +4375,102 @@ mod tests {
                 .unwrap();
         assert_eq!(unshadowed.hotkey, "F4");
     }
+
+    #[tokio::test]
+    async fn voice_engine_get_set_supports_tinyasr_on_desktop_and_ios() {
+        use keytao_core::ai_shortcuts::AiShortcutPlatform;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct Host {
+            root: PathBuf,
+            stamps: Arc<AtomicUsize>,
+        }
+
+        impl ImeHost for Host {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.root.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                self.stamps.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = Arc::new(AtomicUsize::new(0));
+        let host = Host {
+            root: dir.path().to_path_buf(),
+            stamps: stamps.clone(),
+        };
+
+        // iOS (Unsupported desktop shortcut platform) defaults to sensevoice.
+        assert_eq!(
+            get_voice_engine_for_platform(host.clone(), AiShortcutPlatform::Unsupported).unwrap(),
+            "sensevoice"
+        );
+        // Switching to tinyasr works on iOS and all desktop platforms.
+        for platform in [
+            AiShortcutPlatform::Unsupported,
+            AiShortcutPlatform::MacOs,
+            AiShortcutPlatform::Windows,
+            AiShortcutPlatform::Linux,
+        ] {
+            let saved = set_voice_engine_for_platform(host.clone(), platform, "tinyasr".into())
+                .await
+                .unwrap();
+            assert_eq!(saved, "tinyasr");
+            assert_eq!(
+                get_voice_engine_for_platform(host.clone(), platform).unwrap(),
+                "tinyasr"
+            );
+            let desktop = get_desktop_voice_settings_for_platform(host.clone(), platform).unwrap();
+            assert_eq!(desktop.engine, "tinyasr");
+        }
+        assert_eq!(stamps.load(Ordering::SeqCst), 4);
+
+        // Desktop set_desktop_voice_engine also persists tinyasr.
+        let desktop = set_desktop_voice_engine_for_platform(
+            host.clone(),
+            AiShortcutPlatform::MacOs,
+            "tinyasr".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(desktop.engine, "tinyasr");
+
+        // iOS normalizes system -> sensevoice and rejects unknown engines.
+        let ios_sys = set_voice_engine_for_platform(
+            host.clone(),
+            AiShortcutPlatform::Unsupported,
+            "system".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ios_sys, "sensevoice");
+        assert!(
+            set_voice_engine_for_platform(
+                host.clone(),
+                AiShortcutPlatform::Unsupported,
+                "invalid".into(),
+            )
+            .await
+            .is_err()
+        );
+    }
 }
