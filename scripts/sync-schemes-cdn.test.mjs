@@ -2982,8 +2982,8 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
   assert.ok(kagSrcEntries.includes(`upstream/rime-kagiroi-flick-${specs.kagiroi.flickCommit}.zip`))
   assert.ok(kagSrcEntries.includes("modified/kagiroi_flick.dict.yaml"))
   assert.ok(kagSrcEntries.includes("modified/kagiroi.schema.yaml"))
-  assert.ok(kagSrcEntries.includes("build-scripts/prebuilt-schemes.mjs"))
-  assert.ok(kagSrcEntries.includes("build-scripts/rime-deploy.c"))
+  assert.ok(kagSrcEntries.includes("build-scripts/scripts/lib/prebuilt-schemes.mjs"))
+  assert.ok(kagSrcEntries.includes("build-scripts/scripts/rime-deploy.c"))
 
   // Inspect jaroomaji zip contents
   const jarBuf = storage.objects.get(specs.jaroomaji.key).buffer

@@ -113,13 +113,25 @@ impl DeploymentLog {
             if file.seek(SeekFrom::Start(offset)).is_err() {
                 continue;
             }
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let Some((prefix, message)) = message_parts(&line, severity, level) else {
-                    continue;
-                };
-                let message = message.trim();
-                if message.is_empty()
-                    || (level == 'E' && self.is_harmless_missing_prebuilt_dict(message))
+            let mut lines = BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| {
+                    let (prefix, message) = message_parts(&line, severity, level)?;
+                    let message = message.trim();
+                    (!message.is_empty()).then(|| (prefix, message.to_owned()))
+                })
+                .peekable();
+            while let Some((prefix, message)) = lines.next() {
+                let message = message.as_str();
+                // An imported table needs its source even next to an old table: the
+                // failure that follows directly then has this line as its only reason.
+                let harmless = level == 'E'
+                    && self.is_harmless_missing_prebuilt_dict(message)
+                    && !lines
+                        .peek()
+                        .is_some_and(|(_, next)| next.ends_with("failed to compile."));
+                if harmless
                     || limit.is_some()
                         && recent
                             .iter()
@@ -420,6 +432,21 @@ mod tests {
         assert_eq!(
             window.summary(),
             "table format version 3 is no longer supported"
+        );
+
+        let logs_import = TempLog::new();
+        let window_import =
+            DeploymentLog::capture_with_table_dirs(logs_import.0.clone(), vec![prebuilt.0.clone()]);
+        logs_import.append(
+            "rime.keytao.20261230.42.ERROR.log",
+            concat!(
+                "[2026-12-30 02:01:00.000] [rime.keytao] [error] [dict_compiler.cc:180] source file '/tmp/kagiroi.dict.yaml' does not exist.\n",
+                "[2026-12-30 02:01:00.001] [rime.keytao] [error] [compile_unit.cc:228] unit 'mine' failed to compile.\n",
+            ),
+        );
+        assert_eq!(
+            window_import.first_error().as_deref(),
+            Some("source file '/tmp/kagiroi.dict.yaml' does not exist.")
         );
 
         let logs_no_table = TempLog::new();
