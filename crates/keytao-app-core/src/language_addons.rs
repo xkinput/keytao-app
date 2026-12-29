@@ -65,7 +65,7 @@ fn standard_language_installable(name: &str) -> bool {
 pub(crate) static KAGIROI: Addon = Addon {
     id: KAGIROI_ID,
     dictionary: KAGIROI_ID,
-    name: "カギロイ 日语",
+    name: "カギロイ",
     manifest: ".keytao-kagiroi.json",
     required: KAGIROI_REQUIRED,
     extra_archives: &[],
@@ -76,7 +76,7 @@ pub(crate) static KAGIROI: Addon = Addon {
 pub(crate) static JAROOMAJI: Addon = Addon {
     id: JAROOMAJI_ID,
     dictionary: JAROOMAJI_ID,
-    name: "Jaroomaji 日语",
+    name: "日本語ローマ字",
     manifest: ".keytao-jaroomaji.json",
     required: JAROOMAJI_REQUIRED,
     extra_archives: &[],
