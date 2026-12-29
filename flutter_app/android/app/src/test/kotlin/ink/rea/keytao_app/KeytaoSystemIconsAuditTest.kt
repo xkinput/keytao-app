@@ -140,8 +140,7 @@ class KeytaoSystemIconsAuditTest {
             .substringBefore("private fun candidateMenuActionLabel(")
         assertTrue("candidate menu must pass fallback text", drawMenuBody.contains("candidateMenuFallback"))
 
-        val drawVoiceBody = viewSource.substringAfter("private fun drawVoiceInputBar(")
-            .substringBefore("private fun previewContent(")
+        val drawVoiceBody = File(sourceDir, "KeytaoVoiceBarView.kt").readText().substringAfter("override fun onDraw(")
         assertTrue("voice bar close button must pass fallback text", drawVoiceBody.contains("FALLBACK_X"))
 
         // Every PUA icon glyph used across toolbar, search bar, expand, candidate menu, and voice bar has a non-PUA fallback.
