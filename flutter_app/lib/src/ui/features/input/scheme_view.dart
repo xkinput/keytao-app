@@ -96,6 +96,16 @@ class SchemeView {
   }
 }
 
+/// Short summary for [key], combining its catalog note with the CDN download
+/// size when available (never a hardcoded number).
+String? schemeCatalogSubtitle(AppController c, String key) {
+  final note = schemeCatalogSubtitles[key]?.trim();
+  if (note == null || note.isEmpty) return null;
+  final bytes = c.schemeDownloadSizes[key];
+  if (bytes == null || bytes <= BigInt.zero) return note;
+  return '$note · ${formatSetupDownloadSize(bytes)}';
+}
+
 const SchemeBadge inUseBadge = (
   label: '使用中',
   tone: Tone.accent,

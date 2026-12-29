@@ -250,6 +250,9 @@ enum OperationKind {
   rimeMint,
   rimeFrost,
   rimeLssp,
+  bopomofo,
+  kagiroi,
+  jaroomaji,
 }
 
 class RimeAddonSlot {
@@ -1244,6 +1247,33 @@ class AppController extends ChangeNotifier {
       core.rimeLsspStatus,
       core.manageRimeLssp,
     ),
+    'bopomofo': RimeAddonSlot._(
+      OperationKind.bopomofo,
+      AppStrings.bopomofo,
+      AppStrings.installBopomofoTooltip,
+      AppStrings.bopomofoInstalled,
+      AppStrings.bopomofoRemoved,
+      core.bopomofoStatus,
+      core.manageBopomofo,
+    ),
+    'kagiroi': RimeAddonSlot._(
+      OperationKind.kagiroi,
+      AppStrings.kagiroi,
+      AppStrings.installKagiroiTooltip,
+      AppStrings.kagiroiInstalled,
+      AppStrings.kagiroiRemoved,
+      core.kagiroiStatus,
+      core.manageKagiroi,
+    ),
+    'jaroomaji': RimeAddonSlot._(
+      OperationKind.jaroomaji,
+      AppStrings.jaroomaji,
+      AppStrings.installJaroomajiTooltip,
+      AppStrings.jaroomajiInstalled,
+      AppStrings.jaroomajiRemoved,
+      core.jaroomajiStatus,
+      core.manageJaroomaji,
+    ),
   });
   String? addonLatestVersion;
   static final _failedAddonUpdateCheck = Object();
@@ -1973,6 +2003,9 @@ class AppController extends ChangeNotifier {
                 'rime_mint' => 'rime_mint',
                 'rime_frost' => 'rime_frost',
                 'triple_pinyin_lssp' => 'triple_pinyin_lssp',
+                'kagiroi' || 'kagiroi_flick' => 'kagiroi',
+                'jaroomaji' => 'jaroomaji',
+                'bopomofo' || 'bopomofo_tw' => 'bopomofo',
                 _ => scheme,
               };
   }
@@ -2153,8 +2186,15 @@ class AppController extends ChangeNotifier {
   bool get isManagingLibjd => operation == OperationKind.libjd;
   bool get isImportingLibjd => isManagingLibjd && installingSchemeKey != null;
   bool get canCancelDownload =>
-      (isInstalling || isManagingLibjd) &&
-      installProgress?.stage == 'downloading';
+      ((isInstalling || isManagingLibjd) &&
+          installProgress?.stage == 'downloading') ||
+      (_managingRimeAddon != null &&
+          removingSchemeKey == null &&
+          _canCancelAddonProgress(_managingRimeAddon!.progress));
+
+  static bool _canCancelAddonProgress(InstallProgressDto? progress) =>
+      progress == null ||
+      (progress.stage.endsWith('-download') && progress.percent <= 50);
   bool get isDeploying => operation == OperationKind.deploy;
   bool get isManagingAddon => operation == OperationKind.addon;
   bool get isManagingWanxiang => operation == OperationKind.wanxiang;
@@ -4398,6 +4438,7 @@ class AppController extends ChangeNotifier {
     _addonCheckError = null;
     try {
       await refreshSchemeUpdates(forceAddonVersions: true);
+      unawaited(refreshSchemeDownloadSizes(force: true));
       if (!_disposed && _addonCheckError != null) {
         showToast('检查更新失败：$_addonCheckError');
       }
@@ -5192,8 +5233,8 @@ class AppController extends ChangeNotifier {
     var package = installedPackageFor(key);
     final addonStatus = switch (key) {
       'easy_en' => addon,
-      'rime_ice' => rimeAddons[key]!.status,
-      _ => null,
+      'wanxiang' => wanxiang,
+      _ => rimeAddons[key]?.status,
     };
     if (prefersLibjd &&
         (package?.hasPackageZip == true ||
@@ -7963,6 +8004,7 @@ class AppController extends ChangeNotifier {
   Future<bool> manageRimeAddon(String id, bool installed) => run(() async {
     final slot = rimeAddons[id]!;
     _addonUpdateChecks[id] = Object();
+    installingSchemeKey = installed ? id : null;
     removingSchemeKey = installed ? null : id;
     _startOperation(
       slot.operation,
@@ -7995,7 +8037,12 @@ class AppController extends ChangeNotifier {
             : '[ADDON] ${slot.title}已下载',
       ]);
     } catch (failure) {
-      slot.error = errorText(failure);
+      final message = errorText(failure);
+      if (message == AppStrings.downloadCancelled) {
+        progress = message;
+      } else {
+        slot.error = message;
+      }
       try {
         slot.status = await slot._readStatus();
       } catch (_) {}
@@ -8008,6 +8055,7 @@ class AppController extends ChangeNotifier {
       rethrow;
     } finally {
       if (id == 'rime_ice') deployingSchemeKey = null;
+      installingSchemeKey = null;
       removingSchemeKey = null;
       operation = null;
     }

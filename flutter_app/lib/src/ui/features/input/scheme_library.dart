@@ -64,6 +64,9 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     _c.addListener(_onControllerChanged);
     _reveal.addListener(_onRevealChanged);
     _onControllerChanged();
+    if (_c.bridgeReady && _c.schemeDownloadSizes.isEmpty) {
+      unawaited(_c.refreshSchemeDownloadSizes());
+    }
   }
 
   @override
@@ -147,8 +150,9 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     for (final entry in _c.rimeAddons.entries)
       if (entry.value.installed) entry.key,
     for (final package in _c.isolatedPackages)
-      if (_c.rimeAddons.containsKey(package.packageKey) ||
-          package.packageKey == 'wanxiang')
+      if ((_c.rimeAddons.containsKey(package.packageKey) &&
+              _c.rimeAddons[package.packageKey]?.status?.installed != false) ||
+          (package.packageKey == 'wanxiang' && _c.wanxiang?.installed != false))
         package.packageKey,
   };
 
@@ -376,7 +380,12 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     final downloaded = {
       for (final package in c.installedPackages)
         if (package.hasPackageZip) visibleKey(package.schemeKey),
-      for (final package in c.isolatedPackages) visibleKey(package.packageKey),
+      for (final package in c.isolatedPackages)
+        if (c.rimeAddons[package.packageKey]?.status?.installed != false &&
+            (package.packageKey != 'wanxiang' ||
+                c.wanxiang?.installed != false) &&
+            (package.packageKey != 'easy_en' || c.addon?.installed != false))
+          visibleKey(package.packageKey),
       ..._installedAddons,
       if (c.activeSchemeDownloaded || c.isUsingLibjd) activeKey,
     };

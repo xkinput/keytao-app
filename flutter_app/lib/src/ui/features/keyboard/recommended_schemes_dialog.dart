@@ -98,37 +98,64 @@ class _RecommendedSchemesDialogState extends State<_RecommendedSchemesDialog> {
     }
   }
 
-  Future<void> _install(RecommendedSchemeItem item) async {
+  Future<void> _install(
+    RecommendedSchemeItem item,
+    String targetKeyboardId,
+    bool targetKeyboardCurrent,
+  ) async {
     if (_switchingKey != null || _addingBundled != null || _c.busy) return;
     final pkg = item.packageKey;
     if (pkg.isEmpty) return;
     setState(() => _error = null);
+    var ok = false;
     if (isBundledSchemePackage(pkg)) {
       final choice = bundledSchemeChoiceFor(pkg);
       if (choice == null) return;
       setState(() => _addingBundled = pkg);
       try {
         await _c.addBundledScheme(choice);
+        ok = true;
       } catch (failure) {
         if (mounted) setState(() => _error = errorText(failure));
       } finally {
         if (mounted) setState(() => _addingBundled = null);
       }
+    } else {
+      try {
+        if (pkg == 'wanxiang') {
+          ok = await _c.manageWanxiang(true);
+        } else if (pkg == 'easy_en') {
+          ok = await _c.installAddon();
+        } else if (_c.rimeAddons.containsKey(pkg)) {
+          ok = await _c.manageRimeAddon(pkg, true);
+        } else {
+          ok = await _c.installSchemePackage(pkg);
+        }
+      } catch (failure) {
+        if (mounted) setState(() => _error = errorText(failure));
+      }
+    }
+    if (!ok) {
+      final slotError = pkg == 'wanxiang'
+          ? _c.wanxiangError
+          : pkg == 'easy_en'
+          ? _c.addonError
+          : _c.rimeAddons[pkg]?.error;
+      if (mounted && _error == null && slotError != null) {
+        setState(() => _error = slotError);
+      }
       return;
     }
-    try {
-      if (pkg == 'wanxiang') {
-        await _c.manageWanxiang(true);
-      } else if (pkg == 'easy_en') {
-        await _c.installAddon();
-      } else if (_c.rimeAddons.containsKey(pkg)) {
-        await _c.manageRimeAddon(pkg, true);
-      } else {
-        await _c.installSchemePackage(pkg);
-      }
-    } catch (failure) {
-      if (mounted) setState(() => _error = errorText(failure));
+    if (_c.hasPendingSchemaSelectionPrompt) {
+      _c.takePendingSchemaSelectionPrompt();
     }
+    if (!mounted) return;
+    final board = _keyboard;
+    final currentVariant = board.variants.isEmpty
+        ? null
+        : variantOf(board, targetKeyboardId);
+    final nowCurrent = currentVariant?.current ?? board.current;
+    await _switch(item, targetKeyboardId, nowCurrent);
   }
 
   ({SchemeJob? job, bool running, VoidCallback? cancel}) _installState(
@@ -158,9 +185,9 @@ class _RecommendedSchemesDialogState extends State<_RecommendedSchemesDialog> {
         when _c.operation == slot.operation) {
       final percent = slot.progress?.percent ?? 0;
       return (
-        job: percent > 0 ? downloadJob(percent) : null,
+        job: percent > 0 || _c.canCancelDownload ? downloadJob(percent) : null,
         running: true,
-        cancel: null,
+        cancel: _c.canCancelDownload ? _c.cancelDownload : null,
       );
     }
     if (schemeDownload(_c, pkg) case final dl?) {
@@ -247,7 +274,9 @@ class _RecommendedSchemesDialogState extends State<_RecommendedSchemesDialog> {
                     onSwitch: () => unawaited(
                       _switch(item, targetId, targetCurrent),
                     ),
-                    onInstall: () => unawaited(_install(item)),
+                    onInstall: () => unawaited(
+                      _install(item, targetId, targetCurrent),
+                    ),
                   ),
               ],
             ),

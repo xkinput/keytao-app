@@ -26,6 +26,9 @@ const schemeRepositoryUrls = {
   'rime_mint': 'https://github.com/Mintimate/oh-my-rime',
   'rime_frost': 'https://github.com/gaboolic/rime-frost',
   'rime_lssp': 'https://github.com/arsenali/rime-triple-pinyin-lssp',
+  'kagiroi': 'https://github.com/rimeinn/rime-kagiroi',
+  'jaroomaji': 'https://github.com/lazyfoxchan/rime-jaroomaji',
+  'bopomofo': 'https://github.com/rime/rime-bopomofo',
 };
 const recommendedSchemes = {
   'local-rime-wubi86': (
@@ -44,24 +47,12 @@ const recommendedSchemes = {
     name: '小鹤双拼',
     url: 'https://github.com/rime/rime-double-pinyin',
   ),
-  'bopomofo': (
-    name: '注音',
-    url: 'https://github.com/rime/rime-bopomofo',
-  ),
-  'kagiroi': (
-    name: 'カギロイ',
-    url: 'https://github.com/rimeinn/rime-kagiroi',
-  ),
-  'jaroomaji': (
-    name: '日本語ローマ字',
-    url: 'https://github.com/rime/rime-jaroomaji',
-  ),
 };
 
 const schemeCatalogSubtitles = {
-  'bopomofo': '地球拼音词库 · 0.6 MB',
-  'kagiroi': '整句转换 · 67 MB',
-  'jaroomaji': '按词转换 · 21 MB',
+  'bopomofo': '地球拼音词库',
+  'kagiroi': '整句转换',
+  'jaroomaji': '按词转换',
 };
 
 enum SchemeLibraryTag {
@@ -99,6 +90,9 @@ String schemeDisplayName(String key) {
     'rime_mint' => AppStrings.rimeMint,
     'rime_frost' => AppStrings.rimeFrost,
     'triple_pinyin_lssp' => AppStrings.rimeLssp,
+    'kagiroi' => AppStrings.kagiroi,
+    'jaroomaji' => AppStrings.jaroomaji,
+    'bopomofo' => AppStrings.bopomofo,
     _ =>
       schemes[normalized] ?? recommendedSchemes[normalized]?.name ?? normalized,
   };

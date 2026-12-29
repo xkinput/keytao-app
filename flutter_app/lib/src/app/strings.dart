@@ -58,6 +58,9 @@ abstract final class AppStrings {
   static const rimeFrost = '白霜拼音';
   static const rimeSnow = '冰雪键道';
   static const rimeLssp = '李氏三拼';
+  static const kagiroi = 'カギロイ';
+  static const jaroomaji = '日本語ローマ字';
+  static const bopomofo = '注音';
   static const wanxiangVariants = {
     'base': '基础版',
     'pure': '纯净',
@@ -101,6 +104,9 @@ abstract final class AppStrings {
   static const installRimeMintTooltip = '下载薄荷拼音';
   static const installRimeFrostTooltip = '下载白霜拼音';
   static const installRimeLsspTooltip = '下载李氏三拼';
+  static const installKagiroiTooltip = '下载カギロイ';
+  static const installJaroomajiTooltip = '下载日本語ローマ字';
+  static const installBopomofoTooltip = '下载注音';
   static const noSchemeForDeploy = '未安装方案，请先安装';
   static const componentMissing = '系统组件缺失';
   static const schemeMissing = '未安装方案';
@@ -230,6 +236,12 @@ abstract final class AppStrings {
   static const rimeFrostRemoved = '[ADDON] 白霜拼音已卸载';
   static const rimeLsspInstalled = '[ADDON] 李氏三拼已安装并部署';
   static const rimeLsspRemoved = '[ADDON] 李氏三拼已卸载';
+  static const kagiroiInstalled = '[ADDON] カギロイ已安装并部署';
+  static const kagiroiRemoved = '[ADDON] カギロイ已卸载';
+  static const jaroomajiInstalled = '[ADDON] 日本語ローマ字已安装并部署';
+  static const jaroomajiRemoved = '[ADDON] 日本語ローマ字已卸载';
+  static const bopomofoInstalled = '[ADDON] 注音已安装并部署';
+  static const bopomofoRemoved = '[ADDON] 注音已卸载';
 
   // Existing Flutter fallbacks retained for callers of the original controller.
   static const systemFailure = '系统操作失败';

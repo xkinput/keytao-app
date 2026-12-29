@@ -427,6 +427,9 @@ class RecommendedSchemeItem {
             'rime_mint',
             'rime_frost',
             'triple_pinyin_lssp',
+            'kagiroi',
+            'jaroomaji',
+            'bopomofo',
           }.contains(packageKey));
 }
 
