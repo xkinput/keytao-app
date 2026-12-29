@@ -24,8 +24,19 @@ struct MigrationMarker {
 }
 
 pub async fn ensure_before_write(core: &Core, root: &Path) -> Result<(), CoreError> {
-    let shared = crate::deploy::deploy_shared_data_dir(core, root);
-    migrate_if_needed(core, root, &shared).map(|_| ())
+    ensure_before_write_tracked(core, root).await.map(|_| ())
+}
+
+pub(crate) async fn ensure_before_write_tracked(core: &Core, root: &Path) -> Result<u64, CoreError> {
+    if let Err(error) = crate::rime_sync::ensure_installation(core, root) {
+        tracing::warn!(%error, "Rime installation metadata creation will retry");
+    }
+    if RuntimeDirs::migration_complete(root) {
+        return Ok(0);
+    }
+    AppOperation::run("migrate_scheme_packages", || {
+        migrate_if_needed_tracked(core, root).map(|(_, delta)| delta)
+    })
 }
 
 pub fn start_app(core: &Core, root: &Path) -> Result<(), CoreError> {
@@ -51,6 +62,10 @@ pub fn migrate_if_needed(core: &Core, root: &Path, _bundled: &Path) -> Result<bo
 }
 
 fn migrate_if_needed_inner(core: &Core, root: &Path) -> Result<bool, CoreError> {
+    migrate_if_needed_tracked(core, root).map(|(migrated, _)| migrated)
+}
+
+fn migrate_if_needed_tracked(core: &Core, root: &Path) -> Result<(bool, u64), CoreError> {
     if !RuntimeDirs::needs_migration(root) {
         if fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
             if let Ok(root) = checked_root(root) {
@@ -64,15 +79,16 @@ fn migrate_if_needed_inner(core: &Core, root: &Path) -> Result<bool, CoreError> 
                 });
             }
         }
-        return Ok(false);
+        return Ok((false, 0));
     }
     let root = checked_root(root)?;
     isolated_deploy::with_migration_lock(&root, || {
         if !RuntimeDirs::needs_migration(&root) {
-            return Ok(false);
+            return Ok((false, 0));
         }
-        backup_and_reset_to_isolated(core, &root).map_err(|error| error.to_string())?;
-        Ok(true)
+        let delta =
+            backup_and_reset_to_isolated(core, &root).map_err(|error| error.to_string())?;
+        Ok((true, delta))
     })
     .map_err(|error| {
         tracing::error!(%error, "Package directory backup migration failed");
@@ -161,7 +177,7 @@ pub fn dismiss_backup_notice(root: &Path) -> Result<(), CoreError> {
     .map_err(CoreError::Other)
 }
 
-fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<(), CoreError> {
+fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<u64, CoreError> {
     let _ = package_activation::recover(core);
     let marker_file = marker_path(root)?;
     let version_dir = fs::read(&marker_file)
@@ -207,7 +223,7 @@ fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<(), CoreErro
         move_store_entries(&store_root, &backup_subdirectory(&backup_dir.join(target_name))?)?;
     }
 
-    core.update_state(|state| {
+    let (_, revision_delta) = core.update_state_with_revision_delta(|state| {
         state.installed_packages.clear();
         state.active_scheme = None;
         state.last_deploy = None;
@@ -237,7 +253,7 @@ fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<(), CoreErro
 
     marker.version = RuntimeDirs::MIGRATION_VERSION;
     crate::scheme_files::write_file_atomic(&marker_file, &serde_json::to_vec(&marker)?)?;
-    Ok(())
+    Ok(revision_delta)
 }
 
 fn sanitize_version(raw: &str) -> String {

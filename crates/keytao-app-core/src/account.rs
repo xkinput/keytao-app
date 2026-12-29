@@ -195,7 +195,19 @@ impl<'a> ApiClient<'a> {
         body: Option<Value>,
     ) -> Result<Value, CoreError> {
         let client = build_client(self.core).map_err(CoreError::Other)?;
-        self.request_with_client(&client, method, path, body).await
+        self.request_with_client(&client, method, path, body, true)
+            .await
+    }
+
+    pub(crate) async fn request_allow_account_change_after_send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CoreError> {
+        let client = build_client(self.core).map_err(CoreError::Other)?;
+        self.request_with_client(&client, method, path, body, false)
+            .await
     }
 
     pub(crate) async fn send_raw(
@@ -205,7 +217,8 @@ impl<'a> ApiClient<'a> {
         body: Option<&Value>,
     ) -> Result<reqwest::Response, CoreError> {
         let client = build_client(self.core).map_err(CoreError::Other)?;
-        self.send_raw_with_client(&client, method, path, body).await
+        self.send_raw_with_client(&client, method, path, body, true)
+            .await
     }
 
     async fn send_raw_with_client(
@@ -214,6 +227,7 @@ impl<'a> ApiClient<'a> {
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
+        check_account_after_send: bool,
     ) -> Result<reqwest::Response, CoreError> {
         for attempt in 0..2 {
             let token = self.token()?;
@@ -232,7 +246,9 @@ impl<'a> ApiClient<'a> {
                 .await
                 .map_err(|error| CoreError::Network(error.to_string()))?;
             let status = response.status();
-            self.token()?;
+            if check_account_after_send || status == reqwest::StatusCode::UNAUTHORIZED {
+                self.token()?;
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 if attempt == 0 {
                     self.refresh(&token).await?;
@@ -252,9 +268,16 @@ impl<'a> ApiClient<'a> {
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
+        check_account_after_send: bool,
     ) -> Result<Value, CoreError> {
         let response = self
-            .send_raw_with_client(client, method.clone(), path, body.as_ref())
+            .send_raw_with_client(
+                client,
+                method.clone(),
+                path,
+                body.as_ref(),
+                check_account_after_send,
+            )
             .await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -854,6 +877,7 @@ async fn issue_website_session_at(
             reqwest::Method::POST,
             "/api/auth/app-webview-session",
             Some(serde_json::json!({ "origin": origin })),
+            true,
         )
         .await?;
     let app_token = api.token()?;

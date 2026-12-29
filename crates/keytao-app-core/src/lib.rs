@@ -319,30 +319,57 @@ impl Core {
     /// Serialize updates within this Core. The callback must not re-enter Core.
     /// Publish the snapshot only after the atomic file replacement succeeds.
     pub fn update_state(&self, update: impl FnOnce(&mut AppState)) -> Result<(), CoreError> {
+        self.update_state_with_revision_delta(update).map(|_| ())
+    }
+
+    pub(crate) fn update_state_and_snapshot(
+        &self,
+        update: impl FnOnce(&mut AppState),
+    ) -> Result<AppState, CoreError> {
+        self.update_state_with_revision_delta(update)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    pub(crate) fn update_state_with_revision_delta(
+        &self,
+        update: impl FnOnce(&mut AppState),
+    ) -> Result<(AppState, u64), CoreError> {
         let mut state = self.lock_state();
+        let before_revision = state.scheme_profile_revision;
         let mut next = state.clone();
         update(&mut next);
         if next.active_scheme != state.active_scheme {
             next.last_deploy = None;
         }
+        let synced_settings_changed = next.scheme_sync_settings != state.scheme_sync_settings
+            && crate::scheme_sync::sanitize_profile_settings(&next.scheme_sync_settings)
+                != crate::scheme_sync::sanitize_profile_settings(&state.scheme_sync_settings);
         if next.active_scheme != state.active_scheme
             || next.installed_packages != state.installed_packages
+            || synced_settings_changed
         {
             next.scheme_profile_dirty = true;
+            if next.scheme_profile_revision == before_revision {
+                next.scheme_profile_revision = next.scheme_profile_revision.wrapping_add(1);
+            }
         }
-        if state.authenticated_account_id() != next.authenticated_account_id() {
+        let auth_account_changed =
+            state.authenticated_account_id() != next.authenticated_account_id();
+        if auth_account_changed {
             // A restored or recreated app state must not adopt an earlier dictionary session.
             next.account_generation =
                 getrandom::u64().map_err(|e| CoreError::Other(e.to_string()))?;
         }
-        if state.user.as_ref().and_then(|user| user["id"].as_i64())
-            != next.user.as_ref().and_then(|user| user["id"].as_i64())
-        {
+        let user_id_changed = state.user.as_ref().and_then(|user| user["id"].as_i64())
+            != next.user.as_ref().and_then(|user| user["id"].as_i64());
+        if auth_account_changed || user_id_changed {
             next.scheme_cloud_ids.clear();
             next.last_scheme_sync_at = None;
             next.scheme_profile_dirty = false;
+            next.scheme_profile_revision = next.scheme_profile_revision.wrapping_add(1);
         }
-        if next != *state {
+        let delta = next.scheme_profile_revision.wrapping_sub(before_revision);
+        if next != *state || delta != 0 {
             next.save(&self.env.data_dir)?;
             if next.auth_token != state.auth_token {
                 let root = self
@@ -353,9 +380,9 @@ impl Core {
                     account::sync_prediction_auth(root, next.auth_token.as_deref());
                 }
             }
-            *state = next;
+            *state = next.clone();
         }
-        Ok(())
+        Ok((next, delta))
     }
 
     #[cfg(test)]
