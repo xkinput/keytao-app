@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart' show rootBundle;
 
 import 'controller.dart';
+import 'strings.dart';
 
 class BundledSchemeChoice {
   const BundledSchemeChoice(this.id, this.name);
@@ -56,6 +57,10 @@ extension BuiltinSchemeLibrary on AppController {
     final directory = info.bundledSchemeDirectory;
     if (directory == null || !_bundledSchemes.any((s) => s.id == choice.id)) {
       throw StateError('此设备没有该内置方案');
+    }
+    if (isAndroid) {
+      if (!storageReady) throw StateError(AppStrings.storagePermission);
+      await android.prepareRimeData();
     }
     final temp = await Directory.systemTemp.createTemp('keytao-bundled-');
     try {
