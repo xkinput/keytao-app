@@ -2436,7 +2436,9 @@ impl PanelRenderer {
             };
             cand_ink.centered_baseline(row1_y, single_line_height)
         } else {
-            cand_ink.centered_baseline(y, height)
+            // Center the whole block: further lines of the text or comment follow below the first.
+            let extra_height = measure.content_height - single_line_height;
+            cand_ink.centered_baseline(y, height - extra_height)
         };
         let label_color = if candidate.selected {
             option.selected_label_color
@@ -3488,8 +3490,8 @@ mod tests {
                 },
                 &UiCapabilities::full_custom(),
             );
-            // Hit areas snap to whole pixels. The default metrics are exact at 2x, so the
-            // ratio below does not multiply a rounding error in the baseline.
+            // Rows and hit areas snap to whole pixels, in the baseline as well: allow one pixel
+            // for the resized panel and one scaled pixel for the baseline.
             let baseline_scale = 2.0;
             let baseline = renderer.render(&model, baseline_scale, theme.clone(), 1920.0, None);
             for font_size in [10.0, 20.0, 36.0] {
@@ -3519,7 +3521,7 @@ mod tests {
                             let scaled = expected * ratio;
                             let diff = (actual - scaled).abs();
                             assert!(
-                                diff <= 1.0,
+                                diff <= 1.0 + ratio,
                                 "orientation={orientation:?} font_size={font_size} dpi_scale={dpi_scale} rect={rect_idx} {field}: expected={expected} * ratio={ratio:.6} ({scaled:.3}) vs actual={actual} (diff={diff:.3})"
                             );
                         }
