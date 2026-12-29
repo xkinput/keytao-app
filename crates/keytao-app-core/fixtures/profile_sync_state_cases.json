@@ -182,10 +182,9 @@
     ]
   },
   {
-    "name": "apply_with_base_revision_clears_dirty_without_foreign_mark",
+    "name": "apply_with_base_revision_clears_dirty_when_clean_before_accept",
     "initial": { "account": 7 },
     "steps": [
-      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
       { "op": "snapshot", "save_as": "base" },
       {
         "op": "apply",
@@ -193,21 +192,392 @@
         "settings": { "selected_scheme": "txjx" },
         "sync_at": "2026-12-29T08:30:00Z"
       },
-      { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T08:30:00Z", "revision_gt": "base" }
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T08:30:00Z",
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "revision_gt": "base"
+      }
     ]
   },
   {
-    "name": "apply_without_base_revision_clears_prior_foreign_mark_as_before",
+    "name": "apply_while_dirty_keeps_dirty_preserves_own_change_and_updates_only_offer_in_base",
     "initial": { "account": 7 },
     "steps": [
-      { "op": "meta", "sync_dirty": true },
-      { "op": "snapshot", "save_as": "s1" },
+      {
+        "op": "set_settings",
+        "settings": { "selected_scheme": "keytao", "desktop_english_mode": "ascii" }
+      },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T08:00:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao", "desktop_english_mode": "ascii" }
+        }
+      },
+      {
+        "op": "set_settings",
+        "settings": { "selected_scheme": "keytao", "desktop_english_mode": "schema" }
+      },
+      { "op": "snapshot", "save_as": "dirty_snap" },
+      {
+        "op": "apply",
+        "base_from": "dirty_snap",
+        "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" },
+        "offer": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "sync_at": "2026-12-29T08:45:00Z"
+      },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T08:45:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" }
+        },
+        "settings": { "selected_scheme": "txjx", "desktop_english_mode": "schema" },
+        "revision_gt": "dirty_snap"
+      }
+    ]
+  },
+  {
+    "name": "ack_profile_sets_seen_with_sync_at_and_clears_on_account_change_or_logout",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "meta",
+        "ack_sync_at": "2026-12-29T09:00:00Z",
+        "ack_account": 7,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": "keytao",
+          "packages": [{ "scheme_key": "keytao", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T09:00:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": "keytao",
+          "packages": [{ "scheme_key": "keytao", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "keytao" }
+        },
+        "revision_eq": "s0"
+      },
+      { "op": "switch_account", "account": 8 },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null },
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "b1" },
+      {
+        "op": "ack",
+        "from": "b1",
+        "sync_at": "2026-12-29T09:10:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": "xmjd",
+          "packages": [{ "scheme_key": "xmjd", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "xmjd" }
+        }
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T09:10:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": "xmjd",
+          "packages": [{ "scheme_key": "xmjd", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "xmjd" }
+        },
+        "revision_eq": "b1"
+      },
+      { "op": "logout" },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null }
+    ]
+  },
+  {
+    "name": "ack_profile_never_sets_without_sync_at_or_wrong_account",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "meta",
+        "ack_account": 7,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null, "revision_eq": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": null,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null, "revision_eq": "s0" },
+      {
+        "op": "meta",
+        "ack_sync_at": "2026-12-29T09:20:00Z",
+        "ack_account": 8,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null, "revision_eq": "s0" }
+    ]
+  },
+  {
+    "name": "apply_sets_last_cloud_profile_only_together_with_sync_at",
+    "initial": { "account": 7 },
+    "steps": [
+      {
+        "op": "apply",
+        "settings": { "selected_scheme": "xmjd" }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null },
       {
         "op": "apply",
         "settings": { "selected_scheme": "txjx" },
-        "sync_at": "2026-12-29T08:45:00Z"
+        "sync_at": "2026-12-29T09:30:00Z"
       },
-      { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T08:45:00Z", "revision_gt": "s1" }
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T09:30:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        }
+      }
+    ]
+  },
+  {
+    "name": "upload_with_change_in_flight_sets_base_to_uploaded_raw_local_and_keeps_dirty",
+    "initial": { "account": 7 },
+    "steps": [
+      {
+        "op": "set_settings",
+        "settings": { "selected_scheme": "xmjd", "desktop_english_mode": "ascii" }
+      },
+      { "op": "upload_begin", "save_as": "u1" },
+      {
+        "op": "set_settings",
+        "settings": { "selected_scheme": "txjx", "desktop_english_mode": "ascii" }
+      },
+      { "op": "snapshot", "save_as": "after_change" },
+      { "op": "upload_finish", "from": "u1", "sync_at": "2026-12-29T10:00:00Z" },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T10:00:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "xmjd", "desktop_english_mode": "ascii" }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "xmjd", "desktop_english_mode": "ascii" }
+        },
+        "revision_eq": "after_change"
+      }
+    ]
+  },
+  {
+    "name": "refusal_while_dirty_updates_seen_and_keeps_old_base",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "keytao" } },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T10:00:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "s1" },
+      {
+        "op": "meta",
+        "ack_sync_at": "2026-12-29T10:05:00Z",
+        "ack_account": 7,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        }
+      },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T10:05:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        },
+        "revision_eq": "s1"
+      }
+    ]
+  },
+  {
+    "name": "own_change_in_same_write_as_ack_never_lands_in_base",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "keytao" } },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T10:00:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      {
+        "op": "set_settings",
+        "settings": { "selected_scheme": "xmjd" },
+        "ack_sync_at": "2026-12-29T10:10:00Z",
+        "ack_account": 7,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        }
+      },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T10:10:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      }
+    ]
+  },
+  {
+    "name": "drop_base_clears_last_local_profile_and_marks_dirty_in_one_write_with_account_check",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "set_settings", "settings": { "selected_scheme": "keytao" } },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T10:00:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "snapshot", "save_as": "clean" },
+      { "op": "meta", "drop_base": true, "ack_account": 8 },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T10:00:00Z",
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        },
+        "revision_eq": "clean"
+      },
+      { "op": "meta", "drop_base": true, "ack_account": 7 },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T10:00:00Z",
+        "last_local_profile": null,
+        "revision_gt": "clean"
+      },
+      { "op": "switch_account", "account": 8 },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": null,
+        "last_cloud_profile": null,
+        "last_local_profile": null
+      }
     ]
   }
 ]

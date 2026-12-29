@@ -71,6 +71,8 @@ mod tests {
         assert!(state.installed_packages.is_empty());
         assert!(state.active_scheme.is_none());
         assert_eq!(state.app_update_prereleases, None);
+        assert_eq!(state.last_cloud_profile, None);
+        assert_eq!(state.last_local_profile, None);
         assert!(!state.reduce_motion);
     }
 
@@ -201,6 +203,10 @@ pub struct AppState {
     pub follow_account_sync: bool,
     pub synced_schemes: BTreeSet<String>,
     pub last_scheme_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cloud_profile: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_local_profile: Option<serde_json::Value>,
     #[serde(default)]
     pub scheme_profile_dirty: bool,
     #[serde(skip)]
@@ -239,6 +245,10 @@ struct StoredAppState {
     #[serde(default)]
     synced_schemes: BTreeSet<String>,
     last_scheme_sync_at: Option<String>,
+    #[serde(default)]
+    last_cloud_profile: Option<serde_json::Value>,
+    #[serde(default)]
+    last_local_profile: Option<serde_json::Value>,
     #[serde(default)]
     scheme_profile_dirty: bool,
     #[serde(default)]
@@ -286,6 +296,8 @@ impl From<StoredAppState> for AppState {
             follow_account_sync: state.follow_account_sync,
             synced_schemes: state.synced_schemes,
             last_scheme_sync_at: state.last_scheme_sync_at,
+            last_cloud_profile: state.last_cloud_profile,
+            last_local_profile: state.last_local_profile,
             scheme_profile_dirty: state.scheme_profile_dirty,
             scheme_profile_revision: ProfileRevision::default(),
             scheme_cloud_ids: state.scheme_cloud_ids,

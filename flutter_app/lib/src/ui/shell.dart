@@ -178,7 +178,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       });
       return;
     }
-    if (_cloudDialogOpen ||
+    if (!widget.onboardingReady ||
+        _cloudDialogOpen ||
         c.busy ||
         c.applyingCloudProfile ||
         c.mobileKeySoundBusy ||
@@ -190,6 +191,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted ||
+          !widget.onboardingReady ||
           _cloudDialogOpen ||
           c.busy ||
           c.applyingCloudProfile ||
@@ -652,8 +654,15 @@ class _CloudProfileDialogState extends State<_CloudProfileDialog> {
 
   void _close() {
     if (_closed || !mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
     _closed = true;
-    Navigator.of(context).pop();
+    final nav = route.navigator ?? Navigator.of(context);
+    if (route.isCurrent) {
+      nav.pop();
+    } else {
+      nav.removeRoute(route);
+    }
   }
 
   void _controllerChanged() {
@@ -686,9 +695,8 @@ class _CloudProfileDialogState extends State<_CloudProfileDialog> {
 
   void _refuse() {
     if (_closed || _applying) return;
-    _closed = true;
     widget.controller.dismissCloudProfileOffer();
-    Navigator.of(context).pop();
+    _close();
   }
 
   @override

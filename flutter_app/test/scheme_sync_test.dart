@@ -83,9 +83,11 @@ class SyncCore implements RustLibApi {
   Completer<void>? getSyncStateStarted;
   Completer<void>? getSyncStateRelease;
   bool failNextSettingsWrite = false;
+  bool failNextFetch = false;
   bool failNextUpload = false;
   bool clearSessionOnNextUploadFailure = false;
   bool failNextApply = false;
+  bool forceNextApplyAccountChanged = false;
   bool clearSessionOnNextApplyFailure = false;
   String? nextApplyError;
   void Function()? onGetSyncState;
@@ -93,6 +95,7 @@ class SyncCore implements RustLibApi {
   bool failNextUploadCloudPackage = false;
   bool clearSessionOnNextUploadCloudPackageFailure = false;
   bool exportFromSavedSettings = false;
+  BridgePlatform syncPlatform = BridgePlatform.macOs;
   int loginAccountId = 1;
   AndroidImeInputSettingsDto? androidInput;
   static const defaultAndroidInput = AndroidImeInputSettingsDto(
@@ -166,6 +169,24 @@ class SyncCore implements RustLibApi {
     'packages': <dynamic>[],
     'settings': <String, dynamic>{},
   };
+
+  List<Map<String, Object?>> get _profilePackages => [
+    for (final p in (profile['packages'] as List? ?? const []))
+      Map<String, Object?>.from(p as Map),
+  ];
+
+  String? get _profileActiveScheme => profile['active_scheme'] as String?;
+
+  Map<String, dynamic> _rawLocalProfile() => exportFromSavedSettings
+      ? <String, dynamic>{
+          'version': 1,
+          'active_scheme': _profileActiveScheme,
+          'packages': _profilePackages,
+          'settings': FakeProfileSyncState.sanitizeProfileSettings(
+            sync.settings,
+          ),
+        }
+      : jsonDecode(jsonEncode(profile)) as Map<String, dynamic>;
 
   @override
   dynamic noSuchMethod(Invocation invocation) {
@@ -337,6 +358,9 @@ class SyncCore implements RustLibApi {
           schemeKey: schemeKey,
           sync: syncArg,
           settingsPayload: decoded,
+          packagesOverride: _profilePackages,
+          activeSchemeOverride: _profileActiveScheme,
+          useOverride: exportFromSavedSettings,
         );
         return jsonEncode(next);
       }
@@ -379,12 +403,20 @@ class SyncCore implements RustLibApi {
       return Future<void>.value();
     }
     if (method.contains('FetchSchemeProfile')) {
+      if (failNextFetch) {
+        failNextFetch = false;
+        return Future<String>.error(StateError('fetch failed'));
+      }
       final cloud = sync.accountId == null ? null : cloudsByAccount[sync.accountId];
       final remote = cloud?.profile ?? cloudProfile;
       final ts = cloud?.updateAt ?? cloudUpdateAt;
+      final offer = remote == null
+          ? null
+          : FakeProfileSyncState.computeOffer(remote, sync.lastCloudProfile);
       return Future<String>.value(
         jsonEncode({
           'profile': remote,
+          'offer': offer,
           'updateAt': ?ts,
         }),
       );
@@ -393,8 +425,10 @@ class SyncCore implements RustLibApi {
       final exported = exportFromSavedSettings
           ? <String, dynamic>{
               ...profile,
-              'settings': FakeProfileSyncState.sanitizeProfileSettings(
-                sync.settings,
+              'settings': FakeProfileSyncState.fillForeignSettings(
+                syncPlatform,
+                FakeProfileSyncState.sanitizeProfileSettings(sync.settings),
+                sync.lastCloudProfile,
               ),
             }
           : profile;
@@ -405,9 +439,11 @@ class SyncCore implements RustLibApi {
           as Map<String, dynamic>;
       onBeforeApplyProfile?.call(raw);
       final shouldFail = failNextApply;
+      final forceAccountChanged = forceNextApplyAccountChanged;
       final clearSession = clearSessionOnNextApplyFailure;
       final errorMessage = nextApplyError ?? '请先登录 KeyTao 账号';
       if (shouldFail) failNextApply = false;
+      if (forceAccountChanged) forceNextApplyAccountChanged = false;
       if (clearSession) clearSessionOnNextApplyFailure = false;
       nextApplyError = null;
       final begun = shouldFail ? null : sync.beginApply(raw);
@@ -416,12 +452,28 @@ class SyncCore implements RustLibApi {
           if (clearSession) sync.switchAccount(null);
           throw StateError(errorMessage);
         }
+        if (forceAccountChanged) {
+          return jsonEncode({
+            'active_scheme': begun!.offer['active_scheme'],
+            'settings': begun.offer['settings'],
+            'skipped': const <String>[],
+            'dirty': sync.profileDirty,
+            'was_dirty': begun.wasDirty,
+            'concurrent_change': false,
+            'account_changed': true,
+          });
+        }
         return jsonEncode(
           sync.finishApply(
             expectedRevision: begun!.expectedRevision,
             expectedAccount: begun.account,
-            profile: begun.profile,
+            fullProfile: begun.fullProfile,
+            offer: begun.offer,
             cloudUpdateAt: begun.cloudUpdateAt,
+            wasDirty: begun.wasDirty,
+            packagesOverride: _profilePackages,
+            activeSchemeOverride: _profileActiveScheme,
+            useOverride: exportFromSavedSettings,
           ),
         );
       }
@@ -486,14 +538,13 @@ class SyncCore implements RustLibApi {
       final clearSession = clearSessionOnNextUploadFailure;
       if (shouldFail) failNextUpload = false;
       if (clearSession) clearSessionOnNextUploadFailure = false;
-      final exported = exportFromSavedSettings
-          ? <String, dynamic>{
-              ...profile,
-              'settings': FakeProfileSyncState.sanitizeProfileSettings(
-                sync.settings,
-              ),
-            }
-          : profile;
+      final rawLocal = _rawLocalProfile();
+      final merged = FakeProfileSyncState.buildUploadProfile(
+        syncPlatform,
+        rawLocal,
+        sync.lastLocalProfile,
+        sync.lastCloudProfile,
+      );
       final targetCloud =
           snap.account == null ? null : cloudsByAccount[snap.account];
       Future<String> finish() async {
@@ -501,12 +552,13 @@ class SyncCore implements RustLibApi {
           if (clearSession) sync.switchAccount(null);
           throw StateError('请先登录 KeyTao 账号');
         }
-        final ts = targetCloud?.put(exported) ?? '2026-11-11T08:00:00Z';
+        final ts = targetCloud?.put(merged) ?? '2026-11-11T08:00:00Z';
         return jsonEncode(
           sync.finishUpload(
             expectedRevision: snap.revision,
             expectedAccount: snap.account,
-            exported: exported,
+            rawLocal: rawLocal,
+            merged: merged,
             updateAt: ts,
           ),
         );
@@ -523,6 +575,19 @@ class SyncCore implements RustLibApi {
         }();
       }
       return finish();
+    }
+    if (method.contains('DeleteImportedFont')) {
+      return Future<void>.value();
+    }
+    if (method.contains('ImportKeyboard')) {
+      return Future<KeyboardImportResultDto>.value(
+        const KeyboardImportResultDto(
+          id: 'kb1',
+          name: 'kb1',
+          disposition: 'imported',
+          warnings: [],
+        ),
+      );
     }
     if (method.contains('GetCloudPredictionSettings')) {
       const dto = CloudPredictionSettingsDto(
@@ -784,7 +849,19 @@ void main() {
   testWidgets('different numeric settings still require a cloud decision', (
     tester,
   ) async {
-    api.enabled = true;
+    controller.dispose();
+    controller = AppController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.android,
+        appVersion: 'test',
+        userRoot: '/local/rime',
+      ),
+      android: SyncAndroidHost(),
+    );
+    api
+      ..enabled = true
+      ..syncPlatform = BridgePlatform.android
+      ..androidInput = SyncCore.defaultAndroidInput;
     api.profile['settings'] = {
       'android': {'swipe_threshold_dp': 34.0},
     };
@@ -807,7 +884,13 @@ void main() {
     tester,
   ) async {
     api.enabled = true;
-    api.cloudProfile = {...api.profile, 'active_scheme': 'xmjd'};
+    api.cloudProfile = {
+      ...api.profile,
+      'active_scheme': 'xmjd',
+      'packages': [
+        {'scheme_key': 'xmjd', 'version': '1', 'source': 'official'},
+      ],
+    };
     await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
@@ -1015,22 +1098,46 @@ void main() {
       expect(controller.pendingCloudProfile, isNotNull);
       expect(controller.lastSchemeSyncAt, '2026-12-04T08:00:00Z');
 
-      // Dismissing records the cloud timestamp and schedules upload of local settings.
+      // Dismissing records the cloud timestamp and seen profile without uploading.
       controller.dismissCloudProfileOffer();
       expect(controller.pendingCloudProfile, isNull);
       expect(api.lastSyncAt, '2026-12-04T09:30:00Z');
+      expect(api.sync.lastCloudProfile, isNotNull);
       await tester.pump(const Duration(seconds: 1));
       await tester.pump();
       expect(
         api.calls.where((call) => call.contains('UploadSchemeProfile')),
-        hasLength(1),
+        isEmpty,
       );
 
-      // Applying a newer cloud profile applies its theme_id too.
+      // Reopening with the same refused cloud profile does not prompt again.
+      controller.dispose();
+      api.cloudUpdateAt = '2026-12-04T09:45:00Z';
+      controller = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+      );
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNull);
+
+      // Applying a newer cloud profile with a different theme prompts and applies its theme_id.
       controller.dispose();
       api.appliedThemes.clear();
-      api.lastSyncAt = '2026-12-04T08:00:00Z';
       api.cloudUpdateAt = '2026-12-04T10:00:00Z';
+      api.cloudProfile = {
+        ...api.profile,
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.macos',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
       controller = AppController(
         info: const BridgeInfo(
           platform: BridgePlatform.macOs,
@@ -1043,7 +1150,7 @@ void main() {
       await controller.reloadAccountSession();
       expect(controller.pendingCloudProfile, isNotNull);
       expect(await controller.applyCloudProfile(), isTrue);
-      expect(api.appliedThemes, ['keytao.liquid_glass']);
+      expect(api.appliedThemes, ['keytao.macos']);
       expect(controller.lastSchemeSyncAt, '2026-12-04T10:00:00Z');
       expect(api.lastSyncAt, '2026-12-04T10:00:00Z');
     },
@@ -1198,10 +1305,20 @@ void main() {
     expect(cases, isNotEmpty);
     for (final testCase in cases) {
       final name = testCase['name'] as String;
-      final fake = FakeProfileSyncState();
+      final fake = FakeProfileSyncState()..activeScheme = null;
       final initAccount = (testCase['initial'] as Map)['account'] as int?;
       fake.accountId = initAccount;
       final snaps = <String, ({int revision, int? account})>{};
+      final uploads =
+          <
+            String,
+            ({
+              int revision,
+              int? account,
+              Map<String, dynamic> rawLocal,
+              Map<String, dynamic> merged,
+            })
+          >{};
       final steps = (testCase['steps'] as List).cast<Map<String, dynamic>>();
       for (var i = 0; i < steps.length; i++) {
         final step = steps[i];
@@ -1214,6 +1331,15 @@ void main() {
             if (step.containsKey('sync_dirty')) {
               payload['_sync_dirty'] = step['sync_dirty'];
             }
+            if (step['ack_sync_at'] case final String ts) {
+              payload['_ack_sync_at'] = ts;
+            }
+            if (step['ack_account'] case final int acc) {
+              payload['_ack_account'] = acc;
+            }
+            if (step['ack_profile'] case final Map prof) {
+              payload['_ack_profile'] = prof;
+            }
             final res = fake.setPreferences(settingsPayload: payload);
             if (step.containsKey('expect_was_dirty')) {
               expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
@@ -1223,11 +1349,17 @@ void main() {
             if (step.containsKey('sync_dirty')) {
               payload['_sync_dirty'] = step['sync_dirty'];
             }
+            if (step['drop_base'] == true) {
+              payload['_drop_base'] = true;
+            }
             if (step['ack_sync_at'] case final String ts) {
               payload['_ack_sync_at'] = ts;
             }
             if (step['ack_account'] case final int acc) {
               payload['_ack_account'] = acc;
+            }
+            if (step['ack_profile'] case final Map prof) {
+              payload['_ack_profile'] = prof;
             }
             final res = fake.setPreferences(settingsPayload: payload);
             if (step.containsKey('expect_was_dirty')) {
@@ -1251,6 +1383,7 @@ void main() {
               '_meta_only': true,
               '_ack_revision': snap.revision,
               if (step['sync_at'] case final String ts) '_ack_sync_at': ts,
+              if (step['ack_profile'] case final Map prof) '_ack_profile': prof,
               if (!omitAccount && snap.account != null)
                 '_ack_account': snap.account,
             };
@@ -1258,12 +1391,37 @@ void main() {
             if (step.containsKey('expect_was_dirty')) {
               expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
             }
+          case 'upload_begin':
+            final snap = fake.snapshot();
+            final rawLocal = fake.exportRawLocalProfile()!;
+            final merged = FakeProfileSyncState.buildUploadProfile(
+              BridgePlatform.macOs,
+              rawLocal,
+              fake.lastLocalProfile,
+              fake.lastCloudProfile,
+            );
+            uploads[step['save_as'] as String] = (
+              revision: snap.revision,
+              account: snap.account,
+              rawLocal: rawLocal,
+              merged: merged,
+            );
+          case 'upload_finish':
+            final u = uploads[step['from'] as String]!;
+            fake.finishUpload(
+              expectedRevision: u.revision,
+              expectedAccount: u.account,
+              rawLocal: u.rawLocal,
+              merged: u.merged,
+              updateAt: step['sync_at'] as String?,
+            );
           case 'apply':
             final rawProfile = <String, dynamic>{
               'version': 1,
-              'active_scheme': null,
-              'packages': const <dynamic>[],
+              'active_scheme': step['active_scheme'],
+              'packages': step['packages'] ?? const <dynamic>[],
               'settings': Map<String, dynamic>.from(step['settings'] as Map),
+              if (step['offer'] case final Map off) '_offer': off,
               if (step['base_from'] case final String tag)
                 '_base_revision': snaps[tag]!.revision,
               if (step['sync_at'] case final String ts) '_cloud_update_at': ts,
@@ -1272,13 +1430,32 @@ void main() {
             fake.finishApply(
               expectedRevision: begun.expectedRevision,
               expectedAccount: begun.account,
-              profile: begun.profile,
+              fullProfile: begun.fullProfile,
+              offer: begun.offer,
               cloudUpdateAt: begun.cloudUpdateAt,
+              wasDirty: begun.wasDirty,
             );
           case 'assert':
             final state = fake.syncStateJson();
             expect(state['profile_dirty'], step['dirty'], reason: ctx);
             expect(state['last_sync_at'], step['last_sync_at'], reason: ctx);
+            if (step.containsKey('last_cloud_profile')) {
+              expect(
+                state['last_cloud_profile'],
+                step['last_cloud_profile'],
+                reason: ctx,
+              );
+            }
+            if (step.containsKey('last_local_profile')) {
+              expect(
+                fake.lastLocalProfile,
+                step['last_local_profile'],
+                reason: ctx,
+              );
+            }
+            if (step.containsKey('settings')) {
+              expect(state['settings'], step['settings'], reason: ctx);
+            }
             final rev = state['revision'] as int;
             if (step['revision_gt'] case final String tag) {
               expect(rev, greaterThan(snaps[tag]!.revision), reason: ctx);
@@ -3103,6 +3280,192 @@ void main() {
       );
       expect(cloud.uploads, uploadsBefore);
       expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'FI-2: throwing apply after account switch A->B clears controller.error',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.readStateForTest();
+      controller.error = null;
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease
+        ..failNextApply = true
+        ..nextApplyError = 'apply failed for A';
+
+      final future = controller.applyCloudProfile();
+      await applyStarted.future;
+      api.sync.switchAccount(2);
+      applyRelease.complete();
+
+      expect(await future, isFalse);
+      expect(controller.accountUser?.id, 2);
+      expect(controller.pendingCloudProfile, isNull);
+      expect(controller.schemeSyncError, isNull);
+      expect(controller.error, isNull);
+    },
+  );
+
+  testWidgets(
+    'FI-3: setFollowAccountSync(true) rerun with failing fetch never uploads',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = false
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+
+      final listStarted = Completer<void>();
+      final listRelease = Completer<void>();
+      api
+        ..listCloudPackagesStarted = listStarted
+        ..listCloudPackagesRelease = listRelease;
+      final loginCheck = controller.reloadAccountSession();
+      await listStarted.future;
+
+      api.failNextFetch = true;
+      final enableFuture = controller.setFollowAccountSync(true);
+      await tester.pump();
+      listRelease.complete();
+      await loginCheck;
+      expect(await enableFuture, isTrue);
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, 0);
+      expect(api.sync.profileDirty, isFalse);
+      expect(controller.schemeSyncError, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'FI-6: deleteImportedFont in use marks profile_dirty and schedules upload',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+      api.adjustments['keytao.blank'] = const ThemeAdjustmentsDto(
+        fontFamily: 'CustomFont',
+      );
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.themeAdjustments.fontFamily, 'CustomFont');
+      expect(api.sync.profileDirty, isFalse);
+
+      await controller.deleteImportedFont(family: 'CustomFont');
+      expect(controller.themeAdjustments.fontFamily, isNull);
+      expect(api.sync.profileDirty, isTrue);
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, 1);
+    },
+  );
+
+  testWidgets(
+    'A1-2b & A1-3b & A1-3c: apply refuses core account mismatch, importKeyboardProfile refuses during apply, sync off drops offer',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      // A1-3b: importKeyboardProfile throws while _applyingCloudProfile is true.
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease;
+      final applyFuture = controller.applyCloudProfile();
+      await applyStarted.future;
+      await expectLater(
+        () => controller.importKeyboardProfile('{}'),
+        throwsA(isA<StateError>()),
+      );
+      expect(api.calls.where((c) => c.contains('ImportKeyboard')), isEmpty);
+      applyRelease.complete();
+      expect(await applyFuture, isTrue);
+
+      // A1-3c: switching sync off drops the offer.
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.fetchCloudProfile();
+      expect(controller.pendingCloudProfile, isNotNull);
+      expect(await controller.setFollowAccountSync(false), isTrue);
+      expect(controller.pendingCloudProfile, isNull);
+
+      // A1-2b: core switched to account 2 behind Dart's back -> apply never starts!
+      expect(await controller.setFollowAccountSync(true), isTrue);
+      expect(controller.pendingCloudProfile, isNotNull);
+      api.calls.clear();
+      api.sync.switchAccount(2);
+      expect(await controller.applyCloudProfile(), isFalse);
+      expect(api.calls.where((c) => c.contains('ApplySchemeProfile')), isEmpty);
+      expect(api.calls.where((c) => c.contains('ApplySyncedTheme')), isEmpty);
+      expect(controller.accountUser?.id, 2);
+      expect(controller.pendingCloudProfile, isNull);
+      expect(controller.error, isNull);
     },
   );
 }

@@ -1,4 +1,4 @@
-use crate::{Core, CoreError};
+use crate::{Core, CoreError, profile_parts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -8,14 +8,14 @@ use std::{
 
 const PROFILE_LIMIT: usize = 256 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ProfilePackage {
     scheme_key: String,
     version: Option<String>,
     source: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SchemeProfile {
     version: u8,
     active_scheme: Option<String>,
@@ -32,7 +32,13 @@ pub fn export_profile(core: &Core) -> Result<Value, CoreError> {
     export_profile_from_state(core, &state)
 }
 
-fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Value, CoreError> {
+/// Raw local export without foreign-setting filling. Does not lock `Core::state`
+/// or `Core::pending_package`, so it is safe to call inside a locked state write.
+pub(crate) fn export_raw_local_profile_from_state(
+    core: &Core,
+    state: &crate::AppState,
+) -> Result<Value, CoreError> {
+    let store = crate::package_store::PackageStore::new(core);
     let packages = state
         .installed_packages
         .iter()
@@ -40,9 +46,10 @@ fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Val
             crate::scheme::validate_scheme_key(scheme_key).map_err(CoreError::Other)?;
             let source = if let Some(id) = state.scheme_cloud_ids.get(scheme_key) {
                 format!("cloud:{id}")
-            } else if let Some(meta) =
-                crate::package_store::PackageStore::new(core).read_meta(scheme_key)?
-                && meta.source == "cloud"
+            } else if let Some(meta) = crate::package_store::PackageStore::read_meta_at(
+                &store.checked_metadata_path(scheme_key)?,
+                scheme_key,
+            )? && meta.source == "cloud"
             {
                 format!("cloud-sha256:{}", meta.zip_sha256)
             } else if crate::scheme::is_local_scheme_key(scheme_key) {
@@ -63,6 +70,115 @@ fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Val
         packages,
         settings: sanitize_profile_settings(&state.scheme_sync_settings),
     })?)
+}
+
+fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Value, CoreError> {
+    let mut profile = export_raw_local_profile_from_state(core, state)?;
+    let settings = profile
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("settings"))
+        .map(Value::take)
+        .unwrap_or_else(|| json!({}));
+    profile["settings"] = fill_foreign_settings(
+        core.env().platform,
+        settings,
+        state.last_cloud_profile.as_ref(),
+    );
+    Ok(profile)
+}
+
+pub(crate) fn build_upload_profile(
+    platform: crate::Platform,
+    raw_local: &Value,
+    base: Option<&Value>,
+    seen: Option<&Value>,
+) -> Value {
+    let mut out = match (base, seen) {
+        (Some(base), Some(seen)) => profile_parts::merge_profiles(raw_local, base, seen),
+        _ => raw_local.clone(),
+    };
+    let settings = out
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("settings"))
+        .map(Value::take)
+        .unwrap_or_else(|| json!({}));
+    out["settings"] = fill_foreign_settings(platform, settings, seen);
+    out
+}
+
+pub(crate) fn fill_foreign_settings(
+    platform: crate::Platform,
+    mut local_settings: Value,
+    seen_cloud_profile: Option<&Value>,
+) -> Value {
+    let Some(seen_raw) = seen_cloud_profile.and_then(|profile| profile.get("settings")) else {
+        return local_settings;
+    };
+    let seen = sanitize_profile_settings(seen_raw);
+    let Some(seen_obj) = seen.as_object() else {
+        return local_settings;
+    };
+    if !local_settings.is_object() {
+        local_settings = json!({});
+    }
+    let out = local_settings.as_object_mut().unwrap();
+    let seen_ui = seen_obj.get("ime_ui").and_then(Value::as_object);
+    let copy_ui_keys = |out: &mut serde_json::Map<String, Value>, keys: &[&str]| {
+        let Some(seen_ui) = seen_ui else { return };
+        let mut to_copy = Vec::new();
+        for &key in keys {
+            if let Some(value) = seen_ui.get(key) {
+                to_copy.push((key, value.clone()));
+            }
+        }
+        if to_copy.is_empty() {
+            return;
+        }
+        let ui = out
+            .entry("ime_ui")
+            .or_insert_with(|| json!({}));
+        if !ui.is_object() {
+            *ui = json!({});
+        }
+        let ui_obj = ui.as_object_mut().unwrap();
+        for (key, value) in to_copy {
+            ui_obj.insert(key.to_owned(), value);
+        }
+    };
+    match platform {
+        crate::Platform::Windows => {
+            if let Some(android) = seen_obj.get("android").filter(|v| v.is_object()) {
+                out.insert("android".into(), android.clone());
+            }
+        }
+        crate::Platform::MacOs | crate::Platform::Linux => {
+            if let Some(android) = seen_obj.get("android").filter(|v| v.is_object()) {
+                out.insert("android".into(), android.clone());
+            }
+            copy_ui_keys(out, &["show_tray_mode_indicator"]);
+        }
+        crate::Platform::Android | crate::Platform::Ios => {
+            for key in [
+                "desktop_english_mode",
+                "desktop_english_switch_key",
+                "desktop_switcher_hotkey",
+            ] {
+                if let Some(value) = seen_obj.get(key) {
+                    out.insert(key.to_owned(), value.clone());
+                }
+            }
+            copy_ui_keys(
+                out,
+                &[
+                    "embedded_composition",
+                    "hide_candidate_panel",
+                    "candidate_panel_max_width",
+                    "show_tray_mode_indicator",
+                ],
+            );
+        }
+    }
+    local_settings
 }
 
 fn sanitize_settings(input: &Value) -> Value {
@@ -184,6 +300,13 @@ fn sanitize_settings(input: &Value) -> Value {
     {
         output["desktop_english_switch_key"] = serde_json::json!(switch_key.as_setting());
     }
+    if let Some(hotkey) = input["desktop_switcher_hotkey"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| keytao_core::switcher_model::SwitcherHotkey::parse(value).ok())
+    {
+        output["desktop_switcher_hotkey"] = serde_json::json!(hotkey.as_setting());
+    }
     for (group, booleans, numbers, choices) in [
         (
             "android",
@@ -192,6 +315,7 @@ fn sanitize_settings(input: &Value) -> Value {
                 "key_preview_enabled",
                 "key_sound_enabled",
                 "key_hint_visible",
+                "mnemonic_hints_enabled",
                 "flick_keys_enabled",
                 "number_row_enabled",
                 "double_space_period_enabled",
@@ -414,6 +538,7 @@ fn acknowledge_in_state(
     expected_revision: u64,
     expected_account: Option<i64>,
     sync_at: Option<&str>,
+    seen_profile: Option<&Value>,
 ) -> AckOutcome {
     if expected_account.is_none() || state.authenticated_account_id() != expected_account {
         return AckOutcome {
@@ -423,6 +548,9 @@ fn acknowledge_in_state(
     }
     if let Some(ts) = sync_at.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 64) {
         state.last_scheme_sync_at = Some(ts.to_owned());
+        if let Some(profile) = seen_profile {
+            state.last_cloud_profile = Some(profile.clone());
+        }
     }
     if state.scheme_profile_revision.get() == expected_revision {
         state.scheme_profile_dirty = false;
@@ -433,20 +561,46 @@ fn acknowledge_in_state(
     }
 }
 
-fn acknowledge(
+fn refresh_base_at_clean_ack(
     core: &Core,
-    expected_revision: u64,
-    expected_account: Option<i64>,
-    sync_at: Option<&str>,
-) -> Result<AckOutcome, CoreError> {
-    let mut outcome = AckOutcome {
-        dirty: false,
-        account_changed: false,
-    };
-    core.update_state(|state| {
-        outcome = acknowledge_in_state(state, expected_revision, expected_account, sync_at);
-    })?;
-    Ok(outcome)
+    before: &crate::AppState,
+    next: &mut crate::AppState,
+) {
+    if next.last_cloud_profile.is_none() {
+        return;
+    }
+    match export_raw_local_profile_from_state(core, next) {
+        Ok(raw_local) => {
+            next.last_local_profile = Some(profile_parts::filter_base(
+                &raw_local,
+                next.last_cloud_profile.as_ref(),
+                before.last_local_profile.as_ref(),
+            ));
+        }
+        Err(_) => {
+            next.last_local_profile = None;
+        }
+    }
+}
+
+fn update_base_with_offer_in_state(
+    core: &Core,
+    before: &crate::AppState,
+    next: &mut crate::AppState,
+    offer: &Value,
+) {
+    match export_raw_local_profile_from_state(core, next) {
+        Ok(raw_local) => {
+            next.last_local_profile = Some(profile_parts::update_base_with_offer(
+                before.last_local_profile.as_ref(),
+                &raw_local,
+                offer,
+            ));
+        }
+        Err(_) => {
+            next.last_local_profile = None;
+        }
+    }
 }
 
 fn sync_state_from(state: &crate::AppState) -> Value {
@@ -455,6 +609,7 @@ fn sync_state_from(state: &crate::AppState) -> Value {
         "follow_account_sync": state.follow_account_sync,
         "synced_schemes": state.synced_schemes,
         "last_sync_at": state.last_scheme_sync_at,
+        "last_cloud_profile": state.last_cloud_profile,
         "profile_dirty": state.scheme_profile_dirty,
         "revision": state.scheme_profile_revision.get(),
     })
@@ -469,85 +624,159 @@ pub fn set_preferences(
     follow: Option<bool>,
     scheme_key: Option<&str>,
     sync: Option<bool>,
-    settings: Option<Value>,
+    mut settings: Option<Value>,
 ) -> Result<Value, CoreError> {
     if let Some(key) = scheme_key {
         crate::scheme::validate_scheme_key(key).map_err(CoreError::Other)?;
     }
+    let ack_profile = match settings
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+        .and_then(|map| map.remove("_ack_profile"))
+    {
+        Some(value) if !value.is_null() => Some(serde_json::to_value(checked_profile(value)?)?),
+        _ => None,
+    };
+    let base_offer = match settings
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+        .and_then(|map| map.remove("_base_offer"))
+    {
+        Some(value) if !value.is_null() => Some(serde_json::to_value(checked_offer(value)?)?),
+        _ => None,
+    };
     let mut was_dirty = false;
-    let snapshot = core.update_state_and_snapshot(|state| {
-        was_dirty = state.scheme_profile_dirty;
-        if let Some(follow) = follow {
-            state.follow_account_sync = follow;
-        }
-        if let (Some(key), Some(sync)) = (scheme_key, sync) {
-            if sync {
-                state.synced_schemes.insert(key.into());
-            } else {
-                state.synced_schemes.remove(key);
+    let (snapshot, _) = core.update_state_with_post(
+        |state| {
+            was_dirty = state.scheme_profile_dirty;
+            let mut acked = false;
+            let mut apply_base_offer = false;
+            if let Some(follow) = follow {
+                state.follow_account_sync = follow;
             }
-        }
-        if let Some(mut settings) = settings {
-            let mark_dirty = settings.get("_sync_dirty").and_then(Value::as_bool) == Some(true);
-            let ack_sync_at = settings
-                .get("_ack_sync_at")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|v| !v.is_empty() && v.len() <= 64)
-                .map(str::to_owned);
-            let ack_revision = settings.get("_ack_revision").and_then(Value::as_u64);
-            let ack_account = settings
-                .get("_ack_account")
-                .and_then(Value::as_i64)
-                .filter(|id| *id > 0);
-            let meta_only = settings
-                .get("_meta_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Some(map) = settings.as_object_mut() {
-                map.remove("_sync_dirty");
-                map.remove("_ack_sync_at");
-                map.remove("_ack_revision");
-                map.remove("_ack_account");
-                map.remove("_meta_only");
-            }
-            if meta_only {
-                if let Some(rev) = ack_revision {
-                    acknowledge_in_state(state, rev, ack_account, ack_sync_at.as_deref());
+            if let (Some(key), Some(sync)) = (scheme_key, sync) {
+                if sync {
+                    state.synced_schemes.insert(key.into());
                 } else {
-                    if let Some(expected) = ack_account
-                        && state.authenticated_account_id() != Some(expected)
+                    state.synced_schemes.remove(key);
+                }
+            }
+            if let Some(mut settings) = settings {
+                let mark_dirty =
+                    settings.get("_sync_dirty").and_then(Value::as_bool) == Some(true);
+                let drop_base =
+                    settings.get("_drop_base").and_then(Value::as_bool) == Some(true);
+                let ack_sync_at = settings
+                    .get("_ack_sync_at")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty() && v.len() <= 64)
+                    .map(str::to_owned);
+                let ack_revision = settings.get("_ack_revision").and_then(Value::as_u64);
+                let ack_account = settings
+                    .get("_ack_account")
+                    .and_then(Value::as_i64)
+                    .filter(|id| *id > 0);
+                let meta_only = settings
+                    .get("_meta_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(map) = settings.as_object_mut() {
+                    map.remove("_sync_dirty");
+                    map.remove("_drop_base");
+                    map.remove("_ack_sync_at");
+                    map.remove("_ack_revision");
+                    map.remove("_ack_account");
+                    map.remove("_meta_only");
+                }
+                if meta_only {
+                    if let Some(rev) = ack_revision {
+                        let outcome = acknowledge_in_state(
+                            state,
+                            rev,
+                            ack_account,
+                            ack_sync_at.as_deref(),
+                            ack_profile.as_ref(),
+                        );
+                        if !outcome.account_changed {
+                            acked = true;
+                        }
+                    } else {
+                        if let Some(expected) = ack_account
+                            && state.authenticated_account_id() != Some(expected)
+                        {
+                            return (false, false);
+                        }
+                        if drop_base {
+                            state.last_local_profile = None;
+                            state.scheme_profile_dirty = true;
+                            state.scheme_profile_revision.bump();
+                        }
+                        if let Some(ts) = ack_sync_at
+                            && ack_account.is_some()
+                        {
+                            state.last_scheme_sync_at = Some(ts);
+                            if let Some(profile) = ack_profile {
+                                state.last_cloud_profile = Some(profile);
+                            }
+                            acked = true;
+                        }
+                        if mark_dirty {
+                            state.scheme_profile_dirty = true;
+                            state.scheme_profile_revision.bump();
+                        }
+                        if base_offer.is_some()
+                            && ack_account
+                                .is_some_and(|id| state.authenticated_account_id() == Some(id))
+                        {
+                            apply_base_offer = true;
+                        }
+                    }
+                } else {
+                    if let Some(ts) = ack_sync_at
+                        && ack_account
+                            .is_some_and(|id| state.authenticated_account_id() == Some(id))
                     {
-                        return;
-                    }
-                    if let Some(ts) = ack_sync_at {
                         state.last_scheme_sync_at = Some(ts);
+                        if let Some(profile) = ack_profile {
+                            state.last_cloud_profile = Some(profile);
+                        }
+                        acked = true;
                     }
+                    state.scheme_sync_settings = sanitize_settings(&settings);
                     if mark_dirty {
                         state.scheme_profile_dirty = true;
                         state.scheme_profile_revision.bump();
                     }
-                }
-            } else {
-                if let Some(ts) = ack_sync_at
-                    && ack_account.is_none_or(|id| state.authenticated_account_id() == Some(id))
-                {
-                    state.last_scheme_sync_at = Some(ts);
-                }
-                state.scheme_sync_settings = sanitize_settings(&settings);
-                if mark_dirty {
-                    state.scheme_profile_dirty = true;
-                    state.scheme_profile_revision.bump();
+                    if base_offer.is_some()
+                        && ack_account
+                            .is_some_and(|id| state.authenticated_account_id() == Some(id))
+                    {
+                        apply_base_offer = true;
+                    }
                 }
             }
-        }
-    })?;
+            (acked, apply_base_offer)
+        },
+        |before, next, (acked, apply_base_offer)| {
+            if apply_base_offer
+                && let Some(offer) = base_offer.as_ref()
+            {
+                update_base_with_offer_in_state(core, before, next, offer);
+            } else if acked && !next.scheme_profile_dirty {
+                refresh_base_at_clean_ack(core, before, next);
+            }
+        },
+    )?;
     let mut output = sync_state_from(&snapshot);
     output["was_dirty"] = json!(was_dirty);
     Ok(output)
 }
 
-fn checked_profile(profile: Value) -> Result<SchemeProfile, CoreError> {
+fn validate_profile_common(
+    profile: Value,
+    require_active_in_packages: bool,
+) -> Result<SchemeProfile, CoreError> {
     if serde_json::to_vec(&profile)?.len() > PROFILE_LIMIT {
         return Err(CoreError::Other("云端配置过大".into()));
     }
@@ -577,12 +806,20 @@ fn checked_profile(profile: Value) -> Result<SchemeProfile, CoreError> {
     }
     if let Some(key) = &profile.active_scheme {
         crate::scheme::validate_scheme_key(key).map_err(CoreError::Other)?;
-        if !keys.contains(key) {
+        if require_active_in_packages && !keys.contains(key) {
             return Err(CoreError::Other("云端启用方案不在配置中".into()));
         }
     }
     profile.settings = sanitize_profile_settings(&profile.settings);
     Ok(profile)
+}
+
+fn checked_profile(profile: Value) -> Result<SchemeProfile, CoreError> {
+    validate_profile_common(profile, true)
+}
+
+fn checked_offer(offer: Value) -> Result<SchemeProfile, CoreError> {
+    validate_profile_common(offer, false)
 }
 
 pub async fn apply_profile_at(
@@ -600,15 +837,21 @@ pub async fn apply_profile_at(
         .as_object_mut()
         .and_then(|map| map.remove("_base_revision"))
         .and_then(|value| value.as_u64());
-    let profile = checked_profile(profile)?;
+    let raw_offer = profile
+        .as_object_mut()
+        .and_then(|map| map.remove("_offer"));
+    let full_profile = checked_profile(profile)?;
+    let applied_cloud_profile = serde_json::to_value(&full_profile)?;
+    let offer = match raw_offer {
+        Some(value) if !value.is_null() => checked_offer(value)?,
+        _ => full_profile.clone(),
+    };
+    let offer_value = serde_json::to_value(&offer)?;
+    let mut was_dirty = false;
     let (after_settings, settings_delta) = core.update_state_with_revision_delta(|state| {
-        let mut settings = profile.settings.clone();
-        for key in ["custom_git_schemes", "scheme_library"] {
-            if let Some(local) = state.scheme_sync_settings.get(key) {
-                settings[key] = local.clone();
-            }
-        }
-        state.scheme_sync_settings = settings;
+        was_dirty = state.scheme_profile_dirty;
+        state.scheme_sync_settings =
+            profile_parts::overlay_offer_settings(&state.scheme_sync_settings, &offer_value);
     })?;
     let account = after_settings.authenticated_account_id();
     let mut expected_revision = match base_revision {
@@ -617,7 +860,7 @@ pub async fn apply_profile_at(
     };
     let mut skipped = Vec::new();
     let mut cloud_packages = None;
-    for package in profile.packages {
+    for package in &offer.packages {
         let current = core.state();
         if current.authenticated_account_id() != account {
             break;
@@ -651,7 +894,7 @@ pub async fn apply_profile_at(
             expected_revision = expected_revision.wrapping_add(delta);
         } else if crate::scheme::is_local_scheme_key(&package.scheme_key) {
             tracing::warn!(scheme_key = %package.scheme_key, "Skipping local package that has not been uploaded");
-            skipped.push(package.scheme_key);
+            skipped.push(package.scheme_key.clone());
         } else {
             let delta =
                 crate::packages::download_scheme_package_tracked(core, &package.scheme_key, user_root)
@@ -659,13 +902,48 @@ pub async fn apply_profile_at(
             expected_revision = expected_revision.wrapping_add(delta);
         }
     }
-    let ack = acknowledge(core, expected_revision, account, cloud_update_at.as_deref())?;
+    let mut account_changed = false;
+    let mut concurrent_change = false;
+    let (final_state, _) = core.update_state_with_post(
+        |state| {
+            if account.is_none() || state.authenticated_account_id() != account {
+                account_changed = true;
+                return (true, false);
+            }
+            if let Some(ts) = cloud_update_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= 64)
+            {
+                state.last_scheme_sync_at = Some(ts.to_owned());
+                state.last_cloud_profile = Some(applied_cloud_profile.clone());
+            }
+            let rev_matches = state.scheme_profile_revision.get() == expected_revision;
+            concurrent_change = !rev_matches;
+            if !was_dirty && rev_matches {
+                state.scheme_profile_dirty = false;
+            }
+            (false, rev_matches)
+        },
+        |before, next, (changed, rev_matches)| {
+            if changed {
+                return;
+            }
+            if !next.scheme_profile_dirty {
+                refresh_base_at_clean_ack(core, before, next);
+            } else if was_dirty && rev_matches {
+                update_base_with_offer_in_state(core, before, next, &offer_value);
+            }
+        },
+    )?;
     Ok(json!({
-        "active_scheme": profile.active_scheme,
-        "settings": profile.settings,
+        "active_scheme": offer.active_scheme,
+        "settings": offer.settings,
         "skipped": skipped,
-        "dirty": ack.dirty,
-        "account_changed": ack.account_changed,
+        "dirty": final_state.scheme_profile_dirty,
+        "was_dirty": was_dirty,
+        "concurrent_change": concurrent_change,
+        "account_changed": account_changed,
     }))
 }
 
@@ -686,16 +964,23 @@ pub async fn apply_profile(
 }
 
 pub(crate) async fn upload_profile_at(core: &Core, api_base: &str) -> Result<Value, CoreError> {
-    let (exported, revision, account) = {
+    let (raw_local, merged, revision, account) = {
         let state = core.state();
-        let exported = export_profile_from_state(core, &state)?;
+        let raw_local = export_raw_local_profile_from_state(core, &state)?;
+        let merged = build_upload_profile(
+            core.env().platform,
+            &raw_local,
+            state.last_local_profile.as_ref(),
+            state.last_cloud_profile.as_ref(),
+        );
         (
-            exported,
+            raw_local,
+            merged,
             state.scheme_profile_revision.get(),
             state.authenticated_account_id(),
         )
     };
-    let body = json!({"data": exported});
+    let body = json!({"data": merged});
     if serde_json::to_vec(&body)?.len() > PROFILE_LIMIT {
         return Err(CoreError::Other("配置不能超过 256 KiB".into()));
     }
@@ -710,12 +995,40 @@ pub(crate) async fn upload_profile_at(core: &Core, api_base: &str) -> Result<Val
         )
         .await?;
     let (profile, updated_at) = parse_profile_response(response)?;
-    let ack = acknowledge(core, revision, Some(account_id), updated_at.as_deref())?;
+    let mut outcome = AckOutcome {
+        dirty: false,
+        account_changed: false,
+    };
+    core.update_state(|state| {
+        if state.authenticated_account_id() != Some(account_id) {
+            outcome = AckOutcome {
+                dirty: state.scheme_profile_dirty,
+                account_changed: true,
+            };
+            return;
+        }
+        if let Some(ts) = updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 64)
+        {
+            state.last_scheme_sync_at = Some(ts.to_owned());
+            state.last_cloud_profile = Some(merged.clone());
+            state.last_local_profile = Some(raw_local.clone());
+        }
+        if state.scheme_profile_revision.get() == revision {
+            state.scheme_profile_dirty = false;
+        }
+        outcome = AckOutcome {
+            dirty: state.scheme_profile_dirty,
+            account_changed: false,
+        };
+    })?;
     Ok(json!({
         "profile": profile,
         "updateAt": updated_at,
-        "dirty": ack.dirty,
-        "account_changed": ack.account_changed,
+        "dirty": outcome.dirty,
+        "account_changed": outcome.account_changed,
     }))
 }
 
@@ -724,7 +1037,13 @@ pub(crate) async fn fetch_profile_at(core: &Core, api_base: &str) -> Result<Valu
         .request(reqwest::Method::GET, "/api/user/scheme-profile", None)
         .await?;
     let (profile, updated_at) = parse_profile_response(response)?;
-    Ok(json!({"profile": profile, "updateAt": updated_at}))
+    let offer = if profile.is_null() {
+        Value::Null
+    } else {
+        let seen = core.state().last_cloud_profile;
+        profile_parts::compute_offer(&profile, seen.as_ref())
+    };
+    Ok(json!({"profile": profile, "offer": offer, "updateAt": updated_at}))
 }
 
 fn parse_profile_response(response: Value) -> Result<(Value, Option<String>), CoreError> {
