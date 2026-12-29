@@ -2,6 +2,7 @@ pub mod account;
 pub mod cdn;
 pub mod cloud_packages;
 pub mod upload_bundle;
+pub(crate) mod profile_parts;
 pub mod scheme_sync;
 pub mod submission;
 pub mod addon;
@@ -322,22 +323,25 @@ impl Core {
         self.update_state_with_revision_delta(update).map(|_| ())
     }
 
-    pub(crate) fn update_state_and_snapshot(
-        &self,
-        update: impl FnOnce(&mut AppState),
-    ) -> Result<AppState, CoreError> {
-        self.update_state_with_revision_delta(update)
-            .map(|(snapshot, _)| snapshot)
-    }
-
     pub(crate) fn update_state_with_revision_delta(
         &self,
         update: impl FnOnce(&mut AppState),
     ) -> Result<(AppState, u64), CoreError> {
+        self.update_state_with_post(update, |_, _, _| {})
+    }
+
+    /// Like `update_state_with_revision_delta`, running `post(&before, &mut next, out)`
+    /// inside the same lock *after* dirty and account-change flags are finalized
+    /// and *before* persisting to disk. Neither callback may re-enter `Core::lock_state`.
+    pub(crate) fn update_state_with_post<T>(
+        &self,
+        update: impl FnOnce(&mut AppState) -> T,
+        post: impl FnOnce(&AppState, &mut AppState, T),
+    ) -> Result<(AppState, u64), CoreError> {
         let mut state = self.lock_state();
         let before_revision = state.scheme_profile_revision;
         let mut next = state.clone();
-        update(&mut next);
+        let out = update(&mut next);
         if next.active_scheme != state.active_scheme {
             next.last_deploy = None;
         }
@@ -366,8 +370,12 @@ impl Core {
             next.scheme_cloud_ids.clear();
             next.last_scheme_sync_at = None;
             next.last_cloud_profile = None;
+            next.last_local_profile = None;
             next.scheme_profile_dirty = false;
             next.scheme_profile_revision.bump();
+        }
+        if !(auth_account_changed || user_id_changed) {
+            post(&state, &mut next, out);
         }
         let delta = next.scheme_profile_revision.delta_since(before_revision);
         if next != *state || delta != 0 {

@@ -696,6 +696,10 @@ async fn shared_profile_sync_state_json_cases() {
         }
         let mut snaps: std::collections::HashMap<String, (u64, Option<i64>)> =
             std::collections::HashMap::new();
+        let mut uploads: std::collections::HashMap<
+            String,
+            (Value, Value, u64, Option<i64>),
+        > = std::collections::HashMap::new();
         for (idx, step) in case["steps"].as_array().unwrap().iter().enumerate() {
             let ctx = format!("{name} step {idx} ({step})");
             match step["op"].as_str().unwrap() {
@@ -710,6 +714,15 @@ async fn shared_profile_sync_state_json_cases() {
                     if let Some(dirty) = step.get("sync_dirty").and_then(Value::as_bool) {
                         payload["_sync_dirty"] = json!(dirty);
                     }
+                    if let Some(ts) = step.get("ack_sync_at").and_then(Value::as_str) {
+                        payload["_ack_sync_at"] = json!(ts);
+                    }
+                    if let Some(acc) = step.get("ack_account").and_then(Value::as_i64) {
+                        payload["_ack_account"] = json!(acc);
+                    }
+                    if let Some(prof) = step.get("ack_profile") {
+                        payload["_ack_profile"] = prof.clone();
+                    }
                     let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
                     if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
                         assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
@@ -719,6 +732,9 @@ async fn shared_profile_sync_state_json_cases() {
                     let mut payload = json!({"_meta_only": true});
                     if let Some(dirty) = step.get("sync_dirty").and_then(Value::as_bool) {
                         payload["_sync_dirty"] = json!(dirty);
+                    }
+                    if step.get("drop_base").and_then(Value::as_bool) == Some(true) {
+                        payload["_drop_base"] = json!(true);
                     }
                     if let Some(ts) = step.get("ack_sync_at").and_then(Value::as_str) {
                         payload["_ack_sync_at"] = json!(ts);
@@ -786,13 +802,54 @@ async fn shared_profile_sync_state_json_cases() {
                         assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
                     }
                 }
+                "upload_begin" => {
+                    let state = core.state();
+                    let raw_local = export_raw_local_profile_from_state(&core, &state).unwrap();
+                    let merged = build_upload_profile(
+                        core.env().platform,
+                        &raw_local,
+                        state.last_local_profile.as_ref(),
+                        state.last_cloud_profile.as_ref(),
+                    );
+                    uploads.insert(
+                        step["save_as"].as_str().unwrap().to_owned(),
+                        (
+                            raw_local,
+                            merged,
+                            state.scheme_profile_revision.get(),
+                            state.authenticated_account_id(),
+                        ),
+                    );
+                }
+                "upload_finish" => {
+                    let (raw_local, merged, rev, acc) =
+                        uploads[step["from"].as_str().unwrap()].clone();
+                    let ts = step.get("sync_at").and_then(Value::as_str).map(str::to_owned);
+                    core.update_state(|state| {
+                        if acc.is_none() || state.authenticated_account_id() != acc {
+                            return;
+                        }
+                        if let Some(ts) = ts.as_deref() {
+                            state.last_scheme_sync_at = Some(ts.to_owned());
+                            state.last_cloud_profile = Some(merged.clone());
+                            state.last_local_profile = Some(raw_local.clone());
+                        }
+                        if state.scheme_profile_revision.get() == rev {
+                            state.scheme_profile_dirty = false;
+                        }
+                    })
+                    .unwrap();
+                }
                 "apply" => {
                     let mut profile = json!({
                         "version": 1,
-                        "active_scheme": null,
-                        "packages": [],
+                        "active_scheme": step.get("active_scheme").cloned().unwrap_or(Value::Null),
+                        "packages": step.get("packages").cloned().unwrap_or_else(|| json!([])),
                         "settings": step["settings"].clone(),
                     });
+                    if let Some(offer) = step.get("offer") {
+                        profile["_offer"] = offer.clone();
+                    }
                     if let Some(tag) = step.get("base_from").and_then(Value::as_str) {
                         profile["_base_revision"] = json!(snaps[tag].0);
                     }
@@ -820,6 +877,15 @@ async fn shared_profile_sync_state_json_cases() {
                         assert_eq!(&mem["last_cloud_profile"], expected_seen, "{ctx}");
                         let disk_seen = disk.last_cloud_profile.unwrap_or(Value::Null);
                         assert_eq!(&disk_seen, expected_seen, "{ctx} (disk)");
+                    }
+                    if let Some(expected_base) = step.get("last_local_profile") {
+                        assert!(mem.get("last_local_profile").is_none(), "{ctx}: base must not be in sync_state");
+                        let disk_base = disk.last_local_profile.unwrap_or(Value::Null);
+                        assert_eq!(&disk_base, expected_base, "{ctx} (disk base)");
+                    }
+                    if let Some(expected_settings) = step.get("settings") {
+                        assert_eq!(&mem["settings"], expected_settings, "{ctx}");
+                        assert_eq!(&disk.scheme_sync_settings, expected_settings, "{ctx} (disk)");
                     }
                     let rev = mem["revision"].as_u64().unwrap();
                     if let Some(tag) = step.get("revision_gt").and_then(Value::as_str) {
@@ -1196,7 +1262,12 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
         Moment::FailedRequest,
         Moment::FailedWrite,
     ] {
-        let (dir, core) = setup_dirty_account();
+        let (dir, core) = fixture();
+        core.update_state(|state| {
+            state.follow_account_sync = true;
+            state.last_scheme_sync_at = Some(INITIAL_SYNC_AT.into());
+        })
+        .unwrap();
         let user_root = dir.path().join("rime");
         std::fs::create_dir_all(&user_root).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1844,4 +1915,482 @@ async fn seen_profile_set_by_upload_apply_and_meta_and_protected_on_failed_write
     let disk = crate::AppState::load(&core.env().data_dir).unwrap();
     assert_eq!(disk.last_scheme_sync_at, None);
     assert_eq!(disk.last_cloud_profile, None);
+    assert_eq!(disk.last_local_profile, None);
+}
+
+fn prof(active: Option<&str>, pkgs: Value, settings: Value) -> Value {
+    json!({
+        "version": 1,
+        "active_scheme": active,
+        "packages": pkgs,
+        "settings": settings,
+    })
+}
+
+fn pkg_json(key: &str, version: &str, source: &str) -> Value {
+    json!({"scheme_key": key, "version": version, "source": source})
+}
+
+#[test]
+fn profile_merge_table() {
+    let kt = pkg_json("keytao", "1", "official");
+    let xm = pkg_json("xmjd", "1", "official");
+    let tx = pkg_json("txjx", "1", "official");
+
+    let cases: Vec<(&str, Value, Value, Value, Value)> = vec![
+        (
+            "unchanged part takes seen (including kept different active_scheme and theme)",
+            prof(Some("xmjd"), json!([kt, xm]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}, "color_scheme": "dark"}})),
+            prof(Some("xmjd"), json!([kt, xm]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}, "color_scheme": "auto"}})),
+            prof(Some("keytao"), json!([kt, xm]), json!({"ime_ui": {"theme_id": "keytao.blank", "theme_adjustments": {}, "color_scheme": "auto"}})),
+            prof(Some("keytao"), json!([kt, xm]), json!({"ime_ui": {"theme_id": "keytao.blank", "theme_adjustments": {}, "color_scheme": "dark"}})),
+        ),
+        (
+            "absent in both local and base takes seen (foreign settings & refused packages)",
+            prof(Some("keytao"), json!([kt]), json!({"android": {"number_row_enabled": true}})),
+            prof(Some("keytao"), json!([kt]), json!({"android": {"number_row_enabled": false}})),
+            prof(Some("keytao"), json!([kt, xm]), json!({"desktop_english_mode": "ascii", "android": {"number_row_enabled": false}})),
+            prof(Some("keytao"), json!([kt, xm]), json!({"desktop_english_mode": "ascii", "android": {"number_row_enabled": true}})),
+        ),
+        (
+            "explicit null is a value, missing is absent",
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": null}})),
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": 600.0}})),
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": 600.0}})),
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": null}})),
+        ),
+        (
+            "missing local and missing base preserves explicit null in seen",
+            prof(None, json!([]), json!({})),
+            prof(None, json!([]), json!({})),
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": null}})),
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": null}})),
+        ),
+        (
+            "empty hidden_schemes equals missing: clearing it uploads absence",
+            prof(None, json!([]), json!({"hidden_schemes": []})),
+            prof(None, json!([]), json!({"hidden_schemes": ["xmjd"]})),
+            prof(None, json!([]), json!({"hidden_schemes": ["xmjd"]})),
+            prof(None, json!([]), json!({})),
+        ),
+        (
+            "empty hidden_schemes equals missing: unchanged empty keeps seen",
+            prof(None, json!([]), json!({"hidden_schemes": []})),
+            prof(None, json!([]), json!({})),
+            prof(None, json!([]), json!({"hidden_schemes": ["xmjd"]})),
+            prof(None, json!([]), json!({"hidden_schemes": ["xmjd"]})),
+        ),
+        (
+            "numbers compare as doubles (8 == 8.0 keeps seen)",
+            prof(None, json!([]), json!({"android": {"swipe_threshold_dp": 34}})),
+            prof(None, json!([]), json!({"android": {"swipe_threshold_dp": 34.0}})),
+            prof(None, json!([]), json!({"android": {"swipe_threshold_dp": 48.0}})),
+            prof(None, json!([]), json!({"android": {"swipe_threshold_dp": 48.0}})),
+        ),
+        (
+            "look travels as one unit (changing adjustments sends local theme_id + adjustments together)",
+            prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {"cornerRadius": 10.0}}})),
+            prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}}})),
+            prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.blank", "theme_adjustments": {"cornerRadius": 4.0}}})),
+            prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {"cornerRadius": 10.0}}})),
+        ),
+        (
+            "merged active_scheme keeps its package from seen when local uninstalled it",
+            prof(Some("keytao"), json!([kt]), json!({})),
+            prof(Some("keytao"), json!([kt, xm]), json!({})),
+            prof(Some("xmjd"), json!([kt, xm]), json!({})),
+            prof(Some("xmjd"), json!([kt, xm]), json!({})),
+        ),
+        (
+            "merged active_scheme falls back to local active_scheme if neither local nor seen has its package",
+            prof(Some("keytao"), json!([kt]), json!({})),
+            prof(Some("keytao"), json!([kt]), json!({})),
+            prof(Some("txjx"), json!([kt]), json!({})),
+            prof(Some("keytao"), json!([kt]), json!({})),
+        ),
+        (
+            "uninstalling a package locally removes it when not merged active_scheme",
+            prof(Some("keytao"), json!([kt]), json!({})),
+            prof(Some("keytao"), json!([kt, tx]), json!({})),
+            prof(Some("keytao"), json!([kt, tx]), json!({})),
+            prof(Some("keytao"), json!([kt]), json!({})),
+        ),
+    ];
+
+    for (label, local, base, seen, expected) in cases {
+        assert_eq!(
+            profile_parts::merge_profiles(&local, &base, &seen),
+            expected,
+            "{label}"
+        );
+    }
+
+    // Without base or without seen -> full local export + foreign filling.
+    let raw = prof(Some("keytao"), json!([kt]), json!({"android": {"number_row_enabled": true}}));
+    let seen = prof(Some("xmjd"), json!([kt, xm]), json!({"desktop_english_mode": "ascii"}));
+    assert_eq!(
+        build_upload_profile(Platform::Android, &raw, None, Some(&seen)),
+        prof(
+            Some("keytao"),
+            json!([kt]),
+            json!({"desktop_english_mode": "ascii", "android": {"number_row_enabled": true}}),
+        )
+    );
+    assert_eq!(
+        build_upload_profile(Platform::Android, &raw, Some(&raw), None),
+        raw
+    );
+}
+
+#[test]
+fn profile_offer_table() {
+    let kt = pkg_json("keytao", "1", "official");
+    let xm = pkg_json("xmjd", "1", "official");
+
+    let cases: Vec<(&str, Value, Option<Value>, Value)> = vec![
+        (
+            "without seen -> all parts of cloud",
+            prof(Some("xmjd"), json!([kt, xm]), json!({"ime_ui": {"color_scheme": "dark"}})),
+            None,
+            prof(Some("xmjd"), json!([kt, xm]), json!({"ime_ui": {"color_scheme": "dark"}})),
+        ),
+        (
+            "only changed parts appear; refused theme, active_scheme and package omitted",
+            prof(
+                Some("xmjd"),
+                json!([kt, xm]),
+                json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}, "color_scheme": "dark"}}),
+            ),
+            Some(prof(
+                Some("xmjd"),
+                json!([kt, xm]),
+                json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}, "color_scheme": "auto"}}),
+            )),
+            prof(None, json!([]), json!({"ime_ui": {"color_scheme": "dark"}})),
+        ),
+        (
+            "emptied hidden_schemes appears as []",
+            prof(None, json!([]), json!({})),
+            Some(prof(None, json!([]), json!({"hidden_schemes": ["xmjd"]}))),
+            prof(None, json!([]), json!({"hidden_schemes": []})),
+        ),
+        (
+            "other vanished parts do not appear in offer",
+            prof(None, json!([kt]), json!({})),
+            Some(prof(
+                Some("xmjd"),
+                json!([kt, xm]),
+                json!({"desktop_english_mode": "ascii", "ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}}}),
+            )),
+            prof(None, json!([]), json!({})),
+        ),
+        (
+            "numbers equal as doubles produce empty offer",
+            prof(None, json!([]), json!({"android": {"swipe_threshold_dp": 34}})),
+            Some(prof(None, json!([]), json!({"android": {"swipe_threshold_dp": 34.0}}))),
+            prof(None, json!([]), json!({})),
+        ),
+        (
+            "look offered as one unit when only theme_adjustments changed",
+            prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {"cornerRadius": 12.0}}})),
+            Some(prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}}})),),
+            prof(None, json!([]), json!({"ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {"cornerRadius": 12.0}}})),
+        ),
+        (
+            "reset candidate_panel_max_width to null appears as explicit null",
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": null}})),
+            Some(prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": 600.0}}))),
+            prof(None, json!([]), json!({"ime_ui": {"candidate_panel_max_width": null}})),
+        ),
+    ];
+
+    for (label, cloud, seen, expected) in cases {
+        assert_eq!(
+            profile_parts::compute_offer(&cloud, seen.as_ref()),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn profile_base_and_overlay_table() {
+    let kt = pkg_json("keytao", "1", "official");
+    let xm = pkg_json("xmjd", "1", "official");
+
+    // 1. filter_base omits parts neither in new seen nor in old base.
+    let phone_local = prof(
+        Some("keytao"),
+        json!([kt, xm]),
+        json!({
+            "android": {"number_row_enabled": true, "haptics_enabled": false},
+            "ime_ui": {"color_scheme": "auto", "theme_id": "keytao.blank", "theme_adjustments": {}},
+        }),
+    );
+    let mac_cloud = prof(
+        Some("keytao"),
+        json!([kt]),
+        json!({
+            "desktop_english_mode": "ascii",
+            "ime_ui": {"color_scheme": "dark", "theme_id": "keytao.macos", "theme_adjustments": {}},
+        }),
+    );
+    assert_eq!(
+        profile_parts::filter_base(&phone_local, Some(&mac_cloud), None),
+        prof(
+            Some("keytao"),
+            json!([kt]),
+            json!({"ime_ui": {"color_scheme": "auto", "theme_id": "keytao.blank", "theme_adjustments": {}}}),
+        ),
+        "never-known android leaves and local-only xmjd must stay out of base"
+    );
+
+    // 2. filter_base retains parts that were in old base (e.g. refused emptied hidden_schemes).
+    let local_with_hidden = prof(None, json!([]), json!({"hidden_schemes": ["xmjd"]}));
+    let cloud_empty_hidden = prof(None, json!([]), json!({}));
+    assert_eq!(
+        profile_parts::filter_base(
+            &local_with_hidden,
+            Some(&cloud_empty_hidden),
+            Some(&local_with_hidden)
+        ),
+        local_with_hidden,
+        "part in old base survives even when emptied in new seen"
+    );
+
+    // 3. update_base_with_offer sets only offer parts to current local.
+    let old_base = prof(
+        Some("keytao"),
+        json!([kt]),
+        json!({"selected_scheme": "keytao", "ime_ui": {"color_scheme": "auto"}, "hidden_schemes": ["xmjd"]}),
+    );
+    let current_local = prof(
+        Some("keytao"),
+        json!([kt]),
+        json!({"selected_scheme": "txjx", "ime_ui": {"color_scheme": "dark"}, "hidden_schemes": []}),
+    );
+    let offer = prof(
+        None,
+        json!([]),
+        json!({"ime_ui": {"color_scheme": "dark"}, "hidden_schemes": []}),
+    );
+    assert_eq!(
+        profile_parts::update_base_with_offer(Some(&old_base), &current_local, &offer),
+        prof(
+            Some("keytao"),
+            json!([kt]),
+            json!({"selected_scheme": "keytao", "ime_ui": {"color_scheme": "dark"}}),
+        ),
+        "only offer parts (color_scheme and emptied hidden_schemes) update; dirty selected_scheme keeps old base"
+    );
+
+    // 4. overlay_offer_settings preserves untouched local settings, look, hidden_schemes, and local-only keys.
+    let local_settings = json!({
+        "selected_scheme": "keytao",
+        "hidden_schemes": ["xmjd"],
+        "scheme_library": {"tags": ["mine"]},
+        "ime_ui": {
+            "theme_id": "keytao.macos",
+            "theme_adjustments": {"cornerRadius": 12.0},
+            "color_scheme": "auto",
+            "hide_candidate_panel": false,
+        }
+    });
+    let partial_offer = prof(None, json!([]), json!({"ime_ui": {"color_scheme": "dark"}}));
+    assert_eq!(
+        profile_parts::overlay_offer_settings(&local_settings, &partial_offer),
+        json!({
+            "selected_scheme": "keytao",
+            "hidden_schemes": ["xmjd"],
+            "scheme_library": {"tags": ["mine"]},
+            "ime_ui": {
+                "theme_id": "keytao.macos",
+                "theme_adjustments": {"cornerRadius": 12.0},
+                "color_scheme": "dark",
+                "hide_candidate_panel": false,
+            }
+        })
+    );
+    let clear_hidden_offer = prof(None, json!([]), json!({"hidden_schemes": []}));
+    assert_eq!(
+        profile_parts::overlay_offer_settings(&local_settings, &clear_hidden_offer)["hidden_schemes"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn upload_merge_fetch_offer_apply_partial_and_export_failure_base_none() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let (dir, core) = fixture();
+    // Seed state: kept different theme (macos vs cloud blank), clean with base and seen.
+    let seen = prof(
+        Some("keytao"),
+        json!([pkg_json("keytao", "1", "official"), pkg_json("xmjd", "1", "official")]),
+        json!({
+            "ime_ui": {"theme_id": "keytao.blank", "theme_adjustments": {}, "color_scheme": "auto"}
+        }),
+    );
+    core.update_state(|state| {
+        state.installed_packages.insert(
+            "keytao".into(),
+            crate::state::InstalledPackage {
+                version: Some("1".into()),
+            },
+        );
+        state.active_scheme = Some("keytao".into());
+        state.scheme_sync_settings = json!({
+            "ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}, "color_scheme": "auto"}
+        });
+    })
+    .unwrap();
+    let rev0 = sync_state(&core)["revision"].as_u64().unwrap();
+    set_preferences(
+        &core,
+        Some(true),
+        None,
+        None,
+        Some(json!({
+            "_meta_only": true,
+            "_ack_revision": rev0,
+            "_ack_account": 7,
+            "_ack_sync_at": "2026-12-29T10:00:00Z",
+            "_ack_profile": seen,
+        })),
+    )
+    .unwrap();
+    let disk0 = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert!(disk0.last_local_profile.is_some());
+    assert!(sync_state(&core).get("last_local_profile").is_none());
+
+    // Change only color_scheme locally; upload must keep cloud's theme (keytao.blank) and xmjd package.
+    set_preferences(
+        &core,
+        None,
+        None,
+        None,
+        Some(json!({
+            "ime_ui": {"theme_id": "keytao.macos", "theme_adjustments": {}, "color_scheme": "dark"}
+        })),
+    )
+    .unwrap();
+    // export_profile stays the unmerged local view.
+    assert_eq!(
+        export_profile(&core).unwrap()["settings"]["ime_ui"]["theme_id"],
+        "keytao.macos"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        // 1: merged PUT, 2: GET (changed color_scheme to light), 3: full PUT after _drop_base
+        for i in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+            bodies.push((req.lines().next().unwrap_or("").to_owned(), body_str.clone()));
+            let resp_body = if i == 1 {
+                let mut remote = serde_json::from_str::<Value>(&bodies[0].1).unwrap()["data"].clone();
+                remote["settings"]["ime_ui"]["color_scheme"] = json!("light");
+                json!({"profile": remote, "updateAt": "2026-12-29T10:02:00Z"}).to_string()
+            } else {
+                let sent = serde_json::from_str::<Value>(&body_str).unwrap()["data"].clone();
+                json!({"profile": sent, "updateAt": format!("2026-12-29T10:0{} :00Z", i + 1).replace(' ', "")}).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+        bodies
+    });
+
+    // 1. Merged upload sends cloud's theme + xmjd + local color_scheme=dark.
+    upload_profile_at(&core, &url).await.unwrap();
+    let disk1 = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(
+        disk1.last_cloud_profile.as_ref().unwrap()["settings"]["ime_ui"]["theme_id"],
+        "keytao.blank",
+        "seen = merged profile that was sent"
+    );
+    assert_eq!(
+        disk1.last_local_profile.as_ref().unwrap()["settings"]["ime_ui"]["theme_id"],
+        "keytao.macos",
+        "base = raw local export"
+    );
+
+    // 2. Fetch returns partial offer beside full profile.
+    let fetched = fetch_profile_at(&core, &url).await.unwrap();
+    assert_eq!(
+        fetched["offer"],
+        prof(None, json!([]), json!({"ime_ui": {"color_scheme": "light"}}))
+    );
+    assert_eq!(
+        fetched["profile"]["settings"]["ime_ui"]["theme_id"],
+        "keytao.blank"
+    );
+
+    // Apply partial offer: must NOT install xmjd, must NOT touch theme_id, must NOT return active_scheme.
+    let mut apply_payload = fetched["profile"].clone();
+    apply_payload["_offer"] = fetched["offer"].clone();
+    apply_payload["_cloud_update_at"] = fetched["updateAt"].clone();
+    let applied = apply_profile_at(&core, apply_payload, dir.path(), "http://127.0.0.1:1")
+        .await
+        .unwrap();
+    assert_eq!(applied["active_scheme"], Value::Null);
+    assert!(!core.state().installed_packages.contains_key("xmjd"));
+    assert_eq!(
+        core.state().scheme_sync_settings["ime_ui"]["theme_id"],
+        "keytao.macos"
+    );
+    assert_eq!(
+        core.state().scheme_sync_settings["ime_ui"]["color_scheme"],
+        "light"
+    );
+
+    // 3. Manual upload (_drop_base) sends full local profile (macos theme, no xmjd).
+    set_preferences(
+        &core,
+        None,
+        None,
+        None,
+        Some(json!({"_meta_only": true, "_drop_base": true, "_ack_account": 7})),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile,
+        None
+    );
+    upload_profile_at(&core, &url).await.unwrap();
+
+    let bodies = server.await.unwrap();
+    let first_put: Value = serde_json::from_str(&bodies[0].1).unwrap();
+    assert_eq!(first_put["data"]["settings"]["ime_ui"]["theme_id"], "keytao.blank");
+    assert_eq!(first_put["data"]["packages"].as_array().unwrap().len(), 2);
+    let manual_put: Value = serde_json::from_str(&bodies[2].1).unwrap();
+    assert_eq!(manual_put["data"]["settings"]["ime_ui"]["theme_id"], "keytao.macos");
+    assert_eq!(manual_put["data"]["packages"].as_array().unwrap().len(), 1);
+
+    // 4. Export failure inside clean ack drops base to None without failing or deadlocking.
+    let store = PackageStore::new(&core);
+    std::fs::create_dir_all(store.package_path("keytao")).unwrap();
+    std::fs::write(store.metadata_path("keytao"), b"{not valid json").unwrap();
+    set_preferences(
+        &core,
+        None,
+        None,
+        None,
+        Some(json!({
+            "_meta_only": true,
+            "_ack_sync_at": "2026-12-29T10:09:00Z",
+            "_ack_account": 7,
+            "_ack_profile": seen,
+        })),
+    )
+    .unwrap();
+    let disk_after_err = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(disk_after_err.last_local_profile, None);
+    assert_eq!(disk_after_err.last_scheme_sync_at.as_deref(), Some("2026-12-29T10:09:00Z"));
 }
