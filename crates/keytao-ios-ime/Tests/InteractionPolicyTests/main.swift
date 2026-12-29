@@ -837,27 +837,6 @@ expect(
 expect(keyTaoBackwardDeletionBatch("中", remainingLimit: 0), [], "an exhausted deletion budget is a no-op")
 expect(keyTaoBackwardDeletionBatch("中", remainingLimit: -1), [], "a negative deletion budget is a no-op")
 
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "j", cursor: 1),
-    NSRange(location: 1, length: 0),
-    "a 顶功 trigger letter is marked with the caret after it, not selected"
-)
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "fygl", cursor: 4),
-    NSRange(location: 4, length: 0),
-    "a raw code keeps the caret at its end"
-)
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "😀a", cursor: 1),
-    NSRange(location: 2, length: 0),
-    "scalar offsets convert to UTF-16"
-)
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "ab", cursor: 9),
-    NSRange(location: 2, length: 0),
-    "an out-of-range cursor is clamped"
-)
-
 let firstMarkedDocument = UUID()
 let nextMarkedDocument = UUID()
 var markedOwnership = KeyTaoMarkedTextOwnership()
@@ -1511,6 +1490,323 @@ do {
     )
     let surface = KeyTaoColorMath.compositeOver(KeyTaoColorMath.deepened(darkPrs, factor: 0.14), background: ridgeBarBg)
     expect(KeyTaoColorMath.contrastRatio(rescued, surface) >= 4.5, true, "unreadable pair falls back to >= 4.5:1")
+}
+
+// Trap 1: late host textDidChange/selectionDidChange echoes from our own commit
+// must not drop a newly opened 顶功 code, while a real tap elsewhere must.
+do {
+    let docA = UUID()
+    let docB = UUID()
+    var tracker = KeyTaoHostMutationTracker()
+
+    // 顶功 commits "你好" and opens "w" in the same key press; host reports arrive later.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天", after: "明天", selectedText: nil),
+        now: 10.0
+    )
+    expect(
+        tracker.shouldDeferWillChange(kind: .selection, documentIdentifier: docA, now: 10.04),
+        true,
+        "selectionWillChange defers while our commit echo is pending"
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天你好", after: "明天", selectedText: nil),
+            now: 10.04
+        ),
+        .ignoreOwnMutation,
+        "late selectionDidChange for our own commit keeps the new 顶功 code"
+    )
+    expect(
+        tracker.shouldDeferWillChange(kind: .text, documentIdentifier: docA, now: 10.05),
+        true,
+        "paired textWillChange for the same commit defers until textDidChange verifies it"
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天你好", after: "明天", selectedText: nil),
+            now: 10.05
+        ),
+        .ignoreOwnMutation,
+        "paired textDidChange for the same commit keeps the new 顶功 code"
+    )
+
+    // After our echo settled, a real tap elsewhere (even in the same field) drops the open code.
+    expect(
+        tracker.shouldDeferWillChange(kind: .selection, documentIdentifier: docA, now: 10.20),
+        false,
+        "real tap after echo settled is not deferred"
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今", after: "天你好明天", selectedText: nil),
+            now: 10.20
+        ),
+        .externalChange,
+        "real tap elsewhere drops the open code"
+    )
+
+    // A real tap elsewhere BEFORE our commit echo even arrives still drops the code.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天", after: "", selectedText: nil),
+        now: 20.0
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今", after: "天你好", selectedText: nil),
+            now: 20.05
+        ),
+        .externalChange,
+        "real tap to earlier position while echo pending drops the open code"
+    )
+
+    // Selecting text while echo pending drops the code.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天", after: "", selectedText: nil),
+        now: 21.0
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天", after: "", selectedText: "你好"),
+            now: 21.03
+        ),
+        .externalChange,
+        "external selection change drops the open code"
+    )
+
+    // Switching to another field while echo pending drops the code.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天", after: "", selectedText: nil),
+        now: 22.0
+    )
+    expect(
+        tracker.shouldDeferWillChange(kind: .selection, documentIdentifier: docB, now: 22.02),
+        false,
+        "different document never defers willChange"
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docB, before: "今天你好", after: "", selectedText: nil),
+            now: 22.02
+        ),
+        .externalChange,
+        "document switch drops the open code even if text happens to match"
+    )
+
+    // Fast consecutive 顶功 commits before any echo arrives: staggered and coalesced echoes both match.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "早", after: "", selectedText: nil),
+        now: 30.0
+    )
+    tracker.recordInsert(
+        "我们",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "早", after: "", selectedText: nil),
+        now: 30.02
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "早你好", after: "", selectedText: nil),
+            now: 30.04
+        ),
+        .ignoreOwnMutation,
+        "first staggered echo matches first queued commit"
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "早你好我们", after: "", selectedText: nil),
+            now: 30.06
+        ),
+        .ignoreOwnMutation,
+        "second staggered echo matches second queued commit"
+    )
+
+    // Coalesced echo skips the intermediate snapshot cleanly.
+    tracker.recordInsert(
+        "你",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "A", after: "", selectedText: nil),
+        now: 31.0
+    )
+    tracker.recordInsert(
+        "好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "A", after: "", selectedText: nil),
+        now: 31.01
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "A你好", after: "", selectedText: nil),
+            now: 31.03
+        ),
+        .ignoreOwnMutation,
+        "coalesced echo for two fast commits matches"
+    )
+    expect(
+        tracker.shouldDeferWillChange(kind: .selection, documentIdentifier: docA, now: 31.05),
+        true,
+        "paired selectionWillChange still defers once after coalesced textDidChange"
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "A你好", after: "", selectedText: nil),
+            now: 31.05
+        ),
+        .ignoreOwnMutation,
+        "paired selectionDidChange after coalesced textDidChange is absorbed"
+    )
+    expect(
+        tracker.shouldDeferWillChange(kind: .selection, documentIdentifier: docA, now: 31.06),
+        false,
+        "once both text and selection callbacks are consumed, next event is external"
+    )
+
+    // Trap 3: replacing selected text with a real committed word matches the resulting echo.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天", after: "明天", selectedText: "世界"),
+        now: 35.0
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "今天你好", after: "明天", selectedText: nil),
+            now: 35.03
+        ),
+        .ignoreOwnMutation,
+        "replacing selection with committed word matches resulting echo"
+    )
+
+    // Trap 5: host auto-capitalization or smart punctuation rewrite on committed text.
+    tracker.recordInsert(
+        "hello",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "", after: "", selectedText: nil),
+        now: 40.0
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "Hello", after: "", selectedText: nil),
+            now: 40.04
+        ),
+        .ignoreOwnMutation,
+        "host auto-capitalization of inserted commit does not drop open code"
+    )
+    tracker.recordInsert(
+        "\"",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "说", after: "", selectedText: nil),
+        now: 41.0
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .text,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "说“", after: "", selectedText: nil),
+            now: 41.03
+        ),
+        .ignoreOwnMutation,
+        "host smart-quote rewrite of inserted commit does not drop open code"
+    )
+
+    // Expired echo window: stale un-echoed write never swallows a later user tap.
+    tracker.recordInsert(
+        "你好",
+        snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "早", after: "", selectedText: nil),
+        now: 50.0
+    )
+    expect(
+        tracker.handleDidChange(
+            kind: .selection,
+            snapshot: KeyTaoHostTextSnapshot(documentIdentifier: docA, before: "早你好", after: "", selectedText: nil),
+            now: 52.0
+        ),
+        .externalChange,
+        "expired echo window treats later event as external"
+    )
+}
+
+// Two-line candidate bar layout: bar heights 36..60 (plus 32 floating floor) x scales 0.85 / 1 / 1.5.
+do {
+    let heights: [CGFloat] = [32, 36, 40, 44, 50, 56, 60]
+    let scales: [CGFloat] = [0.85, 1.0, 1.5]
+    for height in heights {
+        for scale in scales {
+            let layout = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: height, fontScale: scale)
+            expect(layout.preeditTop >= 0, true, "h=\(height) s=\(scale): preeditTop inside bar")
+            expect(layout.preeditHeight > 0, true, "h=\(height) s=\(scale): preeditHeight positive")
+            expect(layout.candidateHeight > 0, true, "h=\(height) s=\(scale): candidateHeight positive")
+            expect(layout.preeditBottom < layout.candidateTop, true, "h=\(height) s=\(scale): positive gap between preedit and candidates (no overlap)")
+            expect(layout.candidateBottom <= height + 0.001, true, "h=\(height) s=\(scale): candidate row stays inside bar")
+            expect(
+                layout.preeditFontSize * KeyTaoCandidateBarTwoLineLayout.preeditLineHeightFactor <= layout.preeditHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): preedit glyph height fits preedit line"
+            )
+            expect(
+                layout.candidateFontSize * KeyTaoCandidateBarTwoLineLayout.cjkLineHeightFactor <= layout.candidateHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): candidate glyph height fits candidate line"
+            )
+            expect(
+                layout.candidateLabelSize * KeyTaoCandidateBarTwoLineLayout.cjkLineHeightFactor <= layout.candidateHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): candidate label fits candidate line"
+            )
+            expect(
+                layout.candidateCommentSize * KeyTaoCandidateBarTwoLineLayout.cjkLineHeightFactor <= layout.candidateHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): candidate comment fits candidate line"
+            )
+            if height < KeyTaoCandidateBarTwoLineLayout.nominalBarHeight {
+                let preeditRatio = layout.preeditHeight / KeyTaoCandidateBarTwoLineLayout.nominalPreeditHeight
+                let candidateRatio = layout.candidateHeight / KeyTaoCandidateBarTwoLineLayout.nominalCandidateHeight
+                expect(
+                    abs(preeditRatio - candidateRatio) < 0.01,
+                    true,
+                    "h=\(height) s=\(scale): shorter bar shrinks both lines evenly"
+                )
+            }
+        }
+    }
+    let nominal = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 50, fontScale: 1.0)
+    expect(nominal.preeditFontSize, 11, "nominal 50pt bar uses 11pt preedit font")
+    expect(nominal.preeditHeight, 14, "nominal 50pt bar uses 14pt preedit line")
+    let small = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 36, fontScale: 0.85)
+    let mid = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 36, fontScale: 1.0)
+    let large = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 36, fontScale: 1.5)
+    expect(small.candidateFontSize < mid.candidateFontSize && mid.candidateFontSize < large.candidateFontSize, true,
+           "scales 0.85 < 1.0 < 1.5 stay monotonically ordered even at 36pt")
+}
+
+// Preedit head truncation and internal caret positioning.
+do {
+    let measure: (String) -> CGFloat = { CGFloat($0.count) * 7 }
+    let short = keyTaoFitPreedit("jin tian", cursor: 8, maxWidth: 100, measure: measure)
+    expect(short, KeyTaoVisiblePreedit(text: "jin tian", caretScalarOffset: nil), "short code fits with no internal caret at end")
+
+    let midCaret = keyTaoFitPreedit("jin tian", cursor: 3, maxWidth: 100, measure: measure)
+    expect(midCaret, KeyTaoVisiblePreedit(text: "jin tian", caretScalarOffset: 3), "internal caret reports scalar offset")
+
+    let longCode = "jin tian tian qi zhen hao wo men qu gong yuan"
+    let truncated = keyTaoFitPreedit(longCode, cursor: longCode.unicodeScalars.count, maxWidth: 70, measure: measure)
+    expect(truncated.text.hasPrefix("…"), true, "long code loses its beginning with ellipsis")
+    expect(truncated.text.hasSuffix("gong yuan"), true, "long code keeps its end visible")
+    expect(measure(truncated.text) <= 70, true, "truncated code fits within maxWidth")
+    expect(truncated.caretScalarOffset, nil, "caret at end of long code stays hidden")
+
+    let longCaret = keyTaoFitPreedit(longCode, cursor: longCode.unicodeScalars.count - 4, maxWidth: 70, measure: measure)
+    expect(longCaret.caretScalarOffset, longCaret.text.unicodeScalars.count - 4, "caret inside visible tail maps to shifted offset")
 }
 
 if failures.isEmpty {

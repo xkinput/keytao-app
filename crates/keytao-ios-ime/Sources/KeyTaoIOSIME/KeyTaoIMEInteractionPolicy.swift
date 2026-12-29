@@ -2400,26 +2400,16 @@ func keyTaoBackwardDeletionBatch(_ text: String, remainingLimit: Int) -> [String
     return text.suffix(remainingLimit).reversed().map(String.init)
 }
 
-/// librime's selStart..selEnd is the active segment (the whole raw code), not a caret.
-/// UIKit selects whatever range setMarkedText gets, so only ever pass a caret, as macOS and Android do.
-func keyTaoMarkedTextSelectedRange(preedit: String, cursor: Int) -> NSRange {
-    let caret = String(preedit.unicodeScalars.prefix(max(0, cursor))).utf16.count
-    return NSRange(location: caret, length: 0)
-}
-
 /// Marked text belongs to one document, even though a keyboard controller and
 /// its text proxy can survive a field switch. Release ownership before invoking
 /// the host so a synchronous callback cannot clear the same region twice.
 struct KeyTaoMarkedTextOwnership {
     private var documentIdentifier: UUID?
-    /// The marked string, so a commit can select it before replacing it.
-    private(set) var text = ""
 
     init() {}
 
-    mutating func claim(_ documentIdentifier: UUID?, text: String = "") {
+    mutating func claim(_ documentIdentifier: UUID?) {
         self.documentIdentifier = documentIdentifier
-        self.text = text
     }
 
     func belongs(to currentDocument: UUID?) -> Bool {
@@ -2431,9 +2421,386 @@ struct KeyTaoMarkedTextOwnership {
     mutating func release(for currentDocument: UUID?) -> Bool {
         let ownedCurrentDocument = belongs(to: currentDocument)
         documentIdentifier = nil
-        text = ""
         return ownedCurrentDocument
     }
+}
+
+struct KeyTaoHostTextSnapshot: Equatable {
+    var documentIdentifier: UUID?
+    var before: String?
+    var after: String?
+    var selectedText: String?
+}
+
+enum KeyTaoHostChangeKind: Hashable {
+    case text
+    case selection
+}
+
+enum KeyTaoHostChangeDisposition: Equatable {
+    case ignoreOwnMutation
+    case externalChange
+}
+
+struct KeyTaoHostMutationTracker {
+    static let echoWindowSeconds: TimeInterval = 0.75
+    private static let maxPendingEchoes = 32
+
+    private struct PendingEcho {
+        let documentIdentifier: UUID?
+        let previousBefore: String?
+        let expectedBefore: String?
+        let expectedAfter: String?
+        let insertedText: String?
+        let recordedAt: TimeInterval
+    }
+
+    private struct MatchedEcho {
+        let echo: PendingEcho
+        let matchedAt: TimeInterval
+        var consumedKinds: Set<KeyTaoHostChangeKind>
+    }
+
+    private var pending: [PendingEcho] = []
+    private var lastMatched: MatchedEcho?
+
+    mutating func reset() {
+        pending.removeAll()
+        lastMatched = nil
+    }
+
+    mutating func recordInsert(_ text: String, snapshot: KeyTaoHostTextSnapshot, now: TimeInterval) {
+        guard !text.isEmpty else { return }
+        pruneExpired(now: now)
+        let base = baseContext(for: snapshot)
+        let expectedBefore: String?
+        if base.before == nil && base.after == nil && snapshot.before == nil && snapshot.after == nil {
+            expectedBefore = text
+        } else {
+            expectedBefore = (base.before ?? "") + text
+        }
+        appendPending(PendingEcho(
+            documentIdentifier: snapshot.documentIdentifier,
+            previousBefore: base.before,
+            expectedBefore: expectedBefore,
+            expectedAfter: base.after,
+            insertedText: text,
+            recordedAt: now
+        ))
+    }
+
+    mutating func recordDelete(count: Int, snapshot: KeyTaoHostTextSnapshot, now: TimeInterval) {
+        guard count > 0 || !(snapshot.selectedText ?? "").isEmpty else { return }
+        pruneExpired(now: now)
+        let chained = pending.last?.documentIdentifier == snapshot.documentIdentifier
+        let base = baseContext(for: snapshot)
+        let expectedBefore: String?
+        if !chained, let selected = snapshot.selectedText, !selected.isEmpty {
+            expectedBefore = base.before
+        } else if let before = base.before {
+            expectedBefore = String(before.dropLast(min(max(0, count), before.count)))
+        } else {
+            expectedBefore = nil
+        }
+        appendPending(PendingEcho(
+            documentIdentifier: snapshot.documentIdentifier,
+            previousBefore: base.before,
+            expectedBefore: expectedBefore,
+            expectedAfter: base.after,
+            insertedText: nil,
+            recordedAt: now
+        ))
+    }
+
+    mutating func recordReplace(deleteCount: Int, insertText: String, snapshot: KeyTaoHostTextSnapshot, now: TimeInterval) {
+        pruneExpired(now: now)
+        let base = baseContext(for: snapshot)
+        let trimmedBefore = base.before.map { String($0.dropLast(min(max(0, deleteCount), $0.count))) } ?? ""
+        appendPending(PendingEcho(
+            documentIdentifier: snapshot.documentIdentifier,
+            previousBefore: trimmedBefore.isEmpty ? nil : trimmedBefore,
+            expectedBefore: trimmedBefore + insertText,
+            expectedAfter: base.after,
+            insertedText: insertText.isEmpty ? nil : insertText,
+            recordedAt: now
+        ))
+    }
+
+    mutating func shouldDeferWillChange(
+        kind: KeyTaoHostChangeKind,
+        documentIdentifier: UUID?,
+        now: TimeInterval
+    ) -> Bool {
+        pruneExpired(now: now)
+        if pending.contains(where: { $0.documentIdentifier == documentIdentifier }) {
+            return true
+        }
+        if let matched = lastMatched,
+           matched.echo.documentIdentifier == documentIdentifier,
+           !matched.consumedKinds.contains(kind) {
+            return true
+        }
+        return false
+    }
+
+    mutating func handleDidChange(
+        kind: KeyTaoHostChangeKind,
+        snapshot: KeyTaoHostTextSnapshot,
+        now: TimeInterval
+    ) -> KeyTaoHostChangeDisposition {
+        pruneExpired(now: now)
+        // Search newest-to-oldest so coalesced host reports skip intermediate states cleanly.
+        for index in pending.indices.reversed() {
+            if matches(snapshot, against: pending[index]) {
+                let matchedEcho = pending[index]
+                pending.removeFirst(index + 1)
+                lastMatched = MatchedEcho(echo: matchedEcho, matchedAt: now, consumedKinds: [kind])
+                return .ignoreOwnMutation
+            }
+        }
+        if var matched = lastMatched,
+           !matched.consumedKinds.contains(kind),
+           matches(snapshot, against: matched.echo) {
+            matched.consumedKinds.insert(kind)
+            lastMatched = matched
+            return .ignoreOwnMutation
+        }
+        reset()
+        return .externalChange
+    }
+
+    private func baseContext(for snapshot: KeyTaoHostTextSnapshot) -> (before: String?, after: String?) {
+        if let last = pending.last, last.documentIdentifier == snapshot.documentIdentifier {
+            return (last.expectedBefore, last.expectedAfter)
+        }
+        return (snapshot.before, snapshot.after)
+    }
+
+    private mutating func appendPending(_ echo: PendingEcho) {
+        if pending.count >= Self.maxPendingEchoes {
+            pending.removeFirst(pending.count - Self.maxPendingEchoes + 1)
+        }
+        pending.append(echo)
+        lastMatched = nil
+    }
+
+    private mutating func pruneExpired(now: TimeInterval) {
+        pending.removeAll { now - $0.recordedAt > Self.echoWindowSeconds || now < $0.recordedAt }
+        if let matched = lastMatched,
+           now - matched.matchedAt > Self.echoWindowSeconds || now < matched.matchedAt {
+            lastMatched = nil
+        }
+    }
+
+    private func matches(_ snapshot: KeyTaoHostTextSnapshot, against echo: PendingEcho) -> Bool {
+        guard snapshot.documentIdentifier == echo.documentIdentifier else { return false }
+        guard (snapshot.selectedText ?? "").isEmpty else { return false }
+
+        let actualAfter = snapshot.after ?? ""
+        let expectedAfter = echo.expectedAfter ?? ""
+        if actualAfter.isEmpty != expectedAfter.isEmpty {
+            return false
+        }
+        if actualAfter != expectedAfter {
+            let allowsRightTruncation = actualAfter.count >= 32 || expectedAfter.count >= 32
+            guard allowsRightTruncation,
+                  expectedAfter.hasPrefix(actualAfter) || actualAfter.hasPrefix(expectedAfter) else {
+                return false
+            }
+        }
+
+        if snapshot.before == nil && echo.previousBefore == nil
+            && snapshot.after == nil && echo.expectedAfter == nil {
+            return true
+        }
+
+        let actualBefore = snapshot.before ?? ""
+        let expectedBefore = echo.expectedBefore ?? ""
+        if actualBefore == expectedBefore {
+            return true
+        }
+        if !actualBefore.isEmpty && !expectedBefore.isEmpty {
+            if expectedBefore.hasSuffix(actualBefore) || actualBefore.hasSuffix(expectedBefore) {
+                if let inserted = echo.insertedText, !inserted.isEmpty {
+                    let tail = String(inserted.suffix(actualBefore.count))
+                    if actualBefore.hasSuffix(tail) {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            if let inserted = echo.insertedText, !inserted.isEmpty {
+                // Trap 5: host auto-capitalization of committed text.
+                let lowActual = actualBefore.lowercased()
+                let lowExpected = expectedBefore.lowercased()
+                if lowActual == lowExpected
+                    || lowExpected.hasSuffix(lowActual)
+                    || lowActual.hasSuffix(lowExpected) {
+                    return true
+                }
+                // Trap 5: host smart-punctuation or autocorrection of the just-inserted text
+                // while `after` is unchanged and `previousBefore` stays intact ahead of it.
+                if actualAfter == expectedAfter {
+                    let maxInsertedGrowth = max(inserted.count * 2, inserted.count + 4)
+                    let prev = echo.previousBefore ?? ""
+                    if !prev.isEmpty {
+                        if actualBefore.hasPrefix(prev),
+                           actualBefore.count > prev.count,
+                           actualBefore.count - prev.count <= maxInsertedGrowth {
+                            return true
+                        }
+                        if actualBefore != prev, prev.count > 8 {
+                            let minKeep = min(prev.count, 8)
+                            for drop in 1..<prev.count {
+                                let suffix = String(prev.dropFirst(drop))
+                                if suffix.count < minKeep { break }
+                                if actualBefore.hasPrefix(suffix),
+                                   actualBefore.count > suffix.count,
+                                   actualBefore.count - suffix.count <= maxInsertedGrowth {
+                                    return true
+                                }
+                            }
+                        }
+                    } else if actualBefore.count <= maxInsertedGrowth {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+}
+
+struct KeyTaoCandidateBarTwoLineLayout: Equatable {
+    static let nominalBarHeight: CGFloat = 50
+    static let nominalTopPadding: CGFloat = 2
+    static let nominalPreeditHeight: CGFloat = 14
+    static let nominalPreeditFontSize: CGFloat = 11
+    static let nominalLineGap: CGFloat = 1
+    static let nominalCandidateHeight: CGFloat = 30
+    static let nominalBottomPadding: CGFloat = 3
+    /// Upper bound for rendered CJK glyph line height relative to font point size
+    /// (PingFang SC runs ~1.40x point size; Latin runs ~1.20x point size).
+    static let cjkLineHeightFactor: CGFloat = 1.40
+    static let preeditLineHeightFactor: CGFloat = 1.25
+
+    let preeditTop: CGFloat
+    let preeditHeight: CGFloat
+    let preeditFontSize: CGFloat
+    let candidateTop: CGFloat
+    let candidateHeight: CGFloat
+    let candidateFontSize: CGFloat
+    let candidateLabelSize: CGFloat
+    let candidateCommentSize: CGFloat
+    let candidateMaxFontSize: CGFloat
+
+    var preeditBottom: CGFloat { preeditTop + preeditHeight }
+    var candidateBottom: CGFloat { candidateTop + candidateHeight }
+
+    static func compute(
+        barHeight: CGFloat,
+        fontScale: CGFloat,
+        baseCandidateSize: CGFloat = 18,
+        baseLabelSize: CGFloat = 14,
+        baseCommentSize: CGFloat = 12
+    ) -> KeyTaoCandidateBarTwoLineLayout {
+        let height = max(0, barHeight)
+        let safeScale = fontScale.isFinite ? max(0.5, fontScale) : 1.0
+        let shrink = min(1, height / nominalBarHeight)
+
+        let topPadding: CGFloat
+        let preeditHeight: CGFloat
+        let preeditFontSize: CGFloat
+        let lineGap: CGFloat
+        let bottomPadding: CGFloat
+        let candidateHeight: CGFloat
+
+        if height <= nominalBarHeight {
+            topPadding = nominalTopPadding * shrink
+            preeditHeight = nominalPreeditHeight * shrink
+            preeditFontSize = nominalPreeditFontSize * shrink
+            lineGap = nominalLineGap * shrink
+            bottomPadding = nominalBottomPadding * shrink
+            candidateHeight = max(0, height - topPadding - preeditHeight - lineGap - bottomPadding)
+        } else {
+            let extra = height - nominalBarHeight
+            topPadding = nominalTopPadding + min(2, extra * 0.1)
+            bottomPadding = nominalBottomPadding + min(3, extra * 0.1)
+            lineGap = nominalLineGap + min(2, extra * 0.1)
+            preeditHeight = nominalPreeditHeight
+            preeditFontSize = nominalPreeditFontSize
+            candidateHeight = max(0, height - topPadding - preeditHeight - lineGap - bottomPadding)
+        }
+
+        // Leave minimal vertical breathing room while ensuring CJK glyphs never clip or overlap.
+        let candidateMaxFontSize = candidateHeight / cjkLineHeightFactor
+        let candidateFontSize = min(baseCandidateSize * shrink * safeScale, candidateMaxFontSize)
+        let candidateLabelSize = min(baseLabelSize * shrink * safeScale, candidateMaxFontSize * 0.76)
+        let candidateCommentSize = min(baseCommentSize * shrink * safeScale, candidateMaxFontSize * 0.76)
+
+        return KeyTaoCandidateBarTwoLineLayout(
+            preeditTop: topPadding,
+            preeditHeight: preeditHeight,
+            preeditFontSize: preeditFontSize,
+            candidateTop: topPadding + preeditHeight + lineGap,
+            candidateHeight: candidateHeight,
+            candidateFontSize: candidateFontSize,
+            candidateLabelSize: candidateLabelSize,
+            candidateCommentSize: candidateCommentSize,
+            candidateMaxFontSize: candidateMaxFontSize
+        )
+    }
+}
+
+struct KeyTaoVisiblePreedit: Equatable {
+    let text: String
+    /// Offset in Unicode scalars within `text` where the caret should be drawn,
+    /// or `nil` when the caret is at the end (normal typing) or outside the visible slice.
+    let caretScalarOffset: Int?
+}
+
+func keyTaoFitPreedit(
+    _ preedit: String,
+    cursor: Int,
+    maxWidth: CGFloat,
+    measure: (String) -> CGFloat
+) -> KeyTaoVisiblePreedit {
+    let scalarCount = preedit.unicodeScalars.count
+    guard scalarCount > 0, maxWidth > 0 else {
+        return KeyTaoVisiblePreedit(text: "", caretScalarOffset: nil)
+    }
+    let showCaret = cursor > 0 && cursor < scalarCount
+    if measure(preedit) <= maxWidth {
+        return KeyTaoVisiblePreedit(text: preedit, caretScalarOffset: showCaret ? cursor : nil)
+    }
+    let ellipsis = "…"
+    guard measure(ellipsis) <= maxWidth else {
+        return KeyTaoVisiblePreedit(text: "", caretScalarOffset: nil)
+    }
+    let characters = Array(preedit)
+    var low = 1
+    var high = characters.count
+    var bestDrop = characters.count
+    while low <= high {
+        let mid = (low + high) / 2
+        let candidate = ellipsis + String(characters[mid...])
+        if measure(candidate) <= maxWidth {
+            bestDrop = mid
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+    let visible = ellipsis + String(characters[bestDrop...])
+    let droppedScalars = String(characters[..<bestDrop]).unicodeScalars.count
+    let caretOffset: Int?
+    if showCaret && cursor >= droppedScalars {
+        caretOffset = 1 + (cursor - droppedScalars)
+    } else {
+        caretOffset = nil
+    }
+    return KeyTaoVisiblePreedit(text: visible, caretScalarOffset: caretOffset)
 }
 
 /// A copied startup queue still belongs to its original input context. Host

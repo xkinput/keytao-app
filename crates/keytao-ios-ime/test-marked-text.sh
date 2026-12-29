@@ -20,11 +20,13 @@ fi
 # A declaration that is missing but still called fails the compile below.
 {
     printf 'import Foundation\nextension MarkedTextHarness {\n'
-    for decl in 'private var hostMarkedTextEnabled: Bool {' 'private var isHostTextProxyLockedBySearch: Bool {' \
+    for decl in 'private var isHostTextProxyLockedBySearch: Bool {' \
+        'private func currentHostTextSnapshot(' \
+        'private func handleHostWillChange(' \
+        'private func handleHostDidChange(' \
         'private func withHostTextMutation<' \
-        'private func insertHostText(' 'private func updateHostMarkedText(' 'private func clearHostMarkedText(' \
-        'private func apply(_ state: KeyTaoImeState)' 'private func updateKeyboardState(' 'private func inputContextIsCurrent(' \
-        'private func scheduleHostMarkedText(' 'private func flushPendingHostInsert('; do
+        'private func insertHostText(' 'private func clearHostMarkedText(' \
+        'private func apply(_ state: KeyTaoImeState)' 'private func updateKeyboardState(' 'private func inputContextIsCurrent('; do
         body="$(sed -n "/^    $decl/,/^    }/p" "$CONTROLLER")"
         if [ -z "$body" ]; then
             echo "test-marked-text: '$decl' not found in KeyTaoKeyboardViewController.swift" >&2

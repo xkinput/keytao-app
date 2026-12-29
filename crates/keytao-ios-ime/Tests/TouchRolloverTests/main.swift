@@ -313,6 +313,8 @@ final class ContextResetHarness {
     var inputContextGeneration: UInt64 = 0
     var inputDocumentIdentifier: UUID?
     var queuedCommands: [Int] = []
+    var hostMutationTracker = KeyTaoHostMutationTracker()
+    var backspaceGestureComposing = false
     var backspaceRestoreStack: [Int] = []
     var editUndoStack: [Int] = []
     var editRedoStack: [Int] = []
