@@ -16,21 +16,45 @@ fi
     sed -n '/^public struct KeyTaoCandidate/,$p' "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIOSState.swift"
 } > "$BUILD_DIR/KeyTaoIOSState.swift"
 
-# The controller's real host-text write path, run against a fake text proxy.
-# A declaration that is missing but still called fails the compile below.
+# The controller's real host-text, host-callback, composing-edit, voice-proxy and
+# backspace-gesture paths, run against fake hosts. Missing declarations fail compile.
 {
-    printf 'import Foundation\nextension MarkedTextHarness {\n'
-    for decl in 'private var hostMarkedTextEnabled: Bool {' 'private var isHostTextProxyLockedBySearch: Bool {' \
+    printf 'import Foundation\n'
+    sed -n '/^private let rimeKeySpace:/,/^private let rimeKeyDelete:/p' "$CONTROLLER" | sed 's/^private let /let /'
+    printf 'extension MarkedTextHarness {\n'
+    for decl in 'private var isHostTextProxyLockedBySearch: Bool {' \
+        'public override func textWillChange(' \
+        'public override func textDidChange(' \
+        'public override func selectionWillChange(' \
+        'public override func selectionDidChange(' \
+        'private func resetInputContextCaches(' \
+        'private func refreshInputDocumentIfNeeded(' \
         'private func withHostTextMutation<' \
-        'private func insertHostText(' 'private func updateHostMarkedText(' 'private func clearHostMarkedText(' \
-        'private func apply(_ state: KeyTaoImeState)' 'private func updateKeyboardState(' 'private func inputContextIsCurrent(' \
-        'private func scheduleHostMarkedText(' 'private func flushPendingHostInsert('; do
+        'private func insertHostText(' \
+        'private func clearHostMarkedText(' \
+        'private func apply(_ state: KeyTaoImeState)' \
+        'private func updateKeyboardState(' \
+        'private func inputContextIsCurrent(' \
+        'private func handleEditAction(' \
+        'private func handleComposingEditAction(' \
+        'private func pasteClipboard(' \
+        'private func commitPendingComposition(' \
+        'private func commitDirect(' \
+        'private func clearCompositionBeforeEdit(' \
+        'private func handleBackspace()' \
+        'private func handleBackspaceGesture(' \
+        'fileprivate func voiceSetMarkedText(' \
+        'fileprivate func voiceUnmarkText(' \
+        'fileprivate func voiceInsertText('; do
         body="$(sed -n "/^    $decl/,/^    }/p" "$CONTROLLER")"
         if [ -z "$body" ]; then
             echo "test-marked-text: '$decl' not found in KeyTaoKeyboardViewController.swift" >&2
-            continue
+            exit 1
         fi
-        printf '%s\n' "$body" | sed 's/^    private /    /'
+        printf '%s\n' "$body" \
+            | sed -E 's/^    (public override |fileprivate |private )?/    /' \
+            | sed -E '/super\.(text|selection)(Will|Did)Change/d' \
+            | sed 's/UITextInput?/AnyObject?/g'
     done
     printf '}\n'
 } > "$BUILD_DIR/HostText.swift"

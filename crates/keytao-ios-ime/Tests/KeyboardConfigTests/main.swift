@@ -217,6 +217,27 @@ do {
     expect(decoded.rows[0][2].gapRight, 1.25, "valid numeric gapRight survives alongside malformed keys")
 }
 
+// Legacy saved configurations that still contain `hostMarkedText` must load cleanly.
+do {
+    let legacyConfigJson = #"{"id":"legacy.kb","candidateBarHeightDp":48,"hostMarkedText":false,"rows":[[{"label":"a"}]]}"#
+    let legacyDirect = try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: Data(legacyConfigJson.utf8))
+    expect(legacyDirect?.id, "legacy.kb", "direct decode ignores legacy hostMarkedText=false")
+    expect(legacyDirect?.candidateBarHeightDp, 48, "direct decode keeps sibling settings")
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("keytao-legacy-cfg-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let userFile = tmpDir.appendingPathComponent("ios_ime.json")
+    try Data(#"{"hostMarkedText":true,"candidateBarHeightDp":42,"hapticsEnabled":false}"#.utf8).write(to: userFile)
+    let loaded = KeyTaoIOSImeConfig.loadIfAvailable(
+        resolvedKeyboardJson: #"{"id":"base.kb","rows":[[{"label":"q"}]]}"#,
+        userConfigURL: userFile
+    )
+    expect(loaded?.id, "base.kb", "runtime settings file with legacy hostMarkedText=true loads cleanly")
+    expect(loaded?.candidateBarHeightDp, 42, "runtime settings keep candidateBarHeightDp alongside legacy hostMarkedText")
+    expect(loaded?.hapticsEnabled, false, "runtime settings keep hapticsEnabled alongside legacy hostMarkedText")
+}
+
 // Section H: Guard against SF Symbols (`systemName:`) and system-font icon characters across iOS IME sources.
 do {
     let sourcesDir = URL(fileURLWithPath: #filePath)

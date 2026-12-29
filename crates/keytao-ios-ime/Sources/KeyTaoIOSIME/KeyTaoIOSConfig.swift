@@ -401,10 +401,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     public var clipboardSuggestionTimeoutSec: Int
     public var clipboardReturnAfterPaste: Bool
     public var clipboardHideSensitive: Bool
-    /// Show the pending composition inside the host field via
-    /// `UITextDocumentProxy.setMarkedText`. Off falls back to showing the
-    /// preedit only in the candidate bar, for hosts whose proxy mishandles it.
-    public var hostMarkedTextEnabled: Bool
     public var swipeThresholdDp: CGFloat
     public var rows: [[KeyTaoKeySpec]]
     public var asciiRows: [[KeyTaoKeySpec]]
@@ -481,7 +477,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         case clipboardSuggestionTimeoutSec
         case clipboardReturnAfterPaste
         case clipboardHideSensitive
-        case hostMarkedText
         case swipeThresholdDp
         case rows
         case asciiRows
@@ -548,7 +543,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         clipboardSuggestionTimeoutSec: Int = 30,
         clipboardReturnAfterPaste: Bool = true,
         clipboardHideSensitive: Bool = true,
-        hostMarkedTextEnabled: Bool = true,
         swipeThresholdDp: CGFloat,
         rows: [[KeyTaoKeySpec]],
         asciiRows: [[KeyTaoKeySpec]] = [],
@@ -610,7 +604,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         self.clipboardSuggestionTimeoutSec = Self.clampInt(clipboardSuggestionTimeoutSec, min: 5, max: 120)
         self.clipboardReturnAfterPaste = clipboardReturnAfterPaste
         self.clipboardHideSensitive = clipboardHideSensitive
-        self.hostMarkedTextEnabled = hostMarkedTextEnabled
         self.swipeThresholdDp = swipeThresholdDp
         self.rows = Self.normalizeRows(rows)
         self.asciiRows = Self.normalizeRows(asciiRows)
@@ -766,8 +759,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         self.clipboardSuggestionTimeoutSec = preferences?.clipboardSuggestionTimeoutSec ?? Self.fallback.clipboardSuggestionTimeoutSec
         self.clipboardReturnAfterPaste = preferences?.clipboardReturnAfterPaste ?? Self.fallback.clipboardReturnAfterPaste
         self.clipboardHideSensitive = preferences?.clipboardHideSensitive ?? Self.fallback.clipboardHideSensitive
-        self.hostMarkedTextEnabled = (try? container.decode(Bool.self, forKey: .hostMarkedText))
-            ?? Self.fallback.hostMarkedTextEnabled
         self.swipeThresholdDp = Self.clamp(
             (try? container.decode(CGFloat.self, forKey: .swipeThresholdDp)) ?? Self.fallback.swipeThresholdDp,
             min: 12,
@@ -917,7 +908,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         try container.encode(clipboardSuggestionTimeoutSec, forKey: .clipboardSuggestionTimeoutSec)
         try container.encode(clipboardReturnAfterPaste, forKey: .clipboardReturnAfterPaste)
         try container.encode(clipboardHideSensitive, forKey: .clipboardHideSensitive)
-        try container.encode(hostMarkedTextEnabled, forKey: .hostMarkedText)
         try container.encode(swipeThresholdDp, forKey: .swipeThresholdDp)
         try container.encode(rows, forKey: .rows)
         try container.encode(asciiRows, forKey: .asciiRows)
@@ -1199,9 +1189,6 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         if let timeout = preferences?.clipboardSuggestionTimeoutSec { next.clipboardSuggestionTimeoutSec = timeout }
         if let enabled = preferences?.clipboardReturnAfterPaste { next.clipboardReturnAfterPaste = enabled }
         if let enabled = preferences?.clipboardHideSensitive { next.clipboardHideSensitive = enabled }
-        if let hostMarkedText = runtime.hostMarkedText {
-            next.hostMarkedTextEnabled = hostMarkedText
-        }
         if let floating = runtime.floating {
             next.floating.marginDp = Self.clamp(
                 floating.margin ?? floating.marginDp ?? next.floating.marginDp,
@@ -1573,7 +1560,6 @@ private struct KeyTaoIOSRuntimeSettings: Decodable {
     var numberRowEnabled: Bool?
     var candidateFontScale: CGFloat?
     var doubleSpacePeriodEnabled: Bool?
-    var hostMarkedText: Bool?
     var floating: KeyTaoPartialFloatingConfig?
 }
 

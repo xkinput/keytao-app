@@ -1394,6 +1394,7 @@ private func testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: KeyTa
         var events: [String] = []
         private(set) var markedText: String? = nil
         private(set) var committedText: String = ""
+        private(set) var rimePreedit: String = ""
         var rimeComposing = false
         var voiceActiveProvider: () -> Bool = { false }
         var overlapDetected = false
@@ -1428,9 +1429,9 @@ private func testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: KeyTa
 
         func rimeSetPreedit(_ preedit: String) {
             rimeComposing = !preedit.isEmpty
+            rimePreedit = preedit
             checkInvariant()
-            events.append("rime:setMarked(\(preedit))")
-            self.markedText = preedit
+            events.append("rime:preedit(\(preedit))")
         }
     }
 
@@ -1540,9 +1541,9 @@ private func testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: KeyTa
         "proxy:setMarked()",
         "proxy:unmark",
         "rime:key(q)",
-        "rime:setMarked(q)",
-    ], "exact order: clear voice marked text first, then key reaches Rime, got \(proxy.events)")
-    expect(proxy.committedText == "" && proxy.markedText == "q", "only Rime composition remains on screen")
+        "rime:preedit(q)",
+    ], "exact order: clear voice marked text first, then key reaches Rime without marking host, got \(proxy.events)")
+    expect(proxy.committedText == "" && proxy.markedText == nil && proxy.rimePreedit == "q", "voice marked text cleared and Rime preedit stays in candidate bar")
     expect(store.writtenCommands.last?.kind == .cancel && !mgr.isActive, "voice dictation cancelled and inactive")
 }
 
