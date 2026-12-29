@@ -789,15 +789,16 @@ private final class VoiceBarTextView: NSView {
         guard !text.isEmpty, !bounds.isEmpty,
               let context = NSGraphicsContext.current?.cgContext else { return }
 
+        let fitted = VoiceBarLayoutEngine.fittedFontAndBaseline(font: font, inHeight: bounds.height)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
+            .font: fitted.font,
             .foregroundColor: color,
         ]
         let attrStr = NSAttributedString(string: text, attributes: attrs)
         let line = CTLineCreateWithAttributedString(attrStr)
         let textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         let drawX = overflow ? (bounds.width - textWidth) : 0
-        let baselineY = VoiceBarLayoutEngine.inkCenteredBaselineY(font: font, inHeight: bounds.height)
+        let baselineY = fitted.baselineY
 
         context.saveGState()
         context.clip(to: bounds)
@@ -890,14 +891,15 @@ private final class VoiceBarActionButton: NSView {
         context.fillPath()
 
         if !label.isEmpty {
+            let fitted = VoiceBarLayoutEngine.fittedFontAndBaseline(font: font, inHeight: bounds.height)
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
+                .font: fitted.font,
                 .foregroundColor: fgColor,
             ]
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: attrs))
             let textW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             let drawX = ((bounds.width - textW) * 0.5).rounded()
-            let baselineY = VoiceBarLayoutEngine.inkCenteredBaselineY(font: font, inHeight: bounds.height)
+            let baselineY = fitted.baselineY
             context.textMatrix = .identity
             context.textPosition = CGPoint(x: drawX, y: baselineY)
             CTLineDraw(line, context)

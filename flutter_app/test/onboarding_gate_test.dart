@@ -54,11 +54,19 @@ class _SetupController extends ViewController {
     notifyListeners();
   }
 
+  int setupInstallCalls = 0;
+
   @override
-  Future<bool> finishOnboarding() async {
+  Future<bool> finishOnboarding({bool skipScheme = false}) async {
     finishCalls++;
-    onboardingCompleted = setupReady;
+    onboardingCompleted = skipScheme ? systemSetupReady : setupReady;
     return onboardingCompleted;
+  }
+
+  @override
+  Future<bool> installSetupScheme() async {
+    setupInstallCalls++;
+    return true;
   }
 
   @override
@@ -151,16 +159,16 @@ void main() {
     c.detectedAndroid(enabled: true, selected: true, writable: false);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('setup-storage')), findsOneWidget);
-    expect(find.byKey(const ValueKey('setup-nav-install')), findsNothing);
-    expect(find.byKey(const ValueKey('setup-nav-deploy')), findsNothing);
+    expect(find.byKey(const ValueKey('setup-nav-chooseScheme')), findsOneWidget);
     expect(c.finishCalls, 0);
 
     c.detectedAndroid(enabled: true, selected: true, writable: true);
     await tester.pumpAndSettle();
-    // Phones stop at 完成 instead of auto-closing onboarding.
+    // Phones advance to 选择方案 and offer 跳过 when no scheme is installed.
     expect(find.byType(OnboardingPage), findsOneWidget);
+    expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
     expect(c.finishCalls, 0);
-    await tester.tap(find.text('完成'));
+    await tester.tap(find.text('跳过'));
     await tester.pumpAndSettle();
     expect(find.byType(OnboardingPage), findsNothing);
     expect(find.byKey(const PageStorageKey('ime')), findsOneWidget);
@@ -188,8 +196,7 @@ void main() {
     c.detectedIos(enabled: true, fullAccess: false);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('setup-fullAccess')), findsOneWidget);
-    expect(find.byKey(const ValueKey('setup-nav-install')), findsNothing);
-    expect(find.byKey(const ValueKey('setup-nav-deploy')), findsNothing);
+    expect(find.byKey(const ValueKey('setup-nav-chooseScheme')), findsOneWidget);
     expect(find.byType(EditableText), findsNothing);
     expect(find.text('长按地球键切换到 KeyTao，然后随意输入。'), findsNothing);
     AppButton settingsButton() => tester.widget<AppButton>(
@@ -213,9 +220,10 @@ void main() {
     expect(c.iosChecks, greaterThanOrEqualTo(1));
     expect(find.byType(EditableText), findsNothing);
     expect(find.byType(OnboardingPage), findsOneWidget);
+    expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
     expect(c.finishCalls, 0);
 
-    await tester.tap(find.text('完成'));
+    await tester.tap(find.text('跳过'));
     await tester.pumpAndSettle();
     expect(find.byType(OnboardingPage), findsNothing);
     expect(find.byKey(const PageStorageKey('ime')), findsOneWidget);
@@ -225,7 +233,7 @@ void main() {
     expect(c.local!.installed, isFalse);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-  testWidgets('macOS install button follows Rust download and extract stages', (
+  testWidgets('macOS setup progress replaces install button through download and deploy stages', (
     tester,
   ) async {
     final c = _SetupController(BridgePlatform.macOs)
@@ -234,7 +242,7 @@ void main() {
         appPath: '/Library/Input Methods/KeyTao.app',
         message: '',
       )
-      ..busy = true
+      ..setupInstalling = true
       ..operation = OperationKind.install
       ..installProgress = const InstallProgressDto(
         stage: 'downloading',
@@ -255,29 +263,18 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('下载中…'), findsOneWidget);
-    expect(find.text('安装中…'), findsNothing);
+    expect(find.byType(AppProgress), findsOneWidget);
+    expect(find.text('正在下载键道6'), findsOneWidget);
+    expect(find.text('40%'), findsOneWidget);
+    expect(find.text('安装并使用'), findsNothing);
 
     c
-      ..installProgress = const InstallProgressDto(
-        stage: 'extracting',
-        percent: 60,
-        message: '下载完成，准备解压...',
-      )
+      ..operation = OperationKind.deploy
+      ..deployingSchemeKey = 'keytao'
       ..notifyListeners();
     await tester.pump();
-    expect(find.text('安装中…'), findsOneWidget);
-    expect(find.text('下载中…'), findsNothing);
-
-    c
-      ..installProgress = const InstallProgressDto(
-        stage: 'done',
-        percent: 100,
-        message: '安装完成！',
-      )
-      ..notifyListeners();
-    await tester.pump();
-    expect(find.text('安装中…'), findsOneWidget);
+    expect(find.byType(AppProgress), findsOneWidget);
+    expect(find.text('正在部署键道6'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
@@ -350,7 +347,7 @@ void main() {
   );
 
   testWidgets(
-    'macOS steps 2 and 3 offer retry when local scheme cannot be read',
+    'macOS choose-scheme step offers retry when local scheme cannot be read',
     (tester) async {
       final c = _SetupController(BridgePlatform.macOs)
         ..macosIme = const MacosImeStatusDto(
@@ -374,19 +371,11 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('setup-install')), findsOneWidget);
+      expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
       expect(find.text('读取本地方案失败'), findsOneWidget);
       await tester.tap(find.text('重试'));
       await tester.pumpAndSettle();
       expect(c.stateRefreshes, 1);
-
-      await tester.tap(find.byKey(const ValueKey('setup-nav-deploy')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('setup-deploy')), findsOneWidget);
-      expect(find.text('读取本地方案失败'), findsOneWidget);
-      await tester.tap(find.text('重试'));
-      await tester.pumpAndSettle();
-      expect(c.stateRefreshes, 2);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
@@ -424,22 +413,22 @@ void main() {
       expect(find.byKey(const ValueKey('setup-component')), findsOneWidget);
       expect(find.text(AppStrings.recheck), findsOneWidget);
 
-      // Install step omits 重新检测, offers 重试 on release error, and opens 操作日志 dialog.
+      // Choose-scheme step omits 重新检测, offers 重试 on install error, and opens 操作日志 dialog.
       c
         ..macosIme = const MacosImeStatusDto(
           installed: true,
           appPath: '/Library/Input Methods/KeyTao.app',
           message: '',
         )
-        ..releaseError = '网络超时'
+        ..setupInstallError = '网络超时'
         ..notifyListeners();
-      await tester.tap(find.byKey(const ValueKey('setup-nav-install')));
+      await tester.tap(find.byKey(const ValueKey('setup-nav-chooseScheme')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('setup-install')), findsOneWidget);
+      expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
       expect(find.text(AppStrings.recheck), findsNothing);
       await tester.tap(find.text('重试'));
       await tester.pumpAndSettle();
-      expect(c.releaseRefreshes, 1);
+      expect(c.setupInstallCalls, 1);
 
       await tester.tap(find.text('日志 (2)'));
       await tester.pumpAndSettle();
@@ -448,12 +437,6 @@ void main() {
       expect(find.text('[09:40:58] [INSTALL] 键道6 已写入用户目录'), findsOneWidget);
       await tester.tap(find.text(AppStrings.close));
       await tester.pumpAndSettle();
-
-      // Deploy step omits 重新检测.
-      await tester.tap(find.byKey(const ValueKey('setup-nav-deploy')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('setup-deploy')), findsOneWidget);
-      expect(find.text(AppStrings.recheck), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -475,7 +458,7 @@ void main() {
           appPath: '/Library/Input Methods/KeyTao.app',
           message: '',
         )
-        ..scheme = 'xmjd';
+        ..selectSetupScheme('xmjd');
       addTearDown(c.dispose);
       await tester.pumpWidget(
         KeyTaoTheme(
@@ -487,7 +470,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('setup-install')), findsOneWidget);
+      expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
       expect(find.text('具体文件'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());

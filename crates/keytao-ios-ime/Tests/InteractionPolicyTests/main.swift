@@ -837,27 +837,6 @@ expect(
 expect(keyTaoBackwardDeletionBatch("中", remainingLimit: 0), [], "an exhausted deletion budget is a no-op")
 expect(keyTaoBackwardDeletionBatch("中", remainingLimit: -1), [], "a negative deletion budget is a no-op")
 
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "j", cursor: 1),
-    NSRange(location: 1, length: 0),
-    "a 顶功 trigger letter is marked with the caret after it, not selected"
-)
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "fygl", cursor: 4),
-    NSRange(location: 4, length: 0),
-    "a raw code keeps the caret at its end"
-)
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "😀a", cursor: 1),
-    NSRange(location: 2, length: 0),
-    "scalar offsets convert to UTF-16"
-)
-expect(
-    keyTaoMarkedTextSelectedRange(preedit: "ab", cursor: 9),
-    NSRange(location: 2, length: 0),
-    "an out-of-range cursor is clamped"
-)
-
 let firstMarkedDocument = UUID()
 let nextMarkedDocument = UUID()
 var markedOwnership = KeyTaoMarkedTextOwnership()
@@ -1511,6 +1490,79 @@ do {
     )
     let surface = KeyTaoColorMath.compositeOver(KeyTaoColorMath.deepened(darkPrs, factor: 0.14), background: ridgeBarBg)
     expect(KeyTaoColorMath.contrastRatio(rescued, surface) >= 4.5, true, "unreadable pair falls back to >= 4.5:1")
+}
+
+// Two-line candidate bar layout: bar heights 36..60 (plus 32 floating floor) x scales 0.85 / 1 / 1.5.
+do {
+    let heights: [CGFloat] = [32, 36, 40, 44, 50, 56, 60]
+    let scales: [CGFloat] = [0.85, 1.0, 1.5]
+    for height in heights {
+        for scale in scales {
+            let layout = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: height, fontScale: scale)
+            expect(layout.preeditTop >= 0, true, "h=\(height) s=\(scale): preeditTop inside bar")
+            expect(layout.preeditHeight > 0, true, "h=\(height) s=\(scale): preeditHeight positive")
+            expect(layout.candidateHeight > 0, true, "h=\(height) s=\(scale): candidateHeight positive")
+            expect(layout.preeditBottom < layout.candidateTop, true, "h=\(height) s=\(scale): positive gap between preedit and candidates (no overlap)")
+            expect(layout.candidateBottom <= height + 0.001, true, "h=\(height) s=\(scale): candidate row stays inside bar")
+            expect(
+                layout.preeditFontSize * KeyTaoCandidateBarTwoLineLayout.preeditLineHeightFactor <= layout.preeditHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): preedit glyph height fits preedit line"
+            )
+            expect(
+                layout.candidateFontSize * KeyTaoCandidateBarTwoLineLayout.cjkLineHeightFactor <= layout.candidateHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): candidate glyph height fits candidate line"
+            )
+            expect(
+                layout.candidateLabelSize * KeyTaoCandidateBarTwoLineLayout.cjkLineHeightFactor <= layout.candidateHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): candidate label fits candidate line"
+            )
+            expect(
+                layout.candidateCommentSize * KeyTaoCandidateBarTwoLineLayout.cjkLineHeightFactor <= layout.candidateHeight + 0.001,
+                true,
+                "h=\(height) s=\(scale): candidate comment fits candidate line"
+            )
+            if height < KeyTaoCandidateBarTwoLineLayout.nominalBarHeight {
+                let preeditRatio = layout.preeditHeight / KeyTaoCandidateBarTwoLineLayout.nominalPreeditHeight
+                let candidateRatio = layout.candidateHeight / KeyTaoCandidateBarTwoLineLayout.nominalCandidateHeight
+                expect(
+                    abs(preeditRatio - candidateRatio) < 0.01,
+                    true,
+                    "h=\(height) s=\(scale): shorter bar shrinks both lines evenly"
+                )
+            }
+        }
+    }
+    let nominal = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 50, fontScale: 1.0)
+    expect(nominal.preeditFontSize, 11, "nominal 50pt bar uses 11pt preedit font")
+    expect(nominal.preeditHeight, 14, "nominal 50pt bar uses 14pt preedit line")
+    let small = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 36, fontScale: 0.85)
+    let mid = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 36, fontScale: 1.0)
+    let large = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 36, fontScale: 1.5)
+    expect(small.candidateFontSize < mid.candidateFontSize && mid.candidateFontSize < large.candidateFontSize, true,
+           "scales 0.85 < 1.0 < 1.5 stay monotonically ordered even at 36pt")
+}
+
+// Preedit head truncation and internal caret positioning.
+do {
+    let measure: (String) -> CGFloat = { CGFloat($0.count) * 7 }
+    let short = keyTaoFitPreedit("jin tian", cursor: 8, maxWidth: 100, measure: measure)
+    expect(short, KeyTaoVisiblePreedit(text: "jin tian", caretScalarOffset: nil), "short code fits with no internal caret at end")
+
+    let midCaret = keyTaoFitPreedit("jin tian", cursor: 3, maxWidth: 100, measure: measure)
+    expect(midCaret, KeyTaoVisiblePreedit(text: "jin tian", caretScalarOffset: 3), "internal caret reports scalar offset")
+
+    let longCode = "jin tian tian qi zhen hao wo men qu gong yuan"
+    let truncated = keyTaoFitPreedit(longCode, cursor: longCode.unicodeScalars.count, maxWidth: 70, measure: measure)
+    expect(truncated.text.hasPrefix("…"), true, "long code loses its beginning with ellipsis")
+    expect(truncated.text.hasSuffix("gong yuan"), true, "long code keeps its end visible")
+    expect(measure(truncated.text) <= 70, true, "truncated code fits within maxWidth")
+    expect(truncated.caretScalarOffset, nil, "caret at end of long code stays hidden")
+
+    let longCaret = keyTaoFitPreedit(longCode, cursor: longCode.unicodeScalars.count - 4, maxWidth: 70, measure: measure)
+    expect(longCaret.caretScalarOffset, longCaret.text.unicodeScalars.count - 4, "caret inside visible tail maps to shifted offset")
 }
 
 if failures.isEmpty {

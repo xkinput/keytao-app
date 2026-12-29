@@ -13,15 +13,6 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Abstraction for the isolated voice bar overlay so level routing can be unit-tested on JVM
- * while [KeytaoVoiceBarView] owns the real Android surface.
- */
-internal interface KeytaoVoiceBarSink {
-    fun updateState(nextState: KeytaoVoiceInput.State, candidateBarHeightDp: Float)
-    fun updateVoiceLevel(rmsdB: Float)
-}
-
-/**
  * Pure Kotlin 24-bar scrolling waveform model with exponential attack/release easing.
  * Runs at 30-60 fps while recording and stops completely when idle.
  */
@@ -83,7 +74,7 @@ internal class KeytaoVoiceBarWaveModel(
  * Keeping the voice bar in its own view prevents 30-60 fps voice animations
  * from invalidating and redrawing the full keyboard surface underneath.
  */
-internal class KeytaoVoiceBarView(context: Context) : View(context), KeytaoVoiceBarSink {
+internal class KeytaoVoiceBarView(context: Context) : View(context) {
     interface Listener {
         fun onCancelRequested()
         fun onStopRequested()
@@ -152,7 +143,7 @@ internal class KeytaoVoiceBarView(context: Context) : View(context), KeytaoVoice
         if (visibility == VISIBLE) invalidate()
     }
 
-    override fun updateState(nextState: KeytaoVoiceInput.State, candidateBarHeightDp: Float) {
+    fun updateState(nextState: KeytaoVoiceInput.State, candidateBarHeightDp: Float) {
         val heightChanged = barHeightDp != candidateBarHeightDp
         val stateChanged = wave.voiceState != nextState
         barHeightDp = candidateBarHeightDp
@@ -175,7 +166,7 @@ internal class KeytaoVoiceBarView(context: Context) : View(context), KeytaoVoice
         }
     }
 
-    override fun updateVoiceLevel(rmsdB: Float) {
+    fun updateVoiceLevel(rmsdB: Float) {
         if (!wave.pushRmsDb(rmsdB)) return
         if (isAttachedToWindow && visibility == VISIBLE) {
             scheduleNextFrameIfNeeded()
@@ -200,6 +191,13 @@ internal class KeytaoVoiceBarView(context: Context) : View(context), KeytaoVoice
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         updateClipPath()
+    }
+
+    /** A click without a position comes from a screen reader. */
+    override fun performClick(): Boolean {
+        super.performClick()
+        listener?.onCancelRequested()
+        return true
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

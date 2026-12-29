@@ -600,33 +600,6 @@ class KeytaoVoiceInputTest {
     }
 
     @Test
-    fun `voice level updates route only to isolated voice bar sink without redrawing keyboard`() {
-        val received = mutableListOf<Float>()
-        val sink = object : KeytaoVoiceBarSink {
-            override fun updateState(nextState: KeytaoVoiceInput.State, candidateBarHeightDp: Float) {}
-            override fun updateVoiceLevel(rmsdB: Float) {
-                received.add(rmsdB)
-            }
-        }
-        var keyboardRedraws = 0
-        repeat(60) { i ->
-            val handled = KeytaoKeyboardView.routeVoiceLevelToBar(
-                voiceState = KeytaoVoiceInput.State.RECORDING,
-                rmsdB = (i % 10).toFloat(),
-                sink = sink,
-            )
-            if (!handled) keyboardRedraws++
-        }
-        assertEquals(60, received.size)
-        assertEquals(0, keyboardRedraws)
-
-        // Idle or non-finite levels never trigger bar updates or keyboard redraws.
-        assertTrue(KeytaoKeyboardView.routeVoiceLevelToBar(KeytaoVoiceInput.State.IDLE, 5f, sink))
-        assertTrue(KeytaoKeyboardView.routeVoiceLevelToBar(KeytaoVoiceInput.State.RECORDING, Float.NaN, sink))
-        assertEquals(60, received.size)
-    }
-
-    @Test
     fun `voice bar wave model eases smoothly between levels and stops when idle`() {
         val wave = KeytaoVoiceBarWaveModel()
         assertFalse(wave.shouldAnimate)

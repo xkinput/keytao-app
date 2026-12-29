@@ -1,134 +1,143 @@
 import Foundation
 
-// Drives the controller's real commit/preedit path (apply → insertHostText /
-// updateHostMarkedText / clearHostMarkedText) against fake hosts. Each host
-// models one way a UITextDocumentProxy has been seen or suspected to treat
-// marked text; the document must read the same on all of them.
+// Drives the controller's real host-text, host-callback, composing-edit,
+// voice-proxy, and backspace-gesture paths against fake hosts. Typing never
+// calls setMarkedText; only committed words reach the host field via insertText.
 struct HostModel {
     var name: String
-    /// setMarkedText("") is a no-op instead of removing the marked text.
-    var ignoresEmptyMark = false
-    /// insertText finalises marked text in place, then replaces the selection.
-    var insertFinalisesMark = false
-    /// Marked text set after an insertText in the same turn is finalised at the
-    /// end of the turn, caret collapsed to the selection start (9f8d0b50).
-    var finalisesMarkAfterInsert = false
-    /// One batch per turn: the last setMarkedText wins and is applied after
-    /// unmarkText and the inserted text.
+    /// One batch per turn: inserts apply at endTurn().
     var batchesTurn = false
-    /// setMarkedText and unmarkText do nothing (a host without marked text).
-    var ignoresMarks = false
-    /// setMarkedText("") finalises the marked text in place instead of removing it.
-    var emptyFinalisesInPlace = false
+    /// Simulates a host that auto-capitalizes the first letter of a committed word.
+    var autoCapitalizesFirstWord = false
+    /// Simulates iOS Smart Dashes turning "--" into "—".
+    var smartDashes = false
+    /// Simulates hosts returning "" or nil for documentContextBeforeInput / AfterInput.
+    var beforeContextOverride: String?? = nil
+    var afterContextOverride: String?? = nil
 }
 
 let hostModels = [
     HostModel(name: "uikit"),
-    HostModel(name: "insert-finalises", insertFinalisesMark: true),
-    HostModel(name: "mark-after-insert-finalised", finalisesMarkAfterInsert: true),
-    HostModel(name: "empty-mark-ignored", ignoresEmptyMark: true),
-    HostModel(name: "empty-mark-ignored+insert-finalises", ignoresEmptyMark: true, insertFinalisesMark: true),
     HostModel(name: "batched-turn", batchesTurn: true),
-    HostModel(name: "empty-mark-ignored+mark-after-insert-finalised", ignoresEmptyMark: true, finalisesMarkAfterInsert: true),
-    HostModel(name: "batched-turn+mark-after-insert-finalised", finalisesMarkAfterInsert: true, batchesTurn: true),
-    HostModel(name: "no-marked-text", ignoresMarks: true),
-    // xplat's coalesced host: a turn applies unmarkText, then its inserts at the
-    // selection, then only its last setMarkedText; "" finalises in place.
-    HostModel(name: "coalesced", insertFinalisesMark: true, batchesTurn: true, emptyFinalisesInPlace: true),
+    HostModel(name: "auto-capitalize", autoCapitalizesFirstWord: true),
+    HostModel(name: "smart-dash", smartDashes: true),
+    HostModel(name: "empty-context", beforeContextOverride: .some(""), afterContextOverride: .some("")),
+    HostModel(name: "nil-context", beforeContextOverride: .some(nil), afterContextOverride: .some(nil)),
 ]
 
 final class FakeTextDocumentProxy {
     let model: HostModel
     private(set) var text = ""
-    private(set) var marked: NSRange?
     private(set) var selection = NSRange(location: 0, length: 0)
-    private var insertedThisTurn = false
-    private var markedAfterInsert = false
-    private var batchUnmark = false
+    private(set) var setMarkedTextCalls = 0
+    private(set) var unmarkTextCalls = 0
+    private(set) var insertTextCalls = 0
+    private(set) var lastMarkedText: String?
     private var batchInserts: [String] = []
-    private var batchMark: (String, NSRange)?
 
     init(model: HostModel) { self.model = model }
 
+    var documentContextBeforeInput: String? {
+        if let override = model.beforeContextOverride { return override }
+        guard selection.location > 0 else { return "" }
+        return (text as NSString).substring(to: selection.location)
+    }
+
+    var documentContextAfterInput: String? {
+        if let override = model.afterContextOverride { return override }
+        let end = NSMaxRange(selection)
+        let total = (text as NSString).length
+        guard end < total else { return "" }
+        return (text as NSString).substring(from: end)
+    }
+
+    var selectedText: String? {
+        guard selection.length > 0 else { return nil }
+        return (text as NSString).substring(with: selection)
+    }
+
+    func setContent(_ content: String, selection range: NSRange) {
+        text = content
+        selection = range
+    }
+
+    func moveCaret(to utf16Offset: Int) {
+        let clamped = max(0, min((text as NSString).length, utf16Offset))
+        selection = NSRange(location: clamped, length: 0)
+    }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        moveCaret(to: selection.location + offset)
+    }
+
     func setMarkedText(_ markedText: String, selectedRange: NSRange) {
-        if model.ignoresMarks { return }
-        if model.batchesTurn { batchMark = (markedText, selectedRange); return }
-        applyMark(markedText, selectedRange)
+        setMarkedTextCalls += 1
+        lastMarkedText = markedText
     }
 
     func unmarkText() {
-        if model.ignoresMarks { return }
-        if model.batchesTurn { batchUnmark = true; return }
-        marked = nil
+        unmarkTextCalls += 1
+        lastMarkedText = nil
     }
 
     func insertText(_ inserted: String) {
-        if model.batchesTurn { batchInserts.append(inserted); return }
+        insertTextCalls += 1
+        if model.batchesTurn {
+            batchInserts.append(inserted)
+            return
+        }
         applyInsert(inserted)
     }
 
-    /// Deletes the selection, else the character before the caret. Only modelled
-    /// for hosts that apply calls at once.
     func deleteBackward() {
         precondition(!model.batchesTurn)
-        let target = selection.length > 0 || selection.location == 0
-            ? selection : NSRange(location: selection.location - 1, length: 1)
+        if selection.length > 0 {
+            replace(selection, with: "")
+            selection = NSRange(location: selection.location, length: 0)
+            return
+        }
+        guard selection.location > 0 else { return }
+        let target = NSRange(location: selection.location - 1, length: 1)
         replace(target, with: "")
-        marked = nil
         selection = NSRange(location: target.location, length: 0)
     }
 
     func endTurn() {
         if model.batchesTurn {
-            if batchUnmark { marked = nil }
             batchInserts.forEach(applyInsert)
-            if let (markedText, range) = batchMark { applyMark(markedText, range) }
-            batchUnmark = false
             batchInserts = []
-            batchMark = nil
         }
-        if model.finalisesMarkAfterInsert, markedAfterInsert, marked != nil {
-            marked = nil
-            selection = NSRange(location: selection.location, length: 0)
-        }
-        insertedThisTurn = false
-        markedAfterInsert = false
     }
 
-    private func applyMark(_ markedText: String, _ selectedRange: NSRange) {
-        if markedText.isEmpty && model.ignoresEmptyMark { return }
-        if markedText.isEmpty && model.emptyFinalisesInPlace { marked = nil; return }
-        let target = marked ?? selection
-        replace(target, with: markedText)
-        let length = markedText.utf16.count
-        marked = length == 0 ? nil : NSRange(location: target.location, length: length)
-        let start = min(selectedRange.location, length)
-        selection = NSRange(location: target.location + start, length: min(selectedRange.length, length - start))
-        if insertedThisTurn { markedAfterInsert = true }
-    }
-
-    private func applyInsert(_ inserted: String) {
-        if model.insertFinalisesMark { marked = nil }
-        let target = marked ?? selection
-        replace(target, with: inserted)
-        marked = nil
-        selection = NSRange(location: target.location + inserted.utf16.count, length: 0)
-        insertedThisTurn = true
+    private func applyInsert(_ rawInserted: String) {
+        var inserted = rawInserted
+        if model.autoCapitalizesFirstWord, selection.location == 0,
+           let first = inserted.first, first.isASCII, first.isLowercase {
+            inserted = first.uppercased() + inserted.dropFirst()
+        }
+        if model.smartDashes, inserted == "-", selection.length == 0, selection.location > 0 {
+            let prevRange = NSRange(location: selection.location - 1, length: 1)
+            if (text as NSString).substring(with: prevRange) == "-" {
+                replace(prevRange, with: "—")
+                selection = NSRange(location: prevRange.location + 1, length: 0)
+                return
+            }
+        }
+        replace(selection, with: inserted)
+        selection = NSRange(location: selection.location + inserted.utf16.count, length: 0)
     }
 
     private func replace(_ range: NSRange, with replacement: String) {
         text = (text as NSString).replacingCharacters(in: range, with: replacement)
     }
 
-    /// "你好[w]|": [] marks the marked text, {} a selection, | the caret.
+    /// "你好|": {} marks a selection, | marks the caret.
     var rendered: String {
         let units = Array(text.utf16)
         var out = ""
         for index in 0...units.count {
             if selection.length > 0, NSMaxRange(selection) == index { out += "}" }
-            if let marked, marked.length > 0, NSMaxRange(marked) == index { out += "]" }
             if selection.length == 0, selection.location == index { out += "|" }
-            if let marked, marked.location == index, marked.length > 0 { out += "[" }
             if selection.length > 0, selection.location == index { out += "{" }
             if index < units.count { out += String(utf16CodeUnits: [units[index]], count: 1) }
         }
@@ -136,53 +145,217 @@ final class FakeTextDocumentProxy {
     }
 }
 
-// Stubs for what apply() touches besides the host text.
+extension String {
+    var takeIfNotEmpty: String? { isEmpty ? nil : self }
+}
+
+// Stubs for what controller methods touch besides the host text.
 enum KeyTaoLog { static func now() -> TimeInterval { 0 } }
 func keytao_log_keystroke(_ ms: Double) {}
 struct HistogramStub { mutating func record(_ ms: Double) {} }
-struct ConfigStub { var hostMarkedTextEnabled = true }
 final class KeyboardViewStub {
     var isEmojiSearching = false
+    var releaseChordTouchesCount = 0
+    var resetNavigationCount = 0
+    var lastBackspacePreview = ""
     func appendEmojiSearchText(_ text: String) -> Bool { false }
     func applyEmojiSearchReplacement(deleteBefore: Int, replaceOriginal: String?, committed: String) -> Bool { false }
+    func deleteEmojiSearchText() -> Bool { false }
     func update(state: KeyTaoImeState) {}
+    func updateInputModeSwitchKey(visible: Bool) {}
     func showSwitchHint(_ message: String) {}
+    func showBackspaceDeletionPreview(_ text: String) { lastBackspacePreview = text }
+    func releaseChordTouches() { releaseChordTouchesCount += 1 }
+    func resetNavigation(forcedLayer: String?) { resetNavigationCount += 1 }
+    func didCommitDirectInput() {}
+}
+struct AiPanelStub { func editorChanged() {} }
+enum UndoEditKindStub { case insert, delete }
+struct HostTraitsStub {
+    var isSensitive = false
+    var allowsVoiceInput = true
+    var forcedLayer: String? = nil
+    init() {}
+    init(proxy: FakeTextDocumentProxy) {}
+}
+typealias KeyTaoHostTraits = HostTraitsStub
+struct VoiceManagerStub {
+    var fieldChangedCount = 0
+    mutating func handleFieldChanged(to document: UUID?, fieldAllowsVoice: Bool, proxy: Int) {
+        fieldChangedCount += 1
+    }
+}
+struct DoubleSpaceTrackerStub {
+    var resetCount = 0
+    mutating func reset() { resetCount += 1 }
+}
+struct ClipboardAccessPolicyStub { var canShowHistory = true }
+struct EngineCapabilitiesStub {
+    var candidateSelection = true
+    var globalCandidateSelection = true
+}
+final class UIPasteboard {
+    static let general = UIPasteboard()
+    var string: String?
 }
 
-struct AiPanelStub {
-    func editorChanged() {}
+final class FakeEngine {
+    var nativeReady = true
+    var pendingState = KeyTaoImeState.empty
+    var resetCount = 0
+    var processedKeys: [UInt32] = []
+
+    func state() -> KeyTaoImeState { pendingState }
+
+    func reset() -> KeyTaoImeState {
+        resetCount += 1
+        pendingState = .empty
+        return .empty
+    }
+
+    func processKey(_ key: UInt32) -> KeyTaoImeState {
+        processedKeys.append(key)
+        if key == rimeKeyBackspace, !pendingState.preedit.isEmpty {
+            pendingState.preedit.removeLast()
+            pendingState.cursor = pendingState.preedit.unicodeScalars.count
+            if pendingState.preedit.isEmpty { pendingState.candidates = [] }
+            pendingState.accepted = true
+            return pendingState
+        }
+        var next = pendingState
+        next.accepted = true
+        return next
+    }
+
+    func selectCandidate(_ index: Int) -> KeyTaoImeState {
+        let word = index < pendingState.candidates.count ? pendingState.candidates[index].text : pendingState.preedit
+        var out = KeyTaoImeState.empty
+        out.committed = word
+        out.accepted = true
+        pendingState = .empty
+        return out
+    }
+
+    func selectCandidateGlobal(_ index: Int) -> KeyTaoImeState { selectCandidate(index) }
+
+    func commitComposition() -> KeyTaoImeState {
+        let word = pendingState.preedit
+        var out = KeyTaoImeState.empty
+        out.committed = word
+        out.accepted = true
+        pendingState = .empty
+        return out
+    }
+
+    func processEnter() -> KeyTaoImeState { commitComposition() }
 }
-enum UndoEditKindStub { case insert, delete }
 
 final class MarkedTextHarness {
     let textDocumentProxy: FakeTextDocumentProxy
-    var document = UUID()
+    var document: UUID? = UUID()
+    var inputDocumentIdentifier: UUID?
     var pendingKeystrokeStarted: TimeInterval?
-    var isVoiceDictationActive = false
     var runtimeMetricsEnabled = false
     var applyHistogram = HistogramStub()
     var inputContextGeneration: UInt64 = 0
+    var resettingInputContext = false
+    var runtimeStarting = false
+    var queuedCommands: [String] = []
     var currentState = KeyTaoImeState.empty
     var keyboardView: KeyboardViewStub? = KeyboardViewStub()
     var aiPanel: AiPanelStub? = AiPanelStub()
-    func updateCloudBar() {}
-    func recordEditForUndo(_ kind: UndoEditKindStub, text: String) {}
-    func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool { false }
-    func invalidateCloudPredictionContext() {}
-    var baseKeyboardConfig: ConfigStub?
+    var voiceManager: VoiceManagerStub? = VoiceManagerStub()
+    var voiceProxyAdapter = 0
+    var hostTraits = KeyTaoHostTraits()
+    var engine = FakeEngine()
+    var engineCapabilities = EngineCapabilitiesStub()
+    var clipboardAccessPolicy = ClipboardAccessPolicyStub()
+    var hasFullAccess = true
+    var clipboardText: String? = nil
+    var needsInputModeSwitchKey = false
+    var backspaceGestureComposing = false
+    var backspaceGestureRestoreStart = 0
+    var backspaceSelectionActive = false
+    var editUndoStack: [String] = []
+    var editRedoStack: [String] = []
     var backspaceRestoreStack: [String] = []
+    var doubleSpacePeriodTracker = DoubleSpaceTrackerStub()
+    var lastCommittedText: String?
     var markedTextOwnership = KeyTaoMarkedTextOwnership()
-    var hostMarkedTextDeferred = false
-    var hostInsertGeneration: UInt64 = 0
-    var pendingHostInsert: (text: String, document: UUID)?
     var hostTextMutationDepth = 0
+    var invalidateCloudCount = 0
+    var cancelBackspaceSelectionCount = 0
+    var redoCount = 0
+    var deleteSegmentCount = 0
+    var lastMessage: String?
 
-    init(model: HostModel) { textDocumentProxy = FakeTextDocumentProxy(model: model) }
+    init(model: HostModel, document: UUID? = UUID()) {
+        self.document = document
+        textDocumentProxy = FakeTextDocumentProxy(model: model)
+        inputDocumentIdentifier = document
+    }
 
+    func updateCloudBar() {}
+    func recordEditForUndo(_ kind: UndoEditKindStub, text: String) { editUndoStack.append(text) }
+    func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool { false }
+    func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
+    func invalidatePredictionBeforeHostEdit() {
+        guard !resettingInputContext, !currentState.hasComposition else { return }
+        invalidateCloudPredictionContext()
+    }
     func currentDocumentIdentifier() -> UUID? { document }
+    func closeAiPanel() {}
+    func releaseMemoryIfNeeded() {}
+    func resetClipboardState() {}
+    func reloadIfNeeded() {}
+    func applyHostTraits() {}
+    func updateThemeForCurrentAppearance() {}
+    func showMessage(_ msg: String) { lastMessage = msg }
+    func currentClipboardText() -> String? { clipboardText }
+    func refreshCurrentClipboardText() {}
+    func cancelBackspaceSelection() {
+        if backspaceSelectionActive {
+            backspaceSelectionActive = false
+            cancelBackspaceSelectionCount += 1
+        }
+    }
+    func updateBackspaceSelection(count: Int) { backspaceSelectionActive = true }
+    func commitBackspaceSelection() { backspaceSelectionActive = false }
+    func deleteOneBeforeCursorForRestore() -> Bool {
+        if let before = textDocumentProxy.documentContextBeforeInput, let last = before.last {
+            textDocumentProxy.deleteBackward()
+            backspaceRestoreStack.append(String(last))
+            return true
+        }
+        return false
+    }
+    func deleteTrailingSegmentBeforeCursorForRestore() { deleteSegmentCount += 1 }
+    func restoreOneBackspaceText() -> Bool {
+        guard let text = backspaceRestoreStack.popLast() else { return false }
+        textDocumentProxy.insertText(text)
+        return true
+    }
+    func deleteAllBeforeCursorForRestore() {}
+    func restoreAllBackspaceText() {}
+    func moveToLineBoundary(start: Bool) {}
+    func moveCursor(byCharacterOffset offset: Int) {
+        clearCompositionBeforeEdit()
+        withHostTextMutation { textDocumentProxy.adjustTextPosition(byCharacterOffset: offset) }
+    }
+    func moveCursor(lineOffset: Int) {}
+    func performUndo() {}
+    func performRedo() {
+        clearCompositionBeforeEdit()
+        redoCount += 1
+    }
+    func forwardDelete() {}
+    func copySelection(cut: Bool) {}
 
-    /// Applies one engine result without ending the host turn.
-    func applyOnly(_ committed: String, _ preedit: String) {
+    func drainMainQueue() {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+    }
+
+    func applyOnly(_ committed: String, _ preedit: String, candidate: String = "候选") {
         var state = KeyTaoImeState.empty
         state.committed = committed
         state.preedit = preedit
@@ -190,178 +363,286 @@ final class MarkedTextHarness {
         state.selStart = 0
         state.selEnd = preedit.unicodeScalars.count
         state.accepted = true
-        if !preedit.isEmpty { state.candidates = [KeyTaoCandidate(text: "候选", comment: nil)] }
+        if !preedit.isEmpty { state.candidates = [KeyTaoCandidate(text: candidate, comment: nil)] }
+        engine.pendingState = state.withoutTransientCommit()
         apply(state)
     }
 
-    func endTurn() { textDocumentProxy.endTurn() }
+    func endTurn() {
+        textDocumentProxy.endTurn()
+        drainMainQueue()
+    }
 
-    /// One main-queue hop: a run loop pass runs what was queued before it and the
-    /// host turn ends. Assumes one hop puts calls in a later host turn (device-only).
-    func pass() -> Bool {
-        let handled = CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource
+    func key(committed: String = "", preedit: String, candidate: String = "候选") {
+        applyOnly(committed, preedit, candidate: candidate)
         endTurn()
-        return handled
     }
 
-    func drain() { while pass() {} }
-
-    /// Keys handled in one turn (one key, or a fast rollover / cold-start replay):
-    /// the engine results are applied synchronously, the host ends the turn, then
-    /// each main-queue hop they started runs in a turn of its own.
-    func keys(_ results: [(committed: String, preedit: String)]) {
-        results.forEach { applyOnly($0.committed, $0.preedit) }
-        endTurn()
-        drain()
+    func type(_ code: String, candidate: String = "你好") {
+        for end in code.indices { key(preedit: String(code[...end]), candidate: candidate) }
     }
 
-    func key(committed: String = "", preedit: String) {
-        keys([(committed, preedit)])
+    func deliverHostTextChange() {
+        textWillChange(nil)
+        textDidChange(nil)
     }
 
-    func type(_ code: String) {
-        for end in code.indices { key(preedit: String(code[...end])) }
+    func deliverHostSelectionChange() {
+        selectionWillChange(nil)
+        selectionDidChange(nil)
     }
 }
-
-// The turn model needs one run loop pass to run only what was queued before it.
-var probe: [Int] = []
-DispatchQueue.main.async { probe.append(1); DispatchQueue.main.async { probe.append(2) } }
-_ = CFRunLoopRunInMode(.defaultMode, 0, true)
-guard probe == [1] else {
-    print("marked text harness premise broken: one run loop pass ran \(probe)")
-    exit(1)
-}
-while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
 
 var failures: [String] = []
 var assertions = 0
 
-func expect(_ model: HostModel, _ scenario: String, _ actual: String, _ expected: String) {
+func expect<T: Equatable>(_ scope: String, _ scenario: String, _ actual: T, _ expected: T) {
     assertions += 1
     if actual != expected {
-        failures.append("\(model.name): \(scenario): got \(actual) want \(expected)")
+        failures.append("\(scope): \(scenario): got \(actual) want \(expected)")
     }
 }
 
 for model in hostModels {
-    let marks = !model.ignoresMarks
+    let scope = model.name
 
-    // 顶功: the fifth letter commits the first candidate and starts a new code.
+    // 1. Typing never calls setMarkedText; only committed words enter the text field.
     let topCommit = MarkedTextHarness(model: model)
     topCommit.type("nkhz")
-    expect(model, "nkhz typed", topCommit.textDocumentProxy.rendered, marks ? "[nkhz]|" : "|")
-    topCommit.key(committed: "你好", preedit: "w")
-    expect(model, "nkhz then w (顶功)", topCommit.textDocumentProxy.rendered, marks ? "你好[w]|" : "你好|")
-    topCommit.key(preedit: "wx")
-    expect(model, "then x", topCommit.textDocumentProxy.rendered, marks ? "你好[wx]|" : "你好|")
-    topCommit.key(preedit: "wxyz")
-    topCommit.key(committed: "我们", preedit: "a")
-    expect(model, "second 顶功", topCommit.textDocumentProxy.rendered, marks ? "你好我们[a]|" : "你好我们|")
+    expect(scope, "nkhz stays out of host field", topCommit.textDocumentProxy.rendered, "|")
+    expect(scope, "nkhz never marks host field", topCommit.textDocumentProxy.setMarkedTextCalls, 0)
+    expect(scope, "nkhz stays in candidate bar state", topCommit.currentState.preedit, "nkhz")
 
-    let rollover = MarkedTextHarness(model: model)
-    rollover.type("nkhz")
-    rollover.keys([("你好", "w"), ("", "wx")])
-    expect(model, "w and x in one turn", rollover.textDocumentProxy.rendered, marks ? "你好[wx]|" : "你好|")
+    // 2. 顶功: commits "你好" and opens "w"; double late host callbacks keep "w" and candidates.
+    topCommit.key(committed: "你好", preedit: "w", candidate: "我")
+    expect(scope, "顶功 inserts only committed word", topCommit.textDocumentProxy.rendered, "你好|")
+    expect(scope, "顶功 keeps new code in state", topCommit.currentState.preedit, "w")
+    expect(scope, "顶功 never calls setMarkedText", topCommit.textDocumentProxy.setMarkedTextCalls, 0)
+    topCommit.deliverHostSelectionChange()
+    topCommit.deliverHostTextChange()
+    // Double callbacks (Review Finding #2): second selection + second text callbacks still keep "w".
+    topCommit.deliverHostSelectionChange()
+    topCommit.deliverHostTextChange()
+    expect(scope, "double late callbacks preserve open code", topCommit.currentState.preedit, "w")
+    expect(scope, "double late callbacks preserve candidates", topCommit.currentState.candidates.map(\.text), ["我"])
+    expect(scope, "double late callbacks never call engine.reset", topCommit.engine.resetCount, 0)
 
-    // Space: a commit with nothing composed after it.
-    let space = MarkedTextHarness(model: model)
-    space.type("nkhz")
-    space.key(committed: "你好", preedit: "")
-    expect(model, "nkhz then space", space.textDocumentProxy.rendered, "你好|")
+    // 3. Real tap elsewhere while a code is open: keeps code/candidates/queued/chords,
+    // clears caret-bound caches, and chosen word goes where the caret moved.
+    topCommit.queuedCommands = ["queued-key"]
+    topCommit.editUndoStack = ["你好"]
+    topCommit.editRedoStack = ["旧"]
+    topCommit.backspaceRestoreStack = ["好"]
+    topCommit.lastCommittedText = "你好"
+    topCommit.backspaceSelectionActive = true
+    let prevCloudCount = topCommit.invalidateCloudCount
+    let prevDoubleSpaceCount = topCommit.doubleSpacePeriodTracker.resetCount
+    topCommit.textDocumentProxy.moveCaret(to: 1)
+    topCommit.deliverHostSelectionChange()
+    expect(scope, "real tap while composing keeps open code", topCommit.currentState.preedit, "w")
+    expect(scope, "real tap while composing keeps candidates", topCommit.currentState.candidates.map(\.text), ["我"])
+    expect(scope, "real tap while composing keeps queued keys", topCommit.queuedCommands, ["queued-key"])
+    expect(scope, "real tap while composing keeps held chords", topCommit.keyboardView?.releaseChordTouchesCount, 0)
+    expect(scope, "real tap clears undo stack", topCommit.editUndoStack.isEmpty, true)
+    expect(scope, "real tap clears redo stack", topCommit.editRedoStack.isEmpty, true)
+    expect(scope, "real tap clears backspace restore stack", topCommit.backspaceRestoreStack.isEmpty, true)
+    expect(scope, "real tap clears lastCommittedText", topCommit.lastCommittedText, nil)
+    expect(scope, "real tap resets double-space tracker", topCommit.doubleSpacePeriodTracker.resetCount > prevDoubleSpaceCount, true)
+    expect(scope, "real tap clears cloud prediction context", topCommit.invalidateCloudCount > prevCloudCount, true)
+    expect(scope, "real tap cancels open backspace selection", topCommit.backspaceSelectionActive, false)
+    topCommit.key(committed: "我", preedit: "")
+    expect(scope, "choosing word after real tap inserts at new caret", topCommit.textDocumentProxy.rendered, "你我|好")
 
-    // Backspace over the only code letter: the composition ends without a commit.
-    // Only the empty setMarkedText can remove it there, so hosts that drop it are skipped.
-    if !model.ignoresEmptyMark && !model.batchesTurn {
-        let erase = MarkedTextHarness(model: model)
-        erase.type("n")
-        erase.key(preedit: "")
-        expect(model, "n then backspace", erase.textDocumentProxy.rendered, "|")
-    }
+    // 4. Two quick commits before echoes arrive: distinct words AND repeated words ("哈" + "哈").
+    let fast = MarkedTextHarness(model: model)
+    fast.type("nkhz")
+    fast.applyOnly("你好", "w", candidate: "我")
+    fast.applyOnly("我们", "a", candidate: "啊")
+    fast.endTurn()
+    fast.deliverHostTextChange()
+    fast.deliverHostSelectionChange()
+    expect(scope, "two quick distinct commits insert cleanly", fast.textDocumentProxy.rendered, "你好我们|")
+    expect(scope, "two quick distinct commits keep latest code", fast.currentState.preedit, "a")
 
-    // Several keys in one host turn (rollover or cold-start replay).
-    let x1 = MarkedTextHarness(model: model)
-    x1.type("nkh")
-    x1.keys([("", "nkhz"), ("你好", "w")])
-    expect(model, "X1 z and w in one turn", x1.textDocumentProxy.rendered, marks ? "你好[w]|" : "你好|")
+    let repeated = MarkedTextHarness(model: model)
+    repeated.applyOnly("哈", "a", candidate: "啊")
+    repeated.applyOnly("哈", "b", candidate: "不")
+    repeated.endTurn()
+    repeated.deliverHostTextChange()
+    repeated.deliverHostTextChange()
+    repeated.deliverHostSelectionChange()
+    expect(scope, "two quick repeated commits insert cleanly", repeated.textDocumentProxy.rendered, "哈哈|")
+    expect(scope, "two quick repeated commits keep latest code", repeated.currentState.preedit, "b")
+    expect(scope, "two quick repeated commits never call setMarkedText", repeated.textDocumentProxy.setMarkedTextCalls, 0)
 
-    let x2 = MarkedTextHarness(model: model)
-    x2.type("nkhz")
-    x2.keys([("你好", ""), ("", "w")])
-    expect(model, "X2 space then w in one turn", x2.textDocumentProxy.rendered, marks ? "你好[w]|" : "你好|")
+    // 5. Selected text stays untouched while typing a code, replaced only when a word is chosen.
+    let selectionHost = MarkedTextHarness(model: model)
+    selectionHost.textDocumentProxy.setContent("今天世界明天", selection: NSRange(location: 2, length: 2))
+    selectionHost.type("nkhz")
+    expect(scope, "typing code keeps selected text intact", selectionHost.textDocumentProxy.rendered, "今天{世界}明天")
+    expect(scope, "typing code over selection makes zero inserts", selectionHost.textDocumentProxy.insertTextCalls, 0)
+    expect(scope, "typing code over selection makes zero marks", selectionHost.textDocumentProxy.setMarkedTextCalls, 0)
+    selectionHost.key(committed: "你好", preedit: "")
+    expect(scope, "choosing a word replaces the selection", selectionHost.textDocumentProxy.rendered, "今天你好|明天")
 
-    let x3 = MarkedTextHarness(model: model)
-    x3.type("nkhz")
-    x3.keys([("你好", "w"), ("", "")])
-    expect(model, "X3 顶功 then backspace in one turn", x3.textDocumentProxy.rendered, "你好|")
+    // 6. Field switch drops the half-typed code, queued keys and held chords, leaving nothing in host.
+    let switchHost = MarkedTextHarness(model: model)
+    switchHost.type("nkhz")
+    switchHost.queuedCommands = ["stale"]
+    switchHost.document = UUID()
+    switchHost.deliverHostSelectionChange()
+    expect(scope, "field switch drops open code", switchHost.currentState.preedit, "")
+    expect(scope, "field switch drops queued keys", switchHost.queuedCommands.isEmpty, true)
+    expect(scope, "field switch releases held chords", switchHost.keyboardView?.releaseChordTouchesCount, 1)
+    expect(scope, "field switch leaves no letters in host", switchHost.textDocumentProxy.rendered, "|")
 
-    let x4 = MarkedTextHarness(model: model)
-    x4.type("nkhz")
-    x4.keys([("你好", "w"), ("我", "a")])
-    expect(model, "X4 two 顶功 in one turn", x4.textDocumentProxy.rendered, marks ? "你好我[a]|" : "你好我|")
+    // 7. Voice text followed by a key: late echo after main-queue turn still keeps the new code.
+    let voiceHost = MarkedTextHarness(model: model)
+    voiceHost.voiceInsertText("今天天气很好")
+    voiceHost.editUndoStack = ["今天天气很好"]
+    // Same-turn echo while hostTextMutationDepth > 0 is ignored (withHostTextMutation restored to 01041ccf).
+    voiceHost.deliverHostTextChange()
+    expect(scope, "same-turn voice echo keeps undo stack", voiceHost.editUndoStack, ["今天天气很好"])
+    voiceHost.key(preedit: "w", candidate: "我")
+    // Late XPC echo after main-queue turn (hostTextMutationDepth == 0) still keeps "w".
+    expect(scope, "hostTextMutationDepth returns to 0 after turn", voiceHost.hostTextMutationDepth, 0)
+    voiceHost.deliverHostTextChange()
+    voiceHost.deliverHostSelectionChange()
+    expect(scope, "late voice echo keeps newly typed code", voiceHost.currentState.preedit, "w")
+    expect(scope, "late voice echo keeps candidates", voiceHost.currentState.candidates.map(\.text), ["我"])
+}
 
-    // The input context changes before the deferred work runs.
-    let x5 = MarkedTextHarness(model: model)
-    x5.type("nkhz")
-    x5.applyOnly("你好", "w")
-    x5.inputContextGeneration &+= 1
-    x5.currentState = KeyTaoImeState.empty
-    x5.endTurn()
-    x5.drain()
-    expect(model, "X5 context change before deferred mark: no stale w", x5.textDocumentProxy.rendered, "你好|")
-    x5.key(preedit: "a")
-    expect(model, "X5 then typing in the new context marks", x5.textDocumentProxy.rendered, marks ? "你好[a]|" : "你好|")
-    let x5Idle = !x5.hostMarkedTextDeferred && x5.pendingHostInsert == nil
-    expect(model, "X5 deferred work settled", x5Idle ? "idle" : "stuck", "idle")
+// Smart dash (Review Finding #5): host rewrites "--" to "—" during 顶功; open code survives.
+do {
+    let model = HostModel(name: "smart-dash-seq", smartDashes: true)
+    let dash = MarkedTextHarness(model: model)
+    dash.textDocumentProxy.setContent("hello-", selection: NSRange(location: 6, length: 0))
+    dash.key(committed: "-", preedit: "w", candidate: "我")
+    dash.deliverHostTextChange()
+    dash.deliverHostSelectionChange()
+    expect("smart-dash", "host converts -- to em-dash", dash.textDocumentProxy.rendered, "hello—|")
+    expect("smart-dash", "smart dash echo keeps open code", dash.currentState.preedit, "w")
+}
 
-    // X6: a second 顶功 key in the next turn, before the first one's queued work runs.
-    let x6 = MarkedTextHarness(model: model)
-    x6.type("nkhz")
-    x6.applyOnly("你好", "w")
-    x6.endTurn()
-    x6.applyOnly("我", "a")
-    x6.drain()
-    expect(model, "X6 second 顶功 before the deferred work", x6.textDocumentProxy.rendered, marks ? "你好我[a]|" : "你好我|")
+// Voice marked text cleared by key tap -> late echo keeps the newly opened code.
+do {
+    let voiceCancel = MarkedTextHarness(model: HostModel(name: "voice-cancel"))
+    voiceCancel.voiceSetMarkedText("语音预览", selectedRange: NSRange(location: 4, length: 0))
+    voiceCancel.voiceSetMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+    voiceCancel.voiceUnmarkText()
+    voiceCancel.key(preedit: "q", candidate: "去")
+    voiceCancel.deliverHostTextChange()
+    voiceCancel.deliverHostSelectionChange()
+    expect("voice-cancel", "late echo from clearing voice marked text keeps q", voiceCancel.currentState.preedit, "q")
+}
 
-    // X6b: the second 顶功 key lands one hop later, in the turn the deferred mark runs in.
-    let x6b = MarkedTextHarness(model: model)
-    x6b.type("nkhz")
-    x6b.applyOnly("你好", "w")
-    x6b.endTurn()
-    _ = x6b.pass()
-    x6b.applyOnly("我", "a")
-    x6b.drain()
-    expect(model, "X6b second 顶功 before the deferred mark", x6b.textDocumentProxy.rendered, marks ? "你好我[a]|" : "你好我|")
+// No document identifier (nil): same-field callback keeps code; keyboard close/show drops code and writes nothing.
+do {
+    let nilDoc = MarkedTextHarness(model: HostModel(name: "nil-doc"), document: nil)
+    nilDoc.type("nkhz")
+    nilDoc.deliverHostSelectionChange()
+    expect("nil-doc", "same-field callback with nil documentIdentifier keeps open code", nilDoc.currentState.preedit, "nkhz")
+    // viewWillDisappear / viewWillAppear both call resetInputContextCaches(resetNavigation: true).
+    nilDoc.resetInputContextCaches(resetNavigation: true)
+    expect("nil-doc", "closing/showing keyboard drops open code even with nil identifier", nilDoc.currentState.preedit, "")
+    expect("nil-doc", "dropping code on nil-identifier host writes nothing to field", nilDoc.textDocumentProxy.rendered, "|")
+}
 
-    // X9: ⌫ with no composition left, in the same turn as a commit: the commit goes first.
-    if !model.batchesTurn {
-        let x9 = MarkedTextHarness(model: model)
-        x9.type("nkhz")
-        x9.applyOnly("你好", "")
-        x9.withHostTextMutation { x9.textDocumentProxy.deleteBackward() }
-        x9.endTurn()
-        x9.drain()
-        expect(model, "X9 space then ⌫ in one turn", x9.textDocumentProxy.rendered, "你|")
-    }
+// Point 3: No code open, same field — exact 01041ccf behaviour.
+do {
+    let idle = MarkedTextHarness(model: HostModel(name: "idle"))
+    idle.key(committed: "你好", preedit: "")
+    idle.lastCommittedText = "你好"
+    // didChange alone does not wipe undo or lastCommittedText when no code is open.
+    idle.selectionDidChange(nil)
+    idle.textDidChange(nil)
+    expect("idle", "didChange alone without composition keeps undo stack as at 01041ccf", idle.editUndoStack, ["你好"])
+    expect("idle", "didChange alone without composition keeps lastCommittedText", idle.lastCommittedText, "你好")
+    // willChange without composition runs full same-field reset as at 01041ccf.
+    idle.selectionWillChange(nil)
+    expect("idle", "willChange without composition clears undo stack", idle.editUndoStack.isEmpty, true)
+    expect("idle", "willChange without composition clears lastCommittedText", idle.lastCommittedText, nil)
+    expect("idle", "willChange without composition releases held chords", idle.keyboardView?.releaseChordTouchesCount, 1)
+}
 
-    // X10: the proxy's document changes after a 顶功 key, before the deferred work runs and before any reset.
-    let x10 = MarkedTextHarness(model: model)
-    x10.type("nkhz")
-    x10.applyOnly("你好", "w")
-    x10.endTurn()
-    x10.document = UUID()
-    x10.drain()
-    let x10Claimed = x10.markedTextOwnership.belongs(to: x10.document)
-    expect(model, "X10 document switch before the deferred work: new document not marked", x10Claimed ? "claimed" : "free", "free")
+// Point 5 (Review Finding #7): paste, pasteText, tab, insertPair, repeatCommit, redo while composing.
+do {
+    let edit = MarkedTextHarness(model: HostModel(name: "edit-composing"))
+    edit.clipboardText = "剪贴板"
+    edit.type("nkhz", candidate: "你好")
+    edit.handleEditAction("paste", value: nil)
+    edit.endTurn()
+    expect("edit-composing", "paste while composing commits open code then pastes", edit.textDocumentProxy.rendered, "你好剪贴板|")
+    expect("edit-composing", "paste clears open code", edit.currentState.preedit, "")
 
-    let x8 = MarkedTextHarness(model: model)
-    x8.type("nkhz")
-    x8.key(committed: "你好", preedit: "w")
-    x8.type("wxyz")
-    x8.key(committed: "我们", preedit: "a")
-    x8.key(preedit: "ab")
-    x8.key(committed: "啊", preedit: "")
-    expect(model, "X8 chain then space", x8.textDocumentProxy.rendered, "你好我们啊|")
+    edit.type("w", candidate: "我")
+    edit.handleEditAction("pasteText", value: "文本")
+    edit.endTurn()
+    expect("edit-composing", "pasteText while composing commits then inserts", edit.textDocumentProxy.rendered, "你好剪贴板我文本|")
+
+    edit.type("a", candidate: "啊")
+    edit.handleEditAction("tab", value: nil)
+    edit.endTurn()
+    expect("edit-composing", "tab while composing commits then inserts tab", edit.textDocumentProxy.rendered, "你好剪贴板我文本啊\t|")
+
+    edit.type("b", candidate: "吧")
+    edit.handleEditAction("insertPair", value: "()")
+    edit.endTurn()
+    expect("edit-composing", "insertPair while composing commits, inserts pair, moves caret inside", edit.textDocumentProxy.rendered, "你好剪贴板我文本啊\t吧(|)")
+
+    edit.lastCommittedText = "复读"
+    edit.type("c", candidate: "才")
+    edit.handleEditAction("repeatCommit", value: nil)
+    edit.endTurn()
+    expect("edit-composing", "repeatCommit while composing commits then repeats previous text", edit.textDocumentProxy.rendered, "你好剪贴板我文本啊\t吧(才复读|)")
+
+    edit.type("d", candidate: "的")
+    edit.handleEditAction("redo", value: nil)
+    expect("edit-composing", "redo while composing clears composition and runs performRedo", edit.redoCount, 1)
+    expect("edit-composing", "redo clears open code", edit.currentState.preedit, "")
+
+    // Composing-only actions still operate on composition without mutating host text.
+    let beforeRender = edit.textDocumentProxy.rendered
+    edit.type("xy", candidate: "协议")
+    edit.handleEditAction("cursorLeft", value: nil)
+    expect("edit-composing", "cursorLeft while composing sends rimeKeyLeft", edit.engine.processedKeys.last, rimeKeyLeft)
+    expect("edit-composing", "cursorLeft while composing leaves host untouched", edit.textDocumentProxy.rendered, beforeRender)
+    edit.handleEditAction("copy", value: nil)
+    expect("edit-composing", "copy while composing copies open code", UIPasteboard.general.string, "xy")
+    edit.handleEditAction("cut", value: nil)
+    expect("edit-composing", "cut while composing clears open code", edit.currentState.preedit, "")
+    expect("edit-composing", "cut while composing leaves host untouched", edit.textDocumentProxy.rendered, beforeRender)
+}
+
+// Point 6 (Review Finding #6): backspaceGestureComposing ends cleanly on "end" and on host deletion.
+do {
+    let bs = MarkedTextHarness(model: HostModel(name: "backspace-gesture"))
+    bs.textDocumentProxy.setContent("你好", selection: NSRange(location: 2, length: 0))
+    bs.handleBackspaceGesture("begin", count: 1)
+    bs.handleBackspace()
+    bs.handleBackspace()
+    bs.handleBackspaceGesture("end", count: 1)
+    expect("backspace-gesture", "deleted text captured in restore stack", bs.backspaceRestoreStack, ["好", "你"])
+
+    // Open "a", tap Backspace to clear "a" (begin + backspace + end), then tap restore banner.
+    bs.type("a", candidate: "啊")
+    bs.handleBackspaceGesture("begin", count: 1)
+    bs.handleBackspace()
+    bs.handleBackspaceGesture("end", count: 1)
+    expect("backspace-gesture", "code cleared by Backspace", bs.currentState.preedit, "")
+    expect("backspace-gesture", "backspaceGestureComposing cleared on end", bs.backspaceGestureComposing, false)
+    bs.handleBackspaceGesture("restoreGesture", count: 1)
+    expect("backspace-gesture", "restore banner restores deleted text after composing Backspace tap", bs.textDocumentProxy.rendered, "你好|")
+
+    // Hold Backspace from open "ab" into committed text, then cross into deleteSegment.
+    bs.type("ab", candidate: "啊吧")
+    bs.handleBackspaceGesture("begin", count: 1)
+    bs.handleBackspace() // deletes "b"
+    bs.handleBackspace() // deletes "a"
+    bs.handleBackspace() // spills into committed "好" -> clears backspaceGestureComposing
+    bs.handleBackspaceGesture("deleteSegment", count: 1)
+    bs.handleBackspaceGesture("end", count: 1)
+    expect("backspace-gesture", "hold-to-delete crossing into deleteSegment does not stall", bs.deleteSegmentCount, 1)
 }
 
 let idleCloud = KeyTaoImeState.decode(json: #"{"prediction":true,"candidates":[{"text":"next"}]}"#)!

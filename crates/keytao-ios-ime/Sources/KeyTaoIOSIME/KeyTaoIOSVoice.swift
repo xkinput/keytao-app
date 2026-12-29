@@ -1784,8 +1784,7 @@ final class KeyTaoVoiceBarWaveView: UIView {
 
     func pushVoiceLevel(_ level: Float) {
         guard phase == .listening, level.isFinite else { return }
-        let clamped = CGFloat(min(1, max(0, level)))
-        targetLevels[levelIndex] = clamped
+        targetLevels[levelIndex] = CGFloat(keyTaoVoiceDisplayLevel(rms: level))
         levelIndex = (levelIndex + 1) % Self.barCount
         if displayLink == nil {
             stepWaveEasing(dt: 1.0 / 60.0)
@@ -1859,8 +1858,7 @@ final class KeyTaoVoiceBarWaveView: UIView {
         if phase == .listening {
             if let sample = liveLevelProvider?(), sample.timestamp != lastLiveSampleTimestamp {
                 lastLiveSampleTimestamp = sample.timestamp
-                let clamped = CGFloat(min(1, max(0, sample.level)))
-                targetLevels[levelIndex] = clamped
+                targetLevels[levelIndex] = CGFloat(keyTaoVoiceDisplayLevel(rms: sample.level))
                 levelIndex = (levelIndex + 1) % Self.barCount
             }
             stepWaveEasing(dt: dt)

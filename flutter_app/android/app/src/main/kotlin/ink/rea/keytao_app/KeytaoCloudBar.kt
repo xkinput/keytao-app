@@ -73,6 +73,44 @@ internal fun fitFixedHeightText(
     )
 }
 
+internal fun resolveFixedHeightTextLayout(
+    paint: Paint,
+    desiredTextSizePx: Float,
+    availableHeightPx: Float,
+): FixedHeightTextLayout {
+    val safeDesired = desiredTextSizePx.coerceAtLeast(1f)
+    val safeHeight = availableHeightPx.coerceAtLeast(1f)
+    paint.textSize = safeDesired
+    val initialMetrics = paint.fontMetrics
+    var layout = fitFixedHeightText(
+        desiredTextSizePx = safeDesired,
+        boxHeightPx = safeHeight,
+        metricsAtDesiredSize = FixedHeightFontMetrics(
+            top = initialMetrics.top,
+            ascent = initialMetrics.ascent,
+            descent = initialMetrics.descent,
+            bottom = initialMetrics.bottom,
+        ),
+    )
+    // Re-check once at the fitted size in case a hinted/bitmap font rounds metrics non-linearly.
+    paint.textSize = layout.textSizePx
+    val actualMetrics = paint.fontMetrics
+    val actualLineHeight = actualMetrics.descent - actualMetrics.ascent
+    if (actualLineHeight > safeHeight * FIXED_HEIGHT_MAX_LINE_RATIO && actualLineHeight > 0f) {
+        layout = fitFixedHeightText(
+            desiredTextSizePx = layout.textSizePx,
+            boxHeightPx = safeHeight,
+            metricsAtDesiredSize = FixedHeightFontMetrics(
+                top = actualMetrics.top,
+                ascent = actualMetrics.ascent,
+                descent = actualMetrics.descent,
+                bottom = actualMetrics.bottom,
+            ),
+        )
+    }
+    return layout
+}
+
 internal fun TextView.applyFixedHeightTextStyle(
     desiredTextSizeSp: Float,
     typeface: Typeface?,
@@ -90,34 +128,7 @@ internal fun TextView.applyFixedHeightTextStyle(
     ).coerceAtLeast(1f)
     val availableHeightPx = (boxHeightPx - paddingTop - paddingBottom).coerceAtLeast(1).toFloat()
     paint.typeface = typeface
-    paint.textSize = desiredPx
-    val initialMetrics = paint.fontMetrics
-    var layout = fitFixedHeightText(
-        desiredTextSizePx = desiredPx,
-        boxHeightPx = availableHeightPx,
-        metricsAtDesiredSize = FixedHeightFontMetrics(
-            top = initialMetrics.top,
-            ascent = initialMetrics.ascent,
-            descent = initialMetrics.descent,
-            bottom = initialMetrics.bottom,
-        ),
-    )
-    // Re-check once at the fitted size in case a hinted/bitmap font rounds metrics non-linearly.
-    paint.textSize = layout.textSizePx
-    val actualMetrics = paint.fontMetrics
-    val actualLineHeight = actualMetrics.descent - actualMetrics.ascent
-    if (actualLineHeight > availableHeightPx * FIXED_HEIGHT_MAX_LINE_RATIO && actualLineHeight > 0f) {
-        layout = fitFixedHeightText(
-            desiredTextSizePx = layout.textSizePx,
-            boxHeightPx = availableHeightPx,
-            metricsAtDesiredSize = FixedHeightFontMetrics(
-                top = actualMetrics.top,
-                ascent = actualMetrics.ascent,
-                descent = actualMetrics.descent,
-                bottom = actualMetrics.bottom,
-            ),
-        )
-    }
+    val layout = resolveFixedHeightTextLayout(paint, desiredPx, availableHeightPx)
     setTextSize(TypedValue.COMPLEX_UNIT_PX, layout.textSizePx)
 }
 

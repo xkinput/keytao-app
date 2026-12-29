@@ -24,7 +24,7 @@ use std::{
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 use keytao_theme::voice_bar::{
-    fade_state, place_voice_bar, Rect as BarRect, Size as BarSize, VoiceBarButtonAction,
+    fade_state, place_voice_bar, LevelMeter, Rect as BarRect, Size as BarSize, VoiceBarButtonAction,
     VoiceBarPhase,
 };
 use windows::{
@@ -316,8 +316,7 @@ pub(crate) struct VoiceWindow {
     anim_timer_active: bool,
     displayed_view: Option<VoiceView>,
     displayed_caret: Option<CaretPosition>,
-    smoothed_level: f32,
-    last_level_tick: Option<Instant>,
+    level_meter: LevelMeter,
     fade_out_snapshot: Option<FadeOutSnapshot>,
 }
 
@@ -342,8 +341,7 @@ impl VoiceWindow {
             anim_timer_active: false,
             displayed_view: None,
             displayed_caret: None,
-            smoothed_level: 0.0,
-            last_level_tick: None,
+            level_meter: LevelMeter::default(),
             fade_out_snapshot: None,
         }
     }
@@ -501,8 +499,7 @@ impl VoiceWindow {
         self.content_anim_active = false;
         self.displayed_view = None;
         self.displayed_caret = None;
-        self.smoothed_level = 0.0;
-        self.last_level_tick = None;
+        self.level_meter = LevelMeter::default();
         self.fade_out_snapshot = None;
         self.clear_button_hit();
         if self.has_live_window() && self.visible {
@@ -639,36 +636,9 @@ impl VoiceWindow {
         );
         let anim_elapsed = now.saturating_duration_since(self.anim_started);
         let draw_level = if view.phase == VoicePhase::Listening {
-            let target = if view.level.is_finite() {
-                view.level.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if reduce_motion {
-                self.smoothed_level = target;
-                self.last_level_tick = Some(now);
-            } else if let Some(prev) = self.last_level_tick {
-                let dt = now
-                    .saturating_duration_since(prev)
-                    .as_secs_f32()
-                    .clamp(0.001, 0.064);
-                let tau = if target >= self.smoothed_level {
-                    0.025
-                } else {
-                    0.095
-                };
-                let alpha = 1.0 - (-dt / tau).exp();
-                self.smoothed_level =
-                    (self.smoothed_level + (target - self.smoothed_level) * alpha).clamp(0.0, 1.0);
-                self.last_level_tick = Some(now);
-            } else {
-                self.smoothed_level = target;
-                self.last_level_tick = Some(now);
-            }
-            self.smoothed_level
+            self.level_meter.step(view.level, now)
         } else {
-            self.smoothed_level = 0.0;
-            self.last_level_tick = None;
+            self.level_meter = LevelMeter::default();
             0.0
         };
         let rendered = {

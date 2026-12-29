@@ -8,6 +8,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../theme.dart';
+import '../../theme_ink_text.dart';
 import '../settings/switch_keys.dart';
 import '../skin/candidate_panel_preview.dart';
 import '../skin/system_font_picker.dart';
@@ -722,10 +723,11 @@ class ShowcaseDemoScene extends StatelessWidget {
             context,
             header: 'AI 润色与翻译 · 正式',
             body: Expanded(
-              child: Text(
+              child: ThemeInkText(
                 _formalResult,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
+                overrideHeight: 24,
                 style: _inputTextStyle(context, size: 15, height: 24 / 15),
               ),
             ),
@@ -763,10 +765,11 @@ class ShowcaseDemoScene extends StatelessWidget {
           context,
           header: 'AI 润色与翻译 · 正式',
           body: Expanded(
-            child: Text(
+            child: ThemeInkText(
               _formalResult,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
+              overrideHeight: 24,
               style: _inputTextStyle(context, size: 15, height: 24 / 15),
             ),
           ),
@@ -779,10 +782,11 @@ class ShowcaseDemoScene extends StatelessWidget {
           context,
           header: 'AI 润色与翻译 · 正式',
           body: Expanded(
-            child: Text(
+            child: ThemeInkText(
               _formalResult,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
+              overrideHeight: 24,
               style: _inputTextStyle(context, size: 15, height: 24 / 15),
             ),
           ),
@@ -859,8 +863,9 @@ class ShowcaseDemoScene extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     spacing: 2,
                     children: [
-                      Text(
+                      ThemeInkText(
                         '译',
+                        overrideHeight: 24,
                         style: _inputTextStyle(
                           context,
                           size: 17,
@@ -874,8 +879,9 @@ class ShowcaseDemoScene extends StatelessWidget {
                         size: 15,
                         color: tokens.candComment,
                       ),
-                      Text(
+                      ThemeInkText(
                         'EN',
+                        overrideHeight: 24,
                         style: _inputTextStyle(
                           context,
                           size: 17,
@@ -896,10 +902,11 @@ class ShowcaseDemoScene extends StatelessWidget {
                   Expanded(child: _waitLine(context, '正在译为英语…'))
                 else ...[
                   Expanded(
-                    child: Text(
+                    child: ThemeInkText(
                       'Meeting at 3 PM tomorrow.',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
+                      overrideHeight: 24,
                       style: _inputTextStyle(
                         context,
                         size: 14,
@@ -958,8 +965,9 @@ class ShowcaseDemoScene extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     spacing: 12,
                     children: [
-                      Text(
+                      ThemeInkText(
                         _mobileResult,
+                        maxLines: null,
                         style: _inputTextStyle(
                           context,
                           size: 16,
@@ -1223,10 +1231,11 @@ class ShowcaseDemoScene extends StatelessWidget {
               children: [
                 Icon(AppIcons.chevronLeft, size: 20, color: tokens.toolFg),
                 Expanded(
-                  child: Text(
+                  child: ThemeInkText(
                     '润色 · 自然 / 正式 / 简洁 / 口语',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
+                    overrideHeight: 24,
                     style: _inputTextStyle(
                       context,
                       size: 14,
@@ -1531,8 +1540,9 @@ class ShowcaseDemoScene extends StatelessWidget {
                   border: Border.all(color: tokens.candComment),
                   borderRadius: BorderRadius.circular(5),
                 ),
-                child: Text(
+                child: ThemeInkText(
                   'Tab',
+                  overrideHeight: 18,
                   style: _inputTextStyle(
                     context,
                     size: 12,
@@ -1584,8 +1594,9 @@ class ShowcaseDemoScene extends StatelessWidget {
               gradient: i == selectedIndex ? tokens.candSelGradient : null,
               borderRadius: BorderRadius.circular(tokens.candRadius),
             ),
-            child: Text(
+            child: ThemeInkText(
               items[i],
+              overrideHeight: 24,
               style: _inputTextStyle(
                 context,
                 size: size,
@@ -1618,8 +1629,9 @@ class ShowcaseDemoScene extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         spacing: 6,
         children: [
-          Text(
+          ThemeInkText(
             wrong,
+            overrideHeight: 24,
             style: _inputTextStyle(
               context,
               size: size,
@@ -1636,8 +1648,9 @@ class ShowcaseDemoScene extends StatelessWidget {
             size: size,
             color: tokens.candSelFg,
           ),
-          Text(
+          ThemeInkText(
             fixed,
+            overrideHeight: 24,
             style: _inputTextStyle(
               context,
               size: size,
@@ -1665,8 +1678,9 @@ class ShowcaseDemoScene extends StatelessWidget {
       gradient: tokens.enterGradient,
       borderRadius: BorderRadius.circular(tokens.enterRadius),
     ),
-    child: Text(
+    child: ThemeInkText(
       label,
+      overrideHeight: 20,
       style: _inputTextStyle(
         context,
         size: sheet ? 15 : 14,
@@ -1685,10 +1699,11 @@ class ShowcaseDemoScene extends StatelessWidget {
       children: [
         _LoadingSpinner(size: 16, color: color, animate: animate),
         Flexible(
-          child: Text(
+          child: ThemeInkText(
             text,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
+            overrideHeight: 24,
             style: _inputTextStyle(
               context,
               size: 14,
@@ -1716,10 +1731,11 @@ class ShowcaseDemoScene extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisAlignment: MainAxisAlignment.start,
       children: [
-        Text(
+        ThemeInkText(
           header,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
+          overrideHeight: 18,
           style: _inputTextStyle(
             context,
             size: 12,

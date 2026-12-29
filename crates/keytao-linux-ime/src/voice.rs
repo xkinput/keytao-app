@@ -18,8 +18,8 @@ use std::{
 use keytao_core::ai_shortcuts::{AiShortcutPlatform, VoiceEngine, read_voice_engine_for_platform};
 use keytao_theme::{
     voice_bar::{
-        self, fade_state, layout_voice_bar, Size, VoiceBarButtonAction, VoiceBarInput,
-        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
+        self, fade_state, layout_voice_bar, LevelMeter, Size, VoiceBarButtonAction,
+        VoiceBarInput, VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
         VOICE_MODEL_DOWNLOAD_URI,
     },
     FontWeight,
@@ -527,8 +527,7 @@ struct VoiceInner {
     shown_since: Option<Instant>,
     fade: FadeState,
     last_visible: Option<VisibleContent>,
-    smoothed_level: f32,
-    last_level_tick: Option<Instant>,
+    level_meter: LevelMeter,
     reduce_motion: bool,
     next_monitor_gen: u64,
     monitor_active_gen: Option<u64>,
@@ -546,8 +545,7 @@ impl Default for VoiceInner {
             shown_since: None,
             fade: FadeState::Hidden,
             last_visible: None,
-            smoothed_level: 0.0,
-            last_level_tick: None,
+            level_meter: LevelMeter::default(),
             reduce_motion: false,
             next_monitor_gen: 1,
             monitor_active_gen: None,
@@ -1331,8 +1329,7 @@ impl DaemonVoice {
         inner.fade = FadeState::Hidden;
         inner.last_visible = None;
         inner.shown_since = None;
-        inner.smoothed_level = 0.0;
-        inner.last_level_tick = None;
+        inner.level_meter = LevelMeter::default();
     }
 
     fn begin_fade_out_or_hide(inner: &mut VoiceInner, now: Instant, immediate: bool) {
@@ -1416,37 +1413,9 @@ impl DaemonVoice {
         let reduce_motion = inner.reduce_motion;
         if target_visible {
             let level = if view.phase == Phase::Listening {
-                let target = if view.level.is_finite() {
-                    view.level.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                if reduce_motion {
-                    inner.smoothed_level = target;
-                    inner.last_level_tick = Some(now);
-                } else if let Some(prev) = inner.last_level_tick {
-                    let dt = now
-                        .saturating_duration_since(prev)
-                        .as_secs_f32()
-                        .clamp(0.001, 0.064);
-                    let tau = if target >= inner.smoothed_level {
-                        0.025
-                    } else {
-                        0.095
-                    };
-                    let alpha = 1.0 - (-dt / tau).exp();
-                    inner.smoothed_level = (inner.smoothed_level
-                        + (target - inner.smoothed_level) * alpha)
-                        .clamp(0.0, 1.0);
-                    inner.last_level_tick = Some(now);
-                } else {
-                    inner.smoothed_level = target;
-                    inner.last_level_tick = Some(now);
-                }
-                inner.smoothed_level
+                inner.level_meter.step(view.level, now)
             } else {
-                inner.smoothed_level = 0.0;
-                inner.last_level_tick = None;
+                inner.level_meter = LevelMeter::default();
                 0.0
             };
             let content = VisibleContent {

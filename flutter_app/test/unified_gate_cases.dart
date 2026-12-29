@@ -21,8 +21,6 @@ void unifiedGateCases(BridgePlatform platform) {
     BridgePlatform.linux => TargetPlatform.linux,
     BridgePlatform.ios => TargetPlatform.iOS,
   };
-  final desktopUngated =
-      platform == BridgePlatform.windows || platform == BridgePlatform.linux;
   final mobile =
       platform == BridgePlatform.android || platform == BridgePlatform.ios;
   final expectedPages = [
@@ -63,21 +61,16 @@ void unifiedGateCases(BridgePlatform platform) {
         ),
       );
       await tester.pumpAndSettle();
-      if (desktopUngated) {
-        expect(find.byType(OnboardingPage), findsNothing);
-        expect(find.byType(AppShell), findsOneWidget);
-      } else {
-        expect(
-          find.byKey(
-            ValueKey(switch (platform) {
-              BridgePlatform.ios => 'setup-enable',
-              BridgePlatform.android => 'setup-storage',
-              _ => 'setup-install',
-            }),
-          ),
-          findsOneWidget,
-        );
-      }
+      expect(
+        find.byKey(
+          ValueKey(switch (platform) {
+            BridgePlatform.ios => 'setup-enable',
+            BridgePlatform.android => 'setup-storage',
+            _ => 'setup-chooseScheme',
+          }),
+        ),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
@@ -89,7 +82,7 @@ void unifiedGateCases(BridgePlatform platform) {
       testWidgets(
         '${platform.name} $width completed=$completed gates unified navigation',
         (tester) async {
-          final showShell = completed || desktopUngated;
+          final showShell = completed;
           final c = ViewController(platform);
           if (c.isAndroid && !completed) {
             c.storage = {'granted': false, 'writable': false};
@@ -354,7 +347,7 @@ void unifiedGateCases(BridgePlatform platform) {
       '${platform.name} $width onboarding install error stays inline',
       (tester) async {
         final c = ViewController(platform)
-          ..installError = AppStrings.installFailed;
+          ..setupInstallError = AppStrings.installFailed;
         addTearDown(c.dispose);
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = Size(width, 860);
@@ -378,13 +371,9 @@ void unifiedGateCases(BridgePlatform platform) {
           ),
         );
         await tester.pumpAndSettle();
-        if (!desktopUngated) {
-          await tester.tap(find.byKey(const ValueKey('setup-nav-install')));
-        }
+        await tester.tap(find.byKey(const ValueKey('setup-nav-chooseScheme')));
         await tester.pumpAndSettle();
-        if (!desktopUngated) {
-          expect(find.byKey(const ValueKey('setup-install')), findsOneWidget);
-        }
+        expect(find.byKey(const ValueKey('setup-chooseScheme')), findsOneWidget);
         expect(find.text(AppStrings.installFailed), findsOneWidget);
         expect(find.byType(FDialog), findsNothing);
         expect(tester.takeException(), isNull);

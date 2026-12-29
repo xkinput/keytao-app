@@ -479,7 +479,7 @@ private final class KeyTaoVoiceOverlayViewController: UIViewController {
             liveLabel.isHidden = state.combinedText.isEmpty
             primaryButton.setTitle("完成", for: .normal)
             primaryButton.isEnabled = true
-            orbView.update(level: state.level, muted: false)
+            orbView.update(level: keyTaoVoiceDisplayLevel(rms: state.level), muted: false)
         case .converting:
             backHintStack.isHidden = false
             titleLabel.text = "正在识别"

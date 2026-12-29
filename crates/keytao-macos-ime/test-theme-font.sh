@@ -21,4 +21,5 @@ $SWIFTC \
     "$IME_DIR/Tests/ThemeFontTests/main.swift"
 
 KEYTAO_TEST_FONT_PATH="$IME_DIR/../keytao-ios-ime/Sources/KeyTaoIOSIME/Resources/keytao_icons.ttf" \
+KEYTAO_TEST_THEME_FONTS="$IME_DIR/../../flutter_app/test/fixtures/fonts" \
     "$BUILD_DIR/theme-font-tests"

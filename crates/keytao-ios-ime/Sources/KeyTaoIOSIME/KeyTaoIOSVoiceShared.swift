@@ -205,6 +205,13 @@ struct KeyTaoVoiceBinding: Codable, Equatable {
     }
 }
 
+/// Speech reaches only a few percent of the full amplitude, so bars and rings follow decibels:
+/// -50 dB..-10 dB become `0...1`, the same range on every platform.
+func keyTaoVoiceDisplayLevel(rms: Float) -> Float {
+    guard rms.isFinite, rms > 0 else { return 0 }
+    return min(1, max(0, (20 * log10(rms) + 50) / 40))
+}
+
 final class KeyTaoVoiceStore {
     private static let levelMagic: UInt32 = 0x4B54_4C56 // "KTLV"
 

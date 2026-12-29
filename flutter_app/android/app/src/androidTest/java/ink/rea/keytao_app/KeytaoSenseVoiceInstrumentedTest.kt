@@ -196,6 +196,7 @@ class KeytaoSenseVoiceInstrumentedTest {
                     context = context,
                     wavPath = wavFile.absolutePath,
                     keyboardView = activity.keyboardView,
+                    voiceBar = activity.keyboardHost.voiceBarView,
                 )
                 assertTrue(
                     "Run #$runIndex must succeed without error (err=${run.errorCode})",
@@ -304,6 +305,7 @@ class KeytaoSenseVoiceInstrumentedTest {
         context: Context,
         wavPath: String,
         keyboardView: KeytaoKeyboardView,
+        voiceBar: KeytaoVoiceBarView,
     ): BenchDictationRun {
         val mainHandler = Handler(Looper.getMainLooper())
         val done = CountDownLatch(1)
@@ -337,7 +339,7 @@ class KeytaoSenseVoiceInstrumentedTest {
                 override fun onRmsChanged(rmsdB: Float) {
                     rmsTimestamps.add(SystemClock.elapsedRealtime())
                     val wasDirty = keyboardView.isDirty
-                    keyboardView.updateVoiceLevel(rmsdB)
+                    voiceBar.updateVoiceLevel(rmsdB)
                     if (!wasDirty && keyboardView.isDirty) {
                         dirtyCount.incrementAndGet()
                     }

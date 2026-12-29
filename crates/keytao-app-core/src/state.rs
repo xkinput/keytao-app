@@ -254,6 +254,10 @@ pub struct AppState {
     // not. Persist this distinction when auth writes precede root resolution.
     #[serde(default = "existing_onboarding_initialized")]
     pub onboarding_initialized: bool,
+    // Set when this version actually starts the guide for a fresh desktop user.
+    // Older state files omit it so Windows/Linux upgrades count as finished.
+    #[serde(default)]
+    pub onboarding_started: bool,
     pub legacy_imported: bool,
     pub installed_packages: BTreeMap<String, InstalledPackage>,
     pub active_scheme: Option<String>,
@@ -299,6 +303,8 @@ struct StoredAppState {
     onboarding_completed: bool,
     #[serde(default = "existing_onboarding_initialized")]
     onboarding_initialized: bool,
+    #[serde(default)]
+    onboarding_started: bool,
     legacy_imported: bool,
     installed_packages: Option<BTreeMap<String, InstalledPackage>>,
     active_scheme: Option<String>,
@@ -366,6 +372,7 @@ impl From<StoredAppState> for AppState {
             account_generation: state.account_generation,
             onboarding_completed: state.onboarding_completed,
             onboarding_initialized: state.onboarding_initialized,
+            onboarding_started: state.onboarding_started,
             legacy_imported: state.legacy_imported,
             installed_packages,
             active_scheme,
@@ -403,12 +410,16 @@ impl AppState {
         self.user.as_ref()?.get("id")?.as_i64().filter(|id| *id > 0)
     }
 
-    pub fn load(data_dir: &Path) -> Result<Self, CoreError> {
+    pub(crate) fn load_if_present(data_dir: &Path) -> Result<Option<Self>, CoreError> {
         match fs::read(data_dir.join(STATE_FILE)) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Self, CoreError> {
+        Ok(Self::load_if_present(data_dir)?.unwrap_or_default())
     }
 
     pub(crate) fn save(&self, data_dir: &Path) -> Result<(), CoreError> {
