@@ -43,6 +43,8 @@ build_abi() {
             rust_target="armv7-linux-androideabi"
             clang_prefix="armv7a-linux-androideabi${API_LEVEL}"
             cargo_env_target="ARMV7_LINUX_ANDROIDEABI"
+            # The TinyASR kernels are NEON assembly, like the C++ engine. rustc leaves NEON off here.
+            export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C target-feature=+neon"
             ;;
         x86_64)
             rust_target="x86_64-linux-android"
