@@ -42,8 +42,12 @@ const MAX_MARKET_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_KEYBOARD_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_MARKET_JSON_DEPTH: usize = 8;
+const MAX_MARKET_JSON_DEPTH: usize = 12;
 const MAX_MARKET_KEYBOARD_KEYS: usize = 2000;
+const MAX_MARKET_KEYBOARD_ROWS: usize = 200;
+const MAX_MARKET_KEYBOARD_VARIANTS: usize = keyboard_store::MAX_KEYBOARD_VARIANTS;
+const MAX_MARKET_VARIANT_ID_LEN: usize = 32;
+const MAX_MARKET_VARIANT_NAME_CHARS: usize = 20;
 const DEFAULT_LIST_LIMIT: u32 = 24;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -331,7 +335,7 @@ fn clean_meta_texts(value: &mut Value, fallback_name: Option<&str>) -> Result<()
     let Some(meta) = value.get_mut("meta").and_then(Value::as_object_mut) else {
         return Err(MarketError::invalid("缺少 meta 对象"));
     };
-    for field in ["name", "description", "author"] {
+    for field in ["name", "variantName", "description", "author"] {
         if let Some(raw) = meta.get(field).and_then(Value::as_str) {
             let cleaned = clean_market_text(raw);
             meta.insert(field.into(), Value::String(cleaned));
@@ -348,6 +352,16 @@ fn clean_meta_texts(value: &mut Value, fallback_name: Option<&str>) -> Result<()
             meta.insert("name".into(), Value::String(fallback));
         } else {
             return Err(MarketError::invalid("名称不能为空"));
+        }
+    }
+    if let Some(variants) = value.get_mut("variants").and_then(Value::as_array_mut) {
+        for variant in variants {
+            if let Some(variant_obj) = variant.as_object_mut() {
+                if let Some(raw) = variant_obj.get("name").and_then(Value::as_str) {
+                    let cleaned = clean_market_text(raw);
+                    variant_obj.insert("name".into(), Value::String(cleaned));
+                }
+            }
         }
     }
     Ok(())
@@ -1157,6 +1171,7 @@ fn validate_market_meta_id(kind: MarketKind, id: &str) -> Result<(), MarketError
 fn validate_and_count_key_rows(
     value: &Value,
     require_non_empty: bool,
+    total_rows: &mut usize,
     total_keys: &mut usize,
 ) -> Result<(), MarketError> {
     let rows = value
@@ -1166,6 +1181,10 @@ fn validate_and_count_key_rows(
         return Err(MarketError::invalid("键盘配置缺少有效的按键行（rows）"));
     }
     for row in rows {
+        *total_rows = total_rows.saturating_add(1);
+        if *total_rows > MAX_MARKET_KEYBOARD_ROWS {
+            return Err(MarketError::invalid("键盘按键总行数超过 200 行上限"));
+        }
         let keys = row
             .as_array()
             .filter(|keys| !keys.is_empty())
@@ -1186,12 +1205,82 @@ fn validate_and_count_key_rows(
     Ok(())
 }
 
+fn validate_keyboard_rows_and_layers(
+    object: &serde_json::Map<String, Value>,
+    require_rows: bool,
+    total_rows: &mut usize,
+    total_keys: &mut usize,
+) -> Result<(), MarketError> {
+    match object.get("rows").filter(|v| !v.is_null()) {
+        Some(rows) => validate_and_count_key_rows(rows, true, total_rows, total_keys)?,
+        None if require_rows => {
+            return Err(MarketError::invalid("键盘配置缺少 rows 字段"));
+        }
+        None => {}
+    }
+    for optional_field in [
+        "asciiRows",
+        "ascii_rows",
+        "numberRows",
+        "number_rows",
+        "symbolRows",
+        "symbol_rows",
+    ] {
+        if let Some(field_val) = object.get(optional_field).filter(|v| !v.is_null()) {
+            validate_and_count_key_rows(field_val, false, total_rows, total_keys)?;
+        }
+    }
+    if let Some(layers_val) = object.get("layers").filter(|v| !v.is_null()) {
+        let layers = layers_val
+            .as_object()
+            .ok_or_else(|| MarketError::invalid("键盘 layers 必须是 JSON 对象"))?;
+        for layer_val in layers.values() {
+            let layer_rows = layer_val
+                .as_object()
+                .and_then(|map| map.get("rows"))
+                .unwrap_or(layer_val);
+            validate_and_count_key_rows(layer_rows, false, total_rows, total_keys)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_market_variant_name(raw: &Value, label: &str) -> Result<(), MarketError> {
+    let text = raw
+        .as_str()
+        .ok_or_else(|| MarketError::invalid(format!("{label}必须是字符串")))?;
+    let cleaned = clean_market_text(text);
+    let len = cleaned.chars().count();
+    if len == 0 || len > MAX_MARKET_VARIANT_NAME_CHARS {
+        return Err(MarketError::invalid(format!(
+            "{label}长度须为 1–{MAX_MARKET_VARIANT_NAME_CHARS} 个字符"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_market_variant_id(raw: &Value) -> Result<&str, MarketError> {
+    let id = raw
+        .as_str()
+        .ok_or_else(|| MarketError::invalid("键盘变体缺少字符串 id"))?;
+    if id.is_empty()
+        || id.len() > MAX_MARKET_VARIANT_ID_LEN
+        || id == keyboard_store::MAIN_VARIANT_ID
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(MarketError::invalid("键盘变体 id 格式无效"));
+    }
+    Ok(id)
+}
+
 fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), MarketError> {
     let object = value
         .as_object()
         .ok_or_else(|| MarketError::invalid("内容根节点必须是 JSON 对象"))?;
     if json_container_depth(value) > MAX_MARKET_JSON_DEPTH {
-        return Err(MarketError::invalid("JSON 嵌套层数超过 8 层上限"));
+        return Err(MarketError::invalid("JSON 嵌套层数超过 12 层上限"));
     }
     validate_nfc_unique_keys(value).map_err(MarketError::invalid)?;
 
@@ -1231,29 +1320,69 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
     validate_market_meta_id(kind, meta_id)?;
 
     if kind == MarketKind::Keyboard {
-        let mut total_keys = 0usize;
-        let rows = object
-            .get("rows")
-            .ok_or_else(|| MarketError::invalid("键盘配置缺少 rows 字段"))?;
-        validate_and_count_key_rows(rows, true, &mut total_keys)?;
-        for optional_field in [
-            "asciiRows",
-            "ascii_rows",
-            "numberRows",
-            "number_rows",
-            "symbolRows",
-            "symbol_rows",
-        ] {
-            if let Some(field_val) = object.get(optional_field).filter(|v| !v.is_null()) {
-                validate_and_count_key_rows(field_val, false, &mut total_keys)?;
-            }
+        if let Some(vname) = meta.get("variantName").filter(|v| !v.is_null()) {
+            validate_market_variant_name(vname, "主变体名称")?;
         }
-        if let Some(layers_val) = object.get("layers").filter(|v| !v.is_null()) {
-            let layers = layers_val
-                .as_object()
-                .ok_or_else(|| MarketError::invalid("键盘 layers 必须是 JSON 对象"))?;
-            for layer_rows in layers.values() {
-                validate_and_count_key_rows(layer_rows, false, &mut total_keys)?;
+        let mut total_rows = 0usize;
+        let mut total_keys = 0usize;
+        validate_keyboard_rows_and_layers(object, true, &mut total_rows, &mut total_keys)?;
+
+        if let Some(variants_val) = object.get("variants").filter(|v| !v.is_null()) {
+            let variants = variants_val
+                .as_array()
+                .ok_or_else(|| MarketError::invalid("键盘 variants 必须是数组"))?;
+            if variants.len() > MAX_MARKET_KEYBOARD_VARIANTS {
+                return Err(MarketError::invalid("键盘变体数量超过 8 个上限"));
+            }
+            let mut seen_ids = HashSet::new();
+            for variant in variants {
+                let variant_obj = variant
+                    .as_object()
+                    .ok_or_else(|| MarketError::invalid("键盘变体必须是 JSON 对象"))?;
+                let vid = validate_market_variant_id(
+                    variant_obj
+                        .get("id")
+                        .ok_or_else(|| MarketError::invalid("键盘变体缺少 id"))?,
+                )?;
+                if !seen_ids.insert(vid) {
+                    return Err(MarketError::invalid("键盘变体 id 重复"));
+                }
+                validate_market_variant_name(
+                    variant_obj
+                        .get("name")
+                        .ok_or_else(|| MarketError::invalid("键盘变体缺少 name"))?,
+                    "变体名称",
+                )?;
+                if let Some(rec) = variant_obj
+                    .get("recommendedSchemas")
+                    .filter(|v| !v.is_null())
+                {
+                    let schemas = rec
+                        .as_array()
+                        .ok_or_else(|| MarketError::invalid("变体 recommendedSchemas 必须是数组"))?;
+                    if schemas.len() > 128 {
+                        return Err(MarketError::invalid("变体推荐方案数量超出限制"));
+                    }
+                    for s in schemas {
+                        let s = s
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.len() <= 64)
+                            .ok_or_else(|| MarketError::invalid("变体推荐方案 ID 无效"))?;
+                        let _ = s;
+                    }
+                }
+                if let Some(groups) = variant_obj.get("keyGroups").filter(|v| !v.is_null()) {
+                    if !groups.is_object() {
+                        return Err(MarketError::invalid("变体 keyGroups 必须是对象"));
+                    }
+                }
+                validate_keyboard_rows_and_layers(
+                    variant_obj,
+                    false,
+                    &mut total_rows,
+                    &mut total_keys,
+                )?;
             }
         }
     }

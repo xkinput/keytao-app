@@ -1318,9 +1318,9 @@ async fn market_door_enforces_change2_keyboard_limits_and_bounds_copy_id_to_64_c
     core.import_legacy_state(Some("tok-c2".into()), Some(json!({"id": 7})), false)
         .unwrap();
 
-    // 1. Depth > 8 rejected at market door.
+    // 1. Depth > 12 rejected at market door.
     let mut nested = json!("leaf");
-    for _ in 0..10 {
+    for _ in 0..13 {
         nested = json!({ "a": nested });
     }
     let deep_kb = json!({
@@ -1492,6 +1492,106 @@ async fn market_door_refuses_keyboard_with_more_than_2000_key_buttons_across_all
 
     let item_400 = sample_item("kb400", MarketKind::Keyboard, &kb_400_rich);
     load_at(&core, &url, &paths, &item_400).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn market_door_enforces_variant_count_key_row_and_name_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    let make_row = |prefix: &str, count: usize| -> Value {
+        Value::Array(
+            (0..count)
+                .map(|i| json!({ "label": format!("{prefix}{i}") }))
+                .collect(),
+        )
+    };
+
+    // Variant pushes total keys over 2000 (1000 main + 1001 variant).
+    let variant_too_many_keys = json!({
+        "version": 2,
+        "meta": { "id": "my.var_keys", "name": "Var Keys", "variantName": "主" },
+        "rows": [make_row("m", 1000)],
+        "variants": [
+            { "id": "v1", "name": "变体", "rows": [make_row("v", 1001)] }
+        ]
+    })
+    .to_string();
+
+    // More than 8 variants rejected.
+    let nine_variants = json!({
+        "version": 2,
+        "meta": { "id": "my.var_nine", "name": "Nine Vars", "variantName": "主" },
+        "rows": [[{"label": "a"}]],
+        "variants": (1..=9).map(|i| json!({
+            "id": format!("v{i}"),
+            "name": format!("变体{i}")
+        })).collect::<Vec<_>>()
+    })
+    .to_string();
+
+    // Variant pushes total rows over 200 (100 main + 101 variant).
+    let variant_too_many_rows = json!({
+        "version": 2,
+        "meta": { "id": "my.var_rows", "name": "Var Rows", "variantName": "主" },
+        "rows": (0..100).map(|i| json!([{"label": format!("m{i}")}])).collect::<Vec<_>>(),
+        "variants": [{
+            "id": "v1",
+            "name": "多行",
+            "rows": (0..101).map(|i| json!([{"label": format!("v{i}")}])).collect::<Vec<_>>()
+        }]
+    })
+    .to_string();
+
+    // Variant name > 20 chars rejected.
+    let variant_long_name = json!({
+        "version": 2,
+        "meta": { "id": "my.var_name", "name": "Var Name", "variantName": "主" },
+        "rows": [[{"label": "a"}]],
+        "variants": [{
+            "id": "v1",
+            "name": "一二三四五六七八九十一二三四五六七八九十一"
+        }]
+    })
+    .to_string();
+
+    let bodies = Arc::new(HashMap::from([
+        ("/api/market/items/vkeys/content".to_string(), variant_too_many_keys.clone()),
+        ("/api/market/items/vnine/content".to_string(), nine_variants.clone()),
+        ("/api/market/items/vrows/content".to_string(), variant_too_many_rows.clone()),
+        ("/api/market/items/vname/content".to_string(), variant_long_name.clone()),
+    ]));
+    let bodies_ref = bodies.clone();
+    let (url, server) = start_fake_server(move |req| {
+        if let Some(body) = bodies_ref.get(&req.path) {
+            FakeAction::text("200 OK", body.clone())
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "missing", "code": "not_found" }))
+        }
+    })
+    .await;
+
+    for (id, body) in [
+        ("vkeys", &variant_too_many_keys),
+        ("vnine", &nine_variants),
+        ("vrows", &variant_too_many_rows),
+        ("vname", &variant_long_name),
+    ] {
+        let item = sample_item(id, MarketKind::Keyboard, body);
+        assert_eq!(
+            load_at(&core, &url, &paths, &item).await.unwrap_err().code,
+            MarketErrorCode::Invalid,
+            "load must reject {id}"
+        );
+        assert_eq!(
+            install_at(&core, &url, &paths, &item).await.unwrap_err().code,
+            MarketErrorCode::Invalid,
+            "install must reject {id}"
+        );
+    }
+
     server.abort();
 }
 
