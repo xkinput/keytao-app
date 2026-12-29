@@ -90,7 +90,8 @@ class SchemeView {
     final version = this.version?.trim() ?? '';
     if (version.isNotEmpty) return version;
     final sub = subtitle?.trim() ?? '';
-    if (sub.isNotEmpty) return sub;
+    // Narrow cards have room for one part: the size, else the note.
+    if (sub.isNotEmpty) return sub.split(' · ').last;
     final origin = this.origin?.trim() ?? '';
     return origin.isEmpty ? null : origin;
   }
