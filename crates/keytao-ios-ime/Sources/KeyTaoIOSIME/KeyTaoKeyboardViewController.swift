@@ -327,6 +327,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         container.addSubview(view)
         cloudBar.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(cloudBar)
+        view.attachFeedbackOverlay(to: container)
+        container.hitTestOverride = { [weak view, weak container] point in
+            guard let view, let container else { return nil }
+            let local = view.convert(point, from: container)
+            return view.openAlternatePanelContains(local) ? view : nil
+        }
         let keyboardCloudInset = view.topAnchor.constraint(equalTo: container.topAnchor)
         let cloudBarHeight = cloudBar.heightAnchor.constraint(equalToConstant: KeyTaoIOSCloudBar.height)
         self.keyboardCloudInset = keyboardCloudInset

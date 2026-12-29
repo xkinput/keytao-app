@@ -717,7 +717,29 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var keyGlassGroup: UIVisualEffectView?
     private var keyGlassBackdrop: UIImageView?
     private var keyGlassViews: [UIVisualEffectView] = []
+    private final class FeedbackOverlayView: UIView {
+        weak var owner: KeyTaoIOSKeyboardView?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isOpaque = false
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            accessibilityElementsHidden = true
+            contentMode = .redraw
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func draw(_ rect: CGRect) {
+            owner?.drawKeyFeedbackOverlays()
+        }
+    }
+
     private let dismissKeyboardButton = UIButton(type: .system)
+    private let feedbackOverlayView = FeedbackOverlayView()
+    private var alternatePanelTapTouch: (tapID: ObjectIdentifier, ownerID: ObjectIdentifier)?
     var replacesToolbarWithCloudBar = false {
         didSet {
             if oldValue != replacesToolbarWithCloudBar { invalidateLayoutAndDisplay() }
@@ -1954,6 +1976,74 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         rebuildInteractiveRects()
         layoutCandidateBackdrop()
+        syncFeedbackOverlayFrame()
+    }
+
+    func attachFeedbackOverlay(to host: UIView) {
+        feedbackOverlayView.owner = self
+        if feedbackOverlayView.superview !== host {
+            feedbackOverlayView.removeFromSuperview()
+            host.addSubview(feedbackOverlayView)
+        }
+        syncFeedbackOverlayFrame()
+        syncFeedbackOverlay()
+    }
+
+    private func syncFeedbackOverlayFrame() {
+        guard let host = feedbackOverlayView.superview else { return }
+        let frame = host === self ? bounds : convert(bounds, to: host)
+        if feedbackOverlayView.frame != frame {
+            feedbackOverlayView.frame = frame
+        }
+    }
+
+    private var hasKeyFeedbackOverlay: Bool {
+        guard !candidatePanelExpanded else { return false }
+        return activeTouches.values.contains { touch in
+            touch.alternatePanel != nil || previewText(for: touch) != nil
+        }
+    }
+
+    private func syncFeedbackOverlay(dirtyRect: CGRect? = nil) {
+        let visible = hasKeyFeedbackOverlay
+        let wasHidden = feedbackOverlayView.isHidden
+        feedbackOverlayView.isHidden = !visible
+        guard visible else { return }
+        syncFeedbackOverlayFrame()
+        if let host = feedbackOverlayView.superview {
+            if host === self {
+                bringSubviewToFront(feedbackOverlayView)
+            } else {
+                host.bringSubviewToFront(feedbackOverlayView)
+            }
+        }
+        if wasHidden || dirtyRect == nil {
+            feedbackOverlayView.setNeedsDisplay()
+        } else if let dirtyRect {
+            feedbackOverlayView.setNeedsDisplay(dirtyRect)
+        }
+    }
+
+    func openAlternatePanelRects() -> [CGRect] {
+        guard !candidatePanelExpanded else { return [] }
+        return activeTouches.values.compactMap { $0.alternatePanel?.rect }
+    }
+
+    func openAlternatePanelContains(_ point: CGPoint) -> Bool {
+        openAlternatePanelRects().contains { $0.contains(point) }
+    }
+
+    private func openAlternatePanelOwner(at point: CGPoint) -> ObjectIdentifier? {
+        guard !candidatePanelExpanded else { return nil }
+        return activeTouches.firstIdentifier { touch in
+            touch.alternatePanel?.rect.contains(point) == true
+        }
+    }
+
+    private func clearAlternatePanelTapTouch(forOwner ownerID: ObjectIdentifier) {
+        if alternatePanelTapTouch?.ownerID == ownerID {
+            alternatePanelTapTouch = nil
+        }
     }
 
     /// Keeps sibling host-attached backdrops and the iOS 26 Liquid Glass container
@@ -1963,6 +2053,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     func syncHostBackdropFrames() {
         layoutCandidateBackdrop()
         layoutKeyGlassBackdrop()
+        syncFeedbackOverlayFrame()
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), let group = keyGlassGroup, let host = group.superview {
             group.isHidden = bounds.isEmpty
@@ -2317,6 +2408,27 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
     }
 
+    override func setNeedsDisplay() {
+        super.setNeedsDisplay()
+        syncFeedbackOverlay()
+    }
+
+    override func setNeedsDisplay(_ rect: CGRect) {
+        super.setNeedsDisplay(rect)
+        syncFeedbackOverlay(dirtyRect: rect)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01,
+              self.point(inside: point, with: event) else {
+            return nil
+        }
+        if openAlternatePanelContains(point) {
+            return self
+        }
+        return super.hitTest(point, with: event)
+    }
+
     override func draw(_ rect: CGRect) {
         let started = runtimeMetricsEnabled ? KeyTaoLog.now() : nil
         defer {
@@ -2330,7 +2442,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawExpandedCandidatePanel()
         } else {
             drawKeyboard(in: rect)
-            drawKeyFeedbackOverlays()
         }
         drawLayoutInteractionHints()
     }
@@ -2386,14 +2497,36 @@ final class KeyTaoIOSKeyboardView: UIView {
         handleTouchEnded(identifier: id, point: point, timestamp: timestamp)
     }
 
+    func touchCancelForTesting(id: ObjectIdentifier) {
+        handleTouchCancelled(identifier: id)
+        setNeedsDisplay()
+    }
+
     func previewTextForTesting(id: ObjectIdentifier) -> String? {
         guard let touch = activeTouches[id] else { return nil }
         return previewText(for: touch)
     }
 
+    func previewRectForTesting(id: ObjectIdentifier) -> CGRect? {
+        guard let touch = activeTouches[id], previewText(for: touch) != nil else { return nil }
+        return keyPreviewRect(for: touch.key)
+    }
+
     func alternateLabelsForTesting(id: ObjectIdentifier) -> [String]? {
         activeTouches[id]?.alternatePanel?.options.map(\.label)
     }
+
+    func alternatePanelRectForTesting(id: ObjectIdentifier) -> CGRect? {
+        activeTouches[id]?.alternatePanel?.rect
+    }
+
+    func resolvedKeyBackgroundForTesting(label: String) -> KeyTaoThemeColor? {
+        guard let key = keyRects.first(where: { $0.role == .key && $0.spec.label == label }) else { return nil }
+        return keyboardKeyStyle(key.spec, mnemonic: activeKeyMnemonic(key.spec)).background
+    }
+
+    var feedbackOverlayViewForTesting: UIView { feedbackOverlayView }
+    var dismissKeyboardButtonForTesting: UIButton { dismissKeyboardButton }
 
     func triggerLongPressForTesting(id: ObjectIdentifier) {
         guard var touch = activeTouches[id], keySupportsLongPress(touch.key.spec) else { return }
@@ -2438,6 +2571,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func handleTouchMoved(identifier: ObjectIdentifier, point: CGPoint) {
+        if let tap = alternatePanelTapTouch, tap.tapID == identifier {
+            updateAlternatePanelTapSelection(ownerID: tap.ownerID, at: point)
+            return
+        }
         if identifier == voiceBarTouchIdentifier {
             let pressed = voiceDisplayPhase != .idle && voiceCloseRect().contains(point)
             if voiceClosePressed != pressed {
@@ -2484,6 +2621,11 @@ final class KeyTaoIOSKeyboardView: UIView {
             x: point.x,
             y: point.y
         ) }) == true {
+            return
+        }
+        if let tap = alternatePanelTapTouch, tap.tapID == identifier {
+            alternatePanelTapTouch = nil
+            finishAlternatePanelTap(ownerID: tap.ownerID, at: point)
             return
         }
         if identifier == voiceBarTouchIdentifier {
@@ -2541,39 +2683,46 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            let identifier = ObjectIdentifier(touch)
-            if let pointerSlot = pointerSlotsByTouchIdentifier.removeValue(forKey: identifier) {
-                touchBounceTracker.cancel(pointerID: pointerSlot)
-            }
-            if identifier == voiceBarTouchIdentifier {
-                voiceBarTouchIdentifier = nil
-                voiceClosePressed = false
-                setNeedsDisplay(voiceBarRect())
-                continue
-            }
-            if identifier == candidateGestureTouchIdentifier {
-                _ = finishSettingControl(at: .zero, cancelled: true)
-                settleVerticalScrollAfterCancellation()
-                clearCandidateOrPanelTouchState()
-                continue
-            }
-            if identifier == browseTabTouchIdentifier {
-                clearBrowseTabTouchState()
-                cancelActiveTouch(identifier)
-                continue
-            }
-            if identifier == searchResultTouchIdentifier {
-                clearSearchResultTouchState()
-                cancelActiveTouch(identifier)
-                continue
-            }
-            cancelActiveTouch(identifier)
-            if identifier == keyboardScrollTouchIdentifier {
-                settleVerticalScrollAfterCancellation()
-                clearKeyboardScrollTouchState()
-            }
+            handleTouchCancelled(identifier: ObjectIdentifier(touch))
         }
         setNeedsDisplay()
+    }
+
+    private func handleTouchCancelled(identifier: ObjectIdentifier) {
+        if let pointerSlot = pointerSlotsByTouchIdentifier.removeValue(forKey: identifier) {
+            touchBounceTracker.cancel(pointerID: pointerSlot)
+        }
+        if alternatePanelTapTouch?.tapID == identifier {
+            alternatePanelTapTouch = nil
+            return
+        }
+        if identifier == voiceBarTouchIdentifier {
+            voiceBarTouchIdentifier = nil
+            voiceClosePressed = false
+            setNeedsDisplay(voiceBarRect())
+            return
+        }
+        if identifier == candidateGestureTouchIdentifier {
+            _ = finishSettingControl(at: .zero, cancelled: true)
+            settleVerticalScrollAfterCancellation()
+            clearCandidateOrPanelTouchState()
+            return
+        }
+        if identifier == browseTabTouchIdentifier {
+            clearBrowseTabTouchState()
+            cancelActiveTouch(identifier)
+            return
+        }
+        if identifier == searchResultTouchIdentifier {
+            clearSearchResultTouchState()
+            cancelActiveTouch(identifier)
+            return
+        }
+        cancelActiveTouch(identifier)
+        if identifier == keyboardScrollTouchIdentifier {
+            settleVerticalScrollAfterCancellation()
+            clearKeyboardScrollTouchState()
+        }
     }
 
     private func setup() {
@@ -2591,6 +2740,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         dismissKeyboardButton.accessibilityIdentifier = "keytao-toolbar-dismiss-keyboard"
         dismissKeyboardButton.addTarget(self, action: #selector(dismissKeyboard), for: .touchUpInside)
         addSubview(dismissKeyboardButton)
+        feedbackOverlayView.owner = self
+        feedbackOverlayView.isHidden = true
+        addSubview(feedbackOverlayView)
         let secondaryClick = UITapGestureRecognizer(target: self, action: #selector(secondaryCandidateClick(_:)))
         secondaryClick.buttonMaskRequired = .secondary
         secondaryClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
@@ -2728,6 +2880,11 @@ final class KeyTaoIOSKeyboardView: UIView {
             x: point.x,
             y: point.y
         ) {
+            return
+        }
+        if let ownerID = openAlternatePanelOwner(at: point) {
+            alternatePanelTapTouch = (tapID: identifier, ownerID: ownerID)
+            updateAlternatePanelTapSelection(ownerID: ownerID, at: point)
             return
         }
         if voiceDisplayPhase != .idle {
@@ -3691,6 +3848,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard let finishedTouch = activeTouches.finish(identifier, resolving: { $0 }).first else {
             return
         }
+        #if canImport(UIKit)
+        clearAlternatePanelTapTouch(forOwner: identifier)
+        syncFeedbackOverlay()
+        #endif
         if !activeTouches.values.contains(where: { $0.keyIndex == finishedTouch.keyIndex }) {
             animateKeyPress(keyIndex: finishedTouch.keyIndex, pressed: false)
         }
@@ -4069,6 +4230,57 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
     }
 
+    private func alternatePanelItemIndex(in panel: AlternatePanel, at point: CGPoint) -> Int? {
+        guard panel.rect.contains(point), !panel.options.isEmpty else { return nil }
+        let itemWidth = panel.rect.width / CGFloat(panel.options.count)
+        guard itemWidth > 0 else { return nil }
+        return max(0, min(panel.options.count - 1, Int((point.x - panel.rect.minX) / itemWidth)))
+    }
+
+    private func updateAlternatePanelTapSelection(ownerID: ObjectIdentifier, at point: CGPoint) {
+        var changed = false
+        var dirtyRect: CGRect?
+        activeTouches.move(ownerID) { touch in
+            guard var panel = touch.alternatePanel else { return }
+            let nextIndex = alternatePanelItemIndex(in: panel, at: point)
+            if panel.selectedIndex != nextIndex {
+                panel.selectedIndex = nextIndex
+                changed = nextIndex != nil
+                dirtyRect = keyDrawingBounds(panel.rect)
+            }
+            touch.alternatePanel = panel
+        }
+        if changed {
+            performSelectionFeedback()
+        }
+        if let dirtyRect {
+            setNeedsDisplay(dirtyRect)
+        }
+    }
+
+    private func finishAlternatePanelTap(ownerID: ObjectIdentifier, at point: CGPoint) {
+        var committedCommand: KeyTaoKeyCommand?
+        var dirtyRect: CGRect?
+        activeTouches.move(ownerID) { touch in
+            guard let panel = touch.alternatePanel else { return }
+            dirtyRect = keyDrawingBounds(panel.rect)
+            if let index = alternatePanelItemIndex(in: panel, at: point) {
+                committedCommand = panel.options[index].command
+                touch.alternatePanel = nil
+                touch.longPressConsumed = true
+            }
+        }
+        if let command = committedCommand {
+            performSelectionFeedback(playSound: false)
+            dispatchKeyCommand(command)
+            clearOneShotShift(after: command)
+        }
+        if let dirtyRect {
+            setNeedsDisplay(dirtyRect)
+        }
+        syncFeedbackOverlay()
+    }
+
     private func cancelActiveTouch(_ identifier: ObjectIdentifier) {
         stopLongPressAndRepeat(for: identifier)
         guard let touch = activeTouches.cancel(identifier) else { return }
@@ -4087,6 +4299,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         #if canImport(UIKit)
         if hasPressFx { pressFxGlyphTouches.removeValue(forKey: identifier) }
+        clearAlternatePanelTapTouch(forOwner: identifier)
+        syncFeedbackOverlay()
         wakePressFxReleases()
         #endif
     }
@@ -4116,6 +4330,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         wakePressFxReleases()
         touchBounceTracker.reset()
+        alternatePanelTapTouch = nil
+        syncFeedbackOverlay()
         pointerSlotsByTouchIdentifier.removeAll()
         candidateGestureTouchIdentifier = nil
         keyboardScrollTouchIdentifier = nil
@@ -8264,8 +8480,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawBubbleSurface(bubble, look: look)
         } else {
             drawSurfaceShadow(bubble, pressed: true, style: style)
+            let bubblePath = UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius)
+            if style.pressedBackground.alpha < 255 {
+                theme.mobile.keyboard.pageBackground.uiColor.withAlphaComponent(1).setFill()
+                bubblePath.fill()
+            }
             style.pressedBackground.uiColor.setFill()
-            UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius).fill()
+            bubblePath.fill()
             style.borderColor.uiColor.setStroke()
             let border = UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius)
             border.lineWidth = style.borderWidth
@@ -8290,6 +8511,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         let radius = min(Self.clamped(look.cornerRadius, 0...64), min(rect.width, rect.height) / 2)
         drawShadowLayers(rect, radius: radius, layers: bubbleShadows)
         let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
+        let needsOpaqueBacking = look.backgroundGradient?.contains(where: { $0.alpha < 255 })
+            ?? (look.background.alpha < 255)
+        if needsOpaqueBacking {
+            theme.mobile.keyboard.pageBackground.uiColor.withAlphaComponent(1).setFill()
+            path.fill()
+        }
         if let stops = look.backgroundGradient, let gradient = keyGradients[stops] {
             fillGradient(gradient, angle: look.backgroundGradientAngle, rect: rect, path: path)
         } else {
@@ -8600,9 +8827,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
                 let leadingWeight = activeLeadingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
                 let trailingWeight = activeTrailingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
-                let ownRowWeight = rowPlaceWeight(row, ignoreGaps: ignoreGaps)
+                let splitsGlobe = splitsFirstSlotWithGlobe(row, hasTrailingSpans: !activeTrailingSpans.isEmpty)
+                let layoutKeys = splitsGlobe ? Array(row.dropFirst()) : row
+                let ownRowWeight = rowPlaceWeight(layoutKeys, ignoreGaps: ignoreGaps)
                 let totalWeight = max(1, leadingWeight + ownRowWeight + trailingWeight)
-                let effectiveKeyCount = activeLeadingSpans.count + row.count + activeTrailingSpans.count
+                let effectiveKeyCount = activeLeadingSpans.count + layoutKeys.count + activeTrailingSpans.count
                 let isCategoryRow = categorized && rowIndex == 0
                 let rowGap = isCategoryRow && maximumRowWidth >= CGFloat(effectiveKeyCount) * 44
                     ? min(horizontalGap, max(0, (maximumRowWidth - CGFloat(effectiveKeyCount) * 44) / CGFloat(max(1, effectiveKeyCount - 1))))
@@ -8613,7 +8842,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let rowWidth = isEmojiBody
                     ? (maximumRowWidth - horizontalGap * (emojiColumns - 1)) / emojiColumns * totalWeight + gapWidth
                     : keyboardRowWidth(
-                    row,
+                    layoutKeys,
                     rowIndex: rowIndex,
                     rows: rows,
                     referenceUnitWidth: referenceUnitWidth,
@@ -8630,7 +8859,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let trailingReserved = activeTrailingSpans.reduce(CGFloat(0)) {
                     $0 + ($1.reservedWidth ?? (fallbackUnitWidth * $1.weight)) + rowGap
                 }
-                let ownGapWidth = rowGap * CGFloat(max(0, row.count - 1))
+                let ownGapWidth = rowGap * CGFloat(max(0, layoutKeys.count - 1))
                 let ownAvailableWidth = max(1, rowWidth - leadingReserved - trailingReserved)
                 let unitWidth = hasActiveSpans
                     ? max(1, (ownAvailableWidth - ownGapWidth) / ownRowWeight)
@@ -8650,7 +8879,34 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
                 var nextLeadingSpans: [ActiveRowSpan] = []
                 var nextTrailingSpans: [ActiveRowSpan] = []
-                for (keyIndex, key) in row.enumerated() {
+                let startKeyIndex: Int
+                if splitsGlobe {
+                    let globeKey = row[0]
+                    let pairedKey = row[1]
+                    let gapLeft = keyGapLeft(pairedKey, ignoreGaps: ignoreGaps)
+                    let gapRight = keyGapRight(pairedKey, ignoreGaps: ignoreGaps)
+                    let slotWidth = unitWidth * keyWeight(pairedKey)
+                    let slotX = x + unitWidth * gapLeft
+                    let innerGap = min(rowGap, max(0, slotWidth - 2))
+                    let globeWidth = (slotWidth - innerGap) / 2
+                    let pairedWidth = max(1, slotWidth - globeWidth - innerGap)
+                    next.append(KeyRect(
+                        spec: globeKey,
+                        rect: CGRect(x: slotX, y: y, width: globeWidth, height: rowHeight),
+                        sticky: sticky
+                    ))
+                    next.append(KeyRect(
+                        spec: pairedKey,
+                        rect: CGRect(x: slotX + globeWidth + innerGap, y: y, width: pairedWidth, height: rowHeight),
+                        sticky: sticky
+                    ))
+                    x = slotX + slotWidth + unitWidth * gapRight + rowGap
+                    startKeyIndex = 2
+                } else {
+                    startKeyIndex = 0
+                }
+                for keyIndex in startKeyIndex..<row.count {
+                    let key = row[keyIndex]
                     let gapLeft = keyGapLeft(key, ignoreGaps: ignoreGaps)
                     let gapRight = keyGapRight(key, ignoreGaps: ignoreGaps)
                     let width = unitWidth * keyWeight(key)
@@ -13032,6 +13288,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         config.outerInsetDp
     }
 
+    private func splitsFirstSlotWithGlobe(_ row: [KeyTaoKeySpec], hasTrailingSpans: Bool) -> Bool {
+        hasTrailingSpans
+            && row.count >= 2
+            && row[0].action?.type == KeyTaoCommandType.keyboardPicker
+            && !row.contains(where: { $0.action?.type == KeyTaoCommandType.space })
+    }
+
     private func keyboardReferenceUnitWidth(
         rows: [[KeyTaoKeySpec]],
         horizontalGap: CGFloat,
@@ -13043,11 +13306,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         var referenceWeight = CGFloat(1)
         for (rowIndex, row) in rows.enumerated() {
             let remainingRowSlots = max(1, rows.count - rowIndex)
-            let effectiveKeyCount = activeLeadingSpans.count + row.count + activeTrailingSpans.count
+            let splitsGlobe = splitsFirstSlotWithGlobe(row, hasTrailingSpans: !activeTrailingSpans.isEmpty)
+            let layoutKeys = splitsGlobe ? Array(row.dropFirst()) : row
+            let effectiveKeyCount = activeLeadingSpans.count + layoutKeys.count + activeTrailingSpans.count
             let effectiveWeight = max(
                 CGFloat(1),
                 activeLeadingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
-                    + rowPlaceWeight(row, ignoreGaps: ignoreGaps)
+                    + rowPlaceWeight(layoutKeys, ignoreGaps: ignoreGaps)
                     + activeTrailingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
             )
             if effectiveKeyCount > referenceKeyCount ||
@@ -13162,10 +13427,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let keyboard = theme.mobile.keyboard
         guard let key else { return keyboard.key }
         let command = actionForMode(key).type
-        let function = forceFunctionStyle || [
-            KeyTaoCommandType.mode, KeyTaoCommandType.keyboardMode, KeyTaoCommandType.space,
-            KeyTaoCommandType.enter, KeyTaoCommandType.backspace,
-        ].contains(command)
+        let function = forceFunctionStyle || keyboard.isFunctionCommand(command)
         var style = keyboard.key.applying(keyboard.keyTypes[function ? "function" : "character"])
         // D11: rows tint letters-layer character keys (not shift) whose id is one a-z or 0-9.
         let id = keyboard.keyRows == nil && keyboard.keyIds == nil ? "" : valueForMode(key)
