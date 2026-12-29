@@ -791,60 +791,17 @@ pub(crate) fn default_layer_names() -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// Extracts only `(id, variant_id)` from a `keyboard.yaml` or legacy `theme.yaml`
-/// without parsing rows, layers, or `default-keyboard.yaml`.
+/// The `(id, variant_id)` the IME shows for `content`; a file it cannot read counts as
+/// the default keyboard, as in [`resolve_mobile_layout_from_paths`].
 pub(crate) fn extract_layout_id_and_variant(content: &str) -> (String, Option<String>) {
-    #[derive(Default, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct MetaIdOnly {
-        id: Option<String>,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct HeaderFields {
-        keyboard: Option<Box<HeaderFields>>,
-        meta: Option<MetaIdOnly>,
-        keyboard_id: Option<String>,
-        keyboard_variant: Option<String>,
-    }
-
-    impl HeaderFields {
-        fn into_id_and_variant(mut self) -> (String, Option<String>) {
-            if let Some(kb) = self.keyboard.take() {
-                return kb.into_id_and_variant();
-            }
-            let mut id = DEFAULT_KEYBOARD_ID.to_string();
-            if let Some(mid) = self
-                .meta
-                .and_then(|m| m.id)
-                .filter(|s| !s.trim().is_empty())
-            {
-                id = mid;
-            }
-            if let Some(kid) = self.keyboard_id.filter(|s| !s.trim().is_empty()) {
-                id = kid;
-            }
-            let variant_id = self.keyboard_variant.filter(|s| !s.trim().is_empty());
-            if id.trim().is_empty() {
-                id = DEFAULT_KEYBOARD_ID.to_string();
-            }
-            (id, variant_id)
-        }
-    }
-
-    if let Ok(header) = serde_yaml::from_str::<HeaderFields>(content) {
-        return header.into_id_and_variant();
-    }
-    #[derive(Deserialize)]
-    struct LegacyThemeHeader {
-        keyboard: Option<HeaderFields>,
-    }
-    serde_yaml::from_str::<LegacyThemeHeader>(content)
-        .ok()
-        .and_then(|theme| theme.keyboard)
-        .map(HeaderFields::into_id_and_variant)
-        .unwrap_or_else(|| (DEFAULT_KEYBOARD_ID.to_string(), None))
+    let filled = |value: &String| !value.trim().is_empty();
+    let partial = parse_mobile_layout_yaml(content).unwrap_or_default();
+    let id = partial
+        .keyboard_id
+        .filter(filled)
+        .or_else(|| partial.meta.and_then(|meta| meta.id).filter(filled))
+        .unwrap_or_else(|| DEFAULT_KEYBOARD_ID.to_string());
+    (id, partial.keyboard_variant.filter(filled))
 }
 
 fn bundled_layout(inherit_layers: bool) -> MobileLayout {
