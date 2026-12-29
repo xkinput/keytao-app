@@ -23,12 +23,24 @@ private final class FakeAudioCapture: KeyTaoVoiceAudioCapture {
     var ensureRunningCalls = 0
     var stopCalls = 0
     var resetCalls = 0
+    var failEnsureRunningCount = 0
     var onSamples: ((UnsafePointer<Int16>, Int) -> Void)?
 
     func ensureRunning(onSamples: @escaping (UnsafePointer<Int16>, Int) -> Void) throws {
         ensureRunningCalls += 1
+        if failEnsureRunningCount > 0 {
+            failEnsureRunningCount -= 1
+            throw NSError(domain: "FakeAudioCapture", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "cannotStartRecording",
+            ])
+        }
         self.onSamples = onSamples
         isRunning = true
+    }
+
+    func simulateEngineStopped() {
+        isRunning = false
+        onSamples = nil
     }
 
     func stop(resetEngine: Bool) {
@@ -60,6 +72,9 @@ private final class FakeRecognizer: KeyTaoVoiceRecognizer {
 
     private var _isOpen = false
     private var _loadedModelPath: String?
+    private var _inFlightOpens = 0
+    var maxConcurrentOpens = 0
+    var liveOpenHandles = 0
     var openCalls: [String] = []
     var startCalls = 0
     var cancelCalls = 0
@@ -68,10 +83,41 @@ private final class FakeRecognizer: KeyTaoVoiceRecognizer {
     var pushedSamples: [Int16] = []
     var finishResult = "最终文本"
     var onUpdate: ((KeyTaoVoiceSpeechUpdate) -> Void)?
+    var onOpenEntered: (() -> Void)?
+    var openGate: DispatchSemaphore?
+    var onFinishEntered: (() -> Void)?
+    var finishGate: DispatchSemaphore?
+    var onCancelCalled: (() -> Void)?
 
     func open(modelPath: String) throws {
         lock.lock()
+        if _isOpen && _loadedModelPath == modelPath {
+            lock.unlock()
+            return
+        }
+        _inFlightOpens += 1
+        if _inFlightOpens > maxConcurrentOpens {
+            maxConcurrentOpens = _inFlightOpens
+        }
+        let hadOpen = _isOpen
+        _isOpen = false
+        _loadedModelPath = nil
+        if hadOpen {
+            liveOpenHandles -= 1
+        }
         openCalls.append(modelPath)
+        let entered = onOpenEntered
+        let gate = openGate
+        lock.unlock()
+
+        entered?()
+        gate?.wait()
+
+        lock.lock()
+        _inFlightOpens -= 1
+        // Simulate real handle allocation: if two opens ran concurrently, the second overwrites
+        // the first without freeing it, leaving liveOpenHandles > 1.
+        liveOpenHandles += 1
         _isOpen = true
         _loadedModelPath = modelPath
         lock.unlock()
@@ -101,8 +147,13 @@ private final class FakeRecognizer: KeyTaoVoiceRecognizer {
     func finishSession() throws -> String {
         lock.lock()
         let result = finishResult
+        let entered = onFinishEntered
+        let gate = finishGate
         onUpdate = nil
         lock.unlock()
+
+        entered?()
+        gate?.wait()
         return result
     }
 
@@ -110,13 +161,16 @@ private final class FakeRecognizer: KeyTaoVoiceRecognizer {
         lock.lock()
         cancelCalls += 1
         onUpdate = nil
+        let cb = onCancelCalled
         lock.unlock()
+        cb?()
     }
 
     func close() {
         lock.lock()
         if _isOpen {
             closeCalls += 1
+            liveOpenHandles = max(0, liveOpenHandles - 1)
             _isOpen = false
             _loadedModelPath = nil
             onUpdate = nil
@@ -144,6 +198,7 @@ private final class TestHarness {
     var enabled = true
     var permission: KeyTaoVoicePermission = .granted
     var foreground = true
+    var active = true
     var stateNotifications = 0
     var overlayHistory: [KeyTaoVoiceOverlayState] = []
     var pendingBackground: [() -> Void] = []
@@ -173,6 +228,7 @@ private final class TestHarness {
             isEnabled: { selfRef?.enabled ?? true },
             permissionProvider: { selfRef?.permission ?? .granted },
             isAppForeground: { selfRef?.foreground ?? false },
+            isAppActive: { selfRef?.active ?? true },
             postStateNotification: { selfRef?.stateNotifications += 1 },
             onOverlayChange: { state in selfRef?.overlayHistory.append(state) },
             runBackground: { work in
@@ -722,6 +778,454 @@ private func testPrivacyScrubOnClaim120sAndStartup() {
     check(stAfterStart?.fixed == "" && stAfterStart?.open == "" && stAfterStart?.sessionAlive == false, "stale state.json text scrubbed at next App startup")
 }
 
+// MARK: - Regression tests for review repairs (points 1, 5, 7)
+
+private func testSerialRecognizerQueueNoDoubleOpenAndCloseWhileLoading() {
+    // 1a. Start A (loading), cancel A, start B at once -> only 1 open recognizer, no concurrent open.
+    do {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("keytao-voice-serial-1a-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let container = dir.appendingPathComponent("group", isDirectory: true)
+        let modelsRoot = container.appendingPathComponent("speech-models", isDirectory: true)
+        let modelDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+        try! FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        let modelURL = modelDir.appendingPathComponent("sensevoice-small-q8.gguf")
+        try! Data("gguf".utf8).write(to: modelURL)
+        let store = KeyTaoVoiceStore(baseURL: container.appendingPathComponent("voice", isDirectory: true))
+        let clock = FakeClock()
+        let audio = FakeAudioCapture()
+        let rec = FakeRecognizer()
+        let openEntered = DispatchSemaphore(value: 0)
+        let openGate = DispatchSemaphore(value: 0)
+        rec.onOpenEntered = { openEntered.signal() }
+        rec.openGate = openGate
+
+        // Use default runBackground to test KeyTaoVoiceCore's own queue.
+        let core = KeyTaoVoiceCore(
+            queue: DispatchQueue(label: "test.voice.serial.1a"),
+            store: store,
+            modelsRoot: modelsRoot,
+            recognizer: rec,
+            audio: audio,
+            now: { clock.now }
+        )
+        core.startup(expectingDictateURL: true)
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-a", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+        ))
+        core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-a")!)
+        check(openEntered.wait(timeout: .now() + 2.0) == .success, "1a: first open entered")
+
+        // Cancel A and immediately start B while A is still loading.
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 2, kind: .cancel, dictationId: "d-a", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: true
+        ))
+        core.handleCommandNotification()
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 3, kind: .start, dictationId: "d-b", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: true, modelPath: modelURL.path, modelVersion: "v1"
+        ))
+        core.handleCommandNotification()
+        core.queue.sync {}
+
+        // Give any concurrent queue a brief window to race if broken.
+        Thread.sleep(forTimeInterval: 0.05)
+        rec.openGate = nil
+        openGate.signal()
+        // Release a second waiter just in case broken code ran concurrently so the test does not hang.
+        openGate.signal()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && rec.startCalls == 0 {
+            Thread.sleep(forTimeInterval: 0.01)
+            core.queue.sync {}
+        }
+        core.queue.sync {}
+        check(rec.maxConcurrentOpens == 1, "1a: open calls never run concurrently (got \(rec.maxConcurrentOpens))")
+        check(rec.openCalls.count == 1, "1a: second open of same path returns at once (got \(rec.openCalls.count) opens)")
+        check(rec.liveOpenHandles == 1, "1a: exactly 1 open recognizer after start, cancel, start (got \(rec.liveOpenHandles))")
+        check(rec.startCalls == 1 && store.readState()?.dictationId == "d-b", "1a: dictation B started cleanly")
+    }
+
+    // 1b. Start A, close while loading (endWarmSession) -> 0 open recognizers after load completes.
+    do {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("keytao-voice-serial-1b-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let container = dir.appendingPathComponent("group", isDirectory: true)
+        let modelsRoot = container.appendingPathComponent("speech-models", isDirectory: true)
+        let modelDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+        try! FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        let modelURL = modelDir.appendingPathComponent("sensevoice-small-q8.gguf")
+        try! Data("gguf".utf8).write(to: modelURL)
+        let store = KeyTaoVoiceStore(baseURL: container.appendingPathComponent("voice", isDirectory: true))
+        let clock = FakeClock()
+        let audio = FakeAudioCapture()
+        let rec = FakeRecognizer()
+        let openEntered = DispatchSemaphore(value: 0)
+        let openGate = DispatchSemaphore(value: 0)
+        rec.onOpenEntered = { openEntered.signal() }
+        rec.openGate = openGate
+
+        let core = KeyTaoVoiceCore(
+            queue: DispatchQueue(label: "test.voice.serial.1b"),
+            store: store,
+            modelsRoot: modelsRoot,
+            recognizer: rec,
+            audio: audio,
+            now: { clock.now }
+        )
+        core.startup(expectingDictateURL: true)
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-close", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+        ))
+        core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-close")!)
+        check(openEntered.wait(timeout: .now() + 2.0) == .success, "1b: open entered")
+
+        core.handleEndWarmSession()
+        core.queue.sync {}
+        rec.openGate = nil
+        openGate.signal()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && (rec.isOpen || rec.closeCalls == 0) {
+            Thread.sleep(forTimeInterval: 0.01)
+            core.queue.sync {}
+        }
+        core.queue.sync {}
+        check(!rec.isOpen && rec.liveOpenHandles == 0, "1b: close while loading leaves 0 open recognizers (live=\(rec.liveOpenHandles))")
+    }
+
+    // 1c. Start A, cancel A, memory warning while loading -> 0 open recognizers.
+    do {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("keytao-voice-serial-1c-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let container = dir.appendingPathComponent("group", isDirectory: true)
+        let modelsRoot = container.appendingPathComponent("speech-models", isDirectory: true)
+        let modelDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+        try! FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        let modelURL = modelDir.appendingPathComponent("sensevoice-small-q8.gguf")
+        try! Data("gguf".utf8).write(to: modelURL)
+        let store = KeyTaoVoiceStore(baseURL: container.appendingPathComponent("voice", isDirectory: true))
+        let clock = FakeClock()
+        let audio = FakeAudioCapture()
+        let rec = FakeRecognizer()
+        let openEntered = DispatchSemaphore(value: 0)
+        let openGate = DispatchSemaphore(value: 0)
+        rec.onOpenEntered = { openEntered.signal() }
+        rec.openGate = openGate
+
+        let core = KeyTaoVoiceCore(
+            queue: DispatchQueue(label: "test.voice.serial.1c"),
+            store: store,
+            modelsRoot: modelsRoot,
+            recognizer: rec,
+            audio: audio,
+            now: { clock.now }
+        )
+        core.startup(expectingDictateURL: true)
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-mem", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+        ))
+        core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-mem")!)
+        check(openEntered.wait(timeout: .now() + 2.0) == .success, "1c: open entered")
+
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 2, kind: .cancel, dictationId: "d-mem", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: true
+        ))
+        core.handleCommandNotification()
+        core.handleMemoryWarning()
+        core.queue.sync {}
+        rec.openGate = nil
+        openGate.signal()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && (rec.isOpen || rec.closeCalls == 0) {
+            Thread.sleep(forTimeInterval: 0.01)
+            core.queue.sync {}
+        }
+        core.queue.sync {}
+        check(!rec.isOpen && rec.liveOpenHandles == 0, "1c: memory warning while loading leaves 0 open recognizers (live=\(rec.liveOpenHandles))")
+    }
+
+    // 1d. cancelSession runs immediately while finishSession is still waiting on the serial queue.
+    do {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("keytao-voice-serial-1d-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let container = dir.appendingPathComponent("group", isDirectory: true)
+        let modelsRoot = container.appendingPathComponent("speech-models", isDirectory: true)
+        let modelDir = modelsRoot.appendingPathComponent("sensevoice-small/v1", isDirectory: true)
+        try! FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        let modelURL = modelDir.appendingPathComponent("sensevoice-small-q8.gguf")
+        try! Data("gguf".utf8).write(to: modelURL)
+        let store = KeyTaoVoiceStore(baseURL: container.appendingPathComponent("voice", isDirectory: true))
+        let clock = FakeClock()
+        let audio = FakeAudioCapture()
+        let rec = FakeRecognizer()
+        let finishEntered = DispatchSemaphore(value: 0)
+        let finishGate = DispatchSemaphore(value: 0)
+        let cancelCalled = DispatchSemaphore(value: 0)
+        rec.onFinishEntered = { finishEntered.signal() }
+        rec.finishGate = finishGate
+        rec.onCancelCalled = { cancelCalled.signal() }
+
+        let core = KeyTaoVoiceCore(
+            queue: DispatchQueue(label: "test.voice.serial.1d"),
+            store: store,
+            modelsRoot: modelsRoot,
+            recognizer: rec,
+            audio: audio,
+            now: { clock.now }
+        )
+        core.startup(expectingDictateURL: true)
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-fin-cancel", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: false, modelPath: modelURL.path, modelVersion: "v1"
+        ))
+        core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-fin-cancel")!)
+        let openDeadline = Date().addingTimeInterval(2.0)
+        while Date() < openDeadline && rec.startCalls == 0 {
+            Thread.sleep(forTimeInterval: 0.01)
+            core.queue.sync {}
+        }
+
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 2, kind: .finish, dictationId: "d-fin-cancel", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: true
+        ))
+        core.handleCommandNotification()
+        check(finishEntered.wait(timeout: .now() + 2.0) == .success, "1d: finishSession entered")
+
+        try! store.writeCommand(KeyTaoVoiceCommand(
+            seq: 3, kind: .cancel, dictationId: "d-fin-cancel", requestedAt: clock.now,
+            keyboardInstanceId: "kb-1", noJump: true
+        ))
+        core.handleCommandNotification()
+        check(cancelCalled.wait(timeout: .now() + 1.0) == .success, "1d: cancelSession fired immediately while finishSession waits")
+        core.queue.sync {}
+        check(store.readState()?.phase == .cancelled, "1d: cancelled state published immediately while finish waits")
+        finishGate.signal()
+    }
+}
+
+private func testRouteAndConfigurationChangeRestartWithoutLoop() {
+    // 4a. Route change while engine is still running -> nothing happens, dictation continues.
+    let h1 = TestHarness("route-still-running")
+    h1.foreground = false
+    h1.core.startup(expectingDictateURL: true)
+    h1.writeStartCommand(seq: 1, id: "d-r1")
+    h1.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-r1")!)
+    h1.drainQueue()
+    let callsBefore = h1.audio.ensureRunningCalls
+    h1.core.handleAudioRouteChange()
+    h1.drainQueue()
+    check(h1.audio.ensureRunningCalls == callsBefore, "4a: route change while running does not restart engine")
+    check(h1.store.readState()?.phase == .listening && h1.audio.isRunning, "4a: dictation stays listening")
+
+    // 4b. Engine stopped + config/route change -> restarts once with new tap, dictation continues; capped at 3 restarts.
+    let h2 = TestHarness("route-restart-cap")
+    h2.foreground = false
+    h2.core.startup(expectingDictateURL: true)
+    h2.recognizer.finishResult = "重启上限前的文本"
+    h2.writeStartCommand(seq: 1, id: "d-r2")
+    h2.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-r2")!)
+    h2.drainQueue()
+    let initialCalls = h2.audio.ensureRunningCalls
+
+    for attempt in 1...3 {
+        h2.audio.simulateEngineStopped()
+        if attempt % 2 == 1 {
+            h2.core.handleAudioConfigurationChange()
+        } else {
+            h2.core.handleAudioRouteChange()
+        }
+        h2.drainQueue()
+        check(h2.audio.isRunning, "4b: restart #\(attempt) brings engine back up")
+        check(h2.audio.ensureRunningCalls == initialCalls + attempt, "4b: exactly one restart for event #\(attempt)")
+        check(h2.store.readState()?.phase == .listening && h2.store.readState()?.dictationId == "d-r2", "4b: same dictation continues after restart #\(attempt)")
+        let pushedBefore = h2.recognizer.pushedSampleCount
+        h2.audio.emit([10, 20, 30, 40])
+        check(h2.recognizer.pushedSampleCount == pushedBefore + 4, "4b: new tap streams samples after restart #\(attempt)")
+    }
+
+    // 4th stopped-engine event in the same dictation must NOT restart (no loop) -> route_change.
+    h2.audio.simulateEngineStopped()
+    h2.core.handleAudioConfigurationChange()
+    h2.drainQueue()
+    check(h2.audio.ensureRunningCalls == initialCalls + 3, "4b: no 4th restart in same dictation")
+    check(h2.store.readState()?.phase == .interrupted && h2.store.readState()?.reason == "route_change", "4b: 4th stop publishes route_change interrupted")
+
+    // 4c. Engine stopped + restart fails -> publishes route_change interrupted with words so far.
+    let h3 = TestHarness("route-restart-fail")
+    h3.foreground = false
+    h3.core.startup(expectingDictateURL: true)
+    h3.recognizer.finishResult = "重启失败前说的"
+    h3.writeStartCommand(seq: 1, id: "d-r3")
+    h3.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-r3")!)
+    h3.drainQueue()
+    h3.audio.simulateEngineStopped()
+    h3.audio.failEnsureRunningCount = 1
+    h3.core.handleAudioRouteChange()
+    h3.drainQueue()
+    let st3 = h3.store.readState()
+    check(st3?.phase == .interrupted && st3?.reason == "route_change" && st3?.fixed == "重启失败前说的", "4c: failed restart falls back to route_change with words so far")
+}
+
+private func testDeferredAudioStartBeforeAppActive() {
+    // 6a. Cold start while not active: first audio start fails -> screen stays, no audio_start_failed yet;
+    //     sceneWillEnterForeground keeps screen; sceneDidBecomeActive retries once and succeeds.
+    let h1 = TestHarness("defer-active-ok")
+    h1.foreground = true
+    h1.active = false
+    h1.audio.failEnsureRunningCount = 1
+    h1.core.startup(expectingDictateURL: true)
+    h1.writeStartCommand(seq: 1, id: "d-act-ok")
+    h1.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-act-ok")!)
+    h1.drainQueue()
+    check(h1.store.readState()?.reason != "audio_start_failed", "6a: audio_start_failed not published before app becomes active")
+    check(h1.core.overlayState().kind == .listening, "6a: overlay stays visible while waiting for active")
+
+    h1.core.handleWillEnterForeground()
+    h1.drainQueue()
+    check(h1.core.overlayState().kind == .listening, "6a: willEnterForeground keeps overlay visible while waiting for active")
+
+    h1.active = true
+    h1.core.handleDidBecomeActive()
+    h1.drainQueue()
+    let st1 = h1.store.readState()
+    check(h1.audio.isRunning && st1?.phase == .listening && st1?.dictationId == "d-act-ok", "6a: second try on didBecomeActive starts same dictation")
+    check(h1.audio.ensureRunningCalls == 2, "6a: ensureRunning tried twice total")
+
+    // 6b. Second try on didBecomeActive also fails -> publishes audio_start_failed and hides overlay.
+    let h2 = TestHarness("defer-active-fail2")
+    h2.foreground = true
+    h2.active = false
+    h2.audio.failEnsureRunningCount = 2
+    h2.core.startup(expectingDictateURL: true)
+    h2.writeStartCommand(seq: 1, id: "d-act-f2")
+    h2.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-act-f2")!)
+    h2.drainQueue()
+    check(h2.store.readState()?.reason != "audio_start_failed", "6b: not failed yet on first try")
+
+    h2.active = true
+    h2.core.handleDidBecomeActive()
+    h2.drainQueue()
+    let st2 = h2.store.readState()
+    check(st2?.phase == .needsApp && st2?.reason == "audio_start_failed" && st2?.dictationId == "d-act-f2", "6b: second try failure publishes audio_start_failed")
+    check(h2.core.overlayState().kind == .hidden, "6b: overlay hidden after second try fails")
+
+    // 6c. App never becomes active within 3s -> publishes audio_start_failed and hides overlay.
+    let h3 = TestHarness("defer-active-timeout")
+    h3.foreground = true
+    h3.active = false
+    h3.audio.failEnsureRunningCount = 1
+    h3.core.startup(expectingDictateURL: true)
+    h3.writeStartCommand(seq: 1, id: "d-act-to")
+    h3.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-act-to")!)
+    h3.drainQueue()
+    h3.clock.advance(2.5)
+    h3.core.tick()
+    h3.drainQueue()
+    check(h3.store.readState()?.reason != "audio_start_failed", "6c: still waiting at 2.5s")
+    check(h3.core.overlayState().kind == .listening, "6c: overlay stays at 2.5s")
+
+    h3.clock.advance(0.6)
+    h3.core.tick()
+    h3.drainQueue()
+    let st3 = h3.store.readState()
+    check(st3?.phase == .needsApp && st3?.reason == "audio_start_failed" && st3?.dictationId == "d-act-to", "6c: 3s without active publishes audio_start_failed")
+    check(h3.core.overlayState().kind == .hidden, "6c: overlay hidden after 3s timeout")
+
+    // 6d. Command becomes older than 30s before didBecomeActive -> not started, publishes audio_start_failed.
+    let h4 = TestHarness("defer-active-stale")
+    h4.foreground = true
+    h4.active = false
+    h4.audio.failEnsureRunningCount = 1
+    h4.core.startup(expectingDictateURL: true)
+    h4.writeStartCommand(seq: 1, id: "d-act-stale", requestedAt: h4.clock.now - 29.0)
+    h4.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-act-stale")!)
+    h4.drainQueue()
+    h4.clock.advance(1.5)
+    h4.active = true
+    h4.core.handleDidBecomeActive()
+    h4.drainQueue()
+    check(!h4.audio.isRunning && h4.audio.ensureRunningCalls == 1, "6d: command >30s old is not retried at didBecomeActive")
+    check(h4.store.readState()?.phase == .needsApp && h4.store.readState()?.reason == "audio_start_failed", "6d: expired deferred start publishes audio_start_failed")
+    check(h4.core.overlayState().kind == .hidden, "6d: overlay hidden for expired deferred start")
+}
+
+private func testColdStartPermissionDeniedStaysUntilBackgroundReturn() {
+    let h = TestHarness("cold-perm-denied")
+    h.permission = .denied
+    h.foreground = true
+    h.core.startup(expectingDictateURL: true)
+    h.writeStartCommand(seq: 1, id: "d-denied-cold")
+    h.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-denied-cold")!)
+    h.drainQueue()
+    check(h.core.overlayState().kind == .permissionDenied, "5: permissionDenied shown at cold start")
+
+    // sceneWillEnterForeground of the SAME cold start must NOT hide the permission screen.
+    h.core.handleWillEnterForeground()
+    h.drainQueue()
+    check(h.core.overlayState().kind == .permissionDenied, "5: same cold start willEnterForeground keeps permissionDenied visible")
+
+    // Only after the App actually goes to background and comes back does it hide.
+    h.foreground = false
+    h.core.handleDidEnterBackground()
+    h.drainQueue()
+    h.foreground = true
+    h.core.handleWillEnterForeground()
+    h.drainQueue()
+    check(h.core.overlayState().kind == .hidden, "5: returning from background hides permissionDenied")
+}
+
+private func testHeartbeatContinuesWhileConverting() {
+    let h = TestHarness("converting-heartbeat")
+    h.foreground = false
+    h.core.startup(expectingDictateURL: true)
+    h.recognizer.finishResult = "最终识别文本"
+    h.writeStartCommand(seq: 1, id: "d-conv-hb")
+    h.core.handleDictateURL(URL(string: "keytao://ime/dictate?id=d-conv-hb")!)
+    h.drainQueue()
+
+    h.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "前半句", open: "后半句", level: 0.4, heard: true, silenceMs: 200))
+    h.drainQueue()
+
+    // Pause background so finishSession stays in-flight (converting state) for > 2s.
+    h.autoRunBackground = false
+    try! h.store.writeCommand(KeyTaoVoiceCommand(
+        seq: 2, kind: .finish, dictationId: "d-conv-hb", requestedAt: h.clock.now,
+        keyboardInstanceId: "kb-1", noJump: true
+    ))
+    h.core.handleCommandNotification()
+    h.drainQueue()
+
+    let seqBefore = h.store.readState()?.seq ?? 0
+    h.clock.advance(2.5)
+    h.core.tick()
+    h.drainQueue()
+
+    let stMid = h.store.readState()
+    check(stMid?.isSessionFresh(now: h.clock.now) == true, "7: heartbeat stays fresh during >2s converting")
+    check(stMid?.phase == .listening, "7: converting heartbeat keeps phase listening")
+    check(stMid?.fixed == "前半句" && stMid?.open == "后半句", "7: converting heartbeat keeps last words")
+    check(stMid?.seq == seqBefore, "7: converting heartbeat does not bump seq")
+
+    // Final completion bumps seq and publishes finished.
+    h.flushBackground()
+    let stEnd = h.store.readState()
+    check(stEnd?.phase == .finished && stEnd?.fixed == "最终识别文本" && stEnd?.open == "", "7: final finished state published after converting")
+    check((stEnd?.seq ?? 0) == seqBefore + 1, "7: final finished state bumps seq")
+}
+
 // MARK: - Real SenseVoice recognizer test on macOS with zh.wav
 
 private func readWavPCM16(_ path: String) -> [Int16] {
@@ -905,6 +1409,11 @@ struct VoiceServiceTestRunner {
         testWarmDropsAudioRecognizer60sCloseAnd5mExpiry()
         testEarlyWarmEndsMemoryWarningAndOverlayDismiss()
         testPrivacyScrubOnClaim120sAndStartup()
+        testSerialRecognizerQueueNoDoubleOpenAndCloseWhileLoading()
+        testRouteAndConfigurationChangeRestartWithoutLoop()
+        testDeferredAudioStartBeforeAppActive()
+        testColdStartPermissionDeniedStaysUntilBackgroundReturn()
+        testHeartbeatContinuesWhileConverting()
         testRealSenseVoiceWithZhWav()
 
         if failures == 0 {
