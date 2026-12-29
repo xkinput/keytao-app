@@ -320,12 +320,13 @@ fn is_built_in_id(id: &str) -> bool {
 }
 
 /// Returns the existing ID (built-in or user) that matches `candidate`
-/// ignoring ASCII case, or `None` if `candidate` is not taken.
+/// (exact match first, then ignoring ASCII case), or `None` if not taken.
 fn find_taken_id<'a>(
     existing: impl IntoIterator<Item = &'a str>,
     candidate: &str,
 ) -> Option<&'a str> {
-    BUILT_IN_KEYBOARDS
+    let mut case_match = None;
+    for id in BUILT_IN_KEYBOARDS
         .iter()
         .map(|(id, _)| *id)
         .chain([
@@ -334,7 +335,15 @@ fn find_taken_id<'a>(
             LEGACY_LSSP_4X4_ID,
         ])
         .chain(existing)
-        .find(|id| id.eq_ignore_ascii_case(candidate))
+    {
+        if id == candidate {
+            return Some(id);
+        }
+        if case_match.is_none() && id.eq_ignore_ascii_case(candidate) {
+            case_match = Some(id);
+        }
+    }
+    case_match
 }
 
 fn is_valid_variant_id(id: &str) -> bool {
@@ -1275,10 +1284,121 @@ fn read_last_variants(content: &str) -> BTreeMap<String, String> {
 
 fn extension_priority(path: &Path) -> u8 {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("yaml") => 0,
-        Some("yml") => 1,
-        Some("json") => 2,
+        Some(ext) if ext.eq_ignore_ascii_case("yaml") => 0,
+        Some(ext) if ext.eq_ignore_ascii_case("yml") => 1,
+        Some(ext) if ext.eq_ignore_ascii_case("json") => 2,
         _ => 3,
+    }
+}
+
+fn canonical_stem_rank(path: &Path, id: &str) -> u8 {
+    match path.file_stem().and_then(|s| s.to_str()) {
+        Some(stem) if stem == id => 0,
+        Some(stem) if stem.eq_ignore_ascii_case(id) => 1,
+        _ => 2,
+    }
+}
+
+fn collect_occupied_file_stems(keyboard_path: &Path) -> Vec<String> {
+    let dir = keyboards_dir(keyboard_path);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut stems = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if extension_priority(&path) >= 3 {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if !stem.is_empty() {
+                stems.push(stem.to_string());
+            }
+        }
+    }
+    stems
+}
+
+fn collect_taken_ids(keyboard_path: &Path, items: &[StoredKeyboard]) -> Vec<String> {
+    let mut taken: Vec<String> = items.iter().map(|k| k.id.clone()).collect();
+    taken.extend(collect_occupied_file_stems(keyboard_path));
+    taken
+}
+
+fn path_is_owned(candidate: &Path, owned_paths: &[PathBuf]) -> bool {
+    if owned_paths.iter().any(|p| p == candidate) {
+        return true;
+    }
+    let Ok(cand_canon) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    owned_paths
+        .iter()
+        .any(|p| fs::canonicalize(p).is_ok_and(|o| o == cand_canon))
+}
+
+fn is_path_occupied_by_other(dir: &Path, candidate: &Path, owned_paths: &[PathBuf]) -> bool {
+    let Some(target_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                let matches_name = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target_name));
+                if matches_name && !path_is_owned(&entry_path, owned_paths) {
+                    return true;
+                }
+            }
+            false
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => fs::symlink_metadata(candidate).is_ok() && !path_is_owned(candidate, owned_paths),
+    }
+}
+
+fn resolve_write_target_path(
+    keyboard_path: &Path,
+    preferred_stem: &str,
+    owned_paths: &[PathBuf],
+    allow_fallback_to_owned: bool,
+) -> PathBuf {
+    let dir = keyboards_dir(keyboard_path);
+    let canonical = dir.join(format!("{preferred_stem}.yaml"));
+    if !is_path_occupied_by_other(&dir, &canonical, owned_paths) {
+        return canonical;
+    }
+    if allow_fallback_to_owned {
+        if let Some(existing_yaml) = owned_paths.iter().find(|p| extension_priority(p) == 0) {
+            return existing_yaml.clone();
+        }
+        if let Some(first_owned) = owned_paths.first() {
+            return first_owned.clone();
+        }
+    }
+    for index in 2..1000 {
+        let candidate = dir.join(format!("{preferred_stem}-{index}.yaml"));
+        if !is_path_occupied_by_other(&dir, &candidate, owned_paths) {
+            return candidate;
+        }
+    }
+    canonical
+}
+
+fn serialize_source_for_path(path: &Path, value: &Value) -> Result<String, String> {
+    if extension_priority(path) == 2 {
+        serde_json::to_string_pretty(value).map_err(|e| format!("序列化键盘源失败: {e}"))
+    } else {
+        serde_yaml::to_string(value).map_err(|e| format!("序列化键盘源失败: {e}"))
     }
 }
 
@@ -1300,19 +1420,28 @@ fn remove_other_source_paths(old_paths: &[PathBuf], keep_path: &Path) {
 }
 
 fn set_meta_fields(value: &mut Value, id: Option<&str>, name: Option<&str>) {
+    fn update_meta(obj: &mut Map<String, Value>, id: Option<&str>, name: Option<&str>) {
+        let meta = obj
+            .entry("meta")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(meta_obj) = meta.as_object_mut() {
+            if let Some(id) = id {
+                meta_obj.insert("id".into(), Value::String(id.to_string()));
+            }
+            if let Some(name) = name {
+                meta_obj.insert("name".into(), Value::String(name.to_string()));
+            }
+        }
+        if name.is_some() {
+            obj.remove("keyboardName");
+        }
+    }
     let Some(obj) = value.as_object_mut() else {
         return;
     };
-    let meta = obj
-        .entry("meta")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if let Some(meta_obj) = meta.as_object_mut() {
-        if let Some(id) = id {
-            meta_obj.insert("id".into(), Value::String(id.to_string()));
-        }
-        if let Some(name) = name {
-            meta_obj.insert("name".into(), Value::String(name.to_string()));
-        }
+    update_meta(obj, id, name);
+    if let Some(kb_obj) = obj.get_mut("keyboard").and_then(Value::as_object_mut) {
+        update_meta(kb_obj, id, name);
     }
 }
 
@@ -1356,14 +1485,26 @@ fn load_user_keyboards(keyboard_path: &Path) -> Vec<StoredKeyboard> {
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let mut occupied_stems = Vec::new();
     let mut grouped: BTreeMap<String, Vec<(PathBuf, StoredKeyboard)>> = BTreeMap::new();
     for path in entries.flatten().map(|e| e.path()) {
-        if !path.is_file() || extension_priority(&path) >= 3 {
+        if extension_priority(&path) >= 3 {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.starts_with('.'))
+            && !stem.is_empty()
+        {
+            occupied_stems.push(stem.to_string());
+        }
+        if !path.is_file() {
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -1371,7 +1512,7 @@ fn load_user_keyboards(keyboard_path: &Path) -> Vec<StoredKeyboard> {
             continue;
         };
         grouped
-            .entry(stored.id.to_ascii_lowercase())
+            .entry(stored.id.clone())
             .or_default()
             .push((path, stored));
     }
@@ -1379,9 +1520,10 @@ fn load_user_keyboards(keyboard_path: &Path) -> Vec<StoredKeyboard> {
     let mut normal = Vec::new();
     let mut colliding = Vec::new();
     for mut group in grouped.into_values() {
-        group.sort_by(|(pa, _), (pb, _)| {
-            extension_priority(pa)
-                .cmp(&extension_priority(pb))
+        group.sort_by(|(pa, ka), (pb, kb)| {
+            canonical_stem_rank(pa, &ka.id)
+                .cmp(&canonical_stem_rank(pb, &kb.id))
+                .then_with(|| extension_priority(pa).cmp(&extension_priority(pb)))
                 .then_with(|| pa.cmp(pb))
         });
         let source_paths: Vec<PathBuf> = group.iter().map(|(p, _)| p.clone()).collect();
@@ -1395,6 +1537,7 @@ fn load_user_keyboards(keyboard_path: &Path) -> Vec<StoredKeyboard> {
     }
 
     let mut taken_ids: Vec<String> = normal.iter().map(|k| k.id.clone()).collect();
+    taken_ids.extend(occupied_stems);
     for kb in &mut colliding {
         let raw_id = kb.id.clone();
         let remapped_id = suggest_non_conflicting_id(&raw_id, &taken_ids);
@@ -1702,18 +1845,20 @@ pub fn apply_keyboard(keyboard_path: &Path, id: &str) -> Result<KeyboardSummary,
         }
         None => (None, target.main_merged_value()),
     };
+    let mut migrated_path: Option<PathBuf> = None;
     let mut rollback_path: Option<PathBuf> = None;
     if target.remapped_from.is_some() {
         let mut migrated = portable_keyboard_value(&target.raw_yaml)?;
         set_meta_fields(&mut migrated, Some(&target.id), None);
-        let migrated_yaml =
-            serde_yaml::to_string(&migrated).map_err(|e| format!("序列化键盘源失败: {e}"))?;
-        let target_path = keyboards_dir(keyboard_path).join(format!("{}.yaml", target.id));
-        let existed = target_path.exists();
+        let target_path =
+            resolve_write_target_path(keyboard_path, &target.id, &target.source_paths, false);
+        let migrated_yaml = serialize_source_for_path(&target_path, &migrated)?;
+        let existed = fs::symlink_metadata(&target_path).is_ok();
         write_atomic(&target_path, migrated_yaml.as_bytes())?;
         if !existed {
-            rollback_path = Some(target_path);
+            rollback_path = Some(target_path.clone());
         }
+        migrated_path = Some(target_path);
         set_meta_fields(&mut merged_value, Some(&target.id), None);
     }
     let compiled = compile_merged_keyboard_yaml(
@@ -1723,6 +1868,9 @@ pub fn apply_keyboard(keyboard_path: &Path, id: &str) -> Result<KeyboardSummary,
         &active.last_variants,
     )?;
     write_compiled_or_rollback(keyboard_path, &compiled, rollback_path.as_deref())?;
+    if let Some(target_path) = migrated_path.as_deref() {
+        remove_other_source_paths(&target.source_paths, target_path);
+    }
     active.id = target.id.clone();
     active.variant = variant_id.map(str::to_string);
     to_summary(target, &active)
@@ -1739,18 +1887,12 @@ pub fn delete_keyboard(keyboard_path: &Path, id: &str) -> Result<(), String> {
         .iter()
         .find(|item| !item.built_in && item.id == base_id)
         .ok_or_else(|| format!("未找到自定义键盘：{base_id}"))?;
-    let mut removed = false;
-    for candidate in &target.source_paths {
-        if candidate.is_file() {
-            fs::remove_file(candidate).map_err(|e| format!("删除键盘配置失败: {e}"))?;
-            removed = true;
-        }
-    }
-    if !removed {
+    if !target.source_paths.iter().any(|candidate| candidate.is_file()) {
         return Err(format!("未找到自定义键盘：{base_id}"));
     }
     active.last_variants.remove(&target.id);
-    if active.id == target.id {
+    let old_keyboard_bytes = if active.id == target.id {
+        let prev = fs::read(keyboard_path).ok();
         if let Some(default_kb) = items.iter().find(|item| item.id == DEFAULT_KEYBOARD_ID) {
             let compiled = compile_merged_keyboard_yaml(
                 &default_kb.id,
@@ -1759,6 +1901,23 @@ pub fn delete_keyboard(keyboard_path: &Path, id: &str) -> Result<(), String> {
                 &active.last_variants,
             )?;
             write_atomic(keyboard_path, compiled.as_bytes())?;
+        }
+        prev
+    } else {
+        None
+    };
+    let mut removed = false;
+    for candidate in &target.source_paths {
+        if candidate.is_file() {
+            if let Err(err) = fs::remove_file(candidate) {
+                if !removed {
+                    if let Some(prev) = old_keyboard_bytes.as_deref() {
+                        let _ = write_atomic(keyboard_path, prev);
+                    }
+                }
+                return Err(format!("删除键盘配置失败: {err}"));
+            }
+            removed = true;
         }
     }
     Ok(())
@@ -2108,10 +2267,8 @@ pub fn preview_keyboard_import(
     text: &str,
 ) -> Result<KeyboardImportPreview, String> {
     let (_value, layout, warnings) = decode_keyboard_source(text)?;
-    let existing: Vec<String> = load_all_keyboards(keyboard_path)
-        .into_iter()
-        .map(|k| k.id)
-        .collect();
+    let items = load_all_keyboards(keyboard_path);
+    let existing = collect_taken_ids(keyboard_path, &items);
     let valid_id = validate_keyboard_id(&layout.id).ok();
     let id = valid_id.clone().unwrap_or_else(|| "my.imported".into());
     let built_in_conflict = is_built_in_id(&id);
@@ -2151,21 +2308,35 @@ pub fn import_keyboard(
     let _guard = lock_store_write(keyboard_path)?;
     let (mut value, layout, warnings) = decode_keyboard_source(text)?;
     let (mut active, items) = load_store_state(keyboard_path);
-    let existing: Vec<String> = items.iter().map(|k| k.id.clone()).collect();
+    let existing = collect_taken_ids(keyboard_path, &items);
     let valid_id = validate_keyboard_id(&layout.id).ok();
     let source_id = valid_id.clone().unwrap_or_else(|| "my.imported".into());
     let built_in_conflict = is_built_in_id(&source_id);
     let taken = find_taken_id(existing.iter().map(String::as_str), &source_id).map(str::to_string);
+    let existing_user_kb = items
+        .iter()
+        .find(|k| !k.built_in && k.id == source_id)
+        .or_else(|| {
+            items
+                .iter()
+                .find(|k| !k.built_in && k.id.eq_ignore_ascii_case(&source_id))
+        });
 
     let (final_id, final_name, disposition) =
         if taken.is_none() && !built_in_conflict && valid_id.is_some() {
             (source_id, layout.name.clone(), "imported".to_string())
         } else if overwrite && !built_in_conflict && valid_id.is_some() {
-            (
-                taken.unwrap_or(source_id),
-                layout.name.clone(),
-                "overwritten".to_string(),
-            )
+            if let Some(old_kb) = existing_user_kb {
+                (
+                    old_kb.id.clone(),
+                    layout.name.clone(),
+                    "overwritten".to_string(),
+                )
+            } else {
+                let next_id = suggest_non_conflicting_id(&source_id, &existing);
+                let next_name = format!("{}（副本）", layout.name);
+                (next_id, next_name, "copied".to_string())
+            }
         } else {
             let next_id = suggest_non_conflicting_id(&source_id, &existing);
             let next_name = format!("{}（副本）", layout.name);
@@ -2181,13 +2352,22 @@ pub fn import_keyboard(
     );
     set_meta_fields(&mut value, Some(&final_id), Some(&final_name));
     canonical_keyboard_json(&value)?;
-    let yaml = serde_yaml::to_string(&value).map_err(|e| format!("序列化键盘源失败: {e}"))?;
-    let target_path = keyboards_dir(keyboard_path).join(format!("{final_id}.yaml"));
-    let target_existed = target_path.exists();
-    write_atomic(&target_path, yaml.as_bytes())?;
+    let owned_kb = (disposition == "overwritten")
+        .then(|| items.iter().find(|k| !k.built_in && k.id == final_id))
+        .flatten();
+    let owned_paths = owned_kb.map(|k| k.source_paths.as_slice()).unwrap_or(&[]);
+    let target_path = resolve_write_target_path(
+        keyboard_path,
+        &final_id,
+        owned_paths,
+        disposition == "overwritten",
+    );
+    let serialized = serialize_source_for_path(&target_path, &value)?;
+    let target_existed = fs::symlink_metadata(&target_path).is_ok();
+    write_atomic(&target_path, serialized.as_bytes())?;
 
     if disposition == "overwritten" && active.id == final_id {
-        if let Ok((stored, _)) = parse_stored_keyboard(&yaml, &final_id, false) {
+        if let Ok((stored, _)) = parse_stored_keyboard(&serialized, &final_id, false) {
             let (variant_id, merged_value) = if stored.has_variants() {
                 let chosen = active
                     .variant
@@ -2213,10 +2393,8 @@ pub fn import_keyboard(
             )?;
         }
     }
-    if disposition == "overwritten" {
-        if let Some(old_kb) = items.iter().find(|k| !k.built_in && k.id == final_id) {
-            remove_other_source_paths(&old_kb.source_paths, &target_path);
-        }
+    if let Some(old_kb) = owned_kb {
+        remove_other_source_paths(&old_kb.source_paths, &target_path);
     }
 
     Ok(KeyboardImportResult {
@@ -2886,7 +3064,7 @@ pub fn save_keyboard_document(
 
     let (mut active, items) = load_store_state(keyboard_path);
     let (base_id, requested_variant) = migrate_keyboard_ref(id);
-    let existing: Vec<String> = items.iter().map(|k| k.id.clone()).collect();
+    let existing = collect_taken_ids(keyboard_path, &items);
     let source = items.iter().find(|k| k.id == base_id);
 
     let (final_id, forked) = if is_built_in_id(&base_id)
@@ -3035,16 +3213,25 @@ pub fn save_keyboard_document(
         }
     };
 
-    let yaml =
-        serde_yaml::to_string(&source_value).map_err(|e| format!("序列化键盘 YAML 失败: {e}"))?;
-    let (stored, _) = parse_stored_keyboard(&yaml, &final_id, false)?;
+    let owned_paths = if !forked {
+        source.map(|s| s.source_paths.as_slice()).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let target_path = resolve_write_target_path(
+        keyboard_path,
+        &final_id,
+        owned_paths,
+        !forked && source.is_some_and(|s| s.remapped_from.is_none()),
+    );
+    let serialized = serialize_source_for_path(&target_path, &source_value)?;
+    let (stored, _) = parse_stored_keyboard(&serialized, &final_id, false)?;
     if stored.main_layout.rows.is_empty() {
         return Err("键盘配置缺少有效的按键行（rows）".into());
     }
 
-    let target_path = keyboards_dir(keyboard_path).join(format!("{final_id}.yaml"));
-    let target_existed = target_path.exists();
-    write_atomic(&target_path, yaml.as_bytes())?;
+    let target_existed = fs::symlink_metadata(&target_path).is_ok();
+    write_atomic(&target_path, serialized.as_bytes())?;
 
     let was_active = active.id == final_id;
     let should_apply = apply || was_active;
@@ -3104,7 +3291,7 @@ pub fn duplicate_keyboard(
         .iter()
         .find(|item| item.id == base_id)
         .ok_or_else(|| format!("未找到键盘方案：{id}"))?;
-    let existing: Vec<String> = items.iter().map(|k| k.id.clone()).collect();
+    let existing = collect_taken_ids(keyboard_path, &items);
     let final_id = suggest_non_conflicting_id(&source.id, &existing);
     let final_name = new_name
         .map(str::trim)
@@ -3114,11 +3301,11 @@ pub fn duplicate_keyboard(
 
     let mut value = portable_keyboard_value(&source.raw_yaml)?;
     set_meta_fields(&mut value, Some(&final_id), Some(&final_name));
-    let yaml = serde_yaml::to_string(&value).map_err(|e| format!("序列化键盘源失败: {e}"))?;
-    let target_path = keyboards_dir(keyboard_path).join(format!("{final_id}.yaml"));
-    write_atomic(&target_path, yaml.as_bytes())?;
+    let target_path = resolve_write_target_path(keyboard_path, &final_id, &[], false);
+    let serialized = serialize_source_for_path(&target_path, &value)?;
+    write_atomic(&target_path, serialized.as_bytes())?;
 
-    let (stored, _) = parse_stored_keyboard(&yaml, &final_id, false)?;
+    let (stored, _) = parse_stored_keyboard(&serialized, &final_id, false)?;
     to_summary(&stored, &active)
 }
 
@@ -3143,33 +3330,29 @@ pub fn rename_keyboard(
         .ok_or_else(|| format!("未找到自定义键盘：{base_id}"))?;
 
     let valid_id = validate_keyboard_id(&source.id).ok();
-    let target_path = if let Some(valid_id) = valid_id.as_deref() {
-        if find_taken_id(
-            items
-                .iter()
-                .filter(|item| item.id != source.id)
-                .map(|item| item.id.as_str()),
-            valid_id,
-        )
-        .is_some()
-        {
-            return Err(format!("键盘 ID 冲突：{valid_id}"));
-        }
-        keyboards_dir(keyboard_path).join(format!("{valid_id}.yaml"))
-    } else {
-        source
-            .source_paths
-            .first()
-            .map(|p| p.with_extension("yaml"))
-            .ok_or_else(|| format!("未找到自定义键盘：{base_id}"))?
-    };
+    let preferred_stem = valid_id
+        .as_deref()
+        .or_else(|| {
+            source
+                .source_paths
+                .first()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+        })
+        .ok_or_else(|| format!("未找到自定义键盘：{base_id}"))?;
+    let target_path = resolve_write_target_path(
+        keyboard_path,
+        preferred_stem,
+        &source.source_paths,
+        source.remapped_from.is_none(),
+    );
 
     let mut value = portable_keyboard_value(&source.raw_yaml)?;
     set_meta_fields(&mut value, valid_id.as_deref(), Some(trimmed));
-    let yaml = serde_yaml::to_string(&value).map_err(|e| format!("序列化键盘源失败: {e}"))?;
-    let (stored, _) = parse_stored_keyboard(&yaml, &source.id, false)?;
-    let target_existed = target_path.exists();
-    write_atomic(&target_path, yaml.as_bytes())?;
+    let serialized = serialize_source_for_path(&target_path, &value)?;
+    let (stored, _) = parse_stored_keyboard(&serialized, &source.id, false)?;
+    let target_existed = fs::symlink_metadata(&target_path).is_ok();
+    write_atomic(&target_path, serialized.as_bytes())?;
 
     if active.id == source.id {
         let (variant_ref, merged_value) = if stored.has_variants() {
@@ -6046,12 +6229,23 @@ variants:
             assert!(dir_kb.join("keytao.japanese.yaml").is_file());
             assert!(!dir_kb.join("my.japanese.yaml").exists());
 
-            // apply writes my.japanese.yaml and keeps old keytao.japanese.yaml.
+            // apply writes my.japanese.yaml, updates keyboard.yaml, and removes superseded keytao.japanese.yaml.
             let applied = apply_keyboard(&path, "my.japanese").unwrap();
             assert_eq!(applied.id, "my.japanese");
             assert!(applied.current);
             assert!(dir_kb.join("my.japanese.yaml").is_file());
-            assert!(dir_kb.join("keytao.japanese.yaml").is_file(), "apply must keep old file");
+            assert!(
+                !dir_kb.join("keytao.japanese.yaml").exists(),
+                "apply must remove superseded colliding file after keyboard.yaml succeeds"
+            );
+            assert_eq!(
+                list_keyboards(&path)
+                    .unwrap()
+                    .iter()
+                    .filter(|k| !k.built_in && k.id.starts_with("my.japanese"))
+                    .count(),
+                1
+            );
 
             let _ = fs::remove_dir_all(dir);
         }
@@ -6488,6 +6682,345 @@ numberRow: auto
                 "import must refuse invalid payload: {bad}"
             );
         }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn applying_remapped_keyboard_multiple_times_leaves_single_entry() {
+        let (dir, path) = temp_keyboard_path("fault1-apply-remapped");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        let user_jp = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "keytao.japanese", "name": "My Custom JP", "variantName": "默认" },
+            "rows": [[{"label": "JP-MAIN", "value": "j"}]],
+            "variants": [{
+                "id": "alt",
+                "name": "备用",
+                "rows": [[{"label": "JP-ALT", "value": "a"}]]
+            }]
+        });
+        fs::write(
+            dir_kb.join("keytao.japanese.yaml"),
+            serde_yaml::to_string(&user_jp).unwrap(),
+        )
+        .unwrap();
+
+        let first = apply_keyboard(&path, "my.japanese#alt").unwrap();
+        assert_eq!(first.id, "my.japanese");
+        assert!(dir_kb.join("my.japanese.yaml").is_file());
+        assert!(
+            !dir_kb.join("keytao.japanese.yaml").exists(),
+            "apply must remove superseded colliding file after keyboard.yaml succeeds"
+        );
+
+        let second = apply_keyboard(&path, "my.japanese#main").unwrap();
+        assert_eq!(second.id, "my.japanese");
+        let third = apply_keyboard(&path, "my.japanese").unwrap();
+        assert_eq!(third.id, "my.japanese");
+
+        let custom_jp: Vec<_> = list_keyboards(&path)
+            .unwrap()
+            .into_iter()
+            .filter(|k| !k.built_in && k.id.starts_with("my.japanese"))
+            .collect();
+        assert_eq!(
+            custom_jp.len(),
+            1,
+            "repeated apply on remapped keyboard must leave exactly one entry, got: {:?}",
+            custom_jp.iter().map(|k| &k.id).collect::<Vec<_>>()
+        );
+        assert_eq!(custom_jp[0].id, "my.japanese");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn writes_never_overwrite_unrelated_or_broken_or_unreadable_occupied_files() {
+        let (dir, path) = temp_keyboard_path("fault3-occupied-paths");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        // 1. my.foo.yaml holds meta.id: my.bar; import(my.foo, overwrite=false/true) must not touch it.
+        let bar_kb = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.bar", "name": "Bar Keyboard" },
+            "rows": [[{"label": "BAR", "value": "b"}]]
+        });
+        let bar_yaml = serde_yaml::to_string(&bar_kb).unwrap();
+        fs::write(dir_kb.join("my.foo.yaml"), &bar_yaml).unwrap();
+
+        let incoming_foo = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.foo", "name": "Incoming Foo" },
+            "rows": [[{"label": "FOO", "value": "f"}]]
+        });
+        let preview = preview_keyboard_import(&path, &incoming_foo.to_string()).unwrap();
+        assert!(preview.conflict, "occupied stem my.foo.yaml must report conflict");
+        assert_ne!(preview.suggested_id, "my.foo");
+
+        let imp_copy = import_keyboard(&path, &incoming_foo.to_string(), false).unwrap();
+        assert_eq!(imp_copy.disposition, "copied");
+        assert_ne!(imp_copy.id, "my.foo");
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.foo.yaml")).unwrap(),
+            bar_yaml,
+            "import(overwrite=false) must not overwrite unrelated my.foo.yaml"
+        );
+
+        let imp_ow = import_keyboard(&path, &incoming_foo.to_string(), true).unwrap();
+        assert_eq!(imp_ow.disposition, "copied");
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.foo.yaml")).unwrap(),
+            bar_yaml,
+            "import(overwrite=true) must not overwrite unrelated file belonging to my.bar"
+        );
+
+        // 2. my.qwerty26.yaml holds meta.id: my.baz; duplicate(keytao.qwerty26) must not overwrite it.
+        let baz_kb = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.baz", "name": "Baz Keyboard" },
+            "rows": [[{"label": "BAZ", "value": "z"}]]
+        });
+        let baz_yaml = serde_yaml::to_string(&baz_kb).unwrap();
+        fs::write(dir_kb.join("my.qwerty26.yaml"), &baz_yaml).unwrap();
+        let dup = duplicate_keyboard(&path, "keytao.qwerty26", Some("Dup Q")).unwrap();
+        assert_ne!(dup.id, "my.qwerty26");
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.qwerty26.yaml")).unwrap(),
+            baz_yaml,
+            "duplicate_keyboard must not overwrite unrelated my.qwerty26.yaml"
+        );
+
+        // 3. other.yaml holds meta.id: my.foo; rename/save of my.foo must not overwrite my.foo.yaml (my.bar).
+        fs::write(dir_kb.join("other.yaml"), serde_yaml::to_string(&incoming_foo).unwrap()).unwrap();
+        let renamed_foo = rename_keyboard(&path, "my.foo", "Foo Renamed").unwrap();
+        assert_eq!(renamed_foo.name, "Foo Renamed");
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.foo.yaml")).unwrap(),
+            bar_yaml,
+            "rename_keyboard must not overwrite unrelated my.foo.yaml"
+        );
+        let foo_doc = get_keyboard_document(&path, "my.foo").unwrap();
+        save_keyboard_document(&path, "my.foo", &foo_doc.layout_json, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.foo.yaml")).unwrap(),
+            bar_yaml,
+            "save_keyboard_document must not overwrite unrelated my.foo.yaml"
+        );
+
+        // 4. 我的键盘.yaml holds meta.id: my.other + 我的键盘.json has no meta.id; rename("我的键盘") must preserve my.other.
+        let other_cn = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.other", "name": "Other CN" },
+            "rows": [[{"label": "O", "value": "o"}]]
+        });
+        let other_cn_yaml = serde_yaml::to_string(&other_cn).unwrap();
+        fs::write(dir_kb.join("我的键盘.yaml"), &other_cn_yaml).unwrap();
+        let cn_json = serde_json::json!({
+            "version": 2,
+            "meta": { "name": "无ID中文" },
+            "rows": [[{"label": "中", "value": "z"}]]
+        });
+        fs::write(dir_kb.join("我的键盘.json"), cn_json.to_string()).unwrap();
+        let renamed_cn = rename_keyboard(&path, "我的键盘", "改名中文").unwrap();
+        assert_eq!(renamed_cn.name, "改名中文");
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("我的键盘.yaml")).unwrap(),
+            other_cn_yaml,
+            "renaming 我的键盘 must not overwrite 我的键盘.yaml belonging to my.other"
+        );
+        assert!(list_keyboards(&path).unwrap().iter().any(|k| k.id == "我的键盘" && k.name == "改名中文"));
+
+        // 5. Broken draft at my.japanese.yaml must not be overwritten when applying remapped keytao.japanese.yaml.
+        let broken_draft = "version: 2\nmeta: [\n";
+        fs::write(dir_kb.join("my.japanese.yaml"), broken_draft).unwrap();
+        let col_jp = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "keytao.japanese", "name": "Custom JP" },
+            "rows": [[{"label": "J", "value": "j"}]]
+        });
+        fs::write(dir_kb.join("keytao.japanese.yaml"), serde_yaml::to_string(&col_jp).unwrap()).unwrap();
+        let list = list_keyboards(&path).unwrap();
+        let remapped = list.iter().find(|k| !k.built_in && k.name == "Custom JP").unwrap();
+        assert_ne!(remapped.id, "my.japanese", "remap must avoid occupied broken my.japanese.yaml");
+        apply_keyboard(&path, &remapped.id).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.japanese.yaml")).unwrap(),
+            broken_draft,
+            "apply must never overwrite broken draft my.japanese.yaml"
+        );
+
+        // 6. Unreadable (chmod 000) file at my.secret.yaml must never be overwritten by import or save.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret_path = dir_kb.join("my.secret.yaml");
+            let secret_content = "secret: true\n";
+            fs::write(&secret_path, secret_content).unwrap();
+            fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let incoming_secret = serde_json::json!({
+                "version": 2,
+                "meta": { "id": "my.secret", "name": "Incoming Secret" },
+                "rows": [[{"label": "S", "value": "s"}]]
+            });
+            let imp_secret = import_keyboard(&path, &incoming_secret.to_string(), false).unwrap();
+            assert_eq!(imp_secret.disposition, "copied");
+            assert_ne!(imp_secret.id, "my.secret");
+
+            let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+            let saved_secret = save_keyboard_document(&path, "my.secret", &doc.layout_json, false).unwrap();
+            assert_ne!(saved_secret.id, "my.secret");
+
+            fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                fs::read_to_string(&secret_path).unwrap(),
+                secret_content,
+                "chmod 000 file my.secret.yaml must remain untouched"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn differing_case_existing_ids_stay_separate_and_do_not_cross_delete() {
+        let (dir, path) = temp_keyboard_path("fault4-exact-case-group");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        let upper_alpha = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.Alpha", "name": "Upper Alpha" },
+            "rows": [[{"label": "U", "value": "u"}]]
+        });
+        let lower_alpha = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.alpha", "name": "Lower Alpha" },
+            "rows": [[{"label": "L", "value": "l"}]]
+        });
+        fs::write(dir_kb.join("file_a.yaml"), serde_yaml::to_string(&upper_alpha).unwrap()).unwrap();
+        fs::write(dir_kb.join("file_b.yaml"), serde_yaml::to_string(&lower_alpha).unwrap()).unwrap();
+
+        let list = list_keyboards(&path).unwrap();
+        assert!(list.iter().any(|k| k.id == "my.Alpha" && k.name == "Upper Alpha"));
+        assert!(list.iter().any(|k| k.id == "my.alpha" && k.name == "Lower Alpha"));
+
+        // Renaming my.Alpha must keep file_b.yaml (my.alpha) intact.
+        let renamed = rename_keyboard(&path, "my.Alpha", "Upper Alpha Renamed").unwrap();
+        assert_eq!(renamed.id, "my.Alpha");
+        assert_eq!(renamed.name, "Upper Alpha Renamed");
+        assert!(dir_kb.join("file_b.yaml").is_file(), "rename of my.Alpha must not delete file_b.yaml");
+
+        // Deleting my.Alpha must keep file_b.yaml (my.alpha) intact.
+        delete_keyboard(&path, "my.Alpha").unwrap();
+        assert!(dir_kb.join("file_b.yaml").is_file(), "delete of my.Alpha must not delete file_b.yaml");
+        let list_after = list_keyboards(&path).unwrap();
+        assert!(list_after.iter().all(|k| k.id != "my.Alpha"));
+        assert!(list_after.iter().any(|k| k.id == "my.alpha" && k.name == "Lower Alpha"));
+
+        // New ID check remains case-insensitive.
+        let dup = duplicate_keyboard(&path, "my.alpha", Some("Dup")).unwrap();
+        assert!(!dup.id.eq_ignore_ascii_case("my.alpha"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_updates_keyboard_yaml_before_unlinking_user_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, path) = temp_keyboard_path("fault7-delete-order");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        let user_jp = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "keytao.japanese", "name": "My Custom JP" },
+            "rows": [[{"label": "MY-JP", "value": "j"}]]
+        });
+        let user_yaml = serde_yaml::to_string(&user_jp).unwrap();
+        fs::write(dir_kb.join("keytao.japanese.yaml"), &user_yaml).unwrap();
+        let compiled = compile_keyboard_yaml("keytao.japanese", &user_yaml).unwrap();
+        fs::write(&path, &compiled).unwrap();
+
+        // Make keyboard.yaml and <userRoot> read-only while keyboards/ stays writable.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = delete_keyboard(&path, "my.japanese");
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+
+        assert!(err.is_err(), "delete must fail when keyboard.yaml cannot be updated");
+        assert!(
+            dir_kb.join("keytao.japanese.yaml").is_file(),
+            "user file must NOT be unlinked when keyboard.yaml write fails"
+        );
+        let ime = crate::mobile_layout::resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+        assert!(!ime.built_in && ime.rows[0][0].label == "MY-JP");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn canonical_id_filename_wins_over_sync_conflict_copy() {
+        let (dir, path) = temp_keyboard_path("fault8-canonical-winner");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        let original = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.foo", "name": "Original V2" },
+            "rows": [[{"label": "V2", "value": "2"}]]
+        });
+        let conflict = serde_json::json!({
+            "version": 2,
+            "meta": { "id": "my.foo", "name": "Sync Conflict V1" },
+            "rows": [[{"label": "V1", "value": "1"}]]
+        });
+        fs::write(dir_kb.join("my.foo.yaml"), serde_yaml::to_string(&original).unwrap()).unwrap();
+        fs::write(dir_kb.join("my.foo (1).yaml"), serde_yaml::to_string(&conflict).unwrap()).unwrap();
+
+        let list = list_keyboards(&path).unwrap();
+        let foo = list.iter().find(|k| k.id == "my.foo").unwrap();
+        assert_eq!(foo.name, "Original V2", "my.foo.yaml must win over my.foo (1).yaml");
+
+        let doc = get_keyboard_document(&path, "my.foo").unwrap();
+        let parsed: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        assert_eq!(parsed["rows"][0][0]["label"], "V2");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_updates_legacy_keyboard_wrapped_files() {
+        let (dir, path) = temp_keyboard_path("fault9-legacy-wrapper");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        let wrapped = r#"keyboard:
+  meta:
+    id: keytao.japanese
+    name: Wrapped Old
+  rows:
+    - [ { label: "W", value: "w" } ]
+"#;
+        fs::write(dir_kb.join("keytao.japanese.yaml"), wrapped).unwrap();
+
+        let renamed = rename_keyboard(&path, "my.japanese", "Wrapped New").unwrap();
+        assert_eq!(renamed.name, "Wrapped New");
+
+        let listed = list_keyboards(&path)
+            .unwrap()
+            .into_iter()
+            .find(|k| k.id == "my.japanese")
+            .unwrap();
+        assert_eq!(listed.name, "Wrapped New");
 
         let _ = fs::remove_dir_all(dir);
     }
