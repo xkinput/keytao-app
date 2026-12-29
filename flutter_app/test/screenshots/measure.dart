@@ -7,7 +7,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart' show InputDecorator;
 import 'package:keytao/src/ui/components/components.dart';
-import 'package:keytao/src/ui/components/logo.dart' show LogoPainter;
 import 'package:keytao/src/ui/components/status.dart' show LoadingPulse;
 
 /// What a picture of the App shows, in the form that the export of the
@@ -63,11 +62,10 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
       if (type == 'RawImage') {
         pictures[element.renderObject] = 'logo';
       } else if (type == 'CustomPaint') {
-        switch ((element.widget as CustomPaint).painter) {
-          case StageDots(:final color):
-            dots[element.renderObject] = color;
-          case LogoPainter():
-            pictures[element.renderObject] = 'logo';
+        if ((element.widget as CustomPaint).painter case StageDots(
+          :final color,
+        )) {
+          dots[element.renderObject] = color;
         }
       }
     }
@@ -581,8 +579,10 @@ class _Paper extends PaintingContext {
   }) {
     int spanLength(InlineSpan span) => span is TextSpan
         ? (span.text?.length ?? 0) +
-              (span.children ?? const <InlineSpan>[])
-                  .fold(0, (sum, child) => sum + spanLength(child))
+              (span.children ?? const <InlineSpan>[]).fold(
+                0,
+                (sum, child) => sum + spanLength(child),
+              )
         : 1;
     bool sameLine(Rect a, Rect b) => a.top < b.bottom && b.top < a.bottom;
     final total = spanLength(root);
