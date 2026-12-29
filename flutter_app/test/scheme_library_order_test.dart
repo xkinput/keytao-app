@@ -127,6 +127,7 @@ void main() {
           SchemeLibraryTag.flypy,
           SchemeLibraryTag.wubi,
           SchemeLibraryTag.builtin,
+          SchemeLibraryTag.japanese,
         ])
         ..local = const LocalSchemaDto(
           installed: true,
@@ -194,7 +195,7 @@ void main() {
         'xmjd',
         'local-rime-flypy',
       ]);
-      // Level d: rest by chip order (jiandao, pinyin, wubi) then catalogue order.
+      // Level d: rest by chip order (jiandao, pinyin, wubi, japanese) then catalogue order.
       expect(order.sublist(8), [
         'keydo',
         'snow_jiandao',
@@ -202,7 +203,10 @@ void main() {
         'rime_frost',
         'triple_pinyin_lssp',
         'easy_en',
+        'bopomofo',
         'local-rime-wubi06',
+        'kagiroi',
+        'jaroomaji',
       ]);
 
       // Strict filter: unchecking wubi hides even the in-use wubi86 and downloaded wubi98.

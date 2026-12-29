@@ -1,0 +1,588 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:forui/forui.dart' show FScaffold;
+import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/keyboard_variants.dart';
+import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
+import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
+import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
+import 'package:keytao/src/ui/features/keyboard/recommended_keyboard_dialog.dart';
+import 'package:keytao/src/ui/features/keyboard/recommended_schemes_dialog.dart';
+import 'package:keytao/src/ui/shell_frame.dart';
+import 'package:keytao/src/ui/theme.dart';
+
+import 'controller_parity_test.dart' show FakeCore, deployedLocal;
+import 'keyboard_fixture.dart';
+
+class _VariantController extends KeyboardController {
+  _VariantController([super.platform = BridgePlatform.android]) {
+    keyboards = _fullBuiltInKeyboards(currentId: 'keytao.keytao26#main');
+    isolatedPackages = const [
+      IsolatedPackageDto(
+        packageKey: 'keytao',
+        displayName: '键道6',
+        active: true,
+        ready: true,
+        schemas: [
+          SchemaDto(id: 'keytao', name: '键道6'),
+          SchemaDto(id: 'keytao-dz', name: '键道6单字'),
+          SchemaDto(id: 'keytao-bj', name: '键道6并击'),
+          SchemaDto(id: 'keytao-yjl', name: '键道6语句流'),
+        ],
+      ),
+      IsolatedPackageDto(
+        packageKey: 'rime_ice',
+        displayName: '雾凇拼音',
+        active: false,
+        ready: true,
+        schemas: [
+          SchemaDto(id: 'rime_ice', name: '雾凇拼音'),
+          SchemaDto(id: 't9', name: '中文九键（雾凇本地名）'),
+        ],
+      ),
+    ];
+    schemas = const [
+      SchemaDto(id: 'keytao', name: '键道6'),
+      SchemaDto(id: 'keytao-dz', name: '键道6单字'),
+      SchemaDto(id: 'keytao-bj', name: '键道6并击'),
+      SchemaDto(id: 'keytao-yjl', name: '键道6语句流'),
+    ];
+    currentSchemaId = 'keytao';
+  }
+
+  final switchedPackages = <(String packageKey, String schemaId)>[];
+  final installedCalls = <String>[];
+  Completer<void>? installGate;
+
+  @override
+  Future<bool> selectPackageSchema(String packageKey, String schemaId) async {
+    switchedPackages.add((packageKey, schemaId));
+    currentSchemaId = schemaId;
+    scheme = packageKey;
+    local = LocalSchemaDto(
+      installed: true,
+      deployed: true,
+      installedScheme: packageKey,
+      schemas: [schemaId],
+    );
+    isolatedPackages = [
+      for (final pkg in isolatedPackages)
+        IsolatedPackageDto(
+          packageKey: pkg.packageKey,
+          displayName: pkg.displayName,
+          active: pkg.packageKey == packageKey,
+          ready: pkg.ready,
+          schemas: pkg.schemas,
+        ),
+    ];
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<bool> installSchemePackage(String key) async {
+    installedCalls.add(key);
+    installingSchemeKey = key;
+    installProgress = const InstallProgressDto(
+      stage: 'download',
+      percent: 45,
+      message: '下载中',
+    );
+    notifyListeners();
+    if (installGate != null) {
+      await installGate!.future;
+    }
+    installingSchemeKey = null;
+    installProgress = null;
+    installedPackages = [
+      ...installedPackages,
+      InstalledPackageDto(
+        schemeKey: key,
+        active: false,
+        hasPackageZip: true,
+      ),
+    ];
+    isolatedPackages = [
+      ...isolatedPackages,
+      IsolatedPackageDto(
+        packageKey: key,
+        displayName: schemeDisplayName(key),
+        active: false,
+        ready: true,
+        schemas: switch (key) {
+          'jaroomaji' => const [
+            SchemaDto(id: 'jaroomaji', name: '日本語ローマ字'),
+          ],
+          'kagiroi' => const [
+            SchemaDto(id: 'kagiroi', name: 'カギロイ'),
+            SchemaDto(id: 'kagiroi_flick', name: 'カギロイ~フリック'),
+          ],
+          _ => const [],
+        },
+      ),
+    ];
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<bool> manageRimeAddon(String id, bool install) async {
+    installedCalls.add(id);
+    if (install) {
+      rimeAddons[id]!.status = const AddonStatusDto(
+        installed: true,
+        deployed: true,
+        version: 'v1',
+        englishAvailable: false,
+      );
+      notifyListeners();
+    }
+    return true;
+  }
+}
+
+List<KeyboardSummaryDto> _fullBuiltInKeyboards({
+  String currentId = 'keytao.qwerty26',
+}) {
+  final base = sixKeyboards(currentId: currentId);
+  return [
+    base[0], // keytao.qwerty26
+    base[1], // keytao.keytao26 (26 键 / 分号键盘)
+    base[2], // keytao.keydo30
+    base[3], // keytao.pinyin9
+    base[4], // keytao.lssp_3x5 (3×5 / 4×4)
+    KeyboardSummaryDto(
+      id: 'keytao.bopomofo',
+      name: '注音',
+      description: '注音',
+      builtIn: true,
+      current: keyboardBaseId(currentId) == 'keytao.bopomofo',
+      hasMnemonics: false,
+      recommendedSchemas: const ['bopomofo', 'bopomofo_tw'],
+      previewLayoutJson: sampleLayoutJson(id: 'keytao.bopomofo', name: '注音'),
+    ),
+    KeyboardSummaryDto(
+      id: 'keytao.stroke',
+      name: '笔画',
+      description: '五笔画',
+      builtIn: true,
+      current: keyboardBaseId(currentId) == 'keytao.stroke',
+      hasMnemonics: false,
+      recommendedSchemas: const ['stroke'],
+      previewLayoutJson: sampleLayoutJson(id: 'keytao.stroke', name: '笔画'),
+    ),
+    base[5], // keytao.japanese (12 键 / 26 键)
+  ];
+}
+
+class _VariantRecommendCore extends FakeCore {
+  _VariantRecommendCore(this.library);
+  List<KeyboardSummaryDto> library;
+
+  @override
+  Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
+      library;
+
+  @override
+  Future<KeyboardSummaryDto?> crateApiCoreGetRecommendedKeyboardForSchema({
+    required String schemaId,
+  }) async {
+    // Deliberately return a non-matching keyboard for an undeclared schema
+    // to verify Dart uses declared recommendedSchemas only.
+    if (schemaId == 'fake_pinyin_undeclared') {
+      return library.first;
+    }
+    final list = resolveRecommendedKeyboards(library, schemaId);
+    return list.firstOrNull;
+  }
+
+  @override
+  Future<void> crateApiCoreSelectSchema({required String schemaId}) async {
+    previewSchemaList = SchemaListDto(current: schemaId, schemas: const []);
+  }
+}
+
+void main() {
+  group('recommended scheme items (requirement 2)', () {
+    test(
+      'resolves installed names, two t9 rows, bundled 五笔画, and clean catalog names',
+      () {
+        final c = _VariantController();
+        addTearDown(c.dispose);
+
+        // 九键拼音: 5 items including two `t9` rows (雾凇 + 薄荷); installed 雾凇 uses live name.
+        final t9 = resolveRecommendedSchemeItems(
+          c,
+          const ['keytao_pinyin_t9', 't9', 'rime_frost_t9', 'wanxiang_t9'],
+          targetKeyboardCurrent: false,
+        );
+        expect(t9, hasLength(5));
+        expect(
+          t9.map((e) => (e.packageKey, e.packageName, e.schemaId, e.itemName)),
+          [
+            ('local-bundled-keytao-pinyin-t9', '内置', 'keytao_pinyin_t9', '九键拼音'),
+            ('rime_ice', '雾凇拼音', 't9', '中文九键（雾凇本地名）'),
+            ('rime_mint', '薄荷拼音', 't9', '中文九键'),
+            ('rime_frost', '白霜拼音', 'rime_frost_t9', '中文九键'),
+            ('wanxiang', '万象拼音', 'wanxiang_t9', '万象九键'),
+          ],
+        );
+        expect(t9[1].installed, isTrue);
+        expect(t9[2].installed, isFalse);
+        expect(
+          formatRecommendedSummary(t9),
+          '推荐用于：九键拼音、中文九键（雾凇本地名） 等 5 项',
+        );
+
+        // Uninstalled 雾凇 falls back to constant table name 中文九键.
+        c.isolatedPackages = const [];
+        final t9Catalog = resolveRecommendedSchemeItems(
+          c,
+          const ['keytao_pinyin_t9', 't9', 'rime_frost_t9', 'wanxiang_t9'],
+          targetKeyboardCurrent: false,
+        );
+        expect(t9Catalog[1].itemName, '中文九键');
+        expect(t9Catalog[2].itemName, '中文九键');
+        expect(
+          formatRecommendedSummary(t9Catalog),
+          '推荐用于：九键拼音、中文九键 等 5 项',
+        );
+
+        // Bundled 五筆畫 is always displayed as 五笔画.
+        c.isolatedPackages = const [
+          IsolatedPackageDto(
+            packageKey: 'local-bundled-stroke',
+            displayName: '五笔画',
+            active: false,
+            ready: true,
+            schemas: [SchemaDto(id: 'stroke', name: '五筆畫')],
+          ),
+        ];
+        final stroke = resolveRecommendedSchemeItems(
+          c,
+          const ['stroke'],
+          targetKeyboardCurrent: false,
+        );
+        expect(stroke.single.packageName, '内置');
+        expect(stroke.single.itemName, '五笔画');
+
+        // Comments and quotes from YAML are absent in catalog names.
+        for (final entry in recommendedSchemeCatalog) {
+          expect(entry.itemName, isNot(contains('#')), reason: entry.schemaId);
+          expect(
+            entry.itemName.startsWith('"') && entry.itemName.endsWith('"'),
+            isFalse,
+            reason: entry.schemaId,
+          );
+        }
+        final keydo = resolveRecommendedSchemeItems(
+          c,
+          const ['keydo'],
+          targetKeyboardCurrent: false,
+        );
+        expect(keydo.single.itemName, '键道·我流');
+      },
+    );
+
+    testWidgets(
+      'dialog switches variant, installs with progress, then switches item + variant',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        c.isolatedPackages = [
+          ...c.isolatedPackages,
+          const IsolatedPackageDto(
+            packageKey: 'kagiroi',
+            displayName: 'カギロイ',
+            active: false,
+            ready: true,
+            schemas: [
+              SchemaDto(id: 'kagiroi_flick', name: 'カギロイ~フリック'),
+              SchemaDto(id: 'kagiroi', name: 'カギロイ'),
+            ],
+          ),
+        ];
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, byKey('keyboard-library-more-button'));
+
+        // Japanese card starts on 12 键: shows カギロイ~フリック.
+        expect(find.text('推荐用于：カギロイ~フリック'), findsOneWidget);
+        await press(tester, byKey('keyboard-recommended-keytao.japanese'));
+        expect(find.text('日语 · 推荐方案'), findsOneWidget);
+        expect(
+          byKey('recommended-switch-kagiroi-kagiroi_flick'),
+          findsOneWidget,
+        );
+
+        // Switch variant segment inside the dialog to 26 键.
+        await press(
+          tester,
+          segment(
+            'recommended-schemes-variants-keytao.japanese',
+            'keytao.japanese#romaji',
+          ),
+        );
+        expect(byKey('recommended-switch-kagiroi-kagiroi'), findsOneWidget);
+        expect(
+          byKey('recommended-install-jaroomaji-jaroomaji'),
+          findsOneWidget,
+        );
+
+        // Tap 安装 on 日本語ローマ字: shows progress, then becomes 切换.
+        final gate = Completer<void>();
+        c.installGate = gate;
+        await tester.tap(byKey('recommended-install-jaroomaji-jaroomaji'));
+        await tester.pump();
+        expect(find.text('下载中'), findsOneWidget);
+        expect(find.text('45%'), findsOneWidget);
+        gate.complete();
+        c.installGate = null;
+        await tester.pumpAndSettle();
+
+        expect(c.installedCalls, ['jaroomaji']);
+        expect(
+          byKey('recommended-switch-jaroomaji-jaroomaji'),
+          findsOneWidget,
+        );
+
+        // Tap 切换: applies keytao.japanese#romaji AND activates jaroomaji/jaroomaji.
+        await press(tester, byKey('recommended-switch-jaroomaji-jaroomaji'));
+        expect(c.applied, ['keytao.japanese#romaji']);
+        expect(c.switchedPackages, [('jaroomaji', 'jaroomaji')]);
+        expect(
+          find.descendant(
+            of: byKey('recommended-item-jaroomaji-jaroomaji'),
+            matching: find.text('使用中'),
+          ),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+  });
+
+  group('recommendations after scheme switch (requirement 3)', () {
+    test('declaration only, variant naming, asked vs not asked', () async {
+      final api = _VariantRecommendCore(
+        _fullBuiltInKeyboards(currentId: 'keytao.japanese#romaji'),
+      )..local = deployedLocal;
+      RustLib.initMock(api: api);
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.ios,
+          appVersion: 'test',
+          userRoot: '/isolated/variant-recs',
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+
+      // Active variant is 日语 · 26 键 (#romaji). Switching to kagiroi does NOT ask.
+      expect(await c.selectSchema('kagiroi'), isTrue);
+      expect(c.recommendedKeyboards.map((k) => (k.id, k.name)), [
+        ('keytao.japanese#romaji', '日语 · 26 键'),
+      ]);
+      expect(c.pendingRecommendedKeyboards, isEmpty);
+
+      // Switching to kagiroi_flick DOES ask for 日语 · 12 键 (#main) even though
+      // another variant of 日语 is active.
+      expect(await c.selectSchema('kagiroi_flick'), isTrue);
+      expect(c.pendingRecommendedKeyboards.map((k) => (k.id, k.name)), [
+        ('keytao.japanese#main', '日语 · 12 键'),
+      ]);
+
+      // Switching to keytao asks for both variants of 键道6 with formatted names.
+      expect(await c.selectSchema('keytao'), isTrue);
+      expect(c.pendingRecommendedKeyboards.map((k) => (k.id, k.name)), [
+        ('keytao.keytao26#main', '键道6 · 26 键'),
+        ('keytao.keytao26#semicolon', '键道6 · 分号键盘'),
+      ]);
+
+      // Undeclared schema is NEVER recommended even if it contains "pinyin".
+      expect(await c.selectSchema('fake_pinyin_undeclared'), isTrue);
+      expect(c.recommendedKeyboards, isEmpty);
+      expect(c.pendingRecommendedKeyboards, isEmpty);
+    });
+  });
+
+  group('variant switching, order, and editor (requirements 1 & 4)', () {
+    testWidgets(
+      'preserves store order, switches active immediately, previews inactive, edits variant, copy keeps variants',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, byKey('keyboard-library-more-button'));
+
+        // Verify store order matches the 8 built-in keyboards.
+        final cardTops = [
+          for (final k in c.keyboards)
+            (k.id, tester.getTopLeft(byKey('keyboard-library-card-${k.id}'))),
+        ];
+        // Row-major order (dy first, then dx).
+        final visualOrder = [...cardTops]
+          ..sort((a, b) {
+            final dy = (a.$2.dy - b.$2.dy).abs() > 1
+                ? a.$2.dy.compareTo(b.$2.dy)
+                : 0;
+            return dy != 0 ? dy : a.$2.dx.compareTo(b.$2.dx);
+          });
+        expect(visualOrder.map((e) => e.$1), [
+          'keytao.qwerty26',
+          'keytao.keytao26',
+          'keytao.keydo30',
+          'keytao.pinyin9',
+          'keytao.lssp_3x5',
+          'keytao.bopomofo',
+          'keytao.stroke',
+          'keytao.japanese',
+        ]);
+
+        // Active keyboard (键道6): clicking 分号键盘 switches immediately.
+        await press(
+          tester,
+          segment('keyboard-variants-keytao.keytao26', 'keytao.keytao26#semicolon'),
+        );
+        expect(c.applied, ['keytao.keytao26#semicolon']);
+
+        // Inactive keyboard (日语): clicking 26 键 changes recommendation without applying.
+        expect(find.text('推荐用于：カギロイ~フリック'), findsOneWidget);
+        await press(
+          tester,
+          segment('keyboard-variants-keytao.japanese', 'keytao.japanese#romaji'),
+        );
+        expect(c.applied, ['keytao.keytao26#semicolon']);
+        expect(find.text('推荐用于：カギロイ、日本語ローマ字'), findsOneWidget);
+
+        // Editing 日语 opens the shown variant (26 键) and says so in its title.
+        await press(tester, byKey('keyboard-edit-keytao.japanese'));
+        expect(byKey('keyboard-detail-page'), findsOneWidget);
+        expect(find.text('日语 · 26 键'), findsOneWidget);
+        await press(tester, button('返回'));
+
+        // Previewing 26 键 again and pressing 使用 applies keytao.japanese#romaji.
+        await press(
+          tester,
+          segment('keyboard-variants-keytao.japanese', 'keytao.japanese#romaji'),
+        );
+        await press(tester, byKey('keyboard-use-keytao.japanese'));
+        expect(c.applied.last, 'keytao.japanese#romaji');
+
+        // Duplicating a keyboard with variants keeps all variants.
+        await press(tester, byKey('keyboard-more-keytao.keytao26'));
+        await pressText(tester, '复制副本');
+        final copy = c.keyboards.last;
+        expect(copy.builtIn, isFalse);
+        expect(copy.variants.map((v) => v.name), ['26 键', '分号键盘']);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+  });
+
+  group('scheme library Japanese tag (requirement 5)', () {
+    testWidgets('shows 日语 last and checked by default with Japanese & bopomofo cards', (
+      tester,
+    ) async {
+      final c = _VariantController(BridgePlatform.macOs);
+      addTearDown(c.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 1400);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: FScaffold(
+            child: SingleChildScrollView(
+              child: SchemeLibrarySections(controller: c),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(SchemeLibraryTag.values.last, SchemeLibraryTag.japanese);
+      expect(
+        SchemeLibraryTag.recommended,
+        contains(SchemeLibraryTag.japanese),
+      );
+      expect(find.text('日语'), findsOneWidget);
+      expect(find.byKey(const ValueKey('shelf-scheme-kagiroi')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('shelf-scheme-jaroomaji')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('shelf-scheme-bopomofo')),
+        findsOneWidget,
+      );
+      expect(find.text('カギロイ'), findsOneWidget);
+      expect(find.text('整句转换 · 67 MB'), findsOneWidget);
+      expect(find.text('日本語ローマ字'), findsOneWidget);
+      expect(find.text('按词转换 · 21 MB'), findsOneWidget);
+      expect(find.text('注音'), findsOneWidget);
+      expect(find.text('地球拼音词库 · 0.6 MB'), findsOneWidget);
+    });
+  });
+
+  group('large text 1.5 and narrow window', () {
+    for (final width in const [320.0, 390.0]) {
+      testWidgets('nothing cut at width ${width.toInt()} with text scale 1.5', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+        final c = _VariantController(BridgePlatform.ios);
+        await openSections(tester, c, Size(width, 844));
+        await press(tester, byKey('keyboard-library-more-button'));
+        expect(tester.takeException(), isNull);
+
+        // Open recommended list for 九键拼音, 标准 26 键 (long), and 日语.
+        for (final id in const [
+          'keytao.pinyin9',
+          'keytao.qwerty26',
+          'keytao.japanese',
+        ]) {
+          final target = c.keyboards.firstWhere((k) => k.id == id);
+          final ctx = tester.element(find.byType(KeyboardLibraryPage));
+          unawaited(showRecommendedSchemesDialog(ctx, c, target));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'list $id at $width');
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+        }
+
+        // Open recommended keyboard dialog after scheme switch.
+        final ctx = tester.element(find.byType(KeyboardLibraryPage));
+        unawaited(
+          showRecommendedKeyboardDialog(
+            ctx,
+            c,
+            resolveRecommendedKeyboards(c.keyboards, 'keytao'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        // Open editor on variant.
+        unawaited(
+          openKeyboardEditor(ctx, c, id: 'keytao.keytao26#semicolon'),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('键道6 · 分号键盘'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  });
+}

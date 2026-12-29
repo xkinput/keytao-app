@@ -285,7 +285,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
 
 List<MarketSeedItem> prototypeKeyboardSeeds() => [
   MarketSeedItem(
-    backingKeyboardId: 'keytao.keytao30',
+    backingKeyboardId: 'keytao.keytao26',
     item: makeMarketKeyboard(
       id: 'k-01',
       name: '键道分号高频滑键版',
@@ -329,7 +329,7 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingKeyboardId: 'keytao.lssp_4x4',
+    backingKeyboardId: 'keytao.lssp_3x5',
     item: makeMarketKeyboard(
       id: 'k-05',
       name: '十六宫格宽键布局',
@@ -572,7 +572,7 @@ class MarketCore extends SkinCore {
           message: '需要更新 App',
         );
       }
-      final boardId = seed?.backingKeyboardId ?? 'keytao.keytao30';
+      final boardId = seed?.backingKeyboardId ?? 'keytao.keytao26';
       final match = localKeyboards.where((k) => k.id == boardId).firstOrNull ??
           localKeyboards.first;
       return MarketLoadedItemDto(
@@ -661,7 +661,7 @@ class MarketCore extends SkinCore {
         warnings: const [],
       );
     } else {
-      final boardId = seed?.backingKeyboardId ?? 'keytao.keytao30';
+      final boardId = seed?.backingKeyboardId ?? 'keytao.keytao26';
       final tmpl = localKeyboards.where((k) => k.id == boardId).firstOrNull ??
           localKeyboards.first;
       final localId = 'custom.mkt.${item.id}';
@@ -926,7 +926,7 @@ class MarketShareCore extends SkinCore {
   /// Populates the 3 prototype "我的分享" items matching `market-states.md`.
   void seedPrototypeMine(ShotController controller) {
     final kbLayout = controller.keyboards
-        .firstWhere((k) => k.id == 'keytao.keytao30')
+        .firstWhere((k) => k.id == 'keytao.keytao26')
         .previewLayoutJson;
     mineItems = [
       MarketItemDto(
@@ -977,7 +977,7 @@ class MarketShareCore extends SkinCore {
     ShotController controller, {
     String id = 'custom.1',
     String name = '键道分号自定义版',
-    String baseId = 'keytao.keytao30',
+    String baseId = 'keytao.keytao26',
   }) {
     final base = controller.keyboards.firstWhere((k) => k.id == baseId);
     final custom = KeyboardSummaryDto(

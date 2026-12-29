@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart' show FScaffold;
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/keyboard_variants.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -107,7 +108,7 @@ void main() {
     expect(find.text('s7').hitTestable(), findsOneWidget);
   });
   test(
-    'switch keeps either recommended layout and only offers keydo for keydo',
+    'switch keeps either recommended variant and only offers keydo for keydo',
     () async {
       final api = _RecommendationCore()..local = deployedLocal;
       RustLib.initMock(api: api);
@@ -125,8 +126,8 @@ void main() {
       });
       expect(await c.selectSchema('keytao'), isTrue);
       expect(c.recommendedKeyboards.map((k) => k.id), [
-        'keytao.keytao30',
-        'keytao.keytao26',
+        'keytao.keytao26#main',
+        'keytao.keytao26#semicolon',
       ]);
       expect(c.pendingRecommendedKeyboards, isEmpty);
       expect(await c.selectSchema('keydo'), isTrue);
@@ -138,7 +139,7 @@ void main() {
 
   testWidgets('a press on a card switches the keyboard', (tester) async {
     final c = KeyboardController();
-    c.recommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
+    c.recommendedKeyboards = resolveRecommendedKeyboards(c.keyboards, 'keytao');
     await openSections(tester, c, _phone);
 
     expect(byKey('keyboard-library-more-button'), findsOneWidget);
@@ -146,23 +147,23 @@ void main() {
       final card = byKey('keyboard-card-${keyboard.id}');
       expect(
         find.descendant(of: card, matching: find.text(keyboard.name)),
-        findsOneWidget,
+        findsAtLeastNWidgets(1),
       );
       expect(
         find.descendant(of: card, matching: find.text('推荐')),
-        c.recommendedKeyboards.any((k) => k.id == keyboard.id)
+        c.recommendedKeyboards.any((k) => keyboardBaseId(k.id) == keyboard.id)
             ? findsOneWidget
             : findsNothing,
       );
     }
     // The switch exists only for a keyboard with mnemonics.
     expect(byKey('mobile-toggle-mnemonicHintsEnabled'), findsNothing);
-    await press(tester, byKey('keyboard-card-keytao.keytao30'));
-    expect(c.applied, ['keytao.keytao30']);
-    expect(find.text('已切换为 键道6 分号键盘'), findsOneWidget);
+    await press(tester, byKey('keyboard-card-keytao.keytao26'));
+    expect(c.applied, ['keytao.keytao26']);
+    expect(find.text('已切换为 键道6'), findsOneWidget);
     expect(byKey('mobile-toggle-mnemonicHintsEnabled'), findsOneWidget);
     // The keyboard in use has nothing to switch.
-    await press(tester, byKey('keyboard-card-keytao.keytao30'));
+    await press(tester, byKey('keyboard-card-keytao.keytao26'));
     expect(c.applied, hasLength(1));
     await tester.pump(const Duration(seconds: 5));
   });
@@ -443,16 +444,16 @@ void main() {
       final c = await open(tester);
       final gate = Completer<void>();
       c.gate = gate.future;
-      await tester.tap(byKey('keyboard-use-keytao.keytao30'));
+      await tester.tap(byKey('keyboard-use-keytao.keytao26'));
       await tester.pump();
       expect(
-        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao26')).onPress,
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keydo30')).onPress,
         isNull,
       );
       gate.complete();
       await tester.pumpAndSettle();
       expect(
-        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao26')).onPress,
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keydo30')).onPress,
         isNotNull,
       );
       await tester.pump(const Duration(seconds: 5));
@@ -475,7 +476,7 @@ void main() {
       expect(find.text('正在导入'), findsOneWidget);
       // Applying or editing stays off while the import writes keyboard state.
       expect(
-        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao30')).onPress,
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao26')).onPress,
         isNull,
       );
       gate.complete();
@@ -516,7 +517,10 @@ void main() {
     tester,
   ) async {
     final c = KeyboardController();
-    c.pendingRecommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
+    c.pendingRecommendedKeyboards = resolveRecommendedKeyboards(
+      c.keyboards,
+      'keytao',
+    );
     await openApp(tester, c, _phone, page: AppPage.input);
 
     final dialog = byKey('recommended-keyboard-dialog');
@@ -528,10 +532,10 @@ void main() {
     );
     await press(
       tester,
-      find.descendant(of: dialog, matching: find.text('键道6 键盘')).last,
+      find.descendant(of: dialog, matching: find.text('键道6 · 分号键盘')).last,
     );
-    await pressText(tester, '切换为 键道6 键盘');
-    expect(c.applied, ['keytao.keytao26']);
+    await pressText(tester, '切换为 键道6 · 分号键盘');
+    expect(c.applied, ['keytao.keytao26#semicolon']);
     expect(c.pendingRecommendedKeyboards, isEmpty);
     expect(tester.takeException(), isNull);
     await tester.pump(const Duration(seconds: 5));

@@ -89,7 +89,15 @@ void main() {
 
       final pinyin = find.byKey(const ValueKey('scheme-tag-pinyin'));
       final jiandao = find.byKey(const ValueKey('scheme-tag-jiandao'));
-      await tester.ensureVisible(pinyin);
+      for (final element
+          in find
+              .ancestor(of: jiandao, matching: find.byType(Scrollable))
+              .evaluate()) {
+        tester
+            .state<ScrollableState>(find.byWidget(element.widget))
+            .position
+            .jumpTo(0);
+      }
       await tester.pumpAndSettle();
       final finger = await tester.startGesture(tester.getCenter(pinyin));
       await tester.pump(const Duration(milliseconds: 550));

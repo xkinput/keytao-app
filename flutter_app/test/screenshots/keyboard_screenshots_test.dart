@@ -20,11 +20,14 @@ import 'shots.dart';
 
 class _Shots extends ShotController with KeyboardCalls {
   _Shots(super.platform) {
-    final base30 = keyboards.firstWhere(
-      (keyboard) => keyboard.id == 'keytao.keytao30',
+    final keytao = keyboards.firstWhere(
+      (keyboard) => keyboard.id == 'keytao.keytao26',
+    );
+    final semi = keytao.variants.firstWhere(
+      (variant) => variant.id == 'keytao.keytao26#semicolon',
     );
     final customLayout =
-        jsonDecode(base30.previewLayoutJson) as Map<String, dynamic>;
+        jsonDecode(semi.previewLayoutJson) as Map<String, dynamic>;
     final customRows = (customLayout['rows'] as List)
         .map(
           (r) => (r as List)
@@ -43,12 +46,12 @@ class _Shots extends ShotController with KeyboardCalls {
     customLayout['rows'] = customRows;
     final custom30 = KeyboardSummaryDto(
       id: 'my.wide',
-      name: '键道6 分号键盘（自定义）',
-      description: base30.description,
+      name: '键道6（自定义）',
+      description: keytao.description,
       builtIn: false,
       current: false,
-      hasMnemonics: base30.hasMnemonics,
-      recommendedSchemas: base30.recommendedSchemas,
+      hasMnemonics: semi.hasMnemonics,
+      recommendedSchemas: semi.recommendedSchemas,
       previewLayoutJson: jsonEncode(customLayout),
     );
     keyboards = [...keyboards, custom30];
@@ -56,28 +59,6 @@ class _Shots extends ShotController with KeyboardCalls {
     for (final keyboard in keyboards) {
       final layout =
           jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
-      if (keyboard.id == 'keytao.keytao30') {
-        layout['description'] = '键道 30 键布局，含分号与斜杠编码键和常用编辑滑键';
-        layout['recommendedSchemas'] = const [
-          'keytao',
-          'keytao-dz',
-          'keytao-bj',
-          'keytao-yjl',
-          'keytao-cx',
-          'xmjd6',
-          'txjx',
-          'snow_jiandao',
-        ];
-        if (layout['keyGroups'] case final Map groups) {
-          layout['keyGroups'] = {
-            if (groups.containsKey('stroke')) 'stroke': groups['stroke'],
-            if (groups.containsKey('guide')) 'guide': groups['guide'],
-            for (final entry in groups.entries)
-              if (entry.key != 'stroke' && entry.key != 'guide')
-                entry.key: entry.value,
-          };
-        }
-      }
       if (keyboard.id == 'keytao.keytao26') {
         final rows = (layout['rows'] as List)
             .map((r) => (r as List).map((k) => Map<String, dynamic>.from(k as Map)).toList())
@@ -96,6 +77,15 @@ class _Shots extends ShotController with KeyboardCalls {
         'asciiRows': layout['rows'],
         ...keyboardLayers,
       });
+      for (final variant in keyboard.variants) {
+        final vLayout =
+            jsonDecode(variant.previewLayoutJson) as Map<String, dynamic>;
+        documents[variant.id] = jsonEncode({
+          ...vLayout,
+          'asciiRows': vLayout['rows'],
+          ...keyboardLayers,
+        });
+      }
     }
     mobileKeySounds = MobileKeySoundSettingsDto(
       enabled: true,
@@ -302,7 +292,7 @@ void main() => shots((s) async {
         .first,
   );
 
-  await edit('keytao.keytao30');
+  await edit('keytao.keytao26#semicolon');
   await press(key('keyboard-editable-key-1-1'));
   if (s.device.startsWith('desktop')) {
     await s.tap(key('key-command-swipeUp'));
