@@ -1308,7 +1308,7 @@ class AppController extends ChangeNotifier {
       _activeBuildHasChanges && _attemptedAutoDeployKey != activeSchemeKey;
 
   void _deployChangedScheme() {
-    if (_disposed || busy || _resumeRefreshInFlight) return;
+    if (_disposed || busy || setupInstalling || _resumeRefreshInFlight) return;
     if (_activeLibjdNeedsAutoConvert &&
         _attemptedAutoConvertKey != activeSchemeKey) {
       final key = activeSchemeKey;
@@ -2813,6 +2813,31 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  bool _hasChosenKeyboardFile() {
+    final root = info.userRoot;
+    if (root.isEmpty) return true;
+    final path = '$root${Platform.pathSeparator}keyboard.yaml';
+    try {
+      final type = FileSystemEntity.typeSync(path, followLinks: false);
+      if (type != FileSystemEntityType.notFound) return true;
+      try {
+        final file = File(path).openSync();
+        file.closeSync();
+        return true;
+      } on PathNotFoundException {
+        return false;
+      } on FileSystemException catch (failure) {
+        final code = failure.osError?.errorCode;
+        // ENOENT (2) / ENOTDIR (20): file genuinely absent; any other error
+        // (e.g. EACCES) treats keyboard.yaml as existing so nothing is overwritten.
+        if (code == 2 || code == 20) return false;
+        return true;
+      }
+    } catch (_) {
+      return true;
+    }
+  }
+
   Future<bool> installSetupScheme() async {
     if (setupInstalling || busy || _disposed) return false;
     final key = setupSelectedScheme;
@@ -2886,7 +2911,9 @@ class AppController extends ChangeNotifier {
         }
       }
       if (!ok || _disposed) return false;
-      if (isMobile && pendingRecommendedKeyboards.isNotEmpty) {
+      if (isMobile &&
+          pendingRecommendedKeyboards.isNotEmpty &&
+          !_hasChosenKeyboardFile()) {
         final preferred = pendingRecommendedKeyboards.first.id;
         await applyKeyboardProfile(preferred);
       }
@@ -2897,7 +2924,10 @@ class AppController extends ChangeNotifier {
     } finally {
       _autoConfirmSchemaSelection = false;
       setupInstalling = false;
-      if (!_disposed) _changed();
+      if (!_disposed) {
+        _changed();
+        _resumeDeferredActions();
+      }
     }
   }
 
@@ -3355,7 +3385,7 @@ class AppController extends ChangeNotifier {
   }
 
   void _resumeDeferredActions() {
-    if (quickAddWindow || busy || _disposed) return;
+    if (quickAddWindow || busy || setupInstalling || _disposed) return;
     if (_refreshOnResumeWhenIdle) {
       _refreshOnResumeWhenIdle = false;
       unawaited(_refreshOnResume());
@@ -3512,7 +3542,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _refreshLiveSchemaSwitches() async {
     if (_disposed || !_foreground) return;
-    if (busy) {
+    if (busy || setupInstalling) {
       _refreshSchemasWhenIdle = true;
       return;
     }
@@ -3553,7 +3583,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> refreshSchemas() async {
     if (_disposed) return;
-    if (busy) {
+    if (busy || setupInstalling) {
       _refreshSchemasWhenIdle = true;
       return;
     }
@@ -3563,7 +3593,7 @@ class AppController extends ChangeNotifier {
       await _readInputEngineEnabled();
       final snapshot = await core.checkLocalSchema();
       if (_disposed) return;
-      if (busy) {
+      if (busy || setupInstalling) {
         _refreshSchemasWhenIdle = true;
         return;
       }
@@ -4446,7 +4476,7 @@ class AppController extends ChangeNotifier {
         unawaited(refreshAiEntitlement());
       }
     }
-    if (isMobile && busy) {
+    if ((isMobile && busy) || setupInstalling) {
       _refreshOnResumeWhenIdle = true;
     } else {
       unawaited(_refreshOnResume());
@@ -4454,7 +4484,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _refreshOnResume() async {
-    if (busy || _resumeRefreshInFlight || _disposed) return;
+    if (busy || setupInstalling || _resumeRefreshInFlight || _disposed) return;
     final span = beginAppOperation(AppOperationName.refreshOnResume);
     _resumeRefreshInFlight = true;
     try {

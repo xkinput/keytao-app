@@ -3,8 +3,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/app.dart';
+import 'package:keytao/src/app/builtin_schemes.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/platform/android_host.dart';
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -31,8 +33,12 @@ class _ChoiceCore extends FakeCore {
   final List<String> importedDirs = [];
   bool downloadFailOnce = false;
   bool switchFailOnce = false;
+  bool staleBuildOnAddonFinish = false;
   Completer<void>? downloadGate;
   int appUpdateChecks = 0;
+  int checkLocalCalls = 0;
+  int deployCalls = 0;
+  void Function()? onBeforeSwitch;
   String activeKeyboardId = 'keytao.qwerty26';
 
   final Map<String, List<PackageSchemaDto>> schemasByKey = {
@@ -81,6 +87,32 @@ class _ChoiceCore extends FakeCore {
       schemas: [SchemaDto(id: 'keytao', name: '键道6')],
     ),
   ];
+
+  @override
+  Future<LocalSchemaDto> crateApiCoreCheckLocalSchema() async {
+    checkLocalCalls++;
+    return super.crateApiCoreCheckLocalSchema();
+  }
+
+  @override
+  Future<DeployResultDto> crateApiCoreDeployDefault() async {
+    deployCalls++;
+    return super.crateApiCoreDeployDefault();
+  }
+
+  @override
+  Future<DeployResultDto> crateApiCoreDeployActivePackage({
+    required FutureOr<String> Function() androidDeploy,
+    String? packageKey,
+    String? schemaId,
+  }) async {
+    deployCalls++;
+    return super.crateApiCoreDeployActivePackage(
+      androidDeploy: androidDeploy,
+      packageKey: packageKey,
+      schemaId: schemaId,
+    );
+  }
 
   @override
   Future<Map<String, BigInt>> crateApiCoreSchemeDownloadSizes() async {
@@ -173,11 +205,11 @@ class _ChoiceCore extends FakeCore {
     if (installed) {
       local = LocalSchemaDto(
         installed: true,
-        deployed: local.deployed,
-        buildAvailable: local.buildAvailable,
+        deployed: staleBuildOnAddonFinish ? false : local.deployed,
+        buildAvailable: staleBuildOnAddonFinish ? true : local.buildAvailable,
         version: local.version,
         schemas: local.schemas,
-        installedScheme: local.installedScheme,
+        installedScheme: staleBuildOnAddonFinish ? 'keytao' : local.installedScheme,
       );
     }
     return rimeIceStatus;
@@ -247,10 +279,10 @@ class _ChoiceCore extends FakeCore {
     List<String>? selectedSchemas,
   }) async {
     importedDirs.add(directoryPath);
-    const key = 'local-bundled-keytao-pinyin-t9';
+    final key = schemeKey ?? 'local-bundled-keytao-pinyin-t9';
     packages.removeWhere((p) => p.schemeKey == key);
     packages.add(
-      const InstalledPackageDto(
+      InstalledPackageDto(
         schemeKey: key,
         version: null,
         active: false,
@@ -258,7 +290,7 @@ class _ChoiceCore extends FakeCore {
         hasPackageZip: true,
         supportsUserWords: false,
         source: 'local',
-        displayName: '九键拼音',
+        displayName: displayName,
       ),
     );
     return key;
@@ -270,6 +302,7 @@ class _ChoiceCore extends FakeCore {
     String? schemaId,
     required FutureOr<String> Function() androidDeploy,
   }) async {
+    onBeforeSwitch?.call();
     switchedPackages.add((packageKey, schemaId));
     if (switchFailOnce) {
       switchFailOnce = false;
@@ -982,4 +1015,272 @@ void main() {
       expect(find.byType(AppShell), findsOneWidget);
     });
   });
+
+  group('Finding 2: recommended keyboard respects existing or unreadable keyboard.yaml', () {
+    testWidgets(
+      'existing keyboard.yaml is never overwritten and prompts in AppShell after guide',
+      (tester) async {
+        final dir = Directory.systemTemp.createTempSync('keytao-kb-existing-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final kbFile = File('${dir.path}/keyboard.yaml');
+        const originalYaml = '# hand-edited user keyboard\nid: custom.kb\n';
+        kbFile.writeAsStringSync(originalYaml);
+
+        final core = _ChoiceCore()
+          ..onboardingCompleted = false
+          ..local = const LocalSchemaDto(installed: false, deployed: false, schemas: []);
+        RustLib.initMock(api: core);
+        addTearDown(RustLib.dispose);
+
+        final c = AppController(
+          info: BridgeInfo(
+            platform: BridgePlatform.ios,
+            appVersion: '4.0.0',
+            userRoot: dir.path,
+          ),
+        )
+          ..iosKeyboardEnabled = true
+          ..iosKeyboardFullAccess = true
+          ..initialOnboardingCompleted = false;
+        addTearDown(c.dispose);
+
+        final installed = await tester.runAsync(() => c.installSetupScheme());
+        expect(installed, isTrue);
+        expect(core.appliedKeyboards, isEmpty);
+        expect(kbFile.readAsStringSync(), originalYaml);
+        expect(c.pendingRecommendedKeyboards.map((k) => k.id), ['keytao.keytao30']);
+
+        await tester.pumpWidget(
+          KeyTaoApp(
+            controller: c,
+            initialOnboarding: const OnboardingDto(completed: false),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('recommended-keyboard-dialog')), findsNothing);
+
+        await tester.tap(find.widgetWithText(AppButton, '完成'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AppShell), findsOneWidget);
+        expect(find.byKey(const ValueKey('recommended-keyboard-dialog')), findsOneWidget);
+        expect(find.text('切换推荐键盘'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    test('unreadable keyboard.yaml counts as existing and is not overwritten', () async {
+      final dir = await Directory.systemTemp.createTemp('keytao-kb-unreadable-');
+      addTearDown(() => dir.delete(recursive: true));
+      // A directory at keyboard.yaml cannot be read as a file.
+      await Directory('${dir.path}/keyboard.yaml').create();
+
+      final core = _ChoiceCore()
+        ..local = const LocalSchemaDto(installed: false, deployed: false, schemas: []);
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final c = AppController(
+        info: BridgeInfo(
+          platform: BridgePlatform.ios,
+          appVersion: '4.0.0',
+          userRoot: dir.path,
+        ),
+      )
+        ..iosKeyboardEnabled = true
+        ..iosKeyboardFullAccess = true;
+      addTearDown(c.dispose);
+
+      expect(await c.installSetupScheme(), isTrue);
+      expect(core.appliedKeyboards, isEmpty);
+      expect(c.pendingRecommendedKeyboards.map((k) => k.id), ['keytao.keytao30']);
+    });
+  });
+
+  group('Finding 4: Android addBundledScheme prepares bundled rime-data', () {
+    test('installSetupScheme and direct library addBundledScheme unpack rime-data first', () async {
+      final root = await Directory.systemTemp.createTemp('keytao-android-bundled-');
+      addTearDown(() => root.delete(recursive: true));
+      final rimeData = Directory('${root.path}/rime-data');
+      var prepareCalls = 0;
+
+      final host = _FakeAndroidHost(
+        onPrepareRimeData: () async {
+          prepareCalls++;
+          await rimeData.create(recursive: true);
+          await File('${rimeData.path}/luna_pinyin.dict.yaml').writeAsString('# dict\n');
+          await File('${rimeData.path}/luna_pinyin.schema.yaml').writeAsString('# schema\n');
+          await File('${rimeData.path}/stroke.dict.yaml').writeAsString('# stroke\n');
+        },
+      );
+
+      final core = _ChoiceCore()
+        ..local = const LocalSchemaDto(installed: false, deployed: false, schemas: []);
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final c = AppController(
+        info: BridgeInfo(
+          platform: BridgePlatform.android,
+          appVersion: '4.0.0',
+          userRoot: root.path,
+          bundledSchemeDirectory: rimeData.path,
+        ),
+        android: host,
+      )
+        ..ime = {'enabled': true, 'selected': true, 'canShowPicker': true}
+        ..storage = {'granted': true, 'writable': true, 'canOpenSettings': true};
+      addTearDown(c.dispose);
+
+      // 1. Setup guide path: 九键拼音 on fresh Android with no unpacked rime-data yet.
+      expect(await rimeData.exists(), isFalse);
+      c.selectSetupSchemeTab(SetupSchemeTab.pinyin);
+      c.selectSetupScheme(t9BundledScheme.packageKey);
+      expect(await c.installSetupScheme(), isTrue);
+      expect(prepareCalls, 1);
+      expect(core.importedDirs, hasLength(1));
+
+      // 2. Library path: direct addBundledScheme without calling listBundledSchemes first.
+      await rimeData.delete(recursive: true);
+      expect(await rimeData.exists(), isFalse);
+      await c.addBundledScheme(const BundledSchemeChoice('luna_pinyin', '朙月拼音'));
+      expect(prepareCalls, 2);
+      expect(core.importedDirs, hasLength(2));
+    });
+  });
+
+  group('Finding 6: deferred actions wait while setupInstalling is true', () {
+    test('auto-deploy does not race switchPackage between addon download and switch', () async {
+      final core = _ChoiceCore()
+        ..local = const LocalSchemaDto(installed: false, deployed: false, schemas: [])
+        ..staleBuildOnAddonFinish = true;
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.windows,
+          appVersion: '4.0.0',
+          userRoot: '/tmp/keytao-test-win-race',
+        ),
+      );
+      addTearDown(c.dispose);
+
+      c.selectSetupSchemeTab(SetupSchemeTab.pinyin);
+      expect(c.setupSelectedScheme, 'rime_ice');
+
+      expect(await c.installSetupScheme(), isTrue);
+      expect(core.deployCalls, 0);
+      expect(core.switchedPackages, [('rime_ice', null)]);
+    });
+
+    test('onResume waits while setupInstalling is true and runs once afterwards', () async {
+      final gate = Completer<void>();
+      var resumeImeChecks = 0;
+      int? resumeImeChecksAtSwitch;
+      final host = _FakeAndroidHost(
+        onPrepareRimeData: () async {},
+        onImeStatus: () => resumeImeChecks++,
+      );
+      final core = _ChoiceCore()
+        ..local = const LocalSchemaDto(installed: false, deployed: false, schemas: [])
+        ..downloadGate = gate
+        ..onBeforeSwitch = () {
+          resumeImeChecksAtSwitch = resumeImeChecks;
+        };
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.android,
+          appVersion: '4.0.0',
+          userRoot: '/tmp/keytao-test-android-race',
+        ),
+        android: host,
+      )
+        ..ime = {'enabled': true, 'selected': true, 'canShowPicker': true}
+        ..storage = {'granted': true, 'writable': true, 'canOpenSettings': true};
+      addTearDown(c.dispose);
+
+      c.selectSetupSchemeTab(SetupSchemeTab.pinyin);
+      final installFuture = c.installSetupScheme();
+      await Future<void>.delayed(Duration.zero);
+      expect(c.setupInstalling, isTrue);
+
+      c.onResume();
+      gate.complete();
+      expect(await installFuture, isTrue);
+
+      expect(resumeImeChecksAtSwitch, 0);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(resumeImeChecks, 1);
+    });
+  });
+
+  group('Finding 8: migration error on Windows/Linux does not keep onboardingBlocking stuck', () {
+    for (final platform in const [BridgePlatform.windows, BridgePlatform.linux]) {
+      testWidgets('${platform.name} clears onboardingBlocking when migrationError is set', (
+        tester,
+      ) async {
+        final c = ViewController(platform)
+          ..local = const LocalSchemaDto(installed: false, deployed: false, schemas: [])
+          ..installedPackages = const []
+          ..isolatedPackages = _freshBuiltinKeytao
+          ..addon = missingAddon
+          ..wanxiang = missingAddon
+          ..initialOnboardingCompleted = false
+          ..pendingCloudActiveScheme = 'keytao';
+        addTearDown(c.dispose);
+
+        await tester.pumpWidget(KeyTaoApp(controller: c));
+        await tester.pump();
+        expect(c.onboardingBlocking, isTrue);
+
+        c
+          ..migrationError = '方案目录迁移失败：Permission denied'
+          ..notifyListeners();
+        await tester.pumpAndSettle();
+
+        expect(c.onboardingBlocking, isFalse);
+        expect(find.byType(OnboardingPage), findsNothing);
+        final shell = tester.widget<AppShell>(find.byType(AppShell));
+        expect(shell.onboardingReady, isTrue);
+        expect(find.text('启用键道6？'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  });
+}
+
+class _FakeAndroidHost extends AndroidHost {
+  _FakeAndroidHost({required this.onPrepareRimeData, this.onImeStatus});
+
+  final Future<void> Function() onPrepareRimeData;
+  final void Function()? onImeStatus;
+
+  @override
+  Future<void> prepareRimeData() => onPrepareRimeData();
+
+  @override
+  Future<Map<String, dynamic>> imeStatus() async {
+    onImeStatus?.call();
+    return const {'enabled': true, 'selected': true, 'canShowPicker': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> storagePermissionStatus() async => const {
+    'granted': true,
+    'writable': true,
+    'canOpenSettings': true,
+  };
+
+  @override
+  Future<Map<String, dynamic>> voiceInputStatus() async => const {
+    'enabled': false,
+    'permissionGranted': false,
+    'available': false,
+  };
+
+  @override
+  Future<Map<String, dynamic>> deployImeData() async => const {'ok': true};
 }
