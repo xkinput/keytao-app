@@ -2321,9 +2321,6 @@ class _NewDevice {
       final prompted = c.pendingCloudProfile != null;
       if (prompted) {
         expect(await c.applyCloudProfile(), isTrue);
-        themeFile.writeAsStringSync(
-          'version: 2\nthemeId: ${api.activeTheme}\nui:\n  colorScheme: ${api.colorScheme.name}\n',
-        );
       }
       await tester.pump(const Duration(seconds: 1));
       await tester.pump();
@@ -2607,6 +2604,9 @@ class _AdjustmentSyncApi implements RustLibApi {
         if (!knownThemes.contains(id)) return Future.value(false);
         unchosen = false;
         activeTheme = id;
+        File(themePath).writeAsStringSync(
+          'version: 2\nthemeId: $id\nui:\n  colorScheme: ${colorScheme.name}\n',
+        );
         if (parsed != null) {
           adjustments[id] = ThemeAdjustmentsDto(
             accentColor: parsed['accentColor'] as String?,
