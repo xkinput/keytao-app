@@ -142,6 +142,7 @@ fn app_update_info_from_entries(
             runtime: target_runtime.as_str().to_owned(),
             channel: channel.to_owned(),
             current_runtime: current_runtime.as_str().to_owned(),
+            notes: String::new(),
         };
     }
     AppUpdateInfo {
@@ -154,6 +155,7 @@ fn app_update_info_from_entries(
         runtime: target_runtime.as_str().to_owned(),
         channel: channel.to_owned(),
         current_runtime: current_runtime.as_str().to_owned(),
+        notes: String::new(),
     }
 }
 
@@ -164,6 +166,7 @@ async fn check_release_index(
     include_prereleases: bool,
 ) -> Result<AppUpdateInfo, String> {
     let index = crate::cdn::app_release_index().await?;
+    let mut notes_by_tag = std::collections::HashMap::new();
     let entries: Vec<(String, String)> = index
         .releases
         .into_iter()
@@ -174,16 +177,21 @@ async fn check_release_index(
             } else {
                 rel.release_url
             };
+            notes_by_tag.insert(rel.tag.clone(), rel.notes);
             (rel.tag, release_url)
         })
         .collect();
-    Ok(app_update_info_from_entries(
+    let mut info = app_update_info_from_entries(
         current,
         current_runtime,
         target_runtime,
         include_prereleases,
         &entries,
-    ))
+    );
+    if !info.tag_name.is_empty() {
+        info.notes = notes_by_tag.remove(&info.tag_name).unwrap_or_default();
+    }
+    Ok(info)
 }
 
 pub async fn check_app_update(core: &Core) -> Result<AppUpdateInfo, CoreError> {
@@ -303,6 +311,49 @@ mod tests {
             assert_eq!(update.runtime, "exact");
             assert_eq!(update.channel, channel);
         }
+    }
+
+    #[tokio::test]
+    async fn picked_release_carries_its_own_notes_and_missing_notes_still_work() {
+        let cdn = TestCdn::start().await;
+        cdn.release_index(json!({
+            "schemaVersion": 1,
+            "releases": [
+                {
+                    "tag": "v4.0.0-alpha.3",
+                    "notes": "alpha notes",
+                    "assets": [{"name": "package"}]
+                },
+                {
+                    "tag": "v3.0.4",
+                    "notes": "stable notes",
+                    "assets": [{"name": "package"}]
+                }
+            ]
+        }));
+        let stable = with_test_cdn_base(
+            &cdn.base,
+            check_release_index("3.0.0", AppRuntime::Flutter, AppRuntime::Flutter, false),
+        )
+        .await
+        .unwrap();
+        assert!(stable.has_update);
+        assert_eq!(stable.tag_name, "v3.0.4");
+        assert_eq!(stable.notes, "stable notes");
+
+        let alpha = with_test_cdn_base(
+            &cdn.base,
+            check_release_index("3.0.0", AppRuntime::Flutter, AppRuntime::Flutter, true),
+        )
+        .await
+        .unwrap();
+        assert!(alpha.has_update);
+        assert_eq!(alpha.tag_name, "v4.0.0-alpha.3");
+        assert_eq!(alpha.notes, "alpha notes");
+
+        let without_notes = check("2.4.0", AppRuntime::Flutter, false, &["v2.4.2"]).await;
+        assert!(without_notes.has_update);
+        assert_eq!(without_notes.notes, "");
     }
 
     #[tokio::test]
