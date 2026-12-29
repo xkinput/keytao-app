@@ -1512,13 +1512,7 @@ class AppController extends ChangeNotifier {
     () async {
       if (!_schemeSettingsLoaded) await _loadLocalSchemeSettings();
       if (!_schemeSettingsLoaded || _disposed) return null;
-      return {
-        ..._schemeSettings,
-        'scheme_library': {
-          'tags': schemeLibraryTags.map((tag) => tag.name).toList(),
-          'order': schemeLibraryTagOrder.map((tag) => tag.name).toList(),
-        },
-      };
+      return _settingsToSave();
     },
   );
 
@@ -1894,7 +1888,7 @@ class AppController extends ChangeNotifier {
         final list = keys.toList()..sort();
         _schemeSettings['hidden_schemes'] = list;
         return {
-          ..._schemeSettingsSnapshot(),
+          ..._settingsToSave(),
           'hidden_schemes': list,
           '_sync_dirty': true,
         };
@@ -5980,7 +5974,7 @@ class AppController extends ChangeNotifier {
       ..remove('_ack_kind')
       ..remove('_sync_dirty')
       ..remove('_upload_whole')
-      ..remove('_clear_pending_apply')
+      ..remove('_device_unread')
       ..remove('_base_offer')
       ..remove('_meta_only');
     if (_schemeSettings['selected_scheme'] case final String value
@@ -6036,8 +6030,7 @@ class AppController extends ChangeNotifier {
           !_schemeSettingsLoaded && _schemeLibraryModified;
       _schemeSettingsLoaded = true;
       _restoreSchemeLibraryPreferences(_schemeSettings);
-      if ((_rememberInstalledGitSchemes() || saveLibraryPreferences) &&
-          (!_hasPendingApply || _localStateReadyForSchemeSync)) {
+      if (_rememberInstalledGitSchemes() || saveLibraryPreferences) {
         await _persistSchemeSettings(schedule: false);
       }
       _changed();
@@ -6062,6 +6055,25 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       return activeThemeId != null;
     }
+  }
+
+  /// The settings to save. Before this device's own settings were read, these
+  /// are the saved ones with the choices made since. While a sync that was cut
+  /// off is not settled, a look or keyboard value may still be its own and not
+  /// a choice made here, so these wait for the reading.
+  Map<String, dynamic> _settingsToSave() {
+    final now = _schemeSettingsSnapshot();
+    if (_localStateReadyForSchemeSync) return now;
+    return {
+      ..._schemeSettings,
+      for (final key in [
+        'scheme_library',
+        'selected_scheme',
+        if (!_hasPendingApply) ...['android', 'ime_ui'],
+      ])
+        key: ?now[key],
+      '_device_unread': true,
+    };
   }
 
   Map<String, dynamic> _schemeSettingsSnapshot() {
@@ -6229,7 +6241,7 @@ class AppController extends ChangeNotifier {
           if (!_schemeSettingsLoaded || _disposed) return null;
         }
         return {
-          ..._schemeSettingsSnapshot(),
+          ..._settingsToSave(),
           if (mark) '_sync_dirty': true,
           if (accountUser?.id case final int id) '_ack_account': id,
         };
@@ -6242,7 +6254,10 @@ class AppController extends ChangeNotifier {
   Future<Map<String, dynamic>?> _hydrateSchemeSettings(Object account) =>
       _writeSchemePayload(() async {
         if (!_schemeSettingsLoaded) await _loadLocalSchemeSettings();
-        if (!_schemeSettingsLoaded || _disposed || _applyingCloudProfile) {
+        if (!_schemeSettingsLoaded ||
+            !_localStateReadyForSchemeSync ||
+            _disposed ||
+            _applyingCloudProfile) {
           return null;
         }
         return {
@@ -6342,14 +6357,12 @@ class AppController extends ChangeNotifier {
     String? ackKind,
     bool markDirty = false,
     bool uploadWhole = false,
-    bool clearPendingApply = false,
     bool schedule = false,
   }) {
     if (ackSyncAt == null &&
         ackRevision == null &&
         !markDirty &&
-        !uploadWhole &&
-        !clearPendingApply) {
+        !uploadWhole) {
       return Future<bool>.value(false);
     }
     return _writeSchemePayload(
@@ -6363,7 +6376,6 @@ class AppController extends ChangeNotifier {
         '_ack_kind': ?ackKind,
         if (markDirty) '_sync_dirty': true,
         if (uploadWhole) '_upload_whole': true,
-        if (clearPendingApply) '_clear_pending_apply': true,
       },
       expectedAccount: ackAccount ?? accountUser?.id,
       schedule: schedule,
@@ -6543,6 +6555,10 @@ class AppController extends ChangeNotifier {
     _pendingCloudProfileUpdateAt = null;
     _pendingCloudProfileAccountId = null;
     _changed();
+    // An accept that failed halfway left values of the cloud on this device.
+    if (_hasPendingApply && account != null) {
+      unawaited(_hydrateSchemeSettings(account));
+    }
     final ack = dismissedUpdateAt != null && dismissedUpdateAt.isNotEmpty
         ? dismissedUpdateAt
         : null;
@@ -6564,9 +6580,6 @@ class AppController extends ChangeNotifier {
         }),
       );
       return;
-    }
-    if (_hasPendingApply) {
-      unawaited(_persistSyncMeta(clearPendingApply: true, ackAccount: account));
     }
     if (_schemeProfileDirty) _scheduleSchemeProfileUpload();
   }

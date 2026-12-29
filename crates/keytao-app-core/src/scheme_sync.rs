@@ -102,7 +102,8 @@ fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Val
 // sync pkg install (from_sync)       | - / S/B   | any  | d     | w     | p    | - / S/(B+pkg)  | d      | w      | p
 // manual upload flag (_upload_whole) | any       | any  | any   | any   | p    | same           | true   | true   | p
 // step a finish (_packages_only)     | any       | any  | d     | w     | any  | same           | d      | w      | Some
-// clear pending / switch sync off    | any       | any  | d     | w     | any  | same           | d      | w      | None
+// settings write, device not read    | any       | any  | any   | w     | p    | same           | own?   | w      | p
+// switch sync off                    | any       | any  | d     | w     | any  | same           | d      | w      | None
 // account change / logout            | any       | any  | any   | any   | any  | - (sync=None)  | false  | false  | None
 // upload ok (rev match / in-flight)  | any       | any  | any   | any   | any  | M/L            | !match | false* | None
 // first contact: accept/refuse (ok)  | -         | any  | any   | false | any  | C/filter(L,C)  | false  | false  | None
@@ -807,8 +808,9 @@ pub fn set_preferences(
                 settings.get("_sync_dirty").and_then(Value::as_bool) == Some(true);
             let upload_whole =
                 settings.get("_upload_whole").and_then(Value::as_bool) == Some(true);
-            let clear_pending =
-                settings.get("_clear_pending_apply").and_then(Value::as_bool) == Some(true);
+            // Settings that do not come from the device cannot settle a cut-off accept.
+            let device_unread =
+                settings.get("_device_unread").and_then(Value::as_bool) == Some(true);
             let ack_sync_at = settings
                 .get("_ack_sync_at")
                 .and_then(Value::as_str)
@@ -835,7 +837,7 @@ pub fn set_preferences(
                 for key in [
                     "_sync_dirty",
                     "_upload_whole",
-                    "_clear_pending_apply",
+                    "_device_unread",
                     "_ack_sync_at",
                     "_ack_revision",
                     "_ack_account",
@@ -849,6 +851,7 @@ pub fn set_preferences(
                 .is_some_and(|id| state.authenticated_account_id() == Some(id));
             let before_rev = state.scheme_profile_revision.get();
             let reconcile_pending = !meta_only
+                && !device_unread
                 && state.pending_apply.is_some()
                 && state.authenticated_account_id().is_some();
             if !meta_only {
@@ -861,9 +864,6 @@ pub fn set_preferences(
                 state.upload_whole_profile = true;
                 state.scheme_profile_dirty = true;
                 state.scheme_profile_revision.bump();
-            }
-            if clear_pending && account_ok {
-                state.pending_apply = None;
             }
             if mark_dirty {
                 state.scheme_profile_dirty = true;

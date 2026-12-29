@@ -779,7 +779,28 @@
           "update_at": "2026-12-29T12:10:00Z"
         }
       },
-      { "op": "meta", "clear_pending_apply": true, "ack_account": 7 },
+      { "op": "set_settings", "settings": { "_device_unread": true } },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": null,
+        "pending_apply": {
+          "profile": {
+            "version": 1,
+            "active_scheme": null,
+            "packages": [],
+            "settings": { "selected_scheme": "txjx" }
+          },
+          "offer": {
+            "version": 1,
+            "active_scheme": null,
+            "packages": [],
+            "settings": { "selected_scheme": "txjx" }
+          },
+          "update_at": "2026-12-29T12:10:00Z"
+        }
+      },
+      { "op": "set_settings", "settings": { "selected_scheme": "txjx" } },
       { "op": "assert", "dirty": false, "last_sync_at": null, "pending_apply": null },
       {
         "op": "apply",

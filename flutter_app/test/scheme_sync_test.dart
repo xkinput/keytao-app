@@ -1398,9 +1398,6 @@ void main() {
             if (step['upload_whole'] == true) {
               payload['_upload_whole'] = true;
             }
-            if (step['clear_pending_apply'] == true) {
-              payload['_clear_pending_apply'] = true;
-            }
             if (step['ack_sync_at'] case final String ts) {
               payload['_ack_sync_at'] = ts;
             }
@@ -3817,6 +3814,7 @@ void main() {
     },
   );
 
+  final libraryFilterFirst = ValueVariant({false, true});
   testWidgets(
     'A4-R5: startup finishes saved pending_apply before hydration and clears it if finishing fails',
     (tester) async {
@@ -3874,6 +3872,12 @@ void main() {
       cloud.put(cloudV3);
       final uploadsBefore = cloud.uploads;
 
+      if (libraryFilterFirst.currentValue!) {
+        // A choice saved before this device's settings were read settles nothing.
+        await controller.loadSchemeSyncState();
+        await controller.saveSchemeLibraryPreferences();
+        expect(api.sync.pendingApply, isNotNull);
+      }
       await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
@@ -3891,6 +3895,73 @@ void main() {
         (cloud.profile!['settings'] as Map)['ime_ui']['color_scheme'],
         'auto',
       );
+    },
+    variant: libraryFilterFirst,
+  );
+
+  testWidgets(
+    'refusing after an accept that failed halfway leaves no change to upload',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      Future<void> startApp() async {
+        controller.dispose();
+        controller = AppController(
+          info: const BridgeInfo(
+            platform: BridgePlatform.macOs,
+            appVersion: 'test',
+            userRoot: '/local/rime',
+          ),
+        );
+        await controller.readStateForTest();
+        await controller.loadSchemeSyncState();
+        await controller.reloadAccountSession();
+      }
+
+      await startApp();
+      expect(await controller.uploadSchemeProfile(), isTrue);
+      expect(api.sync.profileDirty, isFalse);
+
+      Map<String, dynamic> withScheme(String colorScheme) {
+        final next =
+            jsonDecode(jsonEncode(cloud.profile)) as Map<String, dynamic>;
+        next['settings']['ime_ui']['color_scheme'] = colorScheme;
+        return next;
+      }
+
+      cloud.put(withScheme('dark'));
+      await startApp();
+      expect(controller.pendingCloudProfile, isNotNull);
+      // The settings are written, then saving the accept fails.
+      api.onBeforeApplyProfile = (raw) =>
+          api.failNextApply = raw['_packages_only'] != true;
+      expect(await controller.applyCloudProfile(), isFalse);
+      api.onBeforeApplyProfile = null;
+      expect(api.colorScheme, UiColorSchemeDto.dark);
+      expect(api.sync.pendingApply, isNotNull);
+      final uploads = cloud.uploads;
+
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(api.sync.pendingApply, isNull);
+      expect(api.sync.profileDirty, isFalse);
+      expect(cloud.uploads, uploads);
+
+      // Another device has moved on: the half-applied value stays off the cloud.
+      cloud.put(withScheme('light'));
+      await startApp();
+      expect(api.sync.profileDirty, isFalse);
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, uploads + 1);
+      expect(cloud.profile!['settings']['ime_ui']['color_scheme'], 'light');
     },
   );
 

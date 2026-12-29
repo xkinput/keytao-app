@@ -888,7 +888,7 @@ class FakeProfileSyncState {
         final copy = Map<String, dynamic>.from(settingsPayload);
         final markDirty = copy.remove('_sync_dirty') == true;
         final uploadWhole = copy.remove('_upload_whole') == true;
-        final clearPending = copy.remove('_clear_pending_apply') == true;
+        final deviceUnread = copy.remove('_device_unread') == true;
         final ackSyncAt = (copy.remove('_ack_sync_at') as String?)?.trim();
         final rawAckProfile = copy.remove('_ack_profile');
         final ackProfile = rawAckProfile is Map
@@ -912,7 +912,10 @@ class FakeProfileSyncState {
             accountId == ackAccount;
 
         final reconcilePending =
-            !metaOnly && pendingApply != null && accountId != null;
+            !metaOnly &&
+            !deviceUnread &&
+            pendingApply != null &&
+            accountId != null;
         if (!metaOnly) {
           final prevSynced = jsonEncode(
             _canonical(sanitizeProfileSettings(settings)),
@@ -933,9 +936,6 @@ class FakeProfileSyncState {
           uploadWholeProfile = true;
           profileDirty = true;
           revision++;
-        }
-        if (clearPending && accountOk) {
-          pendingApply = null;
         }
         if (markDirty) {
           profileDirty = true;
