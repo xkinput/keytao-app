@@ -2220,7 +2220,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy()).with_ime_host();
         engine.init().expect("init isolated Rime fixture");
         let session = crate::engine::create_session(&engine).unwrap();
         let cursor = Arc::new(CursorLocation::default());

@@ -1381,7 +1381,8 @@ mod tests {
         let dir = super::smoke_fixture::scratch_dir("ibus-shared-voice-gate");
         super::smoke_fixture::write(&dir).expect("write isolated Rime fixture");
         let engine =
-            crate::engine::CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned());
+            crate::engine::CoreEngine::with_dirs(&dir, dir.to_string_lossy().into_owned())
+                .with_ime_host();
         engine.init().expect("init isolated Rime fixture");
 
         let guard = crate::voice::install_test_global_voice(None, None);
