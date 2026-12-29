@@ -229,15 +229,15 @@ void main() {
       final clip = tester.widget<ClipRRect>(clipFinder);
       expect(clip.borderRadius, BorderRadius.circular(AppRadius.sm));
 
-      // Scheme card for keytao stays a text mark (IconTile.text), unchanged.
+      // The card of 键道6 shows the logo of its package like every other card.
       final keytaoCard = find.byKey(const ValueKey('scheme-package-keytao'));
       expect(
         find.descendant(of: keytaoCard, matching: find.byType(SchemaLogo)),
-        findsNothing,
+        findsOneWidget,
       );
       expect(
         find.descendant(of: keytaoCard, matching: find.byType(IconTile)),
-        findsOneWidget,
+        findsNothing,
       );
     },
   );

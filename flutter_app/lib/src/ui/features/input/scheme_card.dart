@@ -562,8 +562,7 @@ class _Tile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (view.schemeKey == 'keytao' ||
-        controller.effectiveSchemeLogoPath(view.schemeKey) == null) {
+    if (controller.effectiveSchemeLogoPath(view.schemeKey) == null) {
       return IconTile.text(
         _schemeMarks[view.schemeKey] ?? view.name.characters.first,
         size: size,
