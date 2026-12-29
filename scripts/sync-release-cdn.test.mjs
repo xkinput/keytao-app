@@ -8,6 +8,7 @@ import {
   RELEASE_INDEX_KEY,
   compareSemver,
   computeLatestTrackTags,
+  formatReleaseNotes,
   parseAppReleaseTag,
   selectReleasesToMirror,
   syncAppReleaseCdn,
@@ -248,4 +249,127 @@ test("a draft release gets its CDN entry from the tag, so an alpha is never stab
   )
   assert.ok(Date.parse(entry.publishedAt))
   assert.deepEqual(index.latest.flutter, { stable: null, alpha: "v3.1.0-alpha.1" })
+  assert.equal(entry.notes, "")
+})
+
+test("formatReleaseNotes cuts the download table, drops changelog link lines, and enforces the 8000-char line limit", () => {
+  const raw = [
+    "Intro line.\r",
+    "\r",
+    "**主题**\r",
+    "- 新主题\r",
+    "\r",
+    "**完整改动**：https://github.com/xkinput/keytao-app/compare/v1...v2\r",
+    "**Full Changelog**: https://github.com/xkinput/keytao-app/compare/v1...v2\r",
+    "\r",
+    "<!-- keytao-downloads:start -->\r",
+    "<table><tr><td>macOS</td></tr></table>\r",
+    "<!-- keytao-downloads:end -->\r",
+  ].join("\n")
+
+  assert.equal(formatReleaseNotes(raw), "Intro line.\n\n**主题**\n- 新主题")
+  assert.equal(formatReleaseNotes(null), "")
+  assert.equal(formatReleaseNotes(""), "")
+
+  const line = "a".repeat(3000)
+  const longText = `${line}\n${line}\n${line}`
+  const capped = formatReleaseNotes(longText)
+  assert.ok(capped.length <= 8000)
+  assert.equal(capped, `${line}\n${line}`)
+})
+
+test("draft release in a release run supplies notes while tag-derived metadata stays intact", async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-draft-notes-test-"))
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(tempDir, "keytao-app-4.0.0-alpha.3-macos-arm64.dmg"), "alpha3")
+
+  const storage = createMemoryStorage()
+  const draft = {
+    tag_name: "v4.0.0-alpha.3",
+    name: "Draft Title",
+    draft: true,
+    prerelease: false,
+    published_at: null,
+    html_url: "https://github.com/xkinput/keytao-app/releases/tag/untagged-abcdef",
+    body: "测试版说明\r\n\r\n**语音输入**\r\n- 离线识别\r\n\r\n**完整改动**：https://github.com/xkinput/keytao-app/compare/a...b\r\n\r\n<!-- keytao-downloads:start -->\r\n<table></table>",
+    assets: [],
+  }
+  const index = await syncAppReleaseCdn({
+    storage,
+    repo: "xkinput/keytao-app",
+    tag: "v4.0.0-alpha.3",
+    assetsDir: tempDir,
+    syncIndex: true,
+    fetchImpl: async () => new Response(JSON.stringify([draft]), { status: 200 }),
+  })
+  const [entry] = index.releases
+  assert.equal(entry.name, "KeyTao (Flutter) v4.0.0-alpha.3")
+  assert.equal(
+    entry.releaseUrl,
+    "https://github.com/xkinput/keytao-app/releases/tag/v4.0.0-alpha.3"
+  )
+  assert.equal(entry.notes, "测试版说明\n\n**语音输入**\n- 离线识别")
+})
+
+test("syncAppReleaseCdn refreshes notes for published entries and preserves notes when GitHub omits a tag", async () => {
+  const storage = createMemoryStorage()
+  const keyOld = "releases/app/v2.4.0/keytao-app-2.4.0-macos-arm64.dmg"
+  const keyKept = "releases/app/v2.3.0/keytao-app-2.3.0-macos-arm64.dmg"
+  storage.objects.set(keyOld, { buffer: Buffer.from("v240"), sha256: "a".repeat(64) })
+  storage.objects.set(keyKept, { buffer: Buffer.from("v230"), sha256: "b".repeat(64) })
+  await storage.putJson(RELEASE_INDEX_KEY, {
+    schemaVersion: 1,
+    releases: [
+      {
+        tag: "v2.4.0",
+        version: "2.4.0",
+        runtime: "flutter",
+        prerelease: false,
+        name: "Old Name",
+        publishedAt: "2026-12-20T00:00:00Z",
+        releaseUrl: "https://github.com/xkinput/keytao-app/releases/tag/v2.4.0",
+        notes: "stale notes",
+        assets: [{ name: "keytao-app-2.4.0-macos-arm64.dmg", size: 4, sha256: "a".repeat(64), key: keyOld, url: `https://dl.keytao.rea.ink/${keyOld}` }],
+      },
+      {
+        tag: "v2.3.0",
+        version: "2.3.0",
+        runtime: "flutter",
+        prerelease: false,
+        name: "KeyTao v2.3.0",
+        publishedAt: "2026-12-10T00:00:00Z",
+        releaseUrl: "https://github.com/xkinput/keytao-app/releases/tag/v2.3.0",
+        notes: "kept notes",
+        assets: [{ name: "keytao-app-2.3.0-macos-arm64.dmg", size: 4, sha256: "b".repeat(64), key: keyKept, url: `https://dl.keytao.rea.ink/${keyKept}` }],
+      },
+    ],
+  })
+
+  const index = await syncAppReleaseCdn({
+    storage,
+    repo: "xkinput/keytao-app",
+    syncIndex: true,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify([
+          {
+            tag_name: "v2.4.0",
+            name: "Updated Name",
+            draft: false,
+            prerelease: false,
+            published_at: "2026-12-21T00:00:00Z",
+            html_url: "https://github.com/xkinput/keytao-app/releases/tag/v2.4.0",
+            body: "Updated notes\n\n**Full Changelog**: https://example.invalid/compare\n<!-- keytao-downloads:start -->\ntable",
+            assets: [],
+          },
+        ]),
+        { status: 200 }
+      ),
+  })
+
+  const refreshed = index.releases.find(r => r.tag === "v2.4.0")
+  const kept = index.releases.find(r => r.tag === "v2.3.0")
+  assert.equal(refreshed.name, "Updated Name")
+  assert.equal(refreshed.notes, "Updated notes")
+  assert.equal(kept.notes, "kept notes")
 })

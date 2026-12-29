@@ -9693,6 +9693,7 @@ impl SseDecode for crate::api::types::AppUpdateDto {
         let mut var_runtime = <String>::sse_decode(deserializer);
         let mut var_channel = <String>::sse_decode(deserializer);
         let mut var_currentRuntime = <String>::sse_decode(deserializer);
+        let mut var_notes = <String>::sse_decode(deserializer);
         return crate::api::types::AppUpdateDto {
             has_update: var_hasUpdate,
             latest_version: var_latestVersion,
@@ -9703,6 +9704,7 @@ impl SseDecode for crate::api::types::AppUpdateDto {
             runtime: var_runtime,
             channel: var_channel,
             current_runtime: var_currentRuntime,
+            notes: var_notes,
         };
     }
 }
@@ -13454,6 +13456,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::AppUpdateDto {
             self.runtime.into_into_dart().into_dart(),
             self.channel.into_into_dart().into_dart(),
             self.current_runtime.into_into_dart().into_dart(),
+            self.notes.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -16097,6 +16100,7 @@ impl SseEncode for crate::api::types::AppUpdateDto {
         <String>::sse_encode(self.runtime, serializer);
         <String>::sse_encode(self.channel, serializer);
         <String>::sse_encode(self.current_runtime, serializer);
+        <String>::sse_encode(self.notes, serializer);
     }
 }
 

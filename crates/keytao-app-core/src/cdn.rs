@@ -85,6 +85,8 @@ pub struct CdnAppRelease {
     #[serde(default)]
     pub release_url: String,
     #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
     pub assets: Vec<CdnReleaseAsset>,
 }
 
