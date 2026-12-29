@@ -864,6 +864,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         return CGPoint(x: bounds.width * 0.35, y: config.candidateBarHeightDp * 0.5)
     }
     private var inlineCandidateViewport: CGRect = .zero
+    private var inlinePreeditRect: CGRect = .zero
     private var candidateScrollX: CGFloat = 0
     private var candidateContentWidth: CGFloat = 0
     private var candidateViewportWidth: CGFloat = 0
@@ -1623,7 +1624,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             candidateMenu = nil
             clearCandidateOrPanelTouchState()
         }
-        if isEnglishMode, hostTraits.autocapitalizationType == .allCharacters {
+        if isEnglishMode, !hasActiveComposition, hostTraits.autocapitalizationType == .allCharacters {
             shiftState = .locked
         }
         visibleRecentEmojis = visibleRecentList(recentEmojis)
@@ -2140,7 +2141,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         if candidateBarContent() == .candidates {
             let selected = Set(state.candidatePanel.candidates.filter(\.selected).map(\.index))
             for row in inlineCandidateRects {
-                placeCandidateGlass(row.rect, selected: selected.contains(row.identifierIndex))
+                let frame = (row.drawingRect ?? row.rect).intersection(inlineCandidateViewport)
+                if !frame.isNull && !frame.isEmpty {
+                    placeCandidateGlass(frame, selected: selected.contains(row.identifierIndex))
+                }
             }
         }
         if candidatePanelExpanded {
@@ -3032,7 +3036,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func finishCandidateOrPanelTouch(at point: CGPoint) {
+    func finishCandidateOrPanelTouch(at point: CGPoint) {
         if backspacePreviewDismissPressed || backspacePreviewDismissRect?.contains(gestureTouchStart) == true {
             let activate = backspacePreviewDismissPressed && backspacePreviewDismissRect?.contains(point) == true
             clearCandidateOrPanelTouchState()
@@ -4127,6 +4131,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .candidates:
             layoutInlineCandidateBar()
         default:
+            inlinePreeditRect = .zero
+            inlineCandidateViewport = .zero
             inlineCandidateRects = []
             candidateContentWidth = 0
             candidateViewportWidth = 0
@@ -4196,6 +4202,34 @@ final class KeyTaoIOSKeyboardView: UIView {
         return CGRect(x: 0, y: top, width: bounds.width, height: max(0, keyboardBottom() - top))
     }
 
+    private var displayedBarPreedit: String {
+        guard !state.isPackageSwitcher, !isEmojiSearching, voiceDisplayPhase == .idle else {
+            return ""
+        }
+        return state.candidatePanel.preedit ?? state.preedit
+    }
+
+    private var hasInlineBarPreedit: Bool {
+        !displayedBarPreedit.isEmpty
+    }
+
+    private func twoLineCandidateBarLayout() -> KeyTaoCandidateBarTwoLineLayout {
+        let baseLabel = theme.mobile.candidateBar.labelFontSize ?? 14
+        let baseComment: CGFloat
+        if let size = theme.mobile.candidateBar.commentFontSize, size.isFinite, size > 0 {
+            baseComment = size
+        } else {
+            baseComment = 12
+        }
+        return KeyTaoCandidateBarTwoLineLayout.compute(
+            barHeight: config.candidateBarHeightDp,
+            fontScale: config.candidateFontScale * theme.mobile.candidateBar.fontScale,
+            baseCandidateSize: 18,
+            baseLabelSize: baseLabel,
+            baseCommentSize: baseComment
+        )
+    }
+
     private func candidateBarContent() -> KeyTaoCandidateBarContent {
         let message = candidateBarMessage
         if candidateMenu != nil { return .candidateMenu }
@@ -4204,7 +4238,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if functionPanelActive { return .functionPanel }
         if isEmojiSearching { return .unifiedSearch }
         if !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() { return .fullHeightSymbolKeyboard }
-        if !state.candidatePanel.candidates.isEmpty { return .candidates }
+        if !state.candidatePanel.candidates.isEmpty || !displayedBarPreedit.isEmpty { return .candidates }
         if backspacePreviewText?.isEmpty == false { return .backspaceHint }
         if !candidatePanelExpanded, !hasActiveComposition, visibleClipboardSuggestion != nil {
             return .clipboardSuggestion
@@ -4442,9 +4476,22 @@ final class KeyTaoIOSKeyboardView: UIView {
             element.accessibilityLabel = group.title
             elements.append(element)
         }
+        if candidateBarContent() == .candidates, !displayedBarPreedit.isEmpty, !inlinePreeditRect.isEmpty {
+            let preeditElement = UIAccessibilityElement(accessibilityContainer: self)
+            preeditElement.accessibilityFrameInContainerSpace = inlinePreeditRect
+            preeditElement.accessibilityTraits = .staticText
+            preeditElement.accessibilityIdentifier = "keytao-preedit"
+            preeditElement.accessibilityLabel = displayedBarPreedit
+            elements.append(preeditElement)
+        }
         for candidate in candidateRects {
             let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
-            element.accessibilityFrameInContainerSpace = candidate.rect
+            if hasInlineBarPreedit, candidate.rect.minY < config.candidateBarHeightDp {
+                let visualFrame = (candidate.drawingRect ?? candidate.rect).intersection(inlineCandidateViewport)
+                element.accessibilityFrameInContainerSpace = visualFrame.isEmpty ? candidate.rect : visualFrame
+            } else {
+                element.accessibilityFrameInContainerSpace = candidate.rect
+            }
             // A candidate the runtime cannot select is still worth reading out,
             // but announcing it as a button would promise an action that the
             // controller is about to refuse.
@@ -4692,13 +4739,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         case .candidates:
             let aiBadgeReserve: CGFloat = isAiWorking ? 28 : 0
-            if let context = UIGraphicsGetCurrentContext() {
+            let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
+            if twoLine != nil, !inlinePreeditRect.isEmpty {
+                drawInlineBarPreedit(in: inlinePreeditRect)
+            }
+            if !inlineCandidateRects.isEmpty, let context = UIGraphicsGetCurrentContext() {
                 context.saveGState()
+                let clipY = twoLine?.candidateTop ?? inlineCandidateViewport.minY
+                let clipHeight = twoLine?.candidateHeight ?? inlineCandidateViewport.height
                 let clipRect = CGRect(
                     x: inlineCandidateViewport.minX,
-                    y: inlineCandidateViewport.minY,
+                    y: clipY,
                     width: max(0, inlineCandidateViewport.width - aiBadgeReserve),
-                    height: inlineCandidateViewport.height
+                    height: max(0, clipHeight)
                 )
                 UIBezierPath(rect: clipRect).addClip()
                 let items = candidateDrawItems(inlineOnly: true)
@@ -4716,7 +4769,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                     let plain = !candidate.selected && !pressed
                     if let separator, plain, let end = plainEnd {
                         separator.setFill()
-                        UIRectFillUsingBlendMode(CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - 11, width: 1, height: 22), .normal)
+                        let sepHeight = min(22, max(8, option.height - 6))
+                        UIRectFillUsingBlendMode(
+                            CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - sepHeight / 2, width: 1, height: sepHeight),
+                            .normal
+                        )
                     }
                     plainEnd = plain ? option.maxX : nil
                     drawCandidateOption(candidate, rect: option, pressed: pressed, stacked: stacked)
@@ -4725,8 +4782,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             if isAiWorking {
                 let badgeSize = min(18, max(12, config.candidateBarHeightDp - 10))
+                let badgeRight = inlineCandidateViewport.isEmpty
+                    ? candidateBarContentWidth - leftPadding
+                    : inlineCandidateViewport.maxX
+                let badgeLeft = inlineCandidateViewport.isEmpty ? leftPadding : inlineCandidateViewport.minX
                 let badgeRect = CGRect(
-                    x: max(inlineCandidateViewport.minX, inlineCandidateViewport.maxX - 14 - badgeSize / 2),
+                    x: max(badgeLeft, badgeRight - 14 - badgeSize / 2),
                     y: (config.candidateBarHeightDp - badgeSize) / 2,
                     width: badgeSize,
                     height: badgeSize
@@ -4761,28 +4822,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             break
         }
 
-        let preedit = state.candidatePanel.preedit ?? state.preedit
-        if !config.hostMarkedTextEnabled, !preedit.isEmpty {
-            let logo = logoRect()
-            theme.mobile.candidateBar.preeditBackground.uiColor.setFill()
-            UIBezierPath(rect: CGRect(x: leftPadding, y: 0, width: max(0, logo.minX - leftPadding - panelGap), height: barHeight)).fill()
-            drawText(
-                preedit,
-                in: CGRect(
-                    x: leftPadding,
-                    y: 0,
-                    width: max(0, logo.minX - leftPadding - panelGap),
-                    height: barHeight
-                ),
-                color: theme.mobile.candidateBar.preeditForeground.uiColor,
-                size: preeditSize,
-                weight: theme.font.weight,
-                alignment: .left
-            )
-            drawLogo(in: logo)
-            return
-        }
-
         if let context = UIGraphicsGetCurrentContext() {
             context.saveGState()
             UIBezierPath(rect: toolbarViewportRect()).addClip()
@@ -4792,6 +4831,75 @@ final class KeyTaoIOSKeyboardView: UIView {
             context.restoreGState()
         }
         if !isEmojiSearching { drawLogo(in: logoRect()) }
+    }
+
+    private func drawInlineBarPreedit(in rect: CGRect) {
+        let preedit = displayedBarPreedit
+        guard !preedit.isEmpty, !rect.isEmpty, let context = UIGraphicsGetCurrentContext() else { return }
+        let layout = twoLineCandidateBarLayout()
+        let weight: KeyTaoThemeFontWeight = theme.font.weight == .regular ? .regular : .medium
+        let font = themedFont(size: layout.preeditFontSize, weight: weight)
+        let barBg = effectiveCandidateBarBackgroundRgba()
+        let preeditBgColor = theme.mobile.candidateBar.preeditBackground
+        let hasBackgroundPill = preeditBgColor.alpha > 0
+        let pillPadX: CGFloat = hasBackgroundPill ? min(5, max(2, rect.height * 0.25)) : 0
+        let textLeadInset: CGFloat = hasBackgroundPill ? pillPadX : min(2, candidatePaddingX() * 0.25)
+        let availableTextWidth = max(0, rect.width - textLeadInset - pillPadX)
+        let measureAttributes: [NSAttributedString.Key: Any] = [.font: font]
+        let visible = keyTaoFitPreedit(
+            preedit,
+            cursor: state.cursor,
+            maxWidth: availableTextWidth,
+            measure: { ($0 as NSString).size(withAttributes: measureAttributes).width }
+        )
+        guard !visible.text.isEmpty else { return }
+
+        let textSize = (visible.text as NSString).size(withAttributes: measureAttributes)
+        let effectiveBg = hasBackgroundPill
+            ? KeyTaoColorMath.compositeOver(preeditBgColor.rgba, background: barBg)
+            : barBg
+        let fgColor = KeyTaoColorMath.readableForeground(
+            preferred: theme.mobile.candidateBar.preeditForeground.rgba,
+            over: effectiveBg,
+            fallbacks: [
+                theme.mobile.candidateBar.foreground.rgba,
+                theme.mobile.candidateBar.commentColor.rgba,
+                theme.mobile.keyboard.toolbar.foreground.rgba,
+            ],
+            minRatio: 4.5
+        ).uiColor
+
+        context.saveGState()
+        UIBezierPath(rect: rect).addClip()
+        if hasBackgroundPill {
+            let pillWidth = min(rect.width, ceil(textSize.width) + pillPadX * 2)
+            let pillRect = CGRect(x: rect.minX, y: rect.minY, width: pillWidth, height: rect.height)
+            preeditBgColor.uiColor.setFill()
+            UIBezierPath(roundedRect: pillRect, cornerRadius: min(4, rect.height / 2)).fill()
+        }
+        let textX = rect.minX + textLeadInset
+        let textY = rect.midY - textSize.height / 2
+        (visible.text as NSString).draw(
+            at: CGPoint(x: textX, y: textY),
+            withAttributes: [.font: font, .foregroundColor: fgColor]
+        )
+        if let caretOffset = visible.caretScalarOffset {
+            let prefix = String(visible.text.unicodeScalars.prefix(caretOffset))
+            let caretX = min(
+                rect.maxX - 1,
+                textX + (prefix as NSString).size(withAttributes: measureAttributes).width
+            )
+            let caretHeight = min(rect.height - 1, max(6, font.lineHeight * 0.85))
+            let caretRect = CGRect(
+                x: caretX,
+                y: rect.midY - caretHeight / 2,
+                width: max(1, pixel),
+                height: caretHeight
+            )
+            fgColor.withAlphaComponent(0.85).setFill()
+            UIBezierPath(roundedRect: caretRect, cornerRadius: 0.5).fill()
+        }
+        context.restoreGState()
     }
 
     func voiceBarRect() -> CGRect {
@@ -8680,9 +8788,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         candidateViewportWidth = viewport.width
         let items = candidateDrawItems(inlineOnly: true)
         let stacked = items.contains { belowComment($0) != nil }
+        let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
         let bar = candidateBarItemMetrics()
-        let candidateHeight = bar.itemHeight
-        let top = bar.itemTop
+        let candidateHeight = twoLine?.candidateHeight ?? bar.itemHeight
+        let top = twoLine?.candidateTop ?? bar.itemTop
         let itemWidths = items.map { candidateWidth($0, stacked: stacked) }
         candidateContentWidth = itemWidths.reduce(0, +) + gap * CGFloat(max(0, itemWidths.count - 1)) + trailingSpace
         coerceCandidateScroll()
@@ -8690,7 +8799,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         var rects: [CandidateRect] = []
         for (item, width) in zip(items, itemWidths) {
             let drawingRect = CGRect(x: x, y: top, width: width, height: candidateHeight)
-            let hitRect = drawingRect.intersection(viewport)
+            let touchRect = twoLine != nil
+                ? CGRect(x: x, y: 0, width: width, height: config.candidateBarHeightDp)
+                : drawingRect
+            let hitRect = touchRect.intersection(viewport)
             if !hitRect.isNull, hitRect.width > 0 {
                 rects.append(
                     CandidateRect(
@@ -8713,13 +8825,45 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func layoutInlineCandidateBar() {
-        guard let expand = candidateExpandRect else { return }
+        let leftPadding = panelGap * 1.5
+        let aiBadgeReserve: CGFloat = isAiWorking ? 28 : 0
+        let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
+        guard let expand = candidateExpandRect else {
+            inlineCandidateViewport = .zero
+            inlineCandidateRects = []
+            candidateContentWidth = 0
+            candidateViewportWidth = 0
+            if let twoLine {
+                let right = max(leftPadding, candidateBarContentWidth - leftPadding - aiBadgeReserve)
+                inlinePreeditRect = CGRect(
+                    x: leftPadding,
+                    y: twoLine.preeditTop,
+                    width: max(0, right - leftPadding),
+                    height: twoLine.preeditHeight
+                )
+            } else {
+                inlinePreeditRect = .zero
+            }
+            return
+        }
         let navigation = state.candidatePanel.navigation
         let bar = CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp)
         let layout = KeyTaoInlineCandidateBarLayout(bounds: bar, expand: expand, gap: panelGap,
             previousAvailable: capabilities.nativePaging && navigation.canGoPrevious,
             nextAvailable: capabilities.nativePaging && navigation.canGoNext)
         inlineCandidateViewport = layout.viewport
+        if let twoLine {
+            let preeditLeft = layout.viewport.minX
+            let preeditRight = max(preeditLeft, layout.viewport.maxX - aiBadgeReserve)
+            inlinePreeditRect = CGRect(
+                x: preeditLeft,
+                y: twoLine.preeditTop,
+                width: max(0, preeditRight - preeditLeft),
+                height: twoLine.preeditHeight
+            )
+        } else {
+            inlinePreeditRect = .zero
+        }
         inlineCandidateRects = inlineCandidateLayout(trailingSpace: layout.trailingSpace)
         if let rect = layout.previous {
             let command = KeyTaoKeyCommand(type: KeyTaoCommandType.previousCandidatePage, value: nil, fallbackValue: nil)
@@ -9309,11 +9453,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return []
         }
         let barHeight = config.candidateBarHeightDp
-        if !state.candidatePanel.candidates.isEmpty {
-            return []
-        }
-        let preedit = state.candidatePanel.preedit ?? state.preedit
-        if !config.hostMarkedTextEnabled, !preedit.isEmpty {
+        if !state.candidatePanel.candidates.isEmpty || !displayedBarPreedit.isEmpty {
             return []
         }
         let bar = candidateBarItemMetrics()
@@ -9890,14 +10030,17 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func inlineCandidateHeight(stacked: Bool) -> CGFloat {
         _ = stacked
+        if hasInlineBarPreedit {
+            return twoLineCandidateBarLayout().candidateHeight
+        }
         return candidateBarItemMetrics().itemHeight
     }
 
     private func stackedCandidateTextScale() -> CGFloat {
         let textHeight = themedFont(size: candidateTextSize(), weight: theme.font.weight).lineHeight
         let commentHeight = themedFont(size: candidateCommentSize(), weight: theme.font.weight).lineHeight
-        let availableHeight = inlineCandidateHeight(stacked: true) - 5
-        return max(0, min(1, availableHeight / (textHeight + commentHeight)))
+        let availableHeight = max(1, inlineCandidateHeight(stacked: true) - (hasInlineBarPreedit ? 2 : 5))
+        return max(0, min(1, availableHeight / max(1, textHeight + commentHeight)))
     }
 
     private func toolbarChipWidth(_ action: ToolbarAction, horizontalPadding: CGFloat = 22, minimumWidth: CGFloat? = nil) -> CGFloat {
@@ -12449,17 +12592,26 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func candidateTextSize() -> CGFloat {
+        if hasInlineBarPreedit {
+            return twoLineCandidateBarLayout().candidateFontSize
+        }
         let desired = 20 * config.candidateFontScale * theme.mobile.candidateBar.fontScale
         return max(10, min(desired, candidateFontHeightLimit()))
     }
 
     private func candidateLabelSize() -> CGFloat {
+        if hasInlineBarPreedit {
+            return twoLineCandidateBarLayout().candidateLabelSize
+        }
         let desired = (theme.mobile.candidateBar.labelFontSize ?? 14) * config.candidateFontScale
             * theme.mobile.candidateBar.fontScale
         return max(9, min(desired, candidateFontHeightLimit() * 0.76))
     }
 
     private func candidateCommentSize() -> CGFloat {
+        if hasInlineBarPreedit {
+            return twoLineCandidateBarLayout().candidateCommentSize
+        }
         if let size = theme.mobile.candidateBar.commentFontSize, size.isFinite, size > 0 {
             return min(size, candidateFontHeightLimit())
         }

@@ -138,11 +138,36 @@ do {
         }
     }
 
-    // Candidate bar item frames match barGeometry (bar - 2 * inset, centred).
+    // Candidate bar item frames without preedit match barGeometry (bar - 2 * inset, centred).
     var candCfg = config
     candCfg.keyboardHeightDp = 280
     candCfg.candidateBarHeightDp = 50
     candCfg.verticalGapDp = 6
+    let singleLineState = KeyTaoImeState(
+        preedit: "", cursor: 0, selStart: 0, selEnd: 0,
+        candidates: [KeyTaoCandidate(text: "你", comment: nil), KeyTaoCandidate(text: "拟", comment: nil)],
+        highlightedCandidateIndex: 0, pageSize: 5, page: 0, isLastPage: true,
+        committed: "", selectKeys: "", asciiMode: false, schemaName: "键道6", accepted: true,
+        candidatePanel: KeyTaoPanelModel(
+            preedit: nil,
+            candidates: [
+                KeyTaoPanelCandidate(index: 0, label: "1", text: "你", comment: nil, selected: true),
+                KeyTaoPanelCandidate(index: 1, label: "2", text: "拟", comment: nil, selected: false),
+            ],
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+    )
+    let singleLineView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: singleLineState)
+    singleLineView.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    singleLineView.layoutSubviews()
+    let singleElems = (singleLineView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let singleCand = singleElems.first { $0.accessibilityLabel == "你" }!
+    let singleFirstKey = singleElems.first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "q" }!
+    expectNear(singleCand.accessibilityFrameInContainerSpace.height, 38, "single-line candidate height = bar - 2*inset = 38")
+    expectNear(singleCand.accessibilityFrameInContainerSpace.minY, 6, "single-line candidate centred at inset 6")
+    expectNear(singleFirstKey.accessibilityFrameInContainerSpace.minY - singleCand.accessibilityFrameInContainerSpace.maxY, 6, "gap below single-line candidate equals row gap 6")
+
+    // With an active code, the bar uses the two-line layout without moving the keyboard rows.
     let candState = KeyTaoImeState(
         preedit: "ni", cursor: 2, selStart: 0, selEnd: 0,
         candidates: [KeyTaoCandidate(text: "你", comment: nil), KeyTaoCandidate(text: "拟", comment: nil)],
@@ -161,11 +186,47 @@ do {
     candView.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
     candView.layoutSubviews()
     let candElems = (candView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let preeditElem = candElems.first { $0.accessibilityIdentifier == "keytao-preedit" }
+    expect(preeditElem?.accessibilityLabel == "ni", "VoiceOver exposes active preedit code")
     let firstCand = candElems.first { $0.accessibilityLabel == "你" }!
     let firstKey = candElems.first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "q" }!
-    expectNear(firstCand.accessibilityFrameInContainerSpace.height, 38, "inline candidate height = bar - 2*inset = 38")
-    expectNear(firstCand.accessibilityFrameInContainerSpace.minY, 6, "inline candidate centred at inset 6")
-    expectNear(firstKey.accessibilityFrameInContainerSpace.minY - firstCand.accessibilityFrameInContainerSpace.maxY, 6, "gap below candidate equals row gap 6")
+    let twoLine = KeyTaoCandidateBarTwoLineLayout.compute(barHeight: 50, fontScale: 1.0)
+    expectNear(preeditElem!.accessibilityFrameInContainerSpace.minY, twoLine.preeditTop, "preedit sits at top of candidate bar")
+    expectNear(preeditElem!.accessibilityFrameInContainerSpace.height, twoLine.preeditHeight, "preedit line height is 14pt on 50pt bar")
+    expectNear(firstCand.accessibilityFrameInContainerSpace.minY, twoLine.candidateTop, "candidate sits below preedit")
+    expectNear(firstCand.accessibilityFrameInContainerSpace.height, twoLine.candidateHeight, "candidate line height is 30pt on 50pt bar")
+    expect(preeditElem!.accessibilityFrameInContainerSpace.maxY < firstCand.accessibilityFrameInContainerSpace.minY, "preedit and candidate never overlap")
+    expectNear(firstKey.accessibilityFrameInContainerSpace.minY, singleFirstKey.accessibilityFrameInContainerSpace.minY, "keyboard rows do not jump when code appears")
+
+    // Code with no candidates keeps the code at its place and leaves the rest empty (no toolbar).
+    let noCandState = KeyTaoImeState(
+        preedit: "zzzz", cursor: 4, selStart: 0, selEnd: 0,
+        candidates: [], highlightedCandidateIndex: 0, pageSize: 5, page: 0, isLastPage: true,
+        committed: "", selectKeys: "", asciiMode: false, schemaName: "键道6", accepted: true,
+        candidatePanel: KeyTaoPanelModel(
+            preedit: "zzzz",
+            candidates: [],
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+    )
+    let noCandView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: noCandState)
+    noCandView.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    noCandView.layoutSubviews()
+    let noCandElems = (noCandView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let noCandPreedit = noCandElems.first { $0.accessibilityIdentifier == "keytao-preedit" }
+    expect(noCandPreedit?.accessibilityLabel == "zzzz", "code without candidates stays exposed to VoiceOver")
+    expectNear(noCandPreedit!.accessibilityFrameInContainerSpace.minY, preeditElem!.accessibilityFrameInContainerSpace.minY, "code without candidates keeps exact top y")
+    expectNear(noCandPreedit!.accessibilityFrameInContainerSpace.minX, preeditElem!.accessibilityFrameInContainerSpace.minX, "code without candidates keeps exact left x")
+    expect(!noCandElems.contains { ($0.accessibilityIdentifier ?? "").hasPrefix("keytao-toolbar-") }, "code without candidates hides idle toolbar")
+
+    // Package switcher never duplicates a preedit line.
+    var pkgState = candState
+    pkgState.schemaId = ".keytao_packages"
+    let pkgView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: pkgState)
+    pkgView.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    pkgView.layoutSubviews()
+    let pkgElems = (pkgView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(!pkgElems.contains { $0.accessibilityIdentifier == "keytao-preedit" }, "package switcher does not show inline preedit")
 
     // Split layout uses the exact same even row stack.
     let splitView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: .empty)
@@ -2110,6 +2171,84 @@ do {
     }
     expect(darkSignPixels > 10,
            "pressed toolbar button on ridge light must draw dark readable sign (#2F2A25), got darkSignPixels=\(darkSignPixels)")
+}
+
+// =========================================================================
+// 12. Floating-code iOS: full-height candidate touch area + Trap 4 guard
+// =========================================================================
+do {
+    // Full-height candidate touch area: tapping y=2 (top of candidate bar, over preedit)
+    // still selects the candidate underneath it.
+    let spy = SpyDelegate()
+    var cfg = config
+    cfg.keyboardHeightDp = 260
+    cfg.candidateBarHeightDp = 50
+    let state = KeyTaoImeState(
+        preedit: "jin tian", cursor: 8, selStart: 0, selEnd: 8,
+        candidates: [KeyTaoCandidate(text: "今天", comment: nil), KeyTaoCandidate(text: "进", comment: nil)],
+        highlightedCandidateIndex: 0, pageSize: 5, page: 0, isLastPage: true,
+        committed: "", selectKeys: "", asciiMode: false, schemaName: "拼音", accepted: true,
+        candidatePanel: KeyTaoPanelModel(
+            preedit: "jin tian",
+            candidates: [
+                KeyTaoPanelCandidate(index: 0, label: "1", text: "今天", comment: nil, selected: true),
+                KeyTaoPanelCandidate(index: 1, label: "2", text: "进", comment: nil, selected: false),
+            ],
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+    )
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: state)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 310)
+    kb.layoutSubviews()
+    let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let cand0 = elems.first { $0.accessibilityIdentifier == "keytao-candidate-0" }!
+    let topTap = CGPoint(x: cand0.accessibilityFrameInContainerSpace.midX, y: 2)
+    expect(kb.beginAuxiliaryTouch(at: topTap), "tap at y=2 over preedit starts candidate touch")
+    kb.finishCandidateOrPanelTouch(at: topTap)
+    expect(spy.selectedCandidates.count == 1 && spy.selectedCandidates[0].index == 0,
+           "tapping y=2 over preedit selects candidate 0 (full-height hit area)")
+
+    // Trap 4: while a code is open, backspace gestures, cursor/selection, undo, copy/cut/paste
+    // edit or stay inside the code and NEVER delete, insert, mark, or move host text.
+    final class Trap4Proxy: NSObject, UITextDocumentProxy {
+        var documentContextBeforeInput: String? = "保留原文"
+        var documentContextAfterInput: String? = "后续"
+        var selectedText: String? = "选区"
+        var documentInputMode: UITextInputMode? = nil
+        var documentIdentifier: UUID = UUID()
+        var hasText: Bool { true }
+        var mutations = 0
+        func adjustTextPosition(byCharacterOffset offset: Int) { mutations += 1 }
+        func insertText(_ text: String) { mutations += 1 }
+        func deleteBackward() { mutations += 1 }
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) { mutations += 1 }
+        func unmarkText() { mutations += 1 }
+    }
+    final class Trap4VC: KeyTaoKeyboardViewController {
+        let fakeProxy = Trap4Proxy()
+        override var textDocumentProxy: UITextDocumentProxy { fakeProxy }
+        override var hasFullAccess: Bool { false }
+    }
+    let vc = Trap4VC()
+    vc.installKeyboardViewForTesting(kb)
+    vc.setCurrentStateForTesting(state)
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "begin", fallbackValue: nil))
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "delete", fallbackValue: nil))
+    vc.setCurrentStateForTesting(state)
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteSegment", fallbackValue: nil))
+    vc.setCurrentStateForTesting(state)
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteAll", fallbackValue: nil))
+    vc.setCurrentStateForTesting(state)
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "select", fallbackValue: "3"))
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "commitSelection", fallbackValue: nil))
+    vc.setCurrentStateForTesting(state)
+    for editAction in ["cursorLeft", "cursorRight", "lineStart", "lineEnd", "forwardDelete", "deleteWord", "undo", "redo", "copy", "cut", "paste", "pasteText"] {
+        vc.setCurrentStateForTesting(state)
+        vc.handleCommandForTesting(KeyTaoKeyCommand.edit(editAction, fallbackValue: "剪贴板文本"))
+    }
+    expect(vc.fakeProxy.mutations == 0,
+           "Trap 4: backspace gestures, cursor/selection, undo and clipboard actions while composing never mutate host text (got \(vc.fakeProxy.mutations))")
 }
 
 print("PASS: RimeSwitchPanelTests")
