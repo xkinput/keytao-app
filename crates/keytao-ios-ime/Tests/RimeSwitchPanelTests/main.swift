@@ -3073,6 +3073,8 @@ do {
                        "[\(device)] keyboard view does not invalidate the bubble rect above key 'a'")
                 expect(!v.overlayInvalidatedRectsForTesting.isEmpty && v.overlayInvalidatedRectsForTesting.allSatisfy { $0.contains(bubbleRect) && $0.width * $0.height < 12000 },
                        "[\(device)] overlay DOWN invalidates only bubble bounds (got \(v.overlayInvalidatedRectsForTesting))")
+                expect(kbDownArea > 0 && ovDownArea > 0 && kbDownArea + ovDownArea < width * height * 0.1,
+                       "[\(device)] combined key+overlay DOWN area stays well below full-view redraw")
 
                 v.touchUpForTesting(id: id1, at: CGPoint(x: aRect.midX, y: aRect.midY), timestamp: 1.05)
                 expect(v.overlayFullRedrawCountForTesting == 0 && v.keyboardFullRedrawCountForTesting == 0,
@@ -3101,6 +3103,47 @@ do {
             }
             expect(KeyTaoIOSTextMetrics.uncachedFittedFontCount == countAfterFirst,
                    "fittedFont cache must prevent re-measuring on repeated frames")
+        }
+
+        // Fault 7: keyboard, variant or row change clears active touches/preview/panel;
+        // a setting-only config reload preserves active typing touches.
+        do {
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let aRect = (v.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "あ行" }!
+                .accessibilityFrameInContainerSpace
+            let aCenter = CGPoint(x: aRect.midX, y: aRect.midY)
+
+            // Setting-only reload preserves held preview touch.
+            let tKeep = NSObject(); let keepID = ObjectIdentifier(tKeep)
+            v.touchDownForTesting(id: keepID, at: aCenter, timestamp: 1.0)
+            expect(v.hasActiveKeyTouchForTesting && !v.feedbackOverlayViewForTesting.isHidden, "preview active before setting reload")
+            var settingsOnly = jp12Cfg
+            settingsOnly.hapticsEnabled.toggle()
+            settingsOnly.keyHintVisible.toggle()
+            v.update(config: settingsOnly)
+            expect(v.hasActiveKeyTouchForTesting && v.previewTextForTesting(id: keepID) == "あ" && !v.feedbackOverlayViewForTesting.isHidden,
+                   "setting-only config reload must keep active touch and preview alive")
+
+            // Variant switch at same keyboardHeightScale clears active touch and hides preview overlay.
+            v.update(config: jp26Cfg)
+            expect(!v.hasActiveKeyTouchForTesting && v.feedbackOverlayViewForTesting.isHidden,
+                   "variant switch at same keyboardHeightScale must clear active touch and hide overlay")
+
+            // Keyboard switch clears open long-press alternate panel too.
+            v.update(config: jp12Cfg)
+            v.layoutSubviews()
+            let tPanel = NSObject(); let panelID = ObjectIdentifier(tPanel)
+            v.touchDownForTesting(id: panelID, at: aCenter, timestamp: 2.0)
+            v.triggerLongPressForTesting(id: panelID)
+            expect(v.alternatePanelRectForTesting(id: panelID) != nil && !v.feedbackOverlayViewForTesting.isHidden,
+                   "long-press panel open before keyboard switch")
+            v.update(config: strokeCfg)
+            expect(!v.hasActiveKeyTouchForTesting && v.alternatePanelRectForTesting(id: panelID) == nil && v.feedbackOverlayViewForTesting.isHidden,
+                   "keyboard switch must clear open alternate panel and hide overlay")
         }
     }
 }

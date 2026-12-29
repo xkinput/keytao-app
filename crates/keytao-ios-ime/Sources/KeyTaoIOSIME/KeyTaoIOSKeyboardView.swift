@@ -1234,7 +1234,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(config: KeyTaoIOSImeConfig) {
-        if self.config.keyboardHeightScale != config.keyboardHeightScale {
+        if self.config.requiresTouchReset(for: config) {
             clearActiveTouches()
             keyRects = []
             keyRectsCategorized = false

@@ -276,6 +276,43 @@ do {
     expect(loaded?.hapticsEnabled, false, "runtime settings keep hapticsEnabled alongside legacy hostMarkedText")
 }
 
+// Section G: Config reload touch-reset rule (layout change clears touches; setting reload preserves them).
+do {
+    let base = KeyTaoIOSImeConfig.fallback
+
+    var settingReload = base
+    settingReload.hapticsEnabled.toggle()
+    settingReload.keySoundEnabled.toggle()
+    settingReload.keyHintVisible.toggle()
+    settingReload.candidateFontScale = 1.2
+    settingReload.swipeThresholdDp = 40
+    expect(base.requiresTouchReset(for: settingReload), false, "setting-only reload must not clear active touches")
+
+    var keyboardChange = base
+    keyboardChange.id = "keytao.japanese"
+    expect(base.requiresTouchReset(for: keyboardChange), true, "keyboard id change clears active touches")
+
+    var variantChange = base
+    variantChange.variantId = "semicolon"
+    expect(base.requiresTouchReset(for: variantChange), true, "variant change clears active touches")
+
+    var rowsChange = base
+    rowsChange.rows[0][0].label = "X"
+    expect(base.requiresTouchReset(for: rowsChange), true, "rows change clears active touches")
+
+    var asciiRowsChange = base
+    asciiRowsChange.asciiRows = [[KeyTaoKeySpec(label: "Q")]]
+    expect(base.requiresTouchReset(for: asciiRowsChange), true, "asciiRows change clears active touches")
+
+    var numberRowToggle = base
+    numberRowToggle.numberRowEnabled.toggle()
+    expect(base.requiresTouchReset(for: numberRowToggle), true, "numberRow toggle clears active touches")
+
+    var heightScaleChange = base
+    heightScaleChange.keyboardHeightScale = 115
+    expect(base.requiresTouchReset(for: heightScaleChange), true, "keyboardHeightScale change clears active touches")
+}
+
 // Section H: Guard against SF Symbols (`systemName:`) and system-font icon characters across iOS IME sources.
 do {
     let sourcesDir = URL(fileURLWithPath: #filePath)

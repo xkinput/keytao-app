@@ -467,6 +467,21 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         CGFloat(keyboardHeightScale) / 100
     }
 
+    /// Whether updating to `other` changes the keyboard layout so in-flight
+    /// touches, previews, and alternate panels must be cleared.
+    public func requiresTouchReset(for other: KeyTaoIOSImeConfig) -> Bool {
+        keyboardHeightScale != other.keyboardHeightScale
+            || id != other.id
+            || variantId != other.variantId
+            || numberRowEnabled != other.numberRowEnabled
+            || numberRow != other.numberRow
+            || rows != other.rows
+            || asciiRows != other.asciiRows
+            || numberRows != other.numberRows
+            || symbolRows != other.symbolRows
+            || customRows != other.customRows
+    }
+
     private enum CodingKeys: String, CodingKey {
         case keyboardHeightDp
         case candidateBarHeightDp
