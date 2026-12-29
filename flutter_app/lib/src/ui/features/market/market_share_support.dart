@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart' show activeVariantOf;
 import '../../../rust/api/market.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
@@ -325,6 +326,7 @@ Widget buildMarketThemeKeyboardPreview({
   final keyboard =
       controller.keyboards.where((k) => k.current).firstOrNull ??
       controller.keyboards.firstOrNull;
+  final activeVariant = keyboard == null ? null : activeVariantOf(keyboard);
   return CandidatePanelPreview(
     userRoot: controller.info.userRoot,
     fontCatalog: SystemFontCatalog.forController(controller),
@@ -340,7 +342,8 @@ Widget buildMarketThemeKeyboardPreview({
     showKeyboardCandidates: true,
     editorPreview: true,
     keyboardSettings: controller.androidSettings,
-    keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
+    keyboardLayoutJsonOverride:
+        activeVariant?.previewLayoutJson ?? keyboard?.previewLayoutJson,
     spaceVoiceAvailable: controller.previewSpaceVoiceAvailable,
     keyboardSchemeName: previewSchemeName(controller),
     keyboardLogo: SchemaLogo(controller: controller, size: 28),

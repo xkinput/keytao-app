@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart' show keyboardBaseId;
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/market.dart' as market;
 import '../../../rust/api/market.dart'
@@ -162,7 +163,9 @@ class MarketState extends ChangeNotifier {
     if (rec == null) return false;
     if (rec.kind == MarketKindDto.keyboard &&
         controller.keyboards.isNotEmpty &&
-        !controller.keyboards.any((k) => k.id == rec.localId)) {
+        !controller.keyboards.any(
+          (k) => k.id == keyboardBaseId(rec.localId),
+        )) {
       return false;
     }
     return true;
@@ -184,7 +187,9 @@ class MarketState extends ChangeNotifier {
       final activeId = controller.activeThemeId ?? _cachedActiveThemeId;
       return activeId != null && rec.localId == activeId;
     }
-    return controller.keyboards.any((k) => k.id == rec.localId && k.current);
+    return controller.keyboards.any(
+      (k) => k.id == keyboardBaseId(rec.localId) && k.current,
+    );
   }
 
   void _onControllerChanged() {
@@ -677,7 +682,9 @@ class MarketState extends ChangeNotifier {
           controller.notifyThemeLibraryChanged();
         }
       } else if (result.disposition != 'alreadyInstalled' ||
-          !controller.keyboards.any((k) => k.id == result.localId)) {
+          !controller.keyboards.any(
+            (k) => k.id == keyboardBaseId(result.localId),
+          )) {
         await controller.reloadKeyboardLibrary();
       }
       if (_disposed) return result;

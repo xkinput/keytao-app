@@ -5,6 +5,7 @@ import 'package:forui/forui.dart' show FTooltip;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart';
 import '../../../app/strings.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
@@ -138,24 +139,32 @@ class _KeyboardsState extends State<_Keyboards> {
   /// The keyboard that is being switched to.
   String? _applying;
 
-  Future<void> _apply(KeyboardSummaryDto keyboard) async {
+  Future<void> _apply(
+    KeyboardSummaryDto keyboard, {
+    KeyboardVariantSummaryDto? variant,
+  }) async {
+    final targetId = variant?.id ?? keyboard.id;
+    final label = variant == null
+        ? keyboard.name
+        : keyboardVariantDisplayName(keyboard.name, variant.name);
     setState(() => _applying = keyboard.id);
     // The page shows the error of the controller when this fails.
-    final done = await widget.controller.applyKeyboardProfile(keyboard.id);
+    final done = await widget.controller.applyKeyboardProfile(targetId);
     if (!mounted) return;
     setState(() => _applying = null);
-    if (done) showToast(context, '已切换为 ${keyboard.name}');
+    if (done) showToast(context, '已切换为 $label');
   }
 
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
     final free = !c.busy && _applying == null;
-    final recommended = {for (final board in c.recommendedKeyboards) board.id};
-    final boards = [
-      ...c.keyboards.where((board) => recommended.contains(board.id)),
-      ...c.keyboards.where((board) => !recommended.contains(board.id)),
-    ];
+    final recommended = {
+      for (final board in c.recommendedKeyboards) keyboardBaseId(board.id),
+    };
+    final boards = c.keyboards;
+    final active = boards.where((board) => board.current).firstOrNull;
+    final activeVariant = active == null ? null : activeVariantOf(active);
     final theme = keyboardPreviewTheme(context, c);
     final schemeName = keyboardSchemeName(c);
     return PageSection(
@@ -176,49 +185,80 @@ class _KeyboardsState extends State<_Keyboards> {
             enabled: false,
             child: AppCard(children: [Skeleton(label: '正在加载键盘方案…')]),
           )
-        else
+        else ...[
           _CardRow(
             key: const ValueKey('keyboard-profile-grid'),
             current: boards.indexWhere((board) => board.current),
             children: [
               for (final board in boards)
-                (width) => _PictureCard(
-                  key: ValueKey('keyboard-card-${board.id}'),
-                  width: width,
-                  name: board.name,
-                  recommended: recommended.contains(board.id),
-                  current: board.current,
-                  busy: _applying == board.id,
-                  onPress: !free
-                      ? null
-                      : board.current
-                      ? () {}
-                      : () => _apply(board),
-                  onEdit: free
-                      ? () => openKeyboardEditor(context, c, id: board.id)
-                      : null,
-                  picture: ExcludeSemantics(
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: AppPalette.of(context).stageFill,
-                        borderRadius: const BorderRadius.vertical(
-                          top: Radius.circular(AppRadius.md),
+                (width) {
+                  final shown = activeVariantOf(board);
+                  return _PictureCard(
+                    key: ValueKey('keyboard-card-${board.id}'),
+                    width: width,
+                    name: board.name,
+                    recommended: recommended.contains(board.id),
+                    current: board.current,
+                    busy: _applying == board.id,
+                    onPress: !free
+                        ? null
+                        : board.current
+                        ? () {}
+                        : () => _apply(board),
+                    onEdit: free
+                        ? () => openKeyboardEditor(
+                            context,
+                            c,
+                            id: shown?.id ?? board.id,
+                          )
+                        : null,
+                    picture: ExcludeSemantics(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: AppPalette.of(context).stageFill,
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(AppRadius.md),
+                          ),
                         ),
-                      ),
-                      child: FittedBox(
-                        child: KeyboardPicture(
-                          controller: c,
-                          theme: theme,
-                          schemeName: schemeName,
-                          layoutJson: board.previewLayoutJson,
-                          mnemonics: showsMnemonics(board),
+                        child: FittedBox(
+                          child: KeyboardPicture(
+                            controller: c,
+                            theme: theme,
+                            schemeName: schemeName,
+                            layoutJson:
+                                shown?.previewLayoutJson ??
+                                board.previewLayoutJson,
+                            mnemonics: showsMnemonics(board, variant: shown),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ),
+                  );
+                },
             ],
           ),
+          if (active != null && active.variants.isNotEmpty)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Segmented<String>(
+                key: ValueKey('keyboard-section-variants-${active.id}'),
+                label: '${active.name}变体',
+                full: WidthClass.of(context) == WidthClass.compact,
+                options: {
+                  for (final variant in active.variants)
+                    variant.id: variant.name,
+                },
+                value: activeVariant?.id,
+                onChanged: !free
+                    ? null
+                    : (nextId) {
+                        if (nextId == activeVariant?.id) return;
+                        final next = variantOf(active, nextId);
+                        if (next != null) _apply(active, variant: next);
+                      },
+              ),
+            ),
+        ],
       ],
     );
   }

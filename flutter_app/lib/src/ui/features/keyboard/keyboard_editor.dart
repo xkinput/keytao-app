@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../app/keyboard_variants.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
@@ -58,12 +59,15 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   @override
   late final controller = widget.controller;
 
-  /// The keyboard to load, also after a failure.
-  late String _id =
-      widget.initialKeyboardId ??
-      controller.keyboards.where((k) => k.current).firstOrNull?.id ??
-      controller.keyboards.firstOrNull?.id ??
-      'keytao.qwerty26';
+  /// The keyboard (or keyboard#variant) to load, also after a failure.
+  late String _id = () {
+    if (widget.initialKeyboardId case final initial?) return initial;
+    final board =
+        controller.keyboards.where((k) => k.current).firstOrNull ??
+        controller.keyboards.firstOrNull;
+    if (board == null) return 'keytao.qwerty26';
+    return activeVariantOf(board)?.id ?? board.id;
+  }();
 
   KeyboardDocumentDto? _doc;
   KeyboardDraft? _draft;
@@ -79,10 +83,28 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     _load(_id);
   }
 
-  KeyboardSummaryDto? get _summary =>
-      controller.keyboards.where((k) => k.id == _id).firstOrNull;
+  String get _baseId => keyboardBaseId(_id);
 
-  bool get _isCurrent => _summary?.current ?? _doc?.current ?? false;
+  String? get _variantId => keyboardVariantId(_id);
+
+  KeyboardSummaryDto? get _summary =>
+      controller.keyboards.where((k) => k.id == _baseId).firstOrNull;
+
+  KeyboardVariantSummaryDto? get _variant {
+    final summary = _summary;
+    if (summary == null || summary.variants.isEmpty) return null;
+    return variantOf(summary, _id);
+  }
+
+  String get _title {
+    final baseName = _draft?.name ?? _summary?.name ?? _doc?.name;
+    if (baseName == null || baseName.isEmpty) return '键盘详情与编辑';
+    final variantName = _variant?.name;
+    return keyboardVariantDisplayName(baseName, variantName);
+  }
+
+  bool get _isCurrent =>
+      _variant?.current ?? _summary?.current ?? _doc?.current ?? false;
 
   bool get _dirty => _draft?.dirty ?? false;
 
@@ -101,14 +123,20 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     });
     try {
       final doc = await controller.getKeyboardDocument(id);
+      final resolvedId =
+          keyboardVariantId(doc.id) == null &&
+              keyboardVariantId(id) != null &&
+              keyboardBaseId(doc.id) == keyboardBaseId(id)
+          ? id
+          : doc.id;
       _update(() {
-        _id = doc.id;
+        _id = resolvedId;
         _doc = doc;
         if (sent == null) {
-          _draft = KeyboardDraft(doc.id, doc.layoutJson);
+          _draft = KeyboardDraft(resolvedId, doc.layoutJson);
           _open = null;
         } else {
-          _draft!.rebase(doc.id, doc.layoutJson, sent: sent);
+          _draft!.rebase(resolvedId, doc.layoutJson, sent: sent);
         }
       });
     } catch (failure) {
@@ -142,9 +170,16 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
         apply: true,
       );
       draft.dirty = jsonEncode(draft.layout) != sent;
-      await _load(saved.id, sent: sent);
+      final suffix = keyboardVariantId(id);
+      final nextId =
+          keyboardVariantId(saved.id) == null &&
+              suffix != null &&
+              saved.variants.any((v) => keyboardVariantId(v.id) == suffix)
+          ? '${saved.id}#$suffix'
+          : saved.id;
+      await _load(nextId, sent: sent);
       controller.showToast(
-        saved.id == id
+        keyboardBaseId(saved.id) == keyboardBaseId(id)
             ? '已保存「${saved.name}」'
             : '已保存为自定义键盘「${saved.name}」${saved.current ? '并启用' : ''}',
       );
@@ -163,22 +198,28 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   Future<void> _duplicate() async {
     if (!await _mayLeave() || !mounted) return;
     await perform(() async {
-      final copy = await controller.duplicateKeyboardProfile(_id);
+      final suffix = _variantId;
+      final copy = await controller.duplicateKeyboardProfile(_baseId);
       if (!mounted) return;
-      await _load(copy.id);
+      final nextId =
+          suffix != null &&
+              copy.variants.any((v) => keyboardVariantId(v.id) == suffix)
+          ? '${copy.id}#$suffix'
+          : copy.id;
+      await _load(nextId);
       say('已创建副本「${copy.name}」');
     });
   }
 
   Future<void> _rename() => perform(() async {
-    final name = await renameKeyboard(_id, _draft!.name);
+    final name = await renameKeyboard(_baseId, _draft!.name);
     if (name != null && mounted) {
       setState(() => _draft!.layout['name'] = name);
     }
   });
 
   Future<void> _delete() => perform(() async {
-    if (!await deleteKeyboard(_id, _draft!.name) || !mounted) return;
+    if (!await deleteKeyboard(_baseId, _draft!.name) || !mounted) return;
     Navigator.pop(context);
   });
 
@@ -435,10 +476,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       ask: () async => !_saving && await _mayLeave(),
       child: PageScaffold(
         key: const ValueKey('keyboard-detail-page'),
-        title: switch (draft?.name ?? _summary?.name) {
-          null || '' => '键盘详情与编辑',
-          final name => name,
-        },
+        title: _title,
         onBack: () => Navigator.maybePop(context),
         gap: AppSpace.s16,
         actions: _failed ? const [] : _actions(wide: wide),
@@ -535,9 +573,9 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
           builtIn: builtIn,
           onDuplicate: _duplicate,
           onRename: _rename,
-          onShareToMarket: () => shareKeyboardToMarket(_id),
-          onCopy: () => perform(() => exportKeyboard(_id, copy: true)),
-          onExport: () => perform(() => exportKeyboard(_id)),
+          onShareToMarket: () => shareKeyboardToMarket(_baseId),
+          onCopy: () => perform(() => exportKeyboard(_baseId, copy: true)),
+          onExport: () => perform(() => exportKeyboard(_baseId)),
           onDelete: _delete,
           extra: [
             MenuEntry(

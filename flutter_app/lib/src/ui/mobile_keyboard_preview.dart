@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../app/keyboard_variants.dart' show keyboardBaseId;
 import '../rust/api/types.dart';
 import 'app_icons.dart';
 import 'features/skin/theme_background_preview.dart';
@@ -683,11 +684,12 @@ class MobileKeyboardPreview extends StatelessWidget {
   static const _adaptiveHeightLayouts = {
     'keytao.qwerty26',
     'keytao.keytao26',
-    'keytao.keytao30',
     'keytao.keydo30',
     'keytao.pinyin9',
     'keytao.lssp_3x5',
-    'keytao.lssp_4x4',
+    'keytao.bopomofo',
+    'keytao.stroke',
+    'keytao.japanese',
   };
   static final _cjk = RegExp(r'[\u3400-\u9fff]');
   static final _layoutCache = Expando<Map<String, dynamic>>();
@@ -1010,7 +1012,10 @@ class MobileKeyboardPreview extends StatelessWidget {
     final numberFactor = numberRowEnabled && baseRowCount > 0
         ? (baseRowCount + 1) / baseRowCount
         : 1.0;
-    final layoutId = layout == null ? 'keytao.qwerty26' : layout['id'];
+    final rawLayoutId = layout == null ? 'keytao.qwerty26' : layout['id'];
+    final layoutId = rawLayoutId is String
+        ? keyboardBaseId(rawLayoutId)
+        : rawLayoutId;
     final hasCustomHeight =
         baseHeight != layoutHeight.roundToDouble() && baseHeight != 238;
     // Match the docked keyboard's device sizing before fitting the preview.
