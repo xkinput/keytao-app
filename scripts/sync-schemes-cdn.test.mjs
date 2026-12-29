@@ -39,6 +39,17 @@ import {
   verifyTinyAsrGzipFile,
 } from "./lib/tinyasr-packs.mjs"
 import {
+  FIXED_KAGIROI_FLICK_DICT,
+  FORBIDDEN_SHARED_FILES,
+  PINNED_SCHEME_SOURCES,
+  buildBopomofoPackage,
+  buildJaroomajiPackage,
+  buildKagiroiPackage,
+  buildPrebuiltSchemeSpecs,
+  prebuiltPackagesNeedingLibrime,
+  readPinnedLibrimeVersion,
+} from "./lib/prebuilt-schemes.mjs"
+import {
   DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_TINYASR_CONFIG,
   RERANKER_PINS,
@@ -637,6 +648,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-26T12:00:00Z",
@@ -695,6 +707,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-26T18:00:00Z",
@@ -726,6 +739,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-27T12:00:00Z",
@@ -746,6 +760,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     storage,
     includeModels: false,
     tinyAsr: tinyAsrFixture.config,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -859,6 +874,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     storage,
     includeModels: false,
     tinyAsr: null,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -920,6 +936,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     storage,
     includeModels: false,
     tinyAsr: null,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -939,6 +956,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
     storage,
     includeModels: false,
     tinyAsr: null,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn: message => warnings.push(message) },
@@ -2111,6 +2129,7 @@ test("pinned tinyasr-packs table matches contract §3, produces v3.0.4 & v4.0.0-
   const manifest = await syncSchemesCdn({
     storage,
     includeModels: false,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: async url => {
       downloadCalls += 1
@@ -2159,6 +2178,7 @@ test("pinned tinyasr-packs table matches contract §3, produces v3.0.4 & v4.0.0-
   await syncSchemesCdn({
     storage,
     includeModels: false,
+    prebuiltSchemes: null,
     fetchImpl: mockFetch,
     downloadImpl: async url => {
       if (url.includes(TINYASR_REPO)) tinyAsrDownloads += 1
@@ -2599,4 +2619,266 @@ test("TinyASR catches at least four injected faults before uploading anything", 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+function buildTestZipBuffer(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-zip-fixture-"))
+  try {
+    const src = path.join(dir, "src")
+    const out = path.join(dir, "out.zip")
+    for (const [rel, content] of Object.entries(files)) {
+      const target = path.join(src, rel)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, content)
+    }
+    execFileSync("zip", ["-q", "-r", out, "."], { cwd: src })
+    return fs.readFileSync(out)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test("prebuilt kagiroi, jaroomaji, and bopomofo packages strip forbidden files, pin commits/librime, reuse unchanged blobs, and remain v3.0.4/v4.0.0-alpha.3 compatible", async () => {
+  const librimeVersion = readPinnedLibrimeVersion()
+  assert.match(librimeVersion, /^\d+\.\d+\.\d+/)
+
+  const specs = buildPrebuiltSchemeSpecs({ librimeVersion })
+  assert.equal(specs.kagiroi.commit, PINNED_SCHEME_SOURCES.kagiroi.commit)
+  assert.equal(specs.kagiroi.flickCommit, PINNED_SCHEME_SOURCES.kagiroi.flickCommit)
+  assert.ok(specs.kagiroi.key.includes(`rime${librimeVersion}-app1`))
+  assert.ok(specs.jaroomaji.key.includes(`rime${librimeVersion}-app1`))
+  assert.ok(specs.bopomofo.key.includes("-app1/bopomofo.zip"))
+  assert.match(FIXED_KAGIROI_FLICK_DICT, /^に\tw$/m)
+  assert.match(FIXED_KAGIROI_FLICK_DICT, /^っ\tつ\^$/m)
+  assert.match(FIXED_KAGIROI_FLICK_DICT, /^で\tて\^$/m)
+
+  const kagMainZip = buildTestZipBuffer({
+    "rime-kagiroi-main/LICENSE": "GPL-3.0",
+    "rime-kagiroi-main/default.yaml": "config_version: 999\n",
+    "rime-kagiroi-main/key_bindings.yaml": "key_binder: {}\n",
+    "rime-kagiroi-main/punctuation.yaml": "punctuator: {}\n",
+    "rime-kagiroi-main/symbols.yaml": "punctuator: {}\n",
+    "rime-kagiroi-main/kagiroi.yaml": "alphabet: {}\n",
+    "rime-kagiroi-main/kagiroi.schema.yaml": "schema:\n  schema_id: kagiroi\n",
+    "rime-kagiroi-main/kagiroi.dict.yaml": "---\nname: kagiroi\n...\n",
+    "rime-kagiroi-main/kagiroi.mozc.dict.yaml": "---\nname: kagiroi.mozc\n...\n",
+    "rime-kagiroi-main/kagiroi.nico.dict.yaml": "---\nname: kagiroi.nico\n...\n",
+    "rime-kagiroi-main/kagiroi.manual.dict.yaml": "---\nname: kagiroi.manual\n...\n",
+    "rime-kagiroi-main/kagiroi_kanji.schema.yaml": "schema:\n  schema_id: kagiroi_kanji\n",
+    "rime-kagiroi-main/kagiroi_kanji.dict.yaml": "---\nname: kagiroi_kanji\n...\n",
+    "rime-kagiroi-main/kagiroi_kaomoji.dict.yaml": "---\nname: kagiroi_kaomoji\n...\n",
+    "rime-kagiroi-main/kagiroi_symbols.dict.yaml": "---\nname: kagiroi_symbols\n...\n",
+    "rime-kagiroi-main/kagiroi_romaji.schema.yaml": "schema:\n  schema_id: kagiroi_romaji\n",
+    "rime-kagiroi-main/kagiroi_romaji.dict.yaml": "---\nname: kagiroi_romaji\n...\n",
+    "rime-kagiroi-main/kagiroi_matrix.schema.yaml": "schema:\n  schema_id: kagiroi_matrix\n",
+    "rime-kagiroi-main/kagiroi_matrix.dict.yaml": "---\nname: kagiroi_matrix\n...\n",
+    "rime-kagiroi-main/kagiroi_ansikana.schema.yaml": "schema:\n  schema_id: kagiroi_ansikana\n",
+    "rime-kagiroi-main/kagiroi_szromaji.schema.yaml": "schema:\n  schema_id: kagiroi_szromaji\n",
+    "rime-kagiroi-main/kagiroi_custom_phrases.txt": "# phrases\n",
+    "rime-kagiroi-main/lua/kagiroi/kagiroi_translator.lua": "return {}\n",
+    "rime-kagiroi-main/opencc/kagiroi_h2k.json": "{}\n",
+    "rime-kagiroi-main/opencc/unrelated.json": "{}\n",
+  })
+  const kagFlickZip = buildTestZipBuffer({
+    "rime-kagiroi-flick/kagiroi_flick.schema.yaml": "schema:\n  schema_id: kagiroi_flick\n",
+    "rime-kagiroi-flick/kagiroi_flick.dict.yaml": "corrupted upstream\n",
+    "rime-kagiroi-flick/kagiroi_flick_speller.lua": "return {}\n",
+  })
+  const jarZip = buildTestZipBuffer({
+    "rime-jaroomaji-master/LICENSE": "Apache-2.0",
+    "rime-jaroomaji-master/jaroomaji.schema.yaml": "switches:\n  - name: ascii_mode\n    reset: 1\n",
+    "rime-jaroomaji-master/jaroomaji.dict.yaml": "---\nname: jaroomaji\n...\n",
+    "rime-jaroomaji-master/jaroomaji.jmdict.dict.yaml": "---\n",
+    "rime-jaroomaji-master/jaroomaji.kana_kigou.dict.yaml": "---\n",
+    "rime-jaroomaji-master/jaroomaji.kanjidic2.dict.yaml": "---\n",
+    "rime-jaroomaji-master/jaroomaji.mozc.dict.yaml": "---\n",
+    "rime-jaroomaji-master/jaroomaji.mozcemoji.dict.yaml": "---\n",
+    "rime-jaroomaji-master/jaroomaji.user.dict.yaml": "---\n",
+    "rime-jaroomaji-master/dict_tools/tool.py": "print('unused')\n",
+  })
+  const bopZip = buildTestZipBuffer({
+    "rime-bopomofo-master/LICENSE": "LGPL-3.0",
+    "rime-bopomofo-master/bopomofo.schema.yaml": "schema:\n  schema_id: bopomofo\n",
+    "rime-bopomofo-master/bopomofo_tw.schema.yaml": "schema:\n  schema_id: bopomofo_tw\n",
+    "rime-bopomofo-master/bopomofo_express.schema.yaml": "schema:\n  schema_id: bopomofo_express\n",
+    "rime-bopomofo-master/detenele.schema.yaml": "schema:\n  schema_id: detenele\n",
+    "rime-bopomofo-master/zhuyin.yaml": "zhuyin: {}\n",
+  })
+  const terraZip = buildTestZipBuffer({
+    "rime-terra-pinyin-master/LICENSE": "LGPL-3.0 terra",
+    "rime-terra-pinyin-master/terra_pinyin.schema.yaml": "schema:\n  schema_id: terra_pinyin\n",
+    "rime-terra-pinyin-master/terra_pinyin.dict.yaml": "---\nname: terra_pinyin\n...\n",
+  })
+
+  let deployCalls = 0
+  let verifyCalls = 0
+  const fakeDeploy = async ({ userDir, verify }) => {
+    if (verify) {
+      verifyCalls += 1
+      return
+    }
+    deployCalls += 1
+    const buildDir = path.join(userDir, "build")
+    fs.mkdirSync(buildDir, { recursive: true })
+    if (fs.existsSync(path.join(userDir, "kagiroi.dict.yaml"))) {
+      // Confirm repaired flick dict was staged for compilation
+      const flickDict = fs.readFileSync(path.join(userDir, "kagiroi_flick.dict.yaml"), "utf8")
+      assert.match(flickDict, /^に\tw$/m)
+      for (const stem of ["kagiroi", "kagiroi_kanji", "kagiroi_romaji", "kagiroi_flick", "kagiroi_matrix"]) {
+        for (const ext of ["table.bin", "prism.bin", "reverse.bin"]) {
+          fs.writeFileSync(path.join(buildDir, `${stem}.${ext}`), `bin:${stem}.${ext}`)
+        }
+      }
+    } else if (fs.existsSync(path.join(userDir, "jaroomaji.dict.yaml"))) {
+      for (const ext of ["table.bin", "prism.bin", "reverse.bin"]) {
+        fs.writeFileSync(path.join(buildDir, `jaroomaji.${ext}`), `bin:jaroomaji.${ext}`)
+      }
+    }
+  }
+
+  let downloadCalls = 0
+  const mockDownload = async (url, dest) => {
+    if (url === specs.kagiroi.upstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, kagMainZip) }
+    else if (url === specs.kagiroi.flickUpstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, kagFlickZip) }
+    else if (url === specs.jaroomaji.upstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, jarZip) }
+    else if (url === specs.bopomofo.upstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, bopZip) }
+    else if (url === specs.bopomofo.terraUpstreamUrl) { downloadCalls += 1; fs.writeFileSync(dest, terraZip) }
+    else throw new Error(`Unexpected download URL: ${url}`)
+  }
+
+  const storage = createMemoryStorage()
+  assert.deepEqual(
+    await prebuiltPackagesNeedingLibrime({ storage, previousManifest: {}, librimeVersion }),
+    ["kagiroi", "jaroomaji"]
+  )
+
+  const run1 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: specs,
+    deployRimeImpl: fakeDeploy,
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-30T01:00:00Z",
+  })
+
+  assertReleasedAppManifestCompatibility(run1)
+  assert.equal(deployCalls, 2)
+  assert.equal(verifyCalls, 3)
+  assert.equal(downloadCalls, 5)
+  assert.equal(run1.addons.kagiroi.version, specs.kagiroi.version)
+  assert.equal(run1.addons.kagiroi.librimeVersion, librimeVersion)
+  assert.equal(run1.addons.kagiroi.license, "GPL-3.0-only")
+  assert.equal(run1.addons.kagiroi.commits.main, specs.kagiroi.commit)
+  assert.equal(run1.addons.kagiroi.commits.flick, specs.kagiroi.flickCommit)
+  assert.equal(run1.addons.jaroomaji.version, specs.jaroomaji.version)
+  assert.equal(run1.addons.jaroomaji.license, "Apache-2.0")
+  assert.equal(run1.addons.bopomofo.version, specs.bopomofo.version)
+  assert.equal(run1.addons.bopomofo.license, "LGPL-3.0-only")
+
+  const keys = collectManifestKeys(run1)
+  assert.ok(keys.has(specs.kagiroi.key))
+  assert.ok(keys.has(specs.jaroomaji.key))
+  assert.ok(keys.has(specs.bopomofo.key))
+
+  // Inspect kagiroi zip contents
+  const kagEntries = listZipEntriesWithUnzip(storage.objects.get(specs.kagiroi.key).buffer)
+  for (const forbidden of FORBIDDEN_SHARED_FILES) {
+    assert.ok(!kagEntries.includes(forbidden), `kagiroi must not contain ${forbidden}`)
+  }
+  assert.ok(!kagEntries.some(e => e.endsWith(".dict.yaml")), "kagiroi must omit *.dict.yaml")
+  assert.ok(!kagEntries.includes("build/kagiroi_matrix.table.bin"), "kagiroi must omit matrix.table.bin")
+  assert.ok(!kagEntries.includes("build/kagiroi_matrix.prism.bin"), "kagiroi must omit matrix.prism.bin")
+  assert.ok(!kagEntries.includes("kagiroi_ansikana.schema.yaml"), "kagiroi must omit unused layouts")
+  assert.ok(!kagEntries.includes("opencc/unrelated.json"), "kagiroi opencc must only keep kagiroi_*")
+  assert.ok(kagEntries.includes("LICENSE"))
+  assert.ok(kagEntries.includes("SOURCE.txt"))
+  assert.ok(kagEntries.includes("kagiroi.custom.yaml"))
+  assert.ok(kagEntries.includes("kagiroi_flick.custom.yaml"))
+  assert.ok(kagEntries.includes("default.custom.yaml"))
+  assert.ok(kagEntries.includes("lua/kagiroi/kagiroi_flick_speller.lua"))
+  assert.ok(kagEntries.includes("opencc/kagiroi_h2k.json"))
+  assert.ok(kagEntries.includes("build/kagiroi.table.bin"))
+  assert.ok(kagEntries.includes("build/kagiroi_flick.table.bin"))
+  assert.ok(kagEntries.includes("build/kagiroi_matrix.reverse.bin"))
+
+  // Inspect jaroomaji zip contents
+  const jarEntries = listZipEntriesWithUnzip(storage.objects.get(specs.jaroomaji.key).buffer)
+  assert.ok(!jarEntries.some(e => e.endsWith(".dict.yaml")), "jaroomaji must omit *.dict.yaml")
+  assert.ok(!jarEntries.some(e => e.startsWith("dict_tools/")))
+  assert.ok(jarEntries.includes("LICENSE"))
+  assert.ok(jarEntries.includes("SOURCE.txt"))
+  assert.ok(jarEntries.includes("jaroomaji.schema.yaml"))
+  assert.ok(jarEntries.includes("jaroomaji.custom.yaml"))
+  assert.ok(jarEntries.includes("build/jaroomaji.table.bin"))
+  assert.ok(jarEntries.includes("build/jaroomaji.prism.bin"))
+  assert.ok(jarEntries.includes("build/jaroomaji.reverse.bin"))
+
+  // Inspect bopomofo zip contents
+  const bopEntries = listZipEntriesWithUnzip(storage.objects.get(specs.bopomofo.key).buffer)
+  for (const required of [
+    "LICENSE",
+    "terra_pinyin-LICENSE",
+    "SOURCE.txt",
+    "bopomofo.schema.yaml",
+    "bopomofo_tw.schema.yaml",
+    "terra_pinyin.schema.yaml",
+    "terra_pinyin.dict.yaml",
+    "zhuyin.yaml",
+    "default.custom.yaml",
+  ]) {
+    assert.ok(bopEntries.includes(required), `bopomofo missing ${required}`)
+  }
+
+  // Second run with unchanged pins + librimeVersion: ZERO downloads, ZERO deploys, ZERO uploads!
+  assert.deepEqual(
+    await prebuiltPackagesNeedingLibrime({ storage, previousManifest: run1, librimeVersion }),
+    []
+  )
+  const putsBefore = storage.putFileCalls
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: specs,
+    deployRimeImpl: async () => {
+      throw new Error("librime must not run when pins and librimeVersion are unchanged")
+    },
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: async url => {
+      throw new Error(`Unexpected download on cached run: ${url}`)
+    },
+    logger: { warn() {} },
+    now: () => "2026-12-30T02:00:00Z",
+  })
+  assert.equal(storage.putFileCalls, putsBefore)
+
+  // Third run when librimeVersion bumps: rebuilds kagiroi + jaroomaji ONLY, reuses bopomofo!
+  const bumpedSpecs = buildPrebuiltSchemeSpecs({ librimeVersion: "1.20.0" })
+  assert.deepEqual(
+    await prebuiltPackagesNeedingLibrime({
+      storage,
+      previousManifest: run1,
+      librimeVersion: "1.20.0",
+    }),
+    ["kagiroi", "jaroomaji"]
+  )
+  const downloadsBeforeBump = downloadCalls
+  const run3 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: null,
+    prebuiltSchemes: bumpedSpecs,
+    deployRimeImpl: fakeDeploy,
+    fetchImpl: async () => new Response("not found", { status: 404 }),
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-30T03:00:00Z",
+  })
+  assert.equal(downloadCalls - downloadsBeforeBump, 3, "only kagiroi (2) + jaroomaji (1), not bopomofo")
+  assert.equal(run3.addons.kagiroi.librimeVersion, "1.20.0")
+  assert.equal(run3.addons.jaroomaji.librimeVersion, "1.20.0")
+  assert.deepEqual(run3.addons.bopomofo, run1.addons.bopomofo)
 })
