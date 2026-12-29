@@ -624,22 +624,6 @@ pub fn correction_styles(font: &FontTheme, scale: f32) -> CorrectionStyles {
     }
 }
 
-pub fn ai_accent_color(theme: &ResolvedImeTheme) -> RgbaColor {
-    let pick = if theme.candidate.selected_border_color.alpha >= 120 {
-        theme.candidate.selected_border_color
-    } else if theme.candidate.selected_label_color.alpha >= 120 {
-        theme.candidate.selected_label_color
-    } else {
-        theme.candidate.foreground
-    };
-    RgbaColor {
-        red: pick.red,
-        green: pick.green,
-        blue: pick.blue,
-        alpha: 255,
-    }
-}
-
 /// Synthetic thickening factor shared by Windows and Linux renderers when a font
 /// family lacks a real Medium (500) or Bold (>=600) face:
 /// - `1.0`: wanted >= 600 and the closest real face is more than 150 lighter
@@ -1442,65 +1426,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_accent_color_and_correction_styles_follow_reference() {
-        let mut theme = ResolvedImeTheme::default();
-        theme.ui.accent_color = Some(RgbaColor {
-            red: 1,
-            green: 2,
-            blue: 3,
-            alpha: 255,
-        });
-        theme.candidate.selected_border_color = RgbaColor {
-            red: 10,
-            green: 20,
-            blue: 30,
-            alpha: 120,
-        };
-        theme.candidate.selected_label_color = RgbaColor {
-            red: 40,
-            green: 50,
-            blue: 60,
-            alpha: 200,
-        };
-        theme.candidate.foreground = RgbaColor {
-            red: 70,
-            green: 80,
-            blue: 90,
-            alpha: 150,
-        };
-        // Selected border wins at alpha >= 120 and becomes opaque.
-        assert_eq!(
-            ai_accent_color(&theme),
-            RgbaColor {
-                red: 10,
-                green: 20,
-                blue: 30,
-                alpha: 255,
-            }
-        );
-        // Falls back to selected label when border alpha < 120 (never ui.accent_color).
-        theme.candidate.selected_border_color.alpha = 119;
-        assert_eq!(
-            ai_accent_color(&theme),
-            RgbaColor {
-                red: 40,
-                green: 50,
-                blue: 60,
-                alpha: 255,
-            }
-        );
-        // Falls back to foreground when both < 120.
-        theme.candidate.selected_label_color.alpha = 119;
-        assert_eq!(
-            ai_accent_color(&theme),
-            RgbaColor {
-                red: 70,
-                green: 80,
-                blue: 90,
-                alpha: 255,
-            }
-        );
-
+    fn correction_styles_follow_reference() {
         let mut font = ResolvedImeTheme::default().font;
         font.size = 16.0;
         font.weight = FontWeight::Medium;

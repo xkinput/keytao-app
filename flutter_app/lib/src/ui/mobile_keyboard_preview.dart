@@ -11,6 +11,7 @@ import 'app_icons.dart';
 import 'features/skin/theme_background_preview.dart';
 import 'keyboard_texture.dart';
 import 'theme.dart';
+import 'theme_ink_text.dart';
 
 part 'press_fx_preview.dart';
 
@@ -1378,6 +1379,43 @@ class MobileKeyboardPreview extends StatelessWidget {
         bubbleColor,
         _weight(style['fontWeight']),
       );
+      final bubbleMetrics = ThemeFontInkCache.instance.lookup(bubbleTextStyle);
+      final fittedBubbleSize = bubbleMetrics.measured
+          ? bubbleMetrics.fittedFontSize(bubbleFontSize, math.max(12.0, h - 4))
+          : bubbleFontSize;
+      final effectiveBubbleStyle = bubbleTextStyle.copyWith(
+        fontSize: fittedBubbleSize,
+        height: bubbleMetrics.needsSafeLineHeight
+            ? math.max(2.6, bubbleMetrics.inkHeightEm + 1.4)
+            : bubbleTextStyle.height,
+        leadingDistribution: bubbleMetrics.needsSafeLineHeight
+            ? TextLeadingDistribution.even
+            : null,
+      );
+      var bubbleTopPad = 0.0;
+      var bubbleBottomPad = 0.0;
+      if (bubbleMetrics.measured) {
+        final desiredBase = bubbleMetrics.centeredBaseline(h, fittedBubbleSize);
+        final paraHeight =
+            (effectiveBubbleStyle.height != null
+                ? effectiveBubbleStyle.height! * fittedBubbleSize
+                : (bubbleMetrics.paraBotEm - bubbleMetrics.paraTopEm) *
+                      fittedBubbleSize);
+        final paraBase = effectiveBubbleStyle.height != null
+            ? (paraHeight -
+                          (bubbleMetrics.paraBotEm - bubbleMetrics.paraTopEm) *
+                              fittedBubbleSize) *
+                      0.5 -
+                  bubbleMetrics.paraTopEm * fittedBubbleSize
+            : -bubbleMetrics.paraTopEm * fittedBubbleSize;
+        final centeredBase = (h - paraHeight) * 0.5 + paraBase;
+        final shift = desiredBase - centeredBase;
+        if (shift > 0) {
+          bubbleTopPad = shift * 2.0;
+        } else if (shift < 0) {
+          bubbleBottomPad = -shift * 2.0;
+        }
+      }
       return Positioned(
         left: (key.center.dx - w / 2).clamp(4, math.max(4, width - w - 4)),
         top: math.max(
@@ -1389,6 +1427,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         child: Container(
           key: const ValueKey('keyboard-preview-bubble'),
           alignment: Alignment.center,
+          padding: EdgeInsets.only(top: bubbleTopPad, bottom: bubbleBottomPad),
           decoration: BoxDecoration(
             color: color('background', 'pressedBackground'),
             gradient: own == null ? null : themePreviewGradient(own),
@@ -1407,7 +1446,7 @@ class MobileKeyboardPreview extends StatelessWidget {
               : Text(
                   bubbleRawLabel,
                   textScaler: TextScaler.noScaling,
-                  style: bubbleTextStyle,
+                  style: effectiveBubbleStyle,
                 ),
         ),
       );
@@ -1608,10 +1647,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                           size: 15 * fontScale,
                           color: foreground,
                         )
-                      : Text(
+                      : ThemeInkText(
                           label,
-                          textScaler: TextScaler.noScaling,
                           style: itemStyle,
+                          maxHeight: math.max(12.0, itemHeight - 2),
                         ),
                 );
               },
@@ -1671,9 +1710,8 @@ class MobileKeyboardPreview extends StatelessWidget {
                     textScaler: TextScaler.noScaling,
                     style: editIconStyle(baseStyle),
                   )
-                : Text(
+                : ThemeInkText(
                     text,
-                    textScaler: TextScaler.noScaling,
                     style: baseStyle,
                   ),
             hintHighlighted,
@@ -1715,7 +1753,7 @@ class MobileKeyboardPreview extends StatelessWidget {
             style: editIconStyle(baseStyle),
           );
         }
-        return Text(text, textScaler: TextScaler.noScaling, style: baseStyle);
+        return ThemeInkText(text, style: baseStyle);
       }
 
       Widget buildBody(Color foreground, _PressFrame? frame) {
@@ -1753,9 +1791,8 @@ class MobileKeyboardPreview extends StatelessWidget {
                         Flexible(
                           child: FittedBox(
                             fit: BoxFit.scaleDown,
-                            child: Text(
+                            child: ThemeInkText(
                               topText,
-                              textScaler: TextScaler.noScaling,
                               style: textStyle(
                                 9 * _metric(style, 'hintFontScale'),
                                 hintColor,
@@ -1773,9 +1810,8 @@ class MobileKeyboardPreview extends StatelessWidget {
                     flex: 4,
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
-                      child: Text(
+                      child: ThemeInkText(
                         line,
-                        textScaler: TextScaler.noScaling,
                         style: textStyle(
                           8.5 * _metric(style, 'hintFontScale'),
                           hintColor,
@@ -2314,6 +2350,19 @@ class MobileKeyboardPreview extends StatelessWidget {
       final comment = commentFor(index);
       final hasComment = showComment && comment.trim().isNotEmpty;
       final normalSample = index == 1 || previewCandidates.length == 1;
+      final commentStyle = textStyle(
+        commentFontSize,
+        _color(
+          candidateBar,
+          index == 0 ? 'selectedCommentColor' : 'commentColor',
+        ),
+        candidateWeight,
+      );
+      final commentSlotHeight = ThemeFontInkCache.instance.lookup(commentStyle).measured
+          ? ThemeFontInkCache.instance
+                .lookup(commentStyle)
+                .lineHeightFor(commentFontSize)
+          : commentFontSize;
       Widget styled(
         String value,
         double size,
@@ -2323,13 +2372,17 @@ class MobileKeyboardPreview extends StatelessWidget {
         String description,
       ) => edit(
         themePreviewOutline(
-          Text(
+          ThemeInkText(
             value,
-            textScaler: TextScaler.noScaling,
-            style: textStyle(
-              size,
-              _color(candidateBar, index == 0 ? selectedField : field),
-              candidateWeight,
+            maxHeight: alignStackedRow
+                ? null
+                : math.max(12.0, candidateHeight - 2),
+            style: TextStyle(
+              fontFamily: family == 'serif' && !android ? 'Georgia' : family,
+              fontFamilyFallback: fallback,
+              fontSize: size,
+              fontWeight: candidateWeight,
+              color: _color(candidateBar, index == 0 ? selectedField : field),
             ),
           ),
           highlighted,
@@ -2388,7 +2441,7 @@ class MobileKeyboardPreview extends StatelessWidget {
               children: [
                 word,
                 SizedBox(
-                  height: commentFontSize,
+                  height: commentSlotHeight,
                   child: hasComment ? annotation : null,
                 ),
               ],
@@ -2525,9 +2578,9 @@ class MobileKeyboardPreview extends StatelessWidget {
                   fit: BoxFit.scaleDown,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: Text(
+                    child: ThemeInkText(
                       label ?? '',
-                      textScaler: TextScaler.noScaling,
+                      maxHeight: math.max(12.0, metrics.footerHeight - 4),
                       style: textStyle(
                         fontSize * fontScale,
                         fgColor,
@@ -2573,11 +2626,11 @@ class MobileKeyboardPreview extends StatelessWidget {
                     shadows: activeShadows,
                   )
                 : null,
-            child: Text(
+            child: ThemeInkText(
               text,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              textScaler: TextScaler.noScaling,
+              maxHeight: math.max(12.0, metrics.footerHeight - 8),
               style: textStyle(
                 13,
                 selected ? activeFg : mutedFg,
@@ -2675,11 +2728,11 @@ class MobileKeyboardPreview extends StatelessWidget {
                                   borderRadius: BorderRadius.circular(8),
                                 )
                               : null,
-                          child: Text(
+                          child: ThemeInkText(
                             item.text,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            textScaler: TextScaler.noScaling,
+                            maxHeight: math.max(12.0, metrics.cellHeight - 4),
                             style: textStyle(fontSize, cellFg, cellWeight),
                           ),
                         );
@@ -2802,9 +2855,12 @@ class MobileKeyboardPreview extends StatelessWidget {
                                         borderRadius: BorderRadius.circular(9),
                                       )
                                     : null,
-                                child: Text(
+                                child: ThemeInkText(
                                   tab.label,
-                                  textScaler: TextScaler.noScaling,
+                                  maxHeight: math.max(
+                                    12.0,
+                                    metrics.headerHeight - 4,
+                                  ),
                                   style: textStyle(
                                     14,
                                     active ? selectedTabFg : mutedFg,
@@ -2899,9 +2955,9 @@ class MobileKeyboardPreview extends StatelessWidget {
                         height: 20,
                         alignment: Alignment.centerLeft,
                         padding: const EdgeInsets.only(left: 4, top: 2),
-                        child: Text(
+                        child: ThemeInkText(
                           '最近',
-                          textScaler: TextScaler.noScaling,
+                          maxHeight: 18,
                           style: textStyle(12, mutedFg, FontWeight.w400),
                         ),
                       ),
@@ -2956,9 +3012,8 @@ class MobileKeyboardPreview extends StatelessWidget {
                                       size: 16,
                                       color: toolbarFg,
                                     ),
-                                    Text(
+                                    ThemeInkText(
                                       '添加按键',
-                                      textScaler: TextScaler.noScaling,
                                       style: textStyle(
                                         14,
                                         toolbarFg,
@@ -3290,10 +3345,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                       child: tile(
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 8),
-                          child: Text(
+                          child: ThemeInkText(
                             text,
                             maxLines: 1,
-                            textScaler: TextScaler.noScaling,
+                            maxHeight: math.max(12.0, barItemHeight - 4),
                             style: textStyle(
                               12,
                               _color(toolbar, 'foreground'),

@@ -6,8 +6,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../mobile_keyboard_preview.dart';
-import 'system_font_picker.dart';
 import '../../theme.dart';
+import '../../theme_ink_text.dart';
+import 'system_font_picker.dart';
 import 'theme_background_preview.dart';
 
 final _candidatePanelPreviews = Expando<_CandidatePanelPreviewCache>();
@@ -311,9 +312,8 @@ Widget _modeHintPreviewText(
   return Stack(
     children: [
       ExcludeSemantics(
-        child: Text(
+        child: ThemeInkText(
           label,
-          textScaler: TextScaler.noScaling,
           style: style.copyWith(
             foreground: Paint()
               ..color = outline
@@ -323,9 +323,8 @@ Widget _modeHintPreviewText(
           ),
         ),
       ),
-      Text(
+      ThemeInkText(
         label,
-        textScaler: TextScaler.noScaling,
         style: style.copyWith(color: foreground),
       ),
     ],
@@ -584,37 +583,27 @@ class CandidatePanelPreview extends StatelessWidget {
     }) {
       final runs = span(text, style);
       if (runs.children == null) {
-        return Text(
+        return ThemeInkText(
           text,
-          key: key,
+          textKey: key,
           style: style,
           semanticsLabel: semanticsLabel,
-          textScaler: TextScaler.noScaling,
-          maxLines: maxLines,
+          maxLines: maxLines ?? 1,
           overflow: overflow,
         );
       }
-      return Text.rich(
+      return ThemeInkText.rich(
         runs,
-        key: key,
+        textKey: key,
         style: style,
         semanticsLabel: semanticsLabel,
-        textScaler: TextScaler.noScaling,
-        maxLines: maxLines,
+        maxLines: maxLines ?? 1,
         overflow: overflow,
       );
     }
 
-    Size measure(String text, TextStyle style) {
-      final painter = TextPainter(
-        text: span(text, style),
-        textDirection: TextDirection.ltr,
-        maxLines: 1,
-      )..layout();
-      final size = painter.size;
-      painter.dispose();
-      return size;
-    }
+    Size measure(String text, TextStyle style) =>
+        measureThemeInkText(span(text, style), style);
 
     final padding = EdgeInsets.fromLTRB(
       _metric(panel, 'paddingLeft'),
@@ -649,10 +638,10 @@ class CandidatePanelPreview extends StatelessWidget {
         child: SizedBox.square(
           dimension: navSize,
           child: Center(
-            child: Text(
+            child: ThemeInkText(
               symbol,
               style: arrowStyle,
-              textScaler: TextScaler.noScaling,
+              maxHeight: navSize,
             ),
           ),
         ),
@@ -808,7 +797,7 @@ class CandidatePanelPreview extends StatelessWidget {
       final number = themePreviewOutline(
         edit(
           'pc.font.labelSize',
-          Text(label, style: labelStyle, textScaler: TextScaler.noScaling),
+          ThemeInkText(label, style: labelStyle),
         ),
         switch (highlightPath) {
           'pc.candidate.labelColor' => index == 1 || visibleCount == 1,
@@ -831,6 +820,10 @@ class CandidatePanelPreview extends StatelessWidget {
         'pc.candidate.verticalFullWidth' => selected,
         _ => false,
       };
+      final centerInlineRow =
+          !stacked &&
+          ((labelStyle.fontSize ?? 0) > fontSize ||
+              (comment.isNotEmpty && (commentStyle.fontSize ?? 0) > fontSize));
       widths.add(width);
       candidates.add(
         Semantics(
@@ -913,6 +906,8 @@ class CandidatePanelPreview extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: stacked
                           ? CrossAxisAlignment.start
+                          : centerInlineRow
+                          ? CrossAxisAlignment.center
                           : CrossAxisAlignment.baseline,
                       textBaseline: TextBaseline.alphabetic,
                       children: [

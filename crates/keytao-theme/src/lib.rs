@@ -21,6 +21,7 @@ pub mod mobile_theme;
 pub mod panel_hit;
 pub mod share;
 pub mod source;
+pub mod text_metrics;
 pub mod theme_store;
 pub mod voice_bar;
 pub use source::THEME_SOURCE_VERSION;

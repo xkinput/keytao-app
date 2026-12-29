@@ -821,7 +821,6 @@ struct CardOptionMeasure {
     height: f32,
     label_width: f32,
     text_width: f32,
-    content_height: f32,
     correction_lines: Option<Vec<Vec<CorrectionSpan>>>,
 }
 
@@ -829,6 +828,7 @@ pub struct PanelRenderer {
     fonts: Arc<FontSet>,
     background: RefCell<PanelBackground>,
     glyph_cache: RefCell<HashMap<(char, u32, u16), Option<RasterizedGlyph>>>,
+    ink_metrics_cache: RefCell<HashMap<(u32, u16), keytao_theme::text_metrics::InkMetrics>>,
     color_glyph_cache: RefCell<HashMap<u32, HashMap<String, Option<ColorEmojiGlyph>>>>,
     color_emoji: RefCell<ColorEmojiBackend>,
     shadow_cache: RefCell<Option<(ShadowCacheKey, Pixmap, u32)>>,
@@ -872,6 +872,7 @@ impl PanelRenderer {
             fonts,
             background: RefCell::default(),
             glyph_cache: RefCell::new(HashMap::new()),
+            ink_metrics_cache: RefCell::new(HashMap::new()),
             color_glyph_cache: RefCell::new(HashMap::new()),
             color_emoji: RefCell::new(ColorEmojiBackend::Uninitialized),
             shadow_cache: RefCell::new(None),
@@ -1226,11 +1227,15 @@ impl PanelRenderer {
         let align_stacked_row = comment_below
             && model.orientation == PanelOrientation::Horizontal
             && candidates.iter().any(|candidate| candidate.comment.is_some());
-        let single_line_height = if comment_below {
-            font_size.max(label_size)
-        } else {
-            font_size.max(label_size).max(comment_size)
-        };
+        let preedit_ink = self.ink_metrics(preedit_size, font_weight);
+        let mut cand_ink = self
+            .ink_metrics(font_size, font_weight)
+            .merge_envelope(self.ink_metrics(label_size, font_weight));
+        if !comment_below {
+            cand_ink = cand_ink.merge_envelope(self.ink_metrics(comment_size, font_weight));
+        }
+        let comment_ink = self.ink_metrics(comment_size, font_weight);
+        let single_line_height = cand_ink.line_height();
         let measurements: Vec<_> = candidates
             .iter()
             .map(|candidate| {
@@ -1254,7 +1259,7 @@ impl PanelRenderer {
                                 combined_text_width.max(comment_width),
                                 text_extra_height
                                     + inline_gap * 0.5
-                                    + comment_size
+                                    + comment_ink.line_height()
                                     + comment_extra_height,
                             )
                         } else {
@@ -1331,7 +1336,10 @@ impl PanelRenderer {
             .position(|option| option.selected)
             .unwrap_or(0);
         let header_row_height = if has_preedit {
-            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
+            let line = preedit_ink
+                .line_height()
+                .max(preedit_size)
+                .max(theme.panel.preedit_min_height.unwrap_or(0.0));
             if nav_in_header {
                 line.max(nav_button)
             } else {
@@ -1452,12 +1460,12 @@ impl PanelRenderer {
 
         let mut y = panel_pad_top;
         if let Some(preedit) = model.preedit.as_ref() {
-            let preedit_top = y + (header_row_height - preedit_size) * 0.5;
+            let preedit_baseline = preedit_ink.centered_baseline(y, header_row_height);
             self.draw_text_with_caret(
                 &mut pm,
                 preedit,
                 panel_pad_left + preedit_padding,
-                preedit_top + preedit_size - 0.5 * scale,
+                preedit_baseline,
                 bgra(theme.candidate.foreground),
                 preedit_size,
                 font_weight,
@@ -1605,7 +1613,7 @@ impl PanelRenderer {
     ) -> Option<(Pixmap, AiCardLayout)> {
         let mut c_theme = ai_card::card_theme(theme, scale);
         let icon_size = ai_card::card_icon_size(c_theme.font.size, scale);
-        let ai_color = ai_card::ai_accent_color(theme);
+        let ai_color = keytao_theme::voice_bar::panel_accent_color(theme);
 
         if loading_only || candidates.is_empty() {
             let card_layout = ai_card::layout_loading_pill(icon_size, max_width, scale);
@@ -1652,7 +1660,10 @@ impl PanelRenderer {
         let font_size = c_theme.font.size;
         let label_size = c_theme.font.label_size;
         let font_weight = c_theme.font.weight;
-        let single_line_height = font_size.max(label_size);
+        let card_ink = self
+            .ink_metrics(font_size, font_weight)
+            .merge_envelope(self.ink_metrics(label_size, font_weight));
+        let single_line_height = card_ink.line_height();
         let pad_x = c_theme.candidate.padding_x;
         let pad_y = c_theme.candidate.padding_y;
         let inline_gap = c_theme.candidate.inline_gap;
@@ -1681,7 +1692,6 @@ impl PanelRenderer {
                         height,
                         label_width,
                         text_width: text_w,
-                        content_height: content_h,
                         correction_lines: Some(lines),
                     }
                 } else {
@@ -1695,7 +1705,6 @@ impl PanelRenderer {
                         height,
                         label_width,
                         text_width: text_w,
-                        content_height: content_h,
                         correction_lines: None,
                     }
                 }
@@ -1823,7 +1832,6 @@ impl PanelRenderer {
                 candidate,
                 rect,
                 measure,
-                single_line_height,
                 scale,
                 &c_theme,
                 hovered == Some(PanelClick::Candidate(candidate.index)),
@@ -1982,7 +1990,6 @@ impl PanelRenderer {
         candidate: &CandidateOptionModel,
         rect: PanelRect,
         measure: &CardOptionMeasure,
-        single_line_height: f32,
         scale: f32,
         c_theme: &ResolvedImeTheme,
         hovered: bool,
@@ -2033,8 +2040,13 @@ impl PanelRenderer {
         let label_x = x + option.padding_x;
         let text_x = label_x + measure.label_width + option.inline_gap;
         let text_area = (x + width - option.padding_x - text_x).max(0.0);
-        let first_baseline = (single_line_height + font_size) * 0.5;
-        let baseline = y + (height - measure.content_height) * 0.5 + first_baseline - 3.0 * scale;
+        let card_ink = self
+            .ink_metrics(font_size, font_weight)
+            .merge_envelope(self.ink_metrics(label_size, font_weight));
+        let line_step = self.line_advance(font_size, font_weight);
+        let line_count = measure.correction_lines.as_ref().map_or(1, Vec::len);
+        let baseline =
+            card_ink.centered_multiline_first_baseline(y, height, line_count, line_step);
         let label_color = if candidate.selected {
             option.selected_label_color
         } else {
@@ -2409,12 +2421,23 @@ impl PanelRenderer {
         let comment_below =
             option.comment_position == CommentPosition::Below && candidate.comment.is_some();
         let comment_gap = option.inline_gap * 0.5;
-        let first_baseline = if comment_below || align_stacked_row {
-            single_line_height
+        let mut cand_ink = self
+            .ink_metrics(font_size, font_weight)
+            .merge_envelope(self.ink_metrics(label_size, font_weight));
+        if !comment_below && candidate.comment.is_some() {
+            cand_ink = cand_ink.merge_envelope(self.ink_metrics(comment_size, font_weight));
+        }
+        let comment_ink = self.ink_metrics(comment_size, font_weight);
+        let baseline = if comment_below || align_stacked_row {
+            let row1_y = if align_stacked_row {
+                y + option.padding_y
+            } else {
+                y + ((height - measure.content_height) * 0.5).max(option.padding_y)
+            };
+            cand_ink.centered_baseline(row1_y, single_line_height)
         } else {
-            (single_line_height + font_size) * 0.5
+            cand_ink.centered_baseline(y, height)
         };
-        let baseline = y + option.padding_y + first_baseline;
         let label_color = if candidate.selected {
             option.selected_label_color
         } else {
@@ -2526,9 +2549,10 @@ impl PanelRenderer {
         );
         if let Some(comment) = candidate.comment.as_ref() {
             let (comment_x, comment_baseline) = if comment_below {
+                let comment_top = baseline + measure.text_extra_height + cand_ink.ink_bottom + comment_gap;
                 (
                     text_x,
-                    baseline + measure.text_extra_height + comment_gap + comment_size,
+                    comment_ink.centered_baseline(comment_top, comment_ink.line_height()),
                 )
             } else {
                 (
@@ -2564,8 +2588,27 @@ impl PanelRenderer {
         (width, extra_height)
     }
 
+    fn ink_metrics(&self, size: f32, weight: FontWeight) -> keytao_theme::text_metrics::InkMetrics {
+        let key = (size.to_bits(), css_weight(weight));
+        if let Some(cached) = self.ink_metrics_cache.borrow().get(&key).copied() {
+            return cached;
+        }
+        let (_, rb, _, rt) =
+            self.text_bounds(keytao_theme::text_metrics::CENTER_REF, size, weight);
+        let (_, eb, _, et) =
+            self.text_bounds(keytao_theme::text_metrics::ENVELOPE_REF, size, weight);
+        let metrics =
+            keytao_theme::text_metrics::InkMetrics::from_bottom_up(size, (rb, rt), (eb, et));
+        let mut cache = self.ink_metrics_cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, metrics);
+        metrics
+    }
+
     fn line_advance(&self, size: f32, weight: FontWeight) -> f32 {
-        self.fonts.line_advance(size, weight)
+        self.ink_metrics(size, weight).line_advance()
     }
 
     #[allow(clippy::too_many_arguments)]
