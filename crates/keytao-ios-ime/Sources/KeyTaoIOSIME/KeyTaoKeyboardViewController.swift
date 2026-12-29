@@ -222,6 +222,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var voiceDidAppear = false
     private var extensionHostWillResignActiveObserver: NSObjectProtocol?
     private var extensionHostDidEnterBackgroundObserver: NSObjectProtocol?
+    private var extensionHostDidBecomeActiveObserver: NSObjectProtocol?
     private lazy var voiceProxyAdapter = KeyTaoVoiceProxyAdapter(controller: self)
 
     private var isVoiceDictationActive: Bool {
@@ -260,6 +261,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         if let extensionHostDidEnterBackgroundObserver {
             NotificationCenter.default.removeObserver(extensionHostDidEnterBackgroundObserver)
+        }
+        if let extensionHostDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(extensionHostDidBecomeActiveObserver)
         }
         if let clipboardChangeObserver { NotificationCenter.default.removeObserver(clipboardChangeObserver) }
         clipboardMediaLifetime.cancel()
@@ -3962,14 +3966,27 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self?.handleExtensionHostLeave(notification, event: .hostDidEnterBackground)
             }
         }
+        // Control Centre and similar covers end without `viewDidAppear`.
+        if extensionHostDidBecomeActiveObserver == nil {
+            extensionHostDidBecomeActiveObserver = center.addObserver(
+                forName: .NSExtensionHostDidBecomeActive,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                guard let self, self.isOwnExtensionHost(notification), self.keyboardVisible else { return }
+                self.keyboardView?.setVoiceAnimationVisible(true)
+            }
+        }
+    }
+
+    private func isOwnExtensionHost(_ notification: Notification) -> Bool {
+        guard let notifContext = notification.object as? NSExtensionContext,
+              let ownContext = extensionContext else { return true }
+        return notifContext === ownContext
     }
 
     private func handleExtensionHostLeave(_ notification: Notification, event: KeyTaoVoiceLeaveEvent) {
-        if let notifContext = notification.object as? NSExtensionContext,
-           let ownContext = extensionContext,
-           notifContext !== ownContext {
-            return
-        }
+        guard isOwnExtensionHost(notification) else { return }
         performVoiceLeave(event: event, flushLog: true)
         keyboardView?.setVoiceAnimationVisible(false)
     }

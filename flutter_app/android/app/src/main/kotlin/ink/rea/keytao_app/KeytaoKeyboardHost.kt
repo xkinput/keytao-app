@@ -316,6 +316,11 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         } else {
             IMPORTANT_FOR_ACCESSIBILITY_AUTO
         }
+        voiceBarView.importantForAccessibility = if (aiPanel?.live == false) {
+            IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
         if (restoreKeyboardFocus && !hideKeyboard && keyboard != null) {
             keyboard.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
             keyboard.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
