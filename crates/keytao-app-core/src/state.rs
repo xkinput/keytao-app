@@ -121,6 +121,22 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!(saved["dismissed_scheme_updates"], serde_json::json!({}));
     }
+
+    #[test]
+    fn app_state_derives_partial_eq_and_ignores_transient_revision() {
+        assert!(
+            !include_str!("state.rs")
+                .lines()
+                .any(|line| line.trim_start().starts_with("impl PartialEq for AppState")),
+            "AppState must derive PartialEq so new persisted fields cannot be forgotten"
+        );
+        let mut a = AppState::default();
+        a.scheme_profile_revision = ProfileRevision(99);
+        assert!(a == AppState::default());
+        let mut b = AppState::default();
+        b.scheme_profile_dirty = true;
+        assert!(a != b);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +144,33 @@ pub struct InstalledPackage {
     pub version: Option<String>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// Transient in-memory revision counter excluded from persisted-state equality.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProfileRevision(pub u64);
+
+impl PartialEq for ProfileRevision {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ProfileRevision {}
+
+impl ProfileRevision {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn bump(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+
+    pub fn delta_since(self, before: Self) -> u64 {
+        self.0.wrapping_sub(before.0)
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "StoredAppState")]
 pub struct AppState {
     pub auth_token: Option<String>,
@@ -162,39 +204,9 @@ pub struct AppState {
     #[serde(default)]
     pub scheme_profile_dirty: bool,
     #[serde(skip)]
-    pub scheme_profile_revision: u64,
+    pub scheme_profile_revision: ProfileRevision,
     pub scheme_cloud_ids: BTreeMap<String, String>,
     pub last_deploy: Option<crate::deploy::DeployRecord>,
-}
-
-impl PartialEq for AppState {
-    fn eq(&self, other: &Self) -> bool {
-        // `scheme_profile_revision` is transient (#[serde(skip)]) and excluded
-        // from persisted-state equality across reloads.
-        self.auth_token == other.auth_token
-            && self.user == other.user
-            && self.account_generation == other.account_generation
-            && self.onboarding_completed == other.onboarding_completed
-            && self.onboarding_initialized == other.onboarding_initialized
-            && self.legacy_imported == other.legacy_imported
-            && self.installed_packages == other.installed_packages
-            && self.active_scheme == other.active_scheme
-            && self.app_update_prereleases == other.app_update_prereleases
-            && self.app_update_runtime == other.app_update_runtime
-            && self.exact_update_prereleases == other.exact_update_prereleases
-            && self.exact_update_runtime == other.exact_update_runtime
-            && self.website_origin == other.website_origin
-            && self.website_hidden == other.website_hidden
-            && self.reduce_motion == other.reduce_motion
-            && self.dismissed_scheme_updates == other.dismissed_scheme_updates
-            && self.scheme_sync_settings == other.scheme_sync_settings
-            && self.follow_account_sync == other.follow_account_sync
-            && self.synced_schemes == other.synced_schemes
-            && self.last_scheme_sync_at == other.last_scheme_sync_at
-            && self.scheme_profile_dirty == other.scheme_profile_dirty
-            && self.scheme_cloud_ids == other.scheme_cloud_ids
-            && self.last_deploy == other.last_deploy
-    }
 }
 
 #[derive(Deserialize)]
@@ -275,7 +287,7 @@ impl From<StoredAppState> for AppState {
             synced_schemes: state.synced_schemes,
             last_scheme_sync_at: state.last_scheme_sync_at,
             scheme_profile_dirty: state.scheme_profile_dirty,
-            scheme_profile_revision: 0,
+            scheme_profile_revision: ProfileRevision::default(),
             scheme_cloud_ids: state.scheme_cloud_ids,
             last_deploy: state.last_deploy,
         }
