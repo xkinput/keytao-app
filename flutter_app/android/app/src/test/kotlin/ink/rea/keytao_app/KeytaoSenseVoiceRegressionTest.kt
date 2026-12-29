@@ -713,15 +713,25 @@ class KeytaoSenseVoiceRegressionTest {
             val modelsDir = File(rootDir, "speech-models").apply { mkdirs() }
             val versionDir = File(modelsDir, "v1").apply { mkdirs() }
             val validModel = File(versionDir, "sensevoice-small-q8.gguf").apply { writeText("gguf") }
+            val tinyasrVersionDir = File(modelsDir, "tinyasr/0123456789abcdef").apply { mkdirs() }
+            val validTinyasrConfig = File(tinyasrVersionDir, "tinyasr.json").apply { writeText("{}") }
             val outsideFile = File(rootDir, "outside.gguf").apply { writeText("secret") }
             val siblingDir = File(rootDir, "speech-models-evil").apply { mkdirs() }
             val siblingFile = File(siblingDir, "evil.gguf").apply { writeText("evil") }
             val escapingLink = File(versionDir, "escape.gguf")
             Files.createSymbolicLink(escapingLink.toPath(), outsideFile.toPath())
+            val internalLink = File(tinyasrVersionDir, "link.json")
+            Files.createSymbolicLink(internalLink.toPath(), validModel.toPath())
+            val symlinkedRoot = File(rootDir, "speech-models-link")
+            Files.createSymbolicLink(symlinkedRoot.toPath(), modelsDir.toPath())
 
             assertEquals(
                 validModel.canonicalPath,
                 KeytaoSpeechService.resolveModelPathInsideRoot(validModel.absolutePath, modelsDir),
+            )
+            assertEquals(
+                validTinyasrConfig.canonicalPath,
+                KeytaoSpeechService.resolveModelPathInsideRoot(validTinyasrConfig.absolutePath, modelsDir),
             )
             assertNull(KeytaoSpeechService.resolveModelPathInsideRoot("", modelsDir))
             assertNull(KeytaoSpeechService.resolveModelPathInsideRoot(outsideFile.absolutePath, modelsDir))
@@ -733,7 +743,14 @@ class KeytaoSenseVoiceRegressionTest {
             )
             assertNull(KeytaoSpeechService.resolveModelPathInsideRoot(siblingFile.absolutePath, modelsDir))
             assertNull(KeytaoSpeechService.resolveModelPathInsideRoot(escapingLink.absolutePath, modelsDir))
+            assertNull(KeytaoSpeechService.resolveModelPathInsideRoot(internalLink.absolutePath, modelsDir))
             assertNull(KeytaoSpeechService.resolveModelPathInsideRoot(modelsDir.absolutePath, modelsDir))
+            assertNull(
+                KeytaoSpeechService.resolveModelPathInsideRoot(
+                    File(symlinkedRoot, "tinyasr/0123456789abcdef/tinyasr.json").absolutePath,
+                    symlinkedRoot,
+                ),
+            )
         } finally {
             rootDir.deleteRecursively()
         }

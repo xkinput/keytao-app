@@ -17,11 +17,12 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /**
- * Isolated `:speech` process bound service hosting SenseVoice audio recording and inference.
+ * Isolated `:speech` process bound service hosting offline audio recording and inference
+ * (SenseVoice and TinyASR).
  *
  * `libkeytao_speech.so` is loaded exclusively in this process. Audio stays inside this process
  * and only text/level/status messages cross the binder. When unbound or destroyed, this process
- * terminates immediately so the ~295 MB model footprint is returned to the OS.
+ * terminates immediately so the model footprint is returned to the OS.
  */
 class KeytaoSpeechService : Service() {
     private val callbackExecutor = Executors.newSingleThreadExecutor { r ->
@@ -234,16 +235,52 @@ class KeytaoSpeechService : Service() {
         const val SPEECH_MODELS_DIR_NAME = "speech-models"
 
         /**
-         * Confines model paths to files strictly under the App's `speech-models` directory,
-         * rejecting traversal, sibling-prefix paths, and symlinks escaping that root.
+         * Confines model paths to regular files strictly under the App's `speech-models`
+         * directory, rejecting traversal, sibling-prefix paths, and symlinks at or below
+         * that root (including symlinks targeting another file inside the root).
          */
         fun resolveModelPathInsideRoot(rawPath: String, modelsRoot: File): String? {
             if (rawPath.isBlank()) return null
             return runCatching {
+                val rootPath = modelsRoot.path.trimEnd(File.separatorChar)
                 val canonicalRoot = modelsRoot.canonicalFile
-                val canonicalFile = File(rawPath).canonicalFile
-                val inside = canonicalFile.path.startsWith(canonicalRoot.path + File.separator)
-                canonicalFile.path.takeIf { inside && canonicalFile.isFile }
+                if (!canonicalRoot.isDirectory) return@runCatching null
+                val rootParentCanonical = modelsRoot.parentFile?.canonicalFile
+                if (rootParentCanonical != null &&
+                    File(rootParentCanonical, modelsRoot.name).path != canonicalRoot.path
+                ) {
+                    return@runCatching null
+                }
+
+                val canonicalRootPath = canonicalRoot.path.trimEnd(File.separatorChar)
+                val relative = when {
+                    rawPath.startsWith(rootPath + File.separator) ->
+                        rawPath.substring(rootPath.length + 1)
+                    rawPath.startsWith(canonicalRootPath + File.separator) ->
+                        rawPath.substring(canonicalRootPath.length + 1)
+                    else -> return@runCatching null
+                }
+                if (relative.isEmpty()) return@runCatching null
+                val segments = relative.split(File.separatorChar)
+                if (segments.any { it.isEmpty() || it == "." || it == ".." }) {
+                    return@runCatching null
+                }
+
+                var cursor = canonicalRoot
+                for (index in segments.indices) {
+                    val segment = segments[index]
+                    val next = File(cursor, segment)
+                    val canonicalNext = next.canonicalFile
+                    if (canonicalNext.path != next.path) return@runCatching null
+                    if (index < segments.lastIndex) {
+                        if (!next.isDirectory) return@runCatching null
+                    } else {
+                        if (!next.isFile) return@runCatching null
+                    }
+                    cursor = next
+                }
+
+                cursor.path.takeIf { it.startsWith(canonicalRootPath + File.separator) }
             }.getOrNull()
         }
 
