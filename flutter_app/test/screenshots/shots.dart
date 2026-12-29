@@ -115,6 +115,30 @@ class ShotCore implements RustLibApi {
         #crateApiCoreGetVoiceEngine => Future.value('sensevoice'),
         #crateApiCoreSchemeDownloadSizes => Future.value(const <String, BigInt>{}),
         #crateApiCoreRemoteSchemeLogo => Future.value(null),
+        #crateApiCoreKagiroiStatus => Future.value(
+          const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+        ),
+        #crateApiCoreJaroomajiStatus => Future.value(
+          const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+        ),
+        #crateApiCoreBopomofoStatus => Future.value(
+          const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+        ),
         _ => throw StateError('No screenshot data: ${invocation.memberName}'),
       };
 

@@ -933,11 +933,14 @@ void main() {
     expect(find.text(AppStrings.rimeMint), findsOneWidget);
     expect(find.text(AppStrings.rimeFrost), findsOneWidget);
     expect(find.text(AppStrings.rimeLssp), findsOneWidget);
+    expect(find.text(AppStrings.bopomofo), findsOneWidget);
+    expect(find.text(AppStrings.kagiroi), findsOneWidget);
+    expect(find.text(AppStrings.jaroomaji), findsOneWidget);
     final installs = [
       for (final key in ['easy_en', 'wanxiang', ...c.rimeAddons.keys])
         ...tester.widgetList<AppButton>(schemeButton(key, '下载')),
     ];
-    expect(installs, hasLength(6));
+    expect(installs, hasLength(9));
     expect(installs.every((button) => button.onPress != null), isTrue);
     expect(tester.takeException(), isNull);
   });

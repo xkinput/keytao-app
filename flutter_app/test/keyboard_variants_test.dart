@@ -14,6 +14,7 @@ import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_keyboard_dialog.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_schemes_dialog.dart';
+import 'package:keytao/src/ui/features/search/search_index.dart';
 import 'package:keytao/src/ui/theme.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
@@ -133,15 +134,68 @@ class _VariantController extends KeyboardController {
   @override
   Future<bool> manageRimeAddon(String id, bool install) async {
     installedCalls.add(id);
-    if (install) {
+    if (!install) {
       rimeAddons[id]!.status = const AddonStatusDto(
-        installed: true,
-        deployed: true,
-        version: 'v1',
+        installed: false,
+        deployed: false,
+        version: '',
         englishAvailable: false,
       );
+      isolatedPackages = [
+        for (final pkg in isolatedPackages)
+          if (pkg.packageKey != id) pkg,
+      ];
       notifyListeners();
+      return true;
     }
+    final slot = rimeAddons[id]!;
+    operation = slot.operation;
+    installingSchemeKey = id;
+    slot.progress = InstallProgressDto(
+      stage: '$id-download',
+      percent: 45,
+      message: '正在下载附加方案…',
+    );
+    installProgress = slot.progress;
+    notifyListeners();
+    if (installGate != null) {
+      await installGate!.future;
+    }
+    operation = null;
+    installingSchemeKey = null;
+    slot.progress = null;
+    installProgress = null;
+    slot.status = const AddonStatusDto(
+      installed: true,
+      deployed: true,
+      version: '2026.08.12',
+      englishAvailable: false,
+    );
+    isolatedPackages = [
+      for (final pkg in isolatedPackages)
+        if (pkg.packageKey != id) pkg,
+      IsolatedPackageDto(
+        packageKey: id,
+        displayName: slot.title,
+        active: false,
+        ready: true,
+        schemas: switch (id) {
+          'jaroomaji' => const [
+            SchemaDto(id: 'jaroomaji', name: '日本語ローマ字'),
+          ],
+          'kagiroi' => const [
+            SchemaDto(id: 'kagiroi', name: 'カギロイ'),
+            SchemaDto(id: 'kagiroi_flick', name: 'カギロイ~フリック'),
+          ],
+          'bopomofo' => const [
+            SchemaDto(id: 'bopomofo', name: '注音'),
+            SchemaDto(id: 'bopomofo_tw', name: '注音·臺灣正體'),
+          ],
+          _ => const [],
+        },
+      ),
+    ];
+    notifyListeners();
     return true;
   }
 }
@@ -332,30 +386,56 @@ void main() {
           findsOneWidget,
         );
 
-        // Tap 安装 on 日本語ローマ字: shows progress, then becomes 切换.
+        // Tap 安装 on 日本語ローマ字: shows progress + cancel, installs via addon,
+        // and automatically applies keytao.japanese#romaji and switches to jaroomaji.
         final gate = Completer<void>();
         c.installGate = gate;
         await tester.tap(byKey('recommended-install-jaroomaji-jaroomaji'));
         await tester.pump();
         expect(find.text('下载中'), findsOneWidget);
         expect(find.text('45%'), findsOneWidget);
+        expect(find.text('取消'), findsOneWidget);
         gate.complete();
         c.installGate = null;
         await tester.pumpAndSettle();
 
         expect(c.installedCalls, ['jaroomaji']);
-        expect(
-          byKey('recommended-switch-jaroomaji-jaroomaji'),
-          findsOneWidget,
-        );
-
-        // Tap 切换: applies keytao.japanese#romaji AND activates jaroomaji/jaroomaji.
-        await press(tester, byKey('recommended-switch-jaroomaji-jaroomaji'));
         expect(c.applied, ['keytao.japanese#romaji']);
         expect(c.switchedPackages, [('jaroomaji', 'jaroomaji')]);
         expect(
           find.descendant(
             of: byKey('recommended-item-jaroomaji-jaroomaji'),
+            matching: find.text('使用中'),
+          ),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'dialog 安装 on multi-schema kagiroi switches to exact chosen schema item',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, byKey('keyboard-library-more-button'));
+
+        // Open 日语 · 推荐方案 on default 12 键 tab: row is カギロイ~フリック.
+        await press(tester, byKey('keyboard-recommended-keytao.japanese'));
+        expect(
+          byKey('recommended-install-kagiroi-kagiroi_flick'),
+          findsOneWidget,
+        );
+
+        await tester.tap(byKey('recommended-install-kagiroi-kagiroi_flick'));
+        await tester.pumpAndSettle();
+
+        expect(c.installedCalls, ['kagiroi']);
+        expect(c.applied, ['keytao.japanese#main']);
+        expect(c.switchedPackages, [('kagiroi', 'kagiroi_flick')]);
+        expect(
+          find.descendant(
+            of: byKey('recommended-item-kagiroi-kagiroi_flick'),
             matching: find.text('使用中'),
           ),
           findsOneWidget,
@@ -485,50 +565,112 @@ void main() {
     );
   });
 
-  group('scheme library Japanese tag (requirement 5)', () {
-    testWidgets('shows 日语 last and checked by default with Japanese & bopomofo cards', (
-      tester,
-    ) async {
-      final c = _VariantController(BridgePlatform.macOs);
-      addTearDown(c.dispose);
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(1200, 1400);
-      addTearDown(tester.view.reset);
+  group('scheme library Japanese tag & language add-ons (requirement 5)', () {
+    testWidgets(
+      'shows 日语 last, real CDN sizes, order (in use > downloaded > groups), and search entries',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        for (final slot in c.rimeAddons.values) {
+          slot.status = const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          );
+        }
+        c.rimeAddons['rime_ice']!.status = const AddonStatusDto(
+          installed: true,
+          deployed: true,
+          version: '2026.06.30',
+          englishAvailable: false,
+        );
+        c.schemeDownloadSizes = {
+          'kagiroi': BigInt.from(52 * 1000 * 1000),
+          'jaroomaji': BigInt.from(27 * 1000 * 1000),
+          'bopomofo': BigInt.from(700 * 1000),
+        };
+        addTearDown(c.dispose);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1200, 1600);
+        addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        KeyTaoTheme(
-          platform: BridgePlatform.macOs,
-          home: FScaffold(
-            child: SingleChildScrollView(
-              child: SchemeLibrarySections(controller: c),
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            platform: BridgePlatform.macOs,
+            home: FScaffold(
+              child: SingleChildScrollView(
+                child: ListenableBuilder(
+                  listenable: c,
+                  builder: (_, _) => SchemeLibrarySections(controller: c),
+                ),
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      expect(SchemeLibraryTag.values.last, SchemeLibraryTag.japanese);
-      expect(
-        SchemeLibraryTag.recommended,
-        contains(SchemeLibraryTag.japanese),
-      );
-      expect(find.text('日语'), findsOneWidget);
-      expect(find.byKey(const ValueKey('shelf-scheme-kagiroi')), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('shelf-scheme-jaroomaji')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('shelf-scheme-bopomofo')),
-        findsOneWidget,
-      );
-      expect(find.text('カギロイ'), findsOneWidget);
-      expect(find.text('整句转换 · 67 MB'), findsOneWidget);
-      expect(find.text('日本語ローマ字'), findsOneWidget);
-      expect(find.text('按词转换 · 21 MB'), findsOneWidget);
-      expect(find.text('注音'), findsOneWidget);
-      expect(find.text('地球拼音词库 · 0.6 MB'), findsOneWidget);
-    });
+        // Stand-in entries were removed from recommendedSchemes and wired as rimeAddons.
+        expect(recommendedSchemes.containsKey('kagiroi'), isFalse);
+        expect(recommendedSchemes.containsKey('jaroomaji'), isFalse);
+        expect(recommendedSchemes.containsKey('bopomofo'), isFalse);
+        expect(c.rimeAddons.keys, containsAll(['bopomofo', 'kagiroi', 'jaroomaji']));
+
+        expect(SchemeLibraryTag.values.last, SchemeLibraryTag.japanese);
+        expect(
+          SchemeLibraryTag.recommended,
+          contains(SchemeLibraryTag.japanese),
+        );
+        expect(find.text('日语'), findsOneWidget);
+        expect(find.byKey(const ValueKey('shelf-scheme-kagiroi')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('shelf-scheme-jaroomaji')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('shelf-scheme-bopomofo')),
+          findsOneWidget,
+        );
+        expect(find.text('カギロイ'), findsOneWidget);
+        expect(find.text('整句转换 · 52.0 MB'), findsOneWidget);
+        expect(find.text('日本語ローマ字'), findsOneWidget);
+        expect(find.text('按词转换 · 27.0 MB'), findsOneWidget);
+        expect(find.text('注音'), findsOneWidget);
+        expect(find.text('地球拼音词库 · 700 KB'), findsOneWidget);
+
+        // Without CDN sizes loaded, keep the words with no hardcoded numbers.
+        c.schemeDownloadSizes = {};
+        c.notifyListeners();
+        await tester.pumpAndSettle();
+        expect(find.text('整句转换'), findsOneWidget);
+        expect(find.text('按词转换'), findsOneWidget);
+        expect(find.text('地球拼音词库'), findsOneWidget);
+        expect(find.textContaining('67 MB'), findsNothing);
+        expect(find.textContaining('21 MB'), findsNothing);
+        expect(find.textContaining('0.6 MB'), findsNothing);
+
+        // Never-downloaded Japanese cards must stand AFTER other groups (e.g. 注音 / 白霜拼音).
+        final frostTop = tester
+            .getTopLeft(find.byKey(const ValueKey('shelf-scheme-rime_frost')))
+            .dy;
+        final bopomofoTop = tester
+            .getTopLeft(find.byKey(const ValueKey('shelf-scheme-bopomofo')))
+            .dy;
+        final kagiroiTop = tester
+            .getTopLeft(find.byKey(const ValueKey('shelf-scheme-kagiroi')))
+            .dy;
+        final jaroomajiTop = tester
+            .getTopLeft(find.byKey(const ValueKey('shelf-scheme-jaroomaji')))
+            .dy;
+        expect(kagiroiTop, greaterThanOrEqualTo(frostTop));
+        expect(kagiroiTop, greaterThanOrEqualTo(bopomofoTop));
+        expect(jaroomajiTop, greaterThanOrEqualTo(bopomofoTop));
+
+        // Search index includes all three packages.
+        final entries = buildSearchIndex(c);
+        final ids = {for (final entry in entries) entry.id};
+        expect(ids, containsAll(['scheme:kagiroi', 'scheme:jaroomaji', 'scheme:bopomofo']));
+      },
+    );
   });
 
   group('large text 1.5 and narrow window', () {

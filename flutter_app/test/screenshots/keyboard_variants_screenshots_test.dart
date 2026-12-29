@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart' show OperationKind;
 import 'package:keytao/src/app/keyboard_variants.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
@@ -69,10 +70,24 @@ class _VariantShots extends ShotController with KeyboardCalls {
       SchemaDto(id: 'keytao-yjl', name: '键道6语句流'),
     ];
     currentSchemaId = 'keytao';
+    for (final slot in rimeAddons.values) {
+      slot.status = const AddonStatusDto(
+        installed: false,
+        deployed: false,
+        version: '',
+        englishAvailable: false,
+      );
+    }
     rimeAddons['rime_ice']!.status = const AddonStatusDto(
       installed: true,
       deployed: true,
       version: '2026.06.30',
+      englishAvailable: false,
+    );
+    rimeAddons['kagiroi']!.status = const AddonStatusDto(
+      installed: true,
+      deployed: true,
+      version: '2026.08.12',
       englishAvailable: false,
     );
     wanxiang = const AddonStatusDto(
@@ -82,6 +97,11 @@ class _VariantShots extends ShotController with KeyboardCalls {
       variant: 'base',
       englishAvailable: false,
     );
+    schemeDownloadSizes = {
+      'kagiroi': BigInt.from(52 * 1000 * 1000),
+      'jaroomaji': BigInt.from(27 * 1000 * 1000),
+      'bopomofo': BigInt.from(700 * 1000),
+    };
     for (final keyboard in keyboards) {
       final layout =
           jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
@@ -183,10 +203,46 @@ void main() => shots((s) async {
   await s.settle();
   await s.shoot('dialog-recommended');
 
-  // 4. 方案库 with 日语 tag & カギロイ / 日本語ローマ字 / 注音.
-  final input = _VariantShots(s.platform);
-  await s.open(input, page: AppPage.input);
-  await s.shootFull('scheme-library');
+  // 4. 方案库 with downloadable, installing, and installed カギロイ.
+  _VariantShots schemeLibraryShot({required String kagiroiState}) {
+    final c = _VariantShots(s.platform);
+    if (kagiroiState != 'installed') {
+      c.isolatedPackages = [
+        for (final pkg in c.isolatedPackages)
+          if (pkg.packageKey != 'kagiroi') pkg,
+      ];
+      c.rimeAddons['kagiroi']!.status = const AddonStatusDto(
+        installed: false,
+        deployed: false,
+        version: '',
+        englishAvailable: false,
+      );
+    }
+    if (kagiroiState == 'installing') {
+      const progress = InstallProgressDto(
+        stage: 'kagiroi-download',
+        percent: 42,
+        message: '正在下载附加方案…',
+      );
+      c.operation = OperationKind.kagiroi;
+      c.installingSchemeKey = 'kagiroi';
+      c.installProgress = progress;
+      c.rimeAddons['kagiroi']!.progress = progress;
+    }
+    return c;
+  }
+
+  final downloadable = schemeLibraryShot(kagiroiState: 'downloadable');
+  await s.open(downloadable, page: AppPage.input);
+  await s.shootFull('scheme-library-downloadable');
+
+  final installing = schemeLibraryShot(kagiroiState: 'installing');
+  await s.open(installing, page: AppPage.input);
+  await s.shootFull('scheme-library-installing');
+
+  final installed = schemeLibraryShot(kagiroiState: 'installed');
+  await s.open(installed, page: AppPage.input);
+  await s.shootFull('scheme-library-installed');
 
   // 5. Editor title showing the active variant (键道6 · 分号键盘).
   await openLibrary();
