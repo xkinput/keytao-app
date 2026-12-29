@@ -508,7 +508,6 @@ private func testStaleFinishAndCancelAndLostNotification() {
         let doc = UUID()
         let proxy = FakeTextDocumentProxy()
         var committedTexts: [String] = []
-        var levels: [Float] = []
 
         store.state = KeyTaoVoiceState(seq: 1, dictationId: "prev", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
         let mgr = KeyTaoVoiceSessionManager(
@@ -520,7 +519,6 @@ private func testStaleFinishAndCancelAndLostNotification() {
             openAppURL: { _, cb in cb(true) }
         )
         mgr.onCommittedText = { committedTexts.append($0) }
-        mgr.onVoiceLevelSample = { levels.append($0) }
 
         // On appear with idle state: reads state once and does NOT poll!
         _ = mgr.syncOnAppear(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
@@ -535,7 +533,6 @@ private func testStaleFinishAndCancelAndLostNotification() {
         store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-lost-notif", phase: .listening, fixed: "丢通知", open: "也能出字", level: 0.65, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
         _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
         expect(proxy.renderedDocument == "丢通知也能出字", "polling delivers live text even when Darwin notification is lost")
-        expect(levels == [0.65], "level forwarded from polled listening state")
 
         // User taps space to finish -> converting state persists even if one more listening poll arrives.
         mgr.finishDictation()
@@ -1045,17 +1042,23 @@ private func testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: KeyTaoImeTheme, b
     expect(imgConv.bytes != imgWave.bytes && imgConv.bytes != imgQuiet.bytes, "converting spinner renders distinctly from waveform")
 
     // Proof: level updates mark ONLY the isolated voice bar subview dirty, never KeyTaoIOSKeyboardView!
+    var sampleIdx = 0
+    view.voiceLiveLevelProvider = {
+        sampleIdx += 1
+        return (level: sampleIdx % 2 == 0 ? 0.85 : 0.15, timestamp: Double(sampleIdx) * 0.025)
+    }
     view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
     view.layoutSubviews()
     _ = renderPixels(view)
     view.layer.displayIfNeeded()
     view.voiceBarWaveView.layer.displayIfNeeded()
     expect(!view.layer.needsDisplay(), "keyboard view clean before level updates")
-    for idx in 0..<20 {
-        view.pushVoiceLevel(idx % 2 == 0 ? 0.85 : 0.15)
+    for _ in 0..<20 {
+        view.voiceBarWaveView.advanceFrameForTesting(dt: 1.0 / 60.0)
     }
     expect(!view.layer.needsDisplay(), "level updates must NEVER mark KeyTaoIOSKeyboardView dirty")
     expect(view.voiceBarWaveView.layer.needsDisplay(), "level updates mark only the isolated voiceBarWaveView dirty")
+    view.voiceLiveLevelProvider = nil
     view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
     expect(view.voiceBarWaveView.isHidden && !view.voiceBarWaveView.isAnimating,
            "voice bar subview hides and stops animating when idle")
@@ -1905,6 +1908,171 @@ private func testTinyAsrModelDecodeAndCommandVersionForwarding() {
            "keyboard never writes tinyasr/last-language")
 }
 
+private func testVoiceBarWaveRetainCycleSingleSourceVisibilityAndReduceMotion(
+    theme: KeyTaoImeTheme,
+    baseConfig: KeyTaoIOSImeConfig
+) {
+    // 1. Finding 2: loud old state.json + silent level.bin -> silent bars (single source = level.bin).
+    do {
+        let dir = makeTempDir("single-source")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = KeyTaoVoiceStore(baseURL: dir)
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(70_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        var displayChanges = 0
+
+        try! store.writeState(KeyTaoVoiceState(
+            seq: 1, dictationId: "", phase: .idle,
+            sessionAlive: true, audioReady: true, heartbeat: clock.now, updatedAt: clock.now
+        ))
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-single-source",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, done in done(true) }
+        )
+        let view = KeyTaoIOSKeyboardView(engine: KeyTaoIOSEngine(), config: baseConfig, theme: theme, state: .empty)
+        view.frame = CGRect(x: 0, y: 0, width: 390, height: baseConfig.candidateBarHeightDp + baseConfig.keyboardHeightDp)
+        view.voiceLiveLevelProvider = { [weak mgr] in mgr?.readLiveLevelSample() }
+        mgr.onDisplayStateChanged = { phase, _ in
+            displayChanges += 1
+            view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: phase)
+        }
+        mgr.onActiveChanged = { active in
+            view.setVoiceAnimationVisible(active)
+        }
+
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-ss")
+        view.layoutSubviews()
+        let countAfterStart = displayChanges
+
+        // Write loud old state.json (level = 0.95) and silent level.bin (level = 0.0).
+        clock.advance(by: 0.1)
+        try! store.writeState(KeyTaoVoiceState(
+            seq: 2, dictationId: "d-ss", phase: .listening, fixed: "", open: "",
+            level: 0.95, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now
+        ))
+        store.writeLiveLevel(dictationId: "d-ss", level: 0.0, now: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(displayChanges == countAfterStart,
+               "loud state.json level must not re-trigger display state updates while listening")
+        for step in 0..<24 {
+            clock.advance(by: 0.025)
+            store.writeLiveLevel(dictationId: "d-ss", level: 0.0, now: clock.now)
+            if step % 6 == 0 {
+                _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+            }
+            view.voiceBarWaveView.advanceFrameForTesting(dt: 1.0 / 60.0)
+        }
+        let maxSilent = view.voiceBarWaveView.displayedLevelSnapshot.max() ?? -1
+        expect(maxSilent == 0, "loud old state.json + silent level.bin must give silent bars (max=\(maxSilent))")
+
+        // Now write loud level.bin -> bars rise cleanly.
+        for _ in 0..<12 {
+            clock.advance(by: 0.025)
+            store.writeLiveLevel(dictationId: "d-ss", level: 0.6, now: clock.now)
+            view.voiceBarWaveView.advanceFrameForTesting(dt: 1.0 / 60.0)
+        }
+        let maxLoud = view.voiceBarWaveView.displayedLevelSnapshot.max() ?? 0
+        expect(maxLoud > 0.5, "loud level.bin drives wave bars visibly (max=\(maxLoud))")
+    }
+
+    // 2. Finding 4: CADisplayLink holds KeyTaoVoiceBarWaveView weakly (no retain cycle).
+    weak var weakWave: KeyTaoVoiceBarWaveView?
+    autoreleasepool {
+        let wave = KeyTaoVoiceBarWaveView(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+        wave.isAttachedToWindowProvider = { true }
+        wave.reduceMotionProvider = { false }
+        wave.configure(phase: .listening, accentColor: .systemBlue, closeMinX: 340)
+        expect(wave.isAnimating, "display link starts when attached, visible, and listening")
+        weakWave = wave
+    }
+    expect(weakWave == nil, "CADisplayLink must hold KeyTaoVoiceBarWaveView weakly so it deallocates without retain cycle")
+
+    // 3. Finding 4: stops on disappear/deactivate even if window persists, restarts only when visible & listening.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(71_000)
+        let doc = UUID()
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now, updatedAt: clock.now)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-vis",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, done in done(true) }
+        )
+        let wave = KeyTaoVoiceBarWaveView(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+        wave.isAttachedToWindowProvider = { true }
+        wave.reduceMotionProvider = { false }
+        mgr.onDisplayStateChanged = { phase, _ in
+            wave.configure(phase: phase, accentColor: .systemBlue, closeMinX: 340)
+        }
+        mgr.onActiveChanged = { active in
+            wave.setHostVisible(active)
+        }
+
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-vis")
+        expect(wave.isAnimating, "animating while visible and listening")
+
+        // Deactivate (like viewWillDisappear before any marked text arrives) while window stays attached.
+        mgr.deactivate()
+        expect(!wave.isAnimating, "display link stops on deactivate even while phase stays .listening")
+
+        // Re-appear while still listening -> resumes.
+        mgr.activate()
+        expect(wave.isAnimating, "display link restarts when visible again and listening")
+
+        // End dictation -> stops; toggling visible while idle does NOT restart.
+        wave.configure(phase: .idle, accentColor: .systemBlue, closeMinX: 340)
+        expect(!wave.isAnimating, "display link stops when idle")
+        wave.setHostVisible(false)
+        wave.setHostVisible(true)
+        expect(!wave.isAnimating, "display link stays stopped when visible and idle")
+    }
+
+    // 4. Finding 4: Reduce Motion stands still like on Mac, including mid-dictation toggles.
+    do {
+        var reduceMotion = false
+        var sampleTs = 0.0
+        var sampleLevel: Float = 0.8
+        let view = KeyTaoIOSKeyboardView(engine: KeyTaoIOSEngine(), config: baseConfig, theme: theme, state: .empty)
+        view.frame = CGRect(x: 0, y: 0, width: 390, height: baseConfig.candidateBarHeightDp + baseConfig.keyboardHeightDp)
+        let wave = view.voiceBarWaveView
+        wave.isAttachedToWindowProvider = { true }
+        wave.reduceMotionProvider = { reduceMotion }
+        view.voiceLiveLevelProvider = {
+            sampleTs += 0.025
+            return (level: sampleLevel, timestamp: sampleTs)
+        }
+        view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
+        view.layoutSubviews()
+        expect(wave.isAnimating, "animates normally when Reduce Motion is off")
+
+        // Enable Reduce Motion mid-dictation -> display link stops immediately and bars stand still.
+        reduceMotion = true
+        wave.handleReduceMotionDidChange()
+        expect(!wave.isAnimating, "Reduce Motion turned on mid-dictation stops display link immediately")
+        let imgQuietRM = renderPixels(view)
+        sampleLevel = 0.0
+        wave.advanceFrameForTesting(dt: 1.0 / 60.0)
+        let imgAfterTickRM = renderPixels(view)
+        expect(imgQuietRM.bytes == imgAfterTickRM.bytes,
+               "bars stand completely still under Reduce Motion despite live level changes")
+
+        // Disable Reduce Motion mid-dictation -> display link resumes.
+        reduceMotion = false
+        wave.handleReduceMotionDidChange()
+        expect(wave.isAnimating, "Reduce Motion turned off mid-dictation resumes display link")
+    }
+}
+
 testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling()
 testSingleInsertAndClaimCommitAcrossProcesses()
 testTwoLiveInstancesNeverDuplicate()
@@ -1918,6 +2086,7 @@ testJumpAndNilDocumentIdentifierLateBindingAndRebindWindow()
 testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: theme, baseConfig: config)
 testLeaveEventsAndReturnDiagnostics()
 testTinyAsrModelDecodeAndCommandVersionForwarding()
+testVoiceBarWaveRetainCycleSingleSourceVisibilityAndReduceMotion(theme: theme, baseConfig: config)
 
 if failed > 0 {
     fputs("FAILED: \(failed) failed, \(passed) passed\n", stderr)

@@ -1421,9 +1421,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
-    func pushVoiceLevel(_ level: Float) {
-        guard voiceDisplayPhase == .listening, level.isFinite else { return }
-        voiceBarWaveView.pushVoiceLevel(level)
+    func setVoiceAnimationVisible(_ visible: Bool) {
+        voiceBarWaveView.setHostVisible(visible)
     }
 
     func setVoiceDisplayForTesting(

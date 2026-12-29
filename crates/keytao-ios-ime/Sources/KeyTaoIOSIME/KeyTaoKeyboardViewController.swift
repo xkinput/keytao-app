@@ -413,6 +413,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         performVoiceLeave(event: .viewWillDisappear, flushLog: false)
         keyboardVisible = false
         voiceDidAppear = false
+        keyboardView?.setVoiceAnimationVisible(false)
         stopVoicePolling()
         voiceFallbackWorkItem?.cancel()
         voiceFallbackWorkItem = nil
@@ -3970,6 +3971,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         performVoiceLeave(event: event, flushLog: true)
+        keyboardView?.setVoiceAnimationVisible(false)
     }
 
     private func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {
@@ -4066,8 +4068,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                     self.voiceFallbackWorkItem = nil
                 }
             }
-            created.onVoiceLevelSample = { [weak self] level in
-                self?.keyboardView?.pushVoiceLevel(level)
+            created.onActiveChanged = { [weak self] active in
+                guard let self else { return }
+                self.keyboardView?.setVoiceAnimationVisible(active && self.keyboardVisible)
             }
             created.onPollingChanged = { [weak self] active in
                 if active {
@@ -4126,6 +4129,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
         }
 
+        keyboardView?.setVoiceAnimationVisible(true)
         let appearResult = voiceManager.syncOnAppearWithDiagnostics(
             proxy: voiceProxyAdapter,
             currentDocument: currentDocumentIdentifier(),
