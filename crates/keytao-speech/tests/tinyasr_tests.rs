@@ -1105,3 +1105,36 @@ fn tinyasr_short_first_word_survives_the_language_change() {
     }
     assert!(cases > 0, "no short word that only one language understands");
 }
+
+/// More than a minute of room noise before the first word does not use up what is kept for a
+/// language change, and brings no invented words.
+#[test]
+#[ignore = "requires TinyASR test data (KEYTAO_TINYASR_DIR)"]
+fn tinyasr_long_noise_before_the_first_word_keeps_the_language_change() {
+    let Some(data_dir) = tinyasr_data_dir() else {
+        return;
+    };
+    let en = read_wav_pcm16(&sorted_wavs(&data_dir.join("fleurs/en/dev"))[0]);
+    let mut seed = 0xA1B2_C3D4_u32;
+    let mut pcm: Vec<i16> = (0..SAMPLE_RATE * 75)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as i16 % 700
+        })
+        .collect();
+    pcm.extend(std::iter::repeat_n(0i16, SAMPLE_RATE / 2));
+    let dictate = |pcm: &[i16]| {
+        let (tmp, cfg_path) = build_tinyasr_layout(&data_dir, &[FIVE_LANGS[0], FIVE_LANGS[2]], true);
+        fs::write(tmp.path().join("tinyasr/last-language"), "zh").unwrap();
+        let mut sess = Session::new(Recognizer::open_with_threads(&cfg_path, 2).expect("open"));
+        for chunk in pcm.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let text = sess.finish().expect("finish");
+        (text, sess.into_recognizer().active_language().unwrap().to_owned())
+    };
+    pcm.extend_from_slice(&en);
+    let (got, active) = dictate(&pcm);
+    println!("LONG_NOISE_FIRST | {active}: {got}");
+    assert_eq!((got, active), dictate(&en));
+}

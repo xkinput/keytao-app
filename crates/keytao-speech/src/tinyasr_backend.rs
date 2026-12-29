@@ -675,9 +675,8 @@ fn read_last_language(tinyasr_dir: &Path) -> Option<String> {
 
 fn write_last_language_best_effort(tinyasr_dir: &Path, lang_id: &str) {
     let path = tinyasr_dir.join("last-language");
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
-    {
+    let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink());
+    if linked(tinyasr_dir) || linked(&path) {
         return;
     }
     let tmp = tinyasr_dir.join(format!(
@@ -847,18 +846,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_config_is_refused_before_it_is_opened() {
-        let (dir, cfg_path) = make_dummy_layout();
-        // What the link points to would pass as a model of the other engine.
-        let outside = dir.path().join("escape/model.gguf");
-        fs::write(&outside, b"GGUF").unwrap();
-        fs::remove_file(&cfg_path).unwrap();
-        std::os::unix::fs::symlink(&outside, &cfg_path).unwrap();
-        for result in [
-            crate::check_model(&cfg_path).map(|_| ()),
-            crate::Recognizer::open(&cfg_path).map(|_| ()),
-        ] {
-            let message = result.unwrap_err().to_string();
-            assert!(message.contains("must not be a symlink"), "{message}");
+        // The file itself, its version folder and the `tinyasr` folder.
+        for level in 0..3 {
+            let (dir, cfg_path) = make_dummy_layout();
+            // What the link leads to would be opened as a model of the other engine.
+            fs::write(&cfg_path, b"GGUF").unwrap();
+            let linked = cfg_path.ancestors().nth(level).unwrap();
+            let outside = dir.path().join("escape/moved");
+            fs::rename(linked, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, linked).unwrap();
+            for result in [
+                crate::check_model(&cfg_path).map(|_| ()),
+                crate::Recognizer::open(&cfg_path).map(|_| ()),
+            ] {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("symlink"), "level {level}: {message}");
+            }
         }
     }
 

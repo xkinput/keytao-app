@@ -919,13 +919,15 @@ impl SenseVoiceBackend {
     }
 }
 
-/// The content tells the two engines apart. A linked config is not opened for that: its own
-/// check refuses it.
+/// The content tells the two engines apart. A config behind a link (the file, its version folder
+/// or the `tinyasr` folder) is not opened for that: its own check refuses it.
 pub(crate) fn looks_like_json_config(path: &Path) -> Result<bool, Error> {
-    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        && std::fs::symlink_metadata(path)?.file_type().is_symlink()
-    {
-        return Ok(true);
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        for part in std::path::absolute(path)?.ancestors().take(3) {
+            if std::fs::symlink_metadata(part)?.file_type().is_symlink() {
+                return Ok(true);
+            }
+        }
     }
     let mut file = File::open(path)?;
     let mut head = [0u8; 64];

@@ -1335,6 +1335,7 @@ fn process_cuts(
             had_open,
             cancel_flag,
         )?;
+        let had_text = !seg.text.is_empty();
         let was_heard = *ws.confirmed_heard;
         let is_sparse = seg.sparse_single_word.is_some();
         ws.repeat_guard
@@ -1352,9 +1353,7 @@ fn process_cuts(
             *ws.confirmed_heard,
             is_sparse,
         );
-        // Every cut is kept, also one without words: a short first word is often empty in the
-        // wrong language, and too short for the detector's own voice check.
-        if lang_det.can_takeover() {
+        if lang_det.can_takeover() && (lang_det.take_heard_speech_in_cut() || had_text) {
             if replay.has_room_for(&cut_seg) {
                 replay.push(cut_seg);
             } else {
