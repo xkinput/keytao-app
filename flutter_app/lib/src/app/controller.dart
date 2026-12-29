@@ -423,6 +423,7 @@ class AppController extends ChangeNotifier {
     this.xdgCurrentDesktop,
     this.quickAddWindow = false,
     this.android = const AndroidHost(),
+    this.ios = const IosHost(),
     this.pickDesktopDirectory = getDirectoryPath,
     this.pickDesktopArchive = _pickDesktopArchive,
     this.pickDesktopLocalSource = _pickMacosLocalSchemeSource,
@@ -467,6 +468,7 @@ class AppController extends ChangeNotifier {
     _changed();
   }
   final AndroidHost android;
+  final IosHost ios;
   final Future<String?> Function() pickDesktopDirectory;
   final Future<String?> Function() pickDesktopArchive;
   final Future<String?> Function() pickDesktopLocalSource;
@@ -539,6 +541,7 @@ class AppController extends ChangeNotifier {
       isLinux && ibusSystemPanelDesktop(xdgCurrentDesktop);
   bool get isIos => info.platform == BridgePlatform.ios;
   bool get isMobile => isAndroid || isIos;
+  bool get supportsSpeechModel => isMobile || supportsDesktopVoice;
   bool get hasOnboarding => isMobile || info.platform == BridgePlatform.macOs;
   bool get showsEmbeddedComposition => !isMobile;
   bool _busy = false;
@@ -2207,9 +2210,21 @@ class AppController extends ChangeNotifier {
       (speechModelBusy && !_speechModelDeleting) ||
       speechModel?.kind == 'downloading';
   bool get canCancelSpeechModelDownload => isDownloadingSpeechModel;
+  bool get isSpeechModelInstalled =>
+      speechModel?.installed == true ||
+      speechModel?.kind == 'ready' ||
+      speechModel?.kind == 'update';
+  bool get iosVoiceReady =>
+      isIos &&
+      voiceInput != null &&
+      voiceInput?['enabled'] != false &&
+      voiceInput?['permission'] == 'granted' &&
+      iosKeyboardFullAccess == true &&
+      isSpeechModelInstalled;
   bool get isSenseVoiceSelected => !isMobile
       ? desktopVoiceEngine == 'sensevoice'
-      : voiceInput?['usesSenseVoice'] == true ||
+      : isIos ||
+            voiceInput?['usesSenseVoice'] == true ||
             voiceInput?['preferredEngineComponent'] == 'keytao:sensevoice';
   BigInt get speechModelTotalBytes {
     final total = speechModel?.total ?? BigInt.zero;
@@ -3275,7 +3290,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> _readIosKeyboardStatus() async {
-    final status = await const IosHost().keyboardStatus();
+    final status = await ios.keyboardStatus();
     final enabled = status['enabled'] == true;
     final fullAccess = enabled ? status['fullAccess'] == true : null;
     if (iosKeyboardEnabled == enabled && iosKeyboardFullAccess == fullAccess) {
@@ -3337,7 +3352,16 @@ class AppController extends ChangeNotifier {
     } else if (isIos) {
       iosKeyboardEnabled = false;
       iosKeyboardFullAccess = null;
-      await read(_readIosKeyboardStatus);
+      await Future.wait([
+        read(_readIosKeyboardStatus),
+        read(() async {
+          if (voiceInputBusy) return;
+          final revision = _voiceInputRevision;
+          final status = await ios.voiceStatus();
+          if (revision == _voiceInputRevision) voiceInput = status;
+        }),
+        if (speechModel == null) read(_readLocalSpeechModel),
+      ]);
     } else if (isWindows) {
       await read(_readWindowsIme);
     } else if (isLinux) {
@@ -3465,7 +3489,7 @@ class AppController extends ChangeNotifier {
     }
     if (refreshPreview) unawaited(refreshCandidatePreview());
     // The server may be slow or out of reach: nothing waits for its answer.
-    if (isAndroid || supportsDesktopVoice) unawaited(refreshSpeechModelStatus());
+    if (supportsSpeechModel) unawaited(refreshSpeechModelStatus());
   }
 
   Future<void> retryStartup() async {
@@ -4512,7 +4536,7 @@ class AppController extends ChangeNotifier {
       );
       final saved = isAndroid
           ? await android.saveSchemeZip(path)
-          : await const IosHost().saveSchemeZip(path);
+          : await ios.saveSchemeZip(path);
       showToast(saved ? '方案已导出' : '已取消导出');
     } finally {
       await directory.delete(recursive: true);
@@ -4547,15 +4571,15 @@ class AppController extends ChangeNotifier {
         } else if (isMobile) {
           final selected = fromArchive == null
               ? (isIos
-                    ? await const IosHost().importLocalSchemeSource()
+                    ? await ios.importLocalSchemeSource()
                     : await android.importLocalSchemeDirectory())
               : fromArchive
               ? (isAndroid
                     ? await android.importLocalSchemeArchive()
-                    : await const IosHost().importLocalSchemeArchive())
+                    : await ios.importLocalSchemeArchive())
               : (isAndroid
                     ? await android.importLocalSchemeDirectory()
-                    : await const IosHost().importLocalSchemeDirectory());
+                    : await ios.importLocalSchemeDirectory());
           if (selected == null) return;
           temporaryDirectory =
               selected['temporaryDirectory'] as String? ??
@@ -7667,7 +7691,7 @@ class AppController extends ChangeNotifier {
       if (isAndroid) {
         await android.previewKeySound(path ?? '', vol);
       } else if (isIos) {
-        await const IosHost().previewKeySound(path ?? '', vol);
+        await ios.previewKeySound(path ?? '', vol);
       } else if (path != null && path.isNotEmpty) {
         if (info.platform == BridgePlatform.macOs) {
           final gain = vol.clamp(0.05, 1.0).toStringAsFixed(2);
@@ -7790,8 +7814,13 @@ class AppController extends ChangeNotifier {
     ime = {...?ime, 'keyboardFlushBottom': enabled};
   }, waitForDeployment: true);
 
-  Future<bool> _runVoiceInputAction(Future<void> Function() action) async {
-    if (!isAndroid || _disposed || voiceInputBusy) return false;
+  Future<bool> _runVoiceInputAction(
+    Future<void> Function() action, {
+    bool androidOnly = false,
+  }) async {
+    if (!(androidOnly ? isAndroid : isMobile) || _disposed || voiceInputBusy) {
+      return false;
+    }
     _voiceInputBusy = true;
     _voiceInputRevision++;
     _changed();
@@ -7808,16 +7837,35 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> refreshVoiceInputStatus() => _runVoiceInputAction(() async {
-    voiceInput = await android.voiceInputStatus();
+    if (isIos) {
+      await Future.wait([
+        _readIosKeyboardStatus(),
+        () async {
+          voiceInput = await ios.voiceStatus();
+        }(),
+      ]);
+    } else {
+      voiceInput = await android.voiceInputStatus();
+    }
     unawaited(refreshSpeechModelStatus());
   });
 
-  Future<bool> setVoiceInputEnabled(bool enabled) => _runVoiceInputAction(() async {
-    voiceInput = await android.setVoiceInputEnabled(enabled);
-  });
+  Future<bool> setVoiceInputEnabled(bool enabled) =>
+      _runVoiceInputAction(() async {
+        voiceInput = isIos
+            ? await ios.setVoiceInputEnabled(enabled)
+            : await android.setVoiceInputEnabled(enabled);
+      });
 
   Future<bool> requestVoicePermission() => _runVoiceInputAction(() async {
-    voiceInput = await android.requestVoicePermission();
+    voiceInput = isIos
+        ? await ios.requestVoicePermission()
+        : await android.requestVoicePermission();
+  });
+
+  Future<bool> endVoiceWarmSession() => _runVoiceInputAction(() async {
+    if (!isIos) return;
+    voiceInput = await ios.endVoiceWarmSession();
   });
 
   Future<bool> setVoiceEngine(String? component) {
@@ -7826,11 +7874,11 @@ class AppController extends ChangeNotifier {
     }
     return _runVoiceInputAction(() async {
       voiceInput = await android.setVoiceEngine(component);
-    });
+    }, androidOnly: true);
   }
 
   Future<bool> openVoiceModelSettings() =>
-      _runVoiceInputAction(android.openVoiceModelSettings);
+      _runVoiceInputAction(android.openVoiceModelSettings, androidOnly: true);
 
   Future<void> _readLocalSpeechModel() async {
     try {
@@ -7913,6 +7961,10 @@ class AppController extends ChangeNotifier {
     _changed();
     try {
       final wasUsingSenseVoice = isSenseVoiceSelected;
+      if (isIos) {
+        _voiceInputRevision++;
+        voiceInput = await ios.endVoiceWarmSession();
+      }
       speechModel = await core.deleteSpeechModel();
       if (isAndroid && !_disposed) {
         voiceInput = wasUsingSenseVoice
@@ -8172,7 +8224,7 @@ class AppController extends ChangeNotifier {
     if (isAndroid) {
       await android.shareThemeFile(keyboard.fileName, keyboard.json);
     } else if (isIos) {
-      await const IosHost().shareThemeFile(keyboard.fileName, keyboard.json);
+      await ios.shareThemeFile(keyboard.fileName, keyboard.json);
     } else if (info.platform == BridgePlatform.macOs) {
       await const MethodChannel('ink.rea.keytao/window').invokeMethod<void>(
         'shareThemeFile',
@@ -8682,7 +8734,7 @@ class AppController extends ChangeNotifier {
         if (isAndroid) {
           await android.shareThemeFile(theme.fileName, theme.json);
         } else if (isIos) {
-          await const IosHost().shareThemeFile(theme.fileName, theme.json);
+          await ios.shareThemeFile(theme.fileName, theme.json);
         } else if (info.platform == BridgePlatform.macOs) {
           await const MethodChannel('ink.rea.keytao/window').invokeMethod<void>(
             'shareThemeFile',
@@ -8963,7 +9015,7 @@ class AppController extends ChangeNotifier {
     if (isAndroid) {
       await android.openUrl(value);
     } else if (isIos) {
-      await const IosHost().openUrl(value);
+      await ios.openUrl(value);
     } else {
       final result = await runDesktopOpen(
         isWindows
@@ -9153,7 +9205,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> openInputMethodSettings() => _openSystemImeControl(
-    isIos ? const IosHost().openSettings : android.openInputMethodSettings,
+    isIos ? ios.openSettings : android.openInputMethodSettings,
   );
   Future<bool> showInputMethodPicker() =>
       _openSystemImeControl(android.showInputMethodPicker);

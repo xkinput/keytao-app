@@ -4,11 +4,36 @@ class IosHost {
   const IosHost();
   static const channel = MethodChannel('keytao/ios');
 
+  Future<Map<String, dynamic>> _map(
+    String method, [
+    Map<String, Object?>? arguments,
+  ]) async {
+    final result = await channel.invokeMapMethod<String, dynamic>(
+      method,
+      arguments,
+    );
+    if (result == null) {
+      throw PlatformException(code: 'keytao', message: '系统未返回操作结果');
+    }
+    return result;
+  }
+
   Future<Map<String, dynamic>> paths() async =>
       (await channel.invokeMapMethod<String, dynamic>('getPaths'))!;
 
   Future<Map<String, dynamic>> keyboardStatus() async =>
       (await channel.invokeMapMethod<String, dynamic>('keyboardStatus'))!;
+
+  Future<Map<String, dynamic>> voiceStatus() => _map('voiceStatus');
+
+  Future<Map<String, dynamic>> setVoiceInputEnabled(bool enabled) =>
+      _map('setVoiceInputEnabled', {'enabled': enabled});
+
+  Future<Map<String, dynamic>> requestVoicePermission() =>
+      _map('requestVoicePermission');
+
+  Future<Map<String, dynamic>> endVoiceWarmSession() =>
+      _map('endVoiceWarmSession');
 
   Future<Map<String, dynamic>?> importLocalSchemeDirectory() =>
       channel.invokeMapMethod<String, dynamic>('importLocalSchemeDirectory');

@@ -10,7 +10,7 @@ import 'display_page.dart';
 import 'phone_ime_card.dart';
 import 'phone_pages.dart';
 import 'tools_page.dart';
-import 'voice_section.dart' show voiceState;
+import 'voice_section.dart' show controllerVoiceState;
 
 /// The first page of the settings on a phone: the state of the input method,
 /// and the way to every group with its values.
@@ -83,8 +83,8 @@ class PhoneSettings extends StatelessWidget {
                       s.clipboardHistoryEnabled
                           ? '剪贴板 ${s.clipboardHistoryLimit} 条'
                           : '剪贴板关',
-                      if (c.isAndroid && c.voiceInput != null)
-                        '语音${voiceState(c.voiceInput).$1}',
+                      if (c.isMobile && c.voiceInput != null)
+                        '语音${controllerVoiceState(c).$1}',
                     ].join(' · '),
               () => ToolsPage(controller: c),
             ),
