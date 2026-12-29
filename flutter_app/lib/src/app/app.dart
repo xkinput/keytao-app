@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
@@ -81,7 +82,14 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
           c.isAndroid &&
           c.ime?['enabled'] == false &&
           c.storage?['granted'] == false;
-      final completed = !androidSetupMissing && c.initialOnboardingCompleted!;
+      final desktopExistingUser =
+          (c.isWindows || c.isLinux) && c.hasAnyScheme;
+      final completed =
+          !androidSetupMissing &&
+          (c.initialOnboardingCompleted! || desktopExistingUser);
+      if (desktopExistingUser && !c.initialOnboardingCompleted!) {
+        unawaited(c.markExistingUserOnboardingCompleted());
+      }
       setState(() {
         _completed = completed;
         c.setOnboardingBlocking(_onboardingBlocking);

@@ -34,6 +34,7 @@ class PageNotices extends StatelessWidget {
   }) =>
       quota && c.showGlobalAiQuotaBanner ||
       updates &&
+          !c.onboardingBlocking &&
           (c.appUpdate?.hasUpdate == true ||
               c.visibleSchemeUpdates.isNotEmpty) ||
       _error(c) != null;
@@ -53,7 +54,7 @@ class PageNotices extends StatelessWidget {
           controller: controller,
           notice: controller.aiQuotaNotice!,
         ),
-      if (updates) ...[
+      if (updates && !controller.onboardingBlocking) ...[
         if (controller.appUpdate?.hasUpdate == true)
           AppUpdateBanner(controller: controller),
         for (final update in controller.visibleSchemeUpdates)

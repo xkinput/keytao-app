@@ -12,12 +12,12 @@ class BundledSchemeChoice {
   String get packageKey => 'local-bundled-${id.replaceAll('_', '-')}';
 }
 
-const _t9 = BundledSchemeChoice('keytao_pinyin_t9', '九键拼音');
+const t9BundledScheme = BundledSchemeChoice('keytao_pinyin_t9', '九键拼音');
 
 const _bundledSchemes = [
   BundledSchemeChoice('luna_pinyin', '朙月拼音'),
   BundledSchemeChoice('luna_pinyin_simp', '朙月拼音·简化字'),
-  _t9,
+  t9BundledScheme,
   BundledSchemeChoice('luna_quanpin', '全拼'),
   BundledSchemeChoice('luna_pinyin_fluency', '朙月拼音·语句流'),
   BundledSchemeChoice('luna_pinyin_tw', '朙月拼音·台湾正体'),
@@ -43,7 +43,7 @@ extension BuiltinSchemeLibrary on AppController {
     return [
       for (final choice in _bundledSchemes)
         if (await File(
-          choice.id == _t9.id
+          choice.id == t9BundledScheme.id
               ? '$directory/luna_pinyin.dict.yaml'
               : '$directory/${choice.id}.schema.yaml',
         ).exists())
@@ -62,7 +62,7 @@ extension BuiltinSchemeLibrary on AppController {
       final source = await Directory('${temp.path}/bundled-${choice.id}')
           .create();
       final schema = '${choice.id}.schema.yaml';
-      if (choice.id == _t9.id) {
+      if (choice.id == t9BundledScheme.id) {
         final content = await rootBundle.loadString('assets/$schema');
         await File('${source.path}/$schema').writeAsString(content);
       } else {
@@ -71,7 +71,7 @@ extension BuiltinSchemeLibrary on AppController {
       // Rime resolves the remaining engine resources in the shared directory.
       for (final file in [
         'luna_pinyin.dict.yaml',
-        if (choice.id != _t9.id) 'stroke.dict.yaml',
+        if (choice.id != t9BundledScheme.id) 'stroke.dict.yaml',
       ]) {
         await File('$directory/$file').copy('${source.path}/$file');
       }
