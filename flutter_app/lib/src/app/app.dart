@@ -34,7 +34,9 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   late final AppLifecycleListener _lifecycle;
 
   bool get _onboardingBlocking =>
-      widget.controller.hasOnboarding && _completed != true;
+      widget.controller.hasOnboarding &&
+      _completed != true &&
+      (widget.controller.isAndroid || widget.controller.migrationError == null);
 
   @override
   void initState() {
@@ -86,6 +88,8 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
         _completed = completed;
         c.setOnboardingBlocking(_onboardingBlocking);
       });
+    } else if (c.onboardingBlocking != _onboardingBlocking) {
+      setState(() => c.setOnboardingBlocking(_onboardingBlocking));
     }
   }
 

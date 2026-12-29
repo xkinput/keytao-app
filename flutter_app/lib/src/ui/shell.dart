@@ -148,6 +148,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     if (_aiDialogScheduled) return;
     if (c.isMobile &&
+        widget.onboardingReady &&
         !_recommendedKeyboardDialogOpen &&
         !_cloudDialogOpen &&
         !c.busy &&
@@ -155,6 +156,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         c.pendingRecommendedKeyboards.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted ||
+            !widget.onboardingReady ||
             _recommendedKeyboardDialogOpen ||
             _cloudDialogOpen ||
             c.busy ||

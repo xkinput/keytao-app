@@ -150,7 +150,7 @@ enum VoiceBarLayoutEngine {
     static func resolveColors(theme: ImeTheme) -> VoiceBarResolvedColors {
         let effectiveBg = effectiveBackground(theme: theme)
         let fg = readableInk(preferred: theme.candidate.foreground, background: effectiveBg)
-        let accent = voiceAccentColor(theme: theme, effectiveBg: effectiveBg, foreground: fg)
+        let accent = panelAccentColor(theme: theme)
         let (btnBg, btnFg) = buttonColors(accent: accent)
         return VoiceBarResolvedColors(
             effectiveBackground: effectiveBg,
@@ -348,26 +348,27 @@ enum VoiceBarLayoutEngine {
     }
 
     /// Computes the CoreGraphics baseline Y inside a bottom-up box of height `boxHeight`
-    /// such that the visual ink of `"中"` is vertically centered (not the line box).
+    /// such that the visual ink of `"国"` is vertically centered (cached per font & size).
     static func inkCenteredBaselineY(font: NSFont, inHeight boxHeight: CGFloat) -> CGFloat {
-        let ref = NSAttributedString(string: "中", attributes: [.font: font])
-        let line = CTLineCreateWithAttributedString(ref)
-        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-        if ink.height > 0 && ink.origin.y.isFinite && ink.height.isFinite {
-            let inkMidFromBaseline = ink.origin.y + ink.height * 0.5
-            return (boxHeight * 0.5 - inkMidFromBaseline).rounded()
-        }
-        return ((boxHeight - (font.ascender + font.descender)) * 0.5).rounded()
+        ThemeFontInkMetrics.metrics(for: font).centeredBaselineY(inHeight: boxHeight)
+    }
+
+    /// Fits `font` into a fixed-height box so descenders and accents stay inside
+    /// and `"国"` stays vertically centered.
+    static func fittedFontAndBaseline(
+        font: NSFont,
+        inHeight boxHeight: CGFloat
+    ) -> (font: NSFont, baselineY: CGFloat) {
+        let fitted = ThemeFontInkMetrics.fit(font: font, inHeight: boxHeight, minPad: 1.5)
+        return (fitted.font, fitted.baselineY)
     }
 
     static func measureSingleLineText(_ text: String, font: NSFont) -> NSSize {
         let attr = NSAttributedString(string: text, attributes: [.font: font])
         let line = CTLineCreateWithAttributedString(attr)
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-        return NSSize(width: ceil(width), height: ceil(ascent + descent))
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let inkHeight = ThemeFontInkMetrics.metrics(for: font).lineHeight
+        return NSSize(width: ceil(width), height: inkHeight)
     }
 
     // MARK: - Icon CGPath construction (exact mirror of voice_bar.rs 24×24 viewBox)
@@ -553,11 +554,11 @@ enum VoiceBarLayoutEngine {
         return target
     }
 
-    private static func voiceAccentColor(
-        theme: ImeTheme,
-        effectiveBg: ThemeColor,
-        foreground: ThemeColor
-    ) -> ThemeColor {
+    /// The theme's accent for small marks on the panel (voice bar, AI card and
+    /// AI window): the first accent candidate visible on the panel background.
+    static func panelAccentColor(theme: ImeTheme) -> ThemeColor {
+        let effectiveBg = effectiveBackground(theme: theme)
+        let foreground = readableInk(preferred: theme.candidate.foreground, background: effectiveBg)
         let candidates: [ThemeColor?] = [
             theme.ui.accentColor,
             theme.candidate.selectedBorderColor,

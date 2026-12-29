@@ -2400,26 +2400,16 @@ func keyTaoBackwardDeletionBatch(_ text: String, remainingLimit: Int) -> [String
     return text.suffix(remainingLimit).reversed().map(String.init)
 }
 
-/// librime's selStart..selEnd is the active segment (the whole raw code), not a caret.
-/// UIKit selects whatever range setMarkedText gets, so only ever pass a caret, as macOS and Android do.
-func keyTaoMarkedTextSelectedRange(preedit: String, cursor: Int) -> NSRange {
-    let caret = String(preedit.unicodeScalars.prefix(max(0, cursor))).utf16.count
-    return NSRange(location: caret, length: 0)
-}
-
 /// Marked text belongs to one document, even though a keyboard controller and
 /// its text proxy can survive a field switch. Release ownership before invoking
 /// the host so a synchronous callback cannot clear the same region twice.
 struct KeyTaoMarkedTextOwnership {
     private var documentIdentifier: UUID?
-    /// The marked string, so a commit can select it before replacing it.
-    private(set) var text = ""
 
     init() {}
 
-    mutating func claim(_ documentIdentifier: UUID?, text: String = "") {
+    mutating func claim(_ documentIdentifier: UUID?) {
         self.documentIdentifier = documentIdentifier
-        self.text = text
     }
 
     func belongs(to currentDocument: UUID?) -> Bool {
@@ -2431,9 +2421,139 @@ struct KeyTaoMarkedTextOwnership {
     mutating func release(for currentDocument: UUID?) -> Bool {
         let ownedCurrentDocument = belongs(to: currentDocument)
         documentIdentifier = nil
-        text = ""
         return ownedCurrentDocument
     }
+}
+
+struct KeyTaoCandidateBarTwoLineLayout: Equatable {
+    static let nominalBarHeight: CGFloat = 50
+    static let nominalTopPadding: CGFloat = 2
+    static let nominalPreeditHeight: CGFloat = 14
+    static let nominalPreeditFontSize: CGFloat = 11
+    static let nominalLineGap: CGFloat = 1
+    static let nominalCandidateHeight: CGFloat = 30
+    static let nominalBottomPadding: CGFloat = 3
+    /// Upper bound for rendered CJK glyph line height relative to font point size
+    /// (PingFang SC runs ~1.40x point size; Latin runs ~1.20x point size).
+    static let cjkLineHeightFactor: CGFloat = 1.40
+    static let preeditLineHeightFactor: CGFloat = 1.25
+
+    let preeditTop: CGFloat
+    let preeditHeight: CGFloat
+    let preeditFontSize: CGFloat
+    let candidateTop: CGFloat
+    let candidateHeight: CGFloat
+    let candidateFontSize: CGFloat
+    let candidateLabelSize: CGFloat
+    let candidateCommentSize: CGFloat
+    let candidateMaxFontSize: CGFloat
+
+    var preeditBottom: CGFloat { preeditTop + preeditHeight }
+    var candidateBottom: CGFloat { candidateTop + candidateHeight }
+
+    static func compute(
+        barHeight: CGFloat,
+        fontScale: CGFloat,
+        baseCandidateSize: CGFloat = 18,
+        baseLabelSize: CGFloat = 14,
+        baseCommentSize: CGFloat = 12
+    ) -> KeyTaoCandidateBarTwoLineLayout {
+        let height = max(0, barHeight)
+        let safeScale = fontScale.isFinite ? max(0.5, fontScale) : 1.0
+        let shrink = min(1, height / nominalBarHeight)
+
+        let topPadding: CGFloat
+        let preeditHeight: CGFloat
+        let preeditFontSize: CGFloat
+        let lineGap: CGFloat
+        let bottomPadding: CGFloat
+        let candidateHeight: CGFloat
+
+        if height <= nominalBarHeight {
+            topPadding = nominalTopPadding * shrink
+            preeditHeight = nominalPreeditHeight * shrink
+            preeditFontSize = nominalPreeditFontSize * shrink
+            lineGap = nominalLineGap * shrink
+            bottomPadding = nominalBottomPadding * shrink
+            candidateHeight = max(0, height - topPadding - preeditHeight - lineGap - bottomPadding)
+        } else {
+            let extra = height - nominalBarHeight
+            topPadding = nominalTopPadding + min(2, extra * 0.1)
+            bottomPadding = nominalBottomPadding + min(3, extra * 0.1)
+            lineGap = nominalLineGap + min(2, extra * 0.1)
+            preeditHeight = nominalPreeditHeight
+            preeditFontSize = nominalPreeditFontSize
+            candidateHeight = max(0, height - topPadding - preeditHeight - lineGap - bottomPadding)
+        }
+
+        // Leave minimal vertical breathing room while ensuring CJK glyphs never clip or overlap.
+        let candidateMaxFontSize = candidateHeight / cjkLineHeightFactor
+        let candidateFontSize = min(baseCandidateSize * shrink * safeScale, candidateMaxFontSize)
+        let candidateLabelSize = min(baseLabelSize * shrink * safeScale, candidateMaxFontSize * 0.76)
+        let candidateCommentSize = min(baseCommentSize * shrink * safeScale, candidateMaxFontSize * 0.76)
+
+        return KeyTaoCandidateBarTwoLineLayout(
+            preeditTop: topPadding,
+            preeditHeight: preeditHeight,
+            preeditFontSize: preeditFontSize,
+            candidateTop: topPadding + preeditHeight + lineGap,
+            candidateHeight: candidateHeight,
+            candidateFontSize: candidateFontSize,
+            candidateLabelSize: candidateLabelSize,
+            candidateCommentSize: candidateCommentSize,
+            candidateMaxFontSize: candidateMaxFontSize
+        )
+    }
+}
+
+struct KeyTaoVisiblePreedit: Equatable {
+    let text: String
+    /// Offset in Unicode scalars within `text` where the caret should be drawn,
+    /// or `nil` when the caret is at the end (normal typing) or outside the visible slice.
+    let caretScalarOffset: Int?
+}
+
+func keyTaoFitPreedit(
+    _ preedit: String,
+    cursor: Int,
+    maxWidth: CGFloat,
+    measure: (String) -> CGFloat
+) -> KeyTaoVisiblePreedit {
+    let scalarCount = preedit.unicodeScalars.count
+    guard scalarCount > 0, maxWidth > 0 else {
+        return KeyTaoVisiblePreedit(text: "", caretScalarOffset: nil)
+    }
+    let showCaret = cursor > 0 && cursor < scalarCount
+    if measure(preedit) <= maxWidth {
+        return KeyTaoVisiblePreedit(text: preedit, caretScalarOffset: showCaret ? cursor : nil)
+    }
+    let ellipsis = "…"
+    guard measure(ellipsis) <= maxWidth else {
+        return KeyTaoVisiblePreedit(text: "", caretScalarOffset: nil)
+    }
+    let characters = Array(preedit)
+    var low = 1
+    var high = characters.count
+    var bestDrop = characters.count
+    while low <= high {
+        let mid = (low + high) / 2
+        let candidate = ellipsis + String(characters[mid...])
+        if measure(candidate) <= maxWidth {
+            bestDrop = mid
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+    let visible = ellipsis + String(characters[bestDrop...])
+    let droppedScalars = String(characters[..<bestDrop]).unicodeScalars.count
+    let caretOffset: Int?
+    if showCaret && cursor >= droppedScalars {
+        caretOffset = 1 + (cursor - droppedScalars)
+    } else {
+        caretOffset = nil
+    }
+    return KeyTaoVisiblePreedit(text: visible, caretScalarOffset: caretOffset)
 }
 
 /// A copied startup queue still belongs to its original input context. Host

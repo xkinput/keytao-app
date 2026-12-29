@@ -466,3 +466,155 @@ async fn snow_pinyin_zip_renders_shape_and_ss_comment_when_present() {
         }
     }
 }
+
+struct TempCdnHost {
+    core: Arc<Core>,
+    root: PathBuf,
+}
+
+impl keytao_app_core::scheme_host::SchemeHost for TempCdnHost {
+    fn user_root(&self) -> Result<PathBuf, String> {
+        Ok(self.root.clone())
+    }
+
+    async fn deploy(&self) -> Result<(), String> {
+        keytao_app_core::deploy::deploy_package(&self.core, &self.root, "rime_ice").await
+    }
+
+    async fn deploy_package(&self, key: &str) -> Result<(), String> {
+        keytao_app_core::deploy::deploy_package(&self.core, &self.root, key).await
+    }
+
+    async fn switch_package(&self, key: &str) -> Result<(), String> {
+        keytao_app_core::deploy::switch_package(&self.core, &self.root, key).await
+    }
+
+    fn write_reload_stamp(&self, root: &std::path::Path) -> Result<Option<PathBuf>, String> {
+        keytao_core::ReloadStamp::write(root).map(Some)
+    }
+}
+
+#[tokio::test]
+#[ignore = "downloads 雾凇拼音 and 键道6 from dl.keytao.rea.ink into a temporary folder"]
+async fn cdn_setup_install_rime_ice_and_keytao_produce_candidates() {
+    let _serialized = LIBRIME.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("rime");
+    fs::create_dir_all(&root).unwrap();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let shared_src = manifest_dir.join("../../vendor/librime/macos-universal");
+    assert!(
+        shared_src.join("rime-data/default.yaml").is_file(),
+        "expected vendored rime-data at {}",
+        shared_src.display()
+    );
+
+    let core = Core::new(
+        AppEnv {
+            data_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            resource_dir: shared_src.clone(),
+            app_version: "4.0.0-e2e".into(),
+            platform: Platform::MacOs,
+        },
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let host = TempCdnHost {
+        core: core.clone(),
+        root: root.clone(),
+    };
+
+    // 1. Verify CDN manifest sizes resolve for all setup schemes.
+    let sizes = keytao_app_core::cdn::scheme_download_sizes().await.unwrap();
+    for key in [
+        "keytao",
+        "xmjd",
+        "xmjd-feiding",
+        "txjx",
+        "keydo",
+        "snow_jiandao",
+        "rime_ice",
+        "wanxiang",
+        "rime_mint",
+        "rime_frost",
+        "local-rime-flypy",
+    ] {
+        let size = sizes.get(key).copied().unwrap_or(0);
+        assert!(size > 0, "expected positive CDN size for {key}");
+    }
+    println!("CDN sizes ok: {:?}", sizes);
+
+    let shared_dir = shared_src.join("rime-data").to_string_lossy().into_owned();
+
+    // 2. Install 雾凇拼音 from CDN, auto-apply preselected schemas, deploy & activate, test "nihao".
+    let ice_status = keytao_app_core::rime_ice::manage_rime_ice(&core, true, &host)
+        .await
+        .unwrap();
+    assert!(ice_status.installed, "rime_ice should be installed");
+    let ice_schemas = keytao_app_core::package_schemas::package_schemas(&core, "rime_ice").unwrap();
+    assert!(ice_schemas.len() > 2, "rime_ice should have >2 schemas");
+    let ice_selected: Vec<String> = ice_schemas
+        .iter()
+        .filter(|s| s.selected)
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(!ice_selected.is_empty());
+    keytao_app_core::package_schemas::set_package_schemas(&core, "rime_ice", &ice_selected)
+        .unwrap();
+    keytao_app_core::deploy::switch_package(&core, &root, "rime_ice")
+        .await
+        .unwrap();
+    assert_eq!(RuntimeDirs::active_package_key(&root).as_deref(), Some("rime_ice"));
+    {
+        let runtime = ImeRuntime::with_dirs(&root, &shared_dir);
+        runtime.init_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        for ch in "nihao".chars() {
+            session.process_key_result(ch as u32, 0).unwrap();
+        }
+        let state = session.state();
+        let texts: Vec<_> = state.candidates.iter().map(|c| c.text.as_str()).collect();
+        println!("rime_ice 'nihao' candidates: {:?}", texts);
+        assert!(
+            texts.contains(&"你好"),
+            "expected '你好' for 'nihao' in rime_ice, got {:?}",
+            texts
+        );
+    }
+
+    // 3. Install 键道6 from CDN, auto-apply preselected schemas, deploy & activate, test a 键道6 code.
+    packages::download_scheme_package(&core, "keytao", &root)
+        .await
+        .unwrap();
+    let kt_schemas = keytao_app_core::package_schemas::package_schemas(&core, "keytao").unwrap();
+    let kt_selected: Vec<String> = kt_schemas
+        .iter()
+        .filter(|s| s.selected)
+        .map(|s| s.id.clone())
+        .collect();
+    if kt_schemas.len() > 2 && !kt_selected.is_empty() {
+        keytao_app_core::package_schemas::set_package_schemas(&core, "keytao", &kt_selected)
+            .unwrap();
+    }
+    keytao_app_core::deploy::switch_package(&core, &root, "keytao")
+        .await
+        .unwrap();
+    assert_eq!(RuntimeDirs::active_package_key(&root).as_deref(), Some("keytao"));
+    {
+        let runtime = ImeRuntime::with_dirs(&root, &shared_dir);
+        runtime.init_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        for ch in "dj".chars() {
+            session.process_key_result(ch as u32, 0).unwrap();
+        }
+        let state = session.state();
+        let texts: Vec<_> = state.candidates.iter().map(|c| c.text.as_str()).collect();
+        println!("keytao 'dj' candidates: {:?}", texts);
+        assert!(
+            !texts.is_empty(),
+            "expected non-empty candidates for 键道6 code 'dj', got {:?}",
+            texts
+        );
+    }
+}

@@ -40,28 +40,37 @@ class SetupStepBody extends StatelessWidget {
   final VoidCallback? onIosSettingsOpened;
 
   bool get _done => step.isComplete(controller);
-  bool get _works => step == SetupStep.install || step == SetupStep.deploy;
+  bool get _isSchemeStep => step == SetupStep.chooseScheme;
 
   @override
   Widget build(BuildContext context) {
     final c = controller;
+    final compact = WidthClass.of(context) == WidthClass.compact;
     if (step == SetupStep.finish && _done) return const _Ready();
     final messages = [
-      if (c.isAndroid) ...[c.imeMessage, c.storage?['message'] as String?],
+      if (c.isAndroid && !_isSchemeStep) ...[
+        c.imeMessage,
+        c.storage?['message'] as String?,
+      ],
     ];
     final localError =
-        !c.isMobile && _works && c.local == null && c.error?.isNotEmpty == true
+        !c.isMobile &&
+            _isSchemeStep &&
+            c.local == null &&
+            c.error?.isNotEmpty == true
         ? c.error
         : null;
+    final setupError = _isSchemeStep
+        ? (c.setupInstallError ?? c.installError)
+        : null;
     final errors = {
-      if (c.isMobile)
+      if (c.isMobile && !_isSchemeStep)
         c.error
-      else ...[
-        if (step == SetupStep.component) c.macosImeError,
-        if (step == SetupStep.install) c.installError,
-      ],
+      else if (step == SetupStep.component)
+        c.macosImeError,
     };
-    final deployRows = _deployRows(context, c);
+    final guide = _guide;
+    final installing = _isSchemeStep && (c.setupInstalling || c.isInstalling || c.isDeploying);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -69,16 +78,17 @@ class SetupStepBody extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: AppSpace.s16,
           children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s4,
-              children: [
-                for (final line in _guide)
-                  step == SetupStep.storage
-                      ? _PlainCopyText(display: _breakPath(line), plain: line)
-                      : Text(line),
-              ],
-            ),
+            if (guide.isNotEmpty)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s4,
+                children: [
+                  for (final line in guide)
+                    step == SetupStep.storage
+                        ? _PlainCopyText(display: _breakPath(line), plain: line)
+                        : Text(line),
+                ],
+              ),
             if (step == SetupStep.component)
               SetupBox(
                 children: [
@@ -99,7 +109,7 @@ class SetupStepBody extends StatelessWidget {
                 iosAccessProbed &&
                 !_done)
               _KeyboardProbe(c),
-            if (step == SetupStep.install) SetupSchemePicker(controller: c),
+            if (_isSchemeStep) SetupSchemePicker(controller: c),
             for (final message in messages)
               if (message?.isNotEmpty == true)
                 Text(
@@ -108,7 +118,7 @@ class SetupStepBody extends StatelessWidget {
                     color: AppPalette.of(context).muted,
                   ),
                 ),
-            if (localError != null && !errors.contains(localError))
+            if (localError != null && localError != setupError)
               SelectionArea(
                 child: NoticeBanner(
                   tone: Tone.error,
@@ -117,7 +127,7 @@ class SetupStepBody extends StatelessWidget {
                     AppButton(
                       '重试',
                       icon: AppIcons.refresh,
-                      onPress: c.busy ? null : c.refreshState,
+                      onPress: c.setupBusy ? null : c.refreshState,
                     ),
                   ],
                 ),
@@ -125,111 +135,75 @@ class SetupStepBody extends StatelessWidget {
             for (final error in errors)
               if (error?.isNotEmpty == true)
                 SelectionArea(
-                  child: NoticeBanner(
-                    tone: Tone.error,
-                    title: error!,
-                    actions: [
-                      if (step == SetupStep.install && !c.canInstallDuringSetup)
-                        AppButton(
-                          '重试',
-                          icon: AppIcons.refresh,
-                          onPress: c.releaseLoading ? null : c.refreshRelease,
-                        ),
-                    ],
-                  ),
+                  child: NoticeBanner(tone: Tone.error, title: error!),
                 ),
-            if (c.checkingStorage || _works && c.isInstalling)
+            if (c.checkingStorage || installing)
               AppProgress(
-                label:
-                    c.installProgress?.message ??
-                    (c.progress.isEmpty ? c.installButtonTitle : c.progress),
-                value: c.installProgress == null
-                    ? c.installFraction
-                    : c.installProgress!.percent / 100,
+                label: c.checkingStorage
+                    ? AppStrings.checkingPermission
+                    : c.setupInstallProgressLabel,
+                value: c.checkingStorage ? null : c.setupInstallProgressValue,
+              )
+            else if (setupError != null && setupError.isNotEmpty)
+              SelectionArea(
+                child: NoticeBanner(
+                  tone: Tone.error,
+                  title: setupError,
+                  actions: [
+                    AppButton(
+                      '重试',
+                      icon: AppIcons.refresh,
+                      rank: ButtonRank.primary,
+                      onPress: c.setupBusy ? null : c.installSetupScheme,
+                    ),
+                  ],
+                ),
               ),
-            if (deployRows.isNotEmpty) SetupBox(children: deployRows),
           ],
         ),
-        if (_hasActions) ...[
-          const SizedBox(height: AppSpace.s16),
-          ActionBar(
-            children: [
-              ?_action,
-              if (c.isMobile || step == SetupStep.component)
-                AppButton(
-                  AppStrings.recheck,
-                  icon: AppIcons.refresh,
-                  onPress: c.busy ? null : c.refreshState,
-                ),
-              if (_works && c.operationLogCount > 0)
-                AppButton(
-                  AppStrings.operationLogCount(c.operationLogCount),
-                  rank: ButtonRank.ghost,
-                  onPress: () => _openLogs(context),
-                ),
-            ],
-          ),
+        if (_hasActions(installing: installing, hasSetupError: setupError?.isNotEmpty == true)) ...[
+          SizedBox(height: compact ? AppSpace.s12 : AppSpace.s16),
+          if (_isSchemeStep && compact && c.operationLogCount == 0)
+            _installButton(block: true)
+          else
+            ActionBar(
+              children: [
+                if (_isSchemeStep && !installing && setupError?.isNotEmpty != true)
+                  _installButton(block: false)
+                else
+                  ?_action,
+                if ((c.isMobile && !_isSchemeStep) || step == SetupStep.component)
+                  AppButton(
+                    AppStrings.recheck,
+                    icon: AppIcons.refresh,
+                    onPress: c.setupBusy ? null : c.refreshState,
+                  ),
+                if (_isSchemeStep && c.operationLogCount > 0)
+                  AppButton(
+                    AppStrings.operationLogCount(c.operationLogCount),
+                    rank: ButtonRank.ghost,
+                    onPress: () => _openLogs(context),
+                  ),
+              ],
+            ),
         ],
       ],
     );
   }
 
-  bool get _hasActions =>
-      _action != null ||
-      controller.isMobile ||
-      step == SetupStep.component ||
-      (_works && controller.operationLogCount > 0);
+  Widget _installButton({required bool block}) => AppButton(
+    '安装并使用',
+    icon: AppIcons.download,
+    block: block,
+    rank: _done ? ButtonRank.secondary : ButtonRank.primary,
+    onPress: controller.setupBusy ? null : controller.installSetupScheme,
+  );
 
-  List<Widget> _deployRows(BuildContext context, AppController c) {
-    if (!_works) return const [];
-    final palette = AppPalette.of(context);
-    if (c.deploySteps.isNotEmpty) {
-      return [
-        for (final item in c.deploySteps)
-          SetupRow(
-            label: item.message,
-            leading:
-                item.state == DeployStepState.neutral &&
-                    c.isDeploying &&
-                    identical(item, c.deploySteps.last)
-                ? const Spinner(size: AppIconSize.normal)
-                : Icon(
-                    switch (item.state) {
-                      DeployStepState.ok => AppIcons.circleCheck,
-                      DeployStepState.failed => AppIcons.circleX,
-                      DeployStepState.neutral => AppIcons.circle,
-                    },
-                    size: AppIconSize.normal,
-                    color: switch (item.state) {
-                      DeployStepState.ok => palette.success,
-                      DeployStepState.failed => palette.error,
-                      DeployStepState.neutral => palette.muted,
-                    },
-                  ),
-          ),
-      ];
+  bool _hasActions({required bool installing, required bool hasSetupError}) {
+    if (_isSchemeStep) {
+      return (!installing && !hasSetupError) || controller.operationLogCount > 0;
     }
-    if (step != SetupStep.deploy) return const [];
-    final names = <String>[
-      if (c.installedPackages.isNotEmpty)
-        for (final pkg in c.installedPackages) schemeDisplayName(pkg.schemeKey)
-      else if (c.local?.schemas.isNotEmpty == true)
-        schemes[c.schemeFamily] ?? schemeDisplayName(c.local!.schemas.first),
-      if (c.addon?.installed == true) 'Easy English',
-    ];
-    final seen = <String>{};
-    return [
-      for (final name in names)
-        if (seen.add(name))
-          SetupRow(
-            label: name,
-            leading: Icon(
-              _done ? AppIcons.circleCheck : AppIcons.circle,
-              size: AppIconSize.normal,
-              color: _done ? palette.success : palette.muted,
-            ),
-          ),
-    ];
+    return _action != null || controller.isMobile || step == SetupStep.component;
   }
 
   List<String> get _guide => switch (step) {
@@ -244,10 +218,13 @@ class SetupStepBody extends StatelessWidget {
     ],
     SetupStep.select => const [AppStrings.selectDescription],
     SetupStep.storage => [controller.permissionDescription],
-    SetupStep.install => const [AppStrings.installDescription],
-    SetupStep.deploy => const [AppStrings.deployDescription],
+    SetupStep.chooseScheme => const [],
     SetupStep.component => const ['安装 KeyTao 输入法组件后，重新检测安装状态。'],
-    SetupStep.finish => const [AppStrings.finishSetupFirst],
+    SetupStep.finish => [
+      controller.systemSetupReady
+          ? '暂未安装方案，可先跳过进入应用，或返回选择方案。'
+          : AppStrings.finishSetupFirst,
+    ],
   };
 
   /// The primary button until the step is done. Then 继续 is.
@@ -269,14 +246,14 @@ class SetupStepBody extends StatelessWidget {
     return switch (step) {
       SetupStep.enable => button(
         AppStrings.openSystemSettings,
-        onPress: c.busy ? null : c.openInputMethodSettings,
+        onPress: c.setupBusy ? null : c.openInputMethodSettings,
       ),
       SetupStep.fullAccess => button(
         AppStrings.openSystemSettings,
         rank: _done || iosAccessProbed
             ? ButtonRank.secondary
             : ButtonRank.primary,
-        onPress: c.busy
+        onPress: c.setupBusy
             ? null
             : () {
                 onIosSettingsOpened?.call();
@@ -285,7 +262,7 @@ class SetupStepBody extends StatelessWidget {
       ),
       SetupStep.select => button(
         AppStrings.chooseKeytao,
-        onPress: c.busy || c.ime?['canShowPicker'] != true
+        onPress: c.setupBusy || c.ime?['canShowPicker'] != true
             ? null
             : c.showInputMethodPicker,
       ),
@@ -298,23 +275,9 @@ class SetupStepBody extends StatelessWidget {
       SetupStep.component when !_done => button(
         '下载安装包',
         icon: AppIcons.externalLink,
-        onPress: c.busy ? null : () => c.open(installPageUrl),
+        onPress: c.setupBusy ? null : () => c.open(installPageUrl),
       ),
-      SetupStep.install => button(
-        c.isInstalling && c.installProgress?.stage == 'downloading'
-            ? '下载中…'
-            : c.installButtonTitle,
-        icon: AppIcons.download,
-        busy: c.isInstalling,
-        onPress: c.canInstallDuringSetup ? c.install : null,
-      ),
-      SetupStep.deploy => button(
-        AppStrings.deployScheme,
-        icon: AppIcons.playerPlay,
-        busy: c.isDeploying,
-        onPress: c.canDeploy ? c.deploy : null,
-      ),
-      SetupStep.component || SetupStep.finish => null,
+      SetupStep.chooseScheme || SetupStep.component || SetupStep.finish => null,
     };
   }
 

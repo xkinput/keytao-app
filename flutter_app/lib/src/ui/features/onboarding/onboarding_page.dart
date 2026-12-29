@@ -12,8 +12,7 @@ import 'setup_step_body.dart';
 
 export 'ai_setup_guide.dart';
 
-/// The first launch on macOS, Android and iOS: it stands in for the shell
-/// until the input method works.
+/// The first launch guide: it stands in for the shell until setup finishes.
 class OnboardingPage extends StatefulWidget {
   const OnboardingPage({
     super.key,
@@ -85,7 +84,7 @@ class _OnboardingPageState extends State<OnboardingPage>
   void _onControllerChanged() {
     setState(() {});
     final c = widget.controller;
-    if (c.isMobile && !c.busy) {
+    if (c.isMobile && !c.setupBusy) {
       final detected = _steps.where(_done).toSet();
       final advanced = detected.any((step) => !_detectedSteps.contains(step));
       _detectedSteps = detected;
@@ -99,16 +98,17 @@ class _OnboardingPageState extends State<OnboardingPage>
     // The app owns refreshState; wait for its resume refresh (including any
     // refresh queued behind a running operation) before choosing the page.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_retargetPending || widget.controller.busy) return;
+      if (!mounted || !_retargetPending || widget.controller.setupBusy) return;
       _retargetPending = false;
       _move(_initialIndex);
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  Future<void> _finish() async {
+  Future<void> _finish({bool skipScheme = false}) async {
     final c = widget.controller;
-    final completed = c.onboardingCompleted || await c.finishOnboarding();
+    final completed =
+        c.onboardingCompleted || await c.finishOnboarding(skipScheme: skipScheme);
     if (!mounted || _finished || c != widget.controller) return;
     if (completed) {
       _finished = true;
@@ -136,7 +136,19 @@ class _OnboardingPageState extends State<OnboardingPage>
     });
   }
 
+  bool get _canSkipScheme {
+    final c = widget.controller;
+    final step = _steps[_index];
+    return (step == SetupStep.chooseScheme || step == SetupStep.finish) &&
+        c.systemSetupReady &&
+        !c.setupSchemeReady;
+  }
+
   Future<void> _next() async {
+    if (_canSkipScheme) {
+      await _finish(skipScheme: true);
+      return;
+    }
     final first = _firstIncomplete;
     if (first >= 0 && first < _index) {
       _move(first);
@@ -187,21 +199,18 @@ class _OnboardingPageState extends State<OnboardingPage>
             padding: const EdgeInsets.all(AppSpace.s16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s24,
+              spacing: AppSpace.s16,
               children: [
                 AppCard(
                   look: CardLook.hero,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: AppSpace.s8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: AppSpace.s24,
-                        children: [
-                          SetupBrand(widget.controller, stacked: true),
-                          SetupProgress(_index + 1, steps.length),
-                        ],
-                      ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: AppSpace.s16,
+                      children: [
+                        SetupBrand(widget.controller, stacked: true),
+                        SetupProgress(_index + 1, steps.length),
+                      ],
                     ),
                   ],
                 ),
@@ -256,7 +265,7 @@ class _OnboardingPageState extends State<OnboardingPage>
             _navigation(
               i,
               (context) => ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 64),
+                constraints: BoxConstraints(minHeight: open ? 52 : 48),
                 child: Row(
                   spacing: AppSpace.s16,
                   children: [
@@ -280,9 +289,9 @@ class _OnboardingPageState extends State<OnboardingPage>
             if (open)
               Padding(
                 key: _open,
-                padding: const EdgeInsets.only(
-                  left: AppSpace.s48,
-                  bottom: AppSpace.s16,
+                padding: EdgeInsets.only(
+                  left: _steps[i] == SetupStep.chooseScheme ? 0 : AppSpace.s48,
+                  bottom: AppSpace.s12,
                 ),
                 child: _body(),
               ),
@@ -292,8 +301,8 @@ class _OnboardingPageState extends State<OnboardingPage>
         if (!last)
           Positioned(
             left: 15,
-            top: 52,
-            bottom: -12,
+            top: open ? 44 : 42,
+            bottom: -10,
             width: 2,
             child: Builder(
               builder: (context) => DecoratedBox(
@@ -486,7 +495,7 @@ class _OnboardingPageState extends State<OnboardingPage>
     selected: i == _index,
     bounce: false,
     radius: AppRadius.md,
-    onPress: () => _move(i),
+    onPress: widget.controller.setupBusy ? null : () => _move(i),
     builder: (context, _) => builder(context),
   );
 
@@ -505,17 +514,30 @@ class _OnboardingPageState extends State<OnboardingPage>
     final c = widget.controller;
     final step = _steps[_index];
     final first = _firstIncomplete;
+    final canSkip = _canSkipScheme;
+    final label = canSkip
+        ? '跳过'
+        : _index == _steps.length - 1
+        ? '完成'
+        : '继续';
+    final rank = canSkip
+        ? ButtonRank.secondary
+        : _done(step)
+        ? ButtonRank.primary
+        : ButtonRank.secondary;
     return [
       AppButton(
         '返回',
         block: block,
-        onPress: _index == 0 || c.busy ? null : () => _move(_index - 1),
+        onPress: _index == 0 || c.setupBusy ? null : () => _move(_index - 1),
       ),
       AppButton(
-        _index == _steps.length - 1 ? '完成' : '继续',
+        label,
         block: block,
-        rank: _done(step) ? ButtonRank.primary : ButtonRank.secondary,
-        onPress: !c.busy && (_done(step) || first >= 0 && first < _index)
+        rank: rank,
+        onPress:
+            !c.setupBusy &&
+                (canSkip || _done(step) || first >= 0 && first < _index)
             ? _next
             : null,
       ),

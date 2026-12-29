@@ -539,7 +539,7 @@ void main() {
     expect(core.calls.where((call) => call == 'linuxStatus'), hasLength(3));
     expect(c.linuxIme, linuxStatus);
     expect(c.error, isNull);
-    expect(c.hasOnboarding, isFalse);
+    expect(c.hasOnboarding, isTrue);
   });
 
   test('iOS keyboard reset selects the default layout and preserves custom phrases', () async {

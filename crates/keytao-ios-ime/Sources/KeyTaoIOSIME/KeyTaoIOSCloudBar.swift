@@ -175,61 +175,190 @@ final class KeyTaoIOSCloudBar: UIView {
             for chip in chips.arrangedSubviews { chip.removeFromSuperview() }
             for (position, candidate) in candidates.enumerated() {
                 let highlighted = position == 0 && (postCommit || candidate.replace != nil)
-                let chip = UIButton(type: .system)
-                var config = UIButton.Configuration.filled()
-                if let wrong = candidate.replace {
-                    let strikeColor = (highlighted ? selectedFg : itemFg).uiColor.withAlphaComponent(0.58)
-                    let diff = NSMutableAttributedString(string: wrong, attributes: [
-                        .strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                        .foregroundColor: strikeColor,
-                    ])
-                    diff.append(NSAttributedString(string: " " + candidate.text))
-                    config.attributedTitle = AttributedString(diff)
-                } else {
-                    config.title = candidate.text
-                }
-                config.titleLineBreakMode = .byClipping
-                config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 11, bottom: 0, trailing: 11)
-                config.background.cornerRadius = cornerRadius
-                config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                    var attributes = attributes
-                    attributes.font = chipFont
-                    return attributes
-                }
-                chip.configuration = config
-                chip.heightAnchor.constraint(equalToConstant: chipHeight).isActive = true
-                chip.setContentCompressionResistancePriority(.required, for: .horizontal)
+                let chip = KeyTaoIOSCloudChipButton(height: chipHeight)
+                chip.apply(
+                    text: candidate.text,
+                    replaceText: candidate.replace,
+                    font: chipFont,
+                    foreground: (highlighted ? selectedFg : itemFg).uiColor,
+                    background: (highlighted ? selectedBg : itemBg).uiColor,
+                    borderColor: highlighted ? selectedBorder : itemBorder,
+                    borderWidth: highlighted ? selectedBorderWidth : itemBorderWidth,
+                    cornerRadius: cornerRadius
+                )
                 chip.addAction(UIAction { [weak self] _ in self?.onSelect?(candidate) }, for: .touchUpInside)
                 chips.addArrangedSubview(chip)
             }
             scroll.setContentOffset(.zero, animated: false)
         }
         for (position, view) in chips.arrangedSubviews.enumerated() {
-            guard let chip = view as? UIButton, position < candidates.count else { continue }
+            guard let chip = view as? KeyTaoIOSCloudChipButton, position < candidates.count else { continue }
             let highlighted = position == 0 && (postCommit || candidates[position].replace != nil)
-            chip.configuration?.baseForegroundColor = (highlighted ? selectedFg : itemFg).uiColor
-            chip.configuration?.baseBackgroundColor = (highlighted ? selectedBg : itemBg).uiColor
-            chip.configuration?.background.cornerRadius = cornerRadius
-            chip.configuration?.background.strokeColor = highlighted ? selectedBorder : itemBorder
-            chip.configuration?.background.strokeWidth = highlighted ? selectedBorderWidth : itemBorderWidth
-            chip.configuration?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                var attributes = attributes
-                attributes.font = chipFont
-                return attributes
-            }
-            if let wrong = candidates[position].replace {
-                let strikeColor = (highlighted ? selectedFg : itemFg).uiColor.withAlphaComponent(0.58)
-                let diff = NSMutableAttributedString(string: wrong, attributes: [
-                    .strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                    .foregroundColor: strikeColor,
-                ])
-                diff.append(NSAttributedString(string: " " + candidates[position].text))
-                chip.configuration?.attributedTitle = AttributedString(diff)
-            }
+            chip.apply(
+                text: candidates[position].text,
+                replaceText: candidates[position].replace,
+                font: chipFont,
+                foreground: (highlighted ? selectedFg : itemFg).uiColor,
+                background: (highlighted ? selectedBg : itemBg).uiColor,
+                borderColor: highlighted ? selectedBorder : itemBorder,
+                borderWidth: highlighted ? selectedBorderWidth : itemBorderWidth,
+                cornerRadius: cornerRadius
+            )
         }
     }
 
     @objc private func dismissPredictions() { onDismiss?() }
+}
+
+/// Fixed-height prediction chip that lays out and draws its theme-font text
+/// from cached CoreText ink bounds rather than `UIButton`'s font-metric label,
+/// so fonts with extreme ascent, descent, or line gap are never clipped or
+/// shifted off center.
+private final class KeyTaoIOSCloudChipButton: UIButton {
+    private static let horizontalPadding: CGFloat = 11
+
+    private let fixedHeight: CGFloat
+    private var text: String = ""
+    private var replaceText: String?
+    private var baseFont: UIFont = .systemFont(ofSize: 14.5)
+    private var foregroundColor: UIColor = .label
+    private var pillBackgroundColor: UIColor = .clear
+    private var strokeColor: UIColor = .clear
+    private var strokeWidth: CGFloat = 0
+    private var pillCornerRadius: CGFloat = 6
+
+    init(height: CGFloat) {
+        self.fixedHeight = height
+        super.init(frame: .zero)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+        heightAnchor.constraint(equalToConstant: height).isActive = true
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .horizontal)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var isHighlighted: Bool {
+        didSet {
+            if isHighlighted != oldValue {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    func apply(
+        text: String,
+        replaceText: String?,
+        font: UIFont,
+        foreground: UIColor,
+        background: UIColor,
+        borderColor: UIColor,
+        borderWidth: CGFloat,
+        cornerRadius: CGFloat
+    ) {
+        self.text = text
+        self.replaceText = replaceText
+        self.baseFont = font
+        self.foregroundColor = foreground
+        self.pillBackgroundColor = background
+        self.strokeColor = borderColor
+        self.strokeWidth = borderWidth
+        self.pillCornerRadius = cornerRadius
+        self.accessibilityLabel = replaceText.map { "\($0) 替换为 \(text)" } ?? text
+        invalidateIntrinsicContentSize()
+        setNeedsDisplay()
+    }
+
+    private func fittedPlacement(for height: CGFloat) -> KeyTaoFittedTextPlacement {
+        let verticalPad = max(1, strokeWidth)
+        let boxH = max(1, height - verticalPad * 2)
+        let placed = KeyTaoIOSTextMetrics.placement(for: baseFont, boxHeight: boxH)
+        return KeyTaoFittedTextPlacement(
+            font: placed.font,
+            metrics: placed.metrics,
+            baselineOffsetFromTop: verticalPad + placed.baselineOffsetFromTop
+        )
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let placed = fittedPlacement(for: fixedHeight)
+        let fullText = replaceText.map { "\($0) \(text)" } ?? text
+        let textWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(fullText, font: placed.font))
+        return CGSize(width: textWidth + Self.horizontalPadding * 2, height: fixedHeight)
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard rect.width > 0, rect.height > 0, let context = UIGraphicsGetCurrentContext() else { return }
+        let radius = min(pillCornerRadius, rect.height * 0.5)
+        let fillPath = UIBezierPath(roundedRect: rect, cornerRadius: radius)
+        let fillColor = isHighlighted ? pillBackgroundColor.withAlphaComponent(max(0.65, pillBackgroundColor.cgColor.alpha * 0.8)) : pillBackgroundColor
+        fillColor.setFill()
+        fillPath.fill()
+
+        if strokeWidth > 0, strokeColor != .clear {
+            let inset = strokeWidth * 0.5
+            let borderPath = UIBezierPath(
+                roundedRect: rect.insetBy(dx: inset, dy: inset),
+                cornerRadius: max(0, radius - inset)
+            )
+            borderPath.lineWidth = strokeWidth
+            strokeColor.setStroke()
+            borderPath.stroke()
+        }
+
+        let placed = fittedPlacement(for: rect.height)
+        let baselineY = rect.minY + placed.baselineOffsetFromTop
+        let textRect = rect.insetBy(dx: Self.horizontalPadding, dy: 0)
+        guard textRect.width > 0 else { return }
+
+        if let wrong = replaceText, !wrong.isEmpty {
+            let strikeColor = foregroundColor.withAlphaComponent(0.58)
+            let wrongWidth = KeyTaoIOSTextMetrics.measureWidth(wrong, font: placed.font)
+            let suffix = " " + text
+            let suffixWidth = KeyTaoIOSTextMetrics.measureWidth(suffix, font: placed.font)
+            let totalWidth = wrongWidth + suffixWidth
+            let startX = textRect.midX - totalWidth * 0.5
+            let wrongRect = CGRect(x: startX, y: rect.minY, width: wrongWidth, height: rect.height)
+            KeyTaoIOSTextMetrics.drawTextAtBaseline(
+                wrong,
+                rect: wrongRect,
+                baselineY: baselineY,
+                color: strikeColor,
+                font: placed.font,
+                alignment: .left
+            )
+            let strikeY = baselineY - placed.metrics.centerMid
+            context.saveGState()
+            strikeColor.setStroke()
+            let line = UIBezierPath()
+            line.lineWidth = max(1, 1 / UIScreen.main.scale)
+            line.move(to: CGPoint(x: startX, y: strikeY))
+            line.addLine(to: CGPoint(x: startX + wrongWidth, y: strikeY))
+            line.stroke()
+            context.restoreGState()
+
+            let suffixRect = CGRect(x: startX + wrongWidth, y: rect.minY, width: suffixWidth, height: rect.height)
+            KeyTaoIOSTextMetrics.drawTextAtBaseline(
+                suffix,
+                rect: suffixRect,
+                baselineY: baselineY,
+                color: foregroundColor,
+                font: placed.font,
+                alignment: .left
+            )
+        } else {
+            KeyTaoIOSTextMetrics.drawTextAtBaseline(
+                text,
+                rect: textRect,
+                baselineY: baselineY,
+                color: foregroundColor,
+                font: placed.font,
+                alignment: .center
+            )
+        }
+    }
 }
 
 private final class KeyTaoIOSAiSparkleView: UIView {
