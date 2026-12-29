@@ -2273,6 +2273,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             val reloaded = loadPresentationConfig()
             baseKeyboardConfig = reloaded
             applyKeyboardPresentation(reloaded, keyboardLayoutState)
+            if (keyboardView?.rimePanelOpen == true) {
+                keyboardView?.updateKeyboardOptions(loadKeyboardOptions(currentRimeSchemaId))
+            }
             keyboardView?.showMessage("已切换：${reloaded.keyboardName}", durationMs = 2000L)
             refreshRimeOptions(inBackground = true)
             return
@@ -3236,53 +3239,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun loadKeyboardOptions(schemaId: String?): List<KeytaoKeyboardOption> {
         val keyboardFile = KeytaoAndroidPaths.keyboardFileOrNull(this) ?: return emptyList()
         val listJson = KeytaoNativeBridge.listKeyboardsJson(keyboardFile.absolutePath) ?: return emptyList()
-        data class RawKb(
-            val id: String,
-            val name: String,
-            val current: Boolean,
-            val recommendedSchemas: List<String>,
-        )
-        val items = runCatching {
-            val arr = org.json.JSONArray(listJson)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val id = obj.optString("id")
-                    val name = obj.optString("name")
-                    if (id.isBlank() || name.isBlank()) continue
-                    val recsArr = obj.optJSONArray("recommendedSchemas")
-                    val recs = buildList {
-                        if (recsArr != null) {
-                            for (j in 0 until recsArr.length()) {
-                                recsArr.optString(j).takeIf(String::isNotBlank)?.let(::add)
-                            }
-                        }
-                    }
-                    add(
-                        RawKb(
-                            id = id,
-                            name = name,
-                            current = obj.optBoolean("current", false),
-                            recommendedSchemas = recs,
-                        )
-                    )
-                }
-            }
-        }.getOrDefault(emptyList())
-        val normalized = schemaId?.trim()?.lowercase().orEmpty()
-        val matching = items.filter { item ->
-            item.recommendedSchemas.any { it.equals(normalized, ignoreCase = true) }
-        }.map { it.id }.toSet()
-        val useQwertyFallback = matching.isEmpty() &&
-            listOf("pinyin", "shuangpin", "wanxiang", "rime_ice", "rime_mint", "rime_frost").any(normalized::contains)
-        return items.map {
-            KeytaoKeyboardOption(
-                id = it.id,
-                name = it.name,
-                current = it.current,
-                recommended = it.id in matching || (useQwertyFallback && it.id == "keytao.qwerty26"),
-            )
-        }
+        return KeytaoRimeSwitchPanel.parseKeyboardOptions(listJson, schemaId)
     }
 
     private fun loadThemeOptions(): List<KeytaoThemeOption> {

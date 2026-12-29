@@ -244,6 +244,60 @@ internal fun resolveKeyCommand(
     SwipeDirection.RIGHT -> key.swipeRight
 }
 
+internal fun previewLabelForDirection(
+    key: KeySpec,
+    direction: SwipeDirection,
+    command: KeyCommand,
+    displayLabel: String,
+    english: Boolean,
+): String {
+    val slots = key.slots
+    val hasFourWaySlots = !english && slots != null &&
+        (!slots.centerLeft.isNullOrBlank() || !slots.centerRight.isNullOrBlank())
+    return when (direction) {
+        SwipeDirection.TAP -> {
+            if (!english && command.type == KeyCommandTypes.RIME_INPUT) {
+                displayLabel.ifBlank { command.value.orEmpty() }
+            } else {
+                command.value?.takeIf { it.isNotEmpty() } ?: displayLabel
+            }
+        }
+        SwipeDirection.LEFT -> {
+            slots?.centerLeft?.takeIf { !english && it.isNotBlank() }
+                ?: matchingAlternateLabel(key, command, english)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+        SwipeDirection.RIGHT -> {
+            slots?.centerRight?.takeIf { !english && it.isNotBlank() }
+                ?: matchingAlternateLabel(key, command, english)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+        SwipeDirection.UP -> {
+            (if (hasFourWaySlots) slots.topCenter?.takeIf { it.isNotBlank() } else null)
+                ?: (if (!english && command.type == KeyCommandTypes.RIME_INPUT) matchingAlternateLabel(key, command, english) else null)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+        SwipeDirection.DOWN -> {
+            (if (hasFourWaySlots) slots.bottomCenter?.takeIf { it.isNotBlank() } else null)
+                ?: (if (!english && command.type == KeyCommandTypes.RIME_INPUT) matchingAlternateLabel(key, command, english) else null)
+                ?: command.value?.takeIf { it.isNotEmpty() }
+                ?: displayLabel
+        }
+    }
+}
+
+private fun matchingAlternateLabel(key: KeySpec, command: KeyCommand, english: Boolean): String? {
+    val source = if (english && key.asciiAlternates.isNotEmpty()) key.asciiAlternates else key.alternates
+    return source.firstOrNull { alt ->
+        alt.action == command ||
+            (command.type == KeyCommandTypes.RIME_INPUT && alt.rimeValue != null && alt.rimeValue == command.value) ||
+            (command.value != null && alt.value == command.value)
+    }?.label
+}
+
 internal data class ClipboardSuggestionOffer(
     val text: String,
     val timestamp: Long,

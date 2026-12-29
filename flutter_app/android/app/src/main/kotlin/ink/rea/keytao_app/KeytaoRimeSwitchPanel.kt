@@ -1,8 +1,23 @@
 package ink.rea.keytao_app
 
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+
+internal sealed class KeytaoKeyboardPanelEntry {
+    data class Tile(
+        val option: KeytaoKeyboardOption,
+        val targetId: String,
+    ) : KeytaoKeyboardPanelEntry()
+
+    data class VariantRow(
+        val keyboardId: String,
+        val title: String,
+        val variants: List<KeytaoKeyboardVariantOption>,
+    ) : KeytaoKeyboardPanelEntry()
+}
 
 internal sealed class KeytaoRimeSwitchPanelEntry {
     data class Toggle(
@@ -428,6 +443,114 @@ internal object KeytaoRimeSwitchPanel {
         append('|').append(rimeSchemaId.orEmpty()).append('|')
         rimeOptions.entries.sortedBy { it.key }.forEach { (key, value) ->
             append(key).append('=').append(if (value) '1' else '0').append(',')
+        }
+    }
+
+    fun parseKeyboardOptions(listJson: String?, schemaId: String?): List<KeytaoKeyboardOption> {
+        if (listJson.isNullOrBlank()) return emptyList()
+        val normalizedSchema = schemaId?.trim().orEmpty()
+        return runCatching {
+            val arr = JSONArray(listJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim()
+                    if (id.isEmpty() || name.isEmpty()) continue
+                    val kbRecs = readStringArray(obj.optJSONArray("recommendedSchemas"))
+                    val variantsArr = obj.optJSONArray("variants")
+                    val variants = buildList {
+                        if (variantsArr != null) {
+                            for (j in 0 until variantsArr.length()) {
+                                val vObj = variantsArr.optJSONObject(j) ?: continue
+                                val vId = vObj.optString("id").trim()
+                                val vName = vObj.optString("name").trim()
+                                if (vId.isEmpty() || vName.isEmpty()) continue
+                                val vRecs = readStringArray(vObj.optJSONArray("recommendedSchemas"))
+                                add(
+                                    KeytaoKeyboardVariantOption(
+                                        id = vId,
+                                        name = vName,
+                                        current = vObj.optBoolean("current", false),
+                                        recommended = matchesSchema(vRecs, normalizedSchema),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    val lastVariantId = obj.optString("previewLayoutJson")
+                        .takeIf { it.isNotBlank() }
+                        ?.let { raw -> runCatching { JSONObject(raw).optString("variantId") }.getOrNull() }
+                        ?.takeIf { it.isNotBlank() && it != "null" }
+                    val recommended = matchesSchema(kbRecs, normalizedSchema) || variants.any { it.recommended }
+                    add(
+                        KeytaoKeyboardOption(
+                            id = id,
+                            name = name,
+                            current = obj.optBoolean("current", false),
+                            recommended = recommended,
+                            variants = variants,
+                            lastVariantId = lastVariantId,
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun tapTargetForKeyboard(option: KeytaoKeyboardOption): String {
+        if (option.variants.isEmpty() || option.current) return option.id
+        val recommendedVariants = option.variants.filter { it.recommended }
+        if (recommendedVariants.isEmpty()) return option.id
+        val lastId = option.lastVariantId?.let { "${option.id}#$it" }
+        if (lastId != null && recommendedVariants.any { it.id == lastId }) return option.id
+        if (recommendedVariants.size == option.variants.size) return option.id
+        return recommendedVariants.first().id
+    }
+
+    fun buildKeyboardPanelEntries(
+        keyboards: List<KeytaoKeyboardOption>,
+        columns: Int = 2,
+    ): List<KeytaoKeyboardPanelEntry> {
+        if (keyboards.isEmpty()) return emptyList()
+        val rowSize = columns.coerceAtLeast(1)
+        return buildList {
+            var rowStart = 0
+            while (rowStart < keyboards.size) {
+                val rowEnd = min(rowStart + rowSize, keyboards.size)
+                var activeWithVariants: KeytaoKeyboardOption? = null
+                for (i in rowStart until rowEnd) {
+                    val kb = keyboards[i]
+                    add(KeytaoKeyboardPanelEntry.Tile(kb, tapTargetForKeyboard(kb)))
+                    if (kb.current && kb.variants.size > 1 && activeWithVariants == null) {
+                        activeWithVariants = kb
+                    }
+                }
+                if (activeWithVariants != null) {
+                    add(
+                        KeytaoKeyboardPanelEntry.VariantRow(
+                            keyboardId = activeWithVariants.id,
+                            title = "${activeWithVariants.name} 变体",
+                            variants = activeWithVariants.variants,
+                        ),
+                    )
+                }
+                rowStart = rowEnd
+            }
+        }
+    }
+
+    private fun matchesSchema(recommendedSchemas: List<String>, normalizedSchema: String): Boolean {
+        if (normalizedSchema.isEmpty()) return false
+        return recommendedSchemas.any { it.equals(normalizedSchema, ignoreCase = true) }
+    }
+
+    private fun readStringArray(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        return buildList {
+            for (i in 0 until array.length()) {
+                array.optString(i).trim().takeIf(String::isNotEmpty)?.let(::add)
+            }
         }
     }
 }
