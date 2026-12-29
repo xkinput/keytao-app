@@ -8,6 +8,7 @@ meta:
   recommendedSchemas:
     - "rime_ice"
     - "rime_frost"
+    - "rime_frost_moqi_single_xh"
     - "rime_mint"
     - "rime_mint_flypy"
     - "wanxiang"
@@ -35,7 +36,9 @@ meta:
     - "luna_pinyin_tw"
     - "luna_quanpin"
     - "pinyin_simp"
+    - "snow_pinyin"
     - "terra_pinyin"
+    - "terra_pinyin_12345"
     - "wubi86"
     - "wubi98"
     - "wubi_pinyin"

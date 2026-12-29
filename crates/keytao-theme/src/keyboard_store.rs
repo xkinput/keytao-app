@@ -3749,4 +3749,20 @@ rows:
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn qwerty26_recommends_rime_frost_moqi_single_xh_snow_pinyin_and_terra_pinyin_12345() {
+        let (dir, path) = temp_keyboard_path("qwerty26-extra-schemas");
+        for schema in [
+            "rime_frost_moqi_single_xh",
+            "snow_pinyin",
+            "terra_pinyin_12345",
+        ] {
+            let rec = recommended_keyboard_for_schema(&path, schema)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected recommendation for {schema}"));
+            assert_eq!(rec.id, "keytao.qwerty26", "schema {schema}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
 }
