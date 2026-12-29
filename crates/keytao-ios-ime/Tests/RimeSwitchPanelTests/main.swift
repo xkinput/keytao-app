@@ -2434,6 +2434,7 @@ do {
 
         let bopoCfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.bopomofo ime"]!, userConfigURL: nil)!
         let strokeCfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.stroke ime"]!, userConfigURL: nil)!
+        let pinyin9Cfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.pinyin9 ime"]!, userConfigURL: nil)!
         let jp12Cfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.japanese#main ime"]!, userConfigURL: nil)!
         let jp26Cfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.japanese#romaji ime"]!, userConfigURL: nil)!
         let ktSemiCfg = KeyTaoIOSImeConfig.loadIfAvailable(resolvedKeyboardJson: golden["keytao.keytao26#semicolon ime"]!, userConfigURL: nil)!
@@ -2470,7 +2471,11 @@ do {
                 .filter { $0.accessibilityTraits.contains(.keyboardKey) }
             let enter = keyElems.first { $0.accessibilityLabel == "换行" }!.accessibilityFrameInContainerSpace
             let row2Left = keyElems.first { $0.accessibilityLabel == "切换英文" }!.accessibilityFrameInContainerSpace
+            let row2Ma = keyElems.first { $0.accessibilityLabel == "ま行" }!.accessibilityFrameInContainerSpace
+            let row2Ya = keyElems.first { $0.accessibilityLabel == "や行" }!.accessibilityFrameInContainerSpace
             let row2Ra = keyElems.first { $0.accessibilityLabel == "ら行" }!.accessibilityFrameInContainerSpace
+            let row3Dakuten = keyElems.first { $0.accessibilityLabel == "浊音、半浊音、小假名" }!.accessibilityFrameInContainerSpace
+            let row3Wa = keyElems.first { $0.accessibilityLabel == "わ行" }!.accessibilityFrameInContainerSpace
             let row3Punct = keyElems.first { $0.accessibilityLabel == "顿号和标点" }!.accessibilityFrameInContainerSpace
             let row3Emoji = keyElems.first { $0.accessibilityLabel == "表情" }!.accessibilityFrameInContainerSpace
 
@@ -2478,9 +2483,24 @@ do {
             expectNear(enter.maxY, row3Punct.maxY, "[\(desc)] Enter bottom aligns with row 3")
             expect(enter.height > row2Left.height * 1.9, "[\(desc)] Enter spans 2 rows vertically")
             expect(row3Punct.maxX < enter.minX - 1, "[\(desc)] row 3 rightmost key does not overlap Enter")
-            if !showGlobe {
-                expectNear(row3Punct.minX, row2Ra.minX, "[\(desc)] row 3 aligns cleanly under row 2")
+            // The three kana keys keep their exact columns with or without the globe key!
+            expectNear(row3Dakuten.minX, row2Ma.minX, "[\(desc)] ゛゜小 aligns with ま行")
+            expectNear(row3Dakuten.width, row2Ma.width, "[\(desc)] ゛゜小 keeps width of ま行")
+            expectNear(row3Wa.minX, row2Ya.minX, "[\(desc)] わ aligns with や行")
+            expectNear(row3Wa.width, row2Ya.width, "[\(desc)] わ keeps width of や行")
+            expectNear(row3Punct.minX, row2Ra.minX, "[\(desc)] 、 aligns with ら行")
+            expectNear(row3Punct.width, row2Ra.width, "[\(desc)] 、 keeps width of ら行")
+            if showGlobe {
+                guard let globeElem = keyElems.first(where: { $0.accessibilityIdentifier == "keytao-key-keyboardpicker" }) else {
+                    fail("[\(desc)] expected globe key")
+                }
+                let globe = globeElem.accessibilityFrameInContainerSpace
+                expectNear(globe.minX, row2Left.minX, "[\(desc)] globe left edge aligns with 英")
+                expectNear(row3Emoji.maxX, row2Left.maxX, "[\(desc)] globe+emoji right edge aligns with 英")
+                expect(globe.maxX < row3Emoji.minX - 0.5, "[\(desc)] globe and emoji have a clean gap")
+            } else {
                 expectNear(row3Emoji.minX, row2Left.minX, "[\(desc)] row 3 col 0 aligns under row 2 col 0")
+                expectNear(row3Emoji.width, row2Left.width, "[\(desc)] row 3 col 0 matches width of row 2 col 0")
             }
             // No two keys in the entire layout may overlap!
             for i in 0..<keyElems.count {
@@ -2550,7 +2570,7 @@ do {
             expect(spy.triggeredCommands.last?.type == KeyTaoCommandType.rimeInput && spy.triggeredCommands.last?.value == "a",
                    "releasing long-press alternate panel commits selected kana")
 
-            // Two-thumb fast overlapping typing loses nothing
+            // Two-thumb fast overlapping typing loses nothing (both release orders + tap+flick)
             spy.triggeredCommands.removeAll()
             let t1 = NSObject(); let id1 = ObjectIdentifier(t1)
             let t2 = NSObject(); let id2 = ObjectIdentifier(t2)
@@ -2562,6 +2582,245 @@ do {
             v.touchUpForTesting(id: id2, at: CGPoint(x: kaCenter.x, y: kaCenter.y + 42), timestamp: 3.08)
             expect(spy.triggeredCommands.map(\.value) == ["b", "k"],
                    "two-thumb rollover commits both flicks (い then こ), got \(spy.triggeredCommands)")
+
+            // Reverse release order: second thumb lifts before first thumb
+            spy.triggeredCommands.removeAll()
+            let r1 = NSObject(); let rid1 = ObjectIdentifier(r1)
+            let r2 = NSObject(); let rid2 = ObjectIdentifier(r2)
+            v.touchDownForTesting(id: rid1, at: aCenter, timestamp: 3.2)
+            v.touchDownForTesting(id: rid2, at: kaCenter, timestamp: 3.22)
+            v.touchMoveForTesting(id: rid2, at: CGPoint(x: kaCenter.x, y: kaCenter.y - 44))
+            v.touchUpForTesting(id: rid2, at: CGPoint(x: kaCenter.x, y: kaCenter.y - 44), timestamp: 3.25)
+            v.touchMoveForTesting(id: rid1, at: CGPoint(x: aCenter.x + 44, y: aCenter.y))
+            v.touchUpForTesting(id: rid1, at: CGPoint(x: aCenter.x + 44, y: aCenter.y), timestamp: 3.28)
+            expect(spy.triggeredCommands.map(\.value) == ["i", "d"],
+                   "two-thumb reverse release commits く then え, got \(spy.triggeredCommands)")
+
+            // Two-thumb tap + flick
+            spy.triggeredCommands.removeAll()
+            let saCenter = centerOf("さ行")
+            let tf1 = NSObject(); let tfid1 = ObjectIdentifier(tf1)
+            let tf2 = NSObject(); let tfid2 = ObjectIdentifier(tf2)
+            v.touchDownForTesting(id: tfid1, at: aCenter, timestamp: 3.4)
+            v.touchDownForTesting(id: tfid2, at: saCenter, timestamp: 3.41)
+            v.touchUpForTesting(id: tfid1, at: aCenter, timestamp: 3.43)
+            v.touchMoveForTesting(id: tfid2, at: CGPoint(x: saCenter.x - 42, y: saCenter.y))
+            v.touchUpForTesting(id: tfid2, at: CGPoint(x: saCenter.x - 42, y: saCenter.y), timestamp: 3.46)
+            expect(spy.triggeredCommands.map(\.value) == ["a", "m"],
+                   "two-thumb tap+flick commits あ then し, got \(spy.triggeredCommands)")
+
+            // Swipe that starts on one key and ends on another key belongs to the origin key (no retarget on 12-key)
+            let taCenter = centerOf("た行")
+            let maCenter = centerOf("ま行")
+            func crossKeySwipe(_ start: CGPoint, _ end: CGPoint, expectedCode: String, desc: String) {
+                spy.triggeredCommands.removeAll()
+                let tok = NSObject()
+                let id = ObjectIdentifier(tok)
+                v.touchDownForTesting(id: id, at: start, timestamp: 3.5)
+                v.touchMoveForTesting(id: id, at: end)
+                v.touchUpForTesting(id: id, at: end, timestamp: 3.55)
+                expect(spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: expectedCode, fallbackValue: nil),
+                       "[\(desc)] expected rimeInput(\(expectedCode)), got \(String(describing: spy.triggeredCommands.last))")
+            }
+            crossKeySwipe(aCenter, kaCenter, expectedCode: "d", desc: "swipe あ -> か commits え")
+            crossKeySwipe(aCenter, saCenter, expectedCode: "d", desc: "swipe あ -> さ commits え")
+            crossKeySwipe(aCenter, taCenter, expectedCode: "e", desc: "swipe あ -> た commits お")
+            crossKeySwipe(aCenter, maCenter, expectedCode: "e", desc: "swipe あ -> ま commits お")
+            crossKeySwipe(taCenter, aCenter, expectedCode: "s", desc: "swipe た -> あ commits つ")
+            crossKeySwipe(kaCenter, aCenter, expectedCode: "g", desc: "swipe か -> あ commits き")
+
+            // Swipe that turns mid-gesture updates preview and commits final direction (or returns to tap)
+            do {
+                spy.triggeredCommands.removeAll()
+                let tok = NSObject(); let id = ObjectIdentifier(tok)
+                v.touchDownForTesting(id: id, at: aCenter, timestamp: 3.6)
+                v.touchMoveForTesting(id: id, at: CGPoint(x: aCenter.x - 46, y: aCenter.y))
+                expect(v.previewTextForTesting(id: id) == "い", "turn step 1: left previews い")
+                v.touchMoveForTesting(id: id, at: CGPoint(x: aCenter.x - 10, y: aCenter.y - 48))
+                expect(v.previewTextForTesting(id: id) == "う", "turn step 2: curve up previews う")
+                v.touchMoveForTesting(id: id, at: CGPoint(x: aCenter.x + 48, y: aCenter.y - 10))
+                expect(v.previewTextForTesting(id: id) == "え", "turn step 3: turn right previews え")
+                v.touchUpForTesting(id: id, at: CGPoint(x: aCenter.x + 48, y: aCenter.y - 10), timestamp: 3.68)
+                expect(spy.triggeredCommands.last?.value == "d", "turning swipe commits final direction え (d)")
+
+                spy.triggeredCommands.removeAll()
+                let tok2 = NSObject(); let id2 = ObjectIdentifier(tok2)
+                v.touchDownForTesting(id: id2, at: aCenter, timestamp: 3.7)
+                v.touchMoveForTesting(id: id2, at: CGPoint(x: aCenter.x, y: aCenter.y + 46))
+                expect(v.previewTextForTesting(id: id2) == "お", "turn-back step 1: down previews お")
+                v.touchMoveForTesting(id: id2, at: CGPoint(x: aCenter.x + 4, y: aCenter.y - 3))
+                expect(v.previewTextForTesting(id: id2) == "あ", "turn-back step 2: return to center previews あ")
+                v.touchUpForTesting(id: id2, at: CGPoint(x: aCenter.x + 4, y: aCenter.y - 3), timestamp: 3.75)
+                expect(spy.triggeredCommands.last?.value == "a", "turning back to center commits tap あ (a)")
+            }
+
+            // A slip of a few points in any direction stays a tap (both from center and near edges)
+            for (dx, dy) in [(4, 0), (-5, 0), (0, 6), (0, -6), (8, -8), (-10, 9)] as [(CGFloat, CGFloat)] {
+                flick(aCenter, dx: dx, dy: dy, expectedPreview: "あ", expectedCode: "a",
+                      desc: "small slip (\(dx),\(dy)) stays tap")
+            }
+            let aNearRightEdge = CGPoint(x: aRect.maxX - 3, y: aRect.midY)
+            flick(aNearRightEdge, dx: 14, dy: -5, expectedPreview: "あ", expectedCode: "a",
+                  desc: "short slip across right edge stays tap")
+
+            // Cancelled touches: mid-tap, mid-flick, open alternate panel, and cancelling one of two thumbs
+            do {
+                spy.triggeredCommands.removeAll()
+                let c1 = NSObject(); let cid1 = ObjectIdentifier(c1)
+                v.touchDownForTesting(id: cid1, at: aCenter, timestamp: 3.8)
+                v.touchCancelForTesting(id: cid1)
+                expect(spy.triggeredCommands.isEmpty && !v.hasActiveKeyTouchForTesting,
+                       "cancelled tap commits nothing and clears active touch")
+                expect(v.feedbackOverlayViewForTesting.isHidden, "cancelled tap hides preview overlay")
+
+                let c2 = NSObject(); let cid2 = ObjectIdentifier(c2)
+                v.touchDownForTesting(id: cid2, at: aCenter, timestamp: 3.82)
+                v.touchMoveForTesting(id: cid2, at: CGPoint(x: aCenter.x - 46, y: aCenter.y))
+                expect(v.previewTextForTesting(id: cid2) == "い", "flick active before cancel")
+                v.touchCancelForTesting(id: cid2)
+                expect(spy.triggeredCommands.isEmpty && !v.hasActiveKeyTouchForTesting,
+                       "cancelled flick commits nothing and clears active touch")
+                expect(v.feedbackOverlayViewForTesting.isHidden, "cancelled flick hides preview overlay")
+
+                let c3 = NSObject(); let cid3 = ObjectIdentifier(c3)
+                v.touchDownForTesting(id: cid3, at: aCenter, timestamp: 3.84)
+                v.triggerLongPressForTesting(id: cid3)
+                expect(v.alternatePanelRectForTesting(id: cid3) != nil, "alternate panel open before cancel")
+                v.touchCancelForTesting(id: cid3)
+                expect(spy.triggeredCommands.isEmpty && !v.hasActiveKeyTouchForTesting,
+                       "cancelled long-press panel commits nothing")
+                expect(v.feedbackOverlayViewForTesting.isHidden, "cancelled long-press panel hides overlay")
+
+                // Cancel thumb 1 while thumb 2 keeps typing
+                let ct1 = NSObject(); let ctid1 = ObjectIdentifier(ct1)
+                let ct2 = NSObject(); let ctid2 = ObjectIdentifier(ct2)
+                v.touchDownForTesting(id: ctid1, at: aCenter, timestamp: 3.86)
+                v.touchDownForTesting(id: ctid2, at: kaCenter, timestamp: 3.87)
+                v.touchCancelForTesting(id: ctid1)
+                v.touchMoveForTesting(id: ctid2, at: CGPoint(x: kaCenter.x, y: kaCenter.y - 44))
+                v.touchUpForTesting(id: ctid2, at: CGPoint(x: kaCenter.x, y: kaCenter.y - 44), timestamp: 3.90)
+                expect(spy.triggeredCommands.map(\.value) == ["i"],
+                       "cancelling thumb 1 leaves thumb 2 intact to commit く (i), got \(spy.triggeredCommands)")
+            }
+
+            // Overlay z-order & tap ownership: long-press panel and preview bubble cover dismissKeyboardButton
+            // AND left-edge toolbar buttons; a tap on that place belongs to the panel.
+            do {
+                spy.triggeredCommands.removeAll()
+                let ov = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+                ov.delegate = spy
+                ov.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+                ov.layoutSubviews()
+                let ovElems = (ov.accessibilityElements ?? [])
+                    .compactMap { $0 as? UIAccessibilityElement }
+                    .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+                let ovARect = ovElems.first { $0.accessibilityLabel == "あ行" }!.accessibilityFrameInContainerSpace
+                let ovSaRect = ovElems.first { $0.accessibilityLabel == "さ行" }!.accessibilityFrameInContainerSpace
+
+                let lp = NSObject(); let lpID = ObjectIdentifier(lp)
+                ov.touchDownForTesting(id: lpID, at: CGPoint(x: ovARect.midX, y: ovARect.midY), timestamp: 4.1)
+                ov.triggerLongPressForTesting(id: lpID)
+                guard let panelRect = ov.alternatePanelRectForTesting(id: lpID) else {
+                    fail("expected open alternate panel for あ")
+                }
+                let overlayIdx = ov.subviews.firstIndex(of: ov.feedbackOverlayViewForTesting)!
+                let dismissIdx = ov.subviews.firstIndex(of: ov.dismissKeyboardButtonForTesting)!
+                expect(overlayIdx > dismissIdx && !ov.feedbackOverlayViewForTesting.isHidden,
+                       "feedback overlay sits above dismissKeyboardButton and is visible")
+                let dismissFrame = ov.dismissKeyboardButtonForTesting.frame
+                expect(panelRect.intersects(dismissFrame),
+                       "5-kana panel overlaps right-edge dismiss button (\(panelRect) vs \(dismissFrame))")
+                let rightOverlap = panelRect.intersection(dismissFrame)
+                let rightTap = CGPoint(x: rightOverlap.midX, y: rightOverlap.midY)
+                expect(ov.hitTest(rightTap, with: nil) === ov,
+                       "hitTest on panel over dismiss button must return keyboard view, not dismissKeyboardButton")
+                ov.tapForTesting(at: rightTap, timestamp: 4.2)
+                expect(spy.triggeredCommands.last?.type == KeyTaoCommandType.rimeInput && spy.triggeredCommands.last?.value == "e",
+                       "tapping お over dismiss button commits お (e), got \(String(describing: spy.triggeredCommands.last))")
+                expect(!spy.triggeredCommands.contains { $0.type == KeyTaoCommandType.dismissKeyboard },
+                       "tapping panel over dismiss button must NOT dismiss keyboard")
+                expect(ov.feedbackOverlayViewForTesting.isHidden, "tapping panel closes overlay")
+                // Lifting original finger after panel tap must not double-commit
+                let countAfterTap = spy.triggeredCommands.count
+                ov.touchUpForTesting(id: lpID, at: CGPoint(x: ovARect.midX, y: ovARect.midY), timestamp: 4.3)
+                expect(spy.triggeredCommands.count == countAfterTap,
+                       "lifting original long-press finger after panel tap must not double-commit")
+
+                // Left-edge overlap: tapping あ over left toolbar button (⊞ Rime) commits あ and does NOT open Rime panel
+                spy.triggeredCommands.removeAll()
+                let lpLeft = NSObject(); let lpLeftID = ObjectIdentifier(lpLeft)
+                ov.touchDownForTesting(id: lpLeftID, at: CGPoint(x: ovARect.midX, y: ovARect.midY), timestamp: 4.4)
+                ov.triggerLongPressForTesting(id: lpLeftID)
+                let leftPanelRect = ov.alternatePanelRectForTesting(id: lpLeftID)!
+                let leftTap = CGPoint(x: leftPanelRect.minX + 12, y: leftPanelRect.midY)
+                expect(ov.hitTest(leftTap, with: nil) === ov, "hitTest on panel at left edge returns keyboard view")
+                ov.tapForTesting(at: leftTap, timestamp: 4.5)
+                expect(spy.triggeredCommands.last?.type == KeyTaoCommandType.rimeInput && spy.triggeredCommands.last?.value == "a",
+                       "tapping あ over left toolbar button commits あ (a), got \(String(describing: spy.triggeredCommands.last))")
+                expect(!ov.isRimeMenuOpen, "tapping panel at left edge must NOT open Rime panel")
+                ov.touchUpForTesting(id: lpLeftID, at: CGPoint(x: ovARect.midX, y: ovARect.midY), timestamp: 4.6)
+
+                // Preview bubble also renders in topmost feedback overlay above dismissKeyboardButton
+                let prevTok = NSObject(); let prevID = ObjectIdentifier(prevTok)
+                ov.touchDownForTesting(id: prevID, at: CGPoint(x: ovSaRect.midX, y: ovSaRect.midY), timestamp: 4.7)
+                expect(ov.previewRectForTesting(id: prevID) != nil && !ov.feedbackOverlayViewForTesting.isHidden,
+                       "preview bubble renders in topmost feedback overlay")
+                ov.touchUpForTesting(id: prevID, at: CGPoint(x: ovSaRect.midX, y: ovSaRect.midY), timestamp: 4.75)
+                expect(ov.feedbackOverlayViewForTesting.isHidden, "preview bubble hides overlay on release")
+
+                // Hosted inside KeyTaoResizableKeyboardContainerView with a sibling (cloudBar): overlay stays on top & hitTest returns keyboard view
+                let host = KeyTaoResizableKeyboardContainerView(frame: CGRect(x: 0, y: 0, width: 390, height: ov.frame.height))
+                let siblingBar = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+                host.addSubview(ov)
+                host.addSubview(siblingBar)
+                ov.attachFeedbackOverlay(to: host)
+                host.hitTestOverride = { [weak ov, weak host] pt in
+                    guard let ov, let host else { return nil }
+                    let local = ov.convert(pt, from: host)
+                    return ov.openAlternatePanelContains(local) ? ov : nil
+                }
+                let lpHost = NSObject(); let lpHostID = ObjectIdentifier(lpHost)
+                ov.touchDownForTesting(id: lpHostID, at: CGPoint(x: ovARect.midX, y: ovARect.midY), timestamp: 4.8)
+                ov.triggerLongPressForTesting(id: lpHostID)
+                let hostOverlayIdx = host.subviews.firstIndex(of: ov.feedbackOverlayViewForTesting)!
+                let siblingIdx = host.subviews.firstIndex(of: siblingBar)!
+                expect(hostOverlayIdx > siblingIdx, "host-attached feedback overlay sits above sibling cloudBar")
+                expect(host.hitTest(rightTap, with: nil) === ov, "host hitTest over open panel returns keyboard view, not sibling cloudBar")
+                ov.touchCancelForTesting(id: lpHostID)
+            }
+
+            // Function key colors from shared theme functionCommands: 重输 (stroke & pinyin9) and globe (🌐)
+            do {
+                let funcBg = theme.mobile.keyboard.keyTypes["function"]?.background ?? theme.mobile.keyboard.key.background
+                let charBg = theme.mobile.keyboard.keyTypes["character"]?.background ?? theme.mobile.keyboard.key.background
+                expect(funcBg != charBg, "test theme must distinguish function and character key backgrounds")
+
+                for (cfg, sampleChar, name) in [
+                    (strokeCfg, "一", "stroke"),
+                    (pinyin9Cfg, "ABC", "pinyin9"),
+                ] {
+                    let kv = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+                    kv.frame = CGRect(x: 0, y: 0, width: 390, height: cfg.keyboardHeightDp + cfg.candidateBarHeightDp)
+                    kv.layoutSubviews()
+                    let resetBg = kv.resolvedKeyBackgroundForTesting(label: "重输")
+                    let bsBg = kv.resolvedKeyBackgroundForTesting(label: "⌫")
+                    let letterBg = kv.resolvedKeyBackgroundForTesting(label: sampleChar)
+                    expect(resetBg == funcBg && resetBg == bsBg,
+                           "[\(name)] 重输 must have function key background (got \(String(describing: resetBg)), expected \(funcBg))")
+                    expect(resetBg != letterBg, "[\(name)] 重输 must differ from letter key \(sampleChar)")
+                }
+
+                let globeView = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+                globeView.updateInputModeSwitchKey(visible: true)
+                globeView.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+                globeView.layoutSubviews()
+                let globeBg = globeView.resolvedKeyBackgroundForTesting(label: "🌐")
+                let emojiBg = globeView.resolvedKeyBackgroundForTesting(label: "☺")
+                let kanaBg = globeView.resolvedKeyBackgroundForTesting(label: "あ")
+                expect(globeBg == funcBg && globeBg == emojiBg,
+                       "globe key 🌐 must have function key background (got \(String(describing: globeBg)), expected \(funcBg))")
+                expect(globeBg != kanaBg, "globe key 🌐 must differ from kana key あ")
+            }
 
             // Backspace, space, enter keys dispatch expected commands
             for (a11y, expectedType) in [("删除", KeyTaoCommandType.backspace), ("空格", KeyTaoCommandType.space), ("换行", KeyTaoCommandType.enter)] {
@@ -2590,19 +2849,31 @@ do {
                    "leaving English mode returns to Japanese 12-key variant")
         }
 
-        // Japanese 26-key: '-' gives ー (rimeInput("-")) in Japanese mode and input("-") in English mode.
+        // Japanese 26-key: '-' gives ー (rimeInput("-")) in Japanese mode; sideways slide retargets between letters.
         do {
             let spy = SpyDelegate()
             let v = KeyTaoIOSKeyboardView(engine: engine, config: jp26Cfg, theme: theme, state: .empty)
             v.delegate = spy
             v.frame = CGRect(x: 0, y: 0, width: 390, height: jp26Cfg.keyboardHeightDp + jp26Cfg.candidateBarHeightDp)
             v.layoutSubviews()
-            let dashElem = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
-                .first { $0.accessibilityLabel == "长音符号" }!
+            let jp26Elems = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+            let dashElem = jp26Elems.first { $0.accessibilityLabel == "长音符号" }!
             let dashCenter = CGPoint(x: dashElem.accessibilityFrameInContainerSpace.midX, y: dashElem.accessibilityFrameInContainerSpace.midY)
             v.tapForTesting(at: dashCenter, timestamp: 5.0)
             expect(spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "-", fallbackValue: "-"),
                    "26-key ー dispatches rimeInput('-') in Japanese mode, got \(String(describing: spy.triggeredCommands.last))")
+
+            // On 26-key (non-4-way), sliding sideways from 'a' onto 's' retargets to 's'
+            spy.triggeredCommands.removeAll()
+            let aKeyRect = jp26Elems.first { $0.accessibilityLabel == "a" }!.accessibilityFrameInContainerSpace
+            let sKeyRect = jp26Elems.first { $0.accessibilityLabel == "s" }!.accessibilityFrameInContainerSpace
+            let tok = NSObject(); let id = ObjectIdentifier(tok)
+            v.touchDownForTesting(id: id, at: CGPoint(x: aKeyRect.midX, y: aKeyRect.midY), timestamp: 5.1)
+            v.touchMoveForTesting(id: id, at: CGPoint(x: sKeyRect.midX, y: sKeyRect.midY))
+            v.touchUpForTesting(id: id, at: CGPoint(x: sKeyRect.midX, y: sKeyRect.midY), timestamp: 5.15)
+            expect(spy.triggeredCommands.last?.value == "s",
+                   "26-key sideways slide from a onto s retargets to s, got \(String(describing: spy.triggeredCommands.last))")
         }
 
         // Verify EVERY key code & accessibilityLabel of 注音, 笔画, 日语 (12-key & 26-key) against the YAML files!
