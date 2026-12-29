@@ -216,9 +216,9 @@ void main() {
             );
             await _pumpVoice(tester, c, size: size, brightness: brightness);
 
-            // 1. Model not downloaded (none) -> needsSetup + banner + download row, no engine row.
+            // 1. Model not downloaded (none) -> needsSetup + banner + download row + engine row.
             expect(find.text('请点击系统键盘底部的听写按钮使用语音输入'), findsNothing);
-            expect(find.text(AppStrings.voiceEngine), findsNothing);
+            expect(find.text(AppStrings.voiceEngine), findsOneWidget);
             expect(find.text(AppStrings.voiceInputEnabled), findsOneWidget);
             expect(find.text(AppStrings.voicePermission), findsOneWidget);
             expect(find.text(AppStrings.voicePermissionGranted), findsOneWidget);
@@ -593,7 +593,7 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
 
-    test('iOS search index includes voice switch and permission without engine picker', () {
+    test('iOS search index includes voice switch, engine, language, and permission', () {
       final c = ViewController(BridgePlatform.ios);
       addTearDown(c.dispose);
       final entries = buildSearchIndex(c);
@@ -603,8 +603,9 @@ void main() {
           .toList();
 
       expect(settingNames, contains(AppStrings.voiceInputEnabled));
+      expect(settingNames, contains(AppStrings.voiceEngine));
+      expect(settingNames, contains(AppStrings.voiceRecognitionLanguage));
       expect(settingNames, contains(AppStrings.voicePermission));
-      expect(settingNames, isNot(contains(AppStrings.voiceEngine)));
 
       final senseVoiceMatches = filterSearchEntries(
         entries,
@@ -656,7 +657,7 @@ void main() {
         expect(find.byType(ToolsPage), findsOneWidget);
         expect(find.byKey(const ValueKey('search-mark-active')), findsOneWidget);
         expect(find.text(AppStrings.voiceInputEnabled), findsOneWidget);
-        expect(find.text(AppStrings.voiceEngine), findsNothing);
+        expect(find.text(AppStrings.voiceEngine), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 2));
