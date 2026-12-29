@@ -1160,7 +1160,10 @@ impl InstallReceipt {
     ) -> Result<(), String> {
         let existed = crate::addon_store::isolated_files(core, id)?.is_dir();
         self.commit_store(true)?;
-        let deployed = host.deploy_package(id).await.and_then(|()| {
+        let deployed = crate::deploy::SKIP_AUTO_REPAIR_ID
+            .scope(id.to_owned(), host.deploy_package(id))
+            .await
+            .and_then(|()| {
             if crate::addon_store::isolated_ready(core, &self.root, id) {
                 Ok(())
             } else {

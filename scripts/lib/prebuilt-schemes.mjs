@@ -1,26 +1,86 @@
 // Pinned Japanese (kagiroi, jaroomaji) and Bopomofo (bopomofo + terra_pinyin)
 // scheme package definitions and repacking/precompilation builders for sync-schemes-cdn.mjs.
 
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
+import { DEFAULT_CDN_BASE_URL } from "./r2-storage.mjs"
 
 const execFileAsync = promisify(execFile)
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../..")
 
-export const PREBUILT_SCHEMES_REPACK_REVISION = "app1"
+export const KEYTAO_MODIFICATION_DATE = "2026-12-30"
+const FIXED_ZIP_MTIME = new Date("2026-01-01T00:00:00Z")
 
-export function readPinnedLibrimeVersion(envFilePath = path.join(REPO_ROOT, "scripts/librime-versions.env")) {
+const GPL3_LICENSE_PATH = path.join(REPO_ROOT, "flutter_app/assets/licenses/libjd-engine-LICENSE.txt")
+const APACHE2_LICENSE_PATH = path.join(REPO_ROOT, "flutter_app/assets/licenses/opencc-LICENSE.txt")
+const MOZC_LICENSE_PATH = path.join(SCRIPT_DIR, "licenses/mozc-BSD-3-Clause.txt")
+const RIME_DEPLOY_C_PATH = path.join(REPO_ROOT, "scripts/rime-deploy.c")
+const LIBRIME_VERSIONS_ENV_PATH = path.join(REPO_ROOT, "scripts/librime-versions.env")
+const SELF_PATH = fileURLToPath(import.meta.url)
+
+export function readPinnedVersions(envFilePath = LIBRIME_VERSIONS_ENV_PATH) {
   const content = fs.readFileSync(envFilePath, "utf8")
-  const match = content.match(/^LIBRIME_VERSION=([^\s#]+)/m)
-  if (!match || !/^\d+\.\d+\.\d+/.test(match[1])) {
-    throw new Error(`Unable to parse LIBRIME_VERSION from ${envFilePath}`)
+  const parse = key => {
+    const match = content.match(new RegExp(`^${key}=([^\\s#]+)`, "m"))
+    if (!match) {
+      throw new Error(`Unable to parse ${key} from ${envFilePath}`)
+    }
+    return match[1].trim()
   }
-  return match[1].trim()
+  const librimeVersion = parse("LIBRIME_VERSION")
+  if (!/^\d+\.\d+\.\d+/.test(librimeVersion)) {
+    throw new Error(`Invalid LIBRIME_VERSION in ${envFilePath}: ${librimeVersion}`)
+  }
+  return {
+    librimeVersion,
+    librimeLuaRef: parse("LIBRIME_LUA_REF"),
+    librimeLuaThirdpartyRef: parse("LIBRIME_LUA_THIRDPARTY_REF"),
+    openccPortableVersion: parse("OPENCC_PORTABLE_VERSION"),
+  }
+}
+
+export function readPinnedLibrimeVersion(envFilePath = LIBRIME_VERSIONS_ENV_PATH) {
+  return readPinnedVersions(envFilePath).librimeVersion
+}
+
+export function librimeMajorMinor(version) {
+  const match = String(version || "").trim().match(/^(\d+\.\d+)/)
+  if (!match) {
+    throw new Error(`Invalid librime version: ${version}`)
+  }
+  return match[1]
+}
+
+export function computePackagingHash({
+  includeLibrime = true,
+  librimeVersion = null,
+  envFilePath = LIBRIME_VERSIONS_ENV_PATH,
+} = {}) {
+  const pinned = readPinnedVersions(envFilePath)
+  const effectiveLibrime = librimeVersion || pinned.librimeVersion
+  const hash = crypto.createHash("sha256")
+  const addFile = (label, filePath) => {
+    hash.update(`file:${label}\0`)
+    hash.update(fs.readFileSync(filePath))
+    hash.update("\0")
+  }
+  addFile("prebuilt-schemes.mjs", SELF_PATH)
+  addFile("mozc-BSD-3-Clause.txt", MOZC_LICENSE_PATH)
+  addFile("gpl-3.0.txt", GPL3_LICENSE_PATH)
+  addFile("apache-2.0.txt", APACHE2_LICENSE_PATH)
+  if (includeLibrime) {
+    addFile("rime-deploy.c", RIME_DEPLOY_C_PATH)
+    hash.update(
+      `versions:librime=${effectiveLibrime};lua=${pinned.librimeLuaRef};lua3p=${pinned.librimeLuaThirdpartyRef};opencc=${pinned.openccPortableVersion}\0`
+    )
+  }
+  return hash.digest("hex").slice(0, 12)
 }
 
 export const PINNED_SCHEME_SOURCES = {
@@ -29,20 +89,22 @@ export const PINNED_SCHEME_SOURCES = {
     repo: "rimeinn/rime-kagiroi",
     commit: "2bf07dd681594dcc5f30cf218b80148f70f12e87",
     flickCommit: "c0063cdbe58305db0720e094daad8e8dca9f8602",
-    revision: PREBUILT_SCHEMES_REPACK_REVISION,
     license: "GPL-3.0-only",
-    licenseNote: "GPL-3.0-only; Mozc dictionary data under BSD-3-Clause",
+    licenseNote:
+      "GPL-3.0-only; Mozc dictionary data under BSD-3-Clause (Google Inc., IPAdic/NAIST, ICOT, Okinawa); Niconico Pedia dictionary",
     assetName: "kagiroi.zip",
+    sourceAssetName: "kagiroi-source.zip",
     needsLibrime: true,
   },
   jaroomaji: {
     id: "jaroomaji",
     repo: "lazyfoxchan/rime-jaroomaji",
     commit: "dd225fbf9452f19cc6b51635388f8b563503df75",
-    revision: PREBUILT_SCHEMES_REPACK_REVISION,
     license: "Apache-2.0",
-    licenseNote: "Apache-2.0; Mozc dictionary under BSD-3-Clause; JMdict / KANJIDIC2 under CC BY-SA 4.0",
+    licenseNote:
+      "Apache-2.0; Mozc dictionary under BSD-3-Clause (Google Inc., IPAdic/NAIST, ICOT, Okinawa); JMdict / KANJIDIC2 (EDRDG) under CC BY-SA 4.0",
     assetName: "jaroomaji.zip",
+    sourceAssetName: "jaroomaji-source.zip",
     needsLibrime: true,
   },
   bopomofo: {
@@ -51,10 +113,11 @@ export const PINNED_SCHEME_SOURCES = {
     commit: "03edcf12bc5bcabf79a876eefc849943e8323eda",
     terraRepo: "rime/rime-terra-pinyin",
     terraCommit: "9883eb491ee51be286767c48999a47b6749fdba6",
-    revision: PREBUILT_SCHEMES_REPACK_REVISION,
     license: "LGPL-3.0-only",
-    licenseNote: "LGPL-3.0-only (rime-bopomofo + rime-terra-pinyin)",
+    licenseNote:
+      "LGPL-3.0-only (rime-bopomofo + rime-terra-pinyin; includes GPL-3.0, Apache-2.0 for OpenCC/Android Pinyin IME, CC-CEDICT CC BY-SA 3.0, moedict CC0 1.0)",
     assetName: "bopomofo.zip",
+    sourceAssetName: "bopomofo-source.zip",
     needsLibrime: false,
   },
 }
@@ -62,27 +125,53 @@ export const PINNED_SCHEME_SOURCES = {
 export function buildPrebuiltSchemeSpecs({
   librimeVersion = readPinnedLibrimeVersion(),
   sources = PINNED_SCHEME_SOURCES,
+  cdnBaseUrl = DEFAULT_CDN_BASE_URL,
+  envFilePath = LIBRIME_VERSIONS_ENV_PATH,
 } = {}) {
+  const baseUrl = String(cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
+  const majorMinor = librimeMajorMinor(librimeVersion)
+  const rimePkgHash = computePackagingHash({
+    includeLibrime: true,
+    librimeVersion,
+    envFilePath,
+  })
+  const plainPkgHash = computePackagingHash({
+    includeLibrime: false,
+    librimeVersion,
+    envFilePath,
+  })
+
   const kag = sources.kagiroi
   const kagMainShort = kag.commit.slice(0, 12)
   const kagFlickShort = kag.flickCommit.slice(0, 12)
-  const kagTag = `${kagMainShort}-${kagFlickShort}-rime${librimeVersion}-${kag.revision}`
+  const kagTag = `${kagMainShort}-${kagFlickShort}-rime${librimeVersion}-${rimePkgHash}`
+  const kagKey = `schemes/packages/addons/kagiroi/${kagTag}/${kag.assetName}`
+  const kagSourceKey = `schemes/packages/addons/kagiroi/${kagTag}/${kag.sourceAssetName}`
 
   const jar = sources.jaroomaji
   const jarShort = jar.commit.slice(0, 12)
-  const jarTag = `${jarShort}-rime${librimeVersion}-${jar.revision}`
+  const jarTag = `${jarShort}-rime${librimeVersion}-${rimePkgHash}`
+  const jarKey = `schemes/packages/addons/jaroomaji/${jarTag}/${jar.assetName}`
+  const jarSourceKey = `schemes/packages/addons/jaroomaji/${jarTag}/${jar.sourceAssetName}`
 
   const bop = sources.bopomofo
   const bopShort = bop.commit.slice(0, 12)
   const terraShort = bop.terraCommit.slice(0, 12)
-  const bopTag = `${bopShort}-${terraShort}-${bop.revision}`
+  const bopTag = `${bopShort}-${terraShort}-${plainPkgHash}`
+  const bopKey = `schemes/packages/addons/bopomofo/${bopTag}/${bop.assetName}`
+  const bopSourceKey = `schemes/packages/addons/bopomofo/${bopTag}/${bop.sourceAssetName}`
 
   return {
     kagiroi: {
       ...kag,
+      manifestId: `${kag.id}@${majorMinor}`,
       librimeVersion,
+      librimeMajorMinor: majorMinor,
+      packagingHash: rimePkgHash,
       version: kagTag,
-      key: `schemes/packages/addons/kagiroi/${kagTag}/${kag.assetName}`,
+      key: kagKey,
+      sourceKey: kagSourceKey,
+      sourceUrl: `${baseUrl}/${kagSourceKey}`,
       source: `https://github.com/${kag.repo}/commit/${kag.commit}`,
       flickSource: `https://github.com/${kag.repo}/commit/${kag.flickCommit}`,
       upstreamUrl: `https://codeload.github.com/${kag.repo}/zip/${kag.commit}`,
@@ -90,16 +179,25 @@ export function buildPrebuiltSchemeSpecs({
     },
     jaroomaji: {
       ...jar,
+      manifestId: `${jar.id}@${majorMinor}`,
       librimeVersion,
+      librimeMajorMinor: majorMinor,
+      packagingHash: rimePkgHash,
       version: jarTag,
-      key: `schemes/packages/addons/jaroomaji/${jarTag}/${jar.assetName}`,
+      key: jarKey,
+      sourceKey: jarSourceKey,
+      sourceUrl: `${baseUrl}/${jarSourceKey}`,
       source: `https://github.com/${jar.repo}/commit/${jar.commit}`,
       upstreamUrl: `https://codeload.github.com/${jar.repo}/zip/${jar.commit}`,
     },
     bopomofo: {
       ...bop,
+      manifestId: bop.id,
+      packagingHash: plainPkgHash,
       version: bopTag,
-      key: `schemes/packages/addons/bopomofo/${bopTag}/${bop.assetName}`,
+      key: bopKey,
+      sourceKey: bopSourceKey,
+      sourceUrl: `${baseUrl}/${bopSourceKey}`,
       source: `https://github.com/${bop.repo}/commit/${bop.commit}`,
       terraSource: `https://github.com/${bop.terraRepo}/commit/${bop.terraCommit}`,
       upstreamUrl: `https://codeload.github.com/${bop.repo}/zip/${bop.commit}`,
@@ -118,14 +216,27 @@ export async function prebuiltPackagesNeedingLibrime({
   const prevAddons = previousManifest?.addons || {}
   const missing = []
   for (const spec of [specs.kagiroi, specs.jaroomaji]) {
-    const prev = prevAddons[spec.id]
-    if (prev?.key === spec.key && prev.sha256 && prev.size > 0) {
-      const head = await storage.headObject(spec.key)
-      if (head && head.size === prev.size) continue
-    }
+    const prev = prevAddons[spec.manifestId]
     const head = await storage.headObject(spec.key)
-    if (head && head.size > 0 && head.sha256) continue
-    missing.push(spec.id)
+    const sourceHead = spec.sourceKey ? await storage.headObject(spec.sourceKey) : { size: 1 }
+    const pkgReady = Boolean(
+      head &&
+        ((prev?.key === spec.key && prev.sha256 && prev.size > 0 && head.size === prev.size) ||
+          (head.size > 0 && head.sha256) ||
+          // Never rebuild to overwrite an existing immutable key
+          head.size > 0)
+    )
+    const srcReady = Boolean(
+      !spec.sourceKey ||
+        (sourceHead &&
+          ((prev?.correspondingSource?.key === spec.sourceKey &&
+            prev.correspondingSource.sha256 &&
+            prev.correspondingSource.size > 0 &&
+            sourceHead.size === prev.correspondingSource.size) ||
+            sourceHead.size > 0))
+    )
+    if (pkgReady && srcReady) continue
+    missing.push(spec.manifestId)
   }
   return missing
 }
@@ -137,7 +248,7 @@ export const FIXED_KAGIROI_FLICK_DICT = `# Rime dictionary
 # encoding: utf-8
 # license: public domain
 #
-# Kagiroi Flick Dictionary (repaired by KeyTao from rimeinn/rime-kagiroi@c0063cdbe583)
+# Kagiroi Flick Dictionary (repaired by KeyTao on ${KEYTAO_MODIFICATION_DATE} from rimeinn/rime-kagiroi@c0063cdbe583)
 ---
 name: kagiroi_flick
 version: 20250801
@@ -289,35 +400,6 @@ sort: by_weight
 *\tZ
 `
 
-export const KAGIROI_CUSTOM_YAML = `patch:
-  schema/dependencies:
-    - kagiroi_romaji
-    - kagiroi_kanji
-`
-
-export const KAGIROI_FLICK_CUSTOM_YAML = `patch:
-  recognizer/patterns/uppercase: ""
-  schema/dependencies:
-    - kagiroi_kanji
-    - kagiroi
-`
-
-export const KAGIROI_DEFAULT_CUSTOM_YAML = `patch:
-  schema_list:
-    - schema: kagiroi
-    - schema: kagiroi_flick
-`
-
-export const JAROOMAJI_CUSTOM_YAML = `patch:
-  switches/@0/reset: 0
-`
-
-export const BOPOMOFO_DEFAULT_CUSTOM_YAML = `patch:
-  schema_list:
-    - schema: bopomofo
-    - schema: bopomofo_tw
-`
-
 // Shared base files that must NEVER be bundled in these packages because they
 // shadow KeyTao's bundled rime-data and break deployment.
 export const FORBIDDEN_SHARED_FILES = new Set([
@@ -327,18 +409,135 @@ export const FORBIDDEN_SHARED_FILES = new Set([
   "symbols.yaml",
 ])
 
-async function extractGitHubZipSafely(zipPath, destDir) {
-  fs.mkdirSync(destDir, { recursive: true })
-  const { stdout } = await execFileAsync("unzip", ["-Z1", zipPath], {
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  for (const rawLine of stdout.split("\n")) {
-    const entry = rawLine.trim()
-    if (!entry) continue
-    if (entry.startsWith("/") || entry.split("/").includes("..")) {
-      throw new Error(`Unsafe archive path in ${zipPath}: ${entry}`)
+export function patchKagiroiSchema(content) {
+  const updated = content.replace(
+    /(\n  dependencies:\n)(?:[ \t]+(?:- |# - )[^\n]*\n)+/,
+    "$1    - kagiroi_romaji\n    - kagiroi_kanji\n"
+  )
+  if (updated === content) {
+    throw new Error("Failed to patch schema/dependencies in kagiroi.schema.yaml")
+  }
+  return updated
+}
+
+export function patchKagiroiFlickSchema(content) {
+  let updated = content.replace(
+    /(\n  dependencies:\n)(?:[ \t]+- [^\n]*\n)+/,
+    "$1    - kagiroi_kanji\n    - kagiroi\n"
+  )
+  if (updated === content) {
+    throw new Error("Failed to patch schema/dependencies in kagiroi_flick.schema.yaml")
+  }
+  const withRecognizer = updated.replace(
+    /(^|\n)(recognizer:\n  import_preset: default)\n/,
+    '$1$2\n  patterns:\n    uppercase: ""\n'
+  )
+  if (withRecognizer === updated) {
+    throw new Error("Failed to patch recognizer/patterns/uppercase in kagiroi_flick.schema.yaml")
+  }
+  return withRecognizer
+}
+
+export function patchJaroomajiSchema(content) {
+  const updated = content.replace(
+    /(-\s+name:\s*ascii_mode\b[\s\S]*?\n[ \t]+reset:\s*)1([^\n]*)/,
+    "$10$2"
+  )
+  if (updated === content) {
+    throw new Error("Failed to patch ascii_mode reset in jaroomaji.schema.yaml")
+  }
+  return updated
+}
+
+function inspectZipCentralDirectory(zipPath) {
+  const buf = fs.readFileSync(zipPath)
+  const minOffset = Math.max(0, buf.length - 65557)
+  let eocd = -1
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(i + 20)
+      if (i + 22 + commentLen === buf.length) {
+        eocd = i
+        break
+      }
     }
   }
+  if (eocd < 0) {
+    throw new Error(`Invalid ZIP archive (missing EOCD): ${zipPath}`)
+  }
+  const totalEntries = buf.readUInt16LE(eocd + 10)
+  const cdSize = buf.readUInt32LE(eocd + 12)
+  const cdOffset = buf.readUInt32LE(eocd + 16)
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error(`Unsupported ZIP64 archive: ${zipPath}`)
+  }
+  if (cdOffset + cdSize > buf.length) {
+    throw new Error(`Invalid ZIP archive (central directory out of bounds): ${zipPath}`)
+  }
+  const entries = []
+  let pos = cdOffset
+  const end = cdOffset + cdSize
+  while (pos < end) {
+    if (pos + 46 > end || buf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`Invalid ZIP archive (corrupt central directory header): ${zipPath}`)
+    }
+    const versionMadeBy = buf.readUInt16LE(pos + 4)
+    const hostOs = versionMadeBy >> 8
+    const nameLen = buf.readUInt16LE(pos + 28)
+    const extraLen = buf.readUInt16LE(pos + 30)
+    const commentLen = buf.readUInt16LE(pos + 32)
+    const externalAttr = buf.readUInt32LE(pos + 38)
+    const nameStart = pos + 46
+    const nameEnd = nameStart + nameLen
+    if (nameEnd > end) {
+      throw new Error(`Invalid ZIP archive (truncated entry name): ${zipPath}`)
+    }
+    const name = buf.subarray(nameStart, nameEnd).toString("utf8")
+    const unixMode = (externalAttr >>> 16) & 0xffff
+    const fileType = unixMode & 0o170000
+    entries.push({ name, hostOs, unixMode, fileType })
+    pos = nameEnd + extraLen + commentLen
+  }
+  if (entries.length !== totalEntries) {
+    throw new Error(
+      `Invalid ZIP archive (expected ${totalEntries} entries, read ${entries.length}): ${zipPath}`
+    )
+  }
+  return entries
+}
+
+export async function extractGitHubZipSafely(zipPath, destDir) {
+  const entries = inspectZipCentralDirectory(zipPath)
+  for (const { name, fileType } of entries) {
+    if (!name) continue
+    if (
+      name.includes("\0") ||
+      name.startsWith("/") ||
+      name.startsWith("\\") ||
+      name.includes("\\") ||
+      name.includes(":") ||
+      name.split("/").includes("..")
+    ) {
+      throw new Error(`Unsafe archive path in ${zipPath}: ${name}`)
+    }
+    if (fileType === 0o120000) {
+      throw new Error(`Refusing symlink in archive ${zipPath}: ${name}`)
+    }
+    if (fileType !== 0 && fileType !== 0o100000 && fileType !== 0o040000) {
+      throw new Error(`Refusing special file in archive ${zipPath}: ${name}`)
+    }
+  }
+  // Secondary check via zipinfo mode strings before extraction
+  const { stdout } = await execFileAsync("unzip", ["-Z", zipPath], {
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  for (const line of stdout.split("\n")) {
+    if (/^l[rwxstST-]{9}\s/.test(line)) {
+      throw new Error(`Refusing symlink reported by unzip -Z in ${zipPath}: ${line}`)
+    }
+  }
+
+  fs.mkdirSync(destDir, { recursive: true })
   await execFileAsync("unzip", ["-q", zipPath, "-d", destDir], {
     maxBuffer: 16 * 1024 * 1024,
   })
@@ -374,15 +573,147 @@ function copyRequiredFile(src, dst) {
   fs.copyFileSync(src, dst)
 }
 
-async function createZipFromDir(sourceDir, outputZipPath) {
+export function extractDictHeader(filePath) {
+  const fd = fs.openSync(filePath, "r")
+  try {
+    const chunk = Buffer.alloc(65536)
+    const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, 0)
+    const text = chunk.subarray(0, bytesRead).toString("utf8").replace(/^\uFEFF/, "")
+    const lines = text.split(/\r?\n/)
+    const header = []
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (trimmed === "---") break
+      if (trimmed === "" || trimmed.startsWith("#")) {
+        header.push(line)
+      } else {
+        break
+      }
+    }
+    while (header.length > 0 && header[header.length - 1].trim() === "") {
+      header.pop()
+    }
+    while (header.length > 0 && header[0].trim() === "") {
+      header.shift()
+    }
+    return header.join("\n")
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function collectDictLicenseHeaders(dictEntries) {
+  const sections = []
+  for (const { label, filePath } of dictEntries) {
+    const header = extractDictHeader(filePath)
+    sections.push(
+      [
+        "-------------------------------------------------------------------------------",
+        `Dictionary header: ${label}`,
+        "-------------------------------------------------------------------------------",
+        header || "(no leading header comments)",
+      ].join("\n")
+    )
+  }
+  return sections.join("\n\n")
+}
+
+function normalizeTreeTimesAndModes(rootDir, mtime = FIXED_ZIP_MTIME) {
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Refusing symlink while normalizing archive tree: ${full}`)
+      }
+      if (entry.isDirectory()) {
+        walk(full)
+        fs.chmodSync(full, 0o755)
+        fs.utimesSync(full, mtime, mtime)
+      } else if (entry.isFile()) {
+        fs.chmodSync(full, 0o644)
+        fs.utimesSync(full, mtime, mtime)
+      }
+    }
+  }
+  walk(rootDir)
+  fs.utimesSync(rootDir, mtime, mtime)
+}
+
+function collectSortedRelativeFiles(rootDir) {
+  const files = []
+  const walk = (dir, prefix) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Refusing symlink while archiving: ${full}`)
+      }
+      if (entry.isDirectory()) {
+        walk(full, rel)
+      } else if (entry.isFile()) {
+        files.push(rel)
+      }
+    }
+  }
+  walk(rootDir, "")
+  files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  return files
+}
+
+export async function createZipFromDir(sourceDir, outputZipPath) {
   fs.rmSync(outputZipPath, { force: true })
-  await execFileAsync("zip", ["-q", "-r", "-X", outputZipPath, "."], {
-    cwd: sourceDir,
-    maxBuffer: 16 * 1024 * 1024,
+  normalizeTreeTimesAndModes(sourceDir, FIXED_ZIP_MTIME)
+  const files = collectSortedRelativeFiles(sourceDir)
+  if (files.length === 0) {
+    throw new Error(`Cannot create empty zip from ${sourceDir}`)
+  }
+  await new Promise((resolve, reject) => {
+    const child = spawn("zip", ["-q", "-X", "-D", "-@", outputZipPath], {
+      cwd: sourceDir,
+      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    let stderr = ""
+    child.stderr.on("data", chunk => {
+      stderr += chunk.toString("utf8")
+    })
+    child.on("error", reject)
+    child.on("close", code => {
+      if (code === 0) resolve()
+      else reject(new Error(`zip exited with ${code}: ${stderr.trim()}`))
+    })
+    child.stdin.end(`${files.join("\n")}\n`)
   })
   await execFileAsync("unzip", ["-tq", outputZipPath], {
     maxBuffer: 16 * 1024 * 1024,
   })
+}
+
+async function createCorrespondingSourceZip({
+  outputSourceZipPath,
+  upstreamArchives,
+  modifiedFiles,
+  workDir,
+}) {
+  const srcStage = path.join(workDir, "corresponding-source")
+  fs.rmSync(srcStage, { recursive: true, force: true })
+  fs.mkdirSync(path.join(srcStage, "upstream"), { recursive: true })
+  fs.mkdirSync(path.join(srcStage, "modified"), { recursive: true })
+  fs.mkdirSync(path.join(srcStage, "build-scripts"), { recursive: true })
+
+  for (const { name, filePath } of upstreamArchives) {
+    copyRequiredFile(filePath, path.join(srcStage, "upstream", name))
+  }
+  for (const { name, filePath } of modifiedFiles) {
+    copyRequiredFile(filePath, path.join(srcStage, "modified", name))
+  }
+  copyRequiredFile(SELF_PATH, path.join(srcStage, "build-scripts", "prebuilt-schemes.mjs"))
+  copyRequiredFile(RIME_DEPLOY_C_PATH, path.join(srcStage, "build-scripts", "rime-deploy.c"))
+  copyRequiredFile(
+    LIBRIME_VERSIONS_ENV_PATH,
+    path.join(srcStage, "build-scripts", "librime-versions.env")
+  )
+  await createZipFromDir(srcStage, outputSourceZipPath)
 }
 
 export function resolveRimeDeployEnv(env = process.env) {
@@ -426,7 +757,7 @@ export async function runRimeDeploy({
     if (!fs.existsSync(deployBin)) {
       await execFileAsync(
         "cc",
-        ["-O2", "-o", deployBin, path.join(REPO_ROOT, "scripts/rime-deploy.c"), `-I${rime.includeDir}`],
+        ["-O2", "-o", deployBin, RIME_DEPLOY_C_PATH, `-I${rime.includeDir}`],
         { maxBuffer: 4 * 1024 * 1024 }
       )
     }
@@ -463,6 +794,8 @@ export async function runRimeDeploy({
 export async function buildKagiroiPackage({
   spec,
   outputZipPath,
+  outputSourceZipPath = null,
+  cdnBaseUrl = DEFAULT_CDN_BASE_URL,
   downloadImpl,
   deployImpl = runRimeDeploy,
   tempDir = null,
@@ -478,58 +811,65 @@ export async function buildKagiroiPackage({
     const mainSrc = await extractGitHubZipSafely(mainZip, path.join(workDir, "src-main"))
     const flickSrc = await extractGitHubZipSafely(flickZip, path.join(workDir, "src-flick"))
 
+    const patchedKagiroiSchema = patchKagiroiSchema(
+      fs.readFileSync(path.join(mainSrc, "kagiroi.schema.yaml"), "utf8")
+    )
+    const patchedFlickSchema = patchKagiroiFlickSchema(
+      fs.readFileSync(path.join(flickSrc, "kagiroi_flick.schema.yaml"), "utf8")
+    )
+
     // 1. Compile full dictionaries in scratch build dir
     const buildDir = path.join(workDir, "compile")
     fs.mkdirSync(buildDir, { recursive: true })
     copyTreeNoSymlinks(path.join(mainSrc, "lua"), path.join(buildDir, "lua"))
     copyTreeNoSymlinks(path.join(mainSrc, "opencc"), path.join(buildDir, "opencc"))
-    for (const file of [
-      "kagiroi.yaml",
-      "kagiroi.schema.yaml",
+    const kagiroiDictFiles = [
       "kagiroi.dict.yaml",
       "kagiroi.mozc.dict.yaml",
       "kagiroi.nico.dict.yaml",
       "kagiroi.manual.dict.yaml",
-      "kagiroi_kanji.schema.yaml",
       "kagiroi_kanji.dict.yaml",
       "kagiroi_kaomoji.dict.yaml",
       "kagiroi_symbols.dict.yaml",
-      "kagiroi_romaji.schema.yaml",
       "kagiroi_romaji.dict.yaml",
-      "kagiroi_matrix.schema.yaml",
       "kagiroi_matrix.dict.yaml",
+    ]
+    for (const file of [
+      "kagiroi.yaml",
+      ...kagiroiDictFiles,
+      "kagiroi_kanji.schema.yaml",
+      "kagiroi_romaji.schema.yaml",
+      "kagiroi_matrix.schema.yaml",
       "kagiroi_custom_phrases.txt",
     ]) {
       copyRequiredFile(path.join(mainSrc, file), path.join(buildDir, file))
     }
     copyRequiredFile(
-      path.join(flickSrc, "kagiroi_flick.schema.yaml"),
-      path.join(buildDir, "kagiroi_flick.schema.yaml")
-    )
-    copyRequiredFile(
-      path.join(flickSrc, "kagiroi_flick_speller.lua"),
+      path.join(flickSrc, "lua/kagiroi/kagiroi_flick_speller.lua"),
       path.join(buildDir, "lua/kagiroi/kagiroi_flick_speller.lua")
     )
+    fs.writeFileSync(path.join(buildDir, "kagiroi.schema.yaml"), patchedKagiroiSchema)
+    fs.writeFileSync(path.join(buildDir, "kagiroi_flick.schema.yaml"), patchedFlickSchema)
     fs.writeFileSync(path.join(buildDir, "kagiroi_flick.dict.yaml"), FIXED_KAGIROI_FLICK_DICT)
-    fs.writeFileSync(path.join(buildDir, "kagiroi.custom.yaml"), KAGIROI_CUSTOM_YAML)
-    fs.writeFileSync(path.join(buildDir, "kagiroi_flick.custom.yaml"), KAGIROI_FLICK_CUSTOM_YAML)
-    // Include kagiroi_matrix in build schema_list so kagiroi_matrix.reverse.bin is compiled,
-    // while kagiroi.custom.yaml omits it at runtime so kagiroi_matrix.table.bin (69 MB) is not needed.
+    // Include kagiroi_matrix in compile schema_list so kagiroi_matrix.reverse.bin is built,
+    // while patched kagiroi.schema.yaml omits it at runtime so kagiroi_matrix.table.bin (69 MB) is not needed.
     fs.writeFileSync(
       path.join(buildDir, "default.custom.yaml"),
       `patch:\n  schema_list:\n    - schema: kagiroi\n    - schema: kagiroi_flick\n    - schema: kagiroi_matrix\n`
     )
 
+    // Normalize build input timestamps so librime produces deterministic binaries
+    normalizeTreeTimesAndModes(buildDir, FIXED_ZIP_MTIME)
     await deployImpl({ userDir: buildDir, workDir })
 
-    // 2. Assemble clean runtime package WITHOUT *.dict.yaml, WITHOUT shared base files,
-    //    WITHOUT kagiroi_matrix.table/prism, and WITHOUT unused ansikana/szromaji layouts.
+    // 2. Assemble clean runtime package WITHOUT *.dict.yaml, WITHOUT *.custom.yaml,
+    //    WITHOUT shared base files, WITHOUT kagiroi_matrix.table/prism, and WITHOUT unused layouts.
     const pkgDir = path.join(workDir, "package")
     fs.mkdirSync(path.join(pkgDir, "build"), { recursive: true })
     copyRequiredFile(path.join(mainSrc, "LICENSE"), path.join(pkgDir, "LICENSE"))
+    copyRequiredFile(MOZC_LICENSE_PATH, path.join(pkgDir, "MOZC-LICENSE.txt"))
     for (const file of [
       "kagiroi.yaml",
-      "kagiroi.schema.yaml",
       "kagiroi_kanji.schema.yaml",
       "kagiroi_romaji.schema.yaml",
       "kagiroi_custom_phrases.txt",
@@ -539,13 +879,11 @@ export async function buildKagiroiPackage({
     if (fs.existsSync(path.join(mainSrc, "kagiroi.ico"))) {
       copyRequiredFile(path.join(mainSrc, "kagiroi.ico"), path.join(pkgDir, "kagiroi.ico"))
     }
-    copyRequiredFile(
-      path.join(flickSrc, "kagiroi_flick.schema.yaml"),
-      path.join(pkgDir, "kagiroi_flick.schema.yaml")
-    )
+    fs.writeFileSync(path.join(pkgDir, "kagiroi.schema.yaml"), patchedKagiroiSchema)
+    fs.writeFileSync(path.join(pkgDir, "kagiroi_flick.schema.yaml"), patchedFlickSchema)
     copyTreeNoSymlinks(path.join(mainSrc, "lua/kagiroi"), path.join(pkgDir, "lua/kagiroi"))
     copyRequiredFile(
-      path.join(flickSrc, "kagiroi_flick_speller.lua"),
+      path.join(flickSrc, "lua/kagiroi/kagiroi_flick_speller.lua"),
       path.join(pkgDir, "lua/kagiroi/kagiroi_flick_speller.lua")
     )
     copyTreeNoSymlinks(
@@ -553,9 +891,6 @@ export async function buildKagiroiPackage({
       path.join(pkgDir, "opencc"),
       name => name.startsWith("kagiroi_")
     )
-    fs.writeFileSync(path.join(pkgDir, "kagiroi.custom.yaml"), KAGIROI_CUSTOM_YAML)
-    fs.writeFileSync(path.join(pkgDir, "kagiroi_flick.custom.yaml"), KAGIROI_FLICK_CUSTOM_YAML)
-    fs.writeFileSync(path.join(pkgDir, "default.custom.yaml"), KAGIROI_DEFAULT_CUSTOM_YAML)
 
     for (const bin of [
       "kagiroi.table.bin",
@@ -575,27 +910,73 @@ export async function buildKagiroiPackage({
       copyRequiredFile(path.join(buildDir, "build", bin), path.join(pkgDir, "build", bin))
     }
 
+    const baseUrl = String(cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
+    const correspondingSourceUrl = spec.sourceKey
+      ? `${baseUrl}/${spec.sourceKey}`
+      : spec.sourceUrl || ""
+
+    const dictHeadersNotice = collectDictLicenseHeaders([
+      ...kagiroiDictFiles.map(file => ({ label: file, filePath: path.join(buildDir, file) })),
+      { label: "kagiroi_flick.dict.yaml (KeyTao repaired)", filePath: path.join(buildDir, "kagiroi_flick.dict.yaml") },
+    ])
+
+    fs.writeFileSync(
+      path.join(pkgDir, "NOTICE.txt"),
+      [
+        `Package: kagiroi (${spec.version})`,
+        `Modified by KeyTao on ${KEYTAO_MODIFICATION_DATE}.`,
+        "",
+        "License files included in this package:",
+        "- LICENSE: GNU General Public License v3.0 (GPL-3.0) + IPAdic (NAIST), ICOT NO WARRANTY, and Okinawa dictionary notices (from upstream rimeinn/rime-kagiroi).",
+        "- MOZC-LICENSE.txt: BSD-3-Clause license for Google Mozc dictionary data (Copyright 2010-2018, Google Inc.).",
+        "",
+        "Files modified, added, or omitted by KeyTao (GPL-3.0 Section 5(a) notice):",
+        `- ${KEYTAO_MODIFICATION_DATE}: Repaired kagiroi_flick.dict.yaml (restored に=w and fixed dakuten/small-kana cycles) before compiling build/kagiroi_flick.*.bin.`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Modified kagiroi.schema.yaml (schema/dependencies set to kagiroi_romaji, kagiroi_kanji).`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Modified kagiroi_flick.schema.yaml (schema/dependencies set to kagiroi_kanji, kagiroi; disabled recognizer/patterns/uppercase).`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Precompiled binary tables under build/*.bin with librime ${spec.librimeVersion}; omitted *.dict.yaml, unused ansikana/szromaji layouts, unused kagiroi_matrix.table.bin/prism.bin, and shared base files (default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml).`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Added NOTICE.txt, SOURCE.txt, and MOZC-LICENSE.txt. No *.custom.yaml is shipped.`,
+        ...(correspondingSourceUrl
+          ? [`Corresponding Source archive: ${correspondingSourceUrl}`]
+          : []),
+        "",
+        "Verbatim license and provenance headers collected from all source dictionaries compiled into build/*.bin:",
+        "",
+        dictHeadersNotice,
+        "",
+      ].join("\n")
+    )
+
     fs.writeFileSync(
       path.join(pkgDir, "SOURCE.txt"),
       [
         `Package: kagiroi (${spec.version})`,
+        `Catalog entry: ${spec.manifestId}`,
         `Upstream (main): ${spec.source}`,
         `Upstream (flick): ${spec.flickSource}`,
+        ...(correspondingSourceUrl
+          ? [`Corresponding Source (KeyTao CDN): ${correspondingSourceUrl}`]
+          : []),
         `Compiled with: librime ${spec.librimeVersion}`,
-        `Revision: ${spec.revision}`,
+        `Modified by KeyTao on: ${KEYTAO_MODIFICATION_DATE}`,
         `License: ${spec.licenseNote}`,
         "KeyTao packaging changes:",
         "- Precompiled binary dictionaries under build/*.bin; *.dict.yaml omitted for mobile memory limits.",
         "- Omitted default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml to preserve shared data.",
         "- Omitted unused kagiroi_ansikana / kagiroi_szromaji layouts and unused kagiroi_matrix.table.bin/prism.bin.",
-        "- Added kagiroi.custom.yaml and kagiroi_flick.custom.yaml (disables recognizer/patterns/uppercase and declares dependencies).",
+        "- Patched kagiroi.schema.yaml and kagiroi_flick.schema.yaml directly at build time; no *.custom.yaml is shipped.",
         "- Repaired kagiroi_flick.dict.yaml before compilation (restored に=w and fixed dakuten/small-kana cycles).",
+        "- Collected all dictionary license headers into NOTICE.txt and included MOZC-LICENSE.txt.",
       ].join("\n") + "\n"
     )
 
     // 3. Verify packaged files deploy cleanly from an empty user dir and type both schemas
     const verifyDir = path.join(workDir, "verify")
     copyTreeNoSymlinks(pkgDir, verifyDir)
+    fs.writeFileSync(
+      path.join(verifyDir, "default.custom.yaml"),
+      `patch:\n  schema_list:\n    - schema: kagiroi\n    - schema: kagiroi_flick\n`
+    )
     await deployImpl({
       userDir: verifyDir,
       verify: { schema: "kagiroi", keys: "watashihagakuseidesu", expected: "私は学生です" },
@@ -608,6 +989,25 @@ export async function buildKagiroiPackage({
     })
 
     await createZipFromDir(pkgDir, outputZipPath)
+
+    if (outputSourceZipPath) {
+      await createCorrespondingSourceZip({
+        outputSourceZipPath,
+        upstreamArchives: [
+          { name: `rime-kagiroi-${spec.commit}.zip`, filePath: mainZip },
+          { name: `rime-kagiroi-flick-${spec.flickCommit}.zip`, filePath: flickZip },
+        ],
+        modifiedFiles: [
+          { name: "kagiroi_flick.dict.yaml", filePath: path.join(buildDir, "kagiroi_flick.dict.yaml") },
+          { name: "kagiroi.schema.yaml", filePath: path.join(pkgDir, "kagiroi.schema.yaml") },
+          { name: "kagiroi_flick.schema.yaml", filePath: path.join(pkgDir, "kagiroi_flick.schema.yaml") },
+          { name: "MOZC-LICENSE.txt", filePath: path.join(pkgDir, "MOZC-LICENSE.txt") },
+          { name: "NOTICE.txt", filePath: path.join(pkgDir, "NOTICE.txt") },
+          { name: "SOURCE.txt", filePath: path.join(pkgDir, "SOURCE.txt") },
+        ],
+        workDir,
+      })
+    }
   } finally {
     if (ownTemp) fs.rmSync(workDir, { recursive: true, force: true })
   }
@@ -616,6 +1016,8 @@ export async function buildKagiroiPackage({
 export async function buildJaroomajiPackage({
   spec,
   outputZipPath,
+  outputSourceZipPath = null,
+  cdnBaseUrl = DEFAULT_CDN_BASE_URL,
   downloadImpl,
   deployImpl = runRimeDeploy,
   tempDir = null,
@@ -627,10 +1029,13 @@ export async function buildJaroomajiPackage({
     await downloadImpl(spec.upstreamUrl, srcZip)
     const srcRoot = await extractGitHubZipSafely(srcZip, path.join(workDir, "src"))
 
+    const patchedJaroomajiSchema = patchJaroomajiSchema(
+      fs.readFileSync(path.join(srcRoot, "jaroomaji.schema.yaml"), "utf8")
+    )
+
     const buildDir = path.join(workDir, "compile")
     fs.mkdirSync(buildDir, { recursive: true })
-    for (const file of [
-      "jaroomaji.schema.yaml",
+    const jaroomajiDictFiles = [
       "jaroomaji.dict.yaml",
       "jaroomaji.jmdict.dict.yaml",
       "jaroomaji.kana_kigou.dict.yaml",
@@ -638,25 +1043,23 @@ export async function buildJaroomajiPackage({
       "jaroomaji.mozc.dict.yaml",
       "jaroomaji.mozcemoji.dict.yaml",
       "jaroomaji.user.dict.yaml",
-    ]) {
+    ]
+    for (const file of jaroomajiDictFiles) {
       copyRequiredFile(path.join(srcRoot, file), path.join(buildDir, file))
     }
-    fs.writeFileSync(path.join(buildDir, "jaroomaji.custom.yaml"), JAROOMAJI_CUSTOM_YAML)
+    fs.writeFileSync(path.join(buildDir, "jaroomaji.schema.yaml"), patchedJaroomajiSchema)
     fs.writeFileSync(
       path.join(buildDir, "default.custom.yaml"),
       `patch:\n  schema_list:\n    - schema: jaroomaji\n`
     )
 
+    normalizeTreeTimesAndModes(buildDir, FIXED_ZIP_MTIME)
     await deployImpl({ userDir: buildDir, workDir })
 
     const pkgDir = path.join(workDir, "package")
     fs.mkdirSync(path.join(pkgDir, "build"), { recursive: true })
     copyRequiredFile(path.join(srcRoot, "LICENSE"), path.join(pkgDir, "LICENSE"))
-    copyRequiredFile(
-      path.join(srcRoot, "jaroomaji.schema.yaml"),
-      path.join(pkgDir, "jaroomaji.schema.yaml")
-    )
-    fs.writeFileSync(path.join(pkgDir, "jaroomaji.custom.yaml"), JAROOMAJI_CUSTOM_YAML)
+    fs.writeFileSync(path.join(pkgDir, "jaroomaji.schema.yaml"), patchedJaroomajiSchema)
     for (const bin of [
       "jaroomaji.table.bin",
       "jaroomaji.prism.bin",
@@ -664,17 +1067,58 @@ export async function buildJaroomajiPackage({
     ]) {
       copyRequiredFile(path.join(buildDir, "build", bin), path.join(pkgDir, "build", bin))
     }
+
+    const baseUrl = String(cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
+    const correspondingSourceUrl = spec.sourceKey
+      ? `${baseUrl}/${spec.sourceKey}`
+      : spec.sourceUrl || ""
+
+    const dictHeadersNotice = collectDictLicenseHeaders(
+      jaroomajiDictFiles.map(file => ({ label: file, filePath: path.join(buildDir, file) }))
+    )
+
+    fs.writeFileSync(
+      path.join(pkgDir, "NOTICE.txt"),
+      [
+        `Package: jaroomaji (${spec.version})`,
+        `Modified by KeyTao on ${KEYTAO_MODIFICATION_DATE}.`,
+        "",
+        "License files and third-party attributions:",
+        "- LICENSE: Apache License 2.0 (Copyright 2023 lazy fox chan).",
+        "- Mozc dictionary data: BSD-3-Clause (Copyright 2010-2018, Google Inc.), IPAdic (Copyright 2000-2003 Nara Institute of Science and Technology), ICOT Free Software (Section 3 NO WARRANTY), and Okinawa dictionary (Public Domain), verbatim below from jaroomaji.mozc.dict.yaml and jaroomaji.mozcemoji.dict.yaml.",
+        "- JMdict and KANJIDIC2: Copyright Electronic Dictionary Research and Development Group (EDRDG), licensed under CC BY-SA 4.0 (https://www.edrdg.org/edrdg/licence.html ; https://creativecommons.org/licenses/by-sa/4.0/), verbatim below from jaroomaji.jmdict.dict.yaml and jaroomaji.kanjidic2.dict.yaml.",
+        "",
+        "Files modified, added, or omitted by KeyTao (Apache-2.0 Section 4(b) & CC BY-SA 4.0 Section 3(a)(1)(B) notice):",
+        `- ${KEYTAO_MODIFICATION_DATE}: Modified jaroomaji.schema.yaml (changed ascii_mode switch reset from 1 to 0 so input starts in Japanese mode; no *.custom.yaml is shipped).`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Precompiled binary tables under build/*.bin with librime ${spec.librimeVersion}; omitted *.dict.yaml for mobile memory limits.`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Added NOTICE.txt and SOURCE.txt.`,
+        ...(correspondingSourceUrl
+          ? [`Corresponding Source archive: ${correspondingSourceUrl}`]
+          : []),
+        "",
+        "Verbatim license and provenance headers collected from all source dictionaries compiled into build/*.bin:",
+        "",
+        dictHeadersNotice,
+        "",
+      ].join("\n")
+    )
+
     fs.writeFileSync(
       path.join(pkgDir, "SOURCE.txt"),
       [
         `Package: jaroomaji (${spec.version})`,
+        `Catalog entry: ${spec.manifestId}`,
         `Upstream: ${spec.source}`,
+        ...(correspondingSourceUrl
+          ? [`Corresponding Source (KeyTao CDN): ${correspondingSourceUrl}`]
+          : []),
         `Compiled with: librime ${spec.librimeVersion}`,
-        `Revision: ${spec.revision}`,
+        `Modified by KeyTao on: ${KEYTAO_MODIFICATION_DATE}`,
         `License: ${spec.licenseNote}`,
         "KeyTao packaging changes:",
         "- Precompiled binary dictionary under build/*.bin; *.dict.yaml omitted for mobile memory limits.",
-        "- Added jaroomaji.custom.yaml (switches/@0/reset: 0) so input starts in Japanese mode without modifying jaroomaji.schema.yaml.",
+        "- Patched jaroomaji.schema.yaml directly at build time (ascii_mode reset: 0); no *.custom.yaml is shipped.",
+        "- Collected all dictionary license headers (Mozc BSD-3-Clause, IPAdic/NAIST, ICOT, Okinawa, JMdict/KANJIDIC2 EDRDG CC BY-SA 4.0) into NOTICE.txt.",
       ].join("\n") + "\n"
     )
 
@@ -691,6 +1135,21 @@ export async function buildJaroomajiPackage({
     })
 
     await createZipFromDir(pkgDir, outputZipPath)
+
+    if (outputSourceZipPath) {
+      await createCorrespondingSourceZip({
+        outputSourceZipPath,
+        upstreamArchives: [
+          { name: `rime-jaroomaji-${spec.commit}.zip`, filePath: srcZip },
+        ],
+        modifiedFiles: [
+          { name: "jaroomaji.schema.yaml", filePath: path.join(pkgDir, "jaroomaji.schema.yaml") },
+          { name: "NOTICE.txt", filePath: path.join(pkgDir, "NOTICE.txt") },
+          { name: "SOURCE.txt", filePath: path.join(pkgDir, "SOURCE.txt") },
+        ],
+        workDir,
+      })
+    }
   } finally {
     if (ownTemp) fs.rmSync(workDir, { recursive: true, force: true })
   }
@@ -699,6 +1158,8 @@ export async function buildJaroomajiPackage({
 export async function buildBopomofoPackage({
   spec,
   outputZipPath,
+  outputSourceZipPath = null,
+  cdnBaseUrl = DEFAULT_CDN_BASE_URL,
   downloadImpl,
   tempDir = null,
 }) {
@@ -716,7 +1177,10 @@ export async function buildBopomofoPackage({
     const pkgDir = path.join(workDir, "package")
     fs.mkdirSync(pkgDir, { recursive: true })
     copyRequiredFile(path.join(bopSrc, "LICENSE"), path.join(pkgDir, "LICENSE"))
-    copyRequiredFile(path.join(terraSrc, "LICENSE"), path.join(pkgDir, "terra_pinyin-LICENSE"))
+    copyRequiredFile(GPL3_LICENSE_PATH, path.join(pkgDir, "GPL-3.0.txt"))
+    copyRequiredFile(APACHE2_LICENSE_PATH, path.join(pkgDir, "APACHE-2.0.txt"))
+    copyRequiredFile(path.join(bopSrc, "AUTHORS"), path.join(pkgDir, "AUTHORS"))
+    copyRequiredFile(path.join(terraSrc, "AUTHORS"), path.join(pkgDir, "terra_pinyin-AUTHORS"))
     for (const file of [
       "bopomofo.schema.yaml",
       "bopomofo_tw.schema.yaml",
@@ -729,22 +1193,90 @@ export async function buildBopomofoPackage({
     for (const file of ["terra_pinyin.schema.yaml", "terra_pinyin.dict.yaml"]) {
       copyRequiredFile(path.join(terraSrc, file), path.join(pkgDir, file))
     }
-    fs.writeFileSync(path.join(pkgDir, "default.custom.yaml"), BOPOMOFO_DEFAULT_CUSTOM_YAML)
+
+    const baseUrl = String(cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
+    const correspondingSourceUrl = spec.sourceKey
+      ? `${baseUrl}/${spec.sourceKey}`
+      : spec.sourceUrl || ""
+
+    const bopAuthors = fs.readFileSync(path.join(bopSrc, "AUTHORS"), "utf8").trim()
+    const terraAuthors = fs.readFileSync(path.join(terraSrc, "AUTHORS"), "utf8").trim()
+    const dictHeadersNotice = collectDictLicenseHeaders([
+      { label: "terra_pinyin.dict.yaml", filePath: path.join(terraSrc, "terra_pinyin.dict.yaml") },
+    ])
+
+    fs.writeFileSync(
+      path.join(pkgDir, "NOTICE.txt"),
+      [
+        `Package: bopomofo (${spec.version})`,
+        `Packaged by KeyTao on ${KEYTAO_MODIFICATION_DATE}.`,
+        "",
+        "License and attribution files included in this package:",
+        "- LICENSE: GNU Lesser General Public License v3.0 (LGPL-3.0) from rime/rime-bopomofo and rime/rime-terra-pinyin.",
+        "- GPL-3.0.txt: GNU General Public License v3.0 (incorporated by LGPL-3.0 Sections 0 and 4(d)).",
+        "- APACHE-2.0.txt: Apache License 2.0 (referenced by OpenCC and Android Pinyin IME attributions in terra_pinyin-AUTHORS).",
+        "- AUTHORS & terra_pinyin-AUTHORS: Upstream author and third-party data attributions.",
+        "",
+        "Packaging notes by KeyTao:",
+        `- ${KEYTAO_MODIFICATION_DATE}: Bundled rime-bopomofo and its rime-terra-pinyin dependency into one package without modifying upstream schema/dictionary files. No *.custom.yaml is shipped.`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Added GPL-3.0.txt, APACHE-2.0.txt, NOTICE.txt, and SOURCE.txt.`,
+        ...(correspondingSourceUrl
+          ? [`Corresponding Source archive: ${correspondingSourceUrl}`]
+          : []),
+        "",
+        "-------------------------------------------------------------------------------",
+        "Upstream AUTHORS (rime-bopomofo)",
+        "-------------------------------------------------------------------------------",
+        bopAuthors,
+        "",
+        "-------------------------------------------------------------------------------",
+        "Upstream AUTHORS (rime-terra-pinyin)",
+        "-------------------------------------------------------------------------------",
+        terraAuthors,
+        "",
+        "Verbatim license and provenance headers collected from dictionaries in this package:",
+        "",
+        dictHeadersNotice,
+        "",
+      ].join("\n")
+    )
+
     fs.writeFileSync(
       path.join(pkgDir, "SOURCE.txt"),
       [
         `Package: bopomofo (${spec.version})`,
+        `Catalog entry: ${spec.manifestId}`,
         `Upstream (bopomofo): ${spec.source}`,
         `Upstream (terra_pinyin): ${spec.terraSource}`,
-        `Revision: ${spec.revision}`,
+        ...(correspondingSourceUrl
+          ? [`Corresponding Source (KeyTao CDN): ${correspondingSourceUrl}`]
+          : []),
+        `Packaged by KeyTao on: ${KEYTAO_MODIFICATION_DATE}`,
         `License: ${spec.licenseNote}`,
         "KeyTao packaging changes:",
-        "- Bundled rime-bopomofo and its terra_pinyin dependency into one package.",
-        "- Added default.custom.yaml selecting bopomofo and bopomofo_tw.",
+        "- Bundled rime-bopomofo and its terra_pinyin dependency into one package; no *.custom.yaml is shipped.",
+        "- Included complete LGPL-3.0 (LICENSE), GPL-3.0.txt, APACHE-2.0.txt, AUTHORS, terra_pinyin-AUTHORS, and NOTICE.txt.",
       ].join("\n") + "\n"
     )
 
     await createZipFromDir(pkgDir, outputZipPath)
+
+    if (outputSourceZipPath) {
+      await createCorrespondingSourceZip({
+        outputSourceZipPath,
+        upstreamArchives: [
+          { name: `rime-bopomofo-${spec.commit}.zip`, filePath: bopZip },
+          { name: `rime-terra-pinyin-${spec.terraCommit}.zip`, filePath: terraZip },
+        ],
+        modifiedFiles: [
+          { name: "GPL-3.0.txt", filePath: path.join(pkgDir, "GPL-3.0.txt") },
+          { name: "APACHE-2.0.txt", filePath: path.join(pkgDir, "APACHE-2.0.txt") },
+          { name: "NOTICE.txt", filePath: path.join(pkgDir, "NOTICE.txt") },
+          { name: "SOURCE.txt", filePath: path.join(pkgDir, "SOURCE.txt") },
+        ],
+        workDir,
+      })
+    }
   } finally {
     if (ownTemp) fs.rmSync(workDir, { recursive: true, force: true })
   }

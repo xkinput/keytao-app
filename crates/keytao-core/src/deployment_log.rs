@@ -8,6 +8,7 @@ use std::{
 pub(super) struct DeploymentLog {
     directory: PathBuf,
     offsets: HashMap<PathBuf, u64>,
+    table_dirs: Vec<PathBuf>,
 }
 
 fn log_files(directory: &Path, severity: &str) -> Vec<PathBuf> {
@@ -50,13 +51,50 @@ fn message_parts<'a>(line: &'a str, severity: &str, glog_level: char) -> Option<
 }
 
 impl DeploymentLog {
+    #[cfg(test)]
     pub(super) fn capture(directory: PathBuf) -> Self {
+        Self::capture_with_table_dirs(directory, Vec::new())
+    }
+
+    pub(super) fn capture_with_table_dirs(directory: PathBuf, table_dirs: Vec<PathBuf>) -> Self {
         let offsets = ["ERROR", "WARNING"]
             .into_iter()
             .flat_map(|severity| log_files(&directory, severity))
             .filter_map(|path| Some((path.clone(), fs::metadata(path).ok()?.len())))
             .collect();
-        Self { directory, offsets }
+        Self {
+            directory,
+            offsets,
+            table_dirs,
+        }
+    }
+
+    fn is_harmless_missing_prebuilt_dict(&self, message: &str) -> bool {
+        if self.table_dirs.is_empty() {
+            return false;
+        }
+        let Some(rest) = message.strip_prefix("source file '") else {
+            return false;
+        };
+        let Some(path) = rest
+            .strip_suffix("' does not exist.")
+            .or_else(|| rest.strip_suffix("' does not exist"))
+        else {
+            return false;
+        };
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let lower = file_name.to_ascii_lowercase();
+        let Some(stem_len) = lower.strip_suffix(".dict.yaml").map(str::len) else {
+            return false;
+        };
+        let stem = &file_name[..stem_len];
+        if !crate::valid_rime_build_id(stem) {
+            return false;
+        }
+        let table_name = format!("{stem}.table.bin");
+        self.table_dirs
+            .iter()
+            .any(|dir| dir.join(&table_name).is_file())
     }
 
     fn messages(&self, severity: &str, level: char, limit: Option<usize>) -> Vec<String> {
@@ -81,6 +119,7 @@ impl DeploymentLog {
                 };
                 let message = message.trim();
                 if message.is_empty()
+                    || (level == 'E' && self.is_harmless_missing_prebuilt_dict(message))
                     || limit.is_some()
                         && recent
                             .iter()
@@ -358,5 +397,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(window.summary(), "truncated log error");
+    }
+
+    #[test]
+    fn missing_dict_source_is_ignored_only_when_prebuilt_table_exists() {
+        let logs = TempLog::new();
+        let prebuilt = TempLog::new();
+        fs::write(prebuilt.0.join("kagiroi.table.bin"), b"table").unwrap();
+        let window =
+            DeploymentLog::capture_with_table_dirs(logs.0.clone(), vec![prebuilt.0.clone()]);
+        logs.append(
+            "rime.keytao.20261230.42.ERROR.log",
+            concat!(
+                "[2026-12-30 02:01:00.000] [rime.keytao] [error] [dict_compiler.cc:211] source file '/tmp/kagiroi.dict.yaml' does not exist.\n",
+                "[2026-12-30 02:01:01.000] [rime.keytao] [error] [table.cc:320] table format version 3 is no longer supported\n",
+            ),
+        );
+        assert_eq!(
+            window.first_error().as_deref(),
+            Some("table format version 3 is no longer supported")
+        );
+        assert_eq!(
+            window.summary(),
+            "table format version 3 is no longer supported"
+        );
+
+        let logs_no_table = TempLog::new();
+        let window_no_table = DeploymentLog::capture_with_table_dirs(
+            logs_no_table.0.clone(),
+            vec![prebuilt.0.clone()],
+        );
+        logs_no_table.append(
+            "rime.keytao.20261230.42.ERROR.log",
+            "[2026-12-30 02:01:00.000] [rime.keytao] [error] [dict_compiler.cc:211] source file '/tmp/missing_dict.dict.yaml' does not exist.\n",
+        );
+        assert_eq!(
+            window_no_table.first_error().as_deref(),
+            Some("source file '/tmp/missing_dict.dict.yaml' does not exist.")
+        );
     }
 }

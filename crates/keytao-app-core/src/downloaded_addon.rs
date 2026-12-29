@@ -200,7 +200,7 @@ impl Addon {
                 &archive,
                 &mut cancel,
                 &progress,
-                128 * 1024 * 1024,
+                64 * 1024 * 1024,
             )
             .await?;
             for (name, url) in self.extra_archives {

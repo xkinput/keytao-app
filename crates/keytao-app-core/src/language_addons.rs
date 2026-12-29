@@ -3,7 +3,7 @@
 use crate::{
     Core, CoreError,
     downloaded_addon::Addon,
-    generic_rime::{self, DEFAULT_MAX_EXPANDED_BYTES},
+    generic_rime,
     scheme_host::SchemeHost,
     wanxiang::{InstalledFile, RemotePackage, Status},
 };
@@ -14,23 +14,58 @@ pub const KAGIROI_ID: &str = "kagiroi";
 pub const JAROOMAJI_ID: &str = "jaroomaji";
 pub const BOPOMOFO_ID: &str = "bopomofo";
 
+const KAGIROI_MAX_EXPANDED_BYTES: u64 = 192 * 1024 * 1024;
+const JAROOMAJI_MAX_EXPANDED_BYTES: u64 = 128 * 1024 * 1024;
+const BOPOMOFO_MAX_EXPANDED_BYTES: u64 = 16 * 1024 * 1024;
+
 const KAGIROI_REQUIRED: &[&str] = &[
     "kagiroi.schema.yaml",
     "kagiroi_flick.schema.yaml",
     "build/kagiroi.table.bin",
     "build/kagiroi_matrix.reverse.bin",
+    "LICENSE",
+    "MOZC-LICENSE.txt",
+    "NOTICE.txt",
+    "SOURCE.txt",
 ];
 const JAROOMAJI_REQUIRED: &[&str] = &[
     "jaroomaji.schema.yaml",
-    "jaroomaji.custom.yaml",
     "build/jaroomaji.table.bin",
+    "LICENSE",
+    "NOTICE.txt",
+    "SOURCE.txt",
 ];
 const BOPOMOFO_REQUIRED: &[&str] = &[
     "bopomofo.schema.yaml",
     "bopomofo_tw.schema.yaml",
     "terra_pinyin.schema.yaml",
     "terra_pinyin.dict.yaml",
+    "LICENSE",
+    "GPL-3.0.txt",
+    "APACHE-2.0.txt",
+    "AUTHORS",
+    "terra_pinyin-AUTHORS",
+    "NOTICE.txt",
+    "SOURCE.txt",
 ];
+
+/// Whether an add-on ships prebuilt librime binary tables and therefore uses a
+/// `<id>@<major.minor>` CDN catalogue entry bound to the App's librime version.
+pub(crate) fn is_prebuilt_table_addon(id: &str) -> bool {
+    matches!(id, KAGIROI_ID | JAROOMAJI_ID)
+}
+
+/// Menu schemas offered for these language packages.
+/// Internal helper schemas (`kagiroi_kanji`, `kagiroi_romaji`, `terra_pinyin`,
+/// etc.) stay on disk for librime dependencies but are never offered in pickers.
+pub(crate) fn offered_schemas(key: &str) -> Option<&'static [&'static str]> {
+    match key {
+        KAGIROI_ID => Some(&["kagiroi", "kagiroi_flick"]),
+        JAROOMAJI_ID => Some(&["jaroomaji"]),
+        BOPOMOFO_ID => Some(&["bopomofo", "bopomofo_tw"]),
+        _ => None,
+    }
+}
 
 /// Shared base config files that these packages must never ship because they
 /// shadow KeyTao's bundled `rime-data` and break deployment.
@@ -112,17 +147,17 @@ fn default_license_info(id: &str) -> Option<(&'static str, &'static str, &'stati
         KAGIROI_ID => Some((
             KAGIROI.name,
             "GPL-3.0-only",
-            "GPL-3.0-only; Mozc dictionary data under BSD-3-Clause",
+            "GPL-3.0-only; Mozc dictionary data under BSD-3-Clause (Google Inc., IPAdic/NAIST, ICOT, Okinawa); Niconico Pedia dictionary",
         )),
         JAROOMAJI_ID => Some((
             JAROOMAJI.name,
             "Apache-2.0",
-            "Apache-2.0; Mozc dictionary under BSD-3-Clause; JMdict / KANJIDIC2 under CC BY-SA 4.0",
+            "Apache-2.0; Mozc dictionary under BSD-3-Clause (Google Inc., IPAdic/NAIST, ICOT, Okinawa); JMdict / KANJIDIC2 (EDRDG) under CC BY-SA 4.0",
         )),
         BOPOMOFO_ID => Some((
             BOPOMOFO.name,
             "LGPL-3.0-only",
-            "LGPL-3.0-only (rime-bopomofo + rime-terra-pinyin)",
+            "LGPL-3.0-only (rime-bopomofo + rime-terra-pinyin; includes GPL-3.0, Apache-2.0 for OpenCC/Android Pinyin IME, CC-CEDICT CC BY-SA 3.0, moedict CC0 1.0)",
         )),
         _ => None,
     }
@@ -187,13 +222,14 @@ fn extract_kagiroi(
         archive,
         stage,
         Some(KAGIROI_ID),
-        DEFAULT_MAX_EXPANDED_BYTES,
+        KAGIROI_MAX_EXPANDED_BYTES,
     )?;
     retain_allowed_files(stage, &mut files, KAGIROI_ID, kagiroi_installable)?;
     ensure_required(&files, KAGIROI_REQUIRED, KAGIROI.name)?;
     let notice = format!(
         "Kagiroi / {} {}\nLicense: GPL-3.0-only\n\
-         Dictionaries: Mozc (BSD-3-Clause)\n\
+         Dictionaries: Mozc (BSD-3-Clause, IPAdic/NAIST, ICOT, Okinawa); Niconico Pedia\n\
+         Full notices and license texts: LICENSE, MOZC-LICENSE.txt, NOTICE.txt, SOURCE.txt\n\
          Source: {}\n\
          Upstream: https://github.com/rimeinn/rime-kagiroi\n\
          Downloaded at runtime into its own isolated Rime directory; not bundled with KeyTao.\n\
@@ -213,13 +249,14 @@ fn extract_jaroomaji(
         archive,
         stage,
         Some(JAROOMAJI_ID),
-        DEFAULT_MAX_EXPANDED_BYTES,
+        JAROOMAJI_MAX_EXPANDED_BYTES,
     )?;
     retain_allowed_files(stage, &mut files, JAROOMAJI_ID, standard_language_installable)?;
     ensure_required(&files, JAROOMAJI_REQUIRED, JAROOMAJI.name)?;
     let notice = format!(
         "Jaroomaji / {} {}\nLicense: Apache-2.0\n\
-         Dictionaries: Mozc (BSD-3-Clause); JMdict / KANJIDIC2 (CC BY-SA 4.0)\n\
+         Dictionaries: Mozc (BSD-3-Clause, IPAdic/NAIST, ICOT, Okinawa); JMdict / KANJIDIC2 (EDRDG, CC BY-SA 4.0)\n\
+         Full notices and license texts: LICENSE, NOTICE.txt, SOURCE.txt\n\
          Source: {}\n\
          Upstream: https://github.com/lazyfoxchan/rime-jaroomaji\n\
          Downloaded at runtime into its own isolated Rime directory; not bundled with KeyTao.\n\
@@ -239,12 +276,13 @@ fn extract_bopomofo(
         archive,
         stage,
         Some(BOPOMOFO_ID),
-        DEFAULT_MAX_EXPANDED_BYTES,
+        BOPOMOFO_MAX_EXPANDED_BYTES,
     )?;
     retain_allowed_files(stage, &mut files, BOPOMOFO_ID, standard_language_installable)?;
     ensure_required(&files, BOPOMOFO_REQUIRED, BOPOMOFO.name)?;
     let notice = format!(
-        "Bopomofo / {} {}\nLicense: LGPL-3.0-only\n\
+        "Bopomofo / {} {}\nLicense: LGPL-3.0-only (with GPL-3.0, Apache-2.0, CC-CEDICT CC BY-SA 3.0, moedict CC0 1.0)\n\
+         Full notices and license texts: LICENSE, GPL-3.0.txt, APACHE-2.0.txt, AUTHORS, terra_pinyin-AUTHORS, NOTICE.txt, SOURCE.txt\n\
          Source: {}\n\
          Upstream: https://github.com/rime/rime-bopomofo & https://github.com/rime/rime-terra-pinyin\n\
          Downloaded at runtime into its own isolated Rime directory; not bundled with KeyTao.\n\
@@ -402,9 +440,17 @@ mod tests {
 
         fn switch_package(
             &self,
-            _key: &str,
+            key: &str,
         ) -> impl std::future::Future<Output = Result<(), String>> + Send {
-            async { Ok(()) }
+            let core = self.core.clone();
+            let root = self.root.clone();
+            let key = key.to_owned();
+            async move {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+                return crate::deploy::switch_package(&core, &root, &key).await;
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+                Err(format!("No scratch-root switch backend for {key}"))
+            }
         }
 
         fn write_reload_stamp(&self, root: &Path) -> Result<Option<PathBuf>, String> {
@@ -451,17 +497,22 @@ mod tests {
         cursor.into_inner()
     }
 
-    fn kagiroi_fixture_zip() -> Vec<u8> {
-        let minimal_schema = |id: &str| {
+    fn kagiroi_fixture_zip(custom_phrases: &[u8]) -> Vec<u8> {
+        let minimal_schema = |id: &str, name: &str| {
             format!(
-                "schema:\n  schema_id: {id}\n  name: {id}\n\
+                "schema:\n  schema_id: {id}\n  name: {name}\n\
+                 switches:\n  - name: ascii_mode\n    reset: 0\n\
                  engine:\n  processors: [speller, selector, express_editor]\n  \
                  segmentors: [abc_segmentor, fallback_segmentor]\n  \
                  translators: [punct_translator]\n"
             )
         };
+        // Real number of schema files: 4 (kagiroi, kagiroi_flick + helper kagiroi_kanji, kagiroi_romaji),
+        // and ZERO *.custom.yaml files shipped.
         build_zip(&[
             ("LICENSE", b"GPL-3.0-only"),
+            ("MOZC-LICENSE.txt", b"Copyright 2010-2018, Google Inc. BSD-3-Clause"),
+            ("NOTICE.txt", b"Dictionary headers collected verbatim\n"),
             ("SOURCE.txt", b"Upstream: https://github.com/rimeinn/rime-kagiroi/commit/2bf07dd\n"),
             ("default.yaml", b"config_version: 999\n"),
             ("key_bindings.yaml", b"key_binder: {}\n"),
@@ -471,11 +522,11 @@ mod tests {
             ("lua/stray.lua", b"-- must be stripped\n"),
             ("opencc/other.json", b"{}\n"),
             ("kagiroi.yaml", b"alphabet: {}\n"),
-            ("kagiroi.schema.yaml", minimal_schema("kagiroi").as_bytes()),
-            ("kagiroi.custom.yaml", b"patch:\n  menu/page_size: 5\n"),
-            ("kagiroi_flick.schema.yaml", minimal_schema("kagiroi_flick").as_bytes()),
-            ("kagiroi_flick.custom.yaml", b"patch:\n  recognizer/patterns/uppercase: \"\"\n"),
-            ("default.custom.yaml", b"patch:\n  schema_list:\n    - schema: kagiroi\n    - schema: kagiroi_flick\n"),
+            ("kagiroi.schema.yaml", minimal_schema("kagiroi", "カギロイ").as_bytes()),
+            ("kagiroi_flick.schema.yaml", minimal_schema("kagiroi_flick", "カギロイ~フリック").as_bytes()),
+            ("kagiroi_kanji.schema.yaml", minimal_schema("kagiroi_kanji", "kagiroi_kanji").as_bytes()),
+            ("kagiroi_romaji.schema.yaml", minimal_schema("kagiroi_romaji", "kagiroi_romaji").as_bytes()),
+            ("kagiroi_custom_phrases.txt", custom_phrases),
             ("lua/kagiroi/kagiroi_translator.lua", b"return {}\n"),
             ("lua/kagiroi/kagiroi_flick_speller.lua", b"return {}\n"),
             ("opencc/kagiroi_h2k.json", b"{}\n"),
@@ -489,18 +540,19 @@ mod tests {
     }
 
     fn jaroomaji_fixture_zip() -> Vec<u8> {
+        // Patched directly in jaroomaji.schema.yaml (reset: 0); ZERO *.custom.yaml shipped.
         build_zip(&[
             ("LICENSE", b"Apache-2.0"),
+            ("NOTICE.txt", b"Mozc BSD-3-Clause + EDRDG CC BY-SA 4.0\n"),
             ("SOURCE.txt", b"Upstream: https://github.com/lazyfoxchan/rime-jaroomaji/commit/dd225fb\n"),
             (
                 "jaroomaji.schema.yaml",
-                b"schema:\n  schema_id: jaroomaji\n  name: jaroomaji\n\
-                  switches:\n  - name: ascii_mode\n    reset: 1\n\
+                b"schema:\n  schema_id: jaroomaji\n  name: \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\xad\xe3\x83\xbc\xe3\x83\x9e\xe5\xad\x97\n\
+                  switches:\n  - name: ascii_mode\n    reset: 0\n\
                   engine:\n  processors: [speller, selector, express_editor]\n  \
                   segmentors: [abc_segmentor, fallback_segmentor]\n  \
                   translators: [punct_translator]\n",
             ),
-            ("jaroomaji.custom.yaml", b"patch:\n  switches/@0/reset: 0\n"),
             ("build/jaroomaji.table.bin", b"jar-table-bin"),
             ("build/jaroomaji.prism.bin", b"jar-prism-bin"),
             ("build/jaroomaji.reverse.bin", b"jar-reverse-bin"),
@@ -508,25 +560,32 @@ mod tests {
     }
 
     fn bopomofo_fixture_zip() -> Vec<u8> {
-        let schema = |id: &str| {
+        let schema = |id: &str, name: &str| {
             format!(
-                "schema:\n  schema_id: {id}\n  name: {id}\n\
+                "schema:\n  schema_id: {id}\n  name: {name}\n\
                  engine:\n  processors: [speller, selector, express_editor]\n  \
                  segmentors: [abc_segmentor, fallback_segmentor]\n  \
                  translators: [table_translator]\n\
                  translator:\n  dictionary: terra_pinyin\n  enable_user_dict: false\n"
             )
         };
+        // Real number of schema files: 5 (bopomofo, bopomofo_tw, bopomofo_express, detenele, terra_pinyin),
+        // and ZERO *.custom.yaml files shipped.
         build_zip(&[
             ("LICENSE", b"LGPL-3.0-only"),
-            ("terra_pinyin-LICENSE", b"LGPL-3.0-only"),
+            ("GPL-3.0.txt", b"GNU GENERAL PUBLIC LICENSE Version 3"),
+            ("APACHE-2.0.txt", b"Apache License Version 2.0"),
+            ("AUTHORS", b"Gong Chen"),
+            ("terra_pinyin-AUTHORS", b"Gong Chen, Kunki Chiu"),
+            ("NOTICE.txt", b"CC-CEDICT CC BY-SA 3.0\n"),
             ("SOURCE.txt", b"Upstream: rime-bopomofo + rime-terra-pinyin\n"),
-            ("bopomofo.schema.yaml", schema("bopomofo").as_bytes()),
-            ("bopomofo_tw.schema.yaml", schema("bopomofo_tw").as_bytes()),
-            ("terra_pinyin.schema.yaml", schema("terra_pinyin").as_bytes()),
+            ("bopomofo.schema.yaml", schema("bopomofo", "注音").as_bytes()),
+            ("bopomofo_tw.schema.yaml", schema("bopomofo_tw", "注音·臺灣正體").as_bytes()),
+            ("bopomofo_express.schema.yaml", schema("bopomofo_express", "注音·快打模式").as_bytes()),
+            ("detenele.schema.yaml", schema("detenele", "動態能力注音").as_bytes()),
+            ("terra_pinyin.schema.yaml", schema("terra_pinyin", "地球拼音").as_bytes()),
             ("terra_pinyin.dict.yaml", b"---\nname: terra_pinyin\nversion: '1'\nuse_preset_vocabulary: false\n...\n\xe4\xbd\xa0\tni3\n"),
             ("zhuyin.yaml", b"zhuyin: {}\n"),
-            ("default.custom.yaml", b"patch:\n  schema_list:\n    - schema: bopomofo\n    - schema: bopomofo_tw\n"),
         ])
     }
 
@@ -591,35 +650,46 @@ mod tests {
         let (host, sink) = setup_host(dir.path());
         let cdn = TestCdn::start().await;
 
-        let kag_bytes = kagiroi_fixture_zip();
+        let kag_bytes = kagiroi_fixture_zip(b"# stock v1 phrases\n");
+        let kag_bytes_v2 = kagiroi_fixture_zip(b"# stock v2 phrases\n");
         let jar_bytes = jaroomaji_fixture_zip();
         let bop_bytes = bopomofo_fixture_zip();
 
         let kag_file = cdn.file("kagiroi.zip", &kag_bytes);
+        let kag_file_v2 = cdn.file("kagiroi-v2.zip", &kag_bytes_v2);
         let jar_file = cdn.file("jaroomaji.zip", &jar_bytes);
         let bop_file = cdn.file("bopomofo.zip", &bop_bytes);
 
+        let librime_ver = keytao_core::librime_runtime_version().unwrap();
+        let kag_key = crate::cdn::addon_manifest_key(KAGIROI_ID, Some(&librime_ver)).unwrap();
+        let jar_key = crate::cdn::addon_manifest_key(JAROOMAJI_ID, Some(&librime_ver)).unwrap();
+
         let mut kag_entry = kag_file.clone();
-        kag_entry["version"] = serde_json::json!("2bf07dd68159-c0063cdbe583-rime1.19.0-app1");
+        kag_entry["version"] = serde_json::json!("2bf07dd68159-c0063cdbe583-rime1.19.0-pkg1");
         kag_entry["source"] = serde_json::json!("https://github.com/rimeinn/rime-kagiroi/commit/2bf07dd681594dcc5f30cf218b80148f70f12e87");
         kag_entry["license"] = serde_json::json!("GPL-3.0-only");
         kag_entry["licenseNote"] = serde_json::json!("GPL-3.0-only; Mozc dictionary data under BSD-3-Clause");
 
+        let mut kag_other_rime = kag_file_v2.clone();
+        kag_other_rime["version"] = serde_json::json!("2bf07dd68159-c0063cdbe583-rime9.99.0-other");
+        kag_other_rime["source"] = kag_entry["source"].clone();
+
         let mut jar_entry = jar_file.clone();
-        jar_entry["version"] = serde_json::json!("dd225fbf9452-rime1.19.0-app1");
+        jar_entry["version"] = serde_json::json!("dd225fbf9452-rime1.19.0-pkg1");
         jar_entry["source"] = serde_json::json!("https://github.com/lazyfoxchan/rime-jaroomaji/commit/dd225fbf9452f19cc6b51635388f8b563503df75");
         jar_entry["license"] = serde_json::json!("Apache-2.0");
 
         let mut bop_entry = bop_file.clone();
-        bop_entry["version"] = serde_json::json!("03edcf12bc5b-9883eb491ee5-app1");
+        bop_entry["version"] = serde_json::json!("03edcf12bc5b-9883eb491ee5-pkg1");
         bop_entry["source"] = serde_json::json!("https://github.com/rime/rime-bopomofo/commit/03edcf12bc5bcabf79a876eefc849943e8323eda");
         bop_entry["license"] = serde_json::json!("LGPL-3.0-only");
 
         cdn.manifest(serde_json::json!({
             "addons": {
-                "kagiroi": kag_entry,
-                "jaroomaji": jar_entry,
-                "bopomofo": bop_entry,
+                kag_key.clone(): kag_entry.clone(),
+                "kagiroi@9.99": kag_other_rime,
+                jar_key.clone(): jar_entry.clone(),
+                "bopomofo": bop_entry.clone(),
             }
         }));
 
@@ -699,18 +769,45 @@ mod tests {
             assert_eq!(bop_info.size, Some(bop_bytes.len() as u64));
             assert_eq!(bop_info.license, "LGPL-3.0-only");
 
-            // 2. Install kagiroi, jaroomaji, bopomofo via CDN (with real librime deploy!)
+            // 2. Install kagiroi (4 schema files), jaroomaji (1), bopomofo (5 schema files):
+            //    all deploy immediately without triggering the multi-schema picker, and only
+            //    menu schemas are switched on / offered.
             let kag_st = manage_kagiroi(&host.core, true, &host).await.unwrap();
             assert!(kag_st.installed && kag_st.deployed);
-            assert_eq!(kag_st.version, "2bf07dd68159-c0063cdbe583-rime1.19.0-app1");
+            assert_eq!(kag_st.version, "2bf07dd68159-c0063cdbe583-rime1.19.0-pkg1");
 
             let jar_st = manage_jaroomaji(&host.core, true, &host).await.unwrap();
             assert!(jar_st.installed && jar_st.deployed);
-            assert_eq!(jar_st.version, "dd225fbf9452-rime1.19.0-app1");
+            assert_eq!(jar_st.version, "dd225fbf9452-rime1.19.0-pkg1");
 
             let bop_st = manage_bopomofo(&host.core, true, &host).await.unwrap();
             assert!(bop_st.installed && bop_st.deployed);
-            assert_eq!(bop_st.version, "03edcf12bc5b-9883eb491ee5-app1");
+            assert_eq!(bop_st.version, "03edcf12bc5b-9883eb491ee5-pkg1");
+
+            let kag_offered: Vec<_> = crate::package_schemas::package_schemas(&host.core, KAGIROI_ID)
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.id, s.selected))
+                .collect();
+            assert_eq!(
+                kag_offered,
+                vec![("kagiroi".into(), true), ("kagiroi_flick".into(), true)]
+            );
+            let jar_offered: Vec<_> = crate::package_schemas::package_schemas(&host.core, JAROOMAJI_ID)
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.id, s.selected))
+                .collect();
+            assert_eq!(jar_offered, vec![("jaroomaji".into(), true)]);
+            let bop_offered: Vec<_> = crate::package_schemas::package_schemas(&host.core, BOPOMOFO_ID)
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.id, s.selected))
+                .collect();
+            assert_eq!(
+                bop_offered,
+                vec![("bopomofo".into(), true), ("bopomofo_tw".into(), true)]
+            );
 
             // Progress events emitted for all three
             {
@@ -753,11 +850,58 @@ mod tests {
             assert_eq!(kag_dirs.prebuilt_data_dir, kag_files.join("build"));
             assert!(!kag_dirs.user_data_dir.join("build/kagiroi.table.bin").exists());
 
-            // Jaroomaji files & custom.yaml & prebuilt build/
+            // Jaroomaji files & prebuilt build/ (no shipped jaroomaji.custom.yaml)
             let jar_files = crate::addon_store::isolated_files(&host.core, JAROOMAJI_ID).unwrap();
-            assert!(jar_files.join("jaroomaji.custom.yaml").is_file());
+            assert!(!jar_files.join("jaroomaji.custom.yaml").exists());
             assert!(jar_files.join("build/jaroomaji.table.bin").is_file());
             assert!(jar_files.join("jaroomaji-NOTICE.txt").is_file());
+
+            // 3b. User's own kagiroi.custom.yaml AND edits to kagiroi_custom_phrases.txt
+            //     stay intact across a package update and librime applies kagiroi.custom.yaml.
+            let user_custom = "patch:\n  menu/page_size: 8\n";
+            let user_phrases = "# user edited phrases\nテスト\ttesuto\t100\n";
+            fs::write(kag_dirs.user_data_dir.join("kagiroi.custom.yaml"), user_custom).unwrap();
+            fs::write(
+                kag_dirs.user_data_dir.join("kagiroi_custom_phrases.txt"),
+                user_phrases,
+            )
+            .unwrap();
+            let mut kag_v2_entry = kag_file_v2.clone();
+            kag_v2_entry["version"] = serde_json::json!("2bf07dd68159-c0063cdbe583-rime1.19.0-pkg2");
+            kag_v2_entry["source"] = kag_entry["source"].clone();
+            kag_v2_entry["license"] = serde_json::json!("GPL-3.0-only");
+            cdn.manifest(serde_json::json!({
+                "addons": {
+                    kag_key.clone(): kag_v2_entry,
+                    jar_key.clone(): jar_entry,
+                    "bopomofo": bop_entry,
+                }
+            }));
+            crate::cdn::forget_manifests().await;
+            let kag_st_v2 = manage_kagiroi(&host.core, true, &host).await.unwrap();
+            assert!(kag_st_v2.installed && kag_st_v2.deployed);
+            assert_eq!(kag_st_v2.version, "2bf07dd68159-c0063cdbe583-rime1.19.0-pkg2");
+            assert_eq!(
+                fs::read_to_string(kag_dirs.user_data_dir.join("kagiroi_custom_phrases.txt")).unwrap(),
+                user_phrases
+            );
+            assert!(
+                fs::read_to_string(kag_dirs.user_data_dir.join("kagiroi.custom.yaml"))
+                    .unwrap()
+                    .contains("menu/page_size: 8")
+            );
+            let kag_dirs_v2 = keytao_core::RuntimeDirs::for_package_in_store(
+                &host.root,
+                &host.shared,
+                &host.core.env().data_dir,
+                KAGIROI_ID,
+            )
+            .unwrap();
+            let compiled_kag = fs::read_to_string(kag_dirs_v2.staging_dir.join("kagiroi.schema.yaml")).unwrap();
+            assert!(
+                compiled_kag.contains("page_size: 8"),
+                "librime must apply user's kagiroi.custom.yaml; got:\n{compiled_kag}"
+            );
 
             // Bopomofo files & NOTICE
             let bop_files = crate::addon_store::isolated_files(&host.core, BOPOMOFO_ID).unwrap();
@@ -781,12 +925,12 @@ mod tests {
 
             // 5. Update checks (same version => unchanged; new librime/commit => update detected)
             assert_eq!(
-                latest_addon_version(KAGIROI_ID, &kag_st.version).await.unwrap(),
-                kag_st.version
+                latest_addon_version(KAGIROI_ID, &kag_st_v2.version).await.unwrap(),
+                kag_st_v2.version
             );
             assert_eq!(
-                latest_addon_version(KAGIROI_ID, "old-rime1.18.0-app1").await.unwrap(),
-                kag_st.version
+                latest_addon_version(KAGIROI_ID, "old-rime1.18.0-pkg1").await.unwrap(),
+                kag_st_v2.version
             );
             assert_eq!(
                 latest_addon_version(JAROOMAJI_ID, "old-rime1.18.0-app1").await.unwrap(),
@@ -847,7 +991,7 @@ mod tests {
             &archive,
             &regular_stage,
             Some("demo"),
-            DEFAULT_MAX_EXPANDED_BYTES,
+            generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
         )
         .unwrap();
         assert!(!regular.iter().any(|f| f.path.starts_with("build/")));
@@ -857,25 +1001,59 @@ mod tests {
             &archive,
             &prebuilt_stage,
             Some("demo"),
-            DEFAULT_MAX_EXPANDED_BYTES,
+            generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
         )
         .unwrap();
         assert!(prebuilt.iter().any(|f| f.path == "build/demo.table.bin"));
         assert!(prebuilt.iter().any(|f| f.path == "build/demo.prism.bin"));
         assert!(!prebuilt.iter().any(|f| f.path == "build/demo.schema.yaml"));
         assert!(!prebuilt.iter().any(|f| f.path == "build/nested/demo.table.bin"));
+
+        // Streaming extraction enforces max_expanded_bytes without buffering the whole entry
+        let limited_stage = dir.path().join("limited");
+        assert!(
+            generic_rime::extract_archive_prebuilt(&archive, &limited_stage, Some("demo"), 16)
+                .is_err()
+        );
+        assert!(!limited_stage.exists());
+    }
+
+    #[test]
+    fn cdn_addon_manifest_key_binds_prebuilt_packages_to_librime_major_minor() {
+        assert_eq!(
+            crate::cdn::addon_manifest_key("kagiroi", Some("1.19.0")).unwrap(),
+            "kagiroi@1.19"
+        );
+        assert_eq!(
+            crate::cdn::addon_manifest_key("jaroomaji", Some("1.20.3-rc1")).unwrap(),
+            "jaroomaji@1.20"
+        );
+        assert_eq!(
+            crate::cdn::addon_manifest_key("bopomofo", Some("1.19.0")).unwrap(),
+            "bopomofo"
+        );
+        assert_eq!(
+            crate::cdn::addon_manifest_key("rime_ice", None).unwrap(),
+            "rime_ice"
+        );
+        assert!(crate::cdn::addon_manifest_key("kagiroi", None).is_err());
     }
 
     #[tokio::test]
     async fn cancelling_kagiroi_download_stops_cleanly_without_installing() {
         let dir = tempfile::tempdir().unwrap();
         let (host, _) = setup_host(dir.path());
-        let zip = kagiroi_fixture_zip();
+        let zip = kagiroi_fixture_zip(b"");
+        let key = crate::cdn::addon_manifest_key(
+            KAGIROI_ID,
+            keytao_core::librime_runtime_version().as_deref(),
+        )
+        .unwrap();
         let cdn = TestCdn::start().await;
         let file = cdn.file("kagiroi.zip", &zip);
         cdn.manifest(serde_json::json!({
             "addons": {
-                "kagiroi": {
+                (key): {
                     "version": "2026.08.12",
                     "source": "https://github.com/rimeinn/rime-kagiroi",
                     "url": file["url"],

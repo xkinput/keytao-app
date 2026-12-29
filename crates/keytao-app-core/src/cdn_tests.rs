@@ -588,6 +588,9 @@ fn validates_cdn_hosts_and_sha256_digests() {
 #[tokio::test]
 async fn scheme_download_sizes_reads_schemes_addons_wanxiang_and_recommended_git() {
     let cdn = TestCdn::start().await;
+    let librime = keytao_core::librime_runtime_version();
+    let key = |id| addon_manifest_key(id, librime.as_deref()).unwrap();
+    let (kagiroi, jaroomaji) = (key("kagiroi"), key("jaroomaji"));
     cdn.manifest(json!({
         "schemes": {
             "keytao": with(cdn.file("keytao.zip", &[1; 1700]), json!({"version": "v1"})),
@@ -609,8 +612,10 @@ async fn scheme_download_sizes_reads_schemes_addons_wanxiang_and_recommended_git
             "rime_ice": with(cdn.file("rime_ice.zip", &[3; 16100]), json!({"version": "2026"})),
             "rime_mint": with(cdn.file("rime_mint.zip", &[3; 24900]), json!({"version": "2026"})),
             "rime_frost": with(cdn.file("rime_frost.zip", &[3; 44300]), json!({"version": "2026"})),
-            "kagiroi": with(cdn.file("kagiroi.zip", &[3; 52000]), json!({"version": "2026"})),
-            "jaroomaji": with(cdn.file("jaroomaji.zip", &[3; 27000]), json!({"version": "2026"})),
+            // Tables of another librime version are not what this App would download.
+            "kagiroi@0.1": with(cdn.file("old.zip", &[3; 99]), json!({"version": "2025"})),
+            (kagiroi): with(cdn.file("kagiroi.zip", &[3; 52000]), json!({"version": "2026"})),
+            (jaroomaji): with(cdn.file("jaroomaji.zip", &[3; 27000]), json!({"version": "2026"})),
             "bopomofo": with(cdn.file("bopomofo.zip", &[3; 700]), json!({"version": "2026"})),
         },
         "git": {
