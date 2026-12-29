@@ -6405,4 +6405,90 @@ variants:
             let _ = fs::remove_dir_all(dir);
         }
     }
+
+    #[test]
+    fn v304_inherits_default_layers_without_rows_is_listed_applied_imported_and_preserved() {
+        let (dir, path) = temp_keyboard_path("fault2-v304-inherits");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        // Exact v3.0.4 qwerty26.yaml (inheritsDefaultLayers: true, no rows) duplicated as my.qwerty26.
+        let v304_qwerty = r#"version: 2
+
+meta:
+  id: "my.qwerty26"
+  name: "标准 26 键（旧版副本）"
+  author: "KeyTao"
+  description: "默认 26 键全键盘，适用于拼音及通用方案（无助记）"
+  recommendedSchemas:
+    - "rime_mint"
+    - "wanxiang"
+
+inheritsDefaultLayers: true
+numberRow: auto
+"#;
+        fs::write(dir_kb.join("my.qwerty26.yaml"), v304_qwerty).unwrap();
+        let compiled = compile_keyboard_yaml("my.qwerty26", v304_qwerty).unwrap();
+        fs::write(&path, &compiled).unwrap();
+
+        // 1. Listed and marked current; never hidden.
+        let list = list_keyboards(&path).unwrap();
+        let entry = list
+            .iter()
+            .find(|k| k.id == "my.qwerty26")
+            .expect("v3.0.4 inheritsDefaultLayers keyboard must appear in list_keyboards");
+        assert!(!entry.built_in);
+        assert!(entry.current);
+        assert_eq!(entry.name, "标准 26 键（旧版副本）");
+
+        // 2. Can be applied and exported, and duplicating keytao.qwerty26 must NOT overwrite it.
+        let applied = apply_keyboard(&path, "my.qwerty26").unwrap();
+        assert_eq!(applied.id, "my.qwerty26");
+        assert!(applied.current);
+        let dup = duplicate_keyboard(&path, "keytao.qwerty26", Some("新副本")).unwrap();
+        assert_ne!(dup.id, "my.qwerty26");
+        assert_eq!(
+            fs::read_to_string(dir_kb.join("my.qwerty26.yaml")).unwrap(),
+            v304_qwerty,
+            "duplicating keytao.qwerty26 must never overwrite existing v3.0.4 my.qwerty26.yaml"
+        );
+
+        // 3. Exported JSON and share string (plus legacy-calm26.yaml) can be previewed and imported.
+        let exported = export_keyboard(&path, "my.qwerty26").unwrap();
+        assert!(preview_keyboard_import(&path, &exported.json).is_ok());
+        assert!(preview_keyboard_import(&path, &exported.share_string).is_ok());
+        let imported_json = import_keyboard(&path, &exported.json, false).unwrap();
+        assert_eq!(imported_json.disposition, "copied");
+        let imported_share = import_keyboard(&path, &exported.share_string, false).unwrap();
+        assert_eq!(imported_share.disposition, "copied");
+
+        let calm_yaml = include_str!("../tests/fixtures/legacy-calm26.yaml");
+        let mut calm_val: Value = serde_yaml::from_str(calm_yaml).unwrap();
+        calm_val["meta"]["id"] = Value::String("my.calm26".into());
+        let calm_json = calm_val.to_string();
+        assert!(preview_keyboard_import(&path, &calm_json).is_ok());
+        let imported_calm = import_keyboard(&path, &calm_json, false).unwrap();
+        assert_eq!(imported_calm.id, "my.calm26");
+
+        // 4. Bare {}, {"note": ...}, bare {"inheritsDefaultLayers": true}, missing flag, and empty rows stay refused.
+        for bad in [
+            "{}".to_string(),
+            r#"{"note":"not a keyboard"}"#.to_string(),
+            r#"{"inheritsDefaultLayers":true}"#.to_string(),
+            r#"{"version":2,"meta":{"id":"my.norows","name":"No Rows"}}"#.to_string(),
+            r#"{"version":2,"meta":{"id":"my.emptyrows","name":"Empty"},"inheritsDefaultLayers":true,"rows":[]}"#.to_string(),
+            r#"{"version":2,"meta":{"id":"my.emptyinner","name":"EmptyInner"},"inheritsDefaultLayers":true,"rows":[[]]}"#.to_string(),
+        ] {
+            assert!(
+                preview_keyboard_import(&path, &bad).is_err(),
+                "must refuse invalid payload: {bad}"
+            );
+            assert!(
+                import_keyboard(&path, &bad, false).is_err(),
+                "import must refuse invalid payload: {bad}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }

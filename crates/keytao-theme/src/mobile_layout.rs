@@ -873,19 +873,28 @@ where
 
 impl PartialMobileLayout {
     pub(crate) fn has_valid_rows(&self) -> bool {
-        self.rows
-            .as_ref()
-            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|row| !row.is_empty()))
+        match self.rows.as_ref() {
+            Some(rows) => !rows.is_empty() && rows.iter().all(|row| !row.is_empty()),
+            None => self.inherits_default_layers == Some(true) && self.has_layout_or_meta_value(),
+        }
     }
 
-    fn has_any_value(&self) -> bool {
-        self.version.is_some()
-            || self.meta.is_some()
+    fn has_layout_or_meta_value(&self) -> bool {
+        let has_meta = self.meta.as_ref().is_some_and(|meta| {
+            meta.id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || meta.name.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || meta.author.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || meta
+                    .description
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || !meta.recommended_schemas.is_empty()
+        });
+        has_meta
             || self.keyboard_id.is_some()
             || self.keyboard_variant.is_some()
             || self.keyboard_name.is_some()
             || self.adaptive_height.is_some()
-            || self.inherits_default_layers.is_some()
             || self.number_row.is_some()
             || self
                 .key_groups
@@ -915,6 +924,13 @@ impl PartialMobileLayout {
                 .layers
                 .as_ref()
                 .is_some_and(|layers| !layers.is_empty())
+    }
+
+    fn has_any_value(&self) -> bool {
+        self.version.is_some()
+            || self.meta.is_some()
+            || self.inherits_default_layers.is_some()
+            || self.has_layout_or_meta_value()
     }
 }
 
