@@ -2,11 +2,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/profile_diff.dart';
 import 'package:keytao/src/rust/api/types.dart' show BridgePlatform;
 
-Map<String, Object?> _pkg(String key, String version, [String source = 'official']) => {
-  'scheme_key': key,
-  'version': version,
-  'source': source,
-};
+Map<String, Object?> _pkg(
+  String key,
+  String version, [
+  String source = 'official',
+]) => {'scheme_key': key, 'version': version, 'source': source};
 
 Map<String, Object?> _profile({
   String? activeScheme = 'keytao',
@@ -31,9 +31,8 @@ void main() {
         ({
           String name,
           BridgePlatform platform,
-          Map cloud,
+          Map offer,
           Map local,
-          Map? seen,
           Set<String> knownThemes,
           String? lastSyncAt,
           bool expected,
@@ -43,7 +42,7 @@ void main() {
         (
           name: 'int equals double in android and theme_adjustments',
           platform: and,
-          cloud: _profile(
+          offer: _profile(
             settings: {
               'android': {'swipe_threshold_dp': 34, 'candidate_font_scale': 1},
               'ime_ui': {
@@ -54,14 +53,16 @@ void main() {
           ),
           local: _profile(
             settings: {
-              'android': {'swipe_threshold_dp': 34.0, 'candidate_font_scale': 1.0},
+              'android': {
+                'swipe_threshold_dp': 34.0,
+                'candidate_font_scale': 1.0,
+              },
               'ime_ui': {
                 'theme_id': 'keytao.blank',
                 'theme_adjustments': {'cornerRadius': 8.0, 'fontSize': 16.0},
               },
             },
           ),
-          seen: null,
           knownThemes: const {'keytao.blank'},
           lastSyncAt: null,
           expected: false,
@@ -70,9 +71,16 @@ void main() {
         (
           name: 'android leaf differs on Android -> news',
           platform: and,
-          cloud: _profile(settings: {'android': {'mnemonic_hints_enabled': true}}),
-          local: _profile(settings: {'android': {'mnemonic_hints_enabled': false}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'android': {'mnemonic_hints_enabled': true},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'android': {'mnemonic_hints_enabled': false},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -80,9 +88,16 @@ void main() {
         (
           name: 'android leaf differs on iOS -> news',
           platform: ios,
-          cloud: _profile(settings: {'android': {'haptics_enabled': false}}),
-          local: _profile(settings: {'android': {'haptics_enabled': true}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'android': {'haptics_enabled': false},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'android': {'haptics_enabled': true},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -90,40 +105,48 @@ void main() {
         (
           name: 'android leaf differs on Mac -> ignored',
           platform: mac,
-          cloud: _profile(settings: {'android': {'swipe_threshold_dp': 40.0}}),
-          local: _profile(settings: {'android': {'swipe_threshold_dp': 34.0}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'android': {'swipe_threshold_dp': 40.0},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'android': {'swipe_threshold_dp': 34.0},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
         ),
         (
-          name: 'android leaf already in seen -> no news',
+          name: 'empty offer -> no news even when local has values',
           platform: and,
-          cloud: _profile(settings: {'android': {'haptics_enabled': false}}),
-          local: _profile(settings: {'android': {'haptics_enabled': true}}),
-          seen: _profile(settings: {'android': {'haptics_enabled': false}}),
+          offer: _profile(activeScheme: null, packages: const [], settings: const {}),
+          local: _profile(
+            settings: {
+              'android': {'haptics_enabled': true},
+              'ime_ui': {'color_scheme': 'dark'},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: '2026-12-29T00:00:00Z',
           expected: false,
-        ),
-        (
-          name: 'android leaf changed after seen -> news',
-          platform: and,
-          cloud: _profile(settings: {'android': {'delete_speed': 'fast'}}),
-          local: _profile(settings: {'android': {'delete_speed': 'standard'}}),
-          seen: _profile(settings: {'android': {'delete_speed': 'slow'}}),
-          knownThemes: const {},
-          lastSyncAt: '2026-12-29T00:00:00Z',
-          expected: true,
         ),
         // ime_ui: color_scheme on all platforms.
         (
           name: 'color_scheme differs on Android -> news',
           platform: and,
-          cloud: _profile(settings: {'ime_ui': {'color_scheme': 'dark'}}),
-          local: _profile(settings: {'ime_ui': {'color_scheme': 'auto'}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'color_scheme': 'dark'},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'color_scheme': 'auto'},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -132,9 +155,16 @@ void main() {
         (
           name: 'embedded_composition differs on Mac -> news',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'embedded_composition': false}}),
-          local: _profile(settings: {'ime_ui': {'embedded_composition': true}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'embedded_composition': false},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'embedded_composition': true},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -142,9 +172,16 @@ void main() {
         (
           name: 'embedded_composition differs on Android -> ignored',
           platform: and,
-          cloud: _profile(settings: {'ime_ui': {'embedded_composition': false}}),
-          local: _profile(settings: {'ime_ui': {'embedded_composition': true}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'embedded_composition': false},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'embedded_composition': true},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -152,9 +189,16 @@ void main() {
         (
           name: 'hide_candidate_panel differs on Linux -> news',
           platform: lin,
-          cloud: _profile(settings: {'ime_ui': {'hide_candidate_panel': true}}),
-          local: _profile(settings: {'ime_ui': {'hide_candidate_panel': false}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'hide_candidate_panel': true},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'hide_candidate_panel': false},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -162,23 +206,36 @@ void main() {
         (
           name: 'candidate_panel_max_width reset to null on Mac -> news',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'candidate_panel_max_width': null}}),
-          local: _profile(settings: {'ime_ui': {'candidate_panel_max_width': 600.0}}),
-          seen: _profile(settings: {'ime_ui': {'candidate_panel_max_width': 600.0}}),
+          offer: _profile(
+            settings: {
+              'ime_ui': {'candidate_panel_max_width': null},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'candidate_panel_max_width': 600.0},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: '2026-12-29T00:00:00Z',
           expected: true,
         ),
         (
-          name: 'candidate_panel_max_width absent in cloud -> not news even if local set',
+          name: 'candidate_panel_max_width absent in offer -> not news even if local set',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'color_scheme': 'auto'}}),
-          local: _profile(
+          offer: _profile(
             settings: {
-              'ime_ui': {'color_scheme': 'auto', 'candidate_panel_max_width': 600.0},
+              'ime_ui': {'color_scheme': 'auto'},
             },
           ),
-          seen: null,
+          local: _profile(
+            settings: {
+              'ime_ui': {
+                'color_scheme': 'auto',
+                'candidate_panel_max_width': 600.0,
+              },
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -186,9 +243,12 @@ void main() {
         (
           name: 'candidate_panel_max_width null equals absent on local -> not news',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'candidate_panel_max_width': null}}),
+          offer: _profile(
+            settings: {
+              'ime_ui': {'candidate_panel_max_width': null},
+            },
+          ),
           local: _profile(settings: {'ime_ui': <String, Object?>{}}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -196,9 +256,16 @@ void main() {
         (
           name: 'candidate_panel_max_width on iOS -> ignored',
           platform: ios,
-          cloud: _profile(settings: {'ime_ui': {'candidate_panel_max_width': 500.0}}),
-          local: _profile(settings: {'ime_ui': {'candidate_panel_max_width': 600.0}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'candidate_panel_max_width': 500.0},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'candidate_panel_max_width': 600.0},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -207,9 +274,16 @@ void main() {
         (
           name: 'show_tray_mode_indicator differs on Windows -> news',
           platform: win,
-          cloud: _profile(settings: {'ime_ui': {'show_tray_mode_indicator': false}}),
-          local: _profile(settings: {'ime_ui': {'show_tray_mode_indicator': true}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'show_tray_mode_indicator': false},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'show_tray_mode_indicator': true},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -217,9 +291,16 @@ void main() {
         (
           name: 'show_tray_mode_indicator differs on Mac -> ignored',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'show_tray_mode_indicator': false}}),
-          local: _profile(settings: {'ime_ui': {'show_tray_mode_indicator': true}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'show_tray_mode_indicator': false},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'show_tray_mode_indicator': true},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -227,9 +308,16 @@ void main() {
         (
           name: 'show_tray_mode_indicator differs on Linux -> ignored',
           platform: lin,
-          cloud: _profile(settings: {'ime_ui': {'show_tray_mode_indicator': false}}),
-          local: _profile(settings: {'ime_ui': {'show_tray_mode_indicator': true}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'show_tray_mode_indicator': false},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'show_tray_mode_indicator': true},
+            },
+          ),
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -238,9 +326,8 @@ void main() {
         (
           name: 'desktop_switcher_hotkey differs on Mac -> news',
           platform: mac,
-          cloud: _profile(settings: {'desktop_switcher_hotkey': 'Control+grave'}),
+          offer: _profile(settings: {'desktop_switcher_hotkey': 'Control+grave'}),
           local: _profile(settings: {'desktop_switcher_hotkey': 'F4'}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -248,9 +335,8 @@ void main() {
         (
           name: 'desktop_switcher_hotkey differs on Android -> ignored',
           platform: and,
-          cloud: _profile(settings: {'desktop_switcher_hotkey': 'Control+grave'}),
+          offer: _profile(settings: {'desktop_switcher_hotkey': 'Control+grave'}),
           local: _profile(settings: {'desktop_switcher_hotkey': 'F4'}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -258,9 +344,8 @@ void main() {
         (
           name: 'desktop_english_mode differs on Windows -> news',
           platform: win,
-          cloud: _profile(settings: {'desktop_english_mode': 'schema'}),
+          offer: _profile(settings: {'desktop_english_mode': 'schema'}),
           local: _profile(settings: {'desktop_english_mode': 'ascii'}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -268,40 +353,36 @@ void main() {
         (
           name: 'desktop_english_switch_key differs on iOS -> ignored',
           platform: ios,
-          cloud: _profile(settings: {'desktop_english_switch_key': 'shift'}),
+          offer: _profile(settings: {'desktop_english_switch_key': 'shift'}),
           local: _profile(settings: {'desktop_english_switch_key': 'schema'}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
         ),
-        // hidden_schemes (missing = empty list, on both sides).
+        // hidden_schemes: empty list in offer clears non-empty local; absent in offer is ignored.
         (
-          name: 'hidden_schemes missing equals empty list on both sides',
+          name: 'hidden_schemes empty list in offer equals missing local -> no news',
           platform: mac,
-          cloud: _profile(settings: {'hidden_schemes': <String>[]}),
+          offer: _profile(settings: {'hidden_schemes': <String>[]}),
           local: _profile(settings: const {}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
         ),
         (
-          name: 'hidden_schemes missing in cloud clears local list -> news',
+          name: 'hidden_schemes empty list in offer clears local list -> news',
           platform: mac,
-          cloud: _profile(settings: const {}),
+          offer: _profile(settings: {'hidden_schemes': <String>[]}),
           local: _profile(settings: {'hidden_schemes': ['xmjd']}),
-          seen: _profile(settings: {'hidden_schemes': ['xmjd']}),
           knownThemes: const {},
           lastSyncAt: '2026-12-29T00:00:00Z',
           expected: true,
         ),
         (
-          name: 'hidden_schemes missing in cloud already seen as empty -> no news',
+          name: 'hidden_schemes absent in offer leaves local list alone -> no news',
           platform: mac,
-          cloud: _profile(settings: const {}),
+          offer: _profile(settings: const {}),
           local: _profile(settings: {'hidden_schemes': ['xmjd']}),
-          seen: _profile(settings: const {}),
           knownThemes: const {},
           lastSyncAt: '2026-12-29T00:00:00Z',
           expected: false,
@@ -310,20 +391,47 @@ void main() {
         (
           name: 'selected_scheme differs -> news',
           platform: mac,
-          cloud: _profile(settings: {'selected_scheme': 'xmjd'}),
+          offer: _profile(settings: {'selected_scheme': 'xmjd'}),
           local: _profile(settings: {'selected_scheme': 'keytao'}),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
         ),
         // Look: theme_id + theme_adjustments together.
         (
+          name: 'look absent in offer -> no news even when local has theme',
+          platform: mac,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'color_scheme': 'auto'},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {
+                'color_scheme': 'auto',
+                'theme_id': 'keytao.blank',
+                'theme_adjustments': {'cornerRadius': 8.0},
+              },
+            },
+          ),
+          knownThemes: const {'keytao.blank', 'keytao.macos'},
+          lastSyncAt: null,
+          expected: false,
+        ),
+        (
           name: 'old profile without theme_adjustments adopted on fresh install',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'theme_id': 'keytao.macos'}}),
-          local: _profile(settings: {'ime_ui': {'theme_adjustments': <String, Object?>{}}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'theme_id': 'keytao.macos'},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'theme_adjustments': <String, Object?>{}},
+            },
+          ),
           knownThemes: const {'keytao.blank', 'keytao.macos'},
           lastSyncAt: null,
           expected: true,
@@ -331,9 +439,16 @@ void main() {
         (
           name: 'old profile without theme_adjustments ignored when already synced',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'theme_id': 'keytao.macos'}}),
-          local: _profile(settings: {'ime_ui': {'theme_adjustments': <String, Object?>{}}}),
-          seen: null,
+          offer: _profile(
+            settings: {
+              'ime_ui': {'theme_id': 'keytao.macos'},
+            },
+          ),
+          local: _profile(
+            settings: {
+              'ime_ui': {'theme_adjustments': <String, Object?>{}},
+            },
+          ),
           knownThemes: const {'keytao.blank', 'keytao.macos'},
           lastSyncAt: '2026-12-29T00:00:00Z',
           expected: false,
@@ -341,13 +456,19 @@ void main() {
         (
           name: 'old profile without theme_adjustments ignored when local chose theme',
           platform: mac,
-          cloud: _profile(settings: {'ime_ui': {'theme_id': 'keytao.macos'}}),
-          local: _profile(
+          offer: _profile(
             settings: {
-              'ime_ui': {'theme_id': 'keytao.blank', 'theme_adjustments': <String, Object?>{}},
+              'ime_ui': {'theme_id': 'keytao.macos'},
             },
           ),
-          seen: null,
+          local: _profile(
+            settings: {
+              'ime_ui': {
+                'theme_id': 'keytao.blank',
+                'theme_adjustments': <String, Object?>{},
+              },
+            },
+          ),
           knownThemes: const {'keytao.blank', 'keytao.macos'},
           lastSyncAt: null,
           expected: false,
@@ -355,7 +476,7 @@ void main() {
         (
           name: 'unknown theme with adjustments ignored',
           platform: mac,
-          cloud: _profile(
+          offer: _profile(
             settings: {
               'ime_ui': {
                 'theme_id': 'my.custom-only-on-other',
@@ -365,38 +486,46 @@ void main() {
           ),
           local: _profile(
             settings: {
-              'ime_ui': {'theme_id': 'keytao.blank', 'theme_adjustments': <String, Object?>{}},
+              'ime_ui': {
+                'theme_id': 'keytao.blank',
+                'theme_adjustments': <String, Object?>{},
+              },
             },
           ),
-          seen: null,
           knownThemes: const {'keytao.blank', 'keytao.macos'},
           lastSyncAt: null,
           expected: false,
         ),
         (
-          name: 'cloud without theme_id ignored when local has chosen theme',
+          name: 'offer without theme_id ignored when local has chosen theme',
           platform: mac,
-          cloud: _profile(
+          offer: _profile(
             settings: {
-              'ime_ui': {'theme_adjustments': {'cornerRadius': 10.0}},
+              'ime_ui': {
+                'theme_adjustments': {'cornerRadius': 10.0},
+              },
             },
           ),
           local: _profile(
             settings: {
-              'ime_ui': {'theme_id': 'keytao.blank', 'theme_adjustments': <String, Object?>{}},
+              'ime_ui': {
+                'theme_id': 'keytao.blank',
+                'theme_adjustments': <String, Object?>{},
+              },
             },
           ),
-          seen: null,
           knownThemes: const {'keytao.blank'},
           lastSyncAt: null,
           expected: false,
         ),
         (
-          name: 'cloud without theme_id travels to local without chosen theme',
+          name: 'offer without theme_id travels to local without chosen theme',
           platform: mac,
-          cloud: _profile(
+          offer: _profile(
             settings: {
-              'ime_ui': {'theme_adjustments': {'cornerRadius': 10.0}},
+              'ime_ui': {
+                'theme_adjustments': {'cornerRadius': 10.0},
+              },
             },
           ),
           local: _profile(
@@ -404,15 +533,14 @@ void main() {
               'ime_ui': {'theme_adjustments': <String, Object?>{}},
             },
           ),
-          seen: null,
           knownThemes: const {'keytao.blank'},
           lastSyncAt: null,
           expected: true,
         ),
         (
-          name: 'theme_adjustments change after seen -> news',
+          name: 'theme_adjustments differs from local -> news',
           platform: mac,
-          cloud: _profile(
+          offer: _profile(
             settings: {
               'ime_ui': {
                 'theme_id': 'keytao.macos',
@@ -422,12 +550,10 @@ void main() {
           ),
           local: _profile(
             settings: {
-              'ime_ui': {'theme_id': 'keytao.blank', 'theme_adjustments': <String, Object?>{}},
-            },
-          ),
-          seen: _profile(
-            settings: {
-              'ime_ui': {'theme_id': 'keytao.macos', 'theme_adjustments': <String, Object?>{}},
+              'ime_ui': {
+                'theme_id': 'keytao.blank',
+                'theme_adjustments': <String, Object?>{},
+              },
             },
           ),
           knownThemes: const {'keytao.blank', 'keytao.macos'},
@@ -438,9 +564,8 @@ void main() {
         (
           name: 'different package version never counts',
           platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '2')]),
+          offer: _profile(packages: [_pkg('keytao', '2')]),
           local: _profile(packages: [_pkg('keytao', '1')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -448,9 +573,8 @@ void main() {
         (
           name: 'different package source never counts when installed',
           platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '1', 'cloud:5')]),
+          offer: _profile(packages: [_pkg('keytao', '1', 'cloud:5')]),
           local: _profile(packages: [_pkg('keytao', '1', 'official')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -458,9 +582,10 @@ void main() {
         (
           name: 'uninstalled local-source package never counts',
           platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '1'), _pkg('local-own', '1', 'local')]),
+          offer: _profile(
+            packages: [_pkg('keytao', '1'), _pkg('local-own', '1', 'local')],
+          ),
           local: _profile(packages: [_pkg('keytao', '1')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -468,9 +593,8 @@ void main() {
         (
           name: 'additional local package never counts',
           platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '1')]),
+          offer: _profile(packages: [_pkg('keytao', '1')]),
           local: _profile(packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
@@ -478,46 +602,30 @@ void main() {
         (
           name: 'new official package not installed -> news',
           platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')]),
+          offer: _profile(packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')]),
           local: _profile(packages: [_pkg('keytao', '1')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
         ),
         (
-          name: 'refused official package already in seen -> no news',
-          platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')]),
-          local: _profile(packages: [_pkg('keytao', '1')]),
-          seen: _profile(packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')]),
-          knownThemes: const {},
-          lastSyncAt: '2026-12-29T00:00:00Z',
-          expected: false,
-        ),
-        (
           name: 'local package later uploaded to cloud -> news',
           platform: mac,
-          cloud: _profile(packages: [_pkg('keytao', '1'), _pkg('local-own', '1', 'cloud:7')]),
+          offer: _profile(packages: [_pkg('local-own', '1', 'cloud:7')]),
           local: _profile(packages: [_pkg('keytao', '1')]),
-          seen: _profile(packages: [_pkg('keytao', '1'), _pkg('local-own', '1', 'local')]),
           knownThemes: const {},
           lastSyncAt: '2026-12-29T00:00:00Z',
           expected: true,
         ),
         // active_scheme.
         (
-          name: 'active_scheme differs and installed locally -> news',
+          name: 'active_scheme differs and installed locally (empty offer packages) -> news',
           platform: mac,
-          cloud: _profile(
-            activeScheme: 'xmjd',
-            packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')],
-          ),
+          offer: _profile(activeScheme: 'xmjd', packages: const []),
           local: _profile(
             activeScheme: 'keytao',
             packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')],
           ),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -525,12 +633,11 @@ void main() {
         (
           name: 'active_scheme differs and would be installed -> news',
           platform: mac,
-          cloud: _profile(
+          offer: _profile(
             activeScheme: 'xmjd',
-            packages: [_pkg('keytao', '1'), _pkg('xmjd', '1', 'official')],
+            packages: [_pkg('xmjd', '1', 'official')],
           ),
           local: _profile(activeScheme: 'keytao', packages: [_pkg('keytao', '1')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: true,
@@ -538,29 +645,21 @@ void main() {
         (
           name: 'active_scheme is unuploaded local package not installed -> ignored',
           platform: mac,
-          cloud: _profile(
+          offer: _profile(
             activeScheme: 'local-own',
-            packages: [_pkg('keytao', '1'), _pkg('local-own', '1', 'local')],
+            packages: [_pkg('local-own', '1', 'local')],
           ),
           local: _profile(activeScheme: 'keytao', packages: [_pkg('keytao', '1')]),
-          seen: null,
           knownThemes: const {},
           lastSyncAt: null,
           expected: false,
         ),
         (
-          name: 'active_scheme differs but already seen (kept local) -> no news',
+          name: 'active_scheme absent in offer -> no news even when local differs',
           platform: mac,
-          cloud: _profile(
-            activeScheme: 'xmjd',
-            packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')],
-          ),
+          offer: _profile(activeScheme: null, packages: const []),
           local: _profile(
             activeScheme: 'keytao',
-            packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')],
-          ),
-          seen: _profile(
-            activeScheme: 'xmjd',
             packages: [_pkg('keytao', '1'), _pkg('xmjd', '1')],
           ),
           knownThemes: const {},
@@ -573,9 +672,8 @@ void main() {
     test(c.name, () {
       expect(
         hasCloudProfileNews(
-          cloud: c.cloud,
+          offer: c.offer,
           local: c.local,
-          seen: c.seen,
           platform: c.platform,
           knownThemeIds: c.knownThemes,
           lastSyncAt: c.lastSyncAt,

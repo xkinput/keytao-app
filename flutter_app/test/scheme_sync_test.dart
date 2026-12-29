@@ -170,6 +170,24 @@ class SyncCore implements RustLibApi {
     'settings': <String, dynamic>{},
   };
 
+  List<Map<String, Object?>> get _profilePackages => [
+    for (final p in (profile['packages'] as List? ?? const []))
+      Map<String, Object?>.from(p as Map),
+  ];
+
+  String? get _profileActiveScheme => profile['active_scheme'] as String?;
+
+  Map<String, dynamic> _rawLocalProfile() => exportFromSavedSettings
+      ? <String, dynamic>{
+          'version': 1,
+          'active_scheme': _profileActiveScheme,
+          'packages': _profilePackages,
+          'settings': FakeProfileSyncState.sanitizeProfileSettings(
+            sync.settings,
+          ),
+        }
+      : jsonDecode(jsonEncode(profile)) as Map<String, dynamic>;
+
   @override
   dynamic noSuchMethod(Invocation invocation) {
     final method = invocation.memberName.toString();
@@ -340,6 +358,9 @@ class SyncCore implements RustLibApi {
           schemeKey: schemeKey,
           sync: syncArg,
           settingsPayload: decoded,
+          packagesOverride: _profilePackages,
+          activeSchemeOverride: _profileActiveScheme,
+          useOverride: exportFromSavedSettings,
         );
         return jsonEncode(next);
       }
@@ -389,9 +410,13 @@ class SyncCore implements RustLibApi {
       final cloud = sync.accountId == null ? null : cloudsByAccount[sync.accountId];
       final remote = cloud?.profile ?? cloudProfile;
       final ts = cloud?.updateAt ?? cloudUpdateAt;
+      final offer = remote == null
+          ? null
+          : FakeProfileSyncState.computeOffer(remote, sync.lastCloudProfile);
       return Future<String>.value(
         jsonEncode({
           'profile': remote,
+          'offer': offer,
           'updateAt': ?ts,
         }),
       );
@@ -429,10 +454,12 @@ class SyncCore implements RustLibApi {
         }
         if (forceAccountChanged) {
           return jsonEncode({
-            'active_scheme': begun!.profile['active_scheme'],
-            'settings': begun.profile['settings'],
+            'active_scheme': begun!.offer['active_scheme'],
+            'settings': begun.offer['settings'],
             'skipped': const <String>[],
             'dirty': sync.profileDirty,
+            'was_dirty': begun.wasDirty,
+            'concurrent_change': false,
             'account_changed': true,
           });
         }
@@ -440,8 +467,13 @@ class SyncCore implements RustLibApi {
           sync.finishApply(
             expectedRevision: begun!.expectedRevision,
             expectedAccount: begun.account,
-            profile: begun.profile,
+            fullProfile: begun.fullProfile,
+            offer: begun.offer,
             cloudUpdateAt: begun.cloudUpdateAt,
+            wasDirty: begun.wasDirty,
+            packagesOverride: _profilePackages,
+            activeSchemeOverride: _profileActiveScheme,
+            useOverride: exportFromSavedSettings,
           ),
         );
       }
@@ -506,16 +538,13 @@ class SyncCore implements RustLibApi {
       final clearSession = clearSessionOnNextUploadFailure;
       if (shouldFail) failNextUpload = false;
       if (clearSession) clearSessionOnNextUploadFailure = false;
-      final exported = exportFromSavedSettings
-          ? <String, dynamic>{
-              ...profile,
-              'settings': FakeProfileSyncState.fillForeignSettings(
-                syncPlatform,
-                FakeProfileSyncState.sanitizeProfileSettings(sync.settings),
-                sync.lastCloudProfile,
-              ),
-            }
-          : profile;
+      final rawLocal = _rawLocalProfile();
+      final merged = FakeProfileSyncState.buildUploadProfile(
+        syncPlatform,
+        rawLocal,
+        sync.lastLocalProfile,
+        sync.lastCloudProfile,
+      );
       final targetCloud =
           snap.account == null ? null : cloudsByAccount[snap.account];
       Future<String> finish() async {
@@ -523,12 +552,13 @@ class SyncCore implements RustLibApi {
           if (clearSession) sync.switchAccount(null);
           throw StateError('请先登录 KeyTao 账号');
         }
-        final ts = targetCloud?.put(exported) ?? '2026-11-11T08:00:00Z';
+        final ts = targetCloud?.put(merged) ?? '2026-11-11T08:00:00Z';
         return jsonEncode(
           sync.finishUpload(
             expectedRevision: snap.revision,
             expectedAccount: snap.account,
-            exported: exported,
+            rawLocal: rawLocal,
+            merged: merged,
             updateAt: ts,
           ),
         );
@@ -1275,10 +1305,20 @@ void main() {
     expect(cases, isNotEmpty);
     for (final testCase in cases) {
       final name = testCase['name'] as String;
-      final fake = FakeProfileSyncState();
+      final fake = FakeProfileSyncState()..activeScheme = null;
       final initAccount = (testCase['initial'] as Map)['account'] as int?;
       fake.accountId = initAccount;
       final snaps = <String, ({int revision, int? account})>{};
+      final uploads =
+          <
+            String,
+            ({
+              int revision,
+              int? account,
+              Map<String, dynamic> rawLocal,
+              Map<String, dynamic> merged,
+            })
+          >{};
       final steps = (testCase['steps'] as List).cast<Map<String, dynamic>>();
       for (var i = 0; i < steps.length; i++) {
         final step = steps[i];
@@ -1291,6 +1331,15 @@ void main() {
             if (step.containsKey('sync_dirty')) {
               payload['_sync_dirty'] = step['sync_dirty'];
             }
+            if (step['ack_sync_at'] case final String ts) {
+              payload['_ack_sync_at'] = ts;
+            }
+            if (step['ack_account'] case final int acc) {
+              payload['_ack_account'] = acc;
+            }
+            if (step['ack_profile'] case final Map prof) {
+              payload['_ack_profile'] = prof;
+            }
             final res = fake.setPreferences(settingsPayload: payload);
             if (step.containsKey('expect_was_dirty')) {
               expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
@@ -1299,6 +1348,9 @@ void main() {
             final payload = <String, dynamic>{'_meta_only': true};
             if (step.containsKey('sync_dirty')) {
               payload['_sync_dirty'] = step['sync_dirty'];
+            }
+            if (step['drop_base'] == true) {
+              payload['_drop_base'] = true;
             }
             if (step['ack_sync_at'] case final String ts) {
               payload['_ack_sync_at'] = ts;
@@ -1339,12 +1391,37 @@ void main() {
             if (step.containsKey('expect_was_dirty')) {
               expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
             }
+          case 'upload_begin':
+            final snap = fake.snapshot();
+            final rawLocal = fake.exportRawLocalProfile()!;
+            final merged = FakeProfileSyncState.buildUploadProfile(
+              BridgePlatform.macOs,
+              rawLocal,
+              fake.lastLocalProfile,
+              fake.lastCloudProfile,
+            );
+            uploads[step['save_as'] as String] = (
+              revision: snap.revision,
+              account: snap.account,
+              rawLocal: rawLocal,
+              merged: merged,
+            );
+          case 'upload_finish':
+            final u = uploads[step['from'] as String]!;
+            fake.finishUpload(
+              expectedRevision: u.revision,
+              expectedAccount: u.account,
+              rawLocal: u.rawLocal,
+              merged: u.merged,
+              updateAt: step['sync_at'] as String?,
+            );
           case 'apply':
             final rawProfile = <String, dynamic>{
               'version': 1,
-              'active_scheme': null,
-              'packages': const <dynamic>[],
+              'active_scheme': step['active_scheme'],
+              'packages': step['packages'] ?? const <dynamic>[],
               'settings': Map<String, dynamic>.from(step['settings'] as Map),
+              if (step['offer'] case final Map off) '_offer': off,
               if (step['base_from'] case final String tag)
                 '_base_revision': snaps[tag]!.revision,
               if (step['sync_at'] case final String ts) '_cloud_update_at': ts,
@@ -1353,8 +1430,10 @@ void main() {
             fake.finishApply(
               expectedRevision: begun.expectedRevision,
               expectedAccount: begun.account,
-              profile: begun.profile,
+              fullProfile: begun.fullProfile,
+              offer: begun.offer,
               cloudUpdateAt: begun.cloudUpdateAt,
+              wasDirty: begun.wasDirty,
             );
           case 'assert':
             final state = fake.syncStateJson();
@@ -1366,6 +1445,16 @@ void main() {
                 step['last_cloud_profile'],
                 reason: ctx,
               );
+            }
+            if (step.containsKey('last_local_profile')) {
+              expect(
+                fake.lastLocalProfile,
+                step['last_local_profile'],
+                reason: ctx,
+              );
+            }
+            if (step.containsKey('settings')) {
+              expect(state['settings'], step['settings'], reason: ctx);
             }
             final rev = state['revision'] as int;
             if (step['revision_gt'] case final String tag) {

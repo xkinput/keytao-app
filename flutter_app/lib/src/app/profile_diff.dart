@@ -13,13 +13,11 @@ bool canAdoptOldProfileThemeFor(Map? localUi, {String? syncedAt}) {
   return adjustments is! Map || adjustments.isEmpty;
 }
 
-/// Returns true iff at least one part of [cloud] is present there, can be
-/// applied on [platform], differs from [local], and differs from [seen] (if
-/// this device has already seen a cloud profile).
+/// Returns true iff at least one part of [offer] can be applied on [platform]
+/// and differs from [local].
 bool hasCloudProfileNews({
-  required Map cloud,
+  required Map offer,
   required Map local,
-  Map? seen,
   required BridgePlatform platform,
   Set<String> knownThemeIds = const {},
   String? lastSyncAt,
@@ -27,28 +25,20 @@ bool hasCloudProfileNews({
   final isMobile =
       platform == BridgePlatform.android || platform == BridgePlatform.ios;
   final isWindows = platform == BridgePlatform.windows;
-  final hasSeen = seen != null;
 
-  final cloudSettings = _map(cloud['settings']);
+  final offerSettings = _map(offer['settings']);
   final localSettings = _map(local['settings']);
-  final seenSettings = _map(seen?['settings']);
 
-  if (_leafHasNews(
-    cloudSettings,
-    localSettings,
-    seenSettings,
-    hasSeen,
-    'selected_scheme',
-  )) {
+  if (_leafHasNews(offerSettings, localSettings, 'selected_scheme')) {
     return true;
   }
 
-  final cloudHidden = _hiddenSchemes(cloudSettings);
-  final localHidden = _hiddenSchemes(localSettings);
-  final seenHidden = hasSeen ? _hiddenSchemes(seenSettings) : null;
-  if (!_valuesEqual(cloudHidden, localHidden) &&
-      (!hasSeen || !_valuesEqual(cloudHidden, seenHidden))) {
-    return true;
+  if (offerSettings != null && offerSettings.containsKey('hidden_schemes')) {
+    final offerHidden = _hiddenSchemes(offerSettings);
+    final localHidden = _hiddenSchemes(localSettings);
+    if (!_valuesEqual(offerHidden, localHidden)) {
+      return true;
+    }
   }
 
   if (!isMobile) {
@@ -57,18 +47,17 @@ bool hasCloudProfileNews({
       'desktop_english_switch_key',
       'desktop_switcher_hotkey',
     ]) {
-      if (_leafHasNews(cloudSettings, localSettings, seenSettings, hasSeen, key)) {
+      if (_leafHasNews(offerSettings, localSettings, key)) {
         return true;
       }
     }
   }
 
   if (isMobile) {
-    final cloudAndroid = _map(cloudSettings?['android']);
-    if (cloudAndroid != null) {
+    final offerAndroid = _map(offerSettings?['android']);
+    if (offerAndroid != null) {
       final localAndroid = _map(localSettings?['android']);
-      final seenAndroid = _map(seenSettings?['android']);
-      for (final entry in cloudAndroid.entries) {
+      for (final entry in offerAndroid.entries) {
         final key = entry.key;
         if (key is! String) continue;
         final value = entry.value;
@@ -77,31 +66,31 @@ bool hasCloudProfileNews({
             (value is! String || value.isEmpty)) {
           continue;
         }
-        if (_leafHasNews(cloudAndroid, localAndroid, seenAndroid, hasSeen, key)) {
+        if (_leafHasNews(offerAndroid, localAndroid, key)) {
           return true;
         }
       }
     }
   }
 
-  final cloudUi = _map(cloudSettings?['ime_ui']);
+  final offerUi = _map(offerSettings?['ime_ui']);
   final localUi = _map(localSettings?['ime_ui']);
-  final seenUi = _map(seenSettings?['ime_ui']);
-  if (cloudUi != null) {
-    if (_leafHasNews(cloudUi, localUi, seenUi, hasSeen, 'color_scheme')) {
+  if (offerUi != null) {
+    if (_leafHasNews(offerUi, localUi, 'color_scheme')) {
       return true;
     }
     if (!isMobile) {
-      for (final key in const ['embedded_composition', 'hide_candidate_panel']) {
-        if (_leafHasNews(cloudUi, localUi, seenUi, hasSeen, key)) {
+      for (final key in const [
+        'embedded_composition',
+        'hide_candidate_panel',
+      ]) {
+        if (_leafHasNews(offerUi, localUi, key)) {
           return true;
         }
       }
       if (_leafHasNews(
-        cloudUi,
+        offerUi,
         localUi,
-        seenUi,
-        hasSeen,
         'candidate_panel_max_width',
         allowNull: true,
       )) {
@@ -109,20 +98,12 @@ bool hasCloudProfileNews({
       }
     }
     if (isWindows &&
-        _leafHasNews(
-          cloudUi,
-          localUi,
-          seenUi,
-          hasSeen,
-          'show_tray_mode_indicator',
-        )) {
+        _leafHasNews(offerUi, localUi, 'show_tray_mode_indicator')) {
       return true;
     }
     if (_lookHasNews(
-      cloudUi: cloudUi,
+      offerUi: offerUi,
       localUi: localUi,
-      seenUi: seenUi,
-      hasSeen: hasSeen,
       knownThemeIds: knownThemeIds,
       lastSyncAt: lastSyncAt,
     )) {
@@ -131,27 +112,20 @@ bool hasCloudProfileNews({
   }
 
   final localPackages = _packageKeys(local['packages'], includeLocal: true);
-  final cloudInstallable = _packageKeys(cloud['packages'], includeLocal: false);
-  final seenInstallable = hasSeen
-      ? _packageKeys(seen['packages'], includeLocal: false)
-      : const <String>{};
-  for (final key in cloudInstallable) {
-    if (!localPackages.contains(key) &&
-        (!hasSeen || !seenInstallable.contains(key))) {
+  final offerInstallable = _packageKeys(offer['packages'], includeLocal: false);
+  for (final key in offerInstallable) {
+    if (!localPackages.contains(key)) {
       return true;
     }
   }
 
-  final cloudActive = _nonEmptyString(cloud['active_scheme']);
-  if (cloudActive != null) {
+  final offerActive = _nonEmptyString(offer['active_scheme']);
+  if (offerActive != null) {
     final canTakeActive =
-        localPackages.contains(cloudActive) ||
-        cloudInstallable.contains(cloudActive);
+        localPackages.contains(offerActive) ||
+        offerInstallable.contains(offerActive);
     final localActive = _nonEmptyString(local['active_scheme']);
-    final seenActive = hasSeen ? _nonEmptyString(seen['active_scheme']) : null;
-    if (canTakeActive &&
-        cloudActive != localActive &&
-        (!hasSeen || cloudActive != seenActive)) {
+    if (canTakeActive && offerActive != localActive) {
       return true;
     }
   }
@@ -160,71 +134,48 @@ bool hasCloudProfileNews({
 }
 
 bool _lookHasNews({
-  required Map cloudUi,
+  required Map offerUi,
   required Map? localUi,
-  required Map? seenUi,
-  required bool hasSeen,
   required Set<String> knownThemeIds,
   required String? lastSyncAt,
 }) {
-  final cloudHasAdj = cloudUi['theme_adjustments'] is Map;
-  final cloudThemeId = _nonEmptyString(cloudUi['theme_id']);
-  final localThemeId = _nonEmptyString(localUi?['theme_id']);
-  final cloudThemeKnown =
-      cloudThemeId == null ||
-      knownThemeIds.isEmpty ||
-      knownThemeIds.contains(cloudThemeId);
-
-  if (!cloudHasAdj) {
-    if (cloudThemeId == null ||
-        !cloudThemeKnown ||
-        !canAdoptOldProfileThemeFor(localUi, syncedAt: lastSyncAt)) {
-      return false;
-    }
-    if (hasSeen && _nonEmptyString(seenUi?['theme_id']) == cloudThemeId) {
-      return false;
-    }
-    return true;
-  }
-
-  if (cloudThemeId != null && !cloudThemeKnown) return false;
-  if (cloudThemeId == null && localThemeId != null) return false;
-
-  final cloudAdj = cloudUi['theme_adjustments'] as Map;
-  final localAdj = _map(localUi?['theme_adjustments']) ?? const {};
-  if (cloudThemeId == localThemeId && _valuesEqual(cloudAdj, localAdj)) {
+  if (!offerUi.containsKey('theme_id') &&
+      !offerUi.containsKey('theme_adjustments')) {
     return false;
   }
-  if (!hasSeen) return true;
+  final offerHasAdj = offerUi['theme_adjustments'] is Map;
+  final offerThemeId = _nonEmptyString(offerUi['theme_id']);
+  final localThemeId = _nonEmptyString(localUi?['theme_id']);
+  final offerThemeKnown =
+      offerThemeId == null ||
+      knownThemeIds.isEmpty ||
+      knownThemeIds.contains(offerThemeId);
 
-  final seenHasAdj = seenUi?['theme_adjustments'] is Map;
-  final seenThemeId = _nonEmptyString(seenUi?['theme_id']);
-  final seenAdj = _map(seenUi?['theme_adjustments']);
-  return !seenHasAdj ||
-      cloudThemeId != seenThemeId ||
-      !_valuesEqual(cloudAdj, seenAdj);
+  if (!offerHasAdj) {
+    return offerThemeId != null &&
+        offerThemeKnown &&
+        canAdoptOldProfileThemeFor(localUi, syncedAt: lastSyncAt);
+  }
+
+  if (offerThemeId != null && !offerThemeKnown) return false;
+  if (offerThemeId == null && localThemeId != null) return false;
+
+  final offerAdj = offerUi['theme_adjustments'] as Map;
+  final localAdj = _map(localUi?['theme_adjustments']) ?? const {};
+  return offerThemeId != localThemeId || !_valuesEqual(offerAdj, localAdj);
 }
 
 bool _leafHasNews(
-  Map? cloudMap,
+  Map? offerMap,
   Map? localMap,
-  Map? seenMap,
-  bool hasSeen,
   String key, {
   bool allowNull = false,
 }) {
-  if (cloudMap == null || !cloudMap.containsKey(key)) return false;
-  final cloudValue = cloudMap[key];
-  if (!allowNull && cloudValue == null) return false;
+  if (offerMap == null || !offerMap.containsKey(key)) return false;
+  final offerValue = offerMap[key];
+  if (!allowNull && offerValue == null) return false;
   final localValue = localMap?[key];
-  if (_valuesEqual(cloudValue, localValue)) return false;
-  if (hasSeen &&
-      seenMap != null &&
-      seenMap.containsKey(key) &&
-      _valuesEqual(cloudValue, seenMap[key])) {
-    return false;
-  }
-  return true;
+  return !_valuesEqual(offerValue, localValue);
 }
 
 Map? _map(Object? value) => value is Map ? value : null;
