@@ -550,6 +550,9 @@ jobs:
       - name: Test iOS keyboard interaction policy
         run: bash crates/keytao-ios-ime/test-interaction-policy.sh
 
+      - name: Test iOS voice service
+        run: bash flutter_app/ios/scripts/test-voice-service.sh
+
       - name: Typecheck iOS keyboard with device SDK
         run: bash crates/keytao-ios-ime/check-swift-sdk.sh
 
@@ -581,6 +584,17 @@ jobs:
           rm -rf "$runtime/rime-data"
           cp -R "$data_root/rime-data" "$runtime/rime-data"
           cp "$data_root/opencc-release.txt" "$runtime/opencc-release.txt"
+
+      - name: Cache iOS SenseVoice speech library
+        id: ios-speech
+        uses: actions/cache@v6
+        with:
+          path: target/keytao-ios-speech/iphoneos-arm64
+          key: ios-speech-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.os }}-${{ steps.image.outputs.version }}-${{ needs.prepare.outputs.rust-toolchain }}-${{ hashFiles('crates/keytao-speech/**', 'scripts/build-ios-speech.sh', 'Cargo.lock') }}
+
+      - name: Build iOS SenseVoice speech library
+        if: steps.ios-speech.outputs.cache-hit != 'true'
+        run: scripts/build-ios-speech.sh --target aarch64-apple-ios --release
 
       - name: Build and verify unsigned iOS IPA
         run: scripts/build-flutter-ios.sh

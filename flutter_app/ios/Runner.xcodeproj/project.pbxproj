@@ -12,6 +12,10 @@
 		B4000000000000000000000D /* KeyTaoKeyboard.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B40000000000000000000002 /* KeyTaoKeyboard.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B40000000000000000000021 /* KeyTaoIOSAppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000020 /* KeyTaoIOSAppGroup.swift */; };
 		B40000000000000000000023 /* KeyTaoIOSVoiceShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000022 /* KeyTaoIOSVoiceShared.swift */; };
+		B40000000000000000000031 /* KeyTaoVoiceCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000030 /* KeyTaoVoiceCore.swift */; };
+		B40000000000000000000033 /* KeyTaoVoiceRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000032 /* KeyTaoVoiceRecognizer.swift */; };
+		B40000000000000000000035 /* KeyTaoVoiceOverlayWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000034 /* KeyTaoVoiceOverlayWindow.swift */; };
+		B40000000000000000000037 /* KeyTaoVoiceService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000036 /* KeyTaoVoiceService.swift */; };
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
@@ -79,6 +83,10 @@
 		B4000000000000000000001D /* KeyTao.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = KeyTao.xcconfig; path = Flutter/KeyTao.xcconfig; sourceTree = "<group>"; };
 		B40000000000000000000020 /* KeyTaoIOSAppGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyTaoIOSAppGroup.swift; path = "../../crates/keytao-ios-ime/Sources/KeyTaoIOSIME/KeyTaoIOSAppGroup.swift"; sourceTree = SOURCE_ROOT; };
 		B40000000000000000000022 /* KeyTaoIOSVoiceShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyTaoIOSVoiceShared.swift; path = "../../crates/keytao-ios-ime/Sources/KeyTaoIOSIME/KeyTaoIOSVoiceShared.swift"; sourceTree = SOURCE_ROOT; };
+		B40000000000000000000030 /* KeyTaoVoiceCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTaoVoiceCore.swift; sourceTree = "<group>"; };
+		B40000000000000000000032 /* KeyTaoVoiceRecognizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTaoVoiceRecognizer.swift; sourceTree = "<group>"; };
+		B40000000000000000000034 /* KeyTaoVoiceOverlayWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTaoVoiceOverlayWindow.swift; sourceTree = "<group>"; };
+		B40000000000000000000036 /* KeyTaoVoiceService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTaoVoiceService.swift; sourceTree = "<group>"; };
 		1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
 		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
 		331C807B294A618700263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
@@ -192,6 +200,10 @@
 				9D6B33DA290C4BCF8CFDFF02 /* KeyTaoStoreKitBilling.swift */,
 				B40000000000000000000020 /* KeyTaoIOSAppGroup.swift */,
 				B40000000000000000000022 /* KeyTaoIOSVoiceShared.swift */,
+				B40000000000000000000030 /* KeyTaoVoiceCore.swift */,
+				B40000000000000000000032 /* KeyTaoVoiceRecognizer.swift */,
+				B40000000000000000000034 /* KeyTaoVoiceOverlayWindow.swift */,
+				B40000000000000000000036 /* KeyTaoVoiceService.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
@@ -241,6 +253,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
 			buildPhases = (
+				B40000000000000000000038 /* Check KeyTao Speech Library */,
 				9740EEB61CF901F6004384FC /* Run Script */,
 				97C146EA1CF9000F007C117D /* Sources */,
 				97C146EB1CF9000F007C117D /* Frameworks */,
@@ -372,6 +385,18 @@
 			shellPath = /bin/sh;
 			shellScript = "/bin/bash \"$SRCROOT/scripts/bundle-rime.sh\"";
 		};
+		B40000000000000000000038 /* Check KeyTao Speech Library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ();
+			name = "Check KeyTao Speech Library";
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/bash \"$SRCROOT/scripts/check-speech-lib.sh\"";
+		};
 		B40000000000000000000018 /* Sign Simulator Keyboard */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -442,6 +467,10 @@
 				9D6B33DA290C4BCF8CFDFF01 /* KeyTaoStoreKitBilling.swift in Sources */,
 				B40000000000000000000021 /* KeyTaoIOSAppGroup.swift in Sources */,
 				B40000000000000000000023 /* KeyTaoIOSVoiceShared.swift in Sources */,
+				B40000000000000000000031 /* KeyTaoVoiceCore.swift in Sources */,
+				B40000000000000000000033 /* KeyTaoVoiceRecognizer.swift in Sources */,
+				B40000000000000000000035 /* KeyTaoVoiceOverlayWindow.swift in Sources */,
+				B40000000000000000000037 /* KeyTaoVoiceService.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 			);

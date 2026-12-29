@@ -50,7 +50,13 @@ if [ "${PRODUCT_NAME:?}" = "KeyTaoKeyboard" ]; then
     required+=("$CONFIG_DIR/keytao_ios_ime.json" "$CONFIG_DIR/keytao-logo.png" "$CONFIG_DIR/keytao_icons.ttf")
     required+=("$KEYBOARD_RESOURCES_DIR/emoji-keywords-zh.json" "$KEYBOARD_RESOURCES_DIR/LICENSE-UNICODE.txt")
 else
-    required+=("$KEYBOARD_YAML")
+    required+=(
+        "$KEYBOARD_YAML"
+        "$CONFIG_DIR/keytao_icons.ttf"
+        "$REPO_DIR/flutter_app/assets/licenses/ggml-LICENSE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/sensevoice-LICENSE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/sensevoice-model-NOTICE.txt"
+    )
 fi
 for source in "${required[@]}"; do
     if [ ! -f "$source" ]; then
@@ -76,4 +82,9 @@ if [ "$PRODUCT_NAME" = "KeyTaoKeyboard" ]; then
     fi
 else
     cp "$KEYBOARD_YAML" "$RESOURCES_DIR/default-keyboard.yaml"
+    cp "$CONFIG_DIR/keytao_icons.ttf" "$RESOURCES_DIR/"
+    cp "$REPO_DIR/flutter_app/assets/licenses/ggml-LICENSE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/sensevoice-LICENSE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/sensevoice-model-NOTICE.txt" \
+       "$RESOURCES_DIR/"
 fi

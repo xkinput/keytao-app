@@ -145,7 +145,10 @@ enum KeyTaoIOSBundledData {
     url.scheme?.lowercased() == "keytao" && url.host?.lowercased() == "ime"
   }
 
-  func receiveAppUrl(_ url: URL) -> Bool {
+  func receiveAppUrl(_ url: URL, in windowScene: UIWindowScene? = nil) -> Bool {
+    if KeyTaoVoiceService.shared.handleIncomingURL(url, in: windowScene) {
+      return true
+    }
     guard Self.isSupportedAppUrl(url) else {
       return false
     }
@@ -167,7 +170,15 @@ enum KeyTaoIOSBundledData {
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    if let url = launchOptions?[.url] as? URL, KeyTaoVoiceURL.isDictateURL(url) {
+      _ = KeyTaoVoiceService.shared.handleIncomingURL(url)
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func applicationWillTerminate(_ application: UIApplication) {
+    KeyTaoVoiceService.shared.handleWillTerminate()
+    super.applicationWillTerminate(application)
   }
 
   override func application(
@@ -262,6 +273,14 @@ enum KeyTaoIOSBundledData {
         shareThemeFile(call.arguments, result: result)
       case "previewKeySound":
         previewKeySound(call.arguments, result: result)
+      case "voiceStatus":
+        result(KeyTaoVoiceService.shared.voiceStatusDictionary())
+      case "setVoiceInputEnabled":
+        KeyTaoVoiceService.shared.setVoiceInputEnabled(call.arguments, result: result)
+      case "requestVoicePermission":
+        KeyTaoVoiceService.shared.requestVoicePermission(result: result)
+      case "endVoiceWarmSession":
+        KeyTaoVoiceService.shared.endVoiceWarmSession(result: result)
       default:
         result(FlutterMethodNotImplemented)
       }

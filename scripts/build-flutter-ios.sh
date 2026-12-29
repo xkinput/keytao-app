@@ -10,11 +10,12 @@ PUBSPEC_VERSION="$(awk '/^version:/ {print $2; exit}' "$PROJECT_DIR/flutter_app/
 VERSION="${PUBSPEC_VERSION%%+*}"
 BUILD_NUMBER="${PUBSPEC_VERSION##*+}"
 BUILD_FFI=true
+BUILD_SPEECH="auto"
 BILLING_CHANNEL="direct"
 
 usage() {
     cat <<EOF
-Usage: $0 [--version VERSION] [--build-number NUMBER] [--output-dir DIR] [--billing-channel direct|app_store] [--skip-ffi]
+Usage: $0 [--version VERSION] [--build-number NUMBER] [--output-dir DIR] [--billing-channel direct|app_store] [--skip-ffi] [--skip-speech|--rebuild-speech]
 
 Builds iOS release with --no-codesign and packages it with ad-hoc App Group
 entitlements for re-signing (no developer certificate or provisioning profile):
@@ -24,6 +25,8 @@ Requires Flutter, Xcode, the aarch64-apple-ios Rust target and an imported
 vendor/librime/ios/iphoneos-arm64 runtime. No librime download is performed.
 Set FLUTTER_BIN to an SDK's flutter executable if it is not on PATH.
 --skip-ffi reuses target/keytao-ios-runtime/iphoneos-arm64 prepared earlier.
+--skip-speech reuses target/keytao-ios-speech/iphoneos-arm64 without building it.
+--rebuild-speech forces rebuilding target/keytao-ios-speech/iphoneos-arm64.
 EOF
 }
 
@@ -35,6 +38,8 @@ while [ "$#" -gt 0 ]; do
         --output-dir) OUTPUT_DIR="${2:?--output-dir requires a value}"; shift 2 ;;
         --billing-channel) BILLING_CHANNEL="${2:?--billing-channel requires a value}"; shift 2 ;;
         --skip-ffi) BUILD_FFI=false; shift ;;
+        --skip-speech) BUILD_SPEECH="skip"; shift ;;
+        --rebuild-speech) BUILD_SPEECH="force"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -60,6 +65,15 @@ test -f "$PROJECT_DIR/target/keytao-ios-runtime/iphoneos-arm64/lib/libkeytao_cor
     die "missing staged keyboard FFI; run scripts/build-ios-ffi.sh --target aarch64-apple-ios --release"
 test -f "$PROJECT_DIR/target/keytao-ios-libjd/libjd-engine.a" || \
     die "missing staged libjd-engine; run scripts/build-ios-ffi.sh --target aarch64-apple-ios --release"
+
+SPEECH_LIB="$PROJECT_DIR/target/keytao-ios-speech/iphoneos-arm64/lib/libkeytao_speech.a"
+if [ "$BUILD_SPEECH" = "force" ] || { [ "$BUILD_SPEECH" = "auto" ] && [ ! -f "$SPEECH_LIB" ]; }; then
+    "$PROJECT_DIR/scripts/build-ios-speech.sh" --target aarch64-apple-ios --release
+elif [ -f "$SPEECH_LIB" ]; then
+    echo "==> Reusing staged iOS speech library: $SPEECH_LIB"
+fi
+test -f "$SPEECH_LIB" || \
+    die "missing staged iOS speech library; run scripts/build-ios-speech.sh --target aarch64-apple-ios --release"
 
 (
     cd "$PROJECT_DIR/flutter_app"
@@ -131,8 +145,51 @@ unzip -t "$WORK_DIR/$IPA_NAME" > "$WORK_DIR/zip-check.txt"
 unzip -Z1 "$WORK_DIR/$IPA_NAME" > "$WORK_DIR/manifest.txt"
 for entry in \
     Payload/KeyTao.app/KeyTao \
-    Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard; do
+    Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard \
+    Payload/KeyTao.app/keytao_icons.ttf \
+    Payload/KeyTao.app/ggml-LICENSE.txt \
+    Payload/KeyTao.app/sensevoice-LICENSE.txt \
+    Payload/KeyTao.app/sensevoice-model-NOTICE.txt \
+    Payload/KeyTao.app/Frameworks/App.framework/flutter_assets/assets/licenses/ggml-LICENSE.txt \
+    Payload/KeyTao.app/Frameworks/App.framework/flutter_assets/assets/licenses/sensevoice-LICENSE.txt \
+    Payload/KeyTao.app/Frameworks/App.framework/flutter_assets/assets/licenses/sensevoice-model-NOTICE.txt; do
     grep -Fx "$entry" "$WORK_DIR/manifest.txt" >/dev/null || die "missing IPA entry: $entry"
 done
+
+# Verify finished IPA contents: speech symbol only in main App, Info.plist voice keys, and notices.
+VERIFY_DIR="$WORK_DIR/ipa-verify"
+mkdir -p "$VERIFY_DIR"
+unzip -q "$WORK_DIR/$IPA_NAME" \
+    Payload/KeyTao.app/KeyTao \
+    Payload/KeyTao.app/Info.plist \
+    Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard \
+    Payload/KeyTao.app/ggml-LICENSE.txt \
+    Payload/KeyTao.app/sensevoice-LICENSE.txt \
+    Payload/KeyTao.app/sensevoice-model-NOTICE.txt \
+    -d "$VERIFY_DIR"
+
+app_speech_symbols="$(xcrun nm -jU "$VERIFY_DIR/Payload/KeyTao.app/KeyTao" 2>/dev/null || true)"
+grep -Fxq '_keytao_speech_open' <<<"$app_speech_symbols" || \
+    die "KeyTao.app binary in finished IPA is missing _keytao_speech_open"
+kb_speech_symbols="$(xcrun nm -jU "$VERIFY_DIR/Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard" 2>/dev/null || true)"
+if grep -Fq 'keytao_speech_' <<<"$kb_speech_symbols" || \
+   strings "$VERIFY_DIR/Payload/KeyTao.app/PlugIns/KeyTaoKeyboard.appex/KeyTaoKeyboard" | grep -Fq 'keytao_speech_open'; then
+    die "KeyTaoKeyboard.appex must never link libkeytao_speech.a"
+fi
+[ "$(plist_value "$VERIFY_DIR/Payload/KeyTao.app" NSMicrophoneUsageDescription)" = "用于语音输入，声音只在本机识别" ] || \
+    die "wrong or missing NSMicrophoneUsageDescription in IPA Info.plist"
+plist_value "$VERIFY_DIR/Payload/KeyTao.app" UIBackgroundModes | grep -Fq 'audio' || \
+    die "UIBackgroundModes in IPA Info.plist must include audio"
+grep -Fq 'The ggml authors' "$VERIFY_DIR/Payload/KeyTao.app/ggml-LICENSE.txt" || \
+    die "ggml license missing in IPA"
+grep -Fq 'Mozilla Foundation' "$VERIFY_DIR/Payload/KeyTao.app/ggml-LICENSE.txt" || \
+    die "llamafile notice missing in IPA ggml-LICENSE.txt"
+grep -Fq 'llamafile' "$VERIFY_DIR/Payload/KeyTao.app/ggml-LICENSE.txt" || \
+    die "llamafile reference missing in IPA ggml-LICENSE.txt"
+grep -Fq 'FunASR' "$VERIFY_DIR/Payload/KeyTao.app/sensevoice-LICENSE.txt" || \
+    die "SenseVoice license missing in IPA"
+grep -Fq 'SenseVoiceSmall' "$VERIFY_DIR/Payload/KeyTao.app/sensevoice-model-NOTICE.txt" || \
+    die "SenseVoice model notice missing in IPA"
+
 mv "$WORK_DIR/$IPA_NAME" "$OUTPUT_DIR/$IPA_NAME"
 echo "Created IPA for re-signing: $OUTPUT_DIR/$IPA_NAME"
