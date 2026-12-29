@@ -73,7 +73,70 @@ mod tests {
         assert_eq!(state.app_update_prereleases, None);
         assert_eq!(state.last_cloud_profile, None);
         assert_eq!(state.last_local_profile, None);
+        assert!(!state.upload_whole_profile);
+        assert_eq!(state.pending_apply, None);
         assert!(!state.reduce_motion);
+    }
+
+    #[test]
+    fn seen_and_base_invariant_on_load_drops_unpaired_field_and_preserves_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let prof = serde_json::json!({"version": 1, "active_scheme": null, "packages": [], "settings": {}});
+        // Only last_cloud_profile -> both load as None
+        fs::write(
+            dir.path().join(STATE_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "auth_token": "t",
+                "user": {"id": 7},
+                "onboarding_completed": true,
+                "legacy_imported": true,
+                "last_scheme_sync_at": "2026-12-29T00:00:00Z",
+                "last_cloud_profile": prof
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = AppState::load(dir.path()).unwrap();
+        assert_eq!(loaded.last_cloud_profile, None);
+        assert_eq!(loaded.last_local_profile, None);
+        assert_eq!(loaded.last_scheme_sync_at.as_deref(), Some("2026-12-29T00:00:00Z"));
+
+        // Only last_local_profile -> both load as None
+        fs::write(
+            dir.path().join(STATE_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "auth_token": "t",
+                "user": {"id": 7},
+                "onboarding_completed": true,
+                "legacy_imported": true,
+                "last_local_profile": prof
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = AppState::load(dir.path()).unwrap();
+        assert_eq!(loaded.last_cloud_profile, None);
+        assert_eq!(loaded.last_local_profile, None);
+
+        // Both present + upload_whole_profile + pending_apply -> all preserved
+        let state = AppState {
+            auth_token: Some("t".into()),
+            user: Some(serde_json::json!({"id": 7})),
+            onboarding_completed: true,
+            onboarding_initialized: true,
+            legacy_imported: true,
+            last_cloud_profile: Some(prof.clone()),
+            last_local_profile: Some(prof.clone()),
+            upload_whole_profile: true,
+            pending_apply: Some(PendingApply {
+                profile: prof.clone(),
+                offer: prof.clone(),
+                update_at: Some("2026-12-29T01:00:00Z".into()),
+            }),
+            ..AppState::default()
+        };
+        state.save(dir.path()).unwrap();
+        assert!(AppState::load(dir.path()).unwrap() == state);
     }
 
     #[test]
@@ -146,6 +209,14 @@ pub struct InstalledPackage {
     pub version: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingApply {
+    pub profile: serde_json::Value,
+    pub offer: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_at: Option<String>,
+}
+
 /// Transient in-memory revision counter excluded from persisted-state equality.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProfileRevision(pub u64);
@@ -209,6 +280,10 @@ pub struct AppState {
     pub last_local_profile: Option<serde_json::Value>,
     #[serde(default)]
     pub scheme_profile_dirty: bool,
+    #[serde(default)]
+    pub upload_whole_profile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_apply: Option<PendingApply>,
     #[serde(skip)]
     pub scheme_profile_revision: ProfileRevision,
     pub scheme_cloud_ids: BTreeMap<String, String>,
@@ -252,6 +327,10 @@ struct StoredAppState {
     #[serde(default)]
     scheme_profile_dirty: bool,
     #[serde(default)]
+    upload_whole_profile: bool,
+    #[serde(default)]
+    pending_apply: Option<PendingApply>,
+    #[serde(default)]
     scheme_cloud_ids: BTreeMap<String, String>,
     last_deploy: Option<crate::deploy::DeployRecord>,
     installed_scheme: Option<String>,
@@ -275,6 +354,12 @@ impl From<StoredAppState> for AppState {
                 (packages, state.installed_scheme)
             }
         };
+        // Invariant: base exists iff seen exists. A file with only one loads as neither.
+        let (last_cloud_profile, last_local_profile) =
+            match (state.last_cloud_profile, state.last_local_profile) {
+                (Some(seen), Some(base)) => (Some(seen), Some(base)),
+                _ => (None, None),
+            };
         Self {
             auth_token: state.auth_token,
             user: state.user,
@@ -296,9 +381,11 @@ impl From<StoredAppState> for AppState {
             follow_account_sync: state.follow_account_sync,
             synced_schemes: state.synced_schemes,
             last_scheme_sync_at: state.last_scheme_sync_at,
-            last_cloud_profile: state.last_cloud_profile,
-            last_local_profile: state.last_local_profile,
+            last_cloud_profile,
+            last_local_profile,
             scheme_profile_dirty: state.scheme_profile_dirty,
+            upload_whole_profile: state.upload_whole_profile,
+            pending_apply: state.pending_apply,
             scheme_profile_revision: ProfileRevision::default(),
             scheme_cloud_ids: state.scheme_cloud_ids,
             last_deploy: state.last_deploy,

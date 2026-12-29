@@ -268,6 +268,32 @@ pub(crate) fn filter_base(
     from_parts(&filtered)
 }
 
+/// Base on silent first contact after an upgrade from an older App when the
+/// cloud has not moved and local state is dirty: the cloud's values for the
+/// parts this device has.
+pub(crate) fn cloud_base_for_local(raw_local: &Value, cloud: &Value) -> Value {
+    let local_parts = parts(raw_local);
+    let cloud_parts = parts(cloud);
+    let filtered: BTreeMap<String, Value> = cloud_parts
+        .into_iter()
+        .filter(|(k, _)| local_parts.contains_key(k))
+        .collect();
+    from_parts(&filtered)
+}
+
+/// Add or update one part in `base` from `raw_local`, if `base` exists.
+pub(crate) fn put_part_in_base(base: &mut Option<Value>, raw_local: &Value, part_key: &str) {
+    let Some(existing) = base.as_ref() else {
+        return;
+    };
+    let mut base_parts = parts(existing);
+    let local_parts = parts(raw_local);
+    if let Some(value) = local_parts.get(part_key) {
+        base_parts.insert(part_key.to_owned(), value.clone());
+    }
+    *base = Some(from_parts(&base_parts));
+}
+
 /// Base update when accepting an offer while an own change is waiting:
 /// keep `old_base` for all parts outside the offer, and set only the offer's
 /// parts to what the device currently has in `raw_local`.

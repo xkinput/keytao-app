@@ -102,6 +102,7 @@ async fn download_scheme_package_with<Fetch, FetchFuture, Download, DownloadFutu
     core: &Core,
     scheme_key: &str,
     user_root: &Path,
+    from_sync: bool,
     fetch: Fetch,
     download: Download,
 ) -> Result<u64, CoreError>
@@ -124,6 +125,7 @@ where
             BufReader::new(fs::File::open(&archive_path)?),
             user_root,
             Some(&url),
+            from_sync,
         )?;
         core.emit(crate::CoreEvent::InstallProgress(
             crate::events::InstallProgress {
@@ -144,7 +146,7 @@ pub async fn download_scheme_package(
     scheme_key: &str,
     user_root: &Path,
 ) -> Result<(), CoreError> {
-    download_scheme_package_tracked(core, scheme_key, user_root)
+    download_scheme_package_tracked(core, scheme_key, user_root, false)
         .await
         .map(|_| ())
 }
@@ -153,15 +155,17 @@ pub(crate) async fn download_scheme_package_tracked(
     core: &Core,
     scheme_key: &str,
     user_root: &Path,
+    from_sync: bool,
 ) -> Result<u64, CoreError> {
     let scope = AppOperation::scope("download_scheme_package");
-    scope.finish(download_scheme_package_inner(core, scheme_key, user_root).await)
+    scope.finish(download_scheme_package_inner(core, scheme_key, user_root, from_sync).await)
 }
 
 async fn download_scheme_package_inner(
     core: &Core,
     scheme_key: &str,
     user_root: &Path,
+    from_sync: bool,
 ) -> Result<u64, CoreError> {
     let migration_delta = crate::package_migration::ensure_before_write_tracked(core, user_root).await?;
     if crate::scheme::is_local_scheme_key(scheme_key) {
@@ -178,6 +182,7 @@ async fn download_scheme_package_inner(
         core,
         scheme_key,
         user_root,
+        from_sync,
         || async {
             let entry = crate::cdn::scheme_entry(scheme_key).await.map_err(CoreError::Other)?;
             Ok((entry.version, entry.file.url))
@@ -432,6 +437,7 @@ pub(crate) fn store_cloud_archive_reader(
         reader,
         user_root,
         origin,
+        false,
     )
     .map(|(key, _)| key)
 }
@@ -446,6 +452,7 @@ pub(crate) fn store_cloud_archive_reader_tracked(
     reader: impl Read + Seek,
     user_root: &Path,
     origin: Option<&str>,
+    from_sync: bool,
 ) -> Result<(String, u64), CoreError> {
     AppOperation::run("store_cloud_archive", || {
         store_cloud_archive_reader_inner(
@@ -457,6 +464,7 @@ pub(crate) fn store_cloud_archive_reader_tracked(
             reader,
             user_root,
             origin,
+            from_sync,
         )
     })
 }
@@ -471,6 +479,7 @@ fn store_cloud_archive_reader_inner(
     reader: impl Read + Seek,
     user_root: &Path,
     origin: Option<&str>,
+    from_sync: bool,
 ) -> Result<(String, u64), CoreError> {
     let scheme_key = crate::scheme::validate_scheme_key(scheme_key).map_err(CoreError::Other)?;
     let store = PackageStore::new(core);
@@ -575,17 +584,34 @@ fn store_cloud_archive_reader_inner(
     };
     fs::create_dir_all(&dir)?;
     store.write_downloaded_archive(reader, &meta, origin)?;
-    let (_, revision_delta) = core.update_state_with_revision_delta(|state| {
-        state.installed_packages.insert(
-            scheme_key.into(),
-            crate::state::InstalledPackage {
-                version: version.map(str::to_owned),
-            },
-        );
-        if source == "official" && !preserve_cloud_id {
-            state.scheme_cloud_ids.remove(scheme_key);
-        }
-    })?;
+    let (_, revision_delta) = core.update_state_with_post(
+        |state| {
+            state.installed_packages.insert(
+                scheme_key.into(),
+                crate::state::InstalledPackage {
+                    version: version.map(str::to_owned),
+                },
+            );
+            if source == "official" && !preserve_cloud_id {
+                state.scheme_cloud_ids.remove(scheme_key);
+            }
+        },
+        |before, next, ()| {
+            if from_sync {
+                next.scheme_profile_dirty = before.scheme_profile_dirty;
+                if next.last_local_profile.is_some() {
+                    let raw_local =
+                        crate::scheme_sync::export_raw_local_profile_from_state(core, next)?;
+                    crate::profile_parts::put_part_in_base(
+                        &mut next.last_local_profile,
+                        &raw_local,
+                        &format!("package:{scheme_key}"),
+                    );
+                }
+            }
+            Ok(())
+        },
+    )?;
     drop(store_guard);
     crate::user_words::remember_reconciliation(core, scheme_key, user_root, false);
     Ok((key, revision_delta))
@@ -2016,6 +2042,7 @@ end
             &core,
             "keytao",
             &root,
+            false,
             || std::future::ready(Ok(("v2".into(), "local-source".into()))),
             |_| std::future::ready(Ok(archive.to_string_lossy().into_owned())),
         )
@@ -2055,6 +2082,7 @@ end
             &core,
             "xmjd",
             &rime,
+            false,
             || std::future::ready(Ok(("20261105".into(), "local-source".into()))),
             |_| std::future::ready(Ok(archive.to_string_lossy().into_owned())),
         )
@@ -2125,6 +2153,7 @@ end
                 &core,
                 "txjx",
                 &root,
+                false,
                 || std::future::ready(Ok(("v2".into(), "local".into()))),
                 |_| std::future::ready(Ok(archive.to_string_lossy().into_owned())),
             )
@@ -2182,6 +2211,7 @@ end
                 &core,
                 "txjx",
                 &dir.path().join("rime"),
+                false,
                 || std::future::ready(Ok(("v2".into(), "local".into()))),
                 |_| std::future::ready(Ok(archive.to_string_lossy().into_owned())),
             )
@@ -2242,6 +2272,7 @@ end
             &core,
             "txjx",
             &root,
+            false,
             || std::future::ready(Ok(("v2".into(), "local".into()))),
             |_| std::future::ready(Ok(archive.to_string_lossy().into_owned())),
         )

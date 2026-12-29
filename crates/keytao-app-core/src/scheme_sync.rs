@@ -91,15 +91,49 @@ fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Val
     Ok(profile)
 }
 
-pub(crate) fn build_upload_profile(
+// Sync state table (seen & base always exist together: "-" = both None, "S/B" = both Some).
+// Every row corresponds to a case in `fixtures/profile_sync_state_cases.json`.
+//
+// event                              | seen/base | sync | dirty | whole | pend | -> seen'/base' | dirty' | whole' | pend'
+// -----------------------------------+-----------+------+-------+-------+------+----------------+--------+--------+------
+// own change (settings/pkg/active)   | any       | any  | any   | w     | p    | same           | true   | w      | p
+// sync pkg install (from_sync)       | - / S/B   | any  | d     | w     | p    | - / S/(B+pkg)  | d      | w      | p
+// manual upload flag (_upload_whole) | any       | any  | any   | any   | p    | same           | true   | true   | p
+// step a finish (_packages_only)     | any       | any  | d     | w     | any  | same           | d      | w      | Some
+// clear pending / switch sync off    | any       | any  | d     | w     | any  | same           | d      | w      | None
+// account change / logout            | any       | any  | any   | any   | any  | - (sync=None)  | false  | false  | None
+// upload ok (rev match / in-flight)  | any       | any  | any   | any   | any  | M/L            | !match | false* | None
+// first contact: accept/refuse (ok)  | -         | any  | any   | false | any  | C/filter(L,C)  | false  | false  | None
+// first contact: accept/ref (w|!rev) | -         | any  | any   | w     | any  | C/filter(L,C)  | true   | w      | None
+// first contact: silent, sync=None   | -         | None | any   | false | any  | C/filter(L,C)  | false  | false  | None
+// first contact: silent, moved|clean | -         | Some | d     | false | any  | C/filter(L,C)  | false  | false  | None
+// first contact: silent, same&dirty  | -         | Some | true  | w     | any  | C/cloud(L,C)   | true   | w      | None
+// ack accept (clean, rev, !whole)    | S/B       | Some | false | false | any  | C/filter(L,C,B)| false  | false  | None
+// ack accept (dirty|whole, rev)      | S/B       | Some | d     | w     | any  | C/upd(B,L,O)   | true   | w      | None
+// ack accept (!rev, concurrent)      | S/B       | Some | any   | w     | any  | C/B            | true   | w      | None
+// ack refuse/silent (clean, !whole)  | S/B       | Some | false | false | any  | C/filter(L,C,B)| false  | false  | None
+// ack refuse/silent (dirty|whole)    | S/B       | Some | d     | w     | any  | C/B            | true   | w      | None
+// revision ack only (no profile,rev) | - / S/B   | any  | any   | false | p    | - / S/filter   | false  | false  | p
+// wrong account / export fails       | any       | any  | d     | w     | p    | same (or Err)  | d      | w      | p
+// (*upload clears whole only when the finished PUT itself was started with whole=true)
+
+pub(crate) fn merge(
     platform: crate::Platform,
     raw_local: &Value,
     base: Option<&Value>,
     seen: Option<&Value>,
+    upload_whole_profile: bool,
 ) -> Value {
-    let mut out = match (base, seen) {
-        (Some(base), Some(seen)) => profile_parts::merge_profiles(raw_local, base, seen),
-        _ => raw_local.clone(),
+    let mut out = if upload_whole_profile {
+        raw_local.clone()
+    } else {
+        match (base, seen) {
+            (Some(base), Some(seen)) => profile_parts::merge_profiles(raw_local, base, seen),
+            (None, None) => raw_local.clone(),
+            // Invariant 2 prevents seen without base; never send the whole device without the flag.
+            (None, Some(seen)) => seen.clone(),
+            (Some(_), None) => raw_local.clone(),
+        }
     };
     let settings = out
         .as_object_mut()
@@ -108,6 +142,129 @@ pub(crate) fn build_upload_profile(
         .unwrap_or_else(|| json!({}));
     out["settings"] = fill_foreign_settings(platform, settings, seen);
     out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckKind {
+    Accept,
+    Refusal,
+    Silent,
+}
+
+fn cloud_is_newer(cloud_at: &str, synced_at: &str) -> bool {
+    if cloud_at == synced_at {
+        return false;
+    }
+    match (
+        time::OffsetDateTime::parse(cloud_at, &time::format_description::well_known::Rfc3339),
+        time::OffsetDateTime::parse(synced_at, &time::format_description::well_known::Rfc3339),
+    ) {
+        (Ok(cloud), Ok(synced)) => cloud > synced,
+        _ => true,
+    }
+}
+
+fn first_contact(
+    core: &Core,
+    before: &crate::AppState,
+    next: &mut crate::AppState,
+    cloud: &Value,
+    cloud_at: &str,
+    kind: AckKind,
+    rev_matches: bool,
+) -> Result<(), CoreError> {
+    let raw_local = export_raw_local_profile_from_state(core, next)?;
+    let cloud_not_moved = before
+        .last_scheme_sync_at
+        .as_deref()
+        .is_some_and(|prev| !cloud_is_newer(cloud_at, prev));
+    let upgrade_silent_dirty =
+        kind == AckKind::Silent && cloud_not_moved && next.scheme_profile_dirty;
+    next.last_scheme_sync_at = Some(cloud_at.to_owned());
+    next.last_cloud_profile = Some(cloud.clone());
+    next.pending_apply = None;
+    if upgrade_silent_dirty {
+        next.last_local_profile = Some(profile_parts::cloud_base_for_local(&raw_local, cloud));
+        next.scheme_profile_dirty = true;
+    } else {
+        next.last_local_profile = Some(profile_parts::filter_base(&raw_local, Some(cloud), None));
+        next.scheme_profile_dirty = next.upload_whole_profile || !rev_matches;
+    }
+    Ok(())
+}
+
+fn acknowledge(
+    core: &Core,
+    before: &crate::AppState,
+    next: &mut crate::AppState,
+    cloud: Option<(&Value, &str)>,
+    offer: Option<&Value>,
+    kind: AckKind,
+    rev_matches: bool,
+) -> Result<(), CoreError> {
+    if let Some((cloud, cloud_at)) = cloud {
+        if before.last_cloud_profile.is_none() {
+            return first_contact(core, before, next, cloud, cloud_at, kind, rev_matches);
+        }
+        next.last_scheme_sync_at = Some(cloud_at.to_owned());
+        next.last_cloud_profile = Some(cloud.clone());
+        next.pending_apply = None;
+        match kind {
+            AckKind::Accept => {
+                if !before.scheme_profile_dirty && rev_matches && !next.upload_whole_profile {
+                    next.scheme_profile_dirty = false;
+                    let raw_local = export_raw_local_profile_from_state(core, next)?;
+                    next.last_local_profile = Some(profile_parts::filter_base(
+                        &raw_local,
+                        Some(cloud),
+                        before.last_local_profile.as_ref(),
+                    ));
+                } else {
+                    next.scheme_profile_dirty = true;
+                    if rev_matches {
+                        let raw_local = export_raw_local_profile_from_state(core, next)?;
+                        let eff_offer = offer.unwrap_or(cloud);
+                        next.last_local_profile = profile_parts::update_base_with_offer(
+                            before.last_local_profile.as_ref(),
+                            &raw_local,
+                            eff_offer,
+                        );
+                    }
+                }
+            }
+            AckKind::Refusal | AckKind::Silent => {
+                if next.upload_whole_profile {
+                    next.scheme_profile_dirty = true;
+                }
+                if !next.scheme_profile_dirty {
+                    let raw_local = export_raw_local_profile_from_state(core, next)?;
+                    next.last_local_profile = Some(profile_parts::filter_base(
+                        &raw_local,
+                        Some(cloud),
+                        before.last_local_profile.as_ref(),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if kind == AckKind::Accept {
+        next.pending_apply = None;
+        if !before.scheme_profile_dirty && rev_matches && !next.upload_whole_profile {
+            next.scheme_profile_dirty = false;
+        }
+    } else if rev_matches && !next.upload_whole_profile {
+        next.scheme_profile_dirty = false;
+    }
+    if !next.scheme_profile_dirty && next.last_cloud_profile.is_some() {
+        let raw_local = export_raw_local_profile_from_state(core, next)?;
+        next.last_local_profile = Some(profile_parts::filter_base(
+            &raw_local,
+            next.last_cloud_profile.as_ref(),
+            before.last_local_profile.as_ref(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn fill_foreign_settings(
@@ -544,75 +701,21 @@ struct AckOutcome {
     account_changed: bool,
 }
 
-fn acknowledge_in_state(
-    state: &mut crate::AppState,
-    expected_revision: u64,
-    expected_account: Option<i64>,
-    sync_at: Option<&str>,
-    seen_profile: Option<&Value>,
-) -> AckOutcome {
-    if expected_account.is_none() || state.authenticated_account_id() != expected_account {
-        return AckOutcome {
-            dirty: state.scheme_profile_dirty,
-            account_changed: true,
-        };
+fn merge_applied_local_settings(local_settings: &Value, overlaid: &Value) -> Value {
+    let mut out = sanitize_settings(local_settings);
+    if !out.is_object() {
+        out = json!({});
     }
-    if let Some(ts) = sync_at.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 64) {
-        state.last_scheme_sync_at = Some(ts.to_owned());
-        if let Some(profile) = seen_profile {
-            state.last_cloud_profile = Some(profile.clone());
+    if let (Some(dst), Some(src)) = (out.as_object_mut(), overlaid.as_object()) {
+        for key in ["hidden_schemes", "custom_git_schemes", "scheme_library"] {
+            if let Some(val) = src.get(key) {
+                dst.insert(key.to_owned(), val.clone());
+            } else if key == "hidden_schemes" {
+                dst.remove(key);
+            }
         }
     }
-    if state.scheme_profile_revision.get() == expected_revision {
-        state.scheme_profile_dirty = false;
-    }
-    AckOutcome {
-        dirty: state.scheme_profile_dirty,
-        account_changed: false,
-    }
-}
-
-fn refresh_base_at_clean_ack(
-    core: &Core,
-    before: &crate::AppState,
-    next: &mut crate::AppState,
-) {
-    if next.last_cloud_profile.is_none() {
-        return;
-    }
-    match export_raw_local_profile_from_state(core, next) {
-        Ok(raw_local) => {
-            next.last_local_profile = Some(profile_parts::filter_base(
-                &raw_local,
-                next.last_cloud_profile.as_ref(),
-                before.last_local_profile.as_ref(),
-            ));
-        }
-        Err(_) => {
-            next.last_local_profile = None;
-        }
-    }
-}
-
-fn update_base_with_offer_in_state(
-    core: &Core,
-    before: &crate::AppState,
-    next: &mut crate::AppState,
-    offer: &Value,
-) {
-    if before.last_local_profile.is_none() {
-        next.last_local_profile = None;
-        return;
-    }
-    next.last_local_profile = export_raw_local_profile_from_state(core, next)
-        .ok()
-        .and_then(|raw_local| {
-            profile_parts::update_base_with_offer(
-                before.last_local_profile.as_ref(),
-                &raw_local,
-                offer,
-            )
-        });
+    out
 }
 
 fn sync_state_from(state: &crate::AppState) -> Value {
@@ -622,6 +725,7 @@ fn sync_state_from(state: &crate::AppState) -> Value {
         "synced_schemes": state.synced_schemes,
         "last_sync_at": state.last_scheme_sync_at,
         "last_cloud_profile": state.last_cloud_profile,
+        "pending_apply": state.pending_apply,
         "profile_dirty": state.scheme_profile_dirty,
         "revision": state.scheme_profile_revision.get(),
     })
@@ -629,6 +733,16 @@ fn sync_state_from(state: &crate::AppState) -> Value {
 
 pub fn sync_state(core: &Core) -> Value {
     sync_state_from(&core.state())
+}
+
+enum PrefsPost {
+    None,
+    Ack {
+        cloud: Option<(Value, String)>,
+        kind: AckKind,
+        rev_matches: bool,
+    },
+    UpdateBaseWithOffer(Value),
 }
 
 pub fn set_preferences(
@@ -661,10 +775,21 @@ pub fn set_preferences(
     let (snapshot, _) = core.update_state_with_post(
         |state| {
             was_dirty = state.scheme_profile_dirty;
-            let mut acked = false;
-            let mut apply_base_offer = false;
+            let ack_account = settings
+                .as_ref()
+                .and_then(|s| s.get("_ack_account"))
+                .and_then(Value::as_i64)
+                .filter(|id| *id > 0);
+            if let Some(expected) = ack_account
+                && state.authenticated_account_id() != Some(expected)
+            {
+                return PrefsPost::None;
+            }
             if let Some(follow) = follow {
                 state.follow_account_sync = follow;
+                if !follow {
+                    state.pending_apply = None;
+                }
             }
             if let (Some(key), Some(sync)) = (scheme_key, sync) {
                 if sync {
@@ -673,111 +798,127 @@ pub fn set_preferences(
                     state.synced_schemes.remove(key);
                 }
             }
-            if let Some(mut settings) = settings {
-                let mark_dirty =
-                    settings.get("_sync_dirty").and_then(Value::as_bool) == Some(true);
-                let drop_base =
-                    settings.get("_drop_base").and_then(Value::as_bool) == Some(true);
-                let ack_sync_at = settings
-                    .get("_ack_sync_at")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty() && v.len() <= 64)
-                    .map(str::to_owned);
-                let ack_revision = settings.get("_ack_revision").and_then(Value::as_u64);
-                let ack_account = settings
-                    .get("_ack_account")
-                    .and_then(Value::as_i64)
-                    .filter(|id| *id > 0);
-                let meta_only = settings
-                    .get("_meta_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(map) = settings.as_object_mut() {
-                    map.remove("_sync_dirty");
-                    map.remove("_drop_base");
-                    map.remove("_ack_sync_at");
-                    map.remove("_ack_revision");
-                    map.remove("_ack_account");
-                    map.remove("_meta_only");
-                }
-                if meta_only {
-                    if let Some(rev) = ack_revision {
-                        let outcome = acknowledge_in_state(
-                            state,
-                            rev,
-                            ack_account,
-                            ack_sync_at.as_deref(),
-                            ack_profile.as_ref(),
-                        );
-                        if !outcome.account_changed {
-                            acked = true;
-                        }
+            let Some(mut settings) = settings else {
+                return PrefsPost::None;
+            };
+            let mark_dirty =
+                settings.get("_sync_dirty").and_then(Value::as_bool) == Some(true);
+            let upload_whole =
+                settings.get("_upload_whole").and_then(Value::as_bool) == Some(true);
+            let clear_pending =
+                settings.get("_clear_pending_apply").and_then(Value::as_bool) == Some(true);
+            let ack_sync_at = settings
+                .get("_ack_sync_at")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= 64)
+                .map(str::to_owned);
+            let ack_revision = settings.get("_ack_revision").and_then(Value::as_u64);
+            let ack_kind = match settings.get("_ack_kind").and_then(Value::as_str) {
+                Some("refusal") => AckKind::Refusal,
+                Some("silent") => AckKind::Silent,
+                _ => {
+                    if ack_revision.is_some() {
+                        AckKind::Refusal
                     } else {
-                        if let Some(expected) = ack_account
-                            && state.authenticated_account_id() != Some(expected)
-                        {
-                            return (false, false);
-                        }
-                        if drop_base {
-                            state.last_local_profile = None;
-                            state.scheme_profile_dirty = true;
-                            state.scheme_profile_revision.bump();
-                        }
-                        if let Some(ts) = ack_sync_at
-                            && ack_account.is_some()
-                        {
-                            state.last_scheme_sync_at = Some(ts);
-                            if let Some(profile) = ack_profile {
-                                state.last_cloud_profile = Some(profile);
-                            }
-                            acked = true;
-                        }
-                        if mark_dirty {
-                            state.scheme_profile_dirty = true;
-                            state.scheme_profile_revision.bump();
-                        }
-                        if base_offer.is_some()
-                            && ack_account
-                                .is_some_and(|id| state.authenticated_account_id() == Some(id))
-                        {
-                            apply_base_offer = true;
-                        }
-                    }
-                } else {
-                    if let Some(ts) = ack_sync_at
-                        && ack_account
-                            .is_some_and(|id| state.authenticated_account_id() == Some(id))
-                    {
-                        state.last_scheme_sync_at = Some(ts);
-                        if let Some(profile) = ack_profile {
-                            state.last_cloud_profile = Some(profile);
-                        }
-                        acked = true;
-                    }
-                    state.scheme_sync_settings = sanitize_settings(&settings);
-                    if mark_dirty {
-                        state.scheme_profile_dirty = true;
-                        state.scheme_profile_revision.bump();
-                    }
-                    if base_offer.is_some()
-                        && ack_account
-                            .is_some_and(|id| state.authenticated_account_id() == Some(id))
-                    {
-                        apply_base_offer = true;
+                        AckKind::Silent
                     }
                 }
+            };
+            let meta_only = settings
+                .get("_meta_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(map) = settings.as_object_mut() {
+                for key in [
+                    "_sync_dirty",
+                    "_upload_whole",
+                    "_clear_pending_apply",
+                    "_ack_sync_at",
+                    "_ack_revision",
+                    "_ack_account",
+                    "_ack_kind",
+                    "_meta_only",
+                ] {
+                    map.remove(key);
+                }
             }
-            (acked, apply_base_offer)
-        },
-        |before, next, (acked, apply_base_offer)| {
-            if apply_base_offer
-                && let Some(offer) = base_offer.as_ref()
+            let account_ok = ack_account
+                .is_some_and(|id| state.authenticated_account_id() == Some(id));
+            let before_rev = state.scheme_profile_revision.get();
+            if !meta_only {
+                state.scheme_sync_settings = sanitize_settings(&settings);
+            }
+            if upload_whole && account_ok {
+                state.upload_whole_profile = true;
+                state.scheme_profile_dirty = true;
+                state.scheme_profile_revision.bump();
+            }
+            if clear_pending && account_ok {
+                state.pending_apply = None;
+            }
+            if mark_dirty {
+                state.scheme_profile_dirty = true;
+                state.scheme_profile_revision.bump();
+            }
+            if let Some(offer) = base_offer
+                && account_ok
             {
-                update_base_with_offer_in_state(core, before, next, offer);
-            } else if acked && !next.scheme_profile_dirty {
-                refresh_base_at_clean_ack(core, before, next);
+                return PrefsPost::UpdateBaseWithOffer(offer);
             }
+            if !account_ok {
+                return PrefsPost::None;
+            }
+            if let (Some(ts), Some(profile)) = (ack_sync_at.as_ref(), ack_profile) {
+                let rev_matches = ack_revision.is_none_or(|rev| before_rev == rev);
+                return PrefsPost::Ack {
+                    cloud: Some((profile, ts.clone())),
+                    kind: ack_kind,
+                    rev_matches,
+                };
+            }
+            if let Some(rev) = ack_revision {
+                if let Some(ts) = ack_sync_at {
+                    state.last_scheme_sync_at = Some(ts);
+                }
+                let rev_matches = before_rev == rev && (meta_only || !was_dirty);
+                return PrefsPost::Ack {
+                    cloud: None,
+                    kind: ack_kind,
+                    rev_matches,
+                };
+            }
+            if let Some(ts) = ack_sync_at {
+                state.last_scheme_sync_at = Some(ts);
+            }
+            PrefsPost::None
+        },
+        |before, next, action| match action {
+            PrefsPost::None => Ok(()),
+            PrefsPost::UpdateBaseWithOffer(offer) => {
+                if before.last_local_profile.is_some() {
+                    let raw_local = export_raw_local_profile_from_state(core, next)?;
+                    next.last_local_profile = profile_parts::update_base_with_offer(
+                        before.last_local_profile.as_ref(),
+                        &raw_local,
+                        &offer,
+                    );
+                }
+                Ok(())
+            }
+            PrefsPost::Ack {
+                cloud,
+                kind,
+                rev_matches,
+            } => acknowledge(
+                core,
+                before,
+                next,
+                cloud.as_ref().map(|(p, ts)| (p, ts.as_str())),
+                None,
+                kind,
+                rev_matches,
+            ),
         },
     )?;
     let mut output = sync_state_from(&snapshot);
@@ -852,6 +993,10 @@ pub async fn apply_profile_at(
     let raw_offer = profile
         .as_object_mut()
         .and_then(|map| map.remove("_offer"));
+    let local_settings = profile
+        .as_object_mut()
+        .and_then(|map| map.remove("_local_settings"))
+        .filter(|value| value.is_object());
     let packages_only = profile
         .as_object_mut()
         .and_then(|map| map.remove("_packages_only"))
@@ -871,7 +1016,6 @@ pub async fn apply_profile_at(
         base_revision.unwrap_or_else(|| initial.scheme_profile_revision.get());
     let mut skipped = Vec::new();
     let mut cloud_packages = None;
-    let mut pkg_err = None;
     if account.is_some() {
         for package in &offer.packages {
             let current = core.state();
@@ -883,13 +1027,7 @@ pub async fn apply_profile_at(
             }
             if package.source.starts_with("cloud:") || package.source.starts_with("cloud-sha256:") {
                 if cloud_packages.is_none() {
-                    match crate::cloud_packages::list_at(core, api_base).await {
-                        Ok(list) => cloud_packages = Some(list),
-                        Err(err) => {
-                            pkg_err = Some(err);
-                            break;
-                        }
-                    }
+                    cloud_packages = Some(crate::cloud_packages::list_at(core, api_base).await?);
                 }
                 let Some(cloud) = cloud_packages.as_ref().unwrap().iter().find(|cloud| {
                     cloud.scheme_key == package.scheme_key
@@ -902,56 +1040,33 @@ pub async fn apply_profile_at(
                                 .strip_prefix("cloud-sha256:")
                                 .is_some_and(|sha| cloud.sha256.eq_ignore_ascii_case(sha)))
                 }) else {
-                    pkg_err = Some(CoreError::Other(
+                    return Err(CoreError::Other(
                         "云端方案来源不匹配，请先上传方案包".into(),
                     ));
-                    break;
                 };
-                match crate::cloud_packages::download_at_tracked(
+                let delta = crate::cloud_packages::download_at_tracked(
                     core,
                     &cloud.id,
                     user_root,
                     api_base,
+                    true,
                 )
-                .await
-                {
-                    Ok(delta) => expected_revision = expected_revision.wrapping_add(delta),
-                    Err(err) => {
-                        pkg_err = Some(err);
-                        break;
-                    }
-                }
+                .await?;
+                expected_revision = expected_revision.wrapping_add(delta);
             } else if crate::scheme::is_local_scheme_key(&package.scheme_key) {
                 tracing::warn!(scheme_key = %package.scheme_key, "Skipping local package that has not been uploaded");
                 skipped.push(package.scheme_key.clone());
             } else {
-                match crate::packages::download_scheme_package_tracked(
+                let delta = crate::packages::download_scheme_package_tracked(
                     core,
                     &package.scheme_key,
                     user_root,
+                    true,
                 )
-                .await
-                {
-                    Ok(delta) => expected_revision = expected_revision.wrapping_add(delta),
-                    Err(err) => {
-                        pkg_err = Some(err);
-                        break;
-                    }
-                }
+                .await?;
+                expected_revision = expected_revision.wrapping_add(delta);
             }
         }
-    }
-    if let Some(err) = pkg_err {
-        if !was_dirty && account.is_some() {
-            let _ = core.update_state(|state| {
-                if state.authenticated_account_id() == account
-                    && state.scheme_profile_revision.get() == expected_revision
-                {
-                    state.scheme_profile_dirty = false;
-                }
-            });
-        }
-        return Err(err);
     }
     if packages_only {
         let mut account_changed = false;
@@ -961,11 +1076,12 @@ pub async fn apply_profile_at(
                 account_changed = true;
                 return;
             }
-            let rev_matches = state.scheme_profile_revision.get() == expected_revision;
-            concurrent_change = !rev_matches;
-            if !was_dirty && rev_matches {
-                state.scheme_profile_dirty = false;
-            }
+            concurrent_change = state.scheme_profile_revision.get() != expected_revision;
+            state.pending_apply = Some(crate::state::PendingApply {
+                profile: applied_cloud_profile.clone(),
+                offer: offer_value.clone(),
+                update_at: cloud_update_at.clone(),
+            });
         })?;
         return Ok(json!({
             "skipped": skipped,
@@ -982,36 +1098,37 @@ pub async fn apply_profile_at(
         |state| {
             if account.is_none() || state.authenticated_account_id() != account {
                 account_changed = true;
-                return (true, false, false);
+                return (true, false);
             }
-            let first_decision = state.last_cloud_profile.is_none();
             let rev_matches = state.scheme_profile_revision.get() == expected_revision;
             concurrent_change = !rev_matches;
-            state.scheme_sync_settings =
+            let overlaid =
                 profile_parts::overlay_offer_settings(&state.scheme_sync_settings, &offer_value);
-            if let Some(ts) = cloud_update_at
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty() && v.len() <= 64)
+            state.scheme_sync_settings = if rev_matches
+                && let Some(local_settings) = local_settings.as_ref()
             {
-                state.last_scheme_sync_at = Some(ts.to_owned());
-                state.last_cloud_profile = Some(applied_cloud_profile.clone());
-            }
-            (false, rev_matches, first_decision)
+                merge_applied_local_settings(local_settings, &overlaid)
+            } else {
+                overlaid
+            };
+            state.pending_apply = None;
+            (false, rev_matches)
         },
-        |before, next, (changed, rev_matches, first_decision)| {
+        |before, next, (changed, rev_matches)| {
             if changed {
-                return;
+                return Ok(());
             }
-            let became_seen = first_decision && next.last_cloud_profile.is_some();
-            if (!was_dirty || became_seen) && rev_matches {
-                next.scheme_profile_dirty = false;
-            }
-            if !next.scheme_profile_dirty {
-                refresh_base_at_clean_ack(core, before, next);
-            } else if was_dirty && rev_matches {
-                update_base_with_offer_in_state(core, before, next, &offer_value);
-            }
+            acknowledge(
+                core,
+                before,
+                next,
+                cloud_update_at
+                    .as_deref()
+                    .map(|ts| (&applied_cloud_profile, ts)),
+                Some(&offer_value),
+                AckKind::Accept,
+                rev_matches,
+            )
         },
     )?;
     let active_scheme = (!account_changed)
@@ -1024,6 +1141,7 @@ pub async fn apply_profile_at(
         "skipped": skipped,
         "dirty": final_state.scheme_profile_dirty,
         "was_dirty": was_dirty,
+        "revision": final_state.scheme_profile_revision.get(),
         "concurrent_change": concurrent_change,
         "account_changed": account_changed,
     }))
@@ -1046,20 +1164,22 @@ pub async fn apply_profile(
 }
 
 pub(crate) async fn upload_profile_at(core: &Core, api_base: &str) -> Result<Value, CoreError> {
-    let (raw_local, merged, revision, account) = {
+    let (raw_local, merged, revision, account, was_whole) = {
         let state = core.state();
         let raw_local = export_raw_local_profile_from_state(core, &state)?;
-        let merged = build_upload_profile(
+        let merged = merge(
             core.env().platform,
             &raw_local,
             state.last_local_profile.as_ref(),
             state.last_cloud_profile.as_ref(),
+            state.upload_whole_profile,
         );
         (
             raw_local,
             merged,
             state.scheme_profile_revision.get(),
             state.authenticated_account_id(),
+            state.upload_whole_profile,
         )
     };
     let body = json!({"data": merged});
@@ -1089,6 +1209,10 @@ pub(crate) async fn upload_profile_at(core: &Core, api_base: &str) -> Result<Val
             };
             return;
         }
+        if was_whole {
+            state.upload_whole_profile = false;
+        }
+        state.pending_apply = None;
         if let Some(ts) = updated_at
             .as_deref()
             .map(str::trim)

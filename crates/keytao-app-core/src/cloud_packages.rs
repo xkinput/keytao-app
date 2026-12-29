@@ -33,6 +33,7 @@ fn record_reference(
     scheme_key: &str,
     id: &str,
     stored_sha256: &str,
+    from_sync: bool,
 ) -> Result<(), CoreError> {
     if !crate::package_store::PackageStore::new(core)
         .read_files(scheme_key)?
@@ -42,14 +43,31 @@ fn record_reference(
     {
         return Err(CoreError::Other("本地方案包已更新，请重试".into()));
     }
-    let mut recorded = false;
-    core.update_state(|state| {
-        if same_account(state, expected) {
-            state.scheme_cloud_ids.insert(scheme_key.into(), id.into());
-            recorded = true;
-        }
-    })?;
-    if recorded {
+    let mut was_recorded = false;
+    core.update_state_with_post(
+        |state| {
+            if same_account(state, expected) {
+                state.scheme_cloud_ids.insert(scheme_key.into(), id.into());
+                true
+            } else {
+                false
+            }
+        },
+        |_before, next, recorded| {
+            was_recorded = recorded;
+            if from_sync && recorded && next.last_local_profile.is_some() {
+                let raw_local =
+                    crate::scheme_sync::export_raw_local_profile_from_state(core, next)?;
+                crate::profile_parts::put_part_in_base(
+                    &mut next.last_local_profile,
+                    &raw_local,
+                    &format!("package:{scheme_key}"),
+                );
+            }
+            Ok(())
+        },
+    )?;
+    if was_recorded {
         Ok(())
     } else {
         Err(CoreError::Permission("登录状态已更改，请重新登录".into()))
@@ -408,7 +426,7 @@ async fn upload_prepared_at(
             )));
         }
         if package.scheme_key == scheme_key {
-            record_reference(core, account, scheme_key, &package.id, &meta.zip_sha256)?;
+            record_reference(core, account, scheme_key, &package.id, &meta.zip_sha256, false)?;
         }
         package.files = files;
         package.total_size = total_size;
@@ -502,7 +520,7 @@ async fn upload_prepared_at(
         )));
     }
     current()?;
-    record_reference(core, account, scheme_key, &package.id, &meta.zip_sha256)?;
+    record_reference(core, account, scheme_key, &package.id, &meta.zip_sha256, false)?;
     package.files = files;
     package.total_size = total_size;
     package.validation = validation();
@@ -535,7 +553,7 @@ pub(crate) async fn download_at(
     user_root: &Path,
     api_base: &str,
 ) -> Result<(), CoreError> {
-    download_at_tracked(core, id, user_root, api_base)
+    download_at_tracked(core, id, user_root, api_base, false)
         .await
         .map(|_| ())
 }
@@ -545,10 +563,11 @@ pub(crate) async fn download_at_tracked(
     id: &str,
     user_root: &Path,
     api_base: &str,
+    from_sync: bool,
 ) -> Result<u64, CoreError> {
     AppOperation::run_async(
         "download_cloud_package",
-        download_at_inner(core, id, user_root, api_base),
+        download_at_inner(core, id, user_root, api_base, from_sync),
     )
     .await
 }
@@ -558,6 +577,7 @@ async fn download_at_inner(
     id: &str,
     user_root: &Path,
     api_base: &str,
+    from_sync: bool,
 ) -> Result<u64, CoreError> {
     use futures_util::StreamExt;
     use std::io::{BufReader, Seek, Write};
@@ -630,8 +650,9 @@ async fn download_at_inner(
         BufReader::new(archive.as_file()),
         user_root,
         Some(&url),
+        from_sync,
     )?;
-    record_reference(core, account, &scheme_key, id, &package.sha256)?;
+    record_reference(core, account, &scheme_key, id, &package.sha256, from_sync)?;
     Ok(revision_delta)
 }
 
