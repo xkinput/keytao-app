@@ -39,6 +39,7 @@ import {
   verifyTinyAsrGzipFile,
 } from "./lib/tinyasr-packs.mjs"
 import {
+  BUILD_SCRIPT_FILES,
   FIXED_KAGIROI_FLICK_DICT,
   KAGIROI_PATCH_PATH,
   FORBIDDEN_SHARED_FILES,
@@ -3170,5 +3171,13 @@ test("createZipFromDir is byte-deterministic across shifted file times and extra
     assert.ok(!fs.existsSync(extractDst), "destDir must not be unpacked when archive contains a symlink")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the CDN workflow checks out every file the package builder needs", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/sync-cdn.yml", import.meta.url), "utf8")
+  const checkedOut = workflow.match(/sparse-checkout: \|\n((?: {12}\S+\n)+)/)[1].split("\n").map((line) => line.trim())
+  for (const file of BUILD_SCRIPT_FILES) {
+    assert.ok(checkedOut.includes(file), `${file} is missing in the sparse checkout of sync-cdn.yml`)
   }
 })

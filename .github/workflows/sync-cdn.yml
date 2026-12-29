@@ -47,6 +47,7 @@ jobs:
             scripts/sync-schemes-cdn.mjs
             scripts/lib/prebuilt-schemes.mjs
             scripts/lib/licenses/mozc-BSD-3-Clause.txt
+            scripts/lib/patches/kagiroi.patch
             scripts/lib/r2-storage.mjs
             scripts/lib/sensevoice-gguf.mjs
             scripts/lib/tinyasr-packs.mjs

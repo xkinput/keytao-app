@@ -31,6 +31,17 @@ const KAGIROI_PATCHED_FILES = [
 const RIME_DEPLOY_C_PATH = path.join(REPO_ROOT, "scripts/rime-deploy.c")
 const LIBRIME_VERSIONS_ENV_PATH = path.join(REPO_ROOT, "scripts/librime-versions.env")
 const SELF_PATH = fileURLToPath(import.meta.url)
+// Every repository file this script needs; sync-cdn.yml must check out all of them.
+export const BUILD_SCRIPT_FILES = [
+  SELF_PATH,
+  path.join(SCRIPT_DIR, "r2-storage.mjs"),
+  MOZC_LICENSE_PATH,
+  KAGIROI_PATCH_PATH,
+  GPL3_LICENSE_PATH,
+  APACHE2_LICENSE_PATH,
+  RIME_DEPLOY_C_PATH,
+  LIBRIME_VERSIONS_ENV_PATH,
+].map((filePath) => path.relative(REPO_ROOT, filePath).split(path.sep).join("/"))
 
 export function readPinnedVersions(envFilePath = LIBRIME_VERSIONS_ENV_PATH) {
   const content = fs.readFileSync(envFilePath, "utf8")
@@ -719,17 +730,8 @@ async function createCorrespondingSourceZip({
     copyRequiredFile(filePath, path.join(srcStage, "modified", name))
   }
   // Same folders as in the repository, so the script finds its files and runs from the archive.
-  for (const filePath of [
-    SELF_PATH,
-    path.join(SCRIPT_DIR, "r2-storage.mjs"),
-    MOZC_LICENSE_PATH,
-    KAGIROI_PATCH_PATH,
-    GPL3_LICENSE_PATH,
-    APACHE2_LICENSE_PATH,
-    RIME_DEPLOY_C_PATH,
-    LIBRIME_VERSIONS_ENV_PATH,
-  ]) {
-    copyRequiredFile(filePath, path.join(srcStage, "build-scripts", path.relative(REPO_ROOT, filePath)))
+  for (const file of BUILD_SCRIPT_FILES) {
+    copyRequiredFile(path.join(REPO_ROOT, file), path.join(srcStage, "build-scripts", file))
   }
   await createZipFromDir(srcStage, outputSourceZipPath)
 }
