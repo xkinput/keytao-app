@@ -1536,7 +1536,8 @@ mod tests {
             || {
                 let (tx, rx) = mpsc::sync_channel(1);
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(160));
+                    // Far longer than three heartbeats: Windows timers and busy CI machines are coarse.
+                    thread::sleep(Duration::from_millis(1000));
                     let _ = tx.send((Ok("final text".to_string()), None));
                 });
                 Ok(FinishTask { rx, cancel: || {} })
