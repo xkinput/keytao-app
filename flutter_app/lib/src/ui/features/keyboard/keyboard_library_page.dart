@@ -605,11 +605,8 @@ class _RecommendedButton extends StatelessWidget {
       builder: (context, state) => AnimatedContainer(
         duration: AppMotion.of(context, AppMotion.fast),
         curve: AppMotion.ease,
-        constraints: BoxConstraints(minHeight: density.isTouch ? 36 : 28),
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpace.s4,
-          vertical: AppSpace.s4,
-        ),
+        constraints: BoxConstraints(minHeight: density.isTouch ? 36 : 26),
+        padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
         decoration: AppDecoration(
           color: switch (state) {
             PressState.pressed => palette.control,
@@ -626,7 +623,7 @@ class _RecommendedButton extends StatelessWidget {
                 text,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: AppType.body.copyWith(color: color),
+                style: AppType.caption.copyWith(color: color),
               ),
             ),
             Icon(AppIcons.chevronRight, size: AppIconSize.small, color: color),
