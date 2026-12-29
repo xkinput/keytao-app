@@ -1785,3 +1785,102 @@ fn edited_built_in_keyboards_and_variant_null_deletions_pass_market_share_previe
     });
     validate_market_document(MarketKind::Keyboard, &null_del_kb).unwrap();
 }
+
+#[test]
+fn finding5_market_rejects_strict_parser_bypasses_in_main_and_variants() {
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "toolbarButtons.label null",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb1", "name": "MB1" },
+                "toolbarButtons": [{"id": "rime", "label": null}],
+                "rows": [[{"label": "X"}]]
+            }),
+        ),
+        (
+            "toolbarButtons.enabled null",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb2", "name": "MB2" },
+                "toolbarButtons": [{"id": "rime", "enabled": null}],
+                "rows": [[{"label": "X"}]]
+            }),
+        ),
+        (
+            "mnemonic.hideRegularSlots null",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb3", "name": "MB3" },
+                "rows": [[{"label": "X", "mnemonic": {"hideRegularSlots": null}}]]
+            }),
+        ),
+        (
+            "keyboard wrapper bad height",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb4", "name": "MB4" },
+                "rows": [[{"label": "X"}]],
+                "keyboard": { "height": "TALL", "rows": [[{"label": "Y"}]] }
+            }),
+        ),
+        (
+            "duplicate aliased height",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb5", "name": "MB5" },
+                "height": 240,
+                "keyboardHeightDp": 250,
+                "rows": [[{"label": "X"}]]
+            }),
+        ),
+        (
+            "variant keyboard wrapper bad height",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb6", "name": "MB6", "variantName": "主" },
+                "rows": [[{"label": "X"}]],
+                "variants": [{
+                    "id": "alt",
+                    "name": "副",
+                    "keyboard": { "height": "TALL" }
+                }]
+            }),
+        ),
+        (
+            "variant duplicate aliased height with main",
+            json!({
+                "version": 2,
+                "meta": { "id": "my.mb7", "name": "MB7", "variantName": "主" },
+                "height": 240,
+                "rows": [[{"label": "X"}]],
+                "variants": [{
+                    "id": "alt",
+                    "name": "副",
+                    "keyboardHeightDp": 250
+                }]
+            }),
+        ),
+    ];
+
+    for (label, doc) in &cases {
+        assert!(
+            validate_market_document(MarketKind::Keyboard, doc).is_err(),
+            "validate_market_document must refuse {label}"
+        );
+        assert!(
+            prepare_incoming_keyboard_json(&doc.to_string(), Some("Fallback")).is_err(),
+            "prepare_incoming_keyboard_json must refuse {label}"
+        );
+    }
+
+    // Released reader compatibility: main-level recommendedSchemas: null and layers: { x: null } stay accepted.
+    let compat_doc = json!({
+        "version": 2,
+        "meta": { "id": "my.mcompat", "name": "MCompat" },
+        "recommendedSchemas": null,
+        "layers": { "symbols_math": null },
+        "rows": [[{"label": "C"}]]
+    });
+    validate_market_document(MarketKind::Keyboard, &compat_doc).unwrap();
+}

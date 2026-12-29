@@ -459,23 +459,32 @@ pub fn resolve_mobile_layout_from_yaml(content: &str) -> MobileLayout {
     resolve_mobile_layout_from_yaml_with_built_in(content, false)
 }
 
+pub(crate) fn resolve_mobile_layout_from_partial(
+    partial: PartialMobileLayout,
+    built_in: bool,
+) -> MobileLayout {
+    let inherits_default = partial.inherits_default_layers.unwrap_or(true);
+    let explicit_adaptive = partial.adaptive_height;
+    let mut layout = bundled_layout(inherits_default);
+    layout.apply(partial);
+    layout.built_in = built_in;
+    layout.adaptive_height = explicit_adaptive.unwrap_or(built_in);
+    sanitize(layout)
+}
+
 pub(crate) fn resolve_mobile_layout_from_yaml_with_built_in(
     content: &str,
     built_in: bool,
 ) -> MobileLayout {
-    let overlay = parse_mobile_layout_yaml(content);
-    let inherits_default = overlay
-        .as_ref()
-        .and_then(|partial| partial.inherits_default_layers)
-        .unwrap_or(true);
-    let explicit_adaptive = overlay.as_ref().and_then(|partial| partial.adaptive_height);
-    let mut layout = bundled_layout(inherits_default);
-    if let Some(partial) = overlay {
-        layout.apply(partial);
+    match parse_mobile_layout_yaml(content) {
+        Some(partial) => resolve_mobile_layout_from_partial(partial, built_in),
+        None => {
+            let mut layout = bundled_layout(true);
+            layout.built_in = built_in;
+            layout.adaptive_height = built_in;
+            sanitize(layout)
+        }
     }
-    layout.built_in = built_in;
-    layout.adaptive_height = explicit_adaptive.unwrap_or(built_in);
-    sanitize(layout)
 }
 
 /// Compact JSON containing only the fields needed for keyboard card previews
@@ -542,6 +551,13 @@ fn bundled_layout(inherit_layers: bool) -> MobileLayout {
         }
     }
     layout
+}
+
+pub(crate) fn parse_mobile_layout_yaml_strict(content: &str) -> Result<PartialMobileLayout, String> {
+    serde_yaml::from_str::<MobileLayoutFile>(content)
+        .map_err(|e| format!("键盘配置字段解析失败：{e}"))?
+        .into_layout()
+        .ok_or_else(|| "键盘配置缺少有效字段".to_string())
 }
 
 fn parse_mobile_layout_yaml(content: &str) -> Option<PartialMobileLayout> {
@@ -856,6 +872,12 @@ where
 }
 
 impl PartialMobileLayout {
+    pub(crate) fn has_valid_rows(&self) -> bool {
+        self.rows
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|row| !row.is_empty()))
+    }
+
     fn has_any_value(&self) -> bool {
         self.version.is_some()
             || self.meta.is_some()
