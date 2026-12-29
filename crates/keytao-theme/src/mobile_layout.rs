@@ -12,7 +12,7 @@
 //! [`resolve_mobile_layout_from_paths`].
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
 
 use crate::{assign, clamp};
 
@@ -403,6 +403,38 @@ pub fn resolve_mobile_layout_from_paths(
     default_layout_path: Option<&Path>,
     user_layout_path: Option<&Path>,
 ) -> std::io::Result<MobileLayout> {
+    if default_layout_path.is_none() {
+        let Some(path) = user_layout_path else {
+            return Ok(crate::keyboard_store::default_builtin_layout());
+        };
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(crate::keyboard_store::default_builtin_layout());
+            }
+            Err(error) => return Err(error),
+        };
+        if content == DEFAULT_MOBILE_LAYOUT_YAML {
+            return Ok(crate::keyboard_store::default_builtin_layout());
+        }
+        if let Some(builtin) =
+            crate::keyboard_store::resolve_compiled_builtin_for_path(path, &content)
+        {
+            return Ok(builtin);
+        }
+        let mut layout = bundled_layout(true);
+        let mut explicit_adaptive_height = None;
+        if let Some(partial) = parse_mobile_layout_yaml(&content) {
+            if partial.adaptive_height.is_some() {
+                explicit_adaptive_height = partial.adaptive_height;
+            }
+            layout.apply(partial);
+        }
+        layout.built_in = false;
+        layout.adaptive_height = explicit_adaptive_height.unwrap_or(false);
+        return Ok(sanitize(layout));
+    }
+
     let mut layout = bundled_layout(true);
     let mut loaded_any = false;
     let mut from_builtin = false;
@@ -417,20 +449,22 @@ pub fn resolve_mobile_layout_from_paths(
             Err(error) => return Err(error),
         };
         loaded_any = true;
-        let (source, is_builtin_source) = if content == DEFAULT_MOBILE_LAYOUT_YAML {
-            (
-                Cow::Borrowed(crate::keyboard_store::default_builtin_yaml()),
-                true,
-            )
-        } else if let Some(refreshed) =
-            crate::keyboard_store::current_compiled_builtin_for_path(path, &content)
+        if content == DEFAULT_MOBILE_LAYOUT_YAML {
+            layout = crate::keyboard_store::default_builtin_layout();
+            from_builtin = true;
+            explicit_adaptive_height = Some(layout.adaptive_height);
+            continue;
+        }
+        if let Some(builtin) =
+            crate::keyboard_store::resolve_compiled_builtin_for_path(path, &content)
         {
-            (Cow::Owned(refreshed), true)
-        } else {
-            (Cow::Borrowed(content.as_str()), false)
-        };
-        from_builtin = is_builtin_source;
-        if let Some(partial) = parse_mobile_layout_yaml(&source) {
+            layout = builtin;
+            from_builtin = true;
+            explicit_adaptive_height = Some(layout.adaptive_height);
+            continue;
+        }
+        from_builtin = false;
+        if let Some(partial) = parse_mobile_layout_yaml(&content) {
             if partial.adaptive_height.is_some() {
                 explicit_adaptive_height = partial.adaptive_height;
             }
@@ -438,15 +472,7 @@ pub fn resolve_mobile_layout_from_paths(
         }
     }
     if !loaded_any {
-        from_builtin = true;
-        if let Some(partial) =
-            parse_mobile_layout_yaml(crate::keyboard_store::default_builtin_yaml())
-        {
-            if partial.adaptive_height.is_some() {
-                explicit_adaptive_height = partial.adaptive_height;
-            }
-            layout.apply(partial);
-        }
+        return Ok(crate::keyboard_store::default_builtin_layout());
     }
     layout.built_in = from_builtin;
     layout.adaptive_height = explicit_adaptive_height.unwrap_or(from_builtin);
@@ -541,20 +567,29 @@ pub fn mobile_layout_json(layout: &MobileLayout) -> Result<String, serde_json::E
 }
 
 fn bundled_layout(inherit_layers: bool) -> MobileLayout {
-    let mut layout = MobileLayout::default();
-    if let Some(base) = parse_mobile_layout_yaml(DEFAULT_MOBILE_LAYOUT_YAML) {
-        if inherit_layers {
-            layout.apply(base);
-            layout.ascii_rows = layout.rows.clone();
-        } else {
-            layout.ascii_rows = base.rows.unwrap_or_default();
-        }
-    }
-    layout
+    static INHERITED: OnceLock<MobileLayout> = OnceLock::new();
+    static MINIMAL: OnceLock<MobileLayout> = OnceLock::new();
+    let cache = if inherit_layers { &INHERITED } else { &MINIMAL };
+    cache
+        .get_or_init(|| {
+            let mut layout = MobileLayout::default();
+            if let Some(base) = parse_mobile_layout_yaml(DEFAULT_MOBILE_LAYOUT_YAML) {
+                if inherit_layers {
+                    layout.apply(base);
+                    layout.ascii_rows = layout.rows.clone();
+                } else {
+                    layout.ascii_rows = base.rows.unwrap_or_default();
+                }
+            }
+            layout
+        })
+        .clone()
 }
 
-pub(crate) fn parse_mobile_layout_yaml_strict(content: &str) -> Result<PartialMobileLayout, String> {
-    serde_yaml::from_str::<MobileLayoutFile>(content)
+pub(crate) fn parse_mobile_layout_value_strict(
+    value: &serde_json::Value,
+) -> Result<PartialMobileLayout, String> {
+    serde_json::from_value::<MobileLayoutFile>(value.clone())
         .map_err(|e| format!("键盘配置字段解析失败：{e}"))?
         .into_layout()
         .ok_or_else(|| "键盘配置缺少有效字段".to_string())
