@@ -93,6 +93,7 @@ class SyncCore implements RustLibApi {
   bool failNextUploadCloudPackage = false;
   bool clearSessionOnNextUploadCloudPackageFailure = false;
   bool exportFromSavedSettings = false;
+  BridgePlatform syncPlatform = BridgePlatform.macOs;
   int loginAccountId = 1;
   AndroidImeInputSettingsDto? androidInput;
   static const defaultAndroidInput = AndroidImeInputSettingsDto(
@@ -393,8 +394,10 @@ class SyncCore implements RustLibApi {
       final exported = exportFromSavedSettings
           ? <String, dynamic>{
               ...profile,
-              'settings': FakeProfileSyncState.sanitizeProfileSettings(
-                sync.settings,
+              'settings': FakeProfileSyncState.fillForeignSettings(
+                syncPlatform,
+                FakeProfileSyncState.sanitizeProfileSettings(sync.settings),
+                sync.lastCloudProfile,
               ),
             }
           : profile;
@@ -489,8 +492,10 @@ class SyncCore implements RustLibApi {
       final exported = exportFromSavedSettings
           ? <String, dynamic>{
               ...profile,
-              'settings': FakeProfileSyncState.sanitizeProfileSettings(
-                sync.settings,
+              'settings': FakeProfileSyncState.fillForeignSettings(
+                syncPlatform,
+                FakeProfileSyncState.sanitizeProfileSettings(sync.settings),
+                sync.lastCloudProfile,
               ),
             }
           : profile;
@@ -784,7 +789,19 @@ void main() {
   testWidgets('different numeric settings still require a cloud decision', (
     tester,
   ) async {
-    api.enabled = true;
+    controller.dispose();
+    controller = AppController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.android,
+        appVersion: 'test',
+        userRoot: '/local/rime',
+      ),
+      android: SyncAndroidHost(),
+    );
+    api
+      ..enabled = true
+      ..syncPlatform = BridgePlatform.android
+      ..androidInput = SyncCore.defaultAndroidInput;
     api.profile['settings'] = {
       'android': {'swipe_threshold_dp': 34.0},
     };
@@ -807,7 +824,13 @@ void main() {
     tester,
   ) async {
     api.enabled = true;
-    api.cloudProfile = {...api.profile, 'active_scheme': 'xmjd'};
+    api.cloudProfile = {
+      ...api.profile,
+      'active_scheme': 'xmjd',
+      'packages': [
+        {'scheme_key': 'xmjd', 'version': '1', 'source': 'official'},
+      ],
+    };
     await controller.readStateForTest();
     await controller.loadSchemeSyncState();
     await controller.reloadAccountSession();
@@ -1015,22 +1038,46 @@ void main() {
       expect(controller.pendingCloudProfile, isNotNull);
       expect(controller.lastSchemeSyncAt, '2026-12-04T08:00:00Z');
 
-      // Dismissing records the cloud timestamp and schedules upload of local settings.
+      // Dismissing records the cloud timestamp and seen profile without uploading.
       controller.dismissCloudProfileOffer();
       expect(controller.pendingCloudProfile, isNull);
       expect(api.lastSyncAt, '2026-12-04T09:30:00Z');
+      expect(api.sync.lastCloudProfile, isNotNull);
       await tester.pump(const Duration(seconds: 1));
       await tester.pump();
       expect(
         api.calls.where((call) => call.contains('UploadSchemeProfile')),
-        hasLength(1),
+        isEmpty,
       );
 
-      // Applying a newer cloud profile applies its theme_id too.
+      // Reopening with the same refused cloud profile does not prompt again.
+      controller.dispose();
+      api.cloudUpdateAt = '2026-12-04T09:45:00Z';
+      controller = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/local/rime',
+        ),
+      );
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNull);
+
+      // Applying a newer cloud profile with a different theme prompts and applies its theme_id.
       controller.dispose();
       api.appliedThemes.clear();
-      api.lastSyncAt = '2026-12-04T08:00:00Z';
       api.cloudUpdateAt = '2026-12-04T10:00:00Z';
+      api.cloudProfile = {
+        ...api.profile,
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.macos',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
       controller = AppController(
         info: const BridgeInfo(
           platform: BridgePlatform.macOs,
@@ -1043,7 +1090,7 @@ void main() {
       await controller.reloadAccountSession();
       expect(controller.pendingCloudProfile, isNotNull);
       expect(await controller.applyCloudProfile(), isTrue);
-      expect(api.appliedThemes, ['keytao.liquid_glass']);
+      expect(api.appliedThemes, ['keytao.macos']);
       expect(controller.lastSchemeSyncAt, '2026-12-04T10:00:00Z');
       expect(api.lastSyncAt, '2026-12-04T10:00:00Z');
     },
@@ -1229,6 +1276,9 @@ void main() {
             if (step['ack_account'] case final int acc) {
               payload['_ack_account'] = acc;
             }
+            if (step['ack_profile'] case final Map prof) {
+              payload['_ack_profile'] = prof;
+            }
             final res = fake.setPreferences(settingsPayload: payload);
             if (step.containsKey('expect_was_dirty')) {
               expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
@@ -1251,6 +1301,7 @@ void main() {
               '_meta_only': true,
               '_ack_revision': snap.revision,
               if (step['sync_at'] case final String ts) '_ack_sync_at': ts,
+              if (step['ack_profile'] case final Map prof) '_ack_profile': prof,
               if (!omitAccount && snap.account != null)
                 '_ack_account': snap.account,
             };
@@ -1279,6 +1330,13 @@ void main() {
             final state = fake.syncStateJson();
             expect(state['profile_dirty'], step['dirty'], reason: ctx);
             expect(state['last_sync_at'], step['last_sync_at'], reason: ctx);
+            if (step.containsKey('last_cloud_profile')) {
+              expect(
+                state['last_cloud_profile'],
+                step['last_cloud_profile'],
+                reason: ctx,
+              );
+            }
             final rev = state['revision'] as int;
             if (step['revision_gt'] case final String tag) {
               expect(rev, greaterThan(snaps[tag]!.revision), reason: ctx);

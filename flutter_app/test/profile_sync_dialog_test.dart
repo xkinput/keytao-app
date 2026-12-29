@@ -337,7 +337,7 @@ void main() {
     );
 
     testWidgets(
-      '${ff.name}: tapping 暂不应用 after failure refuses offer and uploads local profile',
+      '${ff.name}: tapping 暂不应用 after failure refuses offer without uploading',
       (tester) async {
         final env = await _mountWithOffer(
           tester,
@@ -364,7 +364,9 @@ void main() {
 
         await tester.pump(const Duration(seconds: 2));
         await tester.pump();
-        expect(env.cloud.uploads, uploadsBefore + 1);
+        expect(env.cloud.uploads, uploadsBefore);
+        expect(env.api.sync.lastCloudProfile, isNotNull);
+        expect(env.api.sync.profileDirty, isFalse);
       },
       variant: variant,
     );

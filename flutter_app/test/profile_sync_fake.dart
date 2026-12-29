@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:keytao/src/rust/api/types.dart' show BridgePlatform;
+
 /// Minimal Dart mirror of Rust `AppState` + `scheme_sync` revision/acknowledge rules.
 /// Verified against `crates/keytao-app-core/fixtures/profile_sync_state_cases.json`.
 class FakeProfileSyncState {
@@ -7,11 +9,73 @@ class FakeProfileSyncState {
   bool followAccountSync = false;
   final Set<String> syncedSchemes = {'keytao'};
   String? lastSyncAt;
+  Map<String, dynamic>? lastCloudProfile;
   bool profileDirty = false;
   int revision = 0;
   String? activeScheme = 'keytao';
   final Map<String, String?> installedPackages = {};
   Map<String, dynamic> settings = {};
+
+  static Map<String, dynamic> sanitizeProfile(Map<String, dynamic> raw) {
+    final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+    final rawSettings = copy['settings'];
+    copy['settings'] = rawSettings is Map
+        ? sanitizeProfileSettings(Map<String, dynamic>.from(rawSettings))
+        : <String, dynamic>{};
+    return copy;
+  }
+
+  static Map<String, dynamic> fillForeignSettings(
+    BridgePlatform platform,
+    Map<String, dynamic> localSettings,
+    Map<String, dynamic>? seenCloudProfile,
+  ) {
+    final out = jsonDecode(jsonEncode(localSettings)) as Map<String, dynamic>;
+    final seenRaw = seenCloudProfile?['settings'];
+    if (seenRaw is! Map) return out;
+    final seen = sanitizeProfileSettings(Map<String, dynamic>.from(seenRaw));
+    final seenUi = seen['ime_ui'] is Map
+        ? Map<String, dynamic>.from(seen['ime_ui'] as Map)
+        : null;
+    void copyUiKeys(List<String> keys) {
+      if (seenUi == null) return;
+      final toCopy = <String, dynamic>{
+        for (final k in keys)
+          if (seenUi.containsKey(k)) k: seenUi[k],
+      };
+      if (toCopy.isEmpty) return;
+      final ui = out['ime_ui'] is Map
+          ? Map<String, dynamic>.from(out['ime_ui'] as Map)
+          : <String, dynamic>{};
+      ui.addAll(toCopy);
+      out['ime_ui'] = ui;
+    }
+
+    switch (platform) {
+      case BridgePlatform.windows:
+        if (seen['android'] is Map) out['android'] = seen['android'];
+      case BridgePlatform.macOs:
+      case BridgePlatform.linux:
+        if (seen['android'] is Map) out['android'] = seen['android'];
+        copyUiKeys(const ['show_tray_mode_indicator']);
+      case BridgePlatform.android:
+      case BridgePlatform.ios:
+        for (final k in const [
+          'desktop_english_mode',
+          'desktop_english_switch_key',
+          'desktop_switcher_hotkey',
+        ]) {
+          if (seen.containsKey(k)) out[k] = seen[k];
+        }
+        copyUiKeys(const [
+          'embedded_composition',
+          'hide_candidate_panel',
+          'candidate_panel_max_width',
+          'show_tray_mode_indicator',
+        ]);
+    }
+    return out;
+  }
 
   static Map<String, dynamic> sanitizeProfileSettings(Map<String, dynamic> input) {
     final copy = jsonDecode(jsonEncode(input)) as Map<String, dynamic>;
@@ -47,6 +111,7 @@ class FakeProfileSyncState {
     if (next == accountId) return;
     accountId = next;
     lastSyncAt = null;
+    lastCloudProfile = null;
     profileDirty = false;
     revision++;
   }
@@ -72,6 +137,7 @@ class FakeProfileSyncState {
     required int expectedRevision,
     required int? expectedAccount,
     String? syncAt,
+    Map<String, dynamic>? seenProfile,
   }) {
     if (expectedAccount == null || accountId != expectedAccount) {
       return (dirty: profileDirty, accountChanged: true);
@@ -79,6 +145,9 @@ class FakeProfileSyncState {
     final trimmed = syncAt?.trim();
     if (trimmed != null && trimmed.isNotEmpty) {
       lastSyncAt = trimmed;
+      if (seenProfile != null) {
+        lastCloudProfile = sanitizeProfile(seenProfile);
+      }
     }
     if (revision == expectedRevision) {
       profileDirty = false;
@@ -91,6 +160,9 @@ class FakeProfileSyncState {
     'follow_account_sync': followAccountSync,
     'synced_schemes': syncedSchemes.toList()..sort(),
     'last_sync_at': lastSyncAt,
+    'last_cloud_profile': lastCloudProfile == null
+        ? null
+        : jsonDecode(jsonEncode(lastCloudProfile)),
     'profile_dirty': profileDirty,
     'revision': revision,
   };
@@ -114,6 +186,10 @@ class FakeProfileSyncState {
       final copy = Map<String, dynamic>.from(settingsPayload);
       final markDirty = copy.remove('_sync_dirty') == true;
       final ackSyncAt = (copy.remove('_ack_sync_at') as String?)?.trim();
+      final rawAckProfile = copy.remove('_ack_profile');
+      final ackProfile = rawAckProfile is Map
+          ? Map<String, dynamic>.from(rawAckProfile)
+          : null;
       final ackRevision = (copy.remove('_ack_revision') as num?)?.toInt();
       final ackAccount = (copy.remove('_ack_account') as num?)?.toInt();
       final metaOnly = copy.remove('_meta_only') == true;
@@ -123,13 +199,17 @@ class FakeProfileSyncState {
             expectedRevision: ackRevision,
             expectedAccount: ackAccount,
             syncAt: ackSyncAt,
+            seenProfile: ackProfile,
           );
         } else {
           if (ackAccount != null && accountId != ackAccount) {
             return {...syncStateJson(), 'was_dirty': wasDirty};
           }
-          if (ackSyncAt != null && ackSyncAt.isNotEmpty) {
+          if (ackSyncAt != null && ackSyncAt.isNotEmpty && ackAccount != null) {
             lastSyncAt = ackSyncAt;
+            if (ackProfile != null) {
+              lastCloudProfile = sanitizeProfile(ackProfile);
+            }
           }
           if (markDirty) {
             profileDirty = true;
@@ -139,8 +219,12 @@ class FakeProfileSyncState {
       } else {
         if (ackSyncAt != null &&
             ackSyncAt.isNotEmpty &&
-            (ackAccount == null || accountId == ackAccount)) {
+            ackAccount != null &&
+            accountId == ackAccount) {
           lastSyncAt = ackSyncAt;
+          if (ackProfile != null) {
+            lastCloudProfile = sanitizeProfile(ackProfile);
+          }
         }
         final prevSynced = jsonEncode(
           _canonical(sanitizeProfileSettings(settings)),
@@ -171,6 +255,7 @@ class FakeProfileSyncState {
       expectedRevision: expectedRevision,
       expectedAccount: expectedAccount,
       syncAt: updateAt,
+      seenProfile: exported,
     );
     return {
       'profile': exported,
@@ -221,6 +306,7 @@ class FakeProfileSyncState {
       expectedRevision: expectedRevision,
       expectedAccount: expectedAccount,
       syncAt: cloudUpdateAt,
+      seenProfile: profile,
     );
     return {
       'active_scheme': profile['active_scheme'],

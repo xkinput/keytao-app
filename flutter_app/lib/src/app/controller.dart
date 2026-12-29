@@ -31,6 +31,7 @@ import 'options.dart'
         schemeRepositoryUrls,
         schemes,
         xmjdVariantSchemes;
+import 'profile_diff.dart';
 import 'strings.dart';
 
 export '../billing/billing_service.dart' show BillingChannel;
@@ -1591,6 +1592,7 @@ class AppController extends ChangeNotifier {
   Completer<void>? _cloudApplyGate;
   bool _schemeProfileDirty = false;
   int _schemeProfileRevision = 0;
+  Map<String, dynamic>? _lastCloudProfile;
   bool _stateRead = false;
   Future<void>? _schemeSettingsWrite;
 
@@ -5951,6 +5953,10 @@ class AppController extends ChangeNotifier {
       ..clear()
       ..addAll((state['synced_schemes'] as List? ?? []).cast<String>());
     lastSchemeSyncAt = state['last_sync_at'] as String?;
+    final seenProfile = state['last_cloud_profile'];
+    _lastCloudProfile = seenProfile is Map
+        ? Map<String, dynamic>.from(seenProfile)
+        : null;
     _schemeProfileDirty = state['profile_dirty'] == true;
     if (state['revision'] case final num rev) {
       _schemeProfileRevision = rev.toInt();
@@ -5959,6 +5965,7 @@ class AppController extends ChangeNotifier {
       state['settings'] as Map? ?? const {},
     )
       ..remove('_ack_sync_at')
+      ..remove('_ack_profile')
       ..remove('_ack_revision')
       ..remove('_ack_account')
       ..remove('_sync_dirty')
@@ -6046,8 +6053,15 @@ class AppController extends ChangeNotifier {
   Map<String, dynamic> _schemeSettingsSnapshot() {
     final input = androidSettings;
     final ui = uiSettings;
+    final base = Map<String, dynamic>.from(_schemeSettings)
+      ..remove(isMobile ? 'desktop_english_mode' : 'android');
+    if (isMobile) {
+      base
+        ..remove('desktop_english_switch_key')
+        ..remove('desktop_switcher_hotkey');
+    }
     return {
-      ..._schemeSettings,
+      ...base,
       if (_schemeSettingsLoaded)
         'scheme_library': {
           'tags': schemeLibraryTags.map((tag) => tag.name).toList(),
@@ -6137,8 +6151,7 @@ class AppController extends ChangeNotifier {
       if (!isMobile) ...{
         'embedded_composition': ui.embeddedComposition,
         'hide_candidate_panel': ui.hideCandidatePanel,
-        if (ui.candidatePanelMaxWidth != null)
-          'candidate_panel_max_width': ui.candidatePanelMaxWidth,
+        'candidate_panel_max_width': ui.candidatePanelMaxWidth,
       },
       if (isWindows) 'show_tray_mode_indicator': ui.showTrayModeIndicator,
     };
@@ -6228,7 +6241,15 @@ class AppController extends ChangeNotifier {
         ),
       );
     }, waitForDeployment: true);
-    if (!enabled) _schemeSyncDebounce?.cancel();
+    if (!enabled) {
+      _schemeSyncDebounce?.cancel();
+      if (accountUser != null) {
+        _checkedSchemeSyncAccounts.remove(accountUser!.id);
+        if (_readySchemeSyncAccount == accountUser!.id) {
+          _readySchemeSyncAccount = null;
+        }
+      }
+    }
     if (result && enabled) {
       final account = accountUser?.id;
       await checkCloudProfileAfterLogin();
@@ -6260,156 +6281,6 @@ class AppController extends ChangeNotifier {
     return result;
   }
 
-  String _comparableProfile(Object? value) {
-    Object? sorted(Object? item) {
-      if (item is num) return item.toDouble();
-      if (item is Map) {
-        final keys = item.keys.cast<String>().toList()..sort();
-        return {for (final key in keys) key: sorted(item[key])};
-      }
-      if (item is List) {
-        final result = item.map(sorted).toList();
-        if (result.every(
-          (entry) => entry is Map && entry['scheme_key'] != null,
-        )) {
-          result.sort(
-            (a, b) => '${(a as Map)['scheme_key']}'.compareTo(
-              '${(b as Map)['scheme_key']}',
-            ),
-          );
-        }
-        return result;
-      }
-      return item;
-    }
-
-    return jsonEncode(sorted(value));
-  }
-
-  bool _isKnownThemeId(String id) =>
-      _knownThemeIds.isEmpty || _knownThemeIds.contains(id);
-
-  (Map<String, dynamic>, Map<String, dynamic>) _normalizedProfilePair(
-    Map cloud,
-    Map local,
-  ) {
-    final cloudCopy = jsonDecode(jsonEncode(cloud)) as Map<String, dynamic>;
-    final localCopy = jsonDecode(jsonEncode(local)) as Map<String, dynamic>;
-
-    void normalizeSettings(Map<String, dynamic> copy, Map<String, dynamic> other) {
-      final settings = copy['settings'];
-      final otherSettings = other['settings'];
-      if (settings is! Map<String, dynamic> || otherSettings is! Map) return;
-      if (!isMobile && !otherSettings.containsKey('android')) {
-        settings.remove('android');
-      }
-      if (isMobile) {
-        for (final k in const ['desktop_english_mode', 'desktop_english_switch_key']) {
-          if (!otherSettings.containsKey(k)) settings.remove(k);
-        }
-      } else if (settings['desktop_english_switch_key'] == 'schema' &&
-          !otherSettings.containsKey('desktop_english_switch_key')) {
-        settings.remove('desktop_english_switch_key');
-      }
-      final ui = settings['ime_ui'];
-      final otherUi = otherSettings['ime_ui'];
-      if (ui is! Map<String, dynamic> || otherUi is! Map) return;
-      if (isMobile) {
-        for (final k in const [
-          'embedded_composition',
-          'hide_candidate_panel',
-          'show_tray_mode_indicator',
-          'candidate_panel_max_width',
-        ]) {
-          if (!otherUi.containsKey(k)) ui.remove(k);
-        }
-      } else if (!isWindows && !otherUi.containsKey('show_tray_mode_indicator')) {
-        ui.remove('show_tray_mode_indicator');
-      }
-    }
-
-    normalizeSettings(cloudCopy, localCopy);
-    normalizeSettings(localCopy, cloudCopy);
-    return (cloudCopy, localCopy);
-  }
-
-  /// An old-writer profile (without `theme_adjustments`) can supply its theme
-  /// only on a fresh installation: never synced, no chosen theme, empty `default`.
-  bool _canAdoptOldProfileThemeFor(Map? localUi, {String? syncedAt}) {
-    final syncAt = syncedAt ?? lastSchemeSyncAt;
-    if ((syncAt != null && syncAt.isNotEmpty) || localUi == null) return false;
-    final themeId = localUi['theme_id'] as String?;
-    if (themeId != null && themeId.isNotEmpty) return false;
-    final adjustments = localUi['theme_adjustments'];
-    return adjustments is! Map || adjustments.isEmpty;
-  }
-
-  ({bool differs, bool rawDiffers}) _compareCloudProfile(
-    Map cloud,
-    Map local, {
-    String? syncedAt,
-  }) {
-    final (cloudCopy, localCopy) = _normalizedProfilePair(cloud, local);
-    final cloudSettings = cloudCopy['settings'];
-    final localSettings = localCopy['settings'];
-    Map<String, dynamic>? cloudUi;
-    Map<String, dynamic>? localUi;
-    if (cloudSettings is Map<String, dynamic> &&
-        localSettings is Map<String, dynamic> &&
-        cloudSettings['ime_ui'] is Map<String, dynamic> &&
-        localSettings['ime_ui'] is Map<String, dynamic>) {
-      cloudUi = cloudSettings['ime_ui'] as Map<String, dynamic>;
-      localUi = localSettings['ime_ui'] as Map<String, dynamic>;
-      if ((cloudUi['theme_id'] as String?)?.isEmpty ?? false) {
-        cloudUi.remove('theme_id');
-      }
-      if ((localUi['theme_id'] as String?)?.isEmpty ?? false) {
-        localUi.remove('theme_id');
-      }
-      if (cloudUi['theme_adjustments'] is Map &&
-          localUi['theme_adjustments'] is! Map) {
-        localUi['theme_adjustments'] = <String, dynamic>{};
-      }
-    }
-    final rawDiffers =
-        _comparableProfile(cloudCopy) != _comparableProfile(localCopy);
-    if (!rawDiffers || cloudUi == null || localUi == null) {
-      return (differs: rawDiffers, rawDiffers: rawDiffers);
-    }
-    final cloudHasAdj = cloudUi['theme_adjustments'] is Map;
-    final cloudThemeId = cloudUi['theme_id'] as String?;
-    final localThemeId = localUi['theme_id'] as String?;
-    final hasCloudTheme = cloudThemeId != null && cloudThemeId.isNotEmpty;
-    final hasLocalTheme = localThemeId != null && localThemeId.isNotEmpty;
-    final cloudThemeKnown = !hasCloudTheme || _isKnownThemeId(cloudThemeId);
-    if (!cloudHasAdj) {
-      // Old-version profile (no `theme_adjustments`): ignore look except on a
-      // fresh installation when cloud names a known theme.
-      final takeTheme =
-          _canAdoptOldProfileThemeFor(localUi, syncedAt: syncedAt) &&
-          hasCloudTheme &&
-          cloudThemeKnown;
-      cloudUi.remove('theme_adjustments');
-      localUi.remove('theme_adjustments');
-      if (!takeTheme) {
-        cloudUi.remove('theme_id');
-        localUi.remove('theme_id');
-      }
-    } else if ((hasCloudTheme && !cloudThemeKnown) ||
-        (!hasCloudTheme && hasLocalTheme)) {
-      cloudUi
-        ..remove('theme_id')
-        ..remove('theme_adjustments');
-      localUi
-        ..remove('theme_id')
-        ..remove('theme_adjustments');
-    }
-    return (
-      differs: _comparableProfile(cloudCopy) != _comparableProfile(localCopy),
-      rawDiffers: true,
-    );
-  }
-
   bool _cloudIsNewerThanLastSync(String? cloudAt, String? syncedAt) {
     if (syncedAt == null || syncedAt.isEmpty || cloudAt == null || cloudAt.isEmpty) {
       return true;
@@ -6422,8 +6293,27 @@ class AppController extends ChangeNotifier {
         parsedCloud.isAfter(parsedSynced);
   }
 
+  bool _isHydrationOnly(
+    Map<String, dynamic> prev,
+    Map<String, dynamic> next,
+    bool hasSeen,
+  ) {
+    if (!prev.keys.any((k) => k != 'scheme_library' && k != 'custom_git_schemes')) {
+      return true;
+    }
+    if (hasSeen) return false;
+    return !hasCloudProfileNews(
+      cloud: {'version': 1, 'packages': const [], 'settings': prev},
+      local: {'version': 1, 'packages': const [], 'settings': next},
+      platform: info.platform,
+      knownThemeIds: _knownThemeIds,
+      lastSyncAt: lastSchemeSyncAt,
+    );
+  }
+
   Future<bool> _persistSyncMeta({
     String? ackSyncAt,
+    Map? ackProfile,
     int? ackRevision,
     Object? ackAccount,
     bool markDirty = false,
@@ -6437,6 +6327,7 @@ class AppController extends ChangeNotifier {
         ..._schemeSettings,
         '_meta_only': true,
         '_ack_sync_at': ?ackSyncAt,
+        if (ackSyncAt != null && ackProfile != null) '_ack_profile': ackProfile,
         '_ack_revision': ?ackRevision,
         if (ackAccount is int) '_ack_account': ackAccount,
         if (markDirty) '_sync_dirty': true,
@@ -6472,6 +6363,53 @@ class AppController extends ChangeNotifier {
     return _checkingSchemeSyncFuture = runCheck;
   }
 
+  Future<bool> _evaluateFetchedCloudProfile({
+    required Object? profile,
+    required String? cloudUpdateAt,
+    required Object? local,
+    required String? knownSyncAt,
+    required Map<String, dynamic>? seenProfile,
+    required Object? account,
+    bool throwOnAckFailure = false,
+  }) async {
+    final ackAt = cloudUpdateAt != null && cloudUpdateAt.isNotEmpty
+        ? cloudUpdateAt
+        : null;
+    if (profile is! Map || local is! Map) {
+      pendingCloudProfile = null;
+      _pendingCloudProfileUpdateAt = null;
+      return false;
+    }
+    final newer = _cloudIsNewerThanLastSync(cloudUpdateAt, knownSyncAt);
+    if (newer &&
+        hasCloudProfileNews(
+          cloud: profile,
+          local: local,
+          seen: seenProfile,
+          platform: info.platform,
+          knownThemeIds: _knownThemeIds,
+          lastSyncAt: knownSyncAt,
+        )) {
+      pendingCloudProfile = Map<String, dynamic>.from(profile);
+      _pendingCloudProfileUpdateAt = cloudUpdateAt;
+      return true;
+    }
+    pendingCloudProfile = null;
+    _pendingCloudProfileUpdateAt = null;
+    if (ackAt != null &&
+        (newer || (seenProfile == null && ackAt == knownSyncAt))) {
+      final saved = await _persistSyncMeta(
+        ackSyncAt: ackAt,
+        ackProfile: profile,
+        ackAccount: account,
+      );
+      if (!saved && throwOnAckFailure) {
+        throw StateError(schemeSyncError ?? '保存同步配置失败');
+      }
+    }
+    return false;
+  }
+
   Future<void> _runCloudProfileCheck(Object account) async {
     bool stale() => _disposed || accountUser?.id != account;
     _schemeSyncDebounce?.cancel();
@@ -6488,52 +6426,36 @@ class AppController extends ChangeNotifier {
         }
         if (stale()) return;
         final knownSyncAt = lastSchemeSyncAt;
+        final seenProfile = _lastCloudProfile;
+        final prevSettings = Map<String, dynamic>.from(_schemeSettings);
         if (followAccountSync) {
           final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
           if (stale()) return;
-          final profile = envelope['profile'];
-          final cloudUpdateAt = envelope['updateAt'] as String?;
           await _refreshKnownThemeIds();
           if (stale()) return;
           final hydrated = await _hydrateSchemeSettings(account);
           if (hydrated == null || stale()) return;
-          final dirtyBeforeHydrate = hydrated['was_dirty'] == true;
-          final revisionBeforeExport = (hydrated['revision'] as num).toInt();
+          if (hydrated['was_dirty'] != true &&
+              hydrated['profile_dirty'] == true &&
+              _isHydrationOnly(prevSettings, _schemeSettings, seenProfile != null)) {
+            await _persistSyncMeta(
+              ackRevision: (hydrated['revision'] as num).toInt(),
+              ackAccount: account,
+            );
+            if (stale()) return;
+          }
           final local = jsonDecode(await core.exportSchemeProfile());
           if (stale()) return;
           _readySchemeSyncAccount = account;
           _checkedSchemeSyncAccounts.add(account);
-          Future<bool> ack([String? syncAt]) => _persistSyncMeta(
-            ackSyncAt: syncAt,
-            ackRevision: revisionBeforeExport,
-            ackAccount: account,
+          await _evaluateFetchedCloudProfile(
+            profile: envelope['profile'],
+            cloudUpdateAt: envelope['updateAt'] as String?,
+            local: local,
+            knownSyncAt: knownSyncAt,
+            seenProfile: seenProfile,
+            account: account,
           );
-          if (profile is Map && local is Map) {
-            final cmp = _compareCloudProfile(
-              profile,
-              local,
-              syncedAt: knownSyncAt,
-            );
-            final ackAt = cloudUpdateAt != null && cloudUpdateAt.isNotEmpty
-                ? cloudUpdateAt
-                : null;
-            if (cmp.differs &&
-                _cloudIsNewerThanLastSync(cloudUpdateAt, knownSyncAt)) {
-              pendingCloudProfile = Map<String, dynamic>.from(profile);
-              _pendingCloudProfileUpdateAt = cloudUpdateAt;
-              if (!dirtyBeforeHydrate) await ack();
-            } else {
-              pendingCloudProfile = null;
-              _pendingCloudProfileUpdateAt = null;
-              if (!cmp.differs && (!cmp.rawDiffers || !dirtyBeforeHydrate)) {
-                await ack(ackAt);
-              } else if (cmp.differs) {
-                await _persistSyncMeta(markDirty: true, ackAccount: account);
-              }
-            }
-          } else if (!dirtyBeforeHydrate) {
-            await ack();
-          }
         } else {
           checkedWithSyncOff = true;
         }
@@ -6570,21 +6492,33 @@ class AppController extends ChangeNotifier {
   }
 
   void dismissCloudProfileOffer() {
-    final hadPending = pendingCloudProfile != null;
+    final dismissedProfile = pendingCloudProfile;
     final dismissedUpdateAt = _pendingCloudProfileUpdateAt;
     final account = accountUser?.id;
     pendingCloudProfile = null;
     _pendingCloudProfileUpdateAt = null;
     _changed();
-    if (!hadPending) {
-      if (_schemeProfileDirty) _scheduleSchemeProfileUpload();
-      return;
-    }
     final ack = dismissedUpdateAt != null && dismissedUpdateAt.isNotEmpty
         ? dismissedUpdateAt
         : null;
-    unawaited(_persistSyncMeta(ackSyncAt: ack, ackAccount: account, markDirty: true));
-    _scheduleSchemeProfileUpload();
+    if (dismissedProfile != null && ack != null) {
+      unawaited(
+        _persistSyncMeta(
+          ackSyncAt: ack,
+          ackProfile: dismissedProfile,
+          ackAccount: account,
+        ).then((_) {
+          if (!_disposed &&
+              accountUser?.id == account &&
+              pendingCloudProfile == null &&
+              _schemeProfileDirty) {
+            _scheduleSchemeProfileUpload();
+          }
+        }),
+      );
+      return;
+    }
+    if (_schemeProfileDirty) _scheduleSchemeProfileUpload();
   }
 
   void dismissCloudActiveScheme() {
@@ -6624,6 +6558,43 @@ class AppController extends ChangeNotifier {
       }
       if (!_canScheduleSchemeUpload) return;
       await _schemeCloudAction(() async {
+        final account = accountUser?.id;
+        bool stale() => _disposed || (account != null && accountUser?.id != account);
+        await _refreshSchemeSyncState(expectedAccount: account, preserveSelection: true);
+        if (stale()) return;
+        final knownSyncAt = lastSchemeSyncAt;
+        final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
+        if (stale()) return;
+        final remoteProfile = envelope['profile'];
+        final cloudUpdateAt = envelope['updateAt'] as String?;
+        if (remoteProfile is Map) {
+          final newer = _cloudIsNewerThanLastSync(cloudUpdateAt, knownSyncAt);
+          Object? local;
+          if (newer) {
+            await _refreshKnownThemeIds();
+            if (stale()) return;
+            if (!await _persistSchemeSettings(schedule: false)) {
+              throw StateError(schemeSyncError ?? '保存同步配置失败');
+            }
+            if (stale()) return;
+            local = jsonDecode(await core.exportSchemeProfile());
+            if (stale()) return;
+          } else {
+            local = const <String, dynamic>{};
+          }
+          if (await _evaluateFetchedCloudProfile(
+                profile: remoteProfile,
+                cloudUpdateAt: cloudUpdateAt,
+                local: local,
+                knownSyncAt: knownSyncAt,
+                seenProfile: _lastCloudProfile,
+                account: account,
+                throwOnAckFailure: true,
+              ) ||
+              stale()) {
+            return;
+          }
+        }
         Object? packageFailure;
         for (final key in _pendingCloudPackageUploads.toList()) {
           final pkg = installedPackageFor(key);
@@ -6765,8 +6736,9 @@ class AppController extends ChangeNotifier {
         final before = await core.getImeUiSettings();
         uiSettings = before;
         await _refreshActiveThemeId();
-        applyOldThemeToUnchosen = _canAdoptOldProfileThemeFor(
+        applyOldThemeToUnchosen = canAdoptOldProfileThemeFor(
           _imeUiSyncSnapshot(before),
+          syncedAt: lastSchemeSyncAt,
         );
       }
       var appliedTheme = false;
@@ -6909,6 +6881,26 @@ class AppController extends ChangeNotifier {
           preserveSelection: true,
           quiet: true,
         );
+        if (result['dirty'] != true && account is int && !stale()) {
+          final snap = jsonDecode(
+            await core.setSchemeSyncPreferences(
+              settingsJson: jsonEncode(_schemeSettingsSnapshot()),
+            ),
+          ) as Map<String, dynamic>;
+          if (!stale()) {
+            final snapRev = (snap['revision'] as num).toInt();
+            _readSchemeSyncState(
+              await core.setSchemeSyncPreferences(
+                settingsJson: jsonEncode({
+                  '_meta_only': true,
+                  '_ack_revision': snapRev,
+                  '_ack_account': account,
+                }),
+              ),
+              preserveSelection: true,
+            );
+          }
+        }
       });
     } finally {
       if (stale() && accountUser != null && schemeSyncError == null) {
