@@ -23,7 +23,6 @@ import {
 } from "./lib/sensevoice-gguf.mjs"
 import {
   PINNED_SCHEME_SOURCES,
-  PREBUILT_SCHEMES_REPACK_REVISION,
   buildBopomofoPackage,
   buildJaroomajiPackage,
   buildKagiroiPackage,
@@ -419,8 +418,9 @@ export function collectManifestKeys(manifest) {
       for (const variant of Object.values(entry?.variants || {})) {
         if (variant?.key) keys.add(variant.key)
       }
-    } else if (entry?.key) {
-      keys.add(entry.key)
+    } else {
+      if (entry?.key) keys.add(entry.key)
+      if (entry?.correspondingSource?.key) keys.add(entry.correspondingSource.key)
     }
   }
   for (const entry of Object.values(manifest.models || {})) {
@@ -1000,61 +1000,76 @@ export async function syncSchemesCdn({
     // 2b. Pinned Japanese (kagiroi, jaroomaji) & Bopomofo packages
     // =========================================================================
     if (prebuiltSchemes) {
-      const syncPinnedRepackedAddon = async (spec, buildFn) => {
-        await runStep(`addon:${spec.id}`, async () => {
-          const prevEntry = prevAddons[spec.id]
-          let reused = null
-          if (prevEntry?.key === spec.key && prevEntry.sha256 && prevEntry.size > 0) {
-            const head = await storage.headObject(spec.key)
-            if (head && head.size === prevEntry.size) {
-              reused = {
-                key: spec.key,
-                url: `${cdnBaseUrl}/${spec.key}`,
-                size: prevEntry.size,
-                sha256: prevEntry.sha256,
-              }
-            }
+      const resolveReusableBlob = async (key, prevBlob) => {
+        const head = await storage.headObject(key)
+        if (!head) return null
+        if (prevBlob?.key === key && prevBlob.sha256 && prevBlob.size > 0 && head.size === prevBlob.size) {
+          return {
+            key,
+            url: `${cdnBaseUrl}/${key}`,
+            size: prevBlob.size,
+            sha256: prevBlob.sha256,
           }
-          if (!reused) {
-            const head = await storage.headObject(spec.key)
-            if (head && head.size > 0 && head.sha256) {
-              reused = {
-                key: spec.key,
-                url: `${cdnBaseUrl}/${spec.key}`,
-                size: head.size,
-                sha256: head.sha256,
-              }
-            }
+        }
+        if (head.size > 0 && head.sha256) {
+          return {
+            key,
+            url: `${cdnBaseUrl}/${key}`,
+            size: head.size,
+            sha256: head.sha256,
           }
+        }
+        throw new Error(
+          `Refusing to overwrite existing immutable object without matching metadata: ${key}`
+        )
+      }
 
-          let blob = reused
-          if (!blob) {
-            const localZip = path.join(
-              tempDir,
-              `${Date.now()}-${Math.random().toString(36).slice(2)}-${spec.assetName}`
-            )
+      const uploadImmutableIfAbsent = async (key, localPath) => {
+        const { sha256, size } = await hashFileSha256(localPath)
+        if (size <= 0) {
+          throw new Error(`Built empty archive for ${key}`)
+        }
+        const existing = await storage.headObject(key)
+        if (existing) {
+          if (existing.size === size && existing.sha256 === sha256) {
+            return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
+          }
+          throw new Error(`Refusing to overwrite existing immutable object: ${key}`)
+        }
+        await storage.putFile(key, localPath, {
+          contentType: inferContentType(key),
+          cacheControl: IMMUTABLE_CACHE_CONTROL,
+          sha256,
+        })
+        return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
+      }
+
+      const syncPinnedRepackedAddon = async (spec, buildFn) => {
+        const entryId = spec.manifestId || spec.id
+        await runStep(`addon:${entryId}`, async () => {
+          const prevEntry = prevAddons[entryId]
+          let blob = await resolveReusableBlob(spec.key, prevEntry)
+          let sourceBlob = spec.sourceKey
+            ? await resolveReusableBlob(spec.sourceKey, prevEntry?.correspondingSource)
+            : null
+
+          if (!blob || (spec.sourceKey && !sourceBlob)) {
+            const stamp = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+            const localZip = path.join(tempDir, `${stamp}-${spec.assetName}`)
+            const localSourceZip = spec.sourceKey
+              ? path.join(tempDir, `${stamp}-${spec.sourceAssetName || `${spec.id}-source.zip`}`)
+              : null
             try {
-              await buildFn(localZip)
-              const { sha256, size } = await hashFileSha256(localZip)
-              if (size <= 0) {
-                throw new Error(`Built empty archive for ${spec.id}`)
+              await buildFn(localZip, localSourceZip)
+              if (!blob) {
+                blob = await uploadImmutableIfAbsent(spec.key, localZip)
               }
-              const existing = await storage.headObject(spec.key)
-              if (!existing || existing.size !== size || existing.sha256 !== sha256) {
-                await storage.putFile(spec.key, localZip, {
-                  contentType: inferContentType(spec.key),
-                  cacheControl: IMMUTABLE_CACHE_CONTROL,
-                  sha256,
-                })
-              }
-              blob = {
-                key: spec.key,
-                url: `${cdnBaseUrl}/${spec.key}`,
-                size,
-                sha256,
+              if (spec.sourceKey && !sourceBlob && localSourceZip) {
+                sourceBlob = await uploadImmutableIfAbsent(spec.sourceKey, localSourceZip)
               }
             } finally {
               fs.rmSync(localZip, { force: true })
+              if (localSourceZip) fs.rmSync(localSourceZip, { force: true })
             }
           }
 
@@ -1069,7 +1084,7 @@ export async function syncSchemesCdn({
             version: spec.version,
             commit: spec.commit,
             commits,
-            repackRevision: spec.revision,
+            ...(spec.packagingHash ? { packagingHash: spec.packagingHash } : {}),
             ...(spec.librimeVersion ? { librimeVersion: spec.librimeVersion } : {}),
             assetName: spec.assetName,
             source: spec.source,
@@ -1082,37 +1097,44 @@ export async function syncSchemesCdn({
             fallbackUrl: spec.upstreamUrl,
             size: blob.size,
             sha256: blob.sha256,
+            ...(sourceBlob ? { correspondingSource: sourceBlob } : {}),
           }
-          nextManifest.addons[spec.id] = entry
+          nextManifest.addons[entryId] = entry
           registerMirror(spec.upstreamUrl, entry)
         })
       }
 
       if (prebuiltSchemes.kagiroi) {
-        await syncPinnedRepackedAddon(prebuiltSchemes.kagiroi, localZip =>
+        await syncPinnedRepackedAddon(prebuiltSchemes.kagiroi, (localZip, localSourceZip) =>
           buildKagiroiPackage({
             spec: prebuiltSchemes.kagiroi,
             outputZipPath: localZip,
+            outputSourceZipPath: localSourceZip,
+            cdnBaseUrl,
             downloadImpl,
             deployImpl: deployRimeImpl,
           })
         )
       }
       if (prebuiltSchemes.jaroomaji) {
-        await syncPinnedRepackedAddon(prebuiltSchemes.jaroomaji, localZip =>
+        await syncPinnedRepackedAddon(prebuiltSchemes.jaroomaji, (localZip, localSourceZip) =>
           buildJaroomajiPackage({
             spec: prebuiltSchemes.jaroomaji,
             outputZipPath: localZip,
+            outputSourceZipPath: localSourceZip,
+            cdnBaseUrl,
             downloadImpl,
             deployImpl: deployRimeImpl,
           })
         )
       }
       if (prebuiltSchemes.bopomofo) {
-        await syncPinnedRepackedAddon(prebuiltSchemes.bopomofo, localZip =>
+        await syncPinnedRepackedAddon(prebuiltSchemes.bopomofo, (localZip, localSourceZip) =>
           buildBopomofoPackage({
             spec: prebuiltSchemes.bopomofo,
             outputZipPath: localZip,
+            outputSourceZipPath: localSourceZip,
+            cdnBaseUrl,
             downloadImpl,
           })
         )
