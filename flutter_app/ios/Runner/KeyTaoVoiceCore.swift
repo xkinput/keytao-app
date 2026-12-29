@@ -215,12 +215,13 @@ final class KeyTaoVoiceAudioBridge {
             lock.unlock()
             return
         case .buffering(var buffer):
+            mode = .dropping
             let remaining = Self.maxBufferedSamples - buffer.count
             if remaining > 0 {
                 let take = min(count, remaining)
                 buffer.append(contentsOf: UnsafeBufferPointer(start: samples, count: take))
-                mode = .buffering(buffer)
             }
+            mode = .buffering(buffer)
             lock.unlock()
         case .streaming(let recognizer):
             lock.unlock()
@@ -231,6 +232,8 @@ final class KeyTaoVoiceAudioBridge {
 
 final class KeyTaoVoiceCore {
     static let maxCommandAgeSeconds: TimeInterval = 30.0
+    static let maxActiveWaitSeconds: TimeInterval = 3.0
+    static let maxAudioRestartsPerDictation = 3
 
     private enum ActiveState {
         case idle
@@ -257,7 +260,8 @@ final class KeyTaoVoiceCore {
         case converting(
             dictationId: String,
             generation: UInt64,
-            fallbackText: String,
+            fixed: String,
+            open: String,
             keepWarm: Bool,
             targetPhase: KeyTaoVoicePhase,
             reason: String
@@ -272,6 +276,11 @@ final class KeyTaoVoiceCore {
         let reason: String?
     }
 
+    private struct PendingAudioStart {
+        let command: KeyTaoVoiceCommand
+        let failedAt: Double
+    }
+
     let queue: DispatchQueue
     let store: KeyTaoVoiceStore
     let modelsRoot: URL
@@ -283,6 +292,7 @@ final class KeyTaoVoiceCore {
     private let isEnabled: () -> Bool
     private let permissionProvider: () -> KeyTaoVoicePermission
     private let isAppForeground: () -> Bool
+    private let isAppActive: () -> Bool
     private let postStateNotification: () -> Void
     private let onOverlayChange: (KeyTaoVoiceOverlayState) -> Void
     private let onMaintenanceNeededChange: (Bool) -> Void
@@ -302,6 +312,10 @@ final class KeyTaoVoiceCore {
     private var activeState: ActiveState = .idle
     private var terminalText: TerminalTextRecord?
     private var pendingPermissionDictationId: String?
+    private var permissionDeniedSawBackground = false
+    private var pendingAudioStart: PendingAudioStart?
+    private var recognizerWorkInFlight = 0
+    private var audioRestartCount = 0
     private var lastMaintenanceNeeded = false
 
     init(
@@ -314,12 +328,11 @@ final class KeyTaoVoiceCore {
         isEnabled: @escaping () -> Bool = { true },
         permissionProvider: @escaping () -> KeyTaoVoicePermission = { .granted },
         isAppForeground: @escaping () -> Bool = { false },
+        isAppActive: @escaping () -> Bool = { true },
         postStateNotification: @escaping () -> Void = {},
         onOverlayChange: @escaping (KeyTaoVoiceOverlayState) -> Void = { _ in },
         onMaintenanceNeededChange: @escaping (Bool) -> Void = { _ in },
-        runBackground: @escaping (@escaping () -> Void) -> Void = { work in
-            DispatchQueue.global(qos: .userInitiated).async(execute: work)
-        }
+        runBackground: ((@escaping () -> Void) -> Void)? = nil
     ) {
         self.queue = queue
         self.store = store
@@ -330,10 +343,21 @@ final class KeyTaoVoiceCore {
         self.isEnabled = isEnabled
         self.permissionProvider = permissionProvider
         self.isAppForeground = isAppForeground
+        self.isAppActive = isAppActive
         self.postStateNotification = postStateNotification
         self.onOverlayChange = onOverlayChange
         self.onMaintenanceNeededChange = onMaintenanceNeededChange
-        self.runBackground = runBackground
+        if let runBackground {
+            self.runBackground = runBackground
+        } else {
+            let recognizerQueue = DispatchQueue(
+                label: "ink.rea.keytao-app.voice.recognizer",
+                qos: .userInitiated
+            )
+            self.runBackground = { work in
+                recognizerQueue.async(execute: work)
+            }
+        }
         self.cachedStatus = KeyTaoVoiceStatusSnapshot(
             enabled: isEnabled(),
             permission: permissionProvider(),
@@ -382,6 +406,7 @@ final class KeyTaoVoiceCore {
             if granted, let targetId {
                 self.handleDictateURLOnQueue(dictationId: targetId)
             } else if !granted {
+                self.permissionDeniedSawBackground = false
                 self.setOverlayLocked(KeyTaoVoiceOverlayState(kind: .permissionDenied, fixed: "", open: "", level: 0))
                 self.publishStateLocked(
                     dictationId: targetId ?? "",
@@ -443,9 +468,23 @@ final class KeyTaoVoiceCore {
             case .converting:
                 self.abortConvertingLocked(reason: "user_cancel", endWarm: false)
             case .idle:
-                break
+                if let pending = self.pendingAudioStart {
+                    self.pendingAudioStart = nil
+                    self.publishStateLocked(
+                        dictationId: pending.command.dictationId,
+                        phase: .cancelled,
+                        fixed: "",
+                        open: "",
+                        level: 0,
+                        heard: false,
+                        silenceMs: 0,
+                        reason: "user_cancel",
+                        bumpSeq: true
+                    )
+                }
             }
             self.pendingPermissionDictationId = nil
+            self.permissionDeniedSawBackground = false
             self.setOverlayLocked(.hidden)
             self.syncSnapshotsLocked()
         }
@@ -463,6 +502,50 @@ final class KeyTaoVoiceCore {
         }
     }
 
+    func handleAudioRouteChange() {
+        queue.async { [weak self] in
+            self?.handleAudioRouteOrConfigChangeLocked()
+        }
+    }
+
+    func handleAudioConfigurationChange() {
+        queue.async { [weak self] in
+            self?.handleAudioRouteOrConfigChangeLocked()
+        }
+    }
+
+    func handleDidBecomeActive() {
+        queue.async { [weak self] in
+            guard let self, let pending = self.pendingAudioStart else { return }
+            self.pendingAudioStart = nil
+            guard self.isEnabled() else {
+                self.setOverlayLocked(.hidden)
+                self.syncSnapshotsLocked()
+                return
+            }
+            let currentTime = self.now()
+            guard currentTime - pending.failedAt < Self.maxActiveWaitSeconds,
+                  self.isCommandFresh(pending.command, now: currentTime),
+                  self.permissionProvider() == .granted else {
+                self.setOverlayLocked(.hidden)
+                self.publishStateLocked(
+                    dictationId: pending.command.dictationId,
+                    phase: .needsApp,
+                    fixed: "",
+                    open: "",
+                    level: 0,
+                    heard: false,
+                    silenceMs: 0,
+                    reason: "audio_start_failed",
+                    bumpSeq: true
+                )
+                self.syncSnapshotsLocked()
+                return
+            }
+            self.startDictationLocked(command: pending.command, startedByJump: true, isRetry: true)
+        }
+    }
+
     func handleMediaServicesReset() {
         queue.async { [weak self] in
             self?.handleFatalAudioEventLocked(reason: "media_reset", resetEngine: true)
@@ -472,8 +555,9 @@ final class KeyTaoVoiceCore {
     func handleMemoryWarning() {
         queue.async { [weak self] in
             guard let self else { return }
-            if case .idle = self.activeState, self.recognizer.isOpen {
-                self.recognizer.close()
+            if case .idle = self.activeState,
+               (self.recognizer.isOpen || self.recognizerWorkInFlight > 0) {
+                self.closeRecognizerLocked()
                 self.syncSnapshotsLocked()
             }
         }
@@ -487,19 +571,34 @@ final class KeyTaoVoiceCore {
                 // Screen locked while recording: cancelled, no text, warm ended.
                 self.cancelActiveDictationLocked(reason: "screen_locked", endWarm: true)
                 self.setOverlayLocked(.hidden)
-            case .converting(let id, let gen, let fallback, _, let targetPhase, let reason):
+            case .converting(let id, let gen, let fixed, let open, _, let targetPhase, let reason):
                 // Screen locked while converting: still finishes, but warm ends early.
                 self.teardownAudioLocked(resetEngine: false)
                 self.activeState = .converting(
                     dictationId: id,
                     generation: gen,
-                    fallbackText: fallback,
+                    fixed: fixed,
+                    open: open,
                     keepWarm: false,
                     targetPhase: targetPhase,
                     reason: reason
                 )
             case .idle:
-                if self.sessionAlive {
+                if let pending = self.pendingAudioStart {
+                    self.pendingAudioStart = nil
+                    self.setOverlayLocked(.hidden)
+                    self.publishStateLocked(
+                        dictationId: pending.command.dictationId,
+                        phase: .cancelled,
+                        fixed: "",
+                        open: "",
+                        level: 0,
+                        heard: false,
+                        silenceMs: 0,
+                        reason: "screen_locked",
+                        bumpSeq: true
+                    )
+                } else if self.sessionAlive {
                     self.teardownAudioLocked(resetEngine: false)
                     self.terminalText = nil
                     self.publishStateLocked(
@@ -522,6 +621,9 @@ final class KeyTaoVoiceCore {
     func handleDidEnterBackground() {
         queue.async { [weak self] in
             guard let self else { return }
+            if self.cachedOverlay.kind == .permissionDenied {
+                self.permissionDeniedSawBackground = true
+            }
             let t = self.now()
             switch self.activeState {
             case .loadingAndRecording(let id, let gen, let startedAt, let byJump, let origin, let modelPath):
@@ -559,8 +661,17 @@ final class KeyTaoVoiceCore {
     func handleWillEnterForeground() {
         queue.async { [weak self] in
             guard let self else { return }
-            if case .idle = self.activeState, self.pendingPermissionDictationId == nil {
-                self.setOverlayLocked(.hidden)
+            if case .idle = self.activeState,
+               self.pendingPermissionDictationId == nil,
+               self.pendingAudioStart == nil {
+                if self.cachedOverlay.kind == .permissionDenied {
+                    if self.permissionDeniedSawBackground {
+                        self.permissionDeniedSawBackground = false
+                        self.setOverlayLocked(.hidden)
+                    }
+                } else {
+                    self.setOverlayLocked(.hidden)
+                }
             }
             self.syncSnapshotsLocked()
         }
@@ -576,19 +687,30 @@ final class KeyTaoVoiceCore {
         }
     }
 
-    func handleEndWarmSession() {
+    func handleEndWarmSession(completion: (() -> Void)? = nil) {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.endAllSessionsLocked(reason: "end_warm_session", closeRecognizer: true)
+            guard let self else {
+                completion?()
+                return
+            }
+            self.endAllSessionsLocked(
+                reason: "end_warm_session",
+                closeRecognizer: true,
+                onRecognizerClosed: completion
+            )
             self.syncSnapshotsLocked()
         }
     }
 
     func handleWillTerminate() {
+        let closed = DispatchSemaphore(value: 0)
         queue.sync {
-            self.endAllSessionsLocked(reason: "app_terminate", closeRecognizer: true)
+            self.endAllSessionsLocked(reason: "app_terminate", closeRecognizer: true) {
+                closed.signal()
+            }
             self.syncSnapshotsLocked()
         }
+        _ = closed.wait(timeout: .now() + 2.0)
     }
 
     func statusSnapshot() -> KeyTaoVoiceStatusSnapshot {
@@ -639,6 +761,7 @@ final class KeyTaoVoiceCore {
 
         let perm = permissionProvider()
         if perm == .denied {
+            permissionDeniedSawBackground = false
             setOverlayLocked(KeyTaoVoiceOverlayState(kind: .permissionDenied, fixed: "", open: "", level: 0))
             publishStateLocked(
                 dictationId: dictationId,
@@ -706,6 +829,24 @@ final class KeyTaoVoiceCore {
             syncSnapshotsLocked()
 
         case .cancel:
+            if let pending = pendingAudioStart,
+               cmd.dictationId.isEmpty || cmd.dictationId == pending.command.dictationId {
+                pendingAudioStart = nil
+                setOverlayLocked(.hidden)
+                publishStateLocked(
+                    dictationId: pending.command.dictationId,
+                    phase: .cancelled,
+                    fixed: "",
+                    open: "",
+                    level: 0,
+                    heard: false,
+                    silenceMs: 0,
+                    reason: "user_cancel",
+                    bumpSeq: true
+                )
+                syncSnapshotsLocked()
+                return
+            }
             guard matchesActiveDictation(cmd.dictationId) else { return }
             switch activeState {
             case .loadingAndRecording, .listening:
@@ -719,7 +860,9 @@ final class KeyTaoVoiceCore {
         }
     }
 
-    private func startDictationLocked(command: KeyTaoVoiceCommand, startedByJump: Bool) {
+    private func startDictationLocked(command: KeyTaoVoiceCommand, startedByJump: Bool, isRetry: Bool = false) {
+        pendingAudioStart = nil
+        permissionDeniedSawBackground = false
         guard let validatedPath = KeyTaoVoiceModelPathValidator.validatedModelPath(
             command.modelPath,
             modelsRoot: modelsRoot
@@ -760,6 +903,7 @@ final class KeyTaoVoiceCore {
         terminalText = nil
         warmExpiresAt = nil
         activeModelPath = validatedPath
+        audioRestartCount = 0
 
         // Start recording at once BEFORE loading the model; buffer up to 30s of sound.
         audioBridge.beginBuffering()
@@ -771,6 +915,12 @@ final class KeyTaoVoiceCore {
             audioBridge.setDropping()
             sessionAlive = false
             activeState = .idle
+            if startedByJump && !isRetry && !isAppActive() {
+                pendingAudioStart = PendingAudioStart(command: command, failedAt: now())
+                setOverlayLocked(KeyTaoVoiceOverlayState(kind: .listening, fixed: "", open: "", level: 0))
+                syncSnapshotsLocked()
+                return
+            }
             if startedByJump {
                 setOverlayLocked(.hidden)
             }
@@ -817,25 +967,35 @@ final class KeyTaoVoiceCore {
         )
         syncSnapshotsLocked()
 
-        // Fast path if recognizer is already open on the exact validated model.
-        if recognizer.isOpen && recognizer.loadedModelPath == validatedPath {
+        // Fast path if recognizer is already open on the exact validated model and no background work is queued.
+        if recognizerWorkInFlight == 0 && recognizer.isOpen && recognizer.loadedModelPath == validatedPath {
             activateRecognizerSessionLocked(dictationId: command.dictationId, generation: generation)
             return
         }
 
-        // Load model asynchronously while recording continues into the 30s buffer.
+        // Load model asynchronously on the serial recognizer queue while recording continues into the 30s buffer.
         let rec = recognizer
+        recognizerWorkInFlight += 1
+        syncSnapshotsLocked()
         runBackground { [weak self] in
-            guard let self else { return }
             let openError: Error?
-            do {
-                try rec.open(modelPath: validatedPath)
+            if rec.isOpen && rec.loadedModelPath == validatedPath {
                 openError = nil
-            } catch {
-                openError = error
+            } else {
+                do {
+                    try rec.open(modelPath: validatedPath)
+                    openError = nil
+                } catch {
+                    openError = error
+                }
+            }
+            guard let self else {
+                rec.close()
+                return
             }
             self.queue.async { [weak self] in
                 guard let self else { return }
+                self.recognizerWorkInFlight = max(0, self.recognizerWorkInFlight - 1)
                 self.completeModelLoadLocked(
                     dictationId: command.dictationId,
                     generation: generation,
@@ -852,6 +1012,7 @@ final class KeyTaoVoiceCore {
             if openError != nil {
                 audioBridge.setDropping()
                 activeState = .idle
+                audioRestartCount = 0
                 lastDictationEndedAt = now()
                 warmExpiresAt = now() + KeyTaoVoiceConstants.warmSessionSeconds
                 setOverlayLocked(.hidden)
@@ -871,8 +1032,9 @@ final class KeyTaoVoiceCore {
             }
             activateRecognizerSessionLocked(dictationId: dictationId, generation: generation)
 
-        case .converting(let activeId, let activeGen, let fallback, let keepWarm, let targetPhase, let reason)
+        case .converting(let activeId, let activeGen, let fixed, let open, let keepWarm, let targetPhase, let reason)
             where activeId == dictationId && activeGen == generation:
+            let fallback = fixed + open
             let buffered = audioBridge.drainBufferAndDrop()
             if openError != nil || buffered.isEmpty {
                 completeConvertingLocked(
@@ -886,6 +1048,8 @@ final class KeyTaoVoiceCore {
                 return
             }
             let rec = recognizer
+            recognizerWorkInFlight += 1
+            syncSnapshotsLocked()
             runBackground { [weak self] in
                 guard let self else { return }
                 var finalText = fallback
@@ -902,8 +1066,12 @@ final class KeyTaoVoiceCore {
                 }
                 self.queue.async { [weak self] in
                     guard let self else { return }
-                    guard case .converting(let cid, let cgen, _, let cKeepWarm, let cPhase, let cReason) = self.activeState,
-                          cid == activeId && cgen == activeGen else { return }
+                    self.recognizerWorkInFlight = max(0, self.recognizerWorkInFlight - 1)
+                    guard case .converting(let cid, let cgen, _, _, let cKeepWarm, let cPhase, let cReason) = self.activeState,
+                          cid == activeId && cgen == activeGen else {
+                        self.syncSnapshotsLocked()
+                        return
+                    }
                     self.completeConvertingLocked(
                         dictationId: cid,
                         generation: cgen,
@@ -917,7 +1085,7 @@ final class KeyTaoVoiceCore {
 
         default:
             // Dictation was cancelled, interrupted, or superseded while loading.
-            break
+            syncSnapshotsLocked()
         }
     }
 
@@ -1031,7 +1199,8 @@ final class KeyTaoVoiceCore {
             activeState = .converting(
                 dictationId: id,
                 generation: gen,
-                fallbackText: fallbackText,
+                fixed: fixed,
+                open: open,
                 keepWarm: keepWarm,
                 targetPhase: targetPhase,
                 reason: reason
@@ -1044,9 +1213,10 @@ final class KeyTaoVoiceCore {
                     level: 0
                 ))
             }
+            let rec = recognizer
+            recognizerWorkInFlight += 1
             syncSnapshotsLocked()
 
-            let rec = recognizer
             runBackground { [weak self] in
                 guard let self else { return }
                 let finalText: String
@@ -1058,8 +1228,10 @@ final class KeyTaoVoiceCore {
                 }
                 self.queue.async { [weak self] in
                     guard let self else { return }
-                    guard case .converting(let cid, let cgen, _, let cKeepWarm, let cPhase, let cReason) = self.activeState,
+                    self.recognizerWorkInFlight = max(0, self.recognizerWorkInFlight - 1)
+                    guard case .converting(let cid, let cgen, _, _, let cKeepWarm, let cPhase, let cReason) = self.activeState,
                           cid == id && cgen == gen else {
+                        self.syncSnapshotsLocked()
                         return
                     }
                     self.completeConvertingLocked(
@@ -1077,7 +1249,8 @@ final class KeyTaoVoiceCore {
             activeState = .converting(
                 dictationId: id,
                 generation: gen,
-                fallbackText: "",
+                fixed: "",
+                open: "",
                 keepWarm: keepWarm,
                 targetPhase: targetPhase,
                 reason: reason
@@ -1100,13 +1273,14 @@ final class KeyTaoVoiceCore {
         targetPhase: KeyTaoVoicePhase,
         reason: String
     ) {
-        guard case .converting(let activeId, let activeGen, _, _, _, _) = activeState,
+        guard case .converting(let activeId, let activeGen, _, _, _, _, _) = activeState,
               activeId == dictationId && activeGen == generation else {
             return
         }
 
         let currentTime = now()
         activeState = .idle
+        audioRestartCount = 0
         lastDictationEndedAt = currentTime
 
         if keepWarm && audio.isRunning && isEnabled() {
@@ -1158,7 +1332,7 @@ final class KeyTaoVoiceCore {
             dictationId = id
         case .listening(let id, _, _, _, _, _, _, _, _, _):
             dictationId = id
-        case .converting(let id, _, _, _, _, _):
+        case .converting(let id, _, _, _, _, _, _):
             dictationId = id
         case .idle:
             return
@@ -1168,6 +1342,7 @@ final class KeyTaoVoiceCore {
         activeGeneration &+= 1
         recognizer.cancelSession()
         activeState = .idle
+        audioRestartCount = 0
 
         let currentTime = now()
         lastDictationEndedAt = currentTime
@@ -1205,6 +1380,7 @@ final class KeyTaoVoiceCore {
         activeGeneration &+= 1
         recognizer.cancelSession()
         activeState = .idle
+        audioRestartCount = 0
 
         let currentTime = now()
         lastDictationEndedAt = currentTime
@@ -1234,6 +1410,28 @@ final class KeyTaoVoiceCore {
             bumpSeq: true
         )
         syncSnapshotsLocked()
+    }
+
+    private func handleAudioRouteOrConfigChangeLocked() {
+        guard sessionAlive else { return }
+        if audio.isRunning {
+            return
+        }
+        guard audioRestartCount < Self.maxAudioRestartsPerDictation else {
+            handleFatalAudioEventLocked(reason: "route_change", resetEngine: false)
+            return
+        }
+        audioRestartCount += 1
+        do {
+            try audio.ensureRunning { [weak self] samples, count in
+                self?.audioBridge.push(samples: samples, count: count)
+            }
+            if !audio.isRunning {
+                handleFatalAudioEventLocked(reason: "route_change", resetEngine: false)
+            }
+        } catch {
+            handleFatalAudioEventLocked(reason: "route_change", resetEngine: false)
+        }
     }
 
     private func handleFatalAudioEventLocked(reason: String, resetEngine: Bool) {
@@ -1266,11 +1464,12 @@ final class KeyTaoVoiceCore {
                 reason: reason,
                 bumpSeq: true
             )
-        case .converting(let id, let gen, let fallback, _, _, _):
+        case .converting(let id, let gen, let fixed, let open, _, _, _):
             activeState = .converting(
                 dictationId: id,
                 generation: gen,
-                fallbackText: fallback,
+                fixed: fixed,
+                open: open,
                 keepWarm: false,
                 targetPhase: .interrupted,
                 reason: reason
@@ -1291,30 +1490,59 @@ final class KeyTaoVoiceCore {
         syncSnapshotsLocked()
     }
 
-    private func endAllSessionsLocked(reason: String, closeRecognizer: Bool) {
+    private func closeRecognizerLocked(completion: (() -> Void)? = nil) {
+        if recognizerWorkInFlight == 0 {
+            recognizer.close()
+            completion?()
+            return
+        }
+        let rec = recognizer
+        recognizerWorkInFlight += 1
+        runBackground { [weak self] in
+            rec.close()
+            guard let self else {
+                completion?()
+                return
+            }
+            self.queue.async { [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.recognizerWorkInFlight = max(0, self.recognizerWorkInFlight - 1)
+                self.syncSnapshotsLocked()
+                completion?()
+            }
+        }
+    }
+
+    private func endAllSessionsLocked(
+        reason: String,
+        closeRecognizer: Bool,
+        onRecognizerClosed: (() -> Void)? = nil
+    ) {
         let activeId: String?
         switch activeState {
         case .loadingAndRecording(let id, _, _, _, _, _),
              .listening(let id, _, _, _, _, _, _, _, _, _),
-             .converting(let id, _, _, _, _, _):
+             .converting(let id, _, _, _, _, _, _):
             activeId = id
         case .idle:
-            activeId = nil
+            activeId = pendingAudioStart?.command.dictationId
         }
 
         audioBridge.setDropping()
         activeGeneration &+= 1
-        if activeId != nil {
+        if !isIdleLocked() {
             recognizer.cancelSession()
         }
         activeState = .idle
         let hadWarm = sessionAlive || audio.isRunning
         teardownAudioLocked(resetEngine: false)
-        if closeRecognizer {
-            recognizer.close()
-        }
         terminalText = nil
         pendingPermissionDictationId = nil
+        permissionDeniedSawBackground = false
+        pendingAudioStart = nil
         setOverlayLocked(.hidden)
 
         if activeId != nil || hadWarm || reason == "app_terminate" {
@@ -1330,6 +1558,12 @@ final class KeyTaoVoiceCore {
                 bumpSeq: true
             )
         }
+
+        if closeRecognizer {
+            closeRecognizerLocked(completion: onRecognizerClosed)
+        } else {
+            onRecognizerClosed?()
+        }
     }
 
     private func tickLocked() {
@@ -1337,10 +1571,29 @@ final class KeyTaoVoiceCore {
         let currentTime = now()
 
         if !isEnabled() {
-            if sessionAlive || !isIdleLocked() {
+            if sessionAlive || !isIdleLocked() || pendingAudioStart != nil {
                 endAllSessionsLocked(reason: "disabled", closeRecognizer: false)
                 syncSnapshotsLocked()
             }
+            return
+        }
+
+        if let pending = pendingAudioStart,
+           currentTime - pending.failedAt >= Self.maxActiveWaitSeconds {
+            pendingAudioStart = nil
+            setOverlayLocked(.hidden)
+            publishStateLocked(
+                dictationId: pending.command.dictationId,
+                phase: .needsApp,
+                fixed: "",
+                open: "",
+                level: 0,
+                heard: false,
+                silenceMs: 0,
+                reason: "audio_start_failed",
+                bumpSeq: true
+            )
+            syncSnapshotsLocked()
             return
         }
 
@@ -1400,10 +1653,11 @@ final class KeyTaoVoiceCore {
             }
 
             // Close recognizer 60s after the last dictation while keeping warm audio alive.
-            if recognizer.isOpen,
+            if (recognizer.isOpen || recognizerWorkInFlight > 0),
                let endedAt = lastDictationEndedAt,
                currentTime - endedAt >= KeyTaoVoiceConstants.recognizerIdleSeconds {
-                recognizer.close()
+                lastDictationEndedAt = nil
+                closeRecognizerLocked()
             }
 
             // End warm session at 5 minutes.
@@ -1466,7 +1720,13 @@ final class KeyTaoVoiceCore {
                     dictationId: id, phase: .listening, fixed: fixed, open: open,
                     level: level, heard: heard, silenceMs: silenceMs, reason: nil, bumpSeq: false
                 )
-            case .converting, .idle:
+            case .converting(let id, _, let fixed, let open, _, _, _):
+                publishStateLocked(
+                    dictationId: id, phase: .listening, fixed: fixed, open: open,
+                    level: 0, heard: !(fixed.isEmpty && open.isEmpty), silenceMs: 0,
+                    reason: nil, bumpSeq: false
+                )
+            case .idle:
                 break
             }
         }
@@ -1481,6 +1741,7 @@ final class KeyTaoVoiceCore {
         }
         sessionAlive = false
         warmExpiresAt = nil
+        audioRestartCount = 0
     }
 
     private func isIdleLocked() -> Bool {
@@ -1498,7 +1759,7 @@ final class KeyTaoVoiceCore {
         switch activeState {
         case .loadingAndRecording(let id, _, _, _, _, _),
              .listening(let id, _, _, _, _, _, _, _, _, _),
-             .converting(let id, _, _, _, _, _):
+             .converting(let id, _, _, _, _, _, _):
             currentId = id
         case .idle:
             currentId = nil
@@ -1565,7 +1826,7 @@ final class KeyTaoVoiceCore {
         cachedStatus = snap
         snapshotLock.unlock()
 
-        let needsMaintenance = sessionAlive || recording || recognizer.isOpen || terminalText != nil
+        let needsMaintenance = sessionAlive || recording || recognizer.isOpen || recognizerWorkInFlight > 0 || terminalText != nil || pendingAudioStart != nil
         if needsMaintenance != lastMaintenanceNeeded {
             lastMaintenanceNeeded = needsMaintenance
             onMaintenanceNeededChange(needsMaintenance)

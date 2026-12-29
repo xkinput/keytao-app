@@ -68,6 +68,7 @@ final class KeyTaoNativeSpeechRecognizer: KeyTaoVoiceRecognizer {
     private var currentPath: String?
     private var sessionActive = false
     private var activeCallbackBox: KeyTaoSpeechCallbackBox?
+    private var lifecycleGeneration: UInt64 = 0
 
     deinit {
         close()
@@ -96,6 +97,8 @@ final class KeyTaoNativeSpeechRecognizer: KeyTaoVoiceRecognizer {
             lock.unlock()
             return
         }
+        lifecycleGeneration &+= 1
+        let openGen = lifecycleGeneration
         let previousHandle = handle
         let previousBox = activeCallbackBox
         handle = nil
@@ -118,6 +121,11 @@ final class KeyTaoNativeSpeechRecognizer: KeyTaoVoiceRecognizer {
         }
 
         lock.lock()
+        if lifecycleGeneration != openGen || handle != nil {
+            lock.unlock()
+            keytao_speech_close(opened)
+            return
+        }
         handle = opened
         currentPath = modelPath
         lock.unlock()
@@ -194,6 +202,7 @@ final class KeyTaoNativeSpeechRecognizer: KeyTaoVoiceRecognizer {
 
     func close() {
         lock.lock()
+        lifecycleGeneration &+= 1
         let currentHandle = handle
         let currentBox = activeCallbackBox
         handle = nil
