@@ -1495,15 +1495,14 @@ class AppController extends ChangeNotifier {
   Future<void> saveSchemeLibraryPreferences() async {
     _schemeLibraryModified = true;
     _changed();
-    while (!_disposed && _applyingCloudProfile) {
-      await _cloudApplyFinished?.future;
-    }
     if (_disposed || !bridgeReady) return;
-    await _writeSchemePayload(() async {
+    await _writeSchemeLibraryPreferences();
+  }
+
+  Future<void> _writeSchemeLibraryPreferences() => _writeSchemePayload(
+    () async {
       if (!_schemeSettingsLoaded) await _loadLocalSchemeSettings();
-      if (!_schemeSettingsLoaded || _disposed || _applyingCloudProfile) {
-        return null;
-      }
+      if (!_schemeSettingsLoaded || _disposed) return null;
       return {
         ..._schemeSettings,
         'scheme_library': {
@@ -1511,8 +1510,9 @@ class AppController extends ChangeNotifier {
           'order': schemeLibraryTagOrder.map((tag) => tag.name).toList(),
         },
       };
-    });
-  }
+    },
+    deferMarkDirty: false,
+  );
 
   void _restoreSchemeLibraryPreferences(Map<String, dynamic> schemeSettings) {
     if (_schemeLibraryModified) return;
@@ -1579,7 +1579,7 @@ class AppController extends ChangeNotifier {
   Object? _readySchemeSyncAccount;
   Object? _checkingSchemeSyncAccount;
   bool _applyingCloudProfile = false;
-  Completer<void>? _cloudApplyFinished;
+  bool? _owedSchemeWriteDirty;
   bool _schemeProfileDirty = false;
   int _schemeProfileRevision = 0;
   bool _stateRead = false;
@@ -1826,7 +1826,6 @@ class AppController extends ChangeNotifier {
 
   bool canHideScheme(String key) =>
       !busyOutsideDeployment &&
-      !_applyingCloudProfile &&
       _schemeVisibilityKey(key) != 'keytao' &&
       (!isLocalScheme(key) || isBundledSchemePackage(key)) &&
       !isSchemeDeployed(key);
@@ -1837,7 +1836,6 @@ class AppController extends ChangeNotifier {
 
   Future<void> setSchemeHidden(String key, bool hidden) async {
     if (busyOutsideDeployment ||
-        _applyingCloudProfile ||
         (hidden && !canHideScheme(key)) ||
         _schemeVisibilityKey(key) == 'keytao' ||
         (isLocalScheme(key) && !isBundledSchemePackage(key))) {
@@ -1852,10 +1850,7 @@ class AppController extends ChangeNotifier {
         _changed();
         return;
       }
-      if (!_schemeSettingsLoaded ||
-          _disposed ||
-          busyOutsideDeployment ||
-          _applyingCloudProfile) {
+      if (!_schemeSettingsLoaded || _disposed) {
         return;
       }
     }
@@ -5294,6 +5289,7 @@ class AppController extends ChangeNotifier {
     _schemeSyncDebounce?.cancel();
     _readySchemeSyncAccount = null;
     _checkingSchemeSyncAccount = null;
+    _owedSchemeWriteDirty = null;
     _checkedSchemeSyncAccounts.clear();
     pendingCloudProfile = null;
     _pendingCloudProfileUpdateAt = null;
@@ -6093,18 +6089,40 @@ class AppController extends ChangeNotifier {
     FutureOr<Map<String, dynamic>?> Function() build, {
     Object? expectedAccount,
     bool schedule = false,
+    bool? deferMarkDirty,
   }) {
     if (_disposed || _initializeBridge != null) {
       return Future<Map<String, dynamic>?>.value(null);
     }
+    if (deferMarkDirty != null && _applyingCloudProfile) {
+      _owedSchemeWriteDirty =
+          (_owedSchemeWriteDirty ?? false) || deferMarkDirty;
+      if (deferMarkDirty) unawaited(_persistSyncMeta(markDirty: true));
+      return Future<Map<String, dynamic>?>.value(const {});
+    }
     return _enqueueSchemeWrite<Map<String, dynamic>?>(() async {
       try {
-        final built = build();
-        final payload = built is Future<Map<String, dynamic>?> ? await built : built;
-        if (payload == null || _disposed ||
+        Map<String, dynamic>? payload;
+        if (deferMarkDirty == null || !_applyingCloudProfile) {
+          final built = build();
+          payload =
+              built is Future<Map<String, dynamic>?> ? await built : built;
+        }
+        if (_disposed ||
             (expectedAccount != null && accountUser?.id != expectedAccount)) {
           return null;
         }
+        if (deferMarkDirty != null && _applyingCloudProfile) {
+          _owedSchemeWriteDirty =
+              (_owedSchemeWriteDirty ?? false) || deferMarkDirty;
+          if (!deferMarkDirty) return const {};
+          payload = {
+            ..._schemeSettings,
+            '_meta_only': true,
+            '_sync_dirty': true,
+          };
+        }
+        if (payload == null) return null;
         final result = await core.setSchemeSyncPreferences(
           settingsJson: jsonEncode(payload),
         );
@@ -6131,21 +6149,29 @@ class AppController extends ChangeNotifier {
     bool schedule = true,
     bool markDirty = false,
   }) {
-    if (_applyingCloudProfile) return Future<bool>.value(false);
+    final mark = markDirty || schedule;
     final snapshot = _schemeSettingsLoaded ? _schemeSettingsSnapshot() : null;
-    return _writeSchemePayload(() async {
-      if (snapshot == null) {
-        await _loadLocalSchemeSettings();
-        if (!_schemeSettingsLoaded || _disposed || _applyingCloudProfile) {
-          return null;
+    return _writeSchemePayload(
+      () async {
+        if (snapshot == null) {
+          await _loadLocalSchemeSettings();
+          if (!_schemeSettingsLoaded || _disposed) return null;
         }
-      }
-      return {
-        ...(snapshot ?? _schemeSettingsSnapshot()),
-        if (markDirty || schedule) '_sync_dirty': true,
-      };
-    }, schedule: schedule).then((result) => result != null);
+        return {
+          ...(snapshot ?? _schemeSettingsSnapshot()),
+          if (mark) '_sync_dirty': true,
+        };
+      },
+      schedule: schedule,
+      deferMarkDirty: mark,
+    ).then((result) => result != null);
   }
+
+  @visibleForTesting
+  Future<bool> persistSchemeSettingsForTest({
+    bool schedule = true,
+    bool markDirty = false,
+  }) => _persistSchemeSettings(schedule: schedule, markDirty: markDirty);
 
   Future<Map<String, dynamic>?> _hydrateSchemeSettings(Object account) =>
       _writeSchemePayload(() async {
@@ -6387,6 +6413,7 @@ class AppController extends ChangeNotifier {
     bool stale() => _disposed || accountUser?.id != account;
     _checkingSchemeSyncAccount = account;
     _schemeSyncDebounce?.cancel();
+    var checkedWithSyncOff = false;
     try {
       if (!await _refreshSchemeSyncState(
         expectedAccount: account,
@@ -6436,6 +6463,8 @@ class AppController extends ChangeNotifier {
         } else if (!dirtyBeforeHydrate) {
           await ack();
         }
+      } else {
+        checkedWithSyncOff = true;
       }
       if (stale()) return;
       schemeSyncError = null;
@@ -6456,7 +6485,9 @@ class AppController extends ChangeNotifier {
       if (!stale()) {
         await _refreshSchemeSyncState(expectedAccount: account, quiet: true);
         _changed();
-        if (pendingCloudProfile == null && _schemeProfileDirty) {
+        if (checkedWithSyncOff && followAccountSync) {
+          await checkCloudProfileAfterLogin();
+        } else if (pendingCloudProfile == null && _schemeProfileDirty) {
           _scheduleSchemeProfileUpload();
         }
       }
@@ -6497,7 +6528,6 @@ class AppController extends ChangeNotifier {
         syncedSchemes.contains(packageKey)) {
       _pendingCloudPackageUploads.add(packageKey);
     }
-    _scheduleSchemeProfileUpload();
   }
 
   bool get _canScheduleSchemeUpload =>
@@ -6560,7 +6590,8 @@ class AppController extends ChangeNotifier {
         await action();
       } catch (failure) {
         await reloadAccountSession(checkSchemeProfile: false);
-        if (!_disposed && accountUser?.id == account) {
+        if (!_disposed &&
+            (accountUser == null || accountUser?.id == account)) {
           if (modal) {
             cloudTransferError = errorText(failure);
           } else {
@@ -6750,12 +6781,15 @@ class AppController extends ChangeNotifier {
     final profile = pendingCloudProfile;
     final cloudUpdateAt = _pendingCloudProfileUpdateAt;
     final account = accountUser?.id;
-    if (profile == null || savingTheme || schemeSyncBusy || _applyingCloudProfile) {
+    if (profile == null ||
+        savingTheme ||
+        mobileKeySoundBusy ||
+        schemeSyncBusy ||
+        _applyingCloudProfile) {
       return false;
     }
     bool stale() => _disposed || (account != null && accountUser?.id != account);
     _applyingCloudProfile = true;
-    final applyFinished = _cloudApplyFinished = Completer<void>();
     _schemeSyncDebounce?.cancel();
     _changed();
     try {
@@ -6791,17 +6825,27 @@ class AppController extends ChangeNotifier {
         pendingCloudProfile = null;
         _pendingCloudProfileUpdateAt = null;
         _pendingCloudPackageUploads.clear();
-        await _schemeSettingsWrite;
-        await _refreshSchemeSyncState(
-          expectedAccount: account,
-          preserveSelection: true,
-          quiet: true,
+        await _enqueueSchemeWrite(
+          () => _refreshSchemeSyncState(
+            expectedAccount: account,
+            preserveSelection: true,
+            quiet: true,
+          ),
         );
       });
     } finally {
       _applyingCloudProfile = false;
-      _cloudApplyFinished = null;
-      applyFinished.complete();
+      final owed = _owedSchemeWriteDirty;
+      _owedSchemeWriteDirty = null;
+      if (!stale()) {
+        if (owed == true) {
+          await _persistSchemeSettings(markDirty: true, schedule: false);
+        } else if (owed == false) {
+          await _writeSchemeLibraryPreferences();
+        } else {
+          await _schemeSettingsWrite;
+        }
+      }
       _changed();
       if (!stale() && pendingCloudProfile == null && _schemeProfileDirty) {
         _scheduleSchemeProfileUpload();
@@ -7485,8 +7529,7 @@ class AppController extends ChangeNotifier {
   bool get _canEditKeySounds =>
       !_disposed &&
       !mobileKeySoundBusy &&
-      !busyOutsideDeployment &&
-      !_applyingCloudProfile;
+      !busyOutsideDeployment;
 
   Future<bool> saveMobileKeySounds({
     required bool enabled,
