@@ -281,26 +281,19 @@ Future<void> _onboarding(Shots s) async {
     );
   const mac = BridgePlatform.macOs;
   await open(mac, 'component', missing);
-  await open(mac, 'install', (c) => missing(c, scheme: true));
-  await s.tap(find.text('更新内容'));
-  await s.shoot('onboarding-changelog');
-  await open(mac, 'install-xmjd', (c) {
+  await open(mac, 'choose-scheme', (c) => missing(c, scheme: true));
+  await open(mac, 'choose-scheme-pinyin', (c) {
     missing(c, scheme: true);
-    c
-      ..scheme = 'xmjd'
-      ..schemeRelease = const SchemeReleaseDto(
-        scheme: 'xmjd',
-        label: '星猫键道',
-        version: '2026.11.08',
-        name: '2026.11.08',
-        downloadUrl: 'https://dl.keytao.rea.ink/xmjd6.zip',
-        assetName: 'xmjd6.zip',
-      );
+    c.selectSetupSchemeTab(SetupSchemeTab.pinyin);
+  });
+  await open(mac, 'choose-scheme-xmjd', (c) {
+    missing(c, scheme: true);
+    c.selectSetupScheme('xmjd');
   });
   await open(mac, 'installing', (c) {
     missing(c, scheme: true);
     c
-      ..busy = true
+      ..setupInstalling = true
       ..operation = OperationKind.install
       ..operationLogs.addAll(const [
         '[09:40:58] [INSTALL] 键道6 已写入用户目录',
@@ -314,50 +307,11 @@ Future<void> _onboarding(Shots s) async {
   });
   await open(mac, 'install-error', (c) {
     missing(c, scheme: true);
-    c.installError = '下载失败：连接超时';
-  });
-  void deployable(ShotController c) => c
-    ..installedPackages = const [
-      InstalledPackageDto(
-        schemeKey: 'keytao',
-        version: '2026.12.20',
-        active: true,
-        hasPackageZip: true,
-      ),
-    ]
-    ..addon = const AddonStatusDto(
-      installed: true,
-      deployed: false,
-      version: '2026.01.01',
-      englishAvailable: true,
-    )
-    ..local = const LocalSchemaDto(
-      installed: true,
-      deployed: false,
-      schemas: ['keytao'],
-    );
-  await open(mac, 'deploy', deployable);
-  await open(mac, 'deploying', (c) {
-    deployable(c);
     c
-      ..busy = true
-      ..operation = OperationKind.deploy
-      ..operationLogs.add('[14:21:05] [DEPLOY] 键道6')
-      ..deploySteps.addAll(const [
-        DeployStep('键道6', DeployStepState.ok),
-        DeployStep('Easy English', DeployStepState.neutral),
-      ]);
-  });
-  await open(mac, 'deploy-failed', (c) {
-    deployable(c);
-    c
+      ..setupInstallError = '下载失败：连接超时'
       ..operationLogs.addAll(const [
         '[09:40:58] [INSTALL] 键道6 已写入用户目录',
         '[09:41:06] [DEPLOY] 键道6 部署完成',
-      ])
-      ..deploySteps.addAll(const [
-        DeployStep('冰雪键道：缺少词典 jdbx.extended', DeployStepState.failed),
-        DeployStep('Easy English', DeployStepState.neutral),
       ]);
   });
   await s.tap(find.text('日志 (2)'));
