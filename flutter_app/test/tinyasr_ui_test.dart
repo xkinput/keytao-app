@@ -20,7 +20,6 @@ import 'package:keytao/src/ui/features/settings/phone_pages.dart'
 import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/features/settings/speech_model_widgets.dart'
     show SpeechProgressBar;
-import 'package:keytao/src/ui/features/settings/tinyasr_page.dart';
 import 'package:keytao/src/ui/features/settings/tools_page.dart';
 import 'package:keytao/src/ui/features/settings/voice_section.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';

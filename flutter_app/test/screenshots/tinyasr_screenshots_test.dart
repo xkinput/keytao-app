@@ -16,7 +16,6 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/features/settings/phone_pages.dart'
     show SettingsSubPage;
-import 'package:keytao/src/ui/features/settings/tinyasr_page.dart';
 import 'package:keytao/src/ui/features/settings/tools_page.dart';
 import 'package:keytao/src/ui/features/settings/voice_section.dart';
 import 'package:keytao/src/ui/shell.dart';
