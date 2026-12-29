@@ -20,11 +20,20 @@ func load(_ json: String) -> KeyTaoIOSImeConfig? {
 
 // Decode: the new fields parse, unknown values fall back, and unknown keys never fail the file.
 let full = load(#"""
-{"id":"test.kb","maxKeyHeight":54,"hintAlign":"center","bottomHintAlign":"sideways",
- "rows":[[{"label":"q","hint":"1","bottomHint":"Q","gapLeft":0.5,"gapRight":5,"futureField":{"x":1}},{"label":"w","gapLeft":0,"gapRight":-2}]],
+{"id":"test.kb","variantId":"semicolon","builtIn":true,"adaptiveHeight":true,"maxKeyHeight":54,"hintAlign":"center","bottomHintAlign":"sideways",
+ "rows":[[{"label":"q","accessibilityLabel":"あ行","hint":"1","bottomHint":"Q","gapLeft":0.5,"gapRight":5,"slots":{"centerLeft":"い","topCenter":"う","centerRight":"え","bottomCenter":"お"},"futureField":{"x":1}},{"label":"w","gapLeft":0,"gapRight":-2}]],
  "asciiRows":[[{"label":"a","bottomHint":"@","gapRight":1}],[{"label":"b"}]]}
 """#)
 expect(full?.id, "test.kb", "a keyboard with the new fields still decodes")
+expect(full?.variantId, "semicolon", "variantId decodes from resolved keyboard JSON")
+expect(full?.builtIn, true, "builtIn decodes from resolved keyboard JSON")
+expect(full?.adaptiveHeight, true, "adaptiveHeight decodes from resolved keyboard JSON")
+expect(full?.rows.first?.first?.accessibilityLabel, "あ行", "accessibilityLabel decodes on a key")
+expect(full?.rows.first?.first?.slots?.centerLeft, "い", "slots.centerLeft decodes on a key")
+expect(full?.rows.first?.first?.slots?.centerRight, "え", "slots.centerRight decodes on a key")
+expect(full?.rows.first?.first?.slots?.hasContent, true, "slots.hasContent accounts for centerLeft/centerRight")
+expect(KeyTaoKeySlots(centerLeft: "い").hasContent, true, "centerLeft alone marks slots.hasContent true")
+expect(KeyTaoKeySlots(centerRight: "え").hasContent, true, "centerRight alone marks slots.hasContent true")
 expect(full?.maxKeyHeightDp, 54, "maxKeyHeight stays readable in keyboard files")
 expect(full?.rows.first?.first?.bottomHint, "Q", "bottomHint is read on a Chinese key")
 expect(full?.rows.first?.first?.gapLeft, 0.5, "gapLeft decodes on a Chinese key")
@@ -47,6 +56,12 @@ expect(load(#"{"id":"test.kb","bottomHintAlign":"left","rows":[[{"label":"q"}]]}
 if let full {
     let encodedData = try? JSONEncoder().encode(full)
     let decoded = encodedData.flatMap { try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: $0) }
+    expect(decoded?.variantId, "semicolon", "the config round trip keeps variantId")
+    expect(decoded?.builtIn, true, "the config round trip keeps builtIn")
+    expect(decoded?.adaptiveHeight, true, "the config round trip keeps adaptiveHeight")
+    expect(decoded?.rows.first?.first?.accessibilityLabel, "あ行", "the config round trip keeps accessibilityLabel")
+    expect(decoded?.rows.first?.first?.slots?.centerLeft, "い", "the config round trip keeps slots.centerLeft")
+    expect(decoded?.rows.first?.first?.slots?.centerRight, "え", "the config round trip keeps slots.centerRight")
     expect(decoded?.hintAlign, "center", "the config round trip keeps hintAlign")
     expect(decoded?.bottomHintAlign, "right", "the config round trip keeps bottomHintAlign")
     expect(decoded?.rows.first?.first?.bottomHint, "Q", "the config round trip keeps bottomHint")
@@ -56,6 +71,29 @@ if let full {
     let jsonObj = encodedData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     let encodedRow0 = (jsonObj?["rows"] as? [[[String: Any]]])?.first
     expect(encodedRow0?[1]["gapLeft"] == nil && encodedRow0?[1]["gapRight"] == nil, true, "zero gaps are not written")
+}
+
+// adaptiveHeight controls fittedToDefaultHeight without any hardcoded built-in ID list.
+do {
+    let customAdaptive = load(#"{"id":"user.custom_layout","builtIn":false,"adaptiveHeight":true,"height":310,"rows":[[{"label":"a"}],[{"label":"b"}],[{"label":"c"}],[{"label":"d"}]]}"#)!
+    let customFixed = load(#"{"id":"user.custom_fixed","height":310,"rows":[[{"label":"a"}],[{"label":"b"}],[{"label":"c"}],[{"label":"d"}]]}"#)!
+    let builtInDisabled = load(#"{"id":"keytao.qwerty26","builtIn":true,"adaptiveHeight":false,"height":310,"rows":[[{"label":"a"}],[{"label":"b"}],[{"label":"c"}],[{"label":"d"}]]}"#)!
+    let newBuiltIn = load(#"{"id":"keytao.japanese","variantId":"main","builtIn":true,"height":310,"rows":[[{"label":"あ"}],[{"label":"た"}],[{"label":"ま"}],[{"label":"わ"}]]}"#)!
+
+    expect(customAdaptive.adaptiveHeight, true, "explicit adaptiveHeight=true overrides builtIn=false")
+    expect(customFixed.adaptiveHeight, false, "absent builtIn/adaptiveHeight defaults adaptiveHeight to false")
+    expect(builtInDisabled.adaptiveHeight, false, "explicit adaptiveHeight=false overrides builtIn=true")
+    expect(newBuiltIn.adaptiveHeight, true, "builtIn=true defaults adaptiveHeight to true for new built-ins")
+
+    let phoneHeight: CGFloat = 844
+    expect(customAdaptive.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp != 310, true,
+           "custom keyboard with adaptiveHeight=true adapts to screen height")
+    expect(customFixed.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp, 310,
+           "custom keyboard with adaptiveHeight=false preserves authored height")
+    expect(builtInDisabled.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp, 310,
+           "built-in id with adaptiveHeight=false preserves authored height (no hardcoded id switch)")
+    expect(newBuiltIn.fittedToDefaultHeight(screenHeight: phoneHeight, wide: false).keyboardHeightDp != 310, true,
+           "new built-in keytao.japanese adapts to screen height via adaptiveHeight")
 }
 
 // Compact landscape counts the taller of the Chinese and English letter layers.

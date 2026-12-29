@@ -421,6 +421,7 @@ public struct KeyTaoImeTheme: Codable {
             public var backgroundOpacity: CGFloat?
             public var pageBackground: KeyTaoThemeColor
             public var key: KeyStyle
+            public var functionCommands: [String]?
             public var keyTypes: [String: KeyStyleOverride]
             public var keyClasses: [String: KeyStyleOverride]
             public var keyStates: [String: KeyStyleOverride]
@@ -436,6 +437,13 @@ public struct KeyTaoImeTheme: Codable {
             public var keyInsetY: CGFloat?
             public var enterIcon: Bool?
             public var bubble: Bubble?
+
+            public func isFunctionCommand(_ command: String) -> Bool {
+                if let functionCommands {
+                    return functionCommands.contains(command)
+                }
+                return KeyTaoImeTheme.fallback.mobile.keyboard.functionCommands?.contains(command) ?? false
+            }
 
             public var resolvedKeyPressDuration: TimeInterval {
                 guard let ms = motion?.keyPressDuration, ms.isFinite else { return KeyTaoMotion.keyPressDuration }

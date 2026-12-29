@@ -146,11 +146,37 @@ public struct KeyTaoKeySlots: Codable, Equatable {
     public var topLeft: String?
     public var topCenter: String?
     public var topRight: String?
+    public var centerLeft: String?
+    public var centerRight: String?
     public var labelSub: String?
     public var bottomLeft: String?
     public var bottomCenter: String?
     public var bottomRight: String?
     public var bottomLines: [String]?
+
+    public init(
+        topLeft: String? = nil,
+        topCenter: String? = nil,
+        topRight: String? = nil,
+        centerLeft: String? = nil,
+        centerRight: String? = nil,
+        labelSub: String? = nil,
+        bottomLeft: String? = nil,
+        bottomCenter: String? = nil,
+        bottomRight: String? = nil,
+        bottomLines: [String]? = nil
+    ) {
+        self.topLeft = topLeft
+        self.topCenter = topCenter
+        self.topRight = topRight
+        self.centerLeft = centerLeft
+        self.centerRight = centerRight
+        self.labelSub = labelSub
+        self.bottomLeft = bottomLeft
+        self.bottomCenter = bottomCenter
+        self.bottomRight = bottomRight
+        self.bottomLines = bottomLines
+    }
 
     public var resolvedBottomLines: [String] {
         if let lines = bottomLines, !lines.isEmpty {
@@ -166,6 +192,8 @@ public struct KeyTaoKeySlots: Codable, Equatable {
         !(topLeft?.isEmpty ?? true)
             || !(topCenter?.isEmpty ?? true)
             || !(topRight?.isEmpty ?? true)
+            || !(centerLeft?.isEmpty ?? true)
+            || !(centerRight?.isEmpty ?? true)
             || !(labelSub?.isEmpty ?? true)
             || !(bottomLeft?.isEmpty ?? true)
             || !(bottomCenter?.isEmpty ?? true)
@@ -198,6 +226,7 @@ public struct KeyTaoKeyMnemonic: Codable, Equatable {
 
 public struct KeyTaoKeySpec: Codable, Equatable {
     public var label: String
+    public var accessibilityLabel: String?
     public var icon: String?
     public var value: String?
     public var rimeValue: String?
@@ -231,6 +260,7 @@ public struct KeyTaoKeySpec: Codable, Equatable {
 
     public init(
         label: String,
+        accessibilityLabel: String? = nil,
         icon: String? = nil,
         value: String? = nil,
         rimeValue: String? = nil,
@@ -260,6 +290,7 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         stackItemHeight: CGFloat? = nil
     ) {
         self.label = label
+        self.accessibilityLabel = accessibilityLabel
         self.icon = icon
         self.value = value
         self.rimeValue = rimeValue
@@ -290,7 +321,7 @@ public struct KeyTaoKeySpec: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case label, icon, value, rimeValue, hint, bottomHint, weight, gapLeft, gapRight, style, group,
+        case label, accessibilityLabel, icon, value, rimeValue, hint, bottomHint, weight, gapLeft, gapRight, style, group,
              slots, mnemonic, action, swipeUp, swipeDown, swipeLeft, swipeRight, longPress, asciiLongPress,
              asciiLabel, asciiValue, asciiAction, alternates, asciiAlternates, rowSpan, stack, stackItemHeight, row
     }
@@ -311,6 +342,7 @@ public struct KeyTaoKeySpec: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.label = try container.decode(String.self, forKey: .label)
+        self.accessibilityLabel = try container.decodeIfPresent(String.self, forKey: .accessibilityLabel)
         self.icon = try container.decodeIfPresent(String.self, forKey: .icon)
         self.value = try container.decodeIfPresent(String.self, forKey: .value)
         self.rimeValue = try container.decodeIfPresent(String.self, forKey: .rimeValue)
@@ -408,7 +440,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     public var symbolRows: [[KeyTaoKeySpec]]
     public var customRows: [String: [[KeyTaoKeySpec]]]
     public var id: String
+    public var variantId: String?
     public var name: String
+    public var builtIn: Bool
+    public var adaptiveHeight: Bool
     public var hasMnemonics: Bool
     public var numberRow: String
     public var keyGroups: [String: KeyTaoKeyGroup]
@@ -486,7 +521,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         case pages
         case keyboards
         case id
+        case variantId
         case name
+        case builtIn
+        case adaptiveHeight
         case hasMnemonics
         case numberRow
         case keyGroups
@@ -550,7 +588,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         symbolRows: [[KeyTaoKeySpec]],
         customRows: [String: [[KeyTaoKeySpec]]] = [:],
         id: String = "keytao.qwerty26",
+        variantId: String? = nil,
         name: String = "标准 26 键",
+        builtIn: Bool = false,
+        adaptiveHeight: Bool? = nil,
         hasMnemonics: Bool = false,
         numberRow: String = "auto",
         keyGroups: [String: KeyTaoKeyGroup] = [:],
@@ -611,7 +652,11 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         self.symbolRows = Self.normalizeRows(symbolRows)
         self.customRows = Self.normalizeCustomRows(customRows)
         self.id = id.isEmpty ? "keytao.qwerty26" : id
+        let trimmedVariantId = variantId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.variantId = trimmedVariantId.isEmpty ? nil : trimmedVariantId
         self.name = name.isEmpty ? "标准 26 键" : name
+        self.builtIn = builtIn
+        self.adaptiveHeight = adaptiveHeight ?? builtIn
         self.hasMnemonics = hasMnemonics || self.rows.contains { row in row.contains { $0.mnemonic?.isNonEmpty == true } }
         self.numberRow = ["auto", "embedded", "hidden"].contains(numberRow) ? numberRow : "auto"
         self.keyGroups = keyGroups
@@ -784,8 +829,14 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         )
         let decodedId = (try? container.decode(String.self, forKey: .id)) ?? ""
         self.id = decodedId.isEmpty ? "keytao.qwerty26" : decodedId
+        let decodedVariantId = (try? container.decodeIfPresent(String.self, forKey: .variantId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.variantId = decodedVariantId.isEmpty ? nil : decodedVariantId
         let decodedName = (try? container.decode(String.self, forKey: .name)) ?? ""
         self.name = decodedName.isEmpty ? "标准 26 键" : decodedName
+        let decodedBuiltIn = (try? container.decode(Bool.self, forKey: .builtIn)) ?? false
+        self.builtIn = decodedBuiltIn
+        self.adaptiveHeight = (try? container.decode(Bool.self, forKey: .adaptiveHeight)) ?? decodedBuiltIn
         let decodedHasMnemonics = (try? container.decode(Bool.self, forKey: .hasMnemonics)) ?? false
         self.hasMnemonics = decodedHasMnemonics
             || self.rows.contains { row in row.contains { $0.mnemonic?.isNonEmpty == true } }
@@ -917,7 +968,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             try container.encode(customRows, forKey: .layers)
         }
         try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(variantId, forKey: .variantId)
         try container.encode(name, forKey: .name)
+        try container.encode(builtIn, forKey: .builtIn)
+        try container.encode(adaptiveHeight, forKey: .adaptiveHeight)
         try container.encode(hasMnemonics, forKey: .hasMnemonics)
         try container.encode(numberRow, forKey: .numberRow)
         if !keyGroups.isEmpty {
@@ -947,6 +1001,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             return nil
         }
         let preferences = try? JSONDecoder().decode(KeyTaoKeyboardPreferences.self, from: data)
+        let builtIn = keyboard.builtIn ?? false
         return KeyTaoIOSImeConfig(
             keyboardHeightDp: keyboard.height ?? Self.fallback.keyboardHeightDp,
             candidateBarHeightDp: keyboard.candidateBarHeight ?? Self.fallback.candidateBarHeightDp,
@@ -989,7 +1044,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             symbolRows: keyboard.symbolRows ?? Self.fallback.symbolRows,
             customRows: keyboard.layerRows ?? Self.fallback.customRows,
             id: keyboard.id ?? Self.fallback.id,
+            variantId: keyboard.variantId,
             name: keyboard.name ?? Self.fallback.name,
+            builtIn: builtIn,
+            adaptiveHeight: keyboard.adaptiveHeight ?? builtIn,
             hasMnemonics: keyboard.hasMnemonics ?? false,
             numberRow: keyboard.numberRow ?? "auto",
             keyGroups: keyboard.keyGroups ?? [:],
@@ -1024,14 +1082,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     }
 
     func fittedToDefaultHeight(screenHeight: CGFloat, wide: Bool) -> KeyTaoIOSImeConfig {
-        guard screenHeight > 0, !hasCustomKeyboardHeight else { return self }
-        switch id {
-        case "keytao.qwerty26", "keytao.keytao26", "keytao.keytao30", "keytao.keydo30",
-             "keytao.pinyin9", "keytao.lssp_3x5", "keytao.lssp_4x4":
-            break
-        default:
-            return self
-        }
+        guard screenHeight > 0, !hasCustomKeyboardHeight, adaptiveHeight else { return self }
         let rowCount = max(rows.count, asciiRows.count) + (numberRowEnabled && numberRow == "auto" ? 1 : 0)
         let heights = KeyTaoIOSKeyboardSizing.defaultHeights(
             screenHeight: screenHeight,
@@ -1423,7 +1474,9 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             ],
         ],
         symbolRows: [],
-        customRows: [:]
+        customRows: [:],
+        builtIn: true,
+        adaptiveHeight: true
     )
 }
 
@@ -1453,7 +1506,10 @@ enum KeyTaoIOSKeyboardConfigResolver {
 
 private struct KeyTaoThemeKeyboard: Decodable {
     var id: String?
+    var variantId: String?
     var name: String?
+    var builtIn: Bool?
+    var adaptiveHeight: Bool?
     var hasMnemonics: Bool?
     var numberRow: String?
     var keyGroups: [String: KeyTaoKeyGroup]?

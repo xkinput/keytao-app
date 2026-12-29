@@ -6,6 +6,10 @@ struct KeyTaoTouchRolloverStateMachine<State> {
     var isEmpty: Bool { storage.isEmpty }
     var values: [State] { Array(storage.values) }
 
+    func firstIdentifier(where predicate: (State) -> Bool) -> ObjectIdentifier? {
+        storage.first(where: { predicate($0.value) })?.key
+    }
+
     subscript(identifier: ObjectIdentifier) -> State? {
         get { storage[identifier] }
         set { storage[identifier] = newValue }

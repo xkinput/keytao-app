@@ -92,6 +92,7 @@ final class KeyTaoIOSKeyboardLayoutStateStore {
 final class KeyTaoResizableKeyboardContainerView: UIView, UIGestureRecognizerDelegate {
     var onStateChanged: ((KeyTaoIOSKeyboardLayoutState, Bool) -> Void)?
     var onLayoutSubviews: (() -> Void)?
+    var hitTestOverride: ((CGPoint) -> UIView?)?
 
     private var state = KeyTaoIOSKeyboardLayoutState(enabled: false, scale: 0.88)
     private var presentation = KeyTaoIOSKeyboardLayoutPresentation(
@@ -121,6 +122,13 @@ final class KeyTaoResizableKeyboardContainerView: UIView, UIGestureRecognizerDel
     override func layoutSubviews() {
         super.layoutSubviews()
         onLayoutSubviews?()
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let override = hitTestOverride?(point) {
+            return override
+        }
+        return super.hitTest(point, with: event)
     }
 
     func configure(

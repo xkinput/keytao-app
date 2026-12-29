@@ -1157,15 +1157,22 @@ class MobileKeyboardPreview extends StatelessWidget {
     final accentField = path.startsWith('mobile.keyboard.keyClasses.accent.');
     final sampleAccent =
         accentField && !rows.expand((row) => row).any((key) => key.accent);
-    String targetForSpec(_PreviewKey spec, {bool accentSampleFlag = false}) {
-      final act = asciiMode ? (spec.asciiAction ?? spec.action) : spec.action;
-      final fn = const {
+    final functionCommands = switch (keyboard['functionCommands']) {
+      final List list => list.whereType<String>().toSet(),
+      _ => const {
         'mode',
         'keyboardMode',
         'space',
         'enter',
         'backspace',
-      }.contains(act);
+        'reset',
+        'keyboardPicker',
+        'nextInputMethod',
+      },
+    };
+    String targetForSpec(_PreviewKey spec, {bool accentSampleFlag = false}) {
+      final act = asciiMode ? (spec.asciiAction ?? spec.action) : spec.action;
+      final fn = functionCommands.contains(act);
       return switch ((spec.accent || accentSampleFlag, act)) {
         (true, _) => 'mobile.keyboard.keyClasses.accent.',
         (_, 'space') => 'mobile.keyboard.keyTypes.space.',
@@ -1473,13 +1480,7 @@ class MobileKeyboardPreview extends StatelessWidget {
           ? (spec.asciiActionValue ?? spec.actionValue)
           : spec.actionValue;
       final shiftedLabel = labelOf(spec);
-      final function = const {
-        'mode',
-        'keyboardMode',
-        'space',
-        'enter',
-        'backspace',
-      }.contains(action);
+      final function = functionCommands.contains(action);
       final label = switch (action) {
         'space' when schemeName.isNotEmpty => schemeName,
         'mode' => shiftedLabel,

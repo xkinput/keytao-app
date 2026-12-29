@@ -13,6 +13,24 @@ use crate::{
     mix_color, parse_color, with_alpha, FontWeight, ResolvedImeTheme, RgbaColor, DEFAULT_THEME_YAML,
 };
 
+/// Command types that inherit `mobile.keyboard.keyTypes.function` instead of
+/// `character`. Emitted on every resolved theme as `mobile.keyboard.functionCommands`
+/// so iOS, Android, and the Flutter preview share one source of truth.
+pub const FUNCTION_KEY_COMMANDS: &[&str] = &[
+    "mode",
+    "keyboardMode",
+    "space",
+    "enter",
+    "backspace",
+    "reset",
+    "keyboardPicker",
+    "nextInputMethod",
+];
+
+pub fn is_function_key_command(command: &str) -> bool {
+    FUNCTION_KEY_COMMANDS.contains(&command)
+}
+
 /// Resolve validated, variant-merged source `mobile` overrides into appearance.
 ///
 /// `is_dark` is the effective source appearance, not a background-luminance
@@ -165,6 +183,7 @@ pub(crate) fn resolve_mobile_theme_for_platform(
     ] {
         mobile["keyboard"]["key"][field] = value;
     }
+    mobile["keyboard"]["functionCommands"] = json!(FUNCTION_KEY_COMMANDS);
     mobile["keyboard"]["keyTypes"] = json!({
         "character": {}, "function": soft_key,
         "space": {}, "enter": {}, "backspace": {}, "shift": {}
@@ -742,10 +761,7 @@ pub(crate) fn resolve_mobile_key_style_at(
 ) -> Value {
     let keyboard = &mobile["keyboard"];
     let command = effective_command_type(key, ascii_mode);
-    let function = matches!(
-        command,
-        "mode" | "keyboardMode" | "space" | "enter" | "backspace"
-    );
+    let function = is_function_key_command(command);
     let value = if ascii_mode {
         key.ascii_value.as_deref()
     } else {
@@ -2273,25 +2289,30 @@ mod tests {
                 "space":{"hintForeground":"#333333"}, "shift":{"borderColor":"#444444"}
             }}}),
         );
-        for command in ["mode", "keyboardMode", "space", "enter", "backspace"] {
+        assert_eq!(
+            mobile["keyboard"]["functionCommands"],
+            json!(FUNCTION_KEY_COMMANDS)
+        );
+        for command in FUNCTION_KEY_COMMANDS {
             assert_eq!(
                 style(&mobile, command)["foreground"],
-                color(parse_color("#222222").unwrap())
+                color(parse_color("#222222").unwrap()),
+                "expected function style for {command}"
             );
         }
         for command in [
             "input",
             "directInput",
+            "rimeInput",
             "openPage",
             "floating",
-            "reset",
-            "nextInputMethod",
             "unknown",
             "shift",
         ] {
             assert_eq!(
                 style(&mobile, command)["foreground"],
-                color(parse_color("#111111").unwrap())
+                color(parse_color("#111111").unwrap()),
+                "expected character style for {command}"
             );
         }
         assert_eq!(

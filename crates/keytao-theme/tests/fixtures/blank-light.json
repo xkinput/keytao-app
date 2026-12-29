@@ -293,6 +293,16 @@
           "red": 0
         }
       },
+      "functionCommands": [
+        "mode",
+        "keyboardMode",
+        "space",
+        "enter",
+        "backspace",
+        "reset",
+        "keyboardPicker",
+        "nextInputMethod"
+      ],
       "key": {
         "background": {
           "alpha": 0,

@@ -45,6 +45,13 @@ fn stable_resolved_hash(theme: &keytao_theme::ResolvedImeTheme) -> String {
         font.remove("effectiveFile");
         font.remove("effectiveIndex");
     }
+    if let Some(keyboard) = v
+        .get_mut("mobile")
+        .and_then(|mobile| mobile.get_mut("keyboard"))
+        .and_then(Value::as_object_mut)
+    {
+        keyboard.remove("functionCommands");
+    }
     let canon = canonical_json(&v).unwrap();
     format!("{:x}", Sha256::digest(canon.as_bytes()))
 }

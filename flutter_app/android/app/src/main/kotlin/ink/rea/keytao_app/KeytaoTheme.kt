@@ -367,6 +367,7 @@ class KeytaoImeTheme private constructor(
 
     private val keyStyleCache = mutableMapOf<KeyStyleCacheKey, KeytaoKeyStyle>()
     private val keyGradientShaders = HashMap<List<Int>, LinearGradient>()
+    private val functionCommands: Set<String> = parseFunctionCommands(keyboard)
     private val keyRowStyles = keyboard.optJSONObject("keyRows")?.let { rows -> Array(8) { rows.optJSONObject(it.toString()) } }
     private val keyIdStyles = keyboard.optJSONObject("keyIds")
     private val pressFxLookupKey = if (hasPressFx) KeyStyleCacheKey("", false, false, false) else null
@@ -381,9 +382,10 @@ class KeytaoImeTheme private constructor(
         id: String? = null,
     ): KeytaoKeyStyle {
         // D11: rows tint the keyIds domain only (one a-z or 0-9), never function keys.
+        val function = type in functionCommands
         val rowStyle = if (
             row != null && id != null && id.length == 1 && (id[0] in 'a'..'z' || id[0] in '0'..'9') &&
-            when (type) { "mode", "keyboardMode", "space", "enter", "backspace" -> false else -> true }
+            !function
         ) keyRowStyles?.getOrNull(row) else null
         val idStyle = if (id != null) keyIdStyles?.optJSONObject(id) else null
         val rowKey = row.takeIf { rowStyle != null }
@@ -415,7 +417,6 @@ class KeytaoImeTheme private constructor(
                     }
                 }
             }
-            val function = type in setOf("mode", "keyboardMode", "space", "enter", "backspace")
             val types = keyboard.getJSONObject("keyTypes")
             val classes = keyboard.getJSONObject("keyClasses")
             val states = keyboard.getJSONObject("keyStates")
@@ -442,6 +443,16 @@ class KeytaoImeTheme private constructor(
     }
 
     companion object {
+        private fun parseFunctionCommands(keyboard: JSONObject): Set<String> {
+            val array = keyboard.optJSONArray("functionCommands")
+                ?: return defaultTheme?.functionCommands ?: emptySet()
+            return buildSet(array.length()) {
+                for (i in 0 until array.length()) {
+                    array.optString(i).takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }
+
         private var bundledDefault: String? = null
         private var defaultTheme: KeytaoImeTheme? = null
         private val fontLoadGate = KeytaoFontLoadGate()
