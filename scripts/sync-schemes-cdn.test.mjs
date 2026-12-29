@@ -6,11 +6,14 @@ import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import zlib from "node:zlib"
 import {
   DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
   DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
+  buildPutFileArgs,
   downloadUrlToFile,
   hashFileSha256,
+  inferContentType,
   readZipComment,
 } from "./lib/r2-storage.mjs"
 import {
@@ -23,7 +26,21 @@ import {
   verifySenseVoiceGgufHeader,
 } from "./lib/sensevoice-gguf.mjs"
 import {
+  TINYASR_COMMIT,
+  TINYASR_CREDIT,
+  TINYASR_LICENSES,
+  TINYASR_LID_FORMAT,
+  TINYASR_MODELS_COMMIT,
+  TINYASR_MODELS_DATE,
+  TINYASR_PACKS,
+  TINYASR_PACK_FORMAT,
+  TINYASR_REPO,
+  TINYASR_VAD_FORMAT,
+  verifyTinyAsrGzipFile,
+} from "./lib/tinyasr-packs.mjs"
+import {
   DEFAULT_FETCH_TIMEOUT_MS,
+  DEFAULT_TINYASR_CONFIG,
   RERANKER_PINS,
   SCHEMES_MANIFEST_KEY,
   SENSEVOICE_CREDIT,
@@ -33,6 +50,7 @@ import {
   SENSEVOICE_LICENSE_REPO,
   SENSEVOICE_MODEL_ID,
   WANXIANG_VARIANTS,
+  collectManifestKeys,
   fetchJson,
   isValidRimeIceVersion,
   syncSchemesCdn,
@@ -314,13 +332,18 @@ function listZipEntriesWithUnzip(buffer) {
 function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
   const objects = new Map()
   let putFileCalls = 0
+  let headObjectCalls = 0
   return {
     cdnBaseUrl,
     objects,
     get putFileCalls() {
       return putFileCalls
     },
+    get headObjectCalls() {
+      return headObjectCalls
+    },
     async headObject(key) {
+      headObjectCalls += 1
       const obj = objects.get(key)
       if (!obj) return null
       return { size: obj.size ?? obj.buffer.length, sha256: obj.sha256 }
@@ -339,6 +362,7 @@ function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
           buffer,
           size: buffer.length,
           contentType: options.contentType || null,
+          contentEncoding: options.contentEncoding,
           sha256: options.sha256 || crypto.createHash("sha256").update(buffer).digest("hex"),
         })
       } else {
@@ -346,6 +370,7 @@ function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
         objects.set(key, {
           size: stat.size,
           contentType: options.contentType || null,
+          contentEncoding: options.contentEncoding,
           sha256,
         })
       }
@@ -363,6 +388,78 @@ function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
     async deleteObject(key) {
       objects.delete(key)
     },
+  }
+}
+
+function sha256Buf(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex")
+}
+
+function buildTinyAsrFixtureSet({
+  commit = "1".repeat(40),
+  modelsCommit = "2".repeat(40),
+  modelsDate = "2026-12-17",
+  tag = "v1",
+  packsList = TINYASR_PACKS,
+} = {}) {
+  const filesByUrl = new Map()
+  const licenseBuf = Buffer.from(`GNU GPL v3 (${tag})\n`, "utf8")
+  const exceptionBuf = Buffer.from(`TinyASR License Exception (${tag})\n`, "utf8")
+  const licenses = {
+    license: {
+      fileName: "LICENSE",
+      size: licenseBuf.length,
+      sha256: sha256Buf(licenseBuf),
+    },
+    licenseException: {
+      fileName: "LICENSE-EXCEPTION.md",
+      size: exceptionBuf.length,
+      sha256: sha256Buf(exceptionBuf),
+    },
+  }
+  filesByUrl.set(
+    `https://huggingface.co/${TINYASR_REPO}/resolve/${commit}/LICENSE`,
+    licenseBuf
+  )
+  filesByUrl.set(
+    `https://huggingface.co/${TINYASR_REPO}/resolve/${commit}/LICENSE-EXCEPTION.md`,
+    exceptionBuf
+  )
+
+  const packs = packsList.map(spec => {
+    const prefix = spec.format === TINYASR_PACK_FORMAT ? "TZF\x01" : "BIN\x01"
+    const unpacked = Buffer.from(`${prefix}${spec.id}:${tag}:payload`, "utf8")
+    const packed = zlib.gzipSync(unpacked)
+    const entry = {
+      id: spec.id,
+      fileName: spec.fileName,
+      remotePath: spec.remotePath,
+      format: spec.format,
+      packedSize: packed.length,
+      packedSha256: sha256Buf(packed),
+      unpackedSize: unpacked.length,
+      unpackedSha256: sha256Buf(unpacked),
+    }
+    filesByUrl.set(
+      `https://huggingface.co/${TINYASR_REPO}/resolve/${commit}/${spec.remotePath}`,
+      packed
+    )
+    return entry
+  })
+
+  return {
+    config: {
+      repo: TINYASR_REPO,
+      commit,
+      modelsCommit,
+      modelsDate,
+      licenses,
+      packs,
+      credit: TINYASR_CREDIT,
+    },
+    filesByUrl,
+    licenseBuf,
+    exceptionBuf,
   }
 }
 
@@ -392,6 +489,12 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   const svSha = svGguf.sha256
   const svLicense = Buffer.from("# SenseVoiceSmall model license\n", "utf8")
   const svLicenseOid = "d04eff8b8e47ce45412c72a6f8a1e34dd5be780d"
+  const tinyAsrFixture = buildTinyAsrFixtureSet({
+    commit: TINYASR_COMMIT,
+    modelsCommit: TINYASR_MODELS_COMMIT,
+    modelsDate: TINYASR_MODELS_DATE,
+    tag: "test-run",
+  })
 
   const apiResponses = {
     "https://api.github.com/repos/xkinput/KeyTao/releases/latest": {
@@ -492,6 +595,13 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
       { id: "FunAudioLLM/SenseVoiceSmall-GGUF" },
       { id: "FunAudioLLM/SenseVoiceSmall-GGUF-audiocpp" },
     ],
+    [`https://huggingface.co/api/models/${TINYASR_REPO}/tree/main?expand=true`]: [
+      {
+        type: "directory",
+        path: "models",
+        lastCommit: { id: TINYASR_MODELS_COMMIT, date: `${TINYASR_MODELS_DATE}T14:54:31.000Z` },
+      },
+    ],
   }
 
   const mockFetch = async url => {
@@ -507,7 +617,9 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   let downloads = 0
   const mockDownload = async (url, dest) => {
     downloads += 1
-    if (url.includes("Mintimate/oh-my-rime")) {
+    if (tinyAsrFixture.filesByUrl.has(url)) {
+      fs.writeFileSync(dest, tinyAsrFixture.filesByUrl.get(url))
+    } else if (url.includes("Mintimate/oh-my-rime")) {
       fs.writeFileSync(dest, makeEmptyZipWithComment(mintSha))
     } else if (url.includes("amzxyz/rime-wanxiang/releases/download/v18.1.0/")) {
       fs.writeFileSync(dest, cleanWanxiangZip)
@@ -524,6 +636,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   const first = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: tinyAsrFixture.config,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-26T12:00:00Z",
@@ -581,6 +694,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: tinyAsrFixture.config,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-26T18:00:00Z",
@@ -611,6 +725,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     logger: { warn: message => warnings.push(message) },
     storage,
     includeModels: false,
+    tinyAsr: tinyAsrFixture.config,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     now: () => "2026-12-27T12:00:00Z",
@@ -630,6 +745,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: tinyAsrFixture.config,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -742,6 +858,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
   const first = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -802,6 +919,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
   const second = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -820,6 +938,7 @@ test("wanxiang sync strips .userdb entries into a new key, leaves clean archives
   const third = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn: message => warnings.push(message) },
@@ -1069,6 +1188,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run1 = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -1102,6 +1222,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -1117,6 +1238,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run3 = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn: msg => badWarnings.push(msg) },
@@ -1139,6 +1261,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run3b = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -1159,6 +1282,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run4 = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn: msg => discoveryWarnings.push(msg) },
@@ -1189,6 +1313,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run5 = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn: msg => run5Warnings.push(msg) },
@@ -1210,6 +1335,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run6 = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -1226,6 +1352,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   const run7 = await syncSchemesCdn({
     storage,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: mockDownload,
     logger: { warn() {} },
@@ -1616,6 +1743,7 @@ test("fetchJson and downloadUrlToFile enforce timeouts against a trickling/stall
     const m1 = await syncSchemesCdn({
       storage,
       includeModels: false,
+      tinyAsr: null,
       fetchTimeoutMs: 200,
       downloadTimeoutMs: 200,
       downloadIdleTimeoutMs: 200,
@@ -1654,6 +1782,7 @@ test("fetchJson and downloadUrlToFile enforce timeouts against a trickling/stall
     const m2 = await syncSchemesCdn({
       storage,
       includeModels: false,
+      tinyAsr: null,
       fetchTimeoutMs: 250,
       downloadTimeoutMs: 200,
       downloadIdleTimeoutMs: 1200,
@@ -1781,6 +1910,7 @@ test("failed download removes temporary file immediately before run ends, and pr
   await syncSchemesCdn({
     storage: storage1,
     includeModels: false,
+    tinyAsr: null,
     fetchImpl: mockFetch,
     downloadImpl: async (_url, dest) => {
       failedTempPath = dest
@@ -1843,6 +1973,7 @@ test("failed download removes temporary file immediately before run ends, and pr
     const next = await syncSchemesCdn({
       storage,
       includeModels: false,
+      tinyAsr: null,
       fetchImpl: mockFetch,
       downloadImpl: async (url, dest) => {
         if (url.includes(SENSEVOICE_GGUF_REPO)) {
@@ -1860,5 +1991,612 @@ test("failed download removes temporary file immediately before run ends, and pr
       `previous entry with format=${JSON.stringify(staleFormat)} must not be reused`
     )
     assert.equal(next.models[SENSEVOICE_MODEL_ID].format, SENSEVOICE_SMALL_FORMAT)
+  }
+})
+
+function assertReleasedAppManifestCompatibility(manifest) {
+  const MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+  const serialized = `${JSON.stringify(manifest, null, 2)}\n`
+  assert.ok(
+    Buffer.byteLength(serialized, "utf8") <= MAX_MANIFEST_BYTES,
+    `manifest exceeds ${MAX_MANIFEST_BYTES} bytes`
+  )
+  const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0
+  const isValidCdnUrl = value =>
+    isNonEmptyString(value) && value.startsWith(`${manifest.cdnBaseUrl}/`)
+
+  // v3.0.4: every entry in models must be a flat CdnModelEntry with string version & url.
+  // v4.0.0-alpha.2: every model entry is a flat CdnEntry with valid CDN url, size > 0, 64-hex sha256.
+  for (const [id, entry] of Object.entries(manifest.models || {})) {
+    assert.equal(typeof entry, "object", `models.${id} must be an object`)
+    assert.ok(entry !== null && !Array.isArray(entry), `models.${id} must not be null or array`)
+    assert.ok(isNonEmptyString(entry.version), `models.${id} missing non-empty version (v3.0.4)`)
+    assert.ok(isValidCdnUrl(entry.url), `models.${id} missing valid CDN url`)
+    assert.equal(typeof entry.size, "number", `models.${id} size must be number`)
+    assert.ok(entry.size > 0, `models.${id} size must be > 0`)
+    assert.match(String(entry.sha256 || ""), /^[0-9a-f]{64}$/, `models.${id} sha256 must be 64-hex`)
+  }
+  for (const [id, entry] of Object.entries(manifest.schemes || {})) {
+    assert.ok(isNonEmptyString(entry.version), `schemes.${id} missing non-empty version`)
+    assert.ok(isValidCdnUrl(entry.url), `schemes.${id} missing valid CDN url`)
+  }
+  for (const [id, entry] of Object.entries(manifest.addons || {})) {
+    assert.ok(isNonEmptyString(entry.version), `addons.${id} missing non-empty version`)
+    if (id === "wanxiang") {
+      for (const [variant, vEntry] of Object.entries(entry.variants || {})) {
+        assert.ok(isValidCdnUrl(vEntry.url), `addons.wanxiang.variants.${variant} missing url`)
+      }
+    } else {
+      assert.ok(isNonEmptyString(entry.source), `addons.${id} missing source (v3.0.4)`)
+      assert.ok(isValidCdnUrl(entry.url), `addons.${id} missing valid CDN url`)
+    }
+  }
+  for (const [repo, entry] of Object.entries(manifest.git || {})) {
+    assert.ok(isNonEmptyString(entry.branch), `git.${repo} missing branch (v3.0.4)`)
+    assert.ok(isNonEmptyString(entry.version), `git.${repo} missing version`)
+    assert.ok(isValidCdnUrl(entry.url), `git.${repo} missing valid CDN url`)
+  }
+  for (const [upstream, entry] of Object.entries(manifest.mirrors || {})) {
+    assert.ok(isValidCdnUrl(entry.url), `mirrors.${upstream} missing valid CDN url`)
+  }
+}
+
+test("pinned tinyasr-packs table matches contract §3, produces v3.0.4 & v4.0.0-alpha.2 compatible manifest, and uses minimal requests when unchanged", async () => {
+  assert.match(TINYASR_COMMIT, /^[0-9a-f]{40}$/)
+  assert.match(TINYASR_MODELS_COMMIT, /^[0-9a-f]{40}$/)
+  assert.match(TINYASR_MODELS_DATE, /^\d{4}-\d{2}-\d{2}$/)
+  assert.equal(TINYASR_LICENSES.license.fileName, "LICENSE")
+  assert.ok(TINYASR_LICENSES.license.size > 0)
+  assert.match(TINYASR_LICENSES.license.sha256, /^[0-9a-f]{64}$/)
+  assert.equal(TINYASR_LICENSES.licenseException.fileName, "LICENSE-EXCEPTION.md")
+  assert.ok(TINYASR_LICENSES.licenseException.size > 0)
+  assert.match(TINYASR_LICENSES.licenseException.sha256, /^[0-9a-f]{64}$/)
+
+  const expectedIds = [
+    "tinyasr-en-es-it-pt",
+    "tinyasr-ja",
+    "tinyasr-ko",
+    "tinyasr-yue",
+    "tinyasr-zh",
+    "tinyasr-lid",
+    "tinyasr-vad",
+  ]
+  assert.deepEqual(
+    TINYASR_PACKS.map(p => p.id),
+    expectedIds
+  )
+  for (const pack of TINYASR_PACKS) {
+    assert.ok(Number.isSafeInteger(pack.packedSize) && pack.packedSize > 0, pack.id)
+    assert.ok(Number.isSafeInteger(pack.unpackedSize) && pack.unpackedSize > pack.packedSize, pack.id)
+    assert.match(pack.packedSha256, /^[0-9a-f]{64}$/, pack.id)
+    assert.match(pack.unpackedSha256, /^[0-9a-f]{64}$/, pack.id)
+    assert.ok(pack.fileName.endsWith(".gz"), pack.id)
+    assert.equal(pack.remotePath, `models/${pack.fileName}`, pack.id)
+    assert.ok(
+      [TINYASR_PACK_FORMAT, TINYASR_LID_FORMAT, TINYASR_VAD_FORMAT].includes(pack.format),
+      pack.id
+    )
+  }
+
+  // Seed R2 storage with real pinned sizes & hashes (no downloads needed) and run default sync
+  const storage = createMemoryStorage()
+  for (const spec of [TINYASR_LICENSES.license, TINYASR_LICENSES.licenseException]) {
+    const key = `schemes/packages/models/tinyasr/licenses/${spec.sha256.slice(0, 12)}/${spec.fileName}`
+    storage.objects.set(key, { size: spec.size, sha256: spec.sha256 })
+  }
+  for (const pack of TINYASR_PACKS) {
+    const key = `schemes/packages/models/${pack.id}/${pack.packedSha256.slice(0, 12)}/${pack.fileName}`
+    storage.objects.set(key, { size: pack.packedSize, sha256: pack.packedSha256 })
+  }
+
+  let fetchCalls = 0
+  let downloadCalls = 0
+  const mockFetch = async url => {
+    fetchCalls += 1
+    if (url === `https://huggingface.co/api/models/${TINYASR_REPO}/tree/main?expand=true`) {
+      return new Response(
+        JSON.stringify([
+          {
+            type: "directory",
+            path: "models",
+            lastCommit: { id: TINYASR_MODELS_COMMIT, date: `${TINYASR_MODELS_DATE}T14:54:31.000Z` },
+          },
+        ]),
+        { status: 200 }
+      )
+    }
+    return new Response("not found", { status: 404 })
+  }
+
+  const manifest = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: async url => {
+      downloadCalls += 1
+      throw new Error(`Unexpected download: ${url}`)
+    },
+    logger: { warn() {} },
+    now: () => "2026-12-29T12:00:00Z",
+  })
+
+  assert.equal(Object.keys(manifest.models).length, 7)
+  assertReleasedAppManifestCompatibility(manifest)
+
+  const sharedLicKey = `schemes/packages/models/tinyasr/licenses/${TINYASR_LICENSES.license.sha256.slice(0, 12)}/LICENSE`
+  const sharedExcKey = `schemes/packages/models/tinyasr/licenses/${TINYASR_LICENSES.licenseException.sha256.slice(0, 12)}/LICENSE-EXCEPTION.md`
+  for (const pack of TINYASR_PACKS) {
+    const entry = manifest.models[pack.id]
+    assert.ok(entry, `missing ${pack.id}`)
+    assert.equal(entry.version, `${TINYASR_MODELS_DATE}-${pack.packedSha256.slice(0, 8)}`)
+    assert.equal(entry.fileName, pack.fileName)
+    assert.equal(
+      entry.source,
+      `https://huggingface.co/${TINYASR_REPO}/resolve/${TINYASR_COMMIT}/${pack.remotePath}`
+    )
+    assert.equal(entry.fallbackUrl, entry.source)
+    assert.equal(entry.size, pack.packedSize)
+    assert.equal(entry.sha256, pack.packedSha256)
+    assert.equal(entry.format, pack.format)
+    assert.equal(entry.unpackedSize, pack.unpackedSize)
+    assert.equal(entry.unpackedSha256, pack.unpackedSha256)
+    assert.equal(entry.credit, TINYASR_CREDIT)
+    assert.equal(entry.license.key, sharedLicKey)
+    assert.equal(entry.license.url, `https://dl.keytao.rea.ink/${sharedLicKey}`)
+    assert.equal(entry.license.size, TINYASR_LICENSES.license.size)
+    assert.equal(entry.license.sha256, TINYASR_LICENSES.license.sha256)
+    assert.equal(entry.licenseException.key, sharedExcKey)
+    assert.equal(entry.licenseException.url, `https://dl.keytao.rea.ink/${sharedExcKey}`)
+    assert.equal(entry.licenseException.size, TINYASR_LICENSES.licenseException.size)
+    assert.equal(entry.licenseException.sha256, TINYASR_LICENSES.licenseException.sha256)
+  }
+
+  // Second run where nothing changed: 0 downloads, 0 uploads, 1 TinyASR HF fetch, 9 TinyASR R2 heads
+  const headsBefore = storage.headObjectCalls
+  const putsBefore = storage.putFileCalls
+  const tinyAsrFetchesBefore = fetchCalls
+  let tinyAsrDownloads = 0
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: async url => {
+      if (url.includes(TINYASR_REPO)) tinyAsrDownloads += 1
+      throw new Error(`Unexpected download: ${url}`)
+    },
+    logger: { warn() {} },
+    now: () => "2026-12-29T13:00:00Z",
+  })
+  assert.equal(tinyAsrDownloads, 0)
+  assert.equal(storage.putFileCalls, putsBefore)
+  // 2 licenses + 7 models = 9 TinyASR headObject checks (plus 1 for dep:wanxiang-v17.0.0-base)
+  assert.equal(storage.headObjectCalls - headsBefore, 9 + 1)
+  assert.ok(fetchCalls > tinyAsrFetchesBefore)
+})
+
+test("TinyASR sync enforces application/gzip with no Content-Encoding, resumes cut-off runs, isolates one broken file, cleans up old commits after delay, and warns on newer upstream models/", async () => {
+  // Verify Content-Type & no Content-Encoding at both inferContentType and aws CLI arg builder layers
+  assert.equal(inferContentType("zh.tzf.gz"), "application/gzip")
+  assert.equal(inferContentType("tinylid.bin.gz"), "application/gzip")
+  assert.equal(inferContentType("silero_vad.onnx.gz"), "application/gzip")
+  assert.equal(inferContentType("LICENSE"), "text/plain; charset=utf-8")
+  assert.equal(inferContentType("LICENSE-EXCEPTION.md"), "text/markdown; charset=utf-8")
+  const awsArgs = buildPutFileArgs(
+    { bucket: "b", endpointUrl: "https://r2.example" },
+    "schemes/packages/models/tinyasr-zh/1234567890ab/zh.tzf.gz",
+    "/tmp/zh.tzf.gz",
+    { contentType: inferContentType("zh.tzf.gz"), sha256: "a".repeat(64) }
+  )
+  const ctIndex = awsArgs.indexOf("--content-type")
+  assert.ok(ctIndex >= 0 && awsArgs[ctIndex + 1] === "application/gzip")
+  assert.ok(!awsArgs.includes("--content-encoding"), "aws s3 cp must never pass --content-encoding")
+
+  const commitA = "a".repeat(40)
+  const modelsCommitA = "1".repeat(40)
+  const commitB = "b".repeat(40)
+  const modelsCommitB = "2".repeat(40)
+  const newerModelsCommit = "9".repeat(40)
+
+  const fixA = buildTinyAsrFixtureSet({
+    commit: commitA,
+    modelsCommit: modelsCommitA,
+    modelsDate: "2026-12-17",
+    tag: "commitA",
+  })
+  const fixB = buildTinyAsrFixtureSet({
+    commit: commitB,
+    modelsCommit: modelsCommitB,
+    modelsDate: "2026-12-29",
+    tag: "commitB",
+  })
+
+  let activeFix = fixA
+  let upstreamModelsCommit = modelsCommitA
+  let failModelsTree = false
+  let brokenPackId = null
+  const downloadedUrls = []
+
+  const mockFetch = async url => {
+    if (url === `https://huggingface.co/api/models/${TINYASR_REPO}/tree/main?expand=true`) {
+      if (failModelsTree) return new Response("unavailable", { status: 503 })
+      return new Response(
+        JSON.stringify([
+          {
+            type: "directory",
+            path: "models",
+            lastCommit: { id: upstreamModelsCommit, date: "2026-12-29T10:00:00.000Z" },
+          },
+        ]),
+        { status: 200 }
+      )
+    }
+    return new Response("not found", { status: 404 })
+  }
+
+  const mockDownload = async (url, dest) => {
+    downloadedUrls.push(url)
+    if (brokenPackId && url.includes(`/${brokenPackId.replace(/^tinyasr-/, "")}.tzf.gz`)) {
+      fs.writeFileSync(dest, Buffer.from("broken-corrupt-pack-bytes"))
+      return
+    }
+    const buf = activeFix.filesByUrl.get(url)
+    if (!buf) throw new Error(`Unexpected URL: ${url}`)
+    fs.writeFileSync(dest, buf)
+  }
+
+  // 1. Cut-off run: upload licenses + first 4 packs, then simulate 45-minute timeout kill before manifest write
+  const storage = createMemoryStorage()
+  const cutoffError = new Error("simulated 45m timeout kill")
+  let tinyAsrPuts = 0
+  const realPutFile = storage.putFile.bind(storage)
+  const realPutJson = storage.putJson.bind(storage)
+  let cutoffAfterPuts = 6 // 2 licenses + 4 packs
+  storage.putFile = async (key, localPath, options) => {
+    await realPutFile(key, localPath, options)
+    if (key.includes("/tinyasr")) tinyAsrPuts += 1
+  }
+  storage.putJson = async (key, data) => {
+    if (cutoffAfterPuts !== null) throw cutoffError
+    return realPutJson(key, data)
+  }
+
+  // Simulate packs 5..7 not yet reached before cutoff by letting only first 4 packs succeed in run 1a
+  let allowedPackDownloads = 4
+  const run1aDownload = async (url, dest) => {
+    if (url.includes("/models/")) {
+      if (allowedPackDownloads <= 0) throw new Error("cut off before reaching pack")
+      allowedPackDownloads -= 1
+    }
+    return mockDownload(url, dest)
+  }
+  await assert.rejects(
+    syncSchemesCdn({
+      storage,
+      includeModels: false,
+      tinyAsr: fixA.config,
+      fetchImpl: mockFetch,
+      downloadImpl: run1aDownload,
+      logger: { warn() {} },
+    }),
+    /45m timeout kill/
+  )
+  assert.equal(storage.objects.has(SCHEMES_MANIFEST_KEY), false, "manifest was not written before cutoff")
+  assert.equal(tinyAsrPuts, 6, "2 licenses + 4 packs uploaded before cutoff")
+
+  // Run 1b (resume): must NOT re-download the 2 licenses or 4 already-uploaded packs!
+  cutoffAfterPuts = null
+  downloadedUrls.length = 0
+  const putsBeforeResume = storage.putFileCalls
+  const run1b = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixA.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T10:00:00Z",
+  })
+  const tinyAsrResumeDownloads = downloadedUrls.filter(u => u.includes(TINYASR_REPO))
+  assert.equal(tinyAsrResumeDownloads.length, 3, "only the 3 remaining packs should be fetched on resume")
+  assert.equal(
+    storage.putFileCalls - putsBeforeResume,
+    3,
+    "only the 3 remaining packs should be uploaded on resume"
+  )
+  assert.equal(Object.keys(run1b.models).length, 7)
+  assertReleasedAppManifestCompatibility(run1b)
+
+  // Verify Content-Type and no Content-Encoding on all 7 uploaded .gz blobs and both licenses
+  const licAKey = run1b.models["tinyasr-zh"].license.key
+  const excAKey = run1b.models["tinyasr-zh"].licenseException.key
+  assert.equal(storage.objects.get(licAKey)?.contentType, "text/plain; charset=utf-8")
+  assert.equal(storage.objects.get(excAKey)?.contentType, "text/markdown; charset=utf-8")
+  for (const pack of fixA.config.packs) {
+    const entry = run1b.models[pack.id]
+    const obj = storage.objects.get(entry.key)
+    assert.ok(obj, `missing stored blob for ${pack.id}`)
+    assert.equal(obj.contentType, "application/gzip", `${pack.id} must have application/gzip`)
+    assert.equal(obj.contentEncoding, undefined, `${pack.id} must have no Content-Encoding`)
+    assert.equal(entry.license.key, licAKey, "all entries share the single LICENSE object")
+    assert.equal(entry.licenseException.key, excAKey, "all entries share the single LICENSE-EXCEPTION.md object")
+  }
+  const keysA = collectManifestKeys(run1b)
+  assert.ok(keysA.has(licAKey), "collectManifestKeys includes license")
+  assert.ok(keysA.has(excAKey), "collectManifestKeys includes licenseException")
+
+  // 2. Unchanged run: zero TinyASR downloads or uploads, no upstream warning
+  downloadedUrls.length = 0
+  const putsBeforeNoop = storage.putFileCalls
+  const noopWarnings = []
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixA.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => noopWarnings.push(msg) },
+    now: () => "2026-12-29T11:00:00Z",
+  })
+  assert.equal(downloadedUrls.filter(u => u.includes(TINYASR_REPO)).length, 0)
+  assert.equal(storage.putFileCalls, putsBeforeNoop)
+  assert.ok(!noopWarnings.some(w => w.includes("TinyASR")), `unexpected warning: ${noopWarnings}`)
+
+  // 3. One broken file on commit B: other 6 advance, broken one keeps commit A entry + old licenses stay
+  activeFix = fixB
+  upstreamModelsCommit = modelsCommitB
+  brokenPackId = "tinyasr-zh"
+  const brokenWarnings = []
+  const runBroken = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixB.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => brokenWarnings.push(msg) },
+    now: () => "2026-12-29T12:00:00Z",
+  })
+  brokenPackId = null
+  assert.ok(brokenWarnings.some(w => w.includes("model:tinyasr-zh")), "broken pack must log warning")
+  assert.deepEqual(
+    runBroken.models["tinyasr-zh"],
+    run1b.models["tinyasr-zh"],
+    "broken pack preserves previous commit A entry"
+  )
+  for (const pack of fixB.config.packs.filter(p => p.id !== "tinyasr-zh")) {
+    assert.equal(runBroken.models[pack.id].sha256, pack.packedSha256, `${pack.id} updated to commit B`)
+  }
+  assert.ok(storage.objects.has(run1b.models["tinyasr-zh"].key), "preserved commit A zh blob stays")
+  assert.ok(storage.objects.has(licAKey), "commit A LICENSE stays while zh still names it")
+  assert.ok(storage.objects.has(excAKey), "commit A LICENSE-EXCEPTION.md stays while zh still names it")
+
+  // 4. Commit B heals completely: commit A zh + licenses stay for one more run (usual delay), then pruned on next run
+  const runB2 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixB.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T13:00:00Z",
+  })
+  const licBKey = runB2.models["tinyasr-zh"].license.key
+  const excBKey = runB2.models["tinyasr-zh"].licenseException.key
+  assert.notEqual(licBKey, licAKey)
+  assert.notEqual(excBKey, excAKey)
+  assert.equal(runB2.models["tinyasr-zh"].sha256, fixB.config.packs.find(p => p.id === "tinyasr-zh").packedSha256)
+  // Usual 1-run delay: previous manifest (runBroken) still named commit A zh + commit A licenses
+  assert.ok(storage.objects.has(run1b.models["tinyasr-zh"].key), "previous manifest zh stays for 1 run")
+  assert.ok(storage.objects.has(licAKey), "previous manifest LICENSE stays for 1 run")
+  assert.ok(storage.objects.has(excAKey), "previous manifest LICENSE-EXCEPTION.md stays for 1 run")
+  // Commit A blobs that were already replaced in runBroken are now gone
+  assert.ok(!storage.objects.has(run1b.models["tinyasr-ja"].key), "old commit A ja pruned after delay")
+  assert.ok(!storage.objects.has(run1b.models["tinyasr-lid"].key), "old commit A lid pruned after delay")
+
+  // Next run (unchanged commit B): commit A zh + commit A licenses are now pruned; all commit B files stay
+  const runB3 = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixB.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+    now: () => "2026-12-29T14:00:00Z",
+  })
+  assert.ok(!storage.objects.has(run1b.models["tinyasr-zh"].key), "old commit A zh deleted after delay")
+  assert.ok(!storage.objects.has(licAKey), "old commit A LICENSE deleted after delay")
+  assert.ok(!storage.objects.has(excAKey), "old commit A LICENSE-EXCEPTION.md deleted after delay")
+  assert.ok(storage.objects.has(licBKey), "active commit B LICENSE must stay")
+  assert.ok(storage.objects.has(excBKey), "active commit B LICENSE-EXCEPTION.md must stay")
+  for (const pack of fixB.config.packs) {
+    assert.ok(storage.objects.has(runB3.models[pack.id].key), `active ${pack.id} must stay`)
+  }
+
+  // 5. Upstream models/ has a newer commit: log warning, no failure, no automatic change
+  upstreamModelsCommit = newerModelsCommit
+  const newerWarnings = []
+  const runWarn = await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixB.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => newerWarnings.push(msg) },
+    now: () => "2026-12-29T15:00:00Z",
+  })
+  assert.ok(
+    newerWarnings.some(
+      w => w.includes("models/") && w.includes(newerModelsCommit.slice(0, 12))
+    ),
+    `expected newer models/ commit warning, got: ${JSON.stringify(newerWarnings)}`
+  )
+  assert.deepEqual(runWarn.models, runB3.models, "newer upstream commit must not auto-change entries")
+
+  // 6. Upstream discovery HTTP 503: no warning, no failure
+  failModelsTree = true
+  const errWarnings = []
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    tinyAsr: fixB.config,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn: msg => errWarnings.push(msg) },
+    now: () => "2026-12-29T16:00:00Z",
+  })
+  assert.ok(!errWarnings.some(w => w.includes("TinyASR")), "discovery failure changes nothing")
+})
+
+test("TinyASR catches at least four injected faults before uploading anything", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-tinyasr-faults-"))
+  try {
+    const validUnpacked = Buffer.from("TZF\x01valid-pack-body", "utf8")
+    const validPacked = zlib.gzipSync(validUnpacked)
+    const validSpec = {
+      id: "tinyasr-zh",
+      fileName: "zh.tzf.gz",
+      remotePath: "models/zh.tzf.gz",
+      format: TINYASR_PACK_FORMAT,
+      packedSize: validPacked.length,
+      packedSha256: sha256Buf(validPacked),
+      unpackedSize: validUnpacked.length,
+      unpackedSha256: sha256Buf(validUnpacked),
+    }
+
+    // Sanity check: valid file passes
+    const validPath = path.join(dir, "valid.tzf.gz")
+    fs.writeFileSync(validPath, validPacked)
+    const okCheck = await verifyTinyAsrGzipFile(validPath, validSpec)
+    assert.equal(okCheck.ok, true)
+
+    // Fault 1: packed SHA-256 mismatch (same byte length, 1 bit flipped)
+    const flipped = Buffer.from(validPacked)
+    flipped[flipped.length - 1] ^= 0x01
+    const flippedPath = path.join(dir, "flipped.tzf.gz")
+    fs.writeFileSync(flippedPath, flipped)
+    const fault1 = await verifyTinyAsrGzipFile(flippedPath, validSpec)
+    assert.equal(fault1.ok, false, "Fault 1 (packed sha256/crc mismatch) must be caught")
+
+    // Fault 2: corrupt / truncated gzip stream
+    const corruptGz = validPacked.subarray(0, Math.floor(validPacked.length / 2))
+    const corruptPath = path.join(dir, "corrupt.tzf.gz")
+    fs.writeFileSync(corruptPath, corruptGz)
+    const fault2 = await verifyTinyAsrGzipFile(corruptPath, {
+      ...validSpec,
+      packedSize: corruptGz.length,
+      packedSha256: sha256Buf(corruptGz),
+    })
+    assert.equal(fault2.ok, false, "Fault 2 (truncated gzip) must be caught")
+
+    // Fault 3: pack missing "TZF" magic header
+    const badMagicUnpacked = Buffer.from("NOPE-not-tzf-body", "utf8")
+    const badMagicPacked = zlib.gzipSync(badMagicUnpacked)
+    const badMagicPath = path.join(dir, "bad-magic.tzf.gz")
+    fs.writeFileSync(badMagicPath, badMagicPacked)
+    const fault3 = await verifyTinyAsrGzipFile(badMagicPath, {
+      ...validSpec,
+      packedSize: badMagicPacked.length,
+      packedSha256: sha256Buf(badMagicPacked),
+      unpackedSize: badMagicUnpacked.length,
+      unpackedSha256: sha256Buf(badMagicUnpacked),
+    })
+    assert.equal(fault3.ok, false, "Fault 3 (missing TZF magic) must be caught")
+    assert.ok(fault3.diffs.some(d => d.includes("pack magic")), JSON.stringify(fault3.diffs))
+
+    // Fault 4: unpacked SHA-256 mismatch despite matching packed hash in a poisoned config
+    const fault4 = await verifyTinyAsrGzipFile(validPath, {
+      ...validSpec,
+      unpackedSha256: "0".repeat(64),
+    })
+    assert.equal(fault4.ok, false, "Fault 4 (unpacked sha256 mismatch) must be caught")
+    assert.ok(fault4.diffs.some(d => d.includes("unpacked sha256")), JSON.stringify(fault4.diffs))
+
+    // Fault 5: Content-Encoding injection rejected by buildPutFileArgs
+    assert.throws(
+      () =>
+        buildPutFileArgs(
+          { bucket: "b", endpointUrl: "https://r2.example" },
+          "schemes/packages/models/tinyasr-zh/1234567890ab/zh.tzf.gz",
+          validPath,
+          { contentType: "application/gzip", contentEncoding: "gzip" }
+        ),
+      /Content-Encoding/
+    )
+
+    // Fault 6: end-to-end sync rejects poisoned pack (Fault 3) and corrupted license without uploading
+    const storage = createMemoryStorage()
+    const licBuf = Buffer.from("GPL-3.0\n", "utf8")
+    const excBuf = Buffer.from("Exception\n", "utf8")
+    const baseCfg = {
+      repo: TINYASR_REPO,
+      commit: "c".repeat(40),
+      modelsCommit: "d".repeat(40),
+      modelsDate: "2026-12-17",
+      licenses: {
+        license: { fileName: "LICENSE", size: licBuf.length, sha256: sha256Buf(licBuf) },
+        licenseException: {
+          fileName: "LICENSE-EXCEPTION.md",
+          size: excBuf.length,
+          sha256: sha256Buf(excBuf),
+        },
+      },
+      packs: [
+        {
+          ...validSpec,
+          packedSize: badMagicPacked.length,
+          packedSha256: sha256Buf(badMagicPacked),
+          unpackedSize: badMagicUnpacked.length,
+          unpackedSha256: sha256Buf(badMagicUnpacked),
+        },
+      ],
+      credit: TINYASR_CREDIT,
+    }
+    let lastTemp = null
+    const warnings = []
+    const res = await syncSchemesCdn({
+      storage,
+      includeModels: false,
+      tinyAsr: baseCfg,
+      fetchImpl: async () => new Response("not found", { status: 404 }),
+      downloadImpl: async (url, dest) => {
+        if (url.endsWith("/LICENSE")) fs.writeFileSync(dest, licBuf)
+        else if (url.endsWith("/LICENSE-EXCEPTION.md")) fs.writeFileSync(dest, excBuf)
+        else if (url.endsWith("/zh.tzf.gz")) {
+          lastTemp = dest
+          fs.writeFileSync(dest, badMagicPacked)
+        } else {
+          throw new Error(`Unexpected URL: ${url}`)
+        }
+      },
+      logger: { warn: msg => warnings.push(msg) },
+    })
+    assert.equal(res.models["tinyasr-zh"], undefined, "bad-magic pack must not be published")
+    assert.ok(
+      warnings.some(w => w.includes("model:tinyasr-zh") && w.includes("pack magic")),
+      JSON.stringify(warnings)
+    )
+    assert.ok(lastTemp && !fs.existsSync(lastTemp), "rejected temp file must be deleted")
+
+    // Corrupted license file blocks publishing packs
+    const storage2 = createMemoryStorage()
+    const licWarnings = []
+    const res2 = await syncSchemesCdn({
+      storage: storage2,
+      includeModels: false,
+      tinyAsr: { ...baseCfg, packs: [validSpec] },
+      fetchImpl: async () => new Response("not found", { status: 404 }),
+      downloadImpl: async (url, dest) => {
+        if (url.endsWith("/LICENSE")) fs.writeFileSync(dest, licBuf)
+        else if (url.endsWith("/LICENSE-EXCEPTION.md")) fs.writeFileSync(dest, Buffer.from("tampered"))
+        else fs.writeFileSync(dest, validPacked)
+      },
+      logger: { warn: msg => licWarnings.push(msg) },
+    })
+    assert.equal(res2.models["tinyasr-zh"], undefined, "bad license must block publishing packs")
+    assert.ok(
+      licWarnings.some(w => w.includes("model:tinyasr:licenses")),
+      JSON.stringify(licWarnings)
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
