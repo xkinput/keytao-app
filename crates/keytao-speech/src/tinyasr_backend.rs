@@ -658,10 +658,17 @@ impl TinyAsrBackend {
     }
 }
 
-fn read_last_language(tinyasr_dir: &Path) -> Option<String> {
+/// The file with the last sure language, or `None` when it or its folder is a link.
+fn last_language_file(tinyasr_dir: &Path) -> Option<PathBuf> {
     let path = tinyasr_dir.join("last-language");
+    let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink());
+    (!linked(tinyasr_dir) && !linked(&path)).then_some(path)
+}
+
+fn read_last_language(tinyasr_dir: &Path) -> Option<String> {
+    let path = last_language_file(tinyasr_dir)?;
     let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 64 {
+    if !meta.file_type().is_file() || meta.len() > 64 {
         return None;
     }
     let text = fs::read_to_string(&path).ok()?;
@@ -674,11 +681,9 @@ fn read_last_language(tinyasr_dir: &Path) -> Option<String> {
 }
 
 fn write_last_language_best_effort(tinyasr_dir: &Path, lang_id: &str) {
-    let path = tinyasr_dir.join("last-language");
-    let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink());
-    if linked(tinyasr_dir) || linked(&path) {
+    let Some(path) = last_language_file(tinyasr_dir) else {
         return;
-    }
+    };
     let tmp = tinyasr_dir.join(format!(
         ".last-language.tmp.{}",
         std::process::id()
@@ -696,6 +701,20 @@ mod tests {
     use super::*;
     use crate::audio::join_segments;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn last_language_is_not_read_or_written_through_a_link() {
+        let dir = TempDir::new().unwrap();
+        let (real, linked) = (dir.path().join("real"), dir.path().join("linked"));
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        write_last_language_best_effort(&real, "ja");
+        assert_eq!(read_last_language(&real).as_deref(), Some("ja"));
+        assert_eq!(read_last_language(&linked), None);
+        write_last_language_best_effort(&linked, "en");
+        assert_eq!(read_last_language(&real).as_deref(), Some("ja"));
+    }
 
     fn make_dummy_layout() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
