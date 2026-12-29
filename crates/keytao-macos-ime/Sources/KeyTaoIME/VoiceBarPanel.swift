@@ -37,11 +37,7 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
         let reduceMotion: Bool
         let cursorRect: NSRect?
         let windowLevel: NSWindow.Level
-        let panelBackground: ThemeColor
-        let candidateForeground: ThemeColor
-        let accentColor: ThemeColor?
-        let colorScheme: EffectiveThemeColorScheme
-        let fontSize: CGFloat
+        let theme: ImeTheme
     }
 
     private var chromeInset: CGFloat = 0
@@ -116,11 +112,7 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
             reduceMotion: reduceMotion,
             cursorRect: cursorRect,
             windowLevel: windowLevel,
-            panelBackground: theme.panel.background,
-            candidateForeground: theme.candidate.foreground,
-            accentColor: theme.ui.accentColor,
-            colorScheme: theme.ui.effectiveColorScheme,
-            fontSize: theme.font.size
+            theme: theme
         )
 
         // Fast path: when already showing `.listening` and only the audio level changed,

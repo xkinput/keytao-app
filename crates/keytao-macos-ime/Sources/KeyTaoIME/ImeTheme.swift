@@ -88,14 +88,14 @@ struct ThemeGradient: Equatable {
     }
 }
 
-struct ImeTheme: Codable {
-    struct ShadowLayer: Codable {
+struct ImeTheme: Codable, Equatable {
+    struct ShadowLayer: Codable, Equatable {
         var color: ThemeColor
         var offsetY: CGFloat
         var blurRadius: CGFloat
     }
 
-    struct ShadowStyle: Codable {
+    struct ShadowStyle: Codable, Equatable {
         var color: ThemeColor
         var offsetY: CGFloat
         var blurRadius: CGFloat
@@ -104,7 +104,7 @@ struct ImeTheme: Codable {
         var contact: ShadowLayer?
     }
 
-    struct Ui: Codable {
+    struct Ui: Codable, Equatable {
         var colorScheme: ThemeColorScheme
         var effectiveColorScheme: EffectiveThemeColorScheme
         var accentColor: ThemeColor?
@@ -117,7 +117,7 @@ struct ImeTheme: Codable {
         }
     }
 
-    struct Font: Codable {
+    struct Font: Codable, Equatable {
         var family: String?
         var effectiveFamily: String?
         var effectiveFile: String?
@@ -129,7 +129,7 @@ struct ImeTheme: Codable {
         var weight: ThemeFontWeight
     }
 
-    struct Panel: Codable {
+    struct Panel: Codable, Equatable {
         var orientation: CandidatePanelOrientation
         var background: ThemeColor
         var backgroundGradient: [ThemeColor]?
@@ -158,7 +158,7 @@ struct ImeTheme: Codable {
         var shadowStyle: ShadowStyle?
     }
 
-    struct CandidateOption: Codable {
+    struct CandidateOption: Codable, Equatable {
         var background: ThemeColor
         var hoverBackground: ThemeColor
         var pressedBackground: ThemeColor
@@ -190,7 +190,7 @@ struct ImeTheme: Codable {
         var verticalFullWidth: Bool?
     }
 
-    struct Navigation: Codable {
+    struct Navigation: Codable, Equatable {
         var foreground: ThemeColor
         var disabledForeground: ThemeColor
         var hoverBackground: ThemeColor
@@ -209,7 +209,7 @@ struct ImeTheme: Codable {
         }
     }
 
-    struct ModeHint: Codable {
+    struct ModeHint: Codable, Equatable {
         var background: ThemeColor
         var backgroundGradient: [ThemeColor]?
         var backgroundGradientAngle: CGFloat?

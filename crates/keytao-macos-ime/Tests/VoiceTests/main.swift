@@ -647,6 +647,25 @@ func testLayoutPlacementAndRendering() {
         check(img != nil && img!.width > 40 && img!.height > 60, "renderSnapshotImage failed for \(state.phase)")
     }
 
+    // Fast-path check: changing a secondary theme attribute (cornerRadius/border/shadow/font family)
+    // while .listening must NOT reuse stale chrome.
+    var themeA = light
+    themeA.panel.cornerRadius = 4.0
+    themeA.panel.borderWidth = 0.5
+    var themeB = light
+    themeB.panel.cornerRadius = 18.0
+    themeB.panel.borderWidth = 3.0
+    let caret = NSRect(x: 200, y: 200, width: 2, height: 18)
+    let listening1 = VoiceView(epoch: 10, dictation: 2, phase: .listening, text: "测试", level: 0.3)
+    let listening2 = VoiceView(epoch: 11, dictation: 2, phase: .listening, text: "测试", level: 0.6)
+    panel.update(view: listening1, theme: themeA, windowLevel: .popUpMenu, near: caret, reduceMotion: true)
+    let radiusA = panel.contentView?.subviews.last?.layer?.cornerRadius ?? -1
+    panel.update(view: listening2, theme: themeB, windowLevel: .popUpMenu, near: caret, reduceMotion: true)
+    let radiusB = panel.contentView?.subviews.last?.layer?.cornerRadius ?? -1
+    panel.hide(animated: false)
+    check(abs(radiusA - 4.0) < 0.01 && abs(radiusB - 18.0) < 0.01,
+          "secondary theme attribute change while listening must update panel chrome (radiusA=\(radiusA), radiusB=\(radiusB))")
+
     // Optional: render full 2x contact sheet when requested by env var.
     if let outDir = ProcessInfo.processInfo.environment["KEYTAO_VOICE_CONTACT_SHEET_DIR"], !outDir.isEmpty {
         renderContactSheet(panel: panel, outputDir: outDir, states: states)
