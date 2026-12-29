@@ -192,8 +192,8 @@ variants:
   - `builtIn`（`bool`）：当前布局是否来自内置键盘（含其变体）。手改过的 `keyboard.yaml` 或用户自定义键盘为 `false`。
   - `adaptiveHeight`（`bool`）：是否启用按屏幕高度自适应的默认总高。内置键盘默认为 `true`，用户自定义键盘与手改 `keyboard.yaml` 默认为 `false`（源文档可通过顶层 `adaptiveHeight` 显式覆盖）。
   - `variantId`（`string?`）：多变体键盘当前解析的变体 ID（如 `"main"`、`"semicolon"`、`"4x4"`、`"romaji"`）；无变体键盘省略此字段。
-- **编辑与分享**：`get_keyboard_document("<id>#<variant>")` 返回合并后的布局；保存至 `<id>#<variant>` 仅把相对主键盘的差异写入该变体；保存主变体不改动 `variants`。复制、导出、分享串与导入携带全部变体。旧版 App（如 `v3.0.4`）导入含 `variants` 的 v2 分享串时会忽略未知字段并正常获得主键盘。
-- **旧 ID 迁移**：以下历史内置 ID 在编译文件、`apply`、`get/save document`、复制、导出、导入、删除与重命名等全部入口自动迁移：
+- **编辑与分享**：`get_keyboard_document("<id>#<variant>")` 返回合并后的布局；保存至 `<id>#<variant>` 仅把相对主键盘的差异写入该变体；保存主变体时保留各变体，并将主变体删除但变体仍在使用的 `keyGroups` 或 `layers` 复制到对应变体中。复制、导出、分享串与导入携带全部变体。旧版 App（如 `v3.0.4`）导入含 `variants` 的 v2 分享串时会忽略未知字段并正常获得主键盘。
+- **旧 ID 迁移**：以下历史内置 ID 在编译文件、`apply`、`get/save document`、复制、导出、删除与重命名等入口自动迁移（导入时按内置 ID 冲突处理，生成 `my.<name>` 副本）：
   - `keytao.keytao30` → `keytao.keytao26#semicolon`
   - `keytao.lssp_4x4` → `keytao.lssp_3x5#4x4`
   - `keytao.calm26` → `keytao.qwerty26`
