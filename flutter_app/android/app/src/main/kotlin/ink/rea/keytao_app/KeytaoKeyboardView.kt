@@ -67,6 +67,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 ) : View(context, attrs) {
     interface Listener {
         fun onUserInteraction()
+        fun onKeyboardLeaving() {}
         fun onVoiceInputRequested(): Boolean
         fun onVoiceInputStopRequested() {}
         fun onBeforeDirectInsertPage()
@@ -2533,7 +2534,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
-        listener?.onUserInteraction()
+        listener?.onKeyboardLeaving()
         clearActiveKeyTouches()
         touchBounceTracker.reset()
         stopVerticalScrollAnimations()
@@ -2554,13 +2555,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        if (!hasWindowFocus) listener?.onUserInteraction()
+        if (!hasWindowFocus) listener?.onKeyboardLeaving()
         super.onWindowFocusChanged(hasWindowFocus)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         if (visibility != VISIBLE) {
-            listener?.onUserInteraction()
+            listener?.onKeyboardLeaving()
             stackOffsets.clear()
             clearActiveKeyTouches()
             if (pressFx != null) clearPressFx(keyRects.size)

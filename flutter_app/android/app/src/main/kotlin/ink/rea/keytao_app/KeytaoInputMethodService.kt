@@ -331,7 +331,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.clearActiveKeyTouches()
         keyboardView?.releaseKeySoundPlayer()
         resetDeploymentInput()
-        cancelVoiceInput()
+        leaveVoiceInput()
         ink.rea.keytao_app.speech.KeytaoSpeechConnection.unbindSharedIfCreated()
         discardPendingHostBackspace(resetOutstanding = true)
         serviceDestroyed = true
@@ -510,7 +510,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             releasingPreviousInput = false
         }
         resetDeploymentInput()
-        cancelVoiceInput()
+        val voiceFinishedConnection = leaveVoiceInput()
         refreshVoiceRecognitionAvailability()
         val started = System.nanoTime()
         super.onStartInput(attribute, restarting)
@@ -531,7 +531,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         backspaceSelectionSession = null
         // doStartInput() skips doFinishInput() when restarting, so the editor can
         // still hold a composing region from the previous round.
-        if (restarting) {
+        if (restarting && voiceFinishedConnection !== currentInputConnection) {
             currentInputConnection?.finishComposingText()
         }
         // Hardware keyboards can start an editor without showing an input view.
@@ -561,6 +561,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
         val started = System.nanoTime()
         super.onStartInputView(info, restarting)
         applyFullHeightImeWindow()
@@ -623,7 +624,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         )
         if (!configurationChanging) dismissQuickAddPopup()
         if (!configurationChanging) navigationResetOnShow = true
-        cancelVoiceInput()
+        leaveVoiceInput()
         mainHandler.removeCallbacks(readinessRetry)
         unregisterClipboardListener()
         if (!configurationChanging) {
@@ -675,7 +676,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         releaseHardwareChordKeys()
         keyboardView?.clearActiveKeyTouches()
         keyboardView?.onKeyboardHidden()
-        cancelVoiceInput()
+        leaveVoiceInput()
         if (configurationChanging) {
             windowHiddenDuringConfigChange = true
         }
@@ -797,7 +798,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val directInputChanged = nextDirectInput != directInputEditor
         directInputEditor = nextDirectInput
         if (nextPrivacy != privacyMode) {
-            cancelVoiceInput()
+            leaveVoiceInput()
             privacyMode = nextPrivacy
             suppressSensitiveClipboardCapture()
             refreshVoiceInput()
@@ -820,7 +821,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 restoreAllOnNextDirectionalRestore = false
             }
         } else if (directInputChanged) {
-            if (directInputEditor) cancelVoiceInput()
+            if (directInputEditor) leaveVoiceInput()
             refreshVoiceInput()
         }
         val bypass = !privacyMode.allowsComposing || directInputEditor
@@ -1253,7 +1254,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         releaseHardwareChordKeys()
         keyboardView?.clearActiveKeyTouches()
         resetDeploymentInput()
-        cancelVoiceInput()
+        val voiceFinishedConnection = leaveVoiceInput()
         applySearchLifecycleAction(KeytaoUnifiedSearchLifecycle.onFinishInput(emojiSearchQuery != null))
         val started = System.nanoTime()
         discardPendingHostBackspace(resetOutstanding = true)
@@ -1265,7 +1266,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         // so Rime only needs its own composition discarded — committing here too
         // would duplicate the text.
         cancelBackspaceSelection()
-        currentInputConnection?.finishComposingText()
+        if (voiceFinishedConnection !== currentInputConnection) {
+            currentInputConnection?.finishComposingText()
+        }
         composing = false
         engine.runInBackground {
             if (engine.nativeReady) engine.clearComposition()
@@ -4197,6 +4200,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) cancelVoiceInput()
     }
 
+    override fun onKeyboardLeaving() {
+        if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
+    }
+
     private fun refreshVoiceRecognitionAvailability() {
         voiceRecognitionAvailable = KeytaoVoiceSupport.isVoiceInputEnabled(this) &&
             KeytaoVoiceSupport.isRecognitionAvailable(this)
@@ -4272,7 +4279,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == Intent.ACTION_SCREEN_OFF && voiceInput.state == KeytaoVoiceInput.State.RECORDING) {
-                    cancelVoiceInput()
+                    leaveVoiceInput()
                 }
             }
         }
@@ -4293,17 +4300,17 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         runCatching { unregisterReceiver(receiver) }
     }
 
-    private fun cancelVoiceInput() {
+    private fun endVoiceInput(mode: KeytaoVoiceInput.EndMode): InputConnection? {
         unregisterVoiceScreenOffReceiver()
         cancelVoiceNoSpeechTimeout()
-        // Clear the captured connection, never a different editor that now has focus.
-        val connection = voiceInputConnection?.takeIf {
-            it !== currentInputConnection || voiceEditorInfo === currentInputEditorInfo
-        }
-        if (voiceInput.cancel(connection)) {
-            connection?.setComposingText("", 1)
-            connection?.finishComposingText()
-        }
+        // Touch only the captured connection, never a different editor that now has focus.
+        val finished = voiceInput.endOnConnection(
+            capturedConnection = voiceInputConnection,
+            currentConnection = currentInputConnection,
+            capturedEditorInfo = voiceEditorInfo,
+            currentEditorInfo = currentInputEditorInfo,
+            mode = mode,
+        )
         voiceInputConnection = null
         voiceEditorInfo = null
         val recognizer = speechRecognizer
@@ -4311,7 +4318,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         runCatching { recognizer?.cancel() }
         runCatching { recognizer?.destroy() }
         refreshVoiceInput()
+        return finished
     }
+
+    private fun cancelVoiceInput() {
+        endVoiceInput(KeytaoVoiceInput.EndMode.DISCARD)
+    }
+
+    private fun leaveVoiceInput(): InputConnection? =
+        endVoiceInput(KeytaoVoiceInput.EndMode.KEEP)
 
     private fun currentVoiceInputConnection(): InputConnection? {
         return voiceInputConnection?.takeIf {
@@ -4399,7 +4414,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 override fun onPartialResults(partialResults: Bundle?) = voiceInput.runIfCurrent(token) {
                     val target = currentVoiceWriteTarget()
                     if (target == null) {
-                        cancelVoiceInput()
+                        leaveVoiceInput()
                     } else {
                         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                         val unstableText = partialResults?.getStringArrayList(ink.rea.keytao_app.speech.KeytaoSpeechContract.EXTRA_UNSTABLE_TEXT)?.firstOrNull()
@@ -4419,12 +4434,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         val target = currentVoiceWriteTarget()
                         val partialFinal = voiceInput.finish(token, target, null)
                         if (partialFinal != null && target != null) {
-                            cancelVoiceInput()
+                            leaveVoiceInput()
                             commitVoiceFinal(partialFinal, target)
                             return@runIfCurrent
                         }
                     }
-                    cancelVoiceInput()
+                    leaveVoiceInput()
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                         KeytaoVoicePermissionActivity.hasPermission(this@KeytaoInputMethodService)
                         refreshVoiceInput()
@@ -4439,7 +4454,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     if (text.isNullOrEmpty() && retryVoiceAfterSilence(recognizer, token)) return@runIfCurrent
                     val target = currentVoiceWriteTarget()
                     val finalText = voiceInput.finish(token, target, text)
-                    cancelVoiceInput()
+                    leaveVoiceInput()
                     if (finalText != null && target != null) commitVoiceFinal(finalText, target)
                 }
             })

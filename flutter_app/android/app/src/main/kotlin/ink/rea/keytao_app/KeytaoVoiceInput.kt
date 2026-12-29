@@ -1,7 +1,10 @@
 package ink.rea.keytao_app
 
+import android.view.inputmethod.InputConnection
+
 internal class KeytaoVoiceInput {
     enum class State { IDLE, RECORDING, TRANSCRIBING }
+    enum class EndMode { DISCARD, KEEP }
 
     private var generation = 0L
     private var editor: Any? = null
@@ -126,6 +129,36 @@ internal class KeytaoVoiceInput {
             }
         }
         return committed
+    }
+
+    fun resolveEndTarget(
+        capturedConnection: InputConnection?,
+        currentConnection: InputConnection?,
+        capturedEditorInfo: Any?,
+        currentEditorInfo: Any?,
+    ): InputConnection? = capturedConnection?.takeIf {
+        it !== currentConnection || capturedEditorInfo === currentEditorInfo
+    }
+
+    fun endOnConnection(
+        capturedConnection: InputConnection?,
+        currentConnection: InputConnection?,
+        capturedEditorInfo: Any?,
+        currentEditorInfo: Any?,
+        mode: EndMode,
+    ): InputConnection? {
+        val target = resolveEndTarget(
+            capturedConnection = capturedConnection,
+            currentConnection = currentConnection,
+            capturedEditorInfo = capturedEditorInfo,
+            currentEditorInfo = currentEditorInfo,
+        )
+        if (!cancel(target)) return null
+        if (mode == EndMode.DISCARD) {
+            target?.setComposingText("", 1)
+        }
+        target?.finishComposingText()
+        return target
     }
 
     fun cancel(editor: Any? = null): Boolean {
