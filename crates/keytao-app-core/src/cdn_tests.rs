@@ -584,3 +584,50 @@ fn validates_cdn_hosts_and_sha256_digests() {
     assert_eq!(parse_sha256_hex(&"ab".repeat(32)), Some([0xab; 32]));
     assert_eq!(parse_sha256_hex("short"), None);
 }
+
+#[tokio::test]
+async fn scheme_download_sizes_reads_schemes_addons_wanxiang_and_recommended_git() {
+    let cdn = TestCdn::start().await;
+    cdn.manifest(json!({
+        "schemes": {
+            "keytao": with(cdn.file("keytao.zip", &[1; 1700]), json!({"version": "v1"})),
+            "xmjd": with(cdn.file("xmjd.zip", &[1; 12900]), json!({"version": "v1"})),
+            "xmjd-feiding": with(cdn.file("xmjd-feiding.zip", &[1; 12800]), json!({"version": "v1"})),
+            "txjx": with(cdn.file("txjx.zip", &[1; 27800]), json!({"version": "v1"})),
+            "keydo": with(cdn.file("keydo.zip", &[1; 1000]), json!({"version": "v1"})),
+            "snow_jiandao": with(cdn.file("snow.zip", &[1; 26100]), json!({"version": "v1"})),
+            "empty": {"version": "v1", "url": "", "size": 0},
+        },
+        "addons": {
+            "wanxiang": {
+                "version": "v17",
+                "variants": {
+                    "base": cdn.file("wanxiang-base.zip", &[2; 26300]),
+                    "pro": cdn.file("wanxiang-pro.zip", &[2; 99999]),
+                },
+            },
+            "rime_ice": with(cdn.file("rime_ice.zip", &[3; 16100]), json!({"version": "2026"})),
+            "rime_mint": with(cdn.file("rime_mint.zip", &[3; 24900]), json!({"version": "2026"})),
+            "rime_frost": with(cdn.file("rime_frost.zip", &[3; 44300]), json!({"version": "2026"})),
+        },
+        "git": {
+            "https://github.com/rime/rime-double-pinyin": with(cdn.file("flypy.zip", &[4; 2400]), json!({"version": "abc"})),
+        },
+    }));
+    with_test_cdn_base(&cdn.base, async {
+        let sizes = scheme_download_sizes().await.unwrap();
+        assert_eq!(sizes.get("keytao").copied(), Some(1700));
+        assert_eq!(sizes.get("xmjd").copied(), Some(12900));
+        assert_eq!(sizes.get("xmjd-feiding").copied(), Some(12800));
+        assert_eq!(sizes.get("txjx").copied(), Some(27800));
+        assert_eq!(sizes.get("keydo").copied(), Some(1000));
+        assert_eq!(sizes.get("snow_jiandao").copied(), Some(26100));
+        assert_eq!(sizes.get("wanxiang").copied(), Some(26300));
+        assert_eq!(sizes.get("rime_ice").copied(), Some(16100));
+        assert_eq!(sizes.get("rime_mint").copied(), Some(24900));
+        assert_eq!(sizes.get("rime_frost").copied(), Some(44300));
+        assert_eq!(sizes.get("local-rime-flypy").copied(), Some(2400));
+        assert!(!sizes.contains_key("empty"));
+    })
+    .await;
+}
