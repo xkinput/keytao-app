@@ -413,14 +413,41 @@ pub(crate) async fn wanxiang_package(variant: &str) -> Result<RemotePackage, Str
     .await
 }
 
+/// Resolves the CDN manifest key for an add-on.
+/// Add-ons that ship prebuilt binary tables are bound to `<id>@<major.minor>`
+/// of the running librime so Apps on different librime versions never mix tables.
+pub(crate) fn addon_manifest_key(id: &str, librime_version: Option<&str>) -> Result<String, String> {
+    if !crate::language_addons::is_prebuilt_table_addon(id) {
+        return Ok(id.to_owned());
+    }
+    let version = librime_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "无法读取当前 librime 版本，请重启应用后重试".to_owned())?;
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+        return Err(format!("无法解析当前 librime 版本：{version}"));
+    };
+    let minor_digits: String = minor.chars().take_while(char::is_ascii_digit).collect();
+    if major.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || minor_digits.is_empty()
+    {
+        return Err(format!("无法解析当前 librime 版本：{version}"));
+    }
+    Ok(format!("{id}@{major}.{minor_digits}"))
+}
+
 pub(crate) async fn addon_package(id: &str) -> Result<RemotePackage, String> {
     let entry = addon_entry(id).await?;
     package(entry.version, entry.source, entry.file).ok_or_else(|| MISSING_ENTRY.into())
 }
 
 pub(crate) async fn addon_entry(id: &str) -> Result<CdnEntry, String> {
+    let manifest_key =
+        addon_manifest_key(id, keytao_core::librime_runtime_version().as_deref())?;
     find(|mut manifest| {
-        let entry = manifest.addons.entries.remove(id)?;
+        let entry = manifest.addons.entries.remove(&manifest_key)?;
         (!entry.version.trim().is_empty()).then_some(entry)
     })
     .await

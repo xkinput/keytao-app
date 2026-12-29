@@ -187,7 +187,7 @@ impl Addon {
             let package = package.await?;
             progress(5, &format!("正在下载{}…", self.name));
             let archive = receipt.work.join("download.zip");
-            wanxiang::download(&package.file, &archive, &progress, 128 * 1024 * 1024).await?;
+            wanxiang::download(&package.file, &archive, &progress, 64 * 1024 * 1024).await?;
             for (name, url) in self.extra_archives {
                 progress(45, &format!("正在下载{}依赖词库…", self.name));
                 wanxiang::download(
