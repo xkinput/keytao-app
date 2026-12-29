@@ -154,7 +154,8 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
     private val close = label(
         KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X),
     ).apply {
-        applyFixedHeightTextStyle(15f, KeytaoTablerIcons.typeface(context) ?: typeface, dp(28))
+        val iconTf = KeytaoTablerIcons.typeface(context)
+        applyInkFixedHeight(15f, iconTf ?: typeface, dp(28), isIconFont = iconTf != null)
         contentDescription = "关闭云预测"
         setOnClickListener { onDismiss?.invoke() }
     }
@@ -208,7 +209,8 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         )
         val accent = KeytaoColorMath.readableAccent(accentCandidates, barBase, fgRgba, minRatio = 3.0)
         icon.setColor(accent.toArgb())
-        close.applyFixedHeightTextStyle(15f, KeytaoTablerIcons.typeface(context) ?: value.typeface, dp(28))
+        val iconTf = KeytaoTablerIcons.typeface(context)
+        close.applyInkFixedHeight(15f, iconTf ?: value.typeface, dp(28), isIconFont = iconTf != null)
         close.setTextColor(fgRgba.toArgb())
         val dividerColor = value.candidateBorderColor.takeIf { it.alpha >= 30 }?.toArgb()
             ?: optRgba(value.toolbar, "buttonBorderColor")?.takeIf { it.alpha >= 30 }?.toArgb()
@@ -315,7 +317,7 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
                     }
                 }
                 setPadding(dp(10), 0, dp(10), 0)
-                applyFixedHeightTextStyle(
+                applyInkFixedHeight(
                     desiredTextSizeSp = 20f * 0.88f * theme.candidateFontScale,
                     typeface = theme.typeface,
                     boxHeightPx = chipHeightPx,
@@ -330,10 +332,10 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         }
     }
 
-    private fun label(value: String) = TextView(context).apply {
+    private fun label(value: String) = KeytaoInkTextView(context).apply {
         text = value
         gravity = Gravity.CENTER
-        setSingleLine()
+        maxLines = 1
         ellipsize = null
     }
 
