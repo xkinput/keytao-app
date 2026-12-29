@@ -7,6 +7,7 @@ meta:
   description: "五笔画九宫格布局，支持横竖撇点捺折与分词，切英文使用标准 26 键"
   recommendedSchemas:
     - "stroke"
+    - "rime_frost_stroke_t9"
 
 inheritsDefaultLayers: true
 numberRow: hidden
