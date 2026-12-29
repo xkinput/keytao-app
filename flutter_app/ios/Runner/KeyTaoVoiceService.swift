@@ -161,6 +161,7 @@ final class KeyTaoVoiceService {
     private var core: KeyTaoVoiceCore?
     private var commandObserver: KeyTaoVoiceObserver?
     private var maintenanceTimer: DispatchSourceTimer?
+    private var commandPollTimer: DispatchSourceTimer?
     private var started = false
 
     private init() {
@@ -213,6 +214,42 @@ final class KeyTaoVoiceService {
             },
             onMaintenanceNeededChange: { [weak self] needed in
                 self?.setMaintenanceTimerActive(needed)
+            },
+            onCommandPollNeededChange: { [weak self] needed in
+                self?.setCommandPollTimerActive(needed)
+            },
+            beginBackgroundTask: { onExpire in
+                let lock = NSLock()
+                var taskId: UIBackgroundTaskIdentifier = .invalid
+                var endedEarly = false
+                let finish: () -> Void = {
+                    lock.lock()
+                    let id = taskId
+                    taskId = .invalid
+                    if id == .invalid {
+                        endedEarly = true
+                    }
+                    lock.unlock()
+                    if id != .invalid {
+                        UIApplication.shared.endBackgroundTask(id)
+                    }
+                }
+                let startedId = UIApplication.shared.beginBackgroundTask(withName: "KeyTaoVoiceConverting") {
+                    onExpire()
+                    finish()
+                }
+                var shouldEndNow = false
+                lock.lock()
+                if endedEarly {
+                    shouldEndNow = true
+                } else {
+                    taskId = startedId
+                }
+                lock.unlock()
+                if shouldEndNow && startedId != .invalid {
+                    UIApplication.shared.endBackgroundTask(startedId)
+                }
+                return finish
             }
         )
         core = voiceCore
@@ -471,6 +508,26 @@ final class KeyTaoVoiceService {
         } else {
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
+        }
+    }
+
+    private func setCommandPollTimerActive(_ active: Bool) {
+        guard let core else { return }
+        if active {
+            if commandPollTimer != nil { return }
+            let timer = DispatchSource.makeTimerSource(queue: core.queue)
+            timer.schedule(
+                deadline: .now() + 0.1,
+                repeating: 0.1
+            )
+            timer.setEventHandler { [weak core] in
+                core?.pollCommand()
+            }
+            timer.resume()
+            commandPollTimer = timer
+        } else {
+            commandPollTimer?.cancel()
+            commandPollTimer = nil
         }
     }
 
