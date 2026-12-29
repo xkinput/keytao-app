@@ -91,6 +91,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ggml_inc.display());
     println!("cargo:rerun-if-changed={}", ggml_src.display());
 
+    if target_os == "windows" {
+        // ggml reads the CPU name from the registry.
+        println!("cargo:rustc-link-lib=dylib=advapi32");
+    }
+
     // Decide runtime SIMD dispatch strategy:
     // - macOS arm64: static dotprod (all Apple Silicon Macs support it)
     // - Android/Linux/iOS/Windows arm64: runtime dispatch between ARMv8-A base and ARMv8.2-A+dotprod
