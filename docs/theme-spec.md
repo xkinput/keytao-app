@@ -37,7 +37,7 @@ PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::fu
 | 全局圆角 | `common.cornerRadius` | 0–28（`lib.rs:243-247`） | 未设 | M W Lp ✓ | ✓ | ✓ | 已有（`ui.cornerRadius`） | P0 |
 | 主背景色 | `common.backgroundColor` | color | 未设 | M W Lp ✓ | ✓ | ✓ | 已有（`ui.backgroundColor`），派生规则见 B.6 | P1 |
 | 字体族 | `common.font.family` | 逗号分隔字符串（回退链） | 未设（系统字体） | M W Lp ✓ | ✓ | ✓ | 格式见 B.8；按回退链取设备上第一款可用字体，链中都不可用时用同类字体或系统默认（见「衬线字体回退链」配方） | P1 |
-| 字重 | `common.font.weight` | ultralight\|thin\|light\|regular\|medium\|semibold\|bold\|heavy\|black | semibold | M✓ W○ Lp○ | ◐ | ◐ | 移动键帽继承此字重，但 semibold 在键帽上按 regular 绘制，其他档位原样生效；可用键帽的 `fontWeight` 覆盖。Android API 28 以下映射为普通或粗体 | P1 |
+| 字重 | `common.font.weight` | ultralight\|thin\|light\|regular\|medium\|semibold\|bold\|heavy\|black | semibold | M✓ W✓ Lp✓ | ◐ | ◐ | 移动键帽继承此字重，但 semibold 在键帽上按 regular 绘制，其他档位原样生效；可用键帽的 `fontWeight` 覆盖。Android API 28 以下映射为普通或粗体 | P1 |
 | 主题身份 | `meta.id`、`name`、`author` | string | 必填 id、name | — | — | — | 新增 | P0 |
 | 外观适配 | `meta.appearance` | both\|light\|dark | 见 B.5 推断规则 | ✓ | ✓ | ✓ | 新增 | P0 |
 | 明暗变体 | `light:` / `dark:` 块 | 子树覆盖 | 无 | ✓ | ✓ | ✓ | 已有，作用范围扩大到 mobile | P0 |
@@ -70,7 +70,7 @@ PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::fu
 | 高亮候选文字和背景 | `pc.candidate.selectedForeground`、`selectedBackground` | color | `#243241`、`#E6F0FF` | M W Lp ✓ | 已有 | P0 |
 | 序号色（普通、高亮） | `pc.candidate.labelColor`、`selectedLabelColor` | color | `#7F8D9C`、accent | M W Lp ✓ | 已有 | P0 |
 | 注释色（普通、高亮） | `pc.candidate.commentColor`、`selectedCommentColor` | color | 以 YAML 为准（B.9） | M W Lp ✓ | 已有 | P0 |
-| 悬停背景 | `pc.candidate.hoverBackground` | color | `#F1F6FF` | M✓ W○ Lp○ | 已有 | P1 |
+| 悬停背景 | `pc.candidate.hoverBackground` | color | `#F1F6FF` | M✓ W✓ Lp✓ | 已有 | P1 |
 | 高亮渐变 | `pc.candidate.selectedBackgroundGradient`、`selectedBackgroundGradientAngle` | 2–3 个 color；0–360° | 无；180° | M W Lp ✓ | 盖住 `selectedBackground`，手机候选栏默认沿用 | P2 |
 | 按下背景、文字 | `pc.candidate.pressedBackground`、`pressedForeground` | color | `#D4E7FF`、`#14233B` | M W Lp ✓ | 已有 | P2 |
 | 候选边框 | `pc.candidate.borderColor`、`selectedBorderColor`、`borderWidth` | color、0–3 | transparent、`#5DA7D7`、1 | M W Lp ✓ | 已有 | P1 |
