@@ -49,10 +49,28 @@ struct KeyTaoVoiceState: Codable, Equatable {
     var heard: Bool
     var silenceMs: UInt32
     var sessionAlive: Bool
+    var audioReady: Bool
     var heartbeat: Double
     var updatedAt: Double
     var warmExpiresAt: Double?
     var reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case seq
+        case dictationId
+        case phase
+        case fixed
+        case open
+        case level
+        case heard
+        case silenceMs
+        case sessionAlive
+        case audioReady
+        case heartbeat
+        case updatedAt
+        case warmExpiresAt
+        case reason
+    }
 
     init(
         seq: UInt64,
@@ -64,6 +82,7 @@ struct KeyTaoVoiceState: Codable, Equatable {
         heard: Bool = false,
         silenceMs: UInt32 = 0,
         sessionAlive: Bool = false,
+        audioReady: Bool = false,
         heartbeat: Double = 0,
         updatedAt: Double = Date().timeIntervalSince1970,
         warmExpiresAt: Double? = nil,
@@ -78,10 +97,29 @@ struct KeyTaoVoiceState: Codable, Equatable {
         self.heard = heard
         self.silenceMs = silenceMs
         self.sessionAlive = sessionAlive
+        self.audioReady = audioReady
         self.heartbeat = heartbeat
         self.updatedAt = updatedAt
         self.warmExpiresAt = warmExpiresAt
         self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try container.decode(UInt64.self, forKey: .seq)
+        dictationId = try container.decode(String.self, forKey: .dictationId)
+        phase = try container.decode(KeyTaoVoicePhase.self, forKey: .phase)
+        fixed = try container.decode(String.self, forKey: .fixed)
+        open = try container.decode(String.self, forKey: .open)
+        level = try container.decode(Float.self, forKey: .level)
+        heard = try container.decode(Bool.self, forKey: .heard)
+        silenceMs = try container.decode(UInt32.self, forKey: .silenceMs)
+        sessionAlive = try container.decode(Bool.self, forKey: .sessionAlive)
+        audioReady = try container.decodeIfPresent(Bool.self, forKey: .audioReady) ?? false
+        heartbeat = try container.decode(Double.self, forKey: .heartbeat)
+        updatedAt = try container.decode(Double.self, forKey: .updatedAt)
+        warmExpiresAt = try container.decodeIfPresent(Double.self, forKey: .warmExpiresAt)
+        reason = try container.decodeIfPresent(String.self, forKey: .reason)
     }
 
     var combinedText: String {

@@ -293,6 +293,17 @@ final class KeyTaoVoiceLeaseCoordinator {
         // First time this process sees `dictationId`: check persisted `voice/binding.json` first.
         let diskBinding = bindingLookup()
         if let diskBinding, diskBinding.dictationId == dictationId {
+            let recentJumpCommand: KeyTaoVoiceCommand? = {
+                guard diskBinding.document == nil,
+                      let command = commandLookup(),
+                      command.dictationId == dictationId,
+                      command.kind == .start,
+                      !command.noJump,
+                      (now - command.requestedAt) <= Self.jumpTakeoverWindowSeconds else {
+                    return nil
+                }
+                return command
+            }()
             var updatedBinding: KeyTaoVoiceBinding? = nil
             let result: KeyTaoVoiceDocumentOwnership = {
                 lock.lock()
@@ -315,6 +326,26 @@ final class KeyTaoVoiceLeaseCoordinator {
                         )
                     }
                     return res
+                }
+
+                if let jumpCommand = recentJumpCommand {
+                    nextOrder &+= 1
+                    bindings[dictationId] = DictationBinding(
+                        boundDocument: currentDocument,
+                        isBound: true,
+                        jumpRequestedAt: jumpCommand.requestedAt,
+                        hasWrittenText: false,
+                        rebindWindowUntil: rebindBase + Self.lateBindRebindWindowSeconds,
+                        allowNilUpgrade: true,
+                        order: nextOrder
+                    )
+                    pruneLocked()
+                    updatedBinding = KeyTaoVoiceBinding(
+                        dictationId: dictationId,
+                        document: currentDocument?.uuidString,
+                        writtenAt: now
+                    )
+                    return .allowed
                 }
 
                 let currentDocString = currentDocument?.uuidString
@@ -966,6 +997,7 @@ final class KeyTaoVoiceSessionManager {
                !store.isCommitted(dictationId: command.dictationId) {
                 let diskBinding = store.readBinding()
                 let boundToOtherField = (diskBinding?.dictationId == command.dictationId)
+                    && (diskBinding?.document != nil)
                     && (diskBinding?.document != currentDocument?.uuidString)
                 if !boundToOtherField {
                     if lease.boundDocument(for: command.dictationId) == nil,
@@ -1010,9 +1042,10 @@ final class KeyTaoVoiceSessionManager {
         activate()
         let now = nowProvider()
         let currentState = store.readState()
-        let fresh = currentState?.isSessionFresh(now: now) ?? false
+        let canStartNoJump = (currentState?.isSessionFresh(now: now) ?? false)
+            && (currentState?.audioReady ?? false)
 
-        if fresh {
+        if canStartNoJump {
             lease.bindNoJump(dictationId: dictationId, documentId: currentDocument, startedAt: now)
             try? store.writeBinding(KeyTaoVoiceBinding(
                 dictationId: dictationId,
@@ -1049,6 +1082,7 @@ final class KeyTaoVoiceSessionManager {
         pendingNoJump = nil
         activeSessionDictationId = dictationId
         finishingDictationId = nil
+        finishRequestedAt = nil
         jumpPollUntil = now + Self.jumpPollWindowSeconds
         updatePollingState()
 
@@ -1232,6 +1266,10 @@ final class KeyTaoVoiceSessionManager {
             return nil
         }
 
+        if let waitingId = waitingStartDictationId(now: now), state.dictationId != waitingId {
+            return KeyTaoVoiceSyncSummary(ignoredReason: "awaiting_start")
+        }
+
         let inPostStartGrace = pendingNoJump.map {
             $0.dictationId == state.dictationId && (now - $0.requestedAt) < Self.noJumpFallbackSeconds
         } ?? false
@@ -1361,6 +1399,17 @@ final class KeyTaoVoiceSessionManager {
         }
 
         return summary
+    }
+
+    private func waitingStartDictationId(now: Double) -> String? {
+        if let pending = pendingNoJump {
+            return pending.dictationId
+        }
+        if let until = jumpPollUntil, now < until,
+           let activeId = activeSessionDictationId, !activeId.isEmpty {
+            return activeId
+        }
+        return nil
     }
 
     private func sendCommand(
