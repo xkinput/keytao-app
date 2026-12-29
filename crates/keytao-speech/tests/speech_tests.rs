@@ -2283,3 +2283,582 @@ fn model_short_answers_after_room_noise_and_music_hum_rejection() {
         assert!(!final_text.is_empty(), "repeated spoken word must never end empty");
     }
 }
+
+fn dbfs_to_rms(dbfs: f32) -> f32 {
+    10.0f32.powf(dbfs / 20.0)
+}
+
+fn scale_f32_to_rms(v: &[f32], target_rms: f32) -> Vec<i16> {
+    let sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let cur = (sq / v.len().max(1) as f64).sqrt() as f32;
+    let g = if cur > 1e-9 { target_rms / cur } else { 0.0 };
+    v.iter()
+        .map(|&x| (x * g * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+        .collect()
+}
+
+/// Uneven room noise: quiet floor plus random bursts of 40..=400 ms every 0.3..=1.5 s.
+fn make_uneven_room_noise(secs: f32, burst_dbfs: f32, mut seed: u32) -> Vec<i16> {
+    let n = (secs * SAMPLE_RATE as f32) as usize;
+    let mut next_u = || -> f32 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 16777216.0
+    };
+    // Colored broadband room sound (gentle low-pass like clothes/street/TV bleed).
+    let mut lp = 0.0f32;
+    let mut raw = Vec::with_capacity(n);
+    for _ in 0..n {
+        let u = next_u() * 2.0 - 1.0;
+        lp = 0.72 * lp + 0.28 * u;
+        raw.push(lp);
+    }
+    // Envelope: quiet base (0.18) + random bursts (1.0) of 40..400 ms every 0.3..1.5 s.
+    let mut env = vec![0.18f32; n];
+    let mut pos = (0.25 * SAMPLE_RATE as f32) as usize;
+    let edge = SAMPLE_RATE / 100; // 10 ms smooth ramp
+    while pos < n {
+        let dur_ms = 40.0 + next_u() * 360.0;
+        let dur = ((dur_ms / 1000.0) * SAMPLE_RATE as f32) as usize;
+        let end = (pos + dur).min(n);
+        let gain = 0.75 + next_u() * 0.5;
+        for (k, slot) in env[pos..end].iter_mut().enumerate() {
+            let rem = end - pos - 1 - k;
+            let fade_in = if k < edge { k as f32 / edge as f32 } else { 1.0 };
+            let fade_out = if rem < edge { rem as f32 / edge as f32 } else { 1.0 };
+            *slot = slot.max(gain * fade_in.min(fade_out));
+        }
+        let gap_s = 0.30 + next_u() * 1.20;
+        pos = end + (gap_s * SAMPLE_RATE as f32) as usize;
+    }
+    let shaped: Vec<f32> = raw.iter().zip(env.iter()).map(|(&r, &e)| r * e).collect();
+    scale_f32_to_rms(&shaped, dbfs_to_rms(burst_dbfs))
+}
+
+/// Realistic microphone breathing: low-pass noise modulated by 0.38 Hz inhale/exhale bursts.
+fn make_breathing_room_noise(secs: f32, dbfs: f32, mut seed: u32) -> Vec<i16> {
+    let n = (secs * SAMPLE_RATE as f32) as usize;
+    let mut y = 0.0f32;
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let u = ((seed >> 8) as f32 / 16777216.0) * 2.0 - 1.0;
+        y = 0.86 * y + 0.14 * u;
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let cycle = (0.5 - 0.5 * (2.0 * std::f32::consts::PI * 0.42 * t).cos()).powf(2.2);
+        v.push(y * (0.06 + 0.94 * cycle));
+    }
+    scale_f32_to_rms(&v, dbfs_to_rms(dbfs))
+}
+
+/// Keyboard clicks plus phone-handling taps / desk thumps (50..120 ms damped bursts).
+fn make_clicks_and_taps(secs: f32, dbfs: f32, mut seed: u32) -> Vec<i16> {
+    let n = (secs * SAMPLE_RATE as f32) as usize;
+    let mut next_u = || -> f32 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 16777216.0
+    };
+    let mut v = vec![0.0f32; n];
+    // Soft room base floor
+    for slot in &mut v {
+        *slot = (next_u() * 2.0 - 1.0) * 0.04;
+    }
+    let mut pos = SAMPLE_RATE / 5;
+    let mut kind = 0usize;
+    while pos < n {
+        if kind.is_multiple_of(2) {
+            // Sharp keyboard click (18 ms) + resonant case tail (65 ms)
+            let len = (SAMPLE_RATE * 85 / 1000).min(n - pos);
+            for k in 0..len {
+                let t = k as f32 / SAMPLE_RATE as f32;
+                let click = (-(t * 90.0)).exp() * ((t * 2800.0).sin() + 0.5 * (t * 4900.0).cos());
+                let body = (-(t * 28.0)).exp() * 0.7 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                v[pos + k] += click + body;
+            }
+        } else {
+            // Phone/desk tap or finger rustle (90..130 ms)
+            let len = (SAMPLE_RATE * (90 + ((next_u() * 40.0) as usize)) / 1000).min(n - pos);
+            for k in 0..len {
+                let t = k as f32 / SAMPLE_RATE as f32;
+                let env = (1.0 - (-t * 140.0).exp()) * (-(t * 20.0)).exp();
+                let u = next_u() * 2.0 - 1.0;
+                let thump = (2.0 * std::f32::consts::PI * 165.0 * t).sin() * 0.65 + u * 0.45;
+                v[pos + k] += thump * env;
+            }
+        }
+        kind += 1;
+        let gap_s = 0.25 + next_u() * 0.55;
+        pos += (gap_s * SAMPLE_RATE as f32) as usize;
+    }
+    scale_f32_to_rms(&v, dbfs_to_rms(dbfs))
+}
+
+/// Soft instrumental music without singing (chord progression + gentle melody).
+fn make_soft_instrumental_music(secs: f32, dbfs: f32) -> Vec<i16> {
+    let n = (secs * SAMPLE_RATE as f32) as usize;
+    let chords: [[f32; 4]; 4] = [
+        [130.81, 261.63, 329.63, 392.00],
+        [110.00, 220.00, 261.63, 329.63],
+        [87.31, 174.61, 220.00, 261.63],
+        [98.00, 196.00, 246.94, 293.66],
+    ];
+    let v: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let ch = &chords[((t / 1.5) as usize) % 4];
+            let beat = 0.65 + 0.35 * (2.0 * std::f32::consts::PI * 2.0 * t).sin().abs();
+            let mut s = 0.0f32;
+            for &f in ch {
+                let p = 2.0 * std::f32::consts::PI * f * t;
+                s += p.sin() + 0.3 * (2.0 * p).sin() + 0.15 * (3.0 * p).sin();
+            }
+            let mel_f = ch[2] * if ((t * 4.0) as usize).is_multiple_of(2) { 2.0 } else { 1.5 };
+            s += 0.5 * (2.0 * std::f32::consts::PI * mel_f * t).sin();
+            s * beat
+        })
+        .collect();
+    scale_f32_to_rms(&v, dbfs_to_rms(dbfs))
+}
+
+/// Simulates phone AGC lifting room noise by `boost_db` (e.g. +12 dB) linearly in dB over `ramp_secs`.
+fn apply_agc_gain_ramp(pcm: &[i16], boost_db: f32, ramp_secs: f32) -> Vec<i16> {
+    let ramp_samples = (ramp_secs * SAMPLE_RATE as f32).max(1.0);
+    pcm.iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let frac = (i as f32 / ramp_samples).min(1.0);
+            let gain = 10.0f32.powf((boost_db * frac) / 20.0);
+            (s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_room_noise_after_speech_reaches_2000ms() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh_full = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let en_full = make_wav_pcm16(&samples_dir.join("en.wav"));
+    // Trim built-in trailing silence so speech ends right at the end of the slice.
+    let zh_speech = &zh_full[..SAMPLE_RATE * 5 + SAMPLE_RATE / 10]; // 5.10 s
+    let en_speech = &en_full[..SAMPLE_RATE * 7]; // 7.00 s
+
+    let tails: Vec<(&str, Vec<i16>)> = vec![
+        ("uneven_-50dBFS", make_uneven_room_noise(5.0, -50.0, 0x1001_0001)),
+        ("uneven_-40dBFS", make_uneven_room_noise(5.0, -40.0, 0x1001_0002)),
+        ("uneven_-30dBFS", make_uneven_room_noise(5.0, -30.0, 0x1001_0003)),
+        (
+            "uneven_-50_agc12",
+            apply_agc_gain_ramp(&make_uneven_room_noise(5.0, -50.0, 0x1001_0004), 12.0, 2.0),
+        ),
+        (
+            "uneven_-40_agc12",
+            apply_agc_gain_ramp(&make_uneven_room_noise(5.0, -40.0, 0x1001_0005), 12.0, 2.0),
+        ),
+        ("breath_-45dBFS", make_breathing_room_noise(5.0, -45.0, 0x2002_0001)),
+        ("breath_-35dBFS", make_breathing_room_noise(5.0, -35.0, 0x2002_0002)),
+        (
+            "breath_-45_agc12",
+            apply_agc_gain_ramp(&make_breathing_room_noise(5.0, -45.0, 0x2002_0003), 12.0, 2.0),
+        ),
+        ("taps_-45dBFS", make_clicks_and_taps(5.0, -45.0, 0x3003_0001)),
+        ("taps_-35dBFS", make_clicks_and_taps(5.0, -35.0, 0x3003_0002)),
+        (
+            "taps_-45_agc12",
+            apply_agc_gain_ramp(&make_clicks_and_taps(5.0, -45.0, 0x3003_0003), 12.0, 2.0),
+        ),
+        ("music_-45dBFS", make_soft_instrumental_music(5.0, -45.0)),
+        ("music_-35dBFS", make_soft_instrumental_music(5.0, -35.0)),
+        (
+            "music_-45_agc12",
+            apply_agc_gain_ramp(&make_soft_instrumental_music(5.0, -45.0), 12.0, 2.0),
+        ),
+    ];
+
+    let mut rec = Recognizer::open(&model).expect("open");
+    let mut total_cases = 0usize;
+    let mut reached_2000 = 0usize;
+    let mut in_window = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for &(sp_name, sp_pcm, needle) in &[
+        ("zh", zh_speech, "早上9点至下午5点"),
+        ("en", en_speech, "50 pieces of"),
+    ] {
+        for (tail_name, tail_pcm) in &tails {
+            for &realtime in &[false, true] {
+                total_cases += 1;
+                let mode = if realtime { "rt" } else { "fast" };
+                let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+                let u_cb = Arc::clone(&updates);
+                let mut sess = Session::with_callback(rec, move |u| {
+                    u_cb.lock().unwrap().push(u);
+                });
+
+                // Push speech first and wait for worker to decode it.
+                for chunk in sp_pcm.chunks(FRAME_SAMPLES) {
+                    sess.push(chunk);
+                }
+                let w0 = Instant::now();
+                loop {
+                    let heard_now = updates.lock().unwrap().last().is_some_and(|u| u.heard);
+                    if heard_now || w0.elapsed() >= Duration::from_secs(3) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Let any in-flight speech pass finish before tail begins.
+                thread::sleep(Duration::from_millis(80));
+
+                let mut reached_at_ms: Option<usize> = None;
+                let mut max_sil_ms: u32 = 0;
+
+                if realtime {
+                    for (i, chunk) in tail_pcm.chunks(FRAME_SAMPLES).enumerate() {
+                        sess.push(chunk);
+                        thread::sleep(Duration::from_millis(20));
+                        let tail_ms = (i + 1) * 20;
+                        let guard = updates.lock().unwrap();
+                        if let Some(last) = guard.last()
+                            && last.heard
+                        {
+                            max_sil_ms = max_sil_ms.max(last.silence_ms);
+                            if reached_at_ms.is_none() && last.silence_ms >= 2000 {
+                                reached_at_ms = Some(tail_ms);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    // Fast push: feed 200 ms blocks without real-time sleep, waiting only for
+                    // the worker to emit an update for each block so live passes run normally.
+                    let step = SAMPLE_RATE / 5; // 200 ms
+                    for (i, chunk) in tail_pcm.chunks(step).enumerate() {
+                        let prev_len = updates.lock().unwrap().len();
+                        sess.push(chunk);
+                        let tail_ms = ((i + 1) * step).min(tail_pcm.len()) * 1000 / SAMPLE_RATE;
+                        let wait = Instant::now();
+                        while updates.lock().unwrap().len() == prev_len
+                            && wait.elapsed() < Duration::from_secs(3)
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        let guard = updates.lock().unwrap();
+                        if let Some(last) = guard.last()
+                            && last.heard
+                        {
+                            max_sil_ms = max_sil_ms.max(last.silence_ms);
+                            if reached_at_ms.is_none() && last.silence_ms >= 2000 {
+                                reached_at_ms = Some(tail_ms);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let final_text = sess.finish().unwrap();
+                rec = sess.into_recognizer();
+
+                if reached_at_ms.is_some() {
+                    reached_2000 += 1;
+                }
+                let ok_window = reached_at_ms.is_some_and(|ms| (2000..=2800).contains(&ms));
+                if ok_window {
+                    in_window += 1;
+                }
+                let text_ok = final_text.contains(needle);
+                println!(
+                    "ROOM_NOISE | {sp_name} | {tail_name:18} | {mode:4} | hit={:?} | max_sil={max_sil_ms}ms | text_ok={text_ok}",
+                    reached_at_ms
+                );
+                if !ok_window || !text_ok {
+                    failures.push(format!(
+                        "{sp_name}/{tail_name}/{mode}: hit={reached_at_ms:?} max_sil={max_sil_ms}ms text_ok={text_ok} text={final_text:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    println!(
+        "ROOM_NOISE_SUMMARY | reached_2000={reached_2000}/{total_cases} | in_2000_2800={in_window}/{total_cases}"
+    );
+    assert!(
+        failures.is_empty(),
+        "room noise pause failures ({}/{}):\n{}",
+        failures.len(),
+        total_cases,
+        failures.join("\n")
+    );
+}
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_pause_edge_cases_and_work_rate() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let zh_full = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let en_full = make_wav_pcm16(&samples_dir.join("en.wav"));
+
+    // Active bodies (without leading/trailing silence) for stitching cleanly.
+    let zh_speech = &zh_full[..SAMPLE_RATE * 5 + SAMPLE_RATE / 10]; // 5.10 s
+    let zh_body = &zh_full[SAMPLE_RATE * 7 / 10..SAMPLE_RATE * 5 + SAMPLE_RATE / 10]; // 4.40 s
+    let en_body = &en_full[SAMPLE_RATE * 11 / 10..SAMPLE_RATE * 7]; // 5.90 s
+
+    let scale_pcm = |pcm: &[i16], factor: f32| -> Vec<i16> {
+        pcm.iter()
+            .map(|&s| (s as f32 * factor).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let mix = |a: &[i16], b: &[i16]| -> Vec<i16> {
+        a.iter()
+            .enumerate()
+            .map(|(i, &x)| x.saturating_add(b[i % b.len()]))
+            .collect()
+    };
+
+    // Helper: feed audio in 200 ms paced-fast steps (waiting for worker update per block)
+    // and return (max_silence_ms_seen_while_heard, first_2000_at_ms, final_text, update_count).
+    let run_paced = |rec: Recognizer,
+                     pcm: &[i16],
+                     stop_at_2000: bool|
+     -> (Recognizer, u32, Option<usize>, String, usize) {
+        let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+        let u_cb = Arc::clone(&updates);
+        let mut sess = Session::with_callback(rec, move |u| {
+            u_cb.lock().unwrap().push(u);
+        });
+        let step = SAMPLE_RATE / 5; // 200 ms
+        let mut max_sil = 0u32;
+        let mut first_2000 = None;
+        for (i, chunk) in pcm.chunks(step).enumerate() {
+            let prev_len = updates.lock().unwrap().len();
+            sess.push(chunk);
+            let at_ms = ((i + 1) * step).min(pcm.len()) * 1000 / SAMPLE_RATE;
+            let wait = Instant::now();
+            while updates.lock().unwrap().len() == prev_len
+                && wait.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let guard = updates.lock().unwrap();
+            for u in &guard[prev_len..] {
+                if u.heard {
+                    max_sil = max_sil.max(u.silence_ms);
+                    if first_2000.is_none() && u.silence_ms >= 2000 {
+                        first_2000 = Some(at_ms);
+                    }
+                }
+            }
+            if stop_at_2000 && first_2000.is_some() {
+                break;
+            }
+        }
+        let n_updates = updates.lock().unwrap().len();
+        let text = sess.finish().unwrap();
+        let rec = sess.into_recognizer();
+        (rec, max_sil, first_2000, text, n_updates)
+    };
+
+    let mut rec = Recognizer::open(&model).expect("open");
+
+    // 1. Mid-sentence pauses of 1.0 s and 1.5 s (both quiet and uneven -40 dBFS room noise):
+    //    must NEVER reach silence_ms >= 2000 during the pause, and sentence stays whole.
+    for &(sp_label, part1, part2, n1, n2) in &[
+        (
+            "zh",
+            &zh_body[..SAMPLE_RATE * 114 / 100], // "开饭时间" / "开放时间"
+            &zh_body[SAMPLE_RATE * 114 / 100..], // "早上9点至下午5点"
+            "时间",
+            "下午5点",
+        ),
+        (
+            "en",
+            &en_body[..SAMPLE_RATE * 23 / 10], // "The tribal chieftain called for the boy" (active to 2.30 s)
+            &en_body[SAMPLE_RATE * 27 / 10..], // "and presented him with 50 pieces of code" (active at 2.70 s)
+            "chieftain",
+            "50 pieces",
+        ),
+    ] {
+        for &pause_ms in &[1000usize, 1500] {
+            for &noisy in &[false, true] {
+                let pause_n = SAMPLE_RATE * pause_ms / 1000;
+                let pause_pcm = if noisy {
+                    make_uneven_room_noise(pause_ms as f32 / 1000.0, -40.0, 0x4444_0001)
+                } else {
+                    vec![0i16; pause_n]
+                };
+                let mut clip = Vec::with_capacity(part1.len() + pause_pcm.len() + part2.len());
+                clip.extend_from_slice(part1);
+                clip.extend_from_slice(&pause_pcm);
+                clip.extend_from_slice(part2);
+
+                let (next_rec, max_sil, hit, text, _) = run_paced(rec, &clip, false);
+                rec = next_rec;
+                println!(
+                    "MID_PAUSE | {sp_label} | {pause_ms}ms | noisy={noisy} | max_sil={max_sil}ms | hit={hit:?} | text={text}"
+                );
+                assert!(
+                    hit.is_none() && max_sil < 2000,
+                    "{sp_label} {pause_ms}ms noisy={noisy}: mid-sentence pause must not hit 2000 (max_sil={max_sil}ms, hit={hit:?})"
+                );
+                assert!(
+                    text.contains(n1) && text.contains(n2),
+                    "{sp_label} {pause_ms}ms noisy={noisy}: sentence not whole: {text:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Real-time speech + real-time uneven AGC room noise: full end-to-end real-time pacing.
+    {
+        let tail = apply_agc_gain_ramp(
+            &make_uneven_room_noise(5.0, -40.0, 0x5555_0001),
+            12.0,
+            2.0,
+        );
+        let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+        let u_cb = Arc::clone(&updates);
+        let mut sess = Session::with_callback(rec, move |u| u_cb.lock().unwrap().push(u));
+        for chunk in zh_speech.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let max_during_speech = updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.heard)
+            .map(|u| u.silence_ms)
+            .max()
+            .unwrap_or(0);
+        let mut reached_at_ms = None;
+        for (i, chunk) in tail.chunks(FRAME_SAMPLES).enumerate() {
+            sess.push(chunk);
+            thread::sleep(Duration::from_millis(20));
+            if reached_at_ms.is_none()
+                && let Some(last) = updates.lock().unwrap().last()
+                && last.heard
+                && last.silence_ms >= 2000
+            {
+                reached_at_ms = Some((i + 1) * 20);
+                break;
+            }
+        }
+        let text = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        println!(
+            "RT_FULL | zh+uneven_-40_agc12 | max_during_speech={max_during_speech}ms | hit={reached_at_ms:?} | text={text}"
+        );
+        assert!(max_during_speech < 2000, "real-time speech ended prematurely");
+        let at = reached_at_ms.expect("real-time zh + uneven AGC noise must reach 2000");
+        assert!(
+            (2000..=2800).contains(&at),
+            "expected hit in 2000..=2800 ms, got {at} ms"
+        );
+        assert!(text.contains("早上9点至下午5点"));
+    }
+
+    // 3. Speech right after 3 s of uneven noise / breathing / soft music still starts cleanly.
+    for (n_label, lead_noise) in [
+        ("uneven_-40dBFS", make_uneven_room_noise(3.0, -40.0, 0x6666_0001)),
+        ("breath_-35dBFS", make_breathing_room_noise(3.0, -35.0, 0x6666_0002)),
+        ("music_-40dBFS", make_soft_instrumental_music(3.0, -40.0)),
+    ] {
+        let mut clip = lead_noise.clone();
+        clip.extend_from_slice(zh_body);
+        let (next_rec, max_sil, hit, text, _) = run_paced(rec, &clip, false);
+        rec = next_rec;
+        println!(
+            "AFTER_NOISE | {n_label:16} -> zh | max_sil={max_sil}ms | hit={hit:?} | text={text}"
+        );
+        assert!(
+            hit.is_none() && max_sil < 2000,
+            "{n_label} -> zh: must not hit 2000 while speaking after noise (max_sil={max_sil}ms)"
+        );
+        assert!(
+            text.contains("早上9点至下午5点"),
+            "{n_label} -> zh: speech after noise not recognized: {text:?}"
+        );
+    }
+
+    // 4. Quiet speech (5 % and 2 %, plus 5 % over -60 dBFS room noise) is not ended while speaking.
+    for &(sp_label, sp_body, needle) in &[
+        ("zh", zh_body, "早上9点至下午5点"),
+        ("en", en_body, "50 pieces"),
+    ] {
+        for &pct in &[5usize, 2] {
+            let quiet = scale_pcm(sp_body, pct as f32 / 100.0);
+            let (next_rec, max_sil, hit, text, _) = run_paced(rec, &quiet, false);
+            rec = next_rec;
+            println!(
+                "QUIET_SPEECH | {sp_label}@{pct}% | max_sil={max_sil}ms | hit={hit:?} | text={text}"
+            );
+            assert!(
+                hit.is_none() && max_sil < 2000,
+                "{sp_label}@{pct}%: quiet speech must not hit 2000 while speaking (max_sil={max_sil}ms)"
+            );
+            assert!(text.contains(needle), "{sp_label}@{pct}%: missing text: {text:?}");
+        }
+        let quiet5 = scale_pcm(sp_body, 0.05);
+        let room60 = make_quiet_noise(quiet5.len() as f32 / SAMPLE_RATE as f32, dbfs_to_rms(-60.0));
+        let mixed = mix(&quiet5, &room60);
+        let (next_rec, max_sil, hit, text, _) = run_paced(rec, &mixed, false);
+        rec = next_rec;
+        println!(
+            "QUIET_SPEECH | {sp_label}@5%+room60 | max_sil={max_sil}ms | hit={hit:?} | text={text}"
+        );
+        assert!(hit.is_none() && max_sil < 2000);
+        assert!(text.contains(needle));
+    }
+
+    // 5. 40 s of continuous speech (crossing multiple 15 s MaxOpen cuts) never reaches 2000.
+    for &(label, body, needle_norm, min_count) in &[
+        ("zh_40s", zh_body, "9点至下午5点", 10usize),
+        ("en_40s", en_body, "50pieces", 7usize),
+    ] {
+        let mut long_40s = Vec::with_capacity(SAMPLE_RATE * 45);
+        while long_40s.len() < SAMPLE_RATE * 41 {
+            long_40s.extend_from_slice(body);
+        }
+        let dur_s = long_40s.len() as f64 / SAMPLE_RATE as f64;
+        let t0 = Instant::now();
+        let (next_rec, max_sil, hit, text, n_updates) = run_paced(rec, &long_40s, false);
+        let wall_s = t0.elapsed().as_secs_f64();
+        rec = next_rec;
+        let count = strip_punct_for_join_check(&text).matches(needle_norm).count();
+        println!(
+            "LONG_40S | {label} | dur={dur_s:.1}s | max_sil={max_sil}ms | hit={hit:?} | matches={count} | updates={n_updates} | wall={wall_s:.2}s"
+        );
+        assert!(
+            hit.is_none() && max_sil < 2000,
+            "{label}: 40 s continuous speech must never hit 2000 (max_sil={max_sil}ms, hit={hit:?})"
+        );
+        assert!(
+            count >= min_count,
+            "{label}: expected >= {min_count} matches of {needle_norm:?}, got {count} in {text:?}"
+        );
+        assert!(
+            wall_s < dur_s,
+            "{label}: paced recognition took {wall_s:.2}s (slower than real-time {dur_s:.1}s)"
+        );
+    }
+
+    // 6. Another voice in the background that is genuinely recognized holds dictation open.
+    {
+        let bg_voice = scale_pcm(en_body, 0.35);
+        let mut clip = Vec::with_capacity(zh_speech.len() + bg_voice.len());
+        clip.extend_from_slice(zh_speech);
+        clip.extend_from_slice(&bg_voice);
+        let (next_rec, max_sil, hit, text, _) = run_paced(rec, &clip, false);
+        let _rec = next_rec;
+        println!(
+            "BG_VOICE | zh + 35% en | max_sil={max_sil}ms | hit={hit:?} | text={text}"
+        );
+        assert!(
+            hit.is_none() && max_sil < 2000,
+            "genuinely recognized background voice should hold dictation open (max_sil={max_sil}ms)"
+        );
+        assert!(text.contains("9点至下午5点") && text.contains("50 pieces"));
+    }
+}
