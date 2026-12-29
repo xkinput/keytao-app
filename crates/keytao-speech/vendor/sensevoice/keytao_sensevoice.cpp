@@ -80,7 +80,7 @@ inline int num_stft_frames(size_t n_samples) {
 }
 
 inline float melf(float f) {
-    return 1127.0f * std::logf(1.0f + f / 700.0f);
+    return 1127.0f * std::log(1.0f + f / 700.0f);
 }
 
 struct FbankTables {
@@ -89,7 +89,7 @@ struct FbankTables {
 
     FbankTables() {
         for (int i = 0; i < WINLEN; ++i) {
-            win[i] = 0.54f - 0.46f * std::cosf(2.0f * static_cast<float>(M_PI) * i / (WINLEN - 1));
+            win[i] = 0.54f - 0.46f * std::cos(2.0f * static_cast<float>(M_PI) * i / (WINLEN - 1));
         }
         const float bw = static_cast<float>(FS) / static_cast<float>(NFFT);
         const float ml = melf(LOWF);
@@ -130,8 +130,8 @@ void fftc(float * re, float * im, int n) {
     }
     for (int len = 2; len <= n; len <<= 1) {
         const double a = -2.0 * M_PI / len;
-        const float wr = std::cosf(static_cast<float>(a));
-        const float wi = std::sinf(static_cast<float>(a));
+        const float wr = std::cos(static_cast<float>(a));
+        const float wi = std::sin(static_cast<float>(a));
         for (int i = 0; i < n; i += len) {
             float cr = 1.0f;
             float ci = 0.0f;
@@ -207,7 +207,7 @@ void compute_fbank_into(
                     e += w * (re[k] * re[k] + im[k] * im[k]);
                 }
             }
-            dst[m] = std::logf(e > ENERGY_FLOOR ? e : ENERGY_FLOOR);
+            dst[m] = std::log(e > ENERGY_FLOOR ? e : ENERGY_FLOOR);
         }
     }
 
@@ -318,7 +318,7 @@ ggml_tensor * sanm_attn(
     q = ggml_permute(c, ggml_reshape_3d(c, q, dk, H, T), 0, 2, 1, 3);
     k = ggml_permute(c, ggml_reshape_3d(c, k, dk, H, T), 0, 2, 1, 3);
     ggml_tensor * vh = ggml_cont(c, ggml_permute(c, ggml_reshape_3d(c, v, dk, H, T), 1, 2, 0, 3));
-    ggml_tensor * kq = ggml_soft_max(c, ggml_scale(c, ggml_mul_mat(c, k, q), 1.0f / std::sqrtf(static_cast<float>(dk))));
+    ggml_tensor * kq = ggml_soft_max(c, ggml_scale(c, ggml_mul_mat(c, k, q), 1.0f / std::sqrt(static_cast<float>(dk))));
     ggml_tensor * o = ggml_cont_2d(c, ggml_permute(c, ggml_mul_mat(c, vh, kq), 0, 2, 1, 3), D, T);
     return ggml_add(c, lin(c, lw.out_w, lw.out_b, o), fsmn);
 }
@@ -748,7 +748,7 @@ extern "C" int32_t keytao_sv_transcribe_ids_frames(
             handle->fbank_buf.data(),
             static_cast<size_t>(T) * F * sizeof(float));
 
-        const float sc = std::sqrtf(static_cast<float>(D));
+        const float sc = std::sqrt(static_cast<float>(D));
         for (float & v : handle->input_buf) {
             v *= sc;
         }

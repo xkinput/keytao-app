@@ -96,11 +96,14 @@ fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Val
 //
 // event                              | seen/base | sync | dirty | whole | pend | -> seen'/base' | dirty' | whole' | pend'
 // -----------------------------------+-----------+------+-------+-------+------+----------------+--------+--------+------
-// own change (settings/pkg/active)   | any       | any  | any   | w     | p    | same           | true   | w      | p
+// own change (pkg/active, or pend=-) | any       | any  | any   | w     | p    | same           | true   | w      | p
+// settings write, pend=Some, no own  | - / S/B   | any  | d     | w     | Some | - / S/(B+hit)  | d      | w      | None
+// settings write, pend=Some, +own    | - / S/B   | any  | any   | w     | Some | - / S/(B+hit)  | true   | w      | None
 // sync pkg install (from_sync)       | - / S/B   | any  | d     | w     | p    | - / S/(B+pkg)  | d      | w      | p
 // manual upload flag (_upload_whole) | any       | any  | any   | any   | p    | same           | true   | true   | p
 // step a finish (_packages_only)     | any       | any  | d     | w     | any  | same           | d      | w      | Some
-// clear pending / switch sync off    | any       | any  | d     | w     | any  | same           | d      | w      | None
+// settings write, device not read    | any       | any  | any   | w     | p    | same           | own?   | w      | p
+// switch sync off                    | any       | any  | d     | w     | any  | same           | d      | w      | None
 // account change / logout            | any       | any  | any   | any   | any  | - (sync=None)  | false  | false  | None
 // upload ok (rev match / in-flight)  | any       | any  | any   | any   | any  | M/L            | !match | false* | None
 // first contact: accept/refuse (ok)  | -         | any  | any   | false | any  | C/filter(L,C)  | false  | false  | None
@@ -783,7 +786,7 @@ pub fn set_preferences(
             if let Some(expected) = ack_account
                 && state.authenticated_account_id() != Some(expected)
             {
-                return PrefsPost::None;
+                return (false, false, PrefsPost::None);
             }
             if let Some(follow) = follow {
                 state.follow_account_sync = follow;
@@ -799,14 +802,15 @@ pub fn set_preferences(
                 }
             }
             let Some(mut settings) = settings else {
-                return PrefsPost::None;
+                return (false, false, PrefsPost::None);
             };
             let mark_dirty =
                 settings.get("_sync_dirty").and_then(Value::as_bool) == Some(true);
             let upload_whole =
                 settings.get("_upload_whole").and_then(Value::as_bool) == Some(true);
-            let clear_pending =
-                settings.get("_clear_pending_apply").and_then(Value::as_bool) == Some(true);
+            // Settings that do not come from the device cannot settle a cut-off accept.
+            let device_unread =
+                settings.get("_device_unread").and_then(Value::as_bool) == Some(true);
             let ack_sync_at = settings
                 .get("_ack_sync_at")
                 .and_then(Value::as_str)
@@ -833,7 +837,7 @@ pub fn set_preferences(
                 for key in [
                     "_sync_dirty",
                     "_upload_whole",
-                    "_clear_pending_apply",
+                    "_device_unread",
                     "_ack_sync_at",
                     "_ack_revision",
                     "_ack_account",
@@ -846,7 +850,14 @@ pub fn set_preferences(
             let account_ok = ack_account
                 .is_some_and(|id| state.authenticated_account_id() == Some(id));
             let before_rev = state.scheme_profile_revision.get();
+            let reconcile_pending = !meta_only
+                && !device_unread
+                && state.pending_apply.is_some()
+                && state.authenticated_account_id().is_some();
             if !meta_only {
+                if reconcile_pending {
+                    state.pending_apply = None;
+                }
                 state.scheme_sync_settings = sanitize_settings(&settings);
             }
             if upload_whole && account_ok {
@@ -854,71 +865,87 @@ pub fn set_preferences(
                 state.scheme_profile_dirty = true;
                 state.scheme_profile_revision.bump();
             }
-            if clear_pending && account_ok {
-                state.pending_apply = None;
-            }
             if mark_dirty {
                 state.scheme_profile_dirty = true;
                 state.scheme_profile_revision.bump();
             }
-            if let Some(offer) = base_offer
+            let force_dirty = mark_dirty || (upload_whole && account_ok);
+            let action = if let Some(offer) = base_offer
                 && account_ok
             {
-                return PrefsPost::UpdateBaseWithOffer(offer);
-            }
-            if !account_ok {
-                return PrefsPost::None;
-            }
-            if let (Some(ts), Some(profile)) = (ack_sync_at.as_ref(), ack_profile) {
+                PrefsPost::UpdateBaseWithOffer(offer)
+            } else if !account_ok {
+                PrefsPost::None
+            } else if let (Some(ts), Some(profile)) = (ack_sync_at.as_ref(), ack_profile) {
                 let rev_matches = ack_revision.is_none_or(|rev| before_rev == rev);
-                return PrefsPost::Ack {
+                PrefsPost::Ack {
                     cloud: Some((profile, ts.clone())),
                     kind: ack_kind,
                     rev_matches,
-                };
-            }
-            if let Some(rev) = ack_revision {
+                }
+            } else if let Some(rev) = ack_revision {
                 if let Some(ts) = ack_sync_at {
                     state.last_scheme_sync_at = Some(ts);
                 }
                 let rev_matches = before_rev == rev && (meta_only || !was_dirty);
-                return PrefsPost::Ack {
+                PrefsPost::Ack {
                     cloud: None,
                     kind: ack_kind,
                     rev_matches,
-                };
-            }
-            if let Some(ts) = ack_sync_at {
-                state.last_scheme_sync_at = Some(ts);
-            }
-            PrefsPost::None
-        },
-        |before, next, action| match action {
-            PrefsPost::None => Ok(()),
-            PrefsPost::UpdateBaseWithOffer(offer) => {
-                if before.last_local_profile.is_some() {
-                    let raw_local = export_raw_local_profile_from_state(core, next)?;
-                    next.last_local_profile = profile_parts::update_base_with_offer(
-                        before.last_local_profile.as_ref(),
-                        &raw_local,
-                        &offer,
-                    );
                 }
-                Ok(())
+            } else {
+                if let Some(ts) = ack_sync_at {
+                    state.last_scheme_sync_at = Some(ts);
+                }
+                PrefsPost::None
+            };
+            (reconcile_pending, force_dirty, action)
+        },
+        |before, next, (reconcile_pending, force_dirty, action)| {
+            if reconcile_pending && let Some(pending) = before.pending_apply.as_ref() {
+                let own = profile_parts::reconcile_pending_settings(
+                    &before.scheme_sync_settings,
+                    &next.scheme_sync_settings,
+                    &pending.offer,
+                    &mut next.last_local_profile,
+                );
+                if !own && !force_dirty {
+                    next.scheme_profile_dirty = before.scheme_profile_dirty;
+                    next.scheme_profile_revision = before.scheme_profile_revision;
+                } else {
+                    next.scheme_profile_dirty = true;
+                    if next.scheme_profile_revision.get() == before.scheme_profile_revision.get() {
+                        next.scheme_profile_revision.bump();
+                    }
+                }
             }
-            PrefsPost::Ack {
-                cloud,
-                kind,
-                rev_matches,
-            } => acknowledge(
-                core,
-                before,
-                next,
-                cloud.as_ref().map(|(p, ts)| (p, ts.as_str())),
-                None,
-                kind,
-                rev_matches,
-            ),
+            match action {
+                PrefsPost::None => Ok(()),
+                PrefsPost::UpdateBaseWithOffer(offer) => {
+                    if before.last_local_profile.is_some() {
+                        let raw_local = export_raw_local_profile_from_state(core, next)?;
+                        next.last_local_profile = profile_parts::update_base_with_offer(
+                            before.last_local_profile.as_ref(),
+                            &raw_local,
+                            &offer,
+                        );
+                    }
+                    Ok(())
+                }
+                PrefsPost::Ack {
+                    cloud,
+                    kind,
+                    rev_matches,
+                } => acknowledge(
+                    core,
+                    before,
+                    next,
+                    cloud.as_ref().map(|(p, ts)| (p, ts.as_str())),
+                    None,
+                    kind,
+                    rev_matches,
+                ),
+            }
         },
     )?;
     let mut output = sync_state_from(&snapshot);

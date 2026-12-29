@@ -644,7 +644,7 @@ void main() {
   );
 
   testWidgets(
-    'A1-1c: closing window without unsaved work is allowed while applying and next start finishes pending_apply',
+    'A1-1c: closing window without unsaved work is allowed while applying and next start asks again',
     (tester) async {
       final env = await _mountWithOffer(
         tester,
@@ -670,7 +670,8 @@ void main() {
       expect(env.api.sync.lastCloudProfile, isNull);
       expect(env.api.sync.pendingApply, isNotNull);
 
-      // Rule 5: restarting finishes saved pending_apply (Steps b & c) without a second dialog.
+      // Amendment 5: restarting reconciles pending_apply without repeating the apply;
+      // since Step b had not written the cloud settings yet, the dialog asks again.
       env.api.activeTheme = 'keytao.blank';
       env.api.colorScheme = UiColorSchemeDto.auto;
       final nextController = AppController(
@@ -684,9 +685,8 @@ void main() {
       await nextController.readStateForTest();
       await nextController.loadSchemeSyncState();
       await nextController.reloadAccountSession();
-      expect(nextController.pendingCloudProfile, isNull);
+      expect(nextController.pendingCloudProfile, isNotNull);
       expect(env.api.sync.pendingApply, isNull);
-      expect(env.api.sync.lastCloudProfile, isNotNull);
       expect(env.api.sync.profileDirty, isFalse);
 
       settingsRelease.complete();

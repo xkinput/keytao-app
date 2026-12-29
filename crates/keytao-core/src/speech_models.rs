@@ -144,6 +144,8 @@ pub fn read_installed_for(
 ) -> Option<InstalledSpeechModel> {
     let manifest_file = manifest_path(models_root, model_id)?;
     let mut prev_bytes: Option<Vec<u8>> = None;
+    // An update replaces the record and then deletes the old folder: look again when the record
+    // has changed since it was read.
     for _ in 0..4 {
         let meta = fs::symlink_metadata(&manifest_file).ok()?;
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_MANIFEST_BYTES {

@@ -1675,9 +1675,8 @@ mod tests {
             Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
         };
 
-        let out_dir = PathBuf::from(
-            "/Users/rea/code/keytao-org/keytao-app/.agent-runs/redesign/voice/pc",
-        );
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.agent-runs/redesign/voice/pc");
         std::fs::create_dir_all(&out_dir).unwrap();
 
         let font = load_system_cjk_font();

@@ -38,6 +38,7 @@ fn main() {
         let dll_name =
             std::env::var("KEYTAO_RIME_DLL_NAME").unwrap_or_else(|_| "rime.dll".to_owned());
         println!("cargo:rustc-link-arg=/DELAYLOAD:{dll_name}");
-        println!("cargo:rustc-link-lib=dylib=delayimp");
+        // As an argument like /DELAYLOAD itself: tests that do not use the library need it too.
+        println!("cargo:rustc-link-arg=delayimp.lib");
     }
 }

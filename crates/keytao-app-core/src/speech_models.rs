@@ -1922,8 +1922,16 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     let installed = core_speech::read_installed(&models_root, SENSEVOICE_SMALL_ID)
                         .expect("installed.json must always point to a complete folder");
-                    let bytes = fs::read(&installed.model_path).unwrap();
-                    assert_eq!(bytes.len() as u64, installed.size);
+                    match fs::read(&installed.model_path) {
+                        Ok(bytes) => assert_eq!(bytes.len() as u64, installed.size),
+                        // Only a replaced version may go away after it was looked up.
+                        Err(_) => assert_ne!(
+                            core_speech::read_installed(&models_root, SENSEVOICE_SMALL_ID)
+                                .unwrap()
+                                .dir,
+                            installed.dir
+                        ),
+                    }
                 }
             }
         });
