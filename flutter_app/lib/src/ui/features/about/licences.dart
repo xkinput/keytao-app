@@ -141,6 +141,14 @@ bundledLicences = [
       _read(['ggml-LICENSE'], 'ggml · MIT'),
     ]),
   ),
+  (
+    'TinyASR',
+    'GPL-3.0-or-later',
+    () => Future.wait([
+      _read(['tinyasr-LICENSE-EXCEPTION'], 'TinyASR · Store Exception'),
+      _read(['tinyasr-LICENSE'], 'TinyASR · GPL-3.0-or-later'),
+    ]),
+  ),
 ];
 
 Future<void> showLicence(
