@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart' show FlutterVersion;
 
 import '../rust/api/types.dart';
+import 'builtin_schemes.dart' show t9BundledScheme;
 import 'controller.dart';
 import 'strings.dart';
 export 'strings.dart';
@@ -145,11 +146,29 @@ enum AppPage {
   final String title;
 }
 
+enum SetupSchemeTab {
+  jiandao('键道'),
+  pinyin('拼音');
+
+  const SetupSchemeTab(this.label);
+  final String label;
+}
+
+const xmjdVariantLabels = {'xmjd': '顶功', 'xmjd-feiding': '非顶'};
+
+Map<String, String> setupPinyinSchemes({required bool isMobile}) => {
+  'rime_ice': AppStrings.rimeIce,
+  'wanxiang': AppStrings.wanxiang,
+  'rime_mint': AppStrings.rimeMint,
+  'rime_frost': AppStrings.rimeFrost,
+  'local-rime-flypy': recommendedSchemes['local-rime-flypy']!.name,
+  if (isMobile) t9BundledScheme.packageKey: t9BundledScheme.name,
+};
+
 enum SetupStep {
   storage('文件访问权限'),
   component('输入法组件'),
-  install(AppStrings.installScheme),
-  deploy(AppStrings.deployScheme),
+  chooseScheme(AppStrings.selectSchemas),
   enable(AppStrings.enableKeytao),
   fullAccess(AppStrings.fullAccess),
   select('切换到 KeyTao'),
@@ -161,13 +180,12 @@ enum SetupStep {
   bool isComplete(AppController c) => switch (this) {
     storage => c.storageReady,
     component => c.macosIme?.installed == true,
-    install => c.local?.installed == true,
-    deploy => c.local?.deployed == true,
+    chooseScheme => c.setupSchemeReady,
     // iOS reads the keyboard list and Full Access recorded by the extension.
     enable => c.isIos ? c.iosKeyboardEnabled : c.ime?['enabled'] == true,
     fullAccess => c.isIos && c.iosKeyboardFullAccess == true,
     select => c.ime?['selected'] == true,
-    finish => c.setupReady,
+    finish => c.systemSetupReady && c.setupSchemeReady,
   };
 }
 
@@ -177,14 +195,18 @@ extension AppViewOptions on AppController {
     if (isIos) ...[
       SetupStep.enable,
       SetupStep.fullAccess,
+      SetupStep.chooseScheme,
     ] else if (isAndroid) ...[
       SetupStep.enable,
       SetupStep.select,
       SetupStep.storage,
-    ] else ...[
+      SetupStep.chooseScheme,
+    ] else if (info.platform == BridgePlatform.macOs) ...[
       SetupStep.component,
-      SetupStep.install,
-      SetupStep.deploy,
+      SetupStep.chooseScheme,
+      SetupStep.finish,
+    ] else ...[
+      SetupStep.chooseScheme,
       SetupStep.finish,
     ],
   ];
@@ -193,7 +215,6 @@ extension AppViewOptions on AppController {
   bool get showsActiveDeploySteps =>
       deploySteps.isNotEmpty &&
       (isDeploying || (busy && hasPackageDeployProgress));
-  bool get canInstallDuringSetup => canInstall;
   bool get canDeploy => !busy && !prefersLibjd && activeSchemeDownloaded;
   bool get canOpenTheme =>
       uiSettings?.themeExists == true && uiSettings?.themePath != null;

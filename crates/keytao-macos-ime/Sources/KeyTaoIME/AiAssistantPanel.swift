@@ -173,14 +173,6 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         applyTheme(.default)
     }
 
-    private func resolvedAccentColor(_ theme: ImeTheme) -> NSColor {
-        if let accent = theme.ui.accentColor, accent.alpha >= 120 { return accent.nsColor }
-        if theme.candidate.selectedBorderColor.alpha >= 120 { return theme.candidate.selectedBorderColor.nsColor }
-        if theme.candidate.selectedLabelColor.alpha >= 120 { return theme.candidate.selectedLabelColor.nsColor }
-        if theme.candidate.selectedBackground.alpha >= 120 { return theme.candidate.selectedBackground.nsColor }
-        return theme.candidate.foreground.nsColor
-    }
-
     private func resolvedCardSurface(_ theme: ImeTheme) -> NSColor {
         if theme.candidate.background.alpha >= 24 { return theme.candidate.background.nsColor }
         if theme.candidate.hoverBackground.alpha >= 24 {
@@ -199,7 +191,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         let muted = theme.candidate.commentColor.alpha > 0
             ? theme.candidate.commentColor.nsColor
             : fg.withAlphaComponent(0.65)
-        let accent = resolvedAccentColor(theme)
+        let accent = VoiceBarLayoutEngine.panelAccentColor(theme: theme).nsColor
         let selectedBg = theme.candidate.selectedBackground.alpha > 0
             ? theme.candidate.selectedBackground.nsColor
             : accent
@@ -685,18 +677,10 @@ final class AiLiveBarPanel: NSPanel {
             : currentTheme.candidate.foreground.nsColor.withAlphaComponent(0.65)
     }
 
-    private func liveAccentColor(_ theme: ImeTheme) -> NSColor {
-        if let accent = theme.ui.accentColor, accent.alpha >= 120 { return accent.nsColor }
-        if theme.candidate.selectedBorderColor.alpha >= 120 { return theme.candidate.selectedBorderColor.nsColor }
-        if theme.candidate.selectedLabelColor.alpha >= 120 { return theme.candidate.selectedLabelColor.nsColor }
-        if theme.candidate.selectedBackground.alpha >= 120 { return theme.candidate.selectedBackground.nsColor }
-        return theme.candidate.foreground.nsColor
-    }
-
     func applyTheme(_ theme: ImeTheme) {
         currentTheme = theme
         applyPanelTheme(theme, root: root, backdrop: backdrop, minimumRadius: 10)
-        let accent = liveAccentColor(theme)
+        let accent = VoiceBarLayoutEngine.panelAccentColor(theme: theme).nsColor
         actionButton.bezelColor = accent
         modeButton.contentTintColor = theme.candidate.selectedLabelColor.alpha >= 120
             ? theme.candidate.selectedLabelColor.nsColor

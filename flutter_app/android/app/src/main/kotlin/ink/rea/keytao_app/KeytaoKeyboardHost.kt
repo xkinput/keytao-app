@@ -54,11 +54,13 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private val dockThresholdPx = DOCK_THRESHOLD_DP * resources.displayMetrics.density
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     internal val cloudBar = KeytaoCloudBar(context)
+    internal val floatingCodeView = KeytaoFloatingCodeView(context)
     private val cloudBarHeight = (36f * resources.displayMetrics.density).roundToInt()
     private val aiLiveBarHeight = (40f * resources.displayMetrics.density).roundToInt()
     private val cloudBarGap = (6f * resources.displayMetrics.density).roundToInt()
     private val cloudBarSideMargin = (9f * resources.displayMetrics.density).roundToInt()
-    private val cloudBandHeight = cloudBarHeight + cloudBarGap * 2
+    private val floatingCodeHeight = (KeytaoFloatingCodeView.HEIGHT_DP * resources.displayMetrics.density).roundToInt()
+    private val cloudBandHeight = maxOf(cloudBarHeight + cloudBarGap * 2, aiLiveBarHeight) + floatingCodeHeight
     private var cloudBounds: CloudBarBounds? = null
     internal var aiPanel: KeytaoAiPanel? = null
         private set
@@ -193,6 +195,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             ),
         )
         addView(cloudBar)
+        addView(floatingCodeView)
         cloudBar.onGeometryChanged = { requestLayout() }
     }
 
@@ -251,6 +254,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     fun updateTheme(theme: KeytaoImeTheme) {
         sideSwitchView.updateTheme(theme)
         cloudBar.updateTheme(theme)
+        floatingCodeView.updateTheme(theme)
         aiPanel?.updateTheme(theme)
     }
 
@@ -330,6 +334,10 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         cloudBar.measure(
             MeasureSpec.makeMeasureSpec((targetWidth - cloudBarSideMargin * 2).coerceAtLeast(0), MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(cloudBarHeight, MeasureSpec.EXACTLY),
+        )
+        floatingCodeView.measure(
+            MeasureSpec.makeMeasureSpec(targetWidth.coerceAtLeast(0), MeasureSpec.AT_MOST),
+            MeasureSpec.makeMeasureSpec(floatingCodeHeight, MeasureSpec.EXACTLY),
         )
         aiPanel?.let { panel ->
             panel.measure(
@@ -417,6 +425,25 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             val panelTop = if (panel.live) (child.top - aiLiveBarHeight).coerceAtLeast(0) else child.top
             CloudBarBounds(child.left, panelTop, child.right, panelTop + panel.measuredHeight)
                 .also { panel.layout(it.left, it.top, it.right, it.bottom) }
+        }
+        val aiBarTop = when {
+            cloudBar.visibility == VISIBLE && cloudBounds != null -> cloudBounds!!.top
+            aiPanel?.live == true && aiBounds != null -> aiBounds!!.top
+            else -> null
+        }
+        val codeBounds = floatingCodeBounds(
+            visible = floatingCodeView.visibility == VISIBLE,
+            keyboardLeft = child.left,
+            keyboardTop = child.top,
+            keyboardRight = child.right,
+            aiBarTop = aiBarTop,
+            measuredWidth = floatingCodeView.measuredWidth,
+            height = floatingCodeHeight,
+        )
+        if (codeBounds != null) {
+            floatingCodeView.layout(codeBounds.left, codeBounds.top, codeBounds.right, codeBounds.bottom)
+        } else {
+            floatingCodeView.layout(0, 0, 0, 0)
         }
         if (insetsAfterLayoutPending && width > 0 && height > 0 && child.width > 0 && child.height > 0) {
             insetsAfterLayoutPending = false

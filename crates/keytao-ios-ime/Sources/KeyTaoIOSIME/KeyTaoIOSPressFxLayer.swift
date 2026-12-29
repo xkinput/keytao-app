@@ -482,15 +482,36 @@ final class KeyTaoIOSPressFxLayer {
                 Self.run(layer, [scale, fade(0.35)], at: now, duration: duration)
             }
         case .bubble, .charFly:
-            guard let glyph, let font, let layer = layer(.text) as? CATextLayer else { return }
+            guard let glyph, let font, let layer = layer(.text) else { return }
             let end = target ?? CGPoint(x: center.x, y: center.y - 40)
             let scale: CGFloat = burst.overlay == .bubble ? 1.4 : 0.6
-            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(cgColor: color)]
-            let size = (glyph as NSString).size(withAttributes: attributes)
-            layer.string = NSAttributedString(string: glyph, attributes: attributes)
-            layer.alignmentMode = .center
-            layer.contentsScale = contentsScale
-            layer.bounds.size = CGSize(width: ceil(size.width), height: ceil(size.height))
+            let uiColor = UIColor(cgColor: color)
+            let boxSize: CGSize
+            if KeyTaoIOSTextMetrics.isIconFont(font) {
+                let size = (glyph as NSString).size(withAttributes: [.font: font])
+                boxSize = CGSize(width: ceil(size.width) + 2, height: ceil(size.height) + 2)
+            } else {
+                let metrics = KeyTaoIOSTextMetrics.metrics(for: font)
+                let width = ceil(KeyTaoIOSTextMetrics.measureWidth(glyph, font: font))
+                let height = ceil(metrics.requiredBoxHeight(forPointSize: font.pointSize))
+                boxSize = CGSize(width: max(2, width + 4), height: max(2, height + 4))
+            }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = max(1, contentsScale)
+            format.opaque = false
+            let rendered = UIGraphicsImageRenderer(size: boxSize, format: format).image { _ in
+                KeyTaoIOSTextMetrics.drawText(
+                    glyph,
+                    in: CGRect(origin: .zero, size: boxSize),
+                    color: uiColor,
+                    font: font,
+                    alignment: .center
+                )
+            }
+            layer.contents = rendered.cgImage
+            layer.contentsScale = max(1, contentsScale)
+            layer.contentsGravity = .resizeAspect
+            layer.bounds = CGRect(origin: .zero, size: boxSize)
             layer.position = end
             layer.transform = CATransform3DMakeScale(scale, scale, 1)
             Self.run(layer, [Self.move(from: center, to: end, timing: target == nil ? Self.linear : Self.easeOut),
@@ -528,7 +549,7 @@ final class KeyTaoIOSPressFxLayer {
         switch kind {
         case .plain: layer = previous.flatMap { type(of: $0) == CALayer.self ? $0 : nil } ?? CALayer()
         case .shape: layer = (previous as? CAShapeLayer) ?? CAShapeLayer()
-        case .text: layer = (previous as? CATextLayer) ?? CATextLayer()
+        case .text: layer = (previous as? GlyphLayer) ?? GlyphLayer()
         }
         if previous !== layer {
             previous?.removeFromSuperlayer()
@@ -538,6 +559,7 @@ final class KeyTaoIOSPressFxLayer {
         layer.removeAllAnimations()
         layer.opacity = 0
         layer.bounds = .zero
+        layer.contents = nil
         layer.cornerRadius = 0
         layer.borderWidth = 0
         layer.backgroundColor = nil
@@ -590,4 +612,6 @@ final class KeyTaoIOSPressFxLayer {
                     basic("cornerRadius", corner + stroke / 2, layer.cornerRadius), basic("opacity", alpha, 0)],
             at: start, duration: duration)
     }
+
+    private final class GlyphLayer: CALayer {}
 }

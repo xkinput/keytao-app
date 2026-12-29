@@ -572,4 +572,168 @@ do {
     }
 }
 
+// 10. Ink-based text metrics & placement: extreme font tables never clip or shift off center,
+//     metrics are cached per font+size, and icon font keeps legacy placement.
+do {
+    func patchVerticalMetrics(_ source: Data, ascEm: Double?, descEm: Double?, gapEm: Double?) -> Data {
+        func u16(_ d: Data, _ o: Int) -> UInt16 { UInt16(d[o]) << 8 | UInt16(d[o + 1]) }
+        func u32(_ d: Data, _ o: Int) -> UInt32 {
+            UInt32(d[o]) << 24 | UInt32(d[o + 1]) << 16 | UInt32(d[o + 2]) << 8 | UInt32(d[o + 3])
+        }
+        func writeI16(_ d: inout Data, at o: Int, _ v: Int16) {
+            writeU16(&d, at: o, UInt16(bitPattern: v))
+        }
+        let numTables = Int(u16(source, 4))
+        var tables: [(Data, Data)] = []
+        var upem: Double = 1000
+        for i in 0..<numTables {
+            let rec = 12 + i * 16
+            let tag = Data(source[rec..<(rec + 4)])
+            let off = Int(u32(source, rec + 8))
+            let len = Int(u32(source, rec + 12))
+            let content = Data(source[off..<(off + len)])
+            if String(data: tag, encoding: .ascii) == "head" {
+                upem = Double(u16(content, 18))
+            }
+            tables.append((tag, content))
+        }
+        for i in 0..<tables.count {
+            let tagStr = String(data: tables[i].0, encoding: .ascii) ?? ""
+            if tagStr == "head" {
+                writeU32(&tables[i].1, at: 8, 0)
+            } else if tagStr == "hhea", tables[i].1.count >= 10 {
+                if let a = ascEm { writeI16(&tables[i].1, at: 4, Int16((a * upem).rounded())) }
+                if let d = descEm { writeI16(&tables[i].1, at: 6, Int16((-d * upem).rounded())) }
+                if let g = gapEm { writeI16(&tables[i].1, at: 8, Int16((g * upem).rounded())) }
+            } else if tagStr == "OS/2", tables[i].1.count >= 78 {
+                let fs = u16(tables[i].1, 62) | (1 << 7)
+                writeU16(&tables[i].1, at: 62, fs)
+                if let a = ascEm {
+                    let v = Int16((a * upem).rounded())
+                    writeI16(&tables[i].1, at: 68, v)
+                    writeU16(&tables[i].1, at: 74, UInt16(max(0, Int(v))))
+                }
+                if let d = descEm {
+                    let v = Int16((-d * upem).rounded())
+                    writeI16(&tables[i].1, at: 70, v)
+                    writeU16(&tables[i].1, at: 76, UInt16(max(0, -Int(v))))
+                }
+                if let g = gapEm {
+                    writeI16(&tables[i].1, at: 72, Int16((g * upem).rounded()))
+                }
+            }
+        }
+        var out = Data(source[0..<12])
+        let dirStart = out.count
+        out.append(Data(count: numTables * 16))
+        var headOffset = 0
+        for (i, (tag, content)) in tables.enumerated() {
+            while out.count % 4 != 0 { out.append(0) }
+            let off = out.count
+            if String(data: tag, encoding: .ascii) == "head" { headOffset = off }
+            out.append(content)
+            let rec = dirStart + i * 16
+            out.replaceSubrange(rec..<(rec + 4), with: tag)
+            writeU32(&out, at: rec + 4, sfntChecksum(content))
+            writeU32(&out, at: rec + 8, UInt32(off))
+            writeU32(&out, at: rec + 12, UInt32(content.count))
+        }
+        while out.count % 4 != 0 { out.append(0) }
+        writeU32(&out, at: headOffset + 8, 0xB1B0AFBA &- sfntChecksum(out))
+        return out
+    }
+
+    func measureDrawnInk(boxHeight: CGFloat, draw: (CGRect) -> Void) -> (minY: CGFloat, maxY: CGFloat) {
+        let scale: CGFloat = 2
+        let padY: CGFloat = 30
+        let boxW: CGFloat = 180
+        let w = Int(ceil(boxW * scale))
+        let h = Int(ceil((boxHeight + padY * 2) * scale))
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.translateBy(x: 0, y: padY)
+        UIGraphicsPushContext(ctx)
+        draw(CGRect(x: 0, y: 0, width: boxW, height: boxHeight))
+        UIGraphicsPopContext()
+        var minPy = h, maxPy = -1
+        for py in 0..<h {
+            let row = py * w * 4
+            for px in 0..<w where pixels[row + px * 4 + 3] > 12 {
+                if py < minPy { minPy = py }
+                if py > maxPy { maxPy = py }
+            }
+        }
+        expect(maxPy >= minPy, "expected non-empty drawn ink")
+        return (CGFloat(minPy) / scale - padY, CGFloat(maxPy + 1) / scale - padY)
+    }
+
+    let extremeSpecs: [(String, Double?, Double?, Double?)] = [
+        ("KeyTaoMetricsTall", 1.8, 1.0, 0.0),
+        ("KeyTaoMetricsFlat", 0.6, 0.05, 0.0),
+        ("KeyTaoMetricsHigh", 1.9, 0.1, 0.0),
+        ("KeyTaoMetricsLow", 0.7, 1.2, 0.0),
+        ("KeyTaoMetricsGap", nil, nil, 1.0),
+    ]
+    var testFonts: [(String, UIFont)] = [
+        ("system", UIFont.systemFont(ofSize: 20, weight: .medium)),
+        ("Songti", UIFont.keytaoThemeFont(family: "Songti SC", size: 20, weight: .medium)),
+        ("Menlo", UIFont.keytaoThemeFont(family: "Menlo", size: 20, weight: .medium)),
+    ]
+    for (family, asc, desc, gap) in extremeSpecs {
+        let baseData = makeTestTTF(from: sourceFontData, family: family, postScript: family)
+        let patched = patchVerticalMetrics(baseData, ascEm: asc, descEm: desc, gapEm: gap)
+        let url = tempDir.appendingPathComponent("\(family).ttf")
+        try patched.write(to: url)
+        let f = UIFont.keytaoThemeFont(family: family, file: url.path, index: 0, size: 20, weight: .regular)
+        testFonts.append((family, f))
+    }
+
+    // Prove that naive NSString.draw(at: midY - size.height/2) fails on High/Low metrics.
+    if let highFont = testFonts.first(where: { $0.0 == "KeyTaoMetricsHigh" })?.1 {
+        let naive = measureDrawnInk(boxHeight: 28) { rect in
+            let attrs: [NSAttributedString.Key: Any] = [.font: highFont, .foregroundColor: UIColor.black]
+            let sz = ("AgypÉ国" as NSString).size(withAttributes: attrs)
+            ("AgypÉ国" as NSString).draw(at: CGPoint(x: 10, y: rect.midY - sz.height / 2), withAttributes: attrs)
+        }
+        expect(naive.maxY > 29.0, "naive NSString.draw must overflow high-ascent font (got maxY=\(naive.maxY))")
+    }
+
+    // Verify ink-based placement fits and centers every font across tight & standard box heights.
+    let cases: [(boxH: CGFloat, pt: CGFloat)] = [
+        (10.4, 8.2), (14, 11), (20, 18), (22.3, 18), (28, 16), (30, 22), (44, 20),
+    ]
+    for (name, baseFont) in testFonts {
+        for (boxH, pt) in cases {
+            let font = baseFont.withSize(pt)
+            let placed = KeyTaoIOSTextMetrics.placement(for: font, boxHeight: boxH)
+            let guo = measureDrawnInk(boxHeight: boxH) { rect in
+                KeyTaoIOSTextMetrics.drawText("国", in: rect, color: .black, font: font, alignment: .center)
+            }
+            let full = measureDrawnInk(boxHeight: boxH) { rect in
+                KeyTaoIOSTextMetrics.drawText("AgypÉ国", in: rect, color: .black, font: font, alignment: .center, truncation: .byTruncatingTail)
+            }
+            let cutT = max(0, -full.minY)
+            let cutB = max(0, full.maxY - boxH)
+            let errPct = abs((guo.minY + guo.maxY) * 0.5 - boxH * 0.5) / max(1, placed.font.pointSize) * 100
+            expect(cutT <= 0.5 && cutB <= 0.5, "\(name) boxH=\(boxH) pt=\(pt) cut=\(cutT)/\(cutB)")
+            expect(errPct <= 6.0, "\(name) boxH=\(boxH) pt=\(pt) centerErr=\(errPct)% > 6%")
+        }
+    }
+
+    // Verify caching: 100 repeated lookups for an already-measured font perform 0 new measurements.
+    let cachedFont = UIFont.systemFont(ofSize: 17, weight: .regular)
+    _ = KeyTaoIOSTextMetrics.metrics(for: cachedFont)
+    let beforeCount = KeyTaoIOSTextMetrics.uncachedMeasureCount
+    for _ in 0..<100 {
+        _ = KeyTaoIOSTextMetrics.metrics(for: cachedFont)
+    }
+    expect(KeyTaoIOSTextMetrics.uncachedMeasureCount == beforeCount, "cached ink metrics must not re-measure per frame")
+}
+
 print("The keyboard reads its bundled theme and \(CommandLine.arguments.count - 1) resolved themes, and imported font tests passed")

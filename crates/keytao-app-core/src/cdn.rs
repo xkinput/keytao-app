@@ -505,6 +505,47 @@ pub(crate) async fn mirror(upstream: &str) -> Result<CdnFile, String> {
     find(|mut manifest| manifest.mirrors.remove(upstream)).await
 }
 
+/// Download sizes in bytes for schemes, add-ons (including Wanxiang base) and recommended Git schemes.
+pub async fn scheme_download_sizes() -> Result<BTreeMap<String, u64>, String> {
+    let manifest = schemes_manifest().await?;
+    Ok(extract_scheme_download_sizes(&manifest))
+}
+
+fn extract_scheme_download_sizes(manifest: &SchemesManifest) -> BTreeMap<String, u64> {
+    let mut sizes = BTreeMap::new();
+    for (key, entry) in &manifest.schemes {
+        if let Some(size) = entry.file.size.filter(|&size| size > 0) {
+            sizes.insert(key.clone(), size);
+        }
+    }
+    if let Some(size) = manifest
+        .addons
+        .wanxiang
+        .as_ref()
+        .and_then(|entry| entry.variants.get("base"))
+        .and_then(|file| file.size)
+        .filter(|&size| size > 0)
+    {
+        sizes.insert(crate::wanxiang::SCHEMA_ID.to_owned(), size);
+    }
+    for (key, entry) in &manifest.addons.entries {
+        if let Some(size) = entry.file.size.filter(|&size| size > 0) {
+            sizes.entry(key.clone()).or_insert(size);
+        }
+    }
+    for (key, repo) in crate::packages::git_import::recommended_scheme_repos() {
+        if let Some(size) = manifest
+            .git
+            .get(repo)
+            .and_then(|entry| entry.file.size)
+            .filter(|&size| size > 0)
+        {
+            sizes.insert(key.to_owned(), size);
+        }
+    }
+    sizes
+}
+
 #[cfg(test)]
 #[path = "cdn_tests.rs"]
 pub(crate) mod tests;

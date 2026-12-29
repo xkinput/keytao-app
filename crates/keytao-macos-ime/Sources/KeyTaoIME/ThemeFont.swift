@@ -585,3 +585,481 @@ extension NSFont {
         return nil
     }
 }
+
+/// Cached glyph-ink vertical metrics measured from real outlines (not font-file
+/// hhea/OS2 ascent/descent/lineGap claims). All coordinates are CoreText
+/// bottom-up points relative to the alphabetic baseline (`y = 0`):
+/// `inkMinY < 0` extends below the baseline, `inkMaxY > 0` extends above.
+struct ThemeFontInkMetrics: Equatable {
+    static let centerReference = "国"
+    static let envelopeReference = "国AgypÉ"
+
+    let pointSize: CGFloat
+    /// Ink bounds of `"国"` used to vertically center single-line text.
+    let refMinY: CGFloat
+    let refMaxY: CGFloat
+    /// Full ink envelope of `"国AgypÉ"` covering CJK, ascenders, descenders, and accents.
+    let inkMinY: CGFloat
+    let inkMaxY: CGFloat
+
+    var refMidY: CGFloat { (refMinY + refMaxY) * 0.5 }
+    var inkHeight: CGFloat { max(1, inkMaxY - inkMinY) }
+
+    /// Single-line box height sized from real glyph ink rather than font-file line metrics.
+    var lineHeight: CGFloat {
+        ceil(max(inkHeight + max(1.5, pointSize * 0.08), pointSize * 1.12))
+    }
+
+    /// Multi-line baseline step sized from real glyph ink rather than font-file line metrics.
+    var lineAdvance: CGFloat {
+        ceil(max(inkHeight + max(3.0, pointSize * 0.20), pointSize * 1.25))
+    }
+
+    /// Baseline Y inside a bottom-up box `[0, boxHeight]` that centers `"国"` while
+    /// keeping the full `"国AgypÉ"` ink inside `[0, boxHeight]` whenever it fits.
+    func centeredBaselineY(inHeight boxHeight: CGFloat) -> CGFloat {
+        let ideal = boxHeight * 0.5 - refMidY
+        var y = ideal
+        let minAllowed = -inkMinY
+        let maxAllowed = boxHeight - inkMaxY
+        if minAllowed <= maxAllowed {
+            y = min(max(y, minAllowed), maxAllowed)
+        } else {
+            // Box is tighter than inkHeight: keep ink vertically centered as evenly as possible.
+            y = boxHeight * 0.5 - (inkMinY + inkMaxY) * 0.5
+        }
+        return y.rounded()
+    }
+
+    /// Minimum height required so that `"国"` stays centered within `<= 6%` and
+    /// full `"国AgypÉ"` ink stays inside `[minPad, boxHeight - minPad]`.
+    func requiredCenteredHeight(minPad: CGFloat = 1.0) -> CGFloat {
+        let maxShift = pointSize * 0.055
+        let upper = max(0, inkMaxY - refMidY - maxShift)
+        let lower = max(0, refMidY - inkMinY - maxShift)
+        let span = max(inkHeight, max(upper, lower) * 2.0)
+        return span + minPad * 2.0
+    }
+
+    private struct CacheKey: Hashable {
+        let postScriptName: String
+        let sizeMilli: Int
+        let weightRaw: Int
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cache: [CacheKey: ThemeFontInkMetrics] = [:]
+    private static let maxCacheEntries = 512
+
+    static func metrics(for font: NSFont) -> ThemeFontInkMetrics {
+        let ctFont = font as CTFont
+        let psName = CTFontCopyPostScriptName(ctFont) as String
+        let sizeMilli = Int((font.pointSize * 1000).rounded())
+        let traits = CTFontCopyTraits(ctFont) as? [CFString: Any]
+        let weightVal = (traits?[kCTFontWeightTrait] as? Double) ?? 0
+        let key = CacheKey(
+            postScriptName: psName,
+            sizeMilli: sizeMilli,
+            weightRaw: Int((weightVal * 1000).rounded())
+        )
+
+        cacheLock.lock()
+        if let hit = cache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
+        let measured = measureUncached(font: font)
+
+        cacheLock.lock()
+        if cache.count >= maxCacheEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = measured
+        cacheLock.unlock()
+        return measured
+    }
+
+    private static func measureUncached(font: NSFont) -> ThemeFontInkMetrics {
+        let sz = max(1, font.pointSize)
+        let refLine = CTLineCreateWithAttributedString(
+            NSAttributedString(string: centerReference, attributes: [.font: font])
+        )
+        let refBounds = CTLineGetBoundsWithOptions(refLine, .useGlyphPathBounds)
+
+        let envLine = CTLineCreateWithAttributedString(
+            NSAttributedString(string: envelopeReference, attributes: [.font: font])
+        )
+        let envBounds = CTLineGetBoundsWithOptions(envLine, .useGlyphPathBounds)
+
+        let refMinY: CGFloat
+        let refMaxY: CGFloat
+        if refBounds.height > 0 && refBounds.origin.y.isFinite && refBounds.height.isFinite {
+            refMinY = refBounds.origin.y
+            refMaxY = refBounds.origin.y + refBounds.height
+        } else {
+            refMinY = -sz * 0.12
+            refMaxY = sz * 0.78
+        }
+
+        let inkMinY: CGFloat
+        let inkMaxY: CGFloat
+        if envBounds.height > 0 && envBounds.origin.y.isFinite && envBounds.height.isFinite {
+            inkMinY = min(refMinY, envBounds.origin.y)
+            inkMaxY = max(refMaxY, envBounds.origin.y + envBounds.height)
+        } else {
+            inkMinY = min(refMinY, -sz * 0.24)
+            inkMaxY = max(refMaxY, sz * 0.92)
+        }
+
+        return ThemeFontInkMetrics(
+            pointSize: sz,
+            refMinY: refMinY,
+            refMaxY: refMaxY,
+            inkMinY: inkMinY,
+            inkMaxY: inkMaxY
+        )
+    }
+
+    /// Fits `font` into a fixed-height box `[0, boxHeight]` so that full ink
+    /// (`"国AgypÉ"`) stays inside `[minPad, boxHeight - minPad]` and `"国"` stays
+    /// centered. Leaves `font` untouched whenever it already fits.
+    static func fit(
+        font: NSFont,
+        inHeight boxHeight: CGFloat,
+        minPad: CGFloat = 1.5
+    ) -> (font: NSFont, metrics: ThemeFontInkMetrics, baselineY: CGFloat) {
+        let initial = metrics(for: font)
+        guard boxHeight > 0 else {
+            return (font, initial, initial.centeredBaselineY(inHeight: boxHeight))
+        }
+        let needed = initial.requiredCenteredHeight(minPad: minPad)
+        if needed <= boxHeight + 0.5 || font.pointSize <= 8.0 {
+            return (font, initial, initial.centeredBaselineY(inHeight: boxHeight))
+        }
+        let avail = max(4.0, boxHeight - minPad * 2.0)
+        let ratio = avail / max(1.0, needed - minPad * 2.0)
+        var targetSize = max(8.0, floor(font.pointSize * ratio * 2.0) / 2.0)
+        var currentFont = CTFontCreateCopyWithAttributes(font as CTFont, targetSize, nil, nil) as NSFont
+        var currentMetrics = metrics(for: currentFont)
+        while currentMetrics.requiredCenteredHeight(minPad: minPad) > boxHeight + 0.5 && targetSize > 8.0 {
+            targetSize = max(8.0, targetSize - 0.5)
+            currentFont = CTFontCreateCopyWithAttributes(font as CTFont, targetSize, nil, nil) as NSFont
+            currentMetrics = metrics(for: currentFont)
+        }
+        return (currentFont, currentMetrics, currentMetrics.centeredBaselineY(inHeight: boxHeight))
+    }
+}
+
+/// Shared CoreText text view that sizes and places single-line and wrapped text
+/// purely from cached `ThemeFontInkMetrics`, ignoring arbitrary font-file
+/// hhea/OS2 ascent/descent/lineGap values.
+final class ThemeInkTextView: NSView {
+    enum Alignment {
+        case leading
+        case center
+    }
+
+    private(set) var text: String = ""
+    private(set) var attributedText: NSAttributedString = NSAttributedString()
+    private(set) var font: NSFont = .systemFont(ofSize: 15)
+    private(set) var textColor: NSColor = .labelColor
+    private(set) var alignment: Alignment = .leading
+    private(set) var strokeColor: NSColor?
+    private(set) var strokeWidth: CGFloat = 0
+    private(set) var inkMetrics: ThemeFontInkMetrics = ThemeFontInkMetrics.metrics(for: .systemFont(ofSize: 15))
+    private(set) var maxWidthForWrapping: CGFloat?
+    /// Optional explicit baseline Y in this view's bottom-up bounds (used to
+    /// align label, candidate word, and comment on one shared baseline).
+    var customBaselineY: CGFloat? {
+        didSet {
+            if oldValue != customBaselineY { needsDisplay = true }
+        }
+    }
+    /// When true (e.g. navigation chevrons `‹`/`›`), centers the drawn glyph's own
+    /// ink bounds horizontally and vertically instead of `"国"`.
+    var centersOwnGlyphInk: Bool = false
+    /// When true, shrinks the font if `bounds.height` is smaller than ink height.
+    var shrinksToFitHeight: Bool = false
+
+    private var cachedSingleLine: CTLine?
+    private var cachedStrokeLine: CTLine?
+    private var cachedWrappedLines: [CTLine] = []
+    private(set) var naturalSize: NSSize = .zero
+
+    // Audit metadata for automated ink-containment and centering verification.
+    var auditLabel: String = ""
+    weak var auditBoxView: NSView?
+    var auditCheckCentered: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    var isMultiLine: Bool {
+        maxWidthForWrapping != nil && cachedWrappedLines.count > 1
+    }
+
+    func setPlainText(
+        _ string: String,
+        font: NSFont,
+        color: NSColor,
+        alignment: Alignment = .leading,
+        strokeColor: NSColor? = nil,
+        strokeWidth: CGFloat = 0
+    ) {
+        let changed = self.text != string
+            || self.font != font
+            || self.textColor != color
+            || self.alignment != alignment
+            || self.strokeColor != strokeColor
+            || self.strokeWidth != strokeWidth
+            || self.maxWidthForWrapping != nil
+            || self.attributedText.string != string
+        self.text = string
+        self.font = font
+        self.textColor = color
+        self.alignment = alignment
+        self.strokeColor = strokeColor
+        self.strokeWidth = strokeWidth
+        self.maxWidthForWrapping = nil
+        if changed {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+            ]
+            self.attributedText = NSAttributedString(string: string, attributes: attrs)
+            self.inkMetrics = ThemeFontInkMetrics.metrics(for: font)
+            rebuildLines()
+            needsDisplay = true
+        }
+    }
+
+    func setAttributedText(
+        _ attributed: NSAttributedString,
+        primaryFont: NSFont,
+        wrapWidth: CGFloat? = nil,
+        alignment: Alignment = .leading
+    ) {
+        self.text = attributed.string
+        self.attributedText = attributed
+        self.font = primaryFont
+        self.alignment = alignment
+        self.strokeColor = nil
+        self.strokeWidth = 0
+        self.maxWidthForWrapping = wrapWidth
+        self.inkMetrics = Self.combinedMetrics(for: attributed, fallbackFont: primaryFont)
+        rebuildLines()
+        needsDisplay = true
+    }
+
+    private static func combinedMetrics(
+        for attributed: NSAttributedString,
+        fallbackFont: NSFont
+    ) -> ThemeFontInkMetrics {
+        let base = ThemeFontInkMetrics.metrics(for: fallbackFont)
+        guard attributed.length > 0 else { return base }
+        var inkMinY = base.inkMinY
+        var inkMaxY = base.inkMaxY
+        attributed.enumerateAttributes(
+            in: NSRange(location: 0, length: attributed.length),
+            options: []
+        ) { attrs, _, _ in
+            let runFont = (attrs[.font] as? NSFont) ?? fallbackFont
+            let shift = (attrs[.baselineOffset] as? CGFloat) ?? 0
+            let m = ThemeFontInkMetrics.metrics(for: runFont)
+            inkMinY = min(inkMinY, m.inkMinY + shift)
+            inkMaxY = max(inkMaxY, m.inkMaxY + shift)
+        }
+        return ThemeFontInkMetrics(
+            pointSize: base.pointSize,
+            refMinY: base.refMinY,
+            refMaxY: base.refMaxY,
+            inkMinY: inkMinY,
+            inkMaxY: inkMaxY
+        )
+    }
+
+    private func rebuildLines() {
+        cachedSingleLine = nil
+        cachedStrokeLine = nil
+        cachedWrappedLines = []
+
+        guard attributedText.length > 0 else {
+            naturalSize = .zero
+            return
+        }
+
+        if let wrapWidth = maxWidthForWrapping, wrapWidth > 0 {
+            let typesetter = CTTypesetterCreateWithAttributedString(attributedText)
+            var start = 0
+            let total = attributedText.length
+            var maxLineW: CGFloat = 0
+            while start < total {
+                var count = CTTypesetterSuggestClusterBreak(typesetter, start, Double(wrapWidth))
+                if count <= 0 { count = 1 }
+                let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+                cachedWrappedLines.append(line)
+                let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                maxLineW = max(maxLineW, w)
+                start += count
+            }
+            let lineCount = max(1, cachedWrappedLines.count)
+            let h = inkMetrics.lineHeight + CGFloat(lineCount - 1) * inkMetrics.lineAdvance
+            naturalSize = NSSize(width: ceil(maxLineW), height: ceil(h))
+            return
+        }
+
+        let line = CTLineCreateWithAttributedString(attributedText)
+        cachedSingleLine = line
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let extraStroke = strokeColor != nil ? ceil(strokeWidth * 0.5) : 0
+        if let strokeColor, strokeWidth > 0 {
+            let strokeAttrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .strokeColor: strokeColor,
+                .strokeWidth: strokeWidth,
+            ]
+            cachedStrokeLine = CTLineCreateWithAttributedString(
+                NSAttributedString(string: text, attributes: strokeAttrs)
+            )
+        }
+        naturalSize = NSSize(
+            width: ceil(width) + extraStroke * 2,
+            height: inkMetrics.lineHeight + extraStroke * 2
+        )
+    }
+
+    func resolvedDrawBaselineY() -> CGFloat {
+        if let custom = customBaselineY {
+            return custom
+        }
+        if centersOwnGlyphInk, let line = cachedSingleLine {
+            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            if ink.height > 0 && ink.origin.y.isFinite && ink.height.isFinite {
+                return (bounds.height * 0.5 - (ink.origin.y + ink.height * 0.5)).rounded()
+            }
+        }
+        if isMultiLine {
+            let step = inkMetrics.lineAdvance
+            let spanTop = inkMetrics.inkMaxY
+            let spanBottom = inkMetrics.inkMinY - CGFloat(cachedWrappedLines.count - 1) * step
+            let mid = (spanTop + spanBottom) * 0.5
+            return (bounds.height * 0.5 - mid).rounded()
+        }
+        if shrinksToFitHeight {
+            return ThemeFontInkMetrics.fit(font: font, inHeight: bounds.height).baselineY
+        }
+        return inkMetrics.centeredBaselineY(inHeight: bounds.height)
+    }
+
+    func resolvedAuditLines() -> [(font: NSFont, baselineY: CGFloat, inkRect: CGRect)] {
+        guard attributedText.length > 0 else { return [] }
+        if isMultiLine {
+            let firstBase = resolvedDrawBaselineY()
+            let step = inkMetrics.lineAdvance
+            return cachedWrappedLines.enumerated().map { idx, line in
+                (font, firstBase - CGFloat(idx) * step, CTLineGetBoundsWithOptions(line, .useGlyphPathBounds))
+            }
+        }
+        if shrinksToFitHeight {
+            let fitted = ThemeFontInkMetrics.fit(font: font, inHeight: bounds.height)
+            let line = CTLineCreateWithAttributedString(
+                NSAttributedString(string: text, attributes: [.font: fitted.font])
+            )
+            return [(fitted.font, fitted.baselineY, CTLineGetBoundsWithOptions(line, .useGlyphPathBounds))]
+        }
+        guard let line = cachedSingleLine else { return [] }
+        let baseY = resolvedDrawBaselineY()
+        var ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        if strokeColor != nil && strokeWidth > 0 {
+            let half = font.pointSize * (strokeWidth / 100.0) * 0.5
+            ink = ink.insetBy(dx: -half, dy: -half)
+        }
+        return [(font, baseY, ink)]
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard attributedText.length > 0, !bounds.isEmpty,
+              let context = NSGraphicsContext.current?.cgContext else { return }
+
+        context.saveGState()
+        context.textMatrix = .identity
+
+        if isMultiLine {
+            let firstBaseline = resolvedDrawBaselineY()
+            let step = inkMetrics.lineAdvance
+            for (idx, line) in cachedWrappedLines.enumerated() {
+                let y = firstBaseline - CGFloat(idx) * step
+                let drawX: CGFloat
+                if alignment == .center {
+                    let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                    drawX = ((bounds.width - w) * 0.5).rounded()
+                } else {
+                    drawX = 0
+                }
+                context.textPosition = CGPoint(x: drawX, y: y)
+                CTLineDraw(line, context)
+            }
+            context.restoreGState()
+            return
+        }
+
+        if shrinksToFitHeight {
+            let fitted = ThemeFontInkMetrics.fit(font: font, inHeight: bounds.height)
+            let attr = NSAttributedString(
+                string: text,
+                attributes: [.font: fitted.font, .foregroundColor: textColor]
+            )
+            let line = CTLineCreateWithAttributedString(attr)
+            let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            let drawX = alignment == .center ? ((bounds.width - w) * 0.5).rounded() : 0
+            context.textPosition = CGPoint(x: drawX, y: fitted.baselineY)
+            CTLineDraw(line, context)
+            context.restoreGState()
+            return
+        }
+
+        guard let baseLine = cachedSingleLine else {
+            context.restoreGState()
+            return
+        }
+
+        let drawLine: CTLine
+        let lineW = CGFloat(CTLineGetTypographicBounds(baseLine, nil, nil, nil))
+        if bounds.width > 1 && lineW > bounds.width + 0.5 && strokeColor == nil {
+            let token = CTLineCreateWithAttributedString(
+                NSAttributedString(string: "…", attributes: [.font: font, .foregroundColor: textColor])
+            )
+            drawLine = CTLineCreateTruncatedLine(baseLine, Double(bounds.width), .end, token) ?? baseLine
+        } else {
+            drawLine = baseLine
+        }
+
+        let baselineY = resolvedDrawBaselineY()
+        let drawX: CGFloat
+        if centersOwnGlyphInk {
+            let ink = CTLineGetBoundsWithOptions(drawLine, .useGlyphPathBounds)
+            drawX = ((bounds.width - ink.width) * 0.5 - ink.origin.x).rounded()
+        } else if alignment == .center {
+            let w = CGFloat(CTLineGetTypographicBounds(drawLine, nil, nil, nil))
+            drawX = ((bounds.width - w) * 0.5).rounded()
+        } else {
+            drawX = 0
+        }
+
+        if let strokeLine = cachedStrokeLine {
+            context.textPosition = CGPoint(x: drawX, y: baselineY)
+            CTLineDraw(strokeLine, context)
+        }
+        context.textPosition = CGPoint(x: drawX, y: baselineY)
+        CTLineDraw(drawLine, context)
+        context.restoreGState()
+    }
+}

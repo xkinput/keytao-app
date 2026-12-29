@@ -6,6 +6,7 @@
 
 use keytao_theme::{
     resolved_panel_shadow,
+    text_metrics::{fit_font_size, InkMetrics, CENTER_REF, ENVELOPE_REF},
     voice_bar::{
         PathCmd, Rect, Size, VoiceBarButtonAction, VoiceBarInput, VoiceBarItem, VoiceBarLayout,
     },
@@ -87,18 +88,27 @@ impl PaintedVoiceBar {
     }
 }
 
+fn backend_ink_metrics<T: VoiceTextBackend>(
+    text_backend: &T,
+    font_size: f32,
+    weight: FontWeight,
+) -> InkMetrics {
+    let (_, rt, _, rb) = text_backend.ink_bounds(CENTER_REF, font_size, weight);
+    let (_, et, _, eb) = text_backend.ink_bounds(ENVELOPE_REF, font_size, weight);
+    InkMetrics::from_top_down(font_size, (rt, rb), (et, eb))
+}
+
 /// Compute a baseline inside `[box_y, box_y + box_h]` that vertically centers
-/// the rasterized ink of `中` (per pc-voice-native.md rule 7).
-pub fn ink_centered_baseline<T: VoiceTextBackend>(
+/// the rasterized ink of `国` while keeping descenders and accents inside the box.
+#[cfg(test)]
+fn ink_centered_baseline<T: VoiceTextBackend>(
     text_backend: &T,
     box_y: f32,
     box_h: f32,
     font_size: f32,
     weight: FontWeight,
 ) -> f32 {
-    let (_, ink_top, _, ink_bottom) = text_backend.ink_bounds("中", font_size, weight);
-    let ink_mid = (ink_top + ink_bottom) * 0.5;
-    box_y + box_h * 0.5 - ink_mid
+    backend_ink_metrics(text_backend, font_size, weight).centered_baseline(box_y, box_h)
 }
 
 /// Paint `frame` with `theme` at `scale` using the shared `PanelBackground` and
@@ -229,12 +239,12 @@ pub(crate) fn paint_voice_bar_layout<T: VoiceTextBackend>(
                 color,
                 ..
             } => {
-                let baseline = ink_centered_baseline(
-                    text_backend,
+                let (fitted_size, _, baseline) = fit_font_size(
+                    *font_size,
                     0.0,
                     layout.size.height,
-                    *font_size,
-                    *weight,
+                    1.5 * scale,
+                    |s| backend_ink_metrics(text_backend, s, *weight),
                 );
                 text_backend.draw_text_clipped(
                     &mut body,
@@ -242,7 +252,7 @@ pub(crate) fn paint_voice_bar_layout<T: VoiceTextBackend>(
                     *x,
                     baseline,
                     *color,
-                    *font_size,
+                    fitted_size,
                     *weight,
                     clip.x,
                     clip.right(),
@@ -271,24 +281,24 @@ pub(crate) fn paint_voice_bar_layout<T: VoiceTextBackend>(
                     *btn_bg,
                     0.0,
                 );
-                let (ink_left, _, ink_right, _) =
-                    text_backend.ink_bounds(label, *font_size, *weight);
-                let ink_w = (ink_right - ink_left).max(0.0);
-                let draw_x = rect.x + (rect.width - ink_w) * 0.5 - ink_left;
-                let baseline = ink_centered_baseline(
-                    text_backend,
+                let (fitted_size, _, baseline) = fit_font_size(
+                    *font_size,
                     rect.y,
                     rect.height,
-                    *font_size,
-                    *weight,
+                    1.5 * scale,
+                    |s| backend_ink_metrics(text_backend, s, *weight),
                 );
+                let (ink_left, _, ink_right, _) =
+                    text_backend.ink_bounds(label, fitted_size, *weight);
+                let ink_w = (ink_right - ink_left).max(0.0);
+                let draw_x = rect.x + (rect.width - ink_w) * 0.5 - ink_left;
                 text_backend.draw_text_clipped(
                     &mut body,
                     label,
                     draw_x,
                     baseline,
                     *btn_fg,
-                    *font_size,
+                    fitted_size,
                     *weight,
                     rect.x,
                     rect.right(),

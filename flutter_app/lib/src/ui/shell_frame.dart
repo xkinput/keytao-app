@@ -80,11 +80,14 @@ Future<bool> closeSubPages(AppController controller) {
   });
 }
 
-/// Whether the window may close. Asks only about unsaved work.
-Future<bool> mayCloseWindow(AppController controller) =>
-    _unsaved(controller).isEmpty
-    ? SynchronousFuture(true)
-    : closeSubPages(controller);
+/// Whether the window may close. Cancels an active setup download and asks
+/// about unsaved work.
+Future<bool> mayCloseWindow(AppController controller) async {
+  if (controller.setupInstalling && controller.canCancelDownload) {
+    await controller.cancelDownload();
+  }
+  return _unsaved(controller).isEmpty ? true : closeSubPages(controller);
+}
 
 /// Dismisses dialogs (the way Escape/back would) and sub-pages above the shell
 /// route. Waits when a dialog refuses dismissal (`barrierDismissible` is false

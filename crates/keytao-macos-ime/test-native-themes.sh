@@ -64,11 +64,15 @@ module CKeytaoCore [system] {
 }
 MMEOF
 
+xcrun clang -fobjc-arc -fobjc-arc-exceptions -g -c \
+    "$IME_DIR/Sources/KeyTaoIME/VoiceObjCBridge.m" \
+    -o "$BUILD_DIR/VoiceObjCBridge.o"
 # shellcheck disable=SC2086
 $SWIFTC \
     -DDEBUG \
     -module-cache-path "$BUILD_DIR/module-cache" \
     -framework Cocoa \
+    -framework Carbon \
     -framework QuartzCore \
     -I "$HEADER_DIR" \
     -L "$FFI_LIB_DIR" \
@@ -76,6 +80,8 @@ $SWIFTC \
     -Xlinker -rpath -Xlinker "$FFI_LIB_DIR" \
     -Xlinker -rpath -Xlinker "$RIME_LIB_DIR" \
     -o "$BUILD_DIR/native-theme-tests" \
+    "$BUILD_DIR/VoiceObjCBridge.o" \
+    "$IME_DIR/Sources/KeyTaoIME/AiShortcutPolicy.swift" \
     "$IME_DIR/Sources/KeyTaoIME/GlassBackdropPolicy.swift" \
     "$IME_DIR/Sources/KeyTaoIME/ThemeFont.swift" \
     "$IME_DIR/Sources/KeyTaoIME/ImeTheme.swift" \
@@ -85,6 +91,8 @@ $SWIFTC \
     "$IME_DIR/Sources/KeyTaoIME/CandidateWordContext.swift" \
     "$IME_DIR/Sources/KeyTaoIME/ImeState.swift" \
     "$IME_DIR/Sources/KeyTaoIME/CandidatePanel.swift" \
+    "$IME_DIR/Sources/KeyTaoIME/VoiceStateMachine.swift" \
+    "$IME_DIR/Sources/KeyTaoIME/VoiceBarLayout.swift" \
     "$IME_DIR/Sources/KeyTaoIME/ModeIndicatorPanel.swift" \
     "$IME_DIR/Tests/NativeThemeTests/main.swift"
 

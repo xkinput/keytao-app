@@ -381,11 +381,11 @@ fn readable_ink(preferred: RgbaColor, background: RgbaColor) -> RgbaColor {
         .unwrap_or(target)
 }
 
-fn voice_accent_color(
-    theme: &ResolvedImeTheme,
-    effective_bg: RgbaColor,
-    foreground: RgbaColor,
-) -> RgbaColor {
+/// The theme's accent for small marks on the panel (voice bar, AI card): the
+/// first accent candidate that is visible on the panel background.
+pub fn panel_accent_color(theme: &ResolvedImeTheme) -> RgbaColor {
+    let effective_bg = effective_background(theme);
+    let foreground = readable_ink(theme.candidate.foreground, effective_bg);
     let candidates = [
         theme.ui.accent_color,
         Some(theme.candidate.selected_border_color),
@@ -517,7 +517,7 @@ where
 
     let effective_bg = effective_background(input.theme);
     let foreground = readable_ink(input.theme.candidate.foreground, effective_bg);
-    let accent = voice_accent_color(input.theme, effective_bg, foreground);
+    let accent = panel_accent_color(input.theme);
     let shadow = resolved_panel_shadow(input.theme.panel.shadow, &input.theme.panel.shadow_layers)
         .map(|sh| scale_shadow(sh, s));
 
@@ -1154,6 +1154,16 @@ mod tests {
             width,
             height: font_size * 1.2,
         }
+    }
+
+    #[test]
+    fn panel_accent_is_never_the_white_text_of_the_selected_candidate() {
+        let theme = resolve_built_in("keytao.macos", EffectiveColorScheme::Light);
+        let background = effective_background(&theme);
+        assert!(
+            contrast_ratio(background, theme.candidate.selected_label_color) < MIN_ACCENT_CONTRAST
+        );
+        assert!(contrast_ratio(background, panel_accent_color(&theme)) >= MIN_ACCENT_CONTRAST);
     }
 
     fn resolve_built_in(theme_id: &str, scheme: EffectiveColorScheme) -> ResolvedImeTheme {

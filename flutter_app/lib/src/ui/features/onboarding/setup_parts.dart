@@ -35,10 +35,11 @@ class SetupBrand extends StatelessWidget {
         ),
       ],
     );
+    final ready = SetupStep.finish.isComplete(c);
     final badge = c.isAndroid
         ? StatusBadge(
-            c.setupReady ? AppStrings.ready : AppStrings.needsSetup,
-            tone: c.setupReady ? Tone.success : Tone.warning,
+            ready ? AppStrings.ready : AppStrings.needsSetup,
+            tone: ready ? Tone.success : Tone.warning,
           )
         : null;
     return stacked

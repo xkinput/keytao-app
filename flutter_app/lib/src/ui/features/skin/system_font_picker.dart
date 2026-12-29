@@ -12,6 +12,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../theme.dart' show appFontFallback;
+import '../../theme_ink_text.dart';
 
 const themeFontWeights = {
   'ultralight': '极细',
@@ -437,6 +438,11 @@ class SystemFontCatalog extends ChangeNotifier {
                 ..addFont(Future.value(ByteData.sublistView(bytes)));
               await loader.load();
               loadedFontAliases.add(name);
+              unawaited(
+                ThemeFontInkCache.instance.prewarm(
+                  TextStyle(fontFamily: name, fontWeight: FontWeight.w400),
+                ),
+              );
               return name;
             },
           );
@@ -689,10 +695,11 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
           spacing: AppSpace.s8,
           children: [
             Expanded(
-              child: Text(
+              child: ThemeInkText(
                 name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
+                maxHeight: 44,
                 style: AppType.large.copyWith(
                   color: palette.ink,
                   fontWeight: FontWeight.w400,
