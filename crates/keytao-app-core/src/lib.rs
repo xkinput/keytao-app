@@ -74,6 +74,7 @@ pub mod rime_mint;
 pub mod rime_frost;
 pub mod rime_snow;
 pub mod rime_lssp;
+pub mod language_addons;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_public_schemas;
 pub use scheme_types::*;

@@ -1308,6 +1308,15 @@ async fn repair_package_with_mode(
                     crate::rime_lssp::SCHEMA_ID => {
                         crate::rime_lssp::reinstall_store_only(core, root).await
                     }
+                    crate::language_addons::KAGIROI_ID => {
+                        crate::language_addons::reinstall_kagiroi_store_only(core, root).await
+                    }
+                    crate::language_addons::JAROOMAJI_ID => {
+                        crate::language_addons::reinstall_jaroomaji_store_only(core, root).await
+                    }
+                    crate::language_addons::BOPOMOFO_ID => {
+                        crate::language_addons::reinstall_bopomofo_store_only(core, root).await
+                    }
                     _ => Err(format!("不支持自动重下附加方案：{key}")),
                 };
                 return res.map_err(CoreError::Other);
