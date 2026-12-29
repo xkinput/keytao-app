@@ -1,12 +1,12 @@
-//! Benchmark & memory-stability harness for keytao-speech.
+//! Benchmark & memory-stability harness for keytao-speech (SenseVoice GGUF and TinyASR config).
 //!
 //! Usage:
-//!   cargo run --release -p keytao-speech --example bench -- <mode> <model.gguf> <samples_dir>
+//!   cargo run --release -p keytao-speech --example bench -- <mode> <model.gguf|tinyasr.json> <samples_dir|audio.wav> [threads]
 //! Modes:
 //!   table      - 2, 5, 10, 30 s timing with 1, 2, 4 threads
 //!   loop200    - 200 runs of varying lengths + RSS report (for leak/memory proof)
 //!   session5m  - 5-minute streaming session (memory & per-run time stability)
-//!   live       - word-end-to-open latency & CPU load during real-time speech (1, 2, 4 threads)
+//!   live       - live real-time streaming latency, CPU load, and finish time (works on samples_dir or a single .wav)
 //!   mem        - open/run/drop memory probe (run under `footprint` or `/usr/bin/time -l`)
 
 use std::env;
@@ -23,18 +23,35 @@ use keytao_speech::{Recognizer, Session, simd_variant};
 fn read_wav_pcm16(path: &Path) -> Vec<i16> {
     let bytes = fs::read(path).expect("read wav");
     let mut pos = 12usize;
+    let mut fmt = 1u16;
+    let mut bits = 16u16;
     while pos + 8 <= bytes.len() {
         let tag = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
-        if tag == b"data" {
-            let end = (pos + size).min(bytes.len());
-            return bytes[pos..end]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| i16::from_le_bytes(*c))
-                .collect();
+        let end = (pos + size).min(bytes.len());
+        if tag == b"fmt " && end >= pos + 16 {
+            fmt = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            bits = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+        } else if tag == b"data" {
+            return if fmt == 3 || bits == 32 {
+                bytes[pos..end]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| {
+                        let v = f32::from_le_bytes(*c);
+                        (v * 32767.0).clamp(-32768.0, 32767.0) as i16
+                    })
+                    .collect()
+            } else {
+                bytes[pos..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c))
+                    .collect()
+            };
         }
         pos = pos.saturating_add(size + (size & 1));
     }
@@ -103,16 +120,80 @@ fn process_cpu_seconds() -> f64 {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
-        eprintln!("usage: bench <table|loop200|session5m|live|mem> <model.gguf> <samples_dir>");
+        eprintln!(
+            "usage: bench <table|loop200|session5m|live|mem> <model.gguf|tinyasr.json> <samples_dir|audio.wav> [threads]"
+        );
         std::process::exit(2);
     }
     let mode = args[1].as_str();
     let model = Path::new(&args[2]);
-    let samples_dir = Path::new(&args[3]);
-    let zh = read_wav_pcm16(&samples_dir.join("zh.wav"));
-    let en = read_wav_pcm16(&samples_dir.join("en.wav"));
+    let input_path = Path::new(&args[3]);
+    let threads_arg: Option<usize> = args.get(4).and_then(|s| s.parse().ok());
 
     println!("simd_variant = {}", simd_variant());
+
+    if mode == "live" && input_path.is_file() {
+        let pcm = read_wav_pcm16(input_path);
+        let audio_s = pcm.len() as f64 / SAMPLE_RATE as f64;
+        let threads = threads_arg.unwrap_or_else(keytao_speech::recommended_threads);
+        let t_open = Instant::now();
+        let rec = Recognizer::open_with_threads(model, threads).expect("open");
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        let first_text = Arc::new(Mutex::new(None::<f64>));
+        let last_update = Arc::new(Mutex::new(Instant::now()));
+        let max_gap_ms = Arc::new(Mutex::new(0.0f64));
+        let ft_cb = Arc::clone(&first_text);
+        let lu_cb = Arc::clone(&last_update);
+        let mg_cb = Arc::clone(&max_gap_ms);
+        let wall0 = Instant::now();
+        let cpu0 = process_cpu_seconds();
+        let mut sess = Session::with_callback(rec, move |u| {
+            let now = Instant::now();
+            let mut prev = lu_cb.lock().unwrap();
+            let gap = now.duration_since(*prev).as_secs_f64() * 1000.0;
+            *prev = now;
+            let mut mg = mg_cb.lock().unwrap();
+            if gap > *mg {
+                *mg = gap;
+            }
+            if !u.fixed.is_empty() || !u.open.is_empty() {
+                let mut ft = ft_cb.lock().unwrap();
+                if ft.is_none() {
+                    *ft = Some(wall0.elapsed().as_secs_f64());
+                }
+            }
+        });
+        *last_update.lock().unwrap() = Instant::now();
+        for (i, chunk) in pcm.chunks(FRAME_SAMPLES).enumerate() {
+            let due = (i + 1) as f64 * 0.02;
+            let now = wall0.elapsed().as_secs_f64();
+            if due > now {
+                thread::sleep(Duration::from_secs_f64(due - now));
+            }
+            sess.push(chunk);
+        }
+        let t_fin = Instant::now();
+        let text = sess.finish().expect("finish");
+        let finish_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+        let wall_s = wall0.elapsed().as_secs_f64();
+        let cpu_s = process_cpu_seconds() - cpu0;
+        let rec = sess.into_recognizer();
+        let first_s = first_text.lock().unwrap().unwrap_or(f64::NAN);
+        let worst_gap_ms = *max_gap_ms.lock().unwrap();
+        println!(
+            "live file={} threads={} lang={:?} open={open_ms:.0}ms audio={audio_s:.2}s wall={wall_s:.2}s cpu={cpu_s:.3}s cpu/s={:.4} first_text={first_s:.3}s worst_gap={worst_gap_ms:.0}ms finish={finish_ms:.0}ms",
+            input_path.display(),
+            threads,
+            rec.active_language(),
+            cpu_s / audio_s.max(1e-6),
+        );
+        println!("text={text}");
+        return;
+    }
+
+    let samples_dir = input_path;
+    let zh = read_wav_pcm16(&samples_dir.join("zh.wav"));
+    let en = read_wav_pcm16(&samples_dir.join("en.wav"));
 
     match mode {
         "table" => {
