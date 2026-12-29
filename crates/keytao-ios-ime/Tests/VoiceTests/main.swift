@@ -297,7 +297,7 @@ private func testOtherFieldAndJumpWindowDocumentIdentifierRules() {
         let proxyA = FakeTextDocumentProxy()
         let proxyB = FakeTextDocumentProxy()
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "old", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.5, updatedAt: clock.now - 0.5)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "old", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.5, updatedAt: clock.now - 0.5)
         var notifCount = 0
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-field",
@@ -510,7 +510,7 @@ private func testStaleFinishAndCancelAndLostNotification() {
         var committedTexts: [String] = []
         var levels: [Float] = []
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "prev", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "prev", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-poll",
             store: store,
@@ -567,7 +567,7 @@ private func testStartFreshStaleDeadAnd1500msFallback() {
         let proxy = FakeTextDocumentProxy()
         var openedURLs: [URL] = []
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 1.0, updatedAt: clock.now - 1.0)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 1.0, updatedAt: clock.now - 1.0)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-fresh",
             store: store,
@@ -602,7 +602,26 @@ private func testStartFreshStaleDeadAnd1500msFallback() {
         let doc = UUID()
         var openedURLs: [URL] = []
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 2.5, updatedAt: clock.now - 2.5)
+        // Fresh heartbeat with audioReady=false (e.g. converting without warm sound) -> must jump!
+        let legacyJSON = #"{"seq":1,"dictationId":"old","phase":"listening","fixed":"","open":"","level":0,"heard":false,"silenceMs":0,"sessionAlive":true,"heartbeat":11000,"updatedAt":11000}"#
+        let decodedLegacy = try? JSONDecoder().decode(KeyTaoVoiceState.self, from: Data(legacyJSON.utf8))
+        expect(decodedLegacy?.audioReady == false, "decoding state JSON without audioReady gives false")
+        store.state = decodedLegacy
+        let legacyMgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-no-audio",
+            store: store,
+            lease: KeyTaoVoiceLeaseCoordinator(),
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { url, cb in openedURLs.append(url); cb(true) }
+        )
+        let legacyOutcome = legacyMgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-no-audio")
+        let expectedLegacyURL = URL(string: "keytao://ime/dictate?id=d-no-audio")!
+        expect(legacyOutcome == .openedApp(dictationId: "d-no-audio", url: expectedLegacyURL),
+               "fresh state with audioReady=false jumps instead of starting no-jump")
+        openedURLs.removeAll()
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 2.5, updatedAt: clock.now - 2.5)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-stale-sess",
             store: store,
@@ -653,7 +672,7 @@ private func testStartFreshStaleDeadAnd1500msFallback() {
         let proxy = FakeTextDocumentProxy()
         var openedURLs: [URL] = []
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "old", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.4, updatedAt: clock.now - 0.4)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "old", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.4, updatedAt: clock.now - 0.4)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-fallback",
             store: store,
@@ -693,7 +712,7 @@ private func testStartFreshStaleDeadAnd1500msFallback() {
         let proxy = FakeTextDocumentProxy()
         var openedURLs: [URL] = []
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-fb-cancel",
             store: store,
@@ -1042,7 +1061,7 @@ private func testDeadAppHeartbeatEndsListeningAndConverting() {
         let proxy = FakeTextDocumentProxy()
         var committed: [String] = []
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-dead-listen",
             store: store,
@@ -1098,7 +1117,7 @@ private func testDeadAppHeartbeatEndsListeningAndConverting() {
         let doc = UUID()
         let proxy = FakeTextDocumentProxy()
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-dead-conv",
             store: store,
@@ -1165,7 +1184,7 @@ private func testDeadAppHeartbeatEndsListeningAndConverting() {
         let doc = UUID()
         let proxy = FakeTextDocumentProxy()
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-grace",
             store: store,
@@ -1346,7 +1365,7 @@ private func testJumpAndNilDocumentIdentifierLateBindingAndRebindWindow() {
         let doc2 = UUID()
         let proxy = FakeTextDocumentProxy()
 
-        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
         let mgr = KeyTaoVoiceSessionManager(
             instanceId: "kb-nojump-nil",
             store: store,
@@ -1478,7 +1497,7 @@ private func testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: KeyTa
     let doc = UUID()
     let proxy = OrderedProxy()
 
-    store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+    store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, audioReady: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
     let mgr = KeyTaoVoiceSessionManager(
         instanceId: "kb-coexist",
         store: store,

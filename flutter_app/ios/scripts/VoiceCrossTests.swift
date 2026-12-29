@@ -229,22 +229,15 @@ private final class FakeBackgroundTaskController {
     private(set) var beginCount = 0
     private(set) var endCount = 0
     private(set) var activeCount = 0
-    private var activeExpire: (() -> Void)?
-    private var activeEnded = false
+    private var tasks: [(onExpire: () -> Void, finish: () -> Void)] = []
+    private var activeIndex: Int?
     var onEndCheck: (() -> Void)?
 
     func begin(onExpire: @escaping () -> Void) -> () -> Void {
-        lock.lock()
-        beginCount += 1
-        activeCount += 1
-        activeExpire = onExpire
-        activeEnded = false
-        let token = beginCount
-        lock.unlock()
-
         var ended = false
         let localLock = NSLock()
-        return { [weak self] in
+        var taskIndex = 0
+        let finish: () -> Void = { [weak self] in
             localLock.lock()
             let shouldEnd = !ended
             ended = true
@@ -254,19 +247,39 @@ private final class FakeBackgroundTaskController {
             self.lock.lock()
             self.endCount += 1
             self.activeCount = max(0, self.activeCount - 1)
-            if self.beginCount == token {
-                self.activeEnded = true
-                self.activeExpire = nil
+            if self.activeIndex == taskIndex {
+                self.activeIndex = nil
             }
             self.lock.unlock()
         }
+
+        lock.lock()
+        taskIndex = tasks.count
+        beginCount += 1
+        activeCount += 1
+        tasks.append((onExpire: onExpire, finish: finish))
+        activeIndex = taskIndex
+        lock.unlock()
+
+        return finish
     }
 
     func triggerExpiration() {
         lock.lock()
-        let expire = activeExpire
+        let entry = activeIndex.map { tasks[$0] }
         lock.unlock()
-        expire?()
+        guard let entry else { return }
+        entry.onExpire()
+        entry.finish()
+    }
+
+    func triggerExpiration(at index: Int) {
+        lock.lock()
+        let entry = (index >= 0 && index < tasks.count) ? tasks[index] : nil
+        lock.unlock()
+        guard let entry else { return }
+        entry.onExpire()
+        entry.finish()
     }
 }
 
@@ -1174,7 +1187,7 @@ private func testReplayedDictateURLNeverRestartsRecording() {
         // Seed fresh-looking state while App audio is actually stopped
         try! rig.store.writeState(KeyTaoVoiceState(
             seq: 1, dictationId: "", phase: .idle, fixed: "", open: "",
-            sessionAlive: true, heartbeat: rig.clock.now(), updatedAt: rig.clock.now()
+            sessionAlive: true, audioReady: true, heartbeat: rig.clock.now(), updatedAt: rig.clock.now()
         ))
 
         let r0 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-fb-1500")
@@ -1632,6 +1645,806 @@ private func testEndByKeyboardStateMatrix() {
     }
 }
 
+// =========================================================================
+// ROUND 2 REPAIR 1: audioReady + waiting start ignores other ids
+// =========================================================================
+private func testStartWithoutRunningAudioAndWaitingStartGuard() {
+    // 1A: Field A converting without warm sound (interrupted) -> Field B must jump,
+    // and polling while waiting for d2's first state must not cancel d1 or overwrite start(d2).
+    do {
+        let rig = RigBox.make("r2-1a-conv-no-warm-fieldB")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let finishEntered = DispatchSemaphore(value: 0)
+        let allowFinishReturn = DispatchSemaphore(value: 0)
+        let fieldA = FakeField()
+        let fieldB = FakeField()
+        let kb1 = rig.makeKeyboard(instanceId: "kb-A", lease: KeyTaoVoiceLeaseCoordinator())
+        kb1.activate()
+
+        let r1 = kb1.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d1-conv")
+        if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+        _ = kb1.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "甲话", open: "", level: 0.5, heard: true, silenceMs: 0))
+        rig.drain()
+        _ = kb1.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+        rig.recognizer.onFinishGate = { finishEntered.signal(); allowFinishReturn.wait() }
+        rig.core.handleAudioInterruptionBegan()
+        finishEntered.wait()
+        rig.core.queue.sync {}
+        rig.clock.advance(by: 0.8); rig.core.tick(); rig.core.queue.sync {}
+        let convState = rig.store.readState()
+        check(!rig.audio.isRunning
+              && convState?.isSessionFresh(now: rig.clock.now()) == true
+              && convState?.audioReady == false,
+              "R2-1A setup: converting without warm sound keeps fresh heartbeat with audioReady=false")
+
+        // Verify decoding a state.json without audioReady gives audioReady == false
+        let legacyRaw = #"{"seq":1,"dictationId":"d","phase":"idle","fixed":"","open":"","level":0,"heard":false,"silenceMs":0,"sessionAlive":true,"heartbeat":1,"updatedAt":1}"#
+        let decodedLegacy = try? JSONDecoder().decode(KeyTaoVoiceState.self, from: Data(legacyRaw.utf8))
+        check(decodedLegacy?.audioReady == false, "R2-1A: missing audioReady field decodes as false")
+
+        let kb2 = rig.makeKeyboard(instanceId: "kb-B", lease: KeyTaoVoiceLeaseCoordinator())
+        kb2.activate()
+        let r2 = kb2.startDictation(model: rig.model, currentDocument: fieldB.documentId, dictationId: "d2-fieldB")
+        if case .openedApp(let id2, let url2) = r2 {
+            check(id2 == "d2-fieldB", "R2-1A: Field B jumps when converting has no running audio")
+            // Poll while state.json still holds d1-conv -> must not clobber start(d2-fieldB) with cancel(d1-conv)
+            _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+            let cmd = rig.store.readCommand()
+            check(cmd?.kind == .start && cmd?.dictationId == "d2-fieldB" && cmd?.noJump == false,
+                  "R2-1A: waiting jump ignores other id without overwriting command.json (got \(String(describing: cmd?.kind)) \(cmd?.dictationId ?? ""))")
+            check(!rig.store.isCommitted(dictationId: "d1-conv"),
+                  "R2-1A: waiting jump does not claim other id")
+
+            rig.recognizer.onFinishGate = nil
+            allowFinishReturn.signal()
+            rig.appForeground = true
+            rig.core.handleDictateURL(url2)
+            rig.drain()
+            rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+            _ = kb2.syncOnAppear(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+            rig.recognizer.nextFinishResult = "乙框成功"
+            rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "乙框成功", open: "", level: 0.4, heard: true, silenceMs: 2000))
+            rig.drain()
+            _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+            check(fieldB.committed == "乙框成功", "R2-1A: Field B jump dictation commits text cleanly")
+        } else {
+            allowFinishReturn.signal()
+            rig.drain()
+            check(false, "R2-1A: expected openedApp when audio is not running (got \(r2))")
+        }
+    }
+
+    // 1B: Same-field cancel + immediate start while converting without warm sound -> must jump
+    do {
+        let rig = RigBox.make("r2-1b-cancel-restart-no-warm")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let finishEntered = DispatchSemaphore(value: 0)
+        let allowFinishReturn = DispatchSemaphore(value: 0)
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-same", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+
+        let r1 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d1-same")
+        if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+        _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "旧词", open: "", level: 0.4, heard: true, silenceMs: 0))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+        rig.recognizer.onFinishGate = { finishEntered.signal(); allowFinishReturn.wait() }
+        rig.core.handleAudioInterruptionBegan()
+        finishEntered.wait()
+        rig.core.queue.sync {}
+        rig.clock.advance(by: 0.8); rig.core.tick(); rig.core.queue.sync {}
+
+        kb.cancelDictation(proxy: fieldA, clearProxyMarkedText: true)
+        check(fieldA.marked == "", "R2-1B: own prior dictation cleared from field before new start")
+        let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d2-same")
+        if case .openedApp(let id2, let url2) = r2 {
+            check(id2 == "d2-same", "R2-1B: cancel + immediate start without warm sound jumps")
+            rig.recognizer.onFinishGate = nil
+            allowFinishReturn.signal()
+            rig.appForeground = true
+            rig.core.handleDictateURL(url2)
+            rig.drain()
+            rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+            _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+            rig.recognizer.nextFinishResult = "重来成功"
+            rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "重来成功", open: "", level: 0.4, heard: true, silenceMs: 2000))
+            rig.drain()
+            _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+            check(fieldA.committed == "重来成功" && fieldA.marked == "", "R2-1B: restarted dictation commits cleanly")
+        } else {
+            allowFinishReturn.signal()
+            rig.drain()
+            check(false, "R2-1B: expected openedApp after cancel without warm sound (got \(r2))")
+        }
+    }
+
+    // 1C: Two keyboard instances: inst2 starts no-jump while inst1 dictates (warm audio running).
+    // Polling state(d1) during no-jump grace must not send cancel(d1) or reset displayPhase!
+    do {
+        let rig = RigBox.make("r2-1c-two-instances-grace")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let sharedLease = KeyTaoVoiceLeaseCoordinator()
+        let fieldA = FakeField()
+        let fieldB = FakeField()
+        let kb1 = rig.makeKeyboard(instanceId: "kb-inst1", lease: sharedLease)
+        let kb2 = rig.makeKeyboard(instanceId: "kb-inst2", lease: sharedLease)
+        kb1.activate()
+
+        let r1 = kb1.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d1-inst")
+        if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+        _ = kb1.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "实例一", open: "", level: 0.4, heard: true, silenceMs: 0))
+        rig.drain()
+        _ = kb1.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.marked == "实例一", "R2-1C setup: inst1 dictating d1-inst in Field A")
+
+        let r2 = kb2.startDictation(model: rig.model, currentDocument: fieldB.documentId, dictationId: "d2-inst")
+        check(r2 == .startedNoJump(dictationId: "d2-inst"), "R2-1C: inst2 starts no-jump while warm audio runs")
+
+        // Before App polls start(d2-inst), inst2 polls state.json which still has d1-inst!
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        let cmdAfterPoll = rig.store.readCommand()
+        check(cmdAfterPoll?.kind == .start && cmdAfterPoll?.dictationId == "d2-inst",
+              "R2-1C: inst2 waiting no-jump does not overwrite start(d2-inst) with cancel(d1-inst) (got \(String(describing: cmdAfterPoll?.kind)) \(cmdAfterPoll?.dictationId ?? ""))")
+        check(kb2.displayPhase == .listening && kb2.isPolling && !rig.store.isCommitted(dictationId: "d1-inst"),
+              "R2-1C: inst2 stays listening/polling and does not claim d1-inst")
+
+        // App's 100ms command poll picks up start(d2-inst)
+        rig.core.pollCommand()
+        rig.drain()
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        rig.recognizer.nextFinishResult = "实例二接棒"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "实例二接棒", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(fieldB.committed == "实例二接棒" && fieldA.committed == "",
+              "R2-1C: inst2 dictation commits in Field B cleanly")
+    }
+
+    // 1D: Waiting no-jump start still falls back to jump after 1.5s while state.json holds another id
+    do {
+        let rig = RigBox.make("r2-1d-grace-fallback-other-id")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let fieldA = FakeField()
+        let fieldB = FakeField()
+        let kb1 = rig.makeKeyboard(instanceId: "kb-1", lease: KeyTaoVoiceLeaseCoordinator())
+        kb1.activate()
+        let r1 = kb1.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d1-hang")
+        if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+        _ = kb1.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+        let kb2 = rig.makeKeyboard(instanceId: "kb-2", lease: KeyTaoVoiceLeaseCoordinator())
+        kb2.activate()
+        let r2 = kb2.startDictation(model: rig.model, currentDocument: fieldB.documentId, dictationId: "d2-fb")
+        check(r2 == .startedNoJump(dictationId: "d2-fb"), "R2-1D setup: starts no-jump")
+
+        // App never polls command; 1.5s passes while state.json still holds d1-hang
+        rig.clock.advance(by: 0.5)
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(kb2.displayPhase == .listening && rig.openedURLs.count == 1, "R2-1D: still waiting at 0.5s")
+
+        rig.clock.advance(by: 1.0)
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(rig.openedURLs.last == KeyTaoVoiceSessionManager.dictateURL(for: "d2-fb")
+              && rig.store.readCommand()?.kind == .start
+              && rig.store.readCommand()?.dictationId == "d2-fb"
+              && rig.store.readCommand()?.noJump == false,
+              "R2-1D: waiting no-jump still falls back to jump after 1.5s")
+    }
+}
+
+// =========================================================================
+// ROUND 2 REPAIR 2: document: null on disk and a new keyboard process
+// =========================================================================
+private func testNullDocumentBindingInNewProcess() {
+    // 2A: Jump within 60s, Process 1 wrote binding(document: null), Process 2 appears with settled docA -> binds & commits
+    do {
+        let rig = RigBox.make("r2-2a-jump-null-then-docA")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let docA = UUID()
+        let fieldA = FakeField(documentId: docA)
+        let fieldB = FakeField(documentId: UUID())
+        let kb1 = rig.makeKeyboard(instanceId: "kb-p1", lease: KeyTaoVoiceLeaseCoordinator())
+        kb1.activate()
+
+        let r = kb1.startDictation(model: rig.model, currentDocument: nil, dictationId: "d-null-jumpA")
+        guard case .openedApp(_, let url) = r else { check(false, "R2-2A setup: expected jump"); return }
+        rig.appForeground = true; rig.core.handleDictateURL(url); rig.drain()
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+
+        // Process 1 appears while documentIdentifier is still nil -> writes binding.json(document: null)
+        _ = kb1.syncOnAppear(proxy: FakeField(documentId: nil), currentDocument: nil, fieldAllowsVoice: true)
+        check(rig.store.readBinding()?.dictationId == "d-null-jumpA" && rig.store.readBinding()?.document == nil,
+              "R2-2A setup: binding.json written with document: null")
+        kb1.deactivate()
+
+        rig.recognizer.nextFinishResult = "跳转空转真新进程"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "跳转空转真新进程", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+
+        // Process 2 appears in the same field, now with settled docA
+        let kb2 = rig.makeKeyboard(instanceId: "kb-p2", lease: KeyTaoVoiceLeaseCoordinator())
+        _ = kb2.syncOnAppear(proxy: fieldA, currentDocument: docA, fieldAllowsVoice: true)
+        check(fieldA.committed == "跳转空转真新进程",
+              "R2-2A: Process 2 with settled docA adopts jump dictation whose disk binding had document: null (got '\(fieldA.committed)')")
+        check(rig.store.readBinding()?.document == docA.uuidString,
+              "R2-2A: binding.json upgraded to docA on disk")
+
+        // Process 3 in Field B must still reject once bound to docA
+        let kb3 = rig.makeKeyboard(instanceId: "kb-p3", lease: KeyTaoVoiceLeaseCoordinator())
+        _ = kb3.syncOnAppear(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(fieldB.visibleText == "", "R2-2A: Field B still gets nothing")
+    }
+
+    // 2B: Jump within 60s, Process 1 wrote document: null, Process 2 appears STILL nil -> upgrades nil->docA and rebinds within 0.5s
+    do {
+        let rig = RigBox.make("r2-2b-jump-null-still-nil-upgrade-rebind")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let docA = UUID()
+        let docA2 = UUID()
+        let fieldA = FakeField(documentId: docA2)
+        let kb1 = rig.makeKeyboard(instanceId: "kb-p1", lease: KeyTaoVoiceLeaseCoordinator())
+        kb1.activate()
+
+        let r = kb1.startDictation(model: rig.model, currentDocument: nil, dictationId: "d-null-jumpB")
+        guard case .openedApp(_, let url) = r else { check(false, "R2-2B setup: expected jump"); return }
+        rig.appForeground = true; rig.core.handleDictateURL(url); rig.drain()
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+
+        _ = kb1.syncOnAppear(proxy: FakeField(documentId: nil), currentDocument: nil, fieldAllowsVoice: true)
+        kb1.deactivate()
+
+        // Process 2 appears while documentIdentifier is STILL nil
+        let kb2 = rig.makeKeyboard(instanceId: "kb-p2", lease: KeyTaoVoiceLeaseCoordinator())
+        _ = kb2.syncOnAppear(proxy: fieldA, currentDocument: nil, fieldAllowsVoice: true)
+        check(kb2.displayPhase == .listening, "R2-2B: Process 2 adopts while still nil")
+
+        // +0.1s: documentIdentifier upgrades nil -> docA
+        rig.clock.advance(by: 0.1)
+        kb2.handleFieldChanged(to: docA, fieldAllowsVoice: true, proxy: fieldA)
+        check(kb2.displayPhase == .listening && rig.store.readBinding()?.document == docA.uuidString,
+              "R2-2B: nil upgrades to first real docA and persists binding.json")
+
+        // +0.2s (total 0.3s <= 0.5s, before any text written): rebinds docA -> docA2
+        rig.clock.advance(by: 0.2)
+        kb2.handleFieldChanged(to: docA2, fieldAllowsVoice: true, proxy: fieldA)
+        check(kb2.displayPhase == .listening && rig.store.readBinding()?.document == docA2.uuidString,
+              "R2-2B: rebinds within 0.5s window to docA2 and persists binding.json")
+
+        rig.recognizer.nextFinishResult = "空升级再重绑"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "空升级再重绑", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb2.syncFromStore(proxy: fieldA, currentDocument: docA2, fieldAllowsVoice: true)
+        check(fieldA.committed == "空升级再重绑", "R2-2B: commits text after nil->docA->docA2 upgrade/rebind")
+    }
+
+    // 2C: Jump older than 60s with document: null -> real doc is otherField, nil against nil goes on
+    do {
+        let rig = RigBox.make("r2-2c-jump-expired-null")
+        defer { rig.cleanup() }
+        let docA = UUID()
+        let fieldA = FakeField(documentId: docA)
+        let fieldNil = FakeField(documentId: nil)
+
+        try! rig.store.writeCommand(KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-old-jump-real", requestedAt: rig.clock.now() - 65,
+            keyboardInstanceId: "kb-1", noJump: false, modelPath: rig.model.path, modelVersion: rig.model.version
+        ))
+        try! rig.store.writeBinding(KeyTaoVoiceBinding(dictationId: "d-old-jump-real", document: nil, writtenAt: rig.clock.now() - 60))
+        try! rig.store.writeState(KeyTaoVoiceState(
+            seq: 2, dictationId: "d-old-jump-real", phase: .finished, fixed: "超时不可升", open: "",
+            sessionAlive: false, heartbeat: 0, updatedAt: rig.clock.now()
+        ))
+        let kbReal = rig.makeKeyboard(instanceId: "kb-real", lease: KeyTaoVoiceLeaseCoordinator())
+        let sumReal = kbReal.syncOnAppear(proxy: fieldA, currentDocument: docA, fieldAllowsVoice: true)
+        check(sumReal?.didRejectOtherField == true && fieldA.visibleText == "",
+              "R2-2C: >60s jump with document:null rejects real docA as otherField")
+
+        try! rig.store.writeCommand(KeyTaoVoiceCommand(
+            seq: 3, kind: .start, dictationId: "d-old-jump-nil", requestedAt: rig.clock.now() - 65,
+            keyboardInstanceId: "kb-1", noJump: false, modelPath: rig.model.path, modelVersion: rig.model.version
+        ))
+        try! rig.store.writeBinding(KeyTaoVoiceBinding(dictationId: "d-old-jump-nil", document: nil, writtenAt: rig.clock.now() - 60))
+        try! rig.store.writeState(KeyTaoVoiceState(
+            seq: 4, dictationId: "d-old-jump-nil", phase: .finished, fixed: "超时空对空", open: "",
+            sessionAlive: false, heartbeat: 0, updatedAt: rig.clock.now()
+        ))
+        let kbNil = rig.makeKeyboard(instanceId: "kb-nil", lease: KeyTaoVoiceLeaseCoordinator())
+        _ = kbNil.syncOnAppear(proxy: fieldNil, currentDocument: nil, fieldAllowsVoice: true)
+        check(fieldNil.committed == "超时空对空", "R2-2C: >60s jump with document:null still allows nil against nil")
+    }
+
+    // 2D: No-jump with document: null in new process -> real doc is otherField, nil against nil goes on (and never upgrades)
+    do {
+        let rig = RigBox.make("r2-2d-nojump-null")
+        defer { rig.cleanup() }
+        let docA = UUID()
+        let fieldA = FakeField(documentId: docA)
+        let fieldNil = FakeField(documentId: nil)
+
+        try! rig.store.writeCommand(KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-nj-null-real", requestedAt: rig.clock.now(),
+            keyboardInstanceId: "kb-1", noJump: true, modelPath: rig.model.path, modelVersion: rig.model.version
+        ))
+        try! rig.store.writeBinding(KeyTaoVoiceBinding(dictationId: "d-nj-null-real", document: nil, writtenAt: rig.clock.now()))
+        try! rig.store.writeState(KeyTaoVoiceState(
+            seq: 2, dictationId: "d-nj-null-real", phase: .finished, fixed: "免跳不可升", open: "",
+            sessionAlive: false, heartbeat: 0, updatedAt: rig.clock.now()
+        ))
+        let kbReal = rig.makeKeyboard(instanceId: "kb-nj-real", lease: KeyTaoVoiceLeaseCoordinator())
+        let sumReal = kbReal.syncOnAppear(proxy: fieldA, currentDocument: docA, fieldAllowsVoice: true)
+        check(sumReal?.didRejectOtherField == true && fieldA.visibleText == "",
+              "R2-2D: no-jump with document:null rejects real docA as otherField in new process")
+
+        try! rig.store.writeCommand(KeyTaoVoiceCommand(
+            seq: 3, kind: .start, dictationId: "d-nj-null-nil", requestedAt: rig.clock.now(),
+            keyboardInstanceId: "kb-1", noJump: true, modelPath: rig.model.path, modelVersion: rig.model.version
+        ))
+        try! rig.store.writeBinding(KeyTaoVoiceBinding(dictationId: "d-nj-null-nil", document: nil, writtenAt: rig.clock.now()))
+        try! rig.store.writeState(KeyTaoVoiceState(
+            seq: 4, dictationId: "d-nj-null-nil", phase: .listening, fixed: "免跳空对空", open: "",
+            sessionAlive: true, heartbeat: rig.clock.now(), updatedAt: rig.clock.now()
+        ))
+        let kbNil = rig.makeKeyboard(instanceId: "kb-nj-nil", lease: KeyTaoVoiceLeaseCoordinator())
+        _ = kbNil.syncOnAppear(proxy: fieldNil, currentDocument: nil, fieldAllowsVoice: true)
+        check(fieldNil.marked == "免跳空对空" && kbNil.displayPhase == .listening,
+              "R2-2D: no-jump with document:null allows nil against nil in new process")
+
+        // Later becoming a real doc in this new process must reject (not upgrade)
+        kbNil.handleFieldChanged(to: docA, fieldAllowsVoice: true, proxy: fieldA)
+        check(kbNil.displayPhase == .idle && fieldA.visibleText == "",
+              "R2-2D: no-jump null->real in new process cancels as otherField")
+    }
+}
+
+// =========================================================================
+// ROUND 2 REPAIR 3 (NIT): Stale bg task expiry must not end new dictation's task
+// =========================================================================
+private func testStaleBackgroundTaskExpiryDoesNotEndNewTask() {
+    let rig = RigBox.make("r2-3-stale-bg-expiry")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let finishEntered1 = DispatchSemaphore(value: 0)
+    let allowFinish1 = DispatchSemaphore(value: 0)
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-1", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+
+    let r1 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d1-bg")
+    if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+    rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "第一句", open: "", level: 0.4, heard: true, silenceMs: 0))
+    rig.drain()
+
+    rig.recognizer.onFinishGate = { finishEntered1.signal(); allowFinish1.wait() }
+    kb.finishDictation()
+    finishEntered1.wait()
+    rig.core.queue.sync {}
+    check(rig.bgTasks.beginCount == 1 && rig.bgTasks.activeCount == 1, "R2-3 setup: d1 bg task #0 active")
+
+    // Cancel d1 and start d2, then finish d2 so bg task #1 is active
+    kb.cancelDictation(proxy: fieldA, clearProxyMarkedText: true)
+    rig.core.queue.sync {}
+    rig.recognizer.onFinishGate = nil
+    allowFinish1.signal()
+    rig.drain()
+    check(rig.bgTasks.endCount == 1 && rig.bgTasks.activeCount == 0, "R2-3 setup: d1 bg task #0 ended")
+
+    let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d2-bg")
+    check(r2 == .startedNoJump(dictationId: "d2-bg"), "R2-3 setup: d2 started no-jump")
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "第二句", open: "", level: 0.4, heard: true, silenceMs: 0))
+    rig.drain()
+
+    let finishEntered2 = DispatchSemaphore(value: 0)
+    let allowFinish2 = DispatchSemaphore(value: 0)
+    rig.recognizer.nextFinishResult = "第二句完整"
+    rig.recognizer.onFinishGate = { finishEntered2.signal(); allowFinish2.wait() }
+    kb.finishDictation()
+    finishEntered2.wait()
+    rig.core.queue.sync {}
+    check(rig.bgTasks.beginCount == 2 && rig.bgTasks.activeCount == 1 && rig.bgTasks.endCount == 1,
+          "R2-3 setup: d2 bg task #1 active")
+
+    // Late expiration callback from old d1 (task #0) arrives while d2 is converting!
+    rig.bgTasks.triggerExpiration(at: 0)
+    check(rig.bgTasks.activeCount == 1 && rig.bgTasks.endCount == 1,
+          "R2-3: stale expiry of d1 must not end d2's active bg task (active=\(rig.bgTasks.activeCount) end=\(rig.bgTasks.endCount))")
+    check(rig.store.readState()?.phase == .listening && rig.store.readState()?.dictationId == "d2-bg",
+          "R2-3: d2 stays converting undisturbed")
+
+    allowFinish2.signal()
+    rig.drain()
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "第二句完整" && rig.bgTasks.activeCount == 0 && rig.bgTasks.endCount == 2,
+          "R2-3: d2 finishes cleanly and ends its own bg task")
+}
+
+// =========================================================================
+// UNCAUGHT FAULTS REGRESSION SUITE: F1, F2, F3, F4, F7
+// =========================================================================
+
+// F1: binding.json must be persisted when field rebinds within 0.5 s
+private func testFaultF1RebindWithinHalfSecondPersistsBinding() {
+    let rig = RigBox.make("fault-f1-rebind-persist")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = false
+
+    let docTemp = UUID()
+    let docReal = UUID()
+    let fieldTemp = FakeField(documentId: docTemp)
+    let fieldReal = FakeField(documentId: docReal)
+
+    let kb1 = rig.makeKeyboard(instanceId: "kb-f1-p1", lease: KeyTaoVoiceLeaseCoordinator())
+    kb1.activate()
+    let r = kb1.startDictation(model: rig.model, currentDocument: docTemp, dictationId: "d-f1")
+    guard case .openedApp(_, let url) = r else { check(false, "F1 setup: expected jump"); return }
+    rig.appForeground = true; rig.core.handleDictateURL(url); rig.drain()
+    rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+
+    // Process 1 binds to temporary docTemp before any speech arrives
+    _ = kb1.syncOnAppear(proxy: fieldTemp, currentDocument: docTemp, fieldAllowsVoice: true)
+    check(rig.store.readBinding()?.document == docTemp.uuidString, "F1 setup: bound to docTemp")
+
+    // Within 0.5 s before any text is written, field settles to docReal
+    rig.clock.advance(by: 0.2)
+    kb1.handleFieldChanged(to: docReal, fieldAllowsVoice: true, proxy: fieldReal)
+    check(rig.store.readBinding()?.document == docReal.uuidString,
+          "F1: binding.json updated on disk to docReal after 0.5s rebind (got \(rig.store.readBinding()?.document ?? "nil"))")
+
+    // Process replacement: Process 2 appears in docReal and must adopt & commit final text
+    kb1.deactivate()
+    rig.recognizer.nextFinishResult = "重绑已落盘"
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "重绑已落盘", open: "", level: 0.4, heard: true, silenceMs: 2000))
+    rig.drain()
+
+    let kb2 = rig.makeKeyboard(instanceId: "kb-f1-p2", lease: KeyTaoVoiceLeaseCoordinator())
+    _ = kb2.syncOnAppear(proxy: fieldReal, currentDocument: docReal, fieldAllowsVoice: true)
+    check(fieldReal.committed == "重绑已落盘", "F1: new process commits text using persisted rebound binding.json")
+}
+
+// F2: 1.5 s fallback from no-jump to jump must remove the old binding.json
+private func testFaultF2Fallback1500msRemovesOldBinding() {
+    let rig = RigBox.make("fault-f2-fallback-remove-binding")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = false
+
+    let fieldA = FakeField()
+    let fieldB = FakeField()
+
+    try! rig.store.writeState(KeyTaoVoiceState(
+        seq: 1, dictationId: "", phase: .idle, fixed: "", open: "",
+        sessionAlive: true, audioReady: true, heartbeat: rig.clock.now(), updatedAt: rig.clock.now()
+    ))
+
+    let kb1 = rig.makeKeyboard(instanceId: "kb-f2-p1", lease: KeyTaoVoiceLeaseCoordinator())
+    kb1.activate()
+    let r = kb1.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-f2")
+    check(r == .startedNoJump(dictationId: "d-f2"), "F2 setup: starts no-jump")
+    check(rig.store.readBinding()?.dictationId == "d-f2" && rig.store.readBinding()?.document == fieldA.documentId?.uuidString,
+          "F2 setup: no-jump wrote binding.json for fieldA")
+
+    // 1.5 s passes with no listening state -> falls back to jump and must remove binding.json
+    rig.clock.advance(by: 1.5)
+    let fellBack = kb1.checkNoJumpFallbackIfDue()
+    check(fellBack, "F2: fallback triggered at 1.5s")
+    check(rig.store.readBinding() == nil, "F2: 1.5s fallback removes old binding.json")
+
+    // After fallback jump, Process 2 in Field B (first field within 60s) can take over the jump dictation
+    kb1.deactivate()
+    rig.appForeground = true
+    rig.core.handleDictateURL(rig.openedURLs.last!)
+    rig.drain()
+    rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+    rig.recognizer.nextFinishResult = "回退后新框接管"
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "回退后新框接管", open: "", level: 0.4, heard: true, silenceMs: 2000))
+    rig.drain()
+
+    let kb2 = rig.makeKeyboard(instanceId: "kb-f2-p2", lease: KeyTaoVoiceLeaseCoordinator())
+    _ = kb2.syncOnAppear(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+    check(fieldB.committed == "回退后新框接管", "F2: jump takeover after 1.5s fallback succeeds without stale binding")
+}
+
+// F3: Starting a new dictation while an old one is converting must end the old background task
+private func testFaultF3NewDictationEndsOldConvertingBgTask() {
+    let rig = RigBox.make("fault-f3-supersede-bg-task")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let finishEntered = DispatchSemaphore(value: 0)
+    let allowFinish = DispatchSemaphore(value: 0)
+    let fieldA = FakeField()
+    let fieldB = FakeField()
+
+    let kb1 = rig.makeKeyboard(instanceId: "kb-f3-1", lease: KeyTaoVoiceLeaseCoordinator())
+    kb1.activate()
+    let r1 = kb1.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d1-f3")
+    if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+    rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+    _ = kb1.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "旧句", open: "", level: 0.4, heard: true, silenceMs: 0))
+    rig.drain()
+
+    rig.recognizer.onFinishGate = { finishEntered.signal(); allowFinish.wait() }
+    kb1.finishDictation()
+    finishEntered.wait()
+    rig.core.queue.sync {}
+    check(rig.bgTasks.beginCount == 1 && rig.bgTasks.activeCount == 1 && rig.bgTasks.endCount == 0,
+          "F3 setup: d1 converting holds bg task")
+
+    // Start d2 directly while d1 is still converting (without cancelling d1 first)
+    let kb2 = rig.makeKeyboard(instanceId: "kb-f3-2", lease: KeyTaoVoiceLeaseCoordinator())
+    kb2.activate()
+    let r2 = kb2.startDictation(model: rig.model, currentDocument: fieldB.documentId, dictationId: "d2-f3")
+    check(r2 == .startedNoJump(dictationId: "d2-f3"), "F3 setup: d2 starts no-jump while d1 converts with warm sound")
+    rig.core.queue.sync {}
+    check(rig.bgTasks.activeCount == 0 && rig.bgTasks.endCount == 1,
+          "F3: new dictation immediately ends superseded converting dictation's bg task (active=\(rig.bgTasks.activeCount) end=\(rig.bgTasks.endCount))")
+
+    rig.recognizer.onFinishGate = nil
+    allowFinish.signal()
+    rig.drain()
+}
+
+// F4: runSyncOnQueue called when already executing on core.queue must not deadlock/trap
+private func testFaultF4RunSyncOnQueueFromCoreQueue() {
+    let rig = RigBox.make("fault-f4-reentrant-queue")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let finishEntered = DispatchSemaphore(value: 0)
+    let allowFinish = DispatchSemaphore(value: 0)
+    let fieldA = FakeField()
+
+    let kb = rig.makeKeyboard(instanceId: "kb-f4", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    let r = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-f4")
+    if case .openedApp(_, let u) = r { rig.core.handleDictateURL(u); rig.drain() }
+    rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "同队列过期", open: "", level: 0.4, heard: true, silenceMs: 0))
+    rig.drain()
+
+    rig.recognizer.onFinishGate = { finishEntered.signal(); allowFinish.wait() }
+    kb.finishDictation()
+    finishEntered.wait()
+    rig.core.queue.sync {}
+    check(rig.bgTasks.activeCount == 1, "F4 setup: bg task active")
+
+    // Invoke bg task expiration FROM core.queue itself -> hits runSyncOnQueue reentrantly
+    rig.core.queue.sync {
+        rig.bgTasks.triggerExpiration()
+    }
+    let st = rig.store.readState()
+    check(st?.phase == .interrupted && st?.fixed == "同队列过期" && rig.bgTasks.activeCount == 0,
+          "F4: expiration invoked on core.queue completes reentrantly without deadlock/trap")
+
+    rig.recognizer.onFinishGate = nil
+    allowFinish.signal()
+    rig.drain()
+}
+
+// F7: Screen lock while converting during model load must keep buffered pre-finish sound
+private func testFaultF7LockWhileConvertingDuringModelLoadKeepsBufferedSound() {
+    let rig = RigBox.make("fault-f7-lock-converting-keeps-buffer")
+    defer { rig.cleanup() }
+    rig.deliverNotifications = true
+
+    let openEntered = DispatchSemaphore(value: 0)
+    let allowOpen = DispatchSemaphore(value: 0)
+    rig.recognizer.onOpenGate = { openEntered.signal(); allowOpen.wait() }
+    rig.recognizer.nextFinishResult = "锁屏保留缓存"
+
+    let fieldA = FakeField()
+    let kb = rig.makeKeyboard(instanceId: "kb-f7", lease: KeyTaoVoiceLeaseCoordinator())
+    kb.activate()
+    let r = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "d-f7")
+    if case .openedApp(_, let u) = r { rig.core.handleDictateURL(u) }
+    openEntered.wait()
+    rig.core.queue.sync {}
+    _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+    // Capture audio before finish while model is still loading
+    rig.audio.feed(samples: Array(repeating: Int16(77), count: 120))
+    kb.finishDictation()
+    rig.core.queue.sync {}
+
+    // Screen locks while converting BEFORE model finishes loading
+    rig.core.handleScreenLocked()
+    rig.core.queue.sync {}
+    check(!rig.audio.isRunning, "F7 setup: screen lock stops warm audio")
+
+    // Model finishes loading -> must still transcribe the 120 kept samples!
+    rig.recognizer.onOpenGate = nil
+    allowOpen.signal()
+    rig.drain()
+
+    let keptCount = rig.recognizer.pushedSamples.filter { $0 == 77 }.count
+    check(keptCount == 120 && rig.recognizer.finishCount == 1,
+          "F7: lock while converting preserves buffered pre-finish audio (kept=\(keptCount), finishCount=\(rig.recognizer.finishCount))")
+    _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+    check(fieldA.committed == "锁屏保留缓存", "F7: buffered audio transcribed and committed after lock during model load")
+}
+
+// =========================================================================
+// WALKTHROUGH SCENARIOS WITH BOTH REAL SIDES
+// =========================================================================
+private func testWalkthroughScenariosBothRealSides() {
+    // W1: Start in field B while field A still converts WITH warm sound
+    do {
+        let rig = RigBox.make("w1-fieldB-while-fieldA-converts-warm")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let finishEntered = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let fieldA = FakeField()
+        let fieldB = FakeField()
+        let kb1 = rig.makeKeyboard(instanceId: "kb-w1-A", lease: KeyTaoVoiceLeaseCoordinator())
+        kb1.activate()
+
+        let r1 = kb1.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w1-d1")
+        if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+        _ = kb1.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "甲框转换中", open: "", level: 0.4, heard: true, silenceMs: 0))
+        rig.drain()
+        _ = kb1.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+        rig.recognizer.onFinishGate = { finishEntered.signal(); allowFinish.wait() }
+        kb1.finishDictation()
+        rig.core.pollCommand()
+        finishEntered.wait()
+        rig.core.queue.sync {}
+        check(rig.audio.isRunning && rig.store.readState()?.audioReady == true, "W1-warm setup: audioReady=true while converting warm")
+
+        let kb2 = rig.makeKeyboard(instanceId: "kb-w1-B", lease: KeyTaoVoiceLeaseCoordinator())
+        kb2.activate()
+        let r2 = kb2.startDictation(model: rig.model, currentDocument: fieldB.documentId, dictationId: "w1-d2")
+        check(r2 == .startedNoJump(dictationId: "w1-d2"), "W1-warm: Field B starts no-jump while Field A converts warm")
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(rig.store.readCommand()?.kind == .start && rig.store.readCommand()?.dictationId == "w1-d2" && kb2.displayPhase == .listening,
+              "W1-warm: waiting start in Field B ignores d1")
+
+        rig.core.pollCommand()
+        rig.core.queue.sync {}
+        check(rig.bgTasks.activeCount == 0 && rig.bgTasks.endCount == 1, "W1-warm: d2 ended d1's converting bg task")
+        rig.recognizer.onFinishGate = nil
+        allowFinish.signal()
+        rig.drain()
+
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        rig.recognizer.nextFinishResult = "乙框免跳成功"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "乙框免跳成功", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb2.syncFromStore(proxy: fieldB, currentDocument: fieldB.documentId, fieldAllowsVoice: true)
+        check(fieldB.committed == "乙框免跳成功" && fieldA.committed == "", "W1-warm: Field B commits d2; Field A receives nothing")
+    }
+
+    // W2: Cancel and at once a new start in the same field (warm sound running)
+    do {
+        let rig = RigBox.make("w2-cancel-immediate-start-warm")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = false
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-w2", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+
+        let r1 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w2-d1")
+        if case .openedApp(_, let u) = r1 { rig.core.handleDictateURL(u); rig.drain() }
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+        _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "要取消的词", open: "", level: 0.4, heard: true, silenceMs: 0))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+
+        kb.cancelDictation(proxy: fieldA, clearProxyMarkedText: true)
+        let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w2-d2")
+        check(fieldA.marked == "" && r2 == .startedNoJump(dictationId: "w2-d2"),
+              "W2-warm: cancel clears field and immediate start takes no-jump")
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(rig.store.readCommand()?.kind == .start && rig.store.readCommand()?.dictationId == "w2-d2" && kb.displayPhase == .listening,
+              "W2-warm: waiting start ignores old d1 state")
+
+        rig.core.pollCommand()
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.nextFinishResult = "取消后立刻重说"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "取消后立刻重说", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "取消后立刻重说" && fieldA.marked == "", "W2-warm: commits only the new dictation")
+    }
+
+    // W4: Start -> finish within 1 s, App warm (with notification, after 0.8s tick, and before 0.8s tick when notification lost)
+    do {
+        let rig = RigBox.make("w4-start-finish-within-1s-warm")
+        defer { rig.cleanup() }
+        rig.deliverNotifications = true
+
+        let fieldA = FakeField()
+        let kb = rig.makeKeyboard(instanceId: "kb-w4", lease: KeyTaoVoiceLeaseCoordinator())
+        kb.activate()
+
+        // Warm up App
+        let r0 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w4-warm")
+        if case .openedApp(_, let u) = r0 { rig.core.handleDictateURL(u); rig.drain() }
+        rig.appForeground = false; rig.core.handleDidEnterBackground(); rig.drain()
+        _ = kb.syncOnAppear(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.recognizer.nextFinishResult = "热"
+        rig.recognizer.emit(KeyTaoVoiceSpeechUpdate(fixed: "热", open: "", level: 0.4, heard: true, silenceMs: 2000))
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.clock.advance(by: 0.8); rig.appTick()
+        fieldA.committed = ""
+
+        // W4a: Notification delivered, start -> finish in 0.4 s
+        let r1 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w4-fast-notif")
+        check(r1 == .startedNoJump(dictationId: "w4-fast-notif"), "W4a: starts no-jump warm")
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        rig.clock.advance(by: 0.4)
+        rig.recognizer.nextFinishResult = "快说一秒内"
+        kb.finishDictation()
+        rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "快说一秒内" && kb.displayPhase == .idle && rig.audio.isRunning,
+              "W4a: start->finish in 0.4s with notification commits cleanly and stays warm")
+
+        // W4b: Notification lost, App 0.8s tick sees start, finish at 0.9s
+        rig.deliverNotifications = false
+        rig.clock.advance(by: 0.8); rig.appTick()
+        fieldA.committed = ""
+        let r2 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w4-fast-tick")
+        check(r2 == .startedNoJump(dictationId: "w4-fast-tick"), "W4b: starts no-jump warm")
+        rig.clock.advance(by: 0.8); rig.appTick()
+        rig.clock.advance(by: 0.1)
+        rig.recognizer.nextFinishResult = "丢通知零点九秒"
+        kb.finishDictation()
+        rig.core.pollCommand(); rig.drain()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "丢通知零点九秒" && kb.displayPhase == .idle && rig.audio.isRunning,
+              "W4b: start->finish at 0.9s without notification (after 0.8s tick) commits cleanly")
+
+        // W4c: Notification lost AND finish at 0.5s BEFORE 0.8s App tick (finish overwrites unread start in single-slot command file)
+        rig.clock.advance(by: 0.8); rig.appTick()
+        fieldA.committed = ""
+        let r3 = kb.startDictation(model: rig.model, currentDocument: fieldA.documentId, dictationId: "w4-before-tick")
+        check(r3 == .startedNoJump(dictationId: "w4-before-tick"), "W4c: starts no-jump warm")
+        rig.clock.advance(by: 0.5)
+        kb.finishDictation()
+        check(kb.displayPhase == .converting, "W4c: keyboard enters converting")
+        rig.clock.advance(by: 0.3); rig.appTick()
+        _ = kb.syncFromStore(proxy: fieldA, currentDocument: fieldA.documentId, fieldAllowsVoice: true)
+        check(fieldA.committed == "" && kb.displayPhase == .idle && !kb.isActive && rig.audio.isRunning,
+              "W4c: finish before App read start exits converting cleanly to idle without hanging, warm stays alive")
+    }
+}
+
 @main
 struct VoiceCrossTestRunner {
     static func main() {
@@ -1645,6 +2458,15 @@ struct VoiceCrossTestRunner {
         testSwitchOffAndPrivacyScrub()
         testContractEndsAndSafetyExtras()
         testEndByKeyboardStateMatrix()
+        testStartWithoutRunningAudioAndWaitingStartGuard()
+        testNullDocumentBindingInNewProcess()
+        testStaleBackgroundTaskExpiryDoesNotEndNewTask()
+        testFaultF1RebindWithinHalfSecondPersistsBinding()
+        testFaultF2Fallback1500msRemovesOldBinding()
+        testFaultF3NewDictationEndsOldConvertingBgTask()
+        testFaultF4RunSyncOnQueueFromCoreQueue()
+        testFaultF7LockWhileConvertingDuringModelLoadKeepsBufferedSound()
+        testWalkthroughScenariosBothRealSides()
 
         if failCount == 0 {
             print("ALL VOICE CROSS TESTS PASSED (\(passCount) assertions)")
