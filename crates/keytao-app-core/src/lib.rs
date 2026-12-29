@@ -117,6 +117,24 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+pub(crate) const TEST_STATE_WRITE_KILL: &str = "__test_state_write_kill__";
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestWriteHook {
+    count: usize,
+    stop_before: Option<usize>,
+    stop_after: Option<usize>,
+}
+
+#[cfg(test)]
+fn test_write_hooks() -> &'static Mutex<BTreeMap<PathBuf, TestWriteHook>> {
+    static HOOKS: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, TestWriteHook>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(Mutex::default)
+}
+
 pub struct Core {
     self_ref: Weak<Self>,
     env: AppEnv,
@@ -323,20 +341,57 @@ impl Core {
         self.update_state_with_revision_delta(update).map(|_| ())
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_test_write_hook(
+        &self,
+        stop_before: Option<usize>,
+        stop_after: Option<usize>,
+    ) {
+        let mut hooks = test_write_hooks()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        hooks.insert(
+            self.env.data_dir.clone(),
+            TestWriteHook {
+                count: 0,
+                stop_before,
+                stop_after,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_write_hook(&self) {
+        test_write_hooks()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.env.data_dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_count(&self) -> usize {
+        test_write_hooks()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&self.env.data_dir)
+            .map_or(0, |hook| hook.count)
+    }
+
     pub(crate) fn update_state_with_revision_delta(
         &self,
         update: impl FnOnce(&mut AppState),
     ) -> Result<(AppState, u64), CoreError> {
-        self.update_state_with_post(update, |_, _, _| {})
+        self.update_state_with_post(update, |_, _, _| Ok(()))
     }
 
     /// Like `update_state_with_revision_delta`, running `post(&before, &mut next, out)`
     /// inside the same lock *after* dirty and account-change flags are finalized
     /// and *before* persisting to disk. Neither callback may re-enter `Core::lock_state`.
+    /// If `post` returns `Err`, nothing is persisted or published.
     pub(crate) fn update_state_with_post<T>(
         &self,
         update: impl FnOnce(&mut AppState) -> T,
-        post: impl FnOnce(&AppState, &mut AppState, T),
+        post: impl FnOnce(&AppState, &mut AppState, T) -> Result<(), CoreError>,
     ) -> Result<(AppState, u64), CoreError> {
         let mut state = self.lock_state();
         let before_revision = state.scheme_profile_revision;
@@ -372,13 +427,40 @@ impl Core {
             next.last_cloud_profile = None;
             next.last_local_profile = None;
             next.scheme_profile_dirty = false;
+            next.upload_whole_profile = false;
+            next.pending_apply = None;
             next.scheme_profile_revision.bump();
         }
         if !(auth_account_changed || user_id_changed) {
-            post(&state, &mut next, out);
+            post(&state, &mut next, out)?;
+        }
+        if next.last_cloud_profile.is_some() != next.last_local_profile.is_some() {
+            return Err(CoreError::Other(
+                "invalid sync state: last_cloud_profile and last_local_profile must exist together"
+                    .into(),
+            ));
         }
         let delta = next.scheme_profile_revision.delta_since(before_revision);
         if next != *state || delta != 0 {
+            #[cfg(test)]
+            let (kill_before, kill_after) = {
+                let mut hooks = test_write_hooks()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(hook) = hooks.get_mut(&self.env.data_dir) {
+                    hook.count += 1;
+                    (
+                        hook.stop_before == Some(hook.count),
+                        hook.stop_after == Some(hook.count),
+                    )
+                } else {
+                    (false, false)
+                }
+            };
+            #[cfg(test)]
+            if kill_before {
+                return Err(CoreError::Other(TEST_STATE_WRITE_KILL.into()));
+            }
             next.save(&self.env.data_dir)?;
             if next.auth_token != state.auth_token {
                 let root = self
@@ -390,6 +472,10 @@ impl Core {
                 }
             }
             *state = next.clone();
+            #[cfg(test)]
+            if kill_after {
+                return Err(CoreError::Other(TEST_STATE_WRITE_KILL.into()));
+            }
         }
         Ok((next, delta))
     }

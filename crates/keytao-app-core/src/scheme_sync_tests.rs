@@ -698,7 +698,7 @@ async fn shared_profile_sync_state_json_cases() {
             std::collections::HashMap::new();
         let mut uploads: std::collections::HashMap<
             String,
-            (Value, Value, u64, Option<i64>),
+            (Value, Value, u64, Option<i64>, bool),
         > = std::collections::HashMap::new();
         for (idx, step) in case["steps"].as_array().unwrap().iter().enumerate() {
             let ctx = format!("{name} step {idx} ({step})");
@@ -708,6 +708,16 @@ async fn shared_profile_sync_state_json_cases() {
                     let rev = s["revision"].as_u64().unwrap();
                     let acc = core.state().authenticated_account_id();
                     snaps.insert(step["save_as"].as_str().unwrap().to_owned(), (rev, acc));
+                }
+                "set_follow" => {
+                    let follow = step["follow"].as_bool().unwrap();
+                    set_preferences(&core, Some(follow), None, None, None).unwrap();
+                }
+                "corrupt_package_meta" => {
+                    let key = step["scheme_key"].as_str().unwrap();
+                    let store = PackageStore::new(&core);
+                    std::fs::create_dir_all(store.package_path(key)).unwrap();
+                    std::fs::write(store.metadata_path(key), b"{not valid json").unwrap();
                 }
                 "set_settings" => {
                     let mut payload = step["settings"].clone();
@@ -723,9 +733,17 @@ async fn shared_profile_sync_state_json_cases() {
                     if let Some(prof) = step.get("ack_profile") {
                         payload["_ack_profile"] = prof.clone();
                     }
-                    let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
-                    if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
-                        assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                    if let Some(kind) = step.get("ack_kind").and_then(Value::as_str) {
+                        payload["_ack_kind"] = json!(kind);
+                    }
+                    let res = set_preferences(&core, None, None, None, Some(payload));
+                    if step.get("expect_error").and_then(Value::as_bool) == Some(true) {
+                        assert!(res.is_err(), "{ctx}: expected error");
+                    } else {
+                        let res = res.unwrap();
+                        if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
+                            assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                        }
                     }
                 }
                 "meta" => {
@@ -733,8 +751,11 @@ async fn shared_profile_sync_state_json_cases() {
                     if let Some(dirty) = step.get("sync_dirty").and_then(Value::as_bool) {
                         payload["_sync_dirty"] = json!(dirty);
                     }
-                    if step.get("drop_base").and_then(Value::as_bool) == Some(true) {
-                        payload["_drop_base"] = json!(true);
+                    if step.get("upload_whole").and_then(Value::as_bool) == Some(true) {
+                        payload["_upload_whole"] = json!(true);
+                    }
+                    if step.get("clear_pending_apply").and_then(Value::as_bool) == Some(true) {
+                        payload["_clear_pending_apply"] = json!(true);
                     }
                     if let Some(ts) = step.get("ack_sync_at").and_then(Value::as_str) {
                         payload["_ack_sync_at"] = json!(ts);
@@ -745,9 +766,17 @@ async fn shared_profile_sync_state_json_cases() {
                     if let Some(prof) = step.get("ack_profile") {
                         payload["_ack_profile"] = prof.clone();
                     }
-                    let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
-                    if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
-                        assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                    if let Some(kind) = step.get("ack_kind").and_then(Value::as_str) {
+                        payload["_ack_kind"] = json!(kind);
+                    }
+                    let res = set_preferences(&core, None, None, None, Some(payload));
+                    if step.get("expect_error").and_then(Value::as_bool) == Some(true) {
+                        assert!(res.is_err(), "{ctx}: expected error");
+                    } else {
+                        let res = res.unwrap();
+                        if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
+                            assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
+                        }
                     }
                 }
                 "change_active_scheme" => {
@@ -758,11 +787,29 @@ async fn shared_profile_sync_state_json_cases() {
                 "install_package" => {
                     let key = step["scheme_key"].as_str().unwrap().to_owned();
                     let version = step["version"].as_str().map(str::to_owned);
-                    core.update_state(|state| {
-                        state
-                            .installed_packages
-                            .insert(key, crate::state::InstalledPackage { version });
-                    })
+                    let from_sync = step.get("from_sync").and_then(Value::as_bool).unwrap_or(false);
+                    core.update_state_with_post(
+                        |state| {
+                            state
+                                .installed_packages
+                                .insert(key.clone(), crate::state::InstalledPackage { version });
+                        },
+                        |before, next, ()| {
+                            if from_sync {
+                                next.scheme_profile_dirty = before.scheme_profile_dirty;
+                                if next.last_local_profile.is_some() {
+                                    let raw_local =
+                                        export_raw_local_profile_from_state(&core, next)?;
+                                    profile_parts::put_part_in_base(
+                                        &mut next.last_local_profile,
+                                        &raw_local,
+                                        &format!("package:{key}"),
+                                    );
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
                     .unwrap();
                 }
                 "switch_account" => {
@@ -805,11 +852,12 @@ async fn shared_profile_sync_state_json_cases() {
                 "upload_begin" => {
                     let state = core.state();
                     let raw_local = export_raw_local_profile_from_state(&core, &state).unwrap();
-                    let merged = build_upload_profile(
+                    let merged = merge(
                         core.env().platform,
                         &raw_local,
                         state.last_local_profile.as_ref(),
                         state.last_cloud_profile.as_ref(),
+                        state.upload_whole_profile,
                     );
                     uploads.insert(
                         step["save_as"].as_str().unwrap().to_owned(),
@@ -818,17 +866,22 @@ async fn shared_profile_sync_state_json_cases() {
                             merged,
                             state.scheme_profile_revision.get(),
                             state.authenticated_account_id(),
+                            state.upload_whole_profile,
                         ),
                     );
                 }
                 "upload_finish" => {
-                    let (raw_local, merged, rev, acc) =
+                    let (raw_local, merged, rev, acc, was_whole) =
                         uploads[step["from"].as_str().unwrap()].clone();
                     let ts = step.get("sync_at").and_then(Value::as_str).map(str::to_owned);
                     core.update_state(|state| {
                         if acc.is_none() || state.authenticated_account_id() != acc {
                             return;
                         }
+                        if was_whole {
+                            state.upload_whole_profile = false;
+                        }
+                        state.pending_apply = None;
                         if let Some(ts) = ts.as_deref() {
                             state.last_scheme_sync_at = Some(ts.to_owned());
                             state.last_cloud_profile = Some(merged.clone());
@@ -856,6 +909,9 @@ async fn shared_profile_sync_state_json_cases() {
                     if let Some(ts) = step.get("sync_at").and_then(Value::as_str) {
                         profile["_cloud_update_at"] = json!(ts);
                     }
+                    if step.get("packages_only").and_then(Value::as_bool) == Some(true) {
+                        profile["_packages_only"] = json!(true);
+                    }
                     apply_profile_at(&core, profile, dir.path(), "http://127.0.0.1:1")
                         .await
                         .unwrap();
@@ -863,6 +919,11 @@ async fn shared_profile_sync_state_json_cases() {
                 "assert" => {
                     let mem = sync_state(&core);
                     let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+                    assert_eq!(
+                        disk.last_cloud_profile.is_some(),
+                        disk.last_local_profile.is_some(),
+                        "{ctx}: invariant seen iff base violated"
+                    );
                     let expected_dirty = step["dirty"].as_bool().unwrap();
                     let expected_sync_at = step["last_sync_at"].as_str().map(str::to_owned);
                     assert_eq!(mem["profile_dirty"], json!(expected_dirty), "{ctx}");
@@ -873,6 +934,14 @@ async fn shared_profile_sync_state_json_cases() {
                         "{ctx}"
                     );
                     assert_eq!(disk.last_scheme_sync_at, expected_sync_at, "{ctx} (disk)");
+                    if let Some(expected_whole) = step.get("upload_whole_profile").and_then(Value::as_bool) {
+                        assert_eq!(disk.upload_whole_profile, expected_whole, "{ctx} (disk whole)");
+                    }
+                    if let Some(expected_pending) = step.get("pending_apply") {
+                        assert_eq!(&mem["pending_apply"], expected_pending, "{ctx}");
+                        let disk_pending = serde_json::to_value(&disk.pending_apply).unwrap();
+                        assert_eq!(&disk_pending, expected_pending, "{ctx} (disk pending)");
+                    }
                     if let Some(expected_seen) = step.get("last_cloud_profile") {
                         assert_eq!(&mem["last_cloud_profile"], expected_seen, "{ctx}");
                         let disk_seen = disk.last_cloud_profile.unwrap_or(Value::Null);
@@ -1798,6 +1867,7 @@ fn export_fills_only_foreign_keys_per_platform_and_keeps_wire_schema() {
                 "ime_ui": {"color_scheme": "auto"},
             });
             state.last_cloud_profile = Some(seen.clone());
+            state.last_local_profile = Some(seen.clone());
         })
         .unwrap();
     let exported = export_profile(&android_core).unwrap();
@@ -2026,11 +2096,12 @@ fn profile_merge_table() {
         );
     }
 
-    // Without base or without seen -> full local export + foreign filling.
+    // With upload_whole_profile=true -> full local export + foreign filling.
+    // Without seen -> full local export. With seen and !upload_whole_profile -> never sends full local export.
     let raw = prof(Some("keytao"), json!([kt]), json!({"android": {"number_row_enabled": true}}));
     let seen = prof(Some("xmjd"), json!([kt, xm]), json!({"desktop_english_mode": "ascii"}));
     assert_eq!(
-        build_upload_profile(Platform::Android, &raw, None, Some(&seen)),
+        merge(Platform::Android, &raw, Some(&raw), Some(&seen), true),
         prof(
             Some("keytao"),
             json!([kt]),
@@ -2038,8 +2109,12 @@ fn profile_merge_table() {
         )
     );
     assert_eq!(
-        build_upload_profile(Platform::Android, &raw, Some(&raw), None),
+        merge(Platform::Android, &raw, None, None, false),
         raw
+    );
+    assert_eq!(
+        merge(Platform::Android, &raw, None, Some(&seen), false),
+        seen
     );
 }
 
@@ -2356,20 +2431,20 @@ async fn upload_merge_fetch_offer_apply_partial_and_export_failure_base_none() {
         "light"
     );
 
-    // 3. Manual upload (_drop_base) sends full local profile (macos theme, no xmjd).
+    // 3. Manual upload (_upload_whole) keeps base and sends full local profile (macos theme, no xmjd).
     set_preferences(
         &core,
         None,
         None,
         None,
-        Some(json!({"_meta_only": true, "_drop_base": true, "_ack_account": 7})),
+        Some(json!({"_meta_only": true, "_upload_whole": true, "_ack_account": 7})),
     )
     .unwrap();
-    assert_eq!(
-        crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile,
-        None
-    );
+    let disk_whole = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert!(disk_whole.upload_whole_profile);
+    assert!(disk_whole.last_local_profile.is_some());
     upload_profile_at(&core, &url).await.unwrap();
+    assert!(!crate::AppState::load(&core.env().data_dir).unwrap().upload_whole_profile);
 
     let bodies = server.await.unwrap();
     let first_put: Value = serde_json::from_str(&bodies[0].1).unwrap();
@@ -2379,11 +2454,12 @@ async fn upload_merge_fetch_offer_apply_partial_and_export_failure_base_none() {
     assert_eq!(manual_put["data"]["settings"]["ime_ui"]["theme_id"], "keytao.macos");
     assert_eq!(manual_put["data"]["packages"].as_array().unwrap().len(), 1);
 
-    // 4. Export failure inside clean ack drops base to None without failing or deadlocking.
+    // 4. Export failure inside clean ack fails the whole ack like a failed disk write (nothing changes).
+    let before_err = crate::AppState::load(&core.env().data_dir).unwrap();
     let store = PackageStore::new(&core);
     std::fs::create_dir_all(store.package_path("keytao")).unwrap();
     std::fs::write(store.metadata_path("keytao"), b"{not valid json").unwrap();
-    set_preferences(
+    let err = set_preferences(
         &core,
         None,
         None,
@@ -2394,11 +2470,12 @@ async fn upload_merge_fetch_offer_apply_partial_and_export_failure_base_none() {
             "_ack_account": 7,
             "_ack_profile": seen,
         })),
-    )
-    .unwrap();
+    );
+    assert!(err.is_err(), "export failure in ack must fail the whole ack");
     let disk_after_err = crate::AppState::load(&core.env().data_dir).unwrap();
-    assert_eq!(disk_after_err.last_local_profile, None);
-    assert_eq!(disk_after_err.last_scheme_sync_at.as_deref(), Some("2026-12-29T10:09:00Z"));
+    assert_eq!(disk_after_err.last_local_profile, before_err.last_local_profile);
+    assert_eq!(disk_after_err.last_cloud_profile, before_err.last_cloud_profile);
+    assert_eq!(disk_after_err.last_scheme_sync_at, before_err.last_scheme_sync_at);
 }
 
 #[test]
@@ -2409,11 +2486,14 @@ fn update_state_with_post_skips_post_when_account_changes() {
     let calls = AtomicUsize::new(0);
 
     // Control: same account runs post.
+    let p = prof(None, json!([]), json!({"selected_scheme": "keytao"}));
     core.update_state_with_post(
         |state| state.scheme_sync_settings = json!({"selected_scheme": "keytao"}),
         |_, next, _| {
             calls.fetch_add(1, Ordering::SeqCst);
-            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "keytao"})));
+            next.last_cloud_profile = Some(p.clone());
+            next.last_local_profile = Some(p.clone());
+            Ok(())
         },
     )
     .unwrap();
@@ -2421,6 +2501,7 @@ fn update_state_with_post_skips_post_when_account_changes() {
     assert!(crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile.is_some());
 
     // 1. Account switch (auth_token + user.id changed) must NOT run post.
+    let bad = prof(None, json!([]), json!({"selected_scheme": "bad"}));
     core.update_state_with_post(
         |state| {
             state.auth_token = Some("token-8".into());
@@ -2428,7 +2509,9 @@ fn update_state_with_post_skips_post_when_account_changes() {
         },
         |_, next, _| {
             calls.fetch_add(1, Ordering::SeqCst);
-            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "bad"})));
+            next.last_cloud_profile = Some(bad.clone());
+            next.last_local_profile = Some(bad.clone());
+            Ok(())
         },
     )
     .unwrap();
@@ -2445,7 +2528,9 @@ fn update_state_with_post_skips_post_when_account_changes() {
         },
         |_, next, _| {
             calls.fetch_add(1, Ordering::SeqCst);
-            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "bad"})));
+            next.last_cloud_profile = Some(bad.clone());
+            next.last_local_profile = Some(bad.clone());
+            Ok(())
         },
     )
     .unwrap();
@@ -2463,7 +2548,9 @@ fn update_state_with_post_skips_post_when_account_changes() {
         },
         |_, next, _| {
             calls.fetch_add(1, Ordering::SeqCst);
-            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "bad"})));
+            next.last_cloud_profile = Some(bad.clone());
+            next.last_local_profile = Some(bad.clone());
+            Ok(())
         },
     )
     .unwrap();

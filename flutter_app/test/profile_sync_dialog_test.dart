@@ -644,7 +644,7 @@ void main() {
   );
 
   testWidgets(
-    'A1-1c: closing window without unsaved work is allowed while applying and next start asks again',
+    'A1-1c: closing window without unsaved work is allowed while applying and next start finishes pending_apply',
     (tester) async {
       final env = await _mountWithOffer(
         tester,
@@ -665,11 +665,12 @@ void main() {
 
       // Window close without unsaved sub-pages is allowed mid-apply.
       expect(await mayCloseWindow(env.controller), isTrue);
-      // App quits mid-apply before acknowledgement -> next start asks again.
+      // App quits mid-Step b: Step a already saved pending_apply, Step c has not committed yet.
       expect(env.api.sync.lastSyncAt, isNull);
       expect(env.api.sync.lastCloudProfile, isNull);
+      expect(env.api.sync.pendingApply, isNotNull);
 
-      // Simulate restarting with an unapplied cloud profile (paused before apply finished).
+      // Rule 5: restarting finishes saved pending_apply (Steps b & c) without a second dialog.
       env.api.activeTheme = 'keytao.blank';
       env.api.colorScheme = UiColorSchemeDto.auto;
       final nextController = AppController(
@@ -683,7 +684,10 @@ void main() {
       await nextController.readStateForTest();
       await nextController.loadSchemeSyncState();
       await nextController.reloadAccountSession();
-      expect(nextController.pendingCloudProfile, isNotNull);
+      expect(nextController.pendingCloudProfile, isNull);
+      expect(env.api.sync.pendingApply, isNull);
+      expect(env.api.sync.lastCloudProfile, isNotNull);
+      expect(env.api.sync.profileDirty, isFalse);
 
       settingsRelease.complete();
       await tester.pump();

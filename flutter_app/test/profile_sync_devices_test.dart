@@ -1400,10 +1400,11 @@ void main() {
         await cb2.reloadAccountSession();
         await t.pump(const Duration(seconds: 2));
 
-        // Fail first manual upload -> _drop_base already persisted base=null & dirty=true.
+        // Fail first manual upload -> _upload_whole already persisted uploadWholeProfile=true & dirty=true (base kept).
         b.failNextUpload = true;
         expect(await cb2.uploadSchemeProfile(), isFalse);
-        expect(b.sync.lastLocalProfile, isNull);
+        expect(b.sync.uploadWholeProfile, isTrue);
+        expect(b.sync.lastLocalProfile, isNotNull);
         expect(b.sync.profileDirty, isTrue);
 
         // Next start retries automatically and sends FULL local profile (keytao.blank overwrites cloud)!
