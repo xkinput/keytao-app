@@ -7356,8 +7356,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = if (swiping) touch.originKey else touch.key
         if (!isCharacterKey(key.spec)) return null
         if (!swiping) {
-            val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
-            if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
+            if (!hasHorizontalSwipe(key.spec)) {
+                val hysteresis = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+                if (!isInKeyTouchArea(touch.keyIndex, key, touch.currentX, touch.currentY, hysteresis)) return null
+            }
         } else if (
             (direction == SwipeDirection.UP || direction == SwipeDirection.DOWN) &&
             !key.rect.contains(touch.currentX, touch.currentY) &&
@@ -10741,6 +10743,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val key = touch.key
         val composingSpace = isSpaceKey(key.spec) && hasActiveComposition()
         val capSlop = dp(KeytaoImeInteractionTuning.SLIDE_RETARGET_HYSTERESIS_DP)
+        val horizontalSwipeEnabled = touch.keyIndex == touch.originKeyIndex && hasHorizontalSwipe(touch.originKey.spec)
         if (!usesCategorizedSymbolKeyboard()) {
             return KeytaoRowLayout.shouldAcceptKeyRelease(
                 pressedKeyIndex = touch.keyIndex,
@@ -10755,13 +10758,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 surface = keyTouchSurface(),
                 capSlopPx = capSlop,
                 minVerticalSwipeHorizontalLimitPx = touchSlop * 2f,
+                horizontalSwipeEnabled = horizontalSwipeEnabled,
             )
         }
         if (composingSpace) return true
         if (isInKeyTouchArea(touch.keyIndex, key, x, y, capSlop)) return true
         when (touchSwipeDirection(touch, x, y)) {
             SwipeDirection.LEFT, SwipeDirection.RIGHT -> return true
-            SwipeDirection.TAP -> return false
+            SwipeDirection.TAP -> return horizontalSwipeEnabled
             else -> Unit
         }
         return acceptsVerticalSwipeRelease(

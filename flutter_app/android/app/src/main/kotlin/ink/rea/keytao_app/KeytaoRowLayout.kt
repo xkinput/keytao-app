@@ -285,6 +285,7 @@ internal object KeytaoRowLayout {
         surface: KeyTouchSurface,
         capSlopPx: Float,
         minVerticalSwipeHorizontalLimitPx: Float,
+        horizontalSwipeEnabled: Boolean = false,
     ): Boolean {
         if (composingSpace) return true
         if (isInKeyTouchArea(pressedKeyIndex, x, y, boxes, surface, capSlopPx)) {
@@ -292,7 +293,9 @@ internal object KeytaoRowLayout {
         }
         return when (swipeDirection) {
             SwipeDirection.LEFT, SwipeDirection.RIGHT -> true
-            SwipeDirection.TAP -> false
+            // A 4-way flick key never retargets across keys, so a short slip under the
+            // swipe threshold stays a tap even past a key or keyboard edge.
+            SwipeDirection.TAP -> horizontalSwipeEnabled
             SwipeDirection.UP, SwipeDirection.DOWN -> acceptsVerticalSwipeRelease(
                 dxPx = x - downX,
                 dyPx = y - downY,

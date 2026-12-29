@@ -517,4 +517,90 @@ class KeytaoRowLayoutTest {
         }
         assertTrue("row 3 rightmost key must stay left of spanning Enter", p3[3].right + gap <= p2[4].left + 0.01f)
     }
+
+    @Test
+    fun `short slip on four-way flick key stays a tap across key and keyboard borders while plain keys cancel`() {
+        val boxes = listOf(
+            KeyHitBox(10f, 54f, 60f, 100f),  // 0: あ (row 0)
+            KeyHitBox(64f, 54f, 114f, 100f), // 1: か (row 0)
+            KeyHitBox(10f, 106f, 60f, 152f), // 2: わ (bottom row)
+        )
+        val surface = KeyTouchSurface(0f, 50f, 124f, 156f)
+        val threshold = 24f
+        val capSlop = 8f
+
+        // 1. Short slip right by 14dp across key border onto か (past 8dp capSlop, under 24dp threshold).
+        val slipRightDir = swipeDirection(14f, 0f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.TAP, slipRightDir)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 72f, y = 76f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = slipRightDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+        assertFalse(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 72f, y = 76f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = slipRightDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = false,
+            ),
+        )
+
+        // 2. Short slip 4dp above top keyboard border or 4dp below bottom keyboard border.
+        val slipUpEdge = swipeDirection(0f, -8f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.TAP, slipUpEdge)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 35f, y = 46f, downX = 35f, downY = 54f,
+                originKeyWidthPx = 50f, swipeDirection = slipUpEdge, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+        assertFalse(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 35f, y = 46f, downX = 35f, downY = 54f,
+                originKeyWidthPx = 50f, swipeDirection = slipUpEdge, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = false,
+            ),
+        )
+        val slipDownEdge = swipeDirection(0f, 8f, threshold, horizontalEnabled = true)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 2, x = 35f, y = 160f, downX = 35f, downY = 152f,
+                originKeyWidthPx = 50f, swipeDirection = slipDownEdge, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+
+        // 3. Far diagonal swipe beyond threshold keeps vertical cone rejection intact.
+        val farUpDir = swipeDirection(28f, -30f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.UP, farUpDir)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 86f, y = 46f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = farUpDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+        val farWideUpDir = swipeDirection(55f, -56f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.UP, farWideUpDir)
+        // |dx| = 55 <= max(16, 50, 56) = 56 -> still in 45-deg cone; outside cone (dx=80, dy=-30 -> RIGHT).
+        val farRightDir = swipeDirection(80f, -30f, threshold, horizontalEnabled = true)
+        assertEquals(SwipeDirection.RIGHT, farRightDir)
+        assertTrue(
+            KeytaoRowLayout.shouldAcceptKeyRelease(
+                pressedKeyIndex = 0, x = 138f, y = 46f, downX = 58f, downY = 76f,
+                originKeyWidthPx = 50f, swipeDirection = farRightDir, composingSpace = false,
+                boxes = boxes, surface = surface, capSlopPx = capSlop,
+                minVerticalSwipeHorizontalLimitPx = 16f, horizontalSwipeEnabled = true,
+            ),
+        )
+    }
 }
