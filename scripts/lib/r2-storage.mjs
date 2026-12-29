@@ -42,6 +42,9 @@ export function inferContentType(filename) {
   const lower = filename.toLowerCase()
   if (lower.endsWith(".json")) return "application/json; charset=utf-8"
   if (lower.endsWith(".md")) return "text/markdown; charset=utf-8"
+  if (path.basename(lower) === "license" || lower.endsWith(".txt")) {
+    return "text/plain; charset=utf-8"
+  }
   if (lower.endsWith(".zip")) return "application/zip"
   if (lower.endsWith(".dmg")) return "application/x-apple-diskimage"
   if (lower.endsWith(".exe")) return "application/vnd.microsoft.portable-executable"
@@ -50,9 +53,34 @@ export function inferContentType(filename) {
   if (lower.endsWith(".apk")) return "application/vnd.android.package-archive"
   if (lower.endsWith(".ipa")) return "application/octet-stream"
   if (lower.endsWith(".7z")) return "application/x-7z-compressed"
-  if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) return "application/gzip"
+  if (lower.endsWith(".gz") || lower.endsWith(".tgz")) return "application/gzip"
   if (lower.endsWith(".tar.xz")) return "application/x-xz"
   return "application/octet-stream"
+}
+
+export function buildPutFileArgs(config, key, localPath, options = {}) {
+  if (options.contentEncoding) {
+    throw new Error(`Content-Encoding must not be set on CDN object ${key}`)
+  }
+  const contentType = options.contentType || inferContentType(key)
+  const cacheControl = options.cacheControl || IMMUTABLE_CACHE_CONTROL
+  const args = [
+    "s3",
+    "cp",
+    localPath,
+    `s3://${config.bucket}/${key}`,
+    "--endpoint-url",
+    config.endpointUrl,
+    "--content-type",
+    contentType,
+    "--cache-control",
+    cacheControl,
+    "--only-show-errors",
+  ]
+  if (options.sha256) {
+    args.push("--metadata", `sha256=${options.sha256}`)
+  }
+  return args
 }
 
 export async function hashFileSha256(filePath) {
@@ -183,24 +211,7 @@ export function createAwsCliStorage(config) {
     },
 
     async putFile(key, localPath, options = {}) {
-      const contentType = options.contentType || inferContentType(key)
-      const cacheControl = options.cacheControl || IMMUTABLE_CACHE_CONTROL
-      const args = [
-        "s3",
-        "cp",
-        localPath,
-        `s3://${config.bucket}/${key}`,
-        "--endpoint-url",
-        config.endpointUrl,
-        "--content-type",
-        contentType,
-        "--cache-control",
-        cacheControl,
-        "--only-show-errors",
-      ]
-      if (options.sha256) {
-        args.push("--metadata", `sha256=${options.sha256}`)
-      }
+      const args = buildPutFileArgs(config, key, localPath, options)
       await execFileAsync("aws", args, {
         env: awsEnv,
         maxBuffer: 16 * 1024 * 1024,
