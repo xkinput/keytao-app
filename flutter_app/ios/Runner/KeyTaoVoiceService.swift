@@ -197,6 +197,7 @@ final class KeyTaoVoiceService {
             isDirectory: true
         )
         let store = KeyTaoVoiceStore(baseURL: voiceDir)
+        let logWriter = KeyTaoVoiceRuntimeLogWriter(userRoot: resolvedGroup.userRoot)
         let stateNotificationName = KeyTaoVoiceConstants.stateNotification(group: resolvedGroup.identifier)
 
         let voiceCore = KeyTaoVoiceCore(
@@ -250,6 +251,10 @@ final class KeyTaoVoiceService {
                     UIApplication.shared.endBackgroundTask(startedId)
                 }
                 return finish
+            },
+            audioRouteProvider: { Self.currentAudioRouteSummary() },
+            onDictationEnded: { diagnostic in
+                logWriter.writeDictationEnd(diagnostic)
             }
         )
         core = voiceCore
@@ -647,5 +652,16 @@ final class KeyTaoVoiceService {
         } else {
             AVAudioSession.sharedInstance().requestRecordPermission(completion)
         }
+    }
+
+    /// Formats the active audio route using only Apple's generic `portType` constants
+    /// (never `portName` or hardware UIDs) so diagnostics stay free of personal identifiers.
+    private static func currentAudioRouteSummary() -> String {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        let inputs = route.inputs.map { $0.portType.rawValue }
+        let outputs = route.outputs.map { $0.portType.rawValue }
+        let inPart = inputs.isEmpty ? "none" : inputs.joined(separator: "+")
+        let outPart = outputs.isEmpty ? "none" : outputs.joined(separator: "+")
+        return "in:\(inPart),out:\(outPart)"
     }
 }

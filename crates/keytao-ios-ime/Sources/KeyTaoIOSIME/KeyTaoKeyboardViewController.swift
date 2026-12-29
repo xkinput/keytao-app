@@ -215,6 +215,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var voicePollTimer: Timer?
     private var voiceFallbackWorkItem: DispatchWorkItem?
     private var voiceDidAppear = false
+    private var extensionHostWillResignActiveObserver: NSObjectProtocol?
+    private var extensionHostDidEnterBackgroundObserver: NSObjectProtocol?
     private lazy var voiceProxyAdapter = KeyTaoVoiceProxyAdapter(controller: self)
 
     private var isVoiceDictationActive: Bool {
@@ -248,6 +250,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         voicePollTimer?.invalidate()
         voiceFallbackWorkItem?.cancel()
         voiceManager?.deactivate()
+        if let extensionHostWillResignActiveObserver {
+            NotificationCenter.default.removeObserver(extensionHostWillResignActiveObserver)
+        }
+        if let extensionHostDidEnterBackgroundObserver {
+            NotificationCenter.default.removeObserver(extensionHostDidEnterBackgroundObserver)
+        }
         if let clipboardChangeObserver { NotificationCenter.default.removeObserver(clipboardChangeObserver) }
         clipboardMediaLifetime.cancel()
     }
@@ -340,6 +348,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         view.update(hapticsAvailable: hasFullAccess)
         applyKeyboardPresentation(config: config)
         applyHostTraits()
+        observeExtensionHostLifecycle()
         startRuntimeIfNeeded()
     }
 
@@ -396,6 +405,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             flushRuntimeMetrics()
         }
         super.viewWillDisappear(animated)
+        performVoiceLeave(event: .viewWillDisappear, flushLog: false)
         keyboardVisible = false
         voiceDidAppear = false
         stopVoicePolling()
@@ -3913,6 +3923,61 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
     }
 
+    private func observeExtensionHostLifecycle() {
+        let center = NotificationCenter.default
+        if extensionHostWillResignActiveObserver == nil {
+            extensionHostWillResignActiveObserver = center.addObserver(
+                forName: .NSExtensionHostWillResignActive,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                self?.handleExtensionHostLeave(notification, event: .hostWillResignActive)
+            }
+        }
+        if extensionHostDidEnterBackgroundObserver == nil {
+            extensionHostDidEnterBackgroundObserver = center.addObserver(
+                forName: .NSExtensionHostDidEnterBackground,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                self?.handleExtensionHostLeave(notification, event: .hostDidEnterBackground)
+            }
+        }
+    }
+
+    private func handleExtensionHostLeave(_ notification: Notification, event: KeyTaoVoiceLeaveEvent) {
+        if let notifContext = notification.object as? NSExtensionContext,
+           let ownContext = extensionContext,
+           notifContext !== ownContext {
+            return
+        }
+        performVoiceLeave(event: event, flushLog: true)
+    }
+
+    private func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {
+        guard let voiceManager else { return }
+        let result = voiceManager.handleLeave(
+            event: event,
+            proxy: voiceProxyAdapter,
+            currentDocument: currentDocumentIdentifier()
+        )
+        if result.committed {
+            voiceFallbackWorkItem?.cancel()
+            voiceFallbackWorkItem = nil
+        }
+        KeyTaoLog.event("ipc", "voice_leave") {
+            [
+                "event": result.event.rawValue,
+                "had_marked": result.hadMarkedText,
+                "committed": result.committed,
+                "phase": result.phaseBefore.logName,
+            ]
+        }
+        if flushLog || result.committed {
+            KeyTaoLog.flush(50)
+        }
+    }
+
     private func handleVoiceUserInteraction() {
         guard let voiceManager, voiceManager.isActive else { return }
         voiceFallbackWorkItem?.cancel()
@@ -4040,11 +4105,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
         }
 
-        voiceManager.syncOnAppear(
+        let appearResult = voiceManager.syncOnAppearWithDiagnostics(
             proxy: voiceProxyAdapter,
             currentDocument: currentDocumentIdentifier(),
             fieldAllowsVoice: voiceFieldAllowed && !currentState.hasComposition
         )
+        KeyTaoLog.event("ipc", "voice_return") {
+            [
+                "field": appearResult.fieldStatus.rawValue,
+                "state_phase": appearResult.statePhase?.rawValue ?? "none",
+                "committed": appearResult.summary?.didCommit ?? false,
+                "ignored": appearResult.summary?.ignoredReason ?? "none",
+            ]
+        }
         keyboardView?.updateVoiceInput(
             featureAvailable: true,
             fieldAllowed: voiceFieldAllowed,

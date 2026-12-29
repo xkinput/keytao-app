@@ -36,6 +36,39 @@ enum KeyTaoVoiceDisplayPhase: Equatable {
     case idle
     case listening
     case converting
+
+    var logName: String {
+        switch self {
+        case .idle: return "idle"
+        case .listening: return "listening"
+        case .converting: return "converting"
+        }
+    }
+}
+
+enum KeyTaoVoiceLeaveEvent: String, Equatable {
+    case viewWillDisappear = "view_will_disappear"
+    case hostWillResignActive = "host_will_resign_active"
+    case hostDidEnterBackground = "host_did_enter_background"
+}
+
+struct KeyTaoVoiceLeaveResult: Equatable {
+    let event: KeyTaoVoiceLeaveEvent
+    let hadMarkedText: Bool
+    let committed: Bool
+    let phaseBefore: KeyTaoVoiceDisplayPhase
+}
+
+enum KeyTaoVoiceReturnFieldStatus: String, Equatable {
+    case same = "same"
+    case other = "other"
+    case none = "none"
+}
+
+struct KeyTaoVoiceAppearResult: Equatable {
+    let summary: KeyTaoVoiceSyncSummary?
+    let fieldStatus: KeyTaoVoiceReturnFieldStatus
+    let statePhase: KeyTaoVoicePhase?
 }
 
 /// Complete conditions table for whether voice input is offered on the space key.
@@ -822,6 +855,40 @@ final class KeyTaoVoiceDictationSynchronizer {
         return false
     }
 
+    func hasBindingForOtherField(dictationId: String, currentDocument: UUID?) -> Bool {
+        guard !dictationId.isEmpty else { return false }
+        if let bound = lease.boundDocument(for: dictationId), bound.isBound {
+            return bound.document != currentDocument
+        }
+        if let disk = store.readBinding(), disk.dictationId == dictationId {
+            return disk.document != currentDocument?.uuidString
+        }
+        return false
+    }
+
+    /// Leaves active dictation marked text standing as normal text via `unmarkText()`,
+    /// records the commit on disk (`claimCommit`), and clears local proxy tracking.
+    func commitMarkedTextOnLeave(
+        dictationId: String,
+        proxy: KeyTaoVoiceTextProxy
+    ) -> (committed: Bool, text: String?) {
+        guard !dictationId.isEmpty,
+              hasMarkedInProxy,
+              activeDictationId == dictationId,
+              let text = currentMarkedText,
+              !text.isEmpty else {
+            return (false, nil)
+        }
+        let claimed = store.claimCommit(dictationId: dictationId, now: nowProvider())
+        if claimed {
+            proxy.unmarkText()
+        }
+        hasMarkedInProxy = false
+        currentMarkedText = nil
+        activeDictationId = nil
+        return (claimed, claimed ? text : nil)
+    }
+
     private func endMissedDictation(
         trackedId: String,
         proxy: KeyTaoVoiceTextProxy,
@@ -977,6 +1044,19 @@ final class KeyTaoVoiceSessionManager {
         currentDocument: UUID?,
         fieldAllowsVoice: Bool
     ) -> KeyTaoVoiceSyncSummary? {
+        syncOnAppearWithDiagnostics(
+            proxy: proxy,
+            currentDocument: currentDocument,
+            fieldAllowsVoice: fieldAllowsVoice
+        ).summary
+    }
+
+    @discardableResult
+    func syncOnAppearWithDiagnostics(
+        proxy: KeyTaoVoiceTextProxy,
+        currentDocument: UUID?,
+        fieldAllowsVoice: Bool
+    ) -> KeyTaoVoiceAppearResult {
         activate()
         lastAppearedAt = nowProvider()
         let state = store.readState()
@@ -986,6 +1066,7 @@ final class KeyTaoVoiceSessionManager {
             currentDocument: currentDocument,
             fieldAllowsVoice: fieldAllowsVoice
         )
+        var jumpFieldStatus: KeyTaoVoiceReturnFieldStatus = .none
         if displayPhase == .idle && pendingNoJump == nil {
             let now = nowProvider()
             if let command = store.readCommand(),
@@ -999,18 +1080,107 @@ final class KeyTaoVoiceSessionManager {
                 let boundToOtherField = (diskBinding?.dictationId == command.dictationId)
                     && (diskBinding?.document != nil)
                     && (diskBinding?.document != currentDocument?.uuidString)
-                if !boundToOtherField {
+                if boundToOtherField {
+                    jumpFieldStatus = .other
+                } else {
                     if lease.boundDocument(for: command.dictationId) == nil,
                        diskBinding?.dictationId != command.dictationId {
                         lease.registerJump(dictationId: command.dictationId, requestedAt: command.requestedAt)
                     }
                     activeSessionDictationId = command.dictationId
                     jumpPollUntil = command.requestedAt + Self.jumpPollWindowSeconds
+                    jumpFieldStatus = .same
                 }
             }
         }
         updatePollingState()
-        return summary
+
+        let fieldStatus: KeyTaoVoiceReturnFieldStatus
+        if let state, !state.dictationId.isEmpty, state.phase != .idle && state.phase != .needsApp {
+            if summary?.didRejectOtherField == true {
+                fieldStatus = .other
+            } else if summary?.ignoredReason == "already_committed" {
+                if synchronizer.isOwnField(dictationId: state.dictationId, currentDocument: currentDocument) {
+                    fieldStatus = .same
+                } else if synchronizer.hasBindingForOtherField(dictationId: state.dictationId, currentDocument: currentDocument) {
+                    fieldStatus = .other
+                } else {
+                    fieldStatus = .none
+                }
+            } else if summary?.ignoredReason == "stale_unclaimed_finish"
+                || summary?.ignoredReason == "jump_window_expired"
+                || summary?.ignoredReason == "dead_unseen_listening" {
+                fieldStatus = .none
+            } else if summary?.didCommit == true
+                || summary?.didSetMarked == true
+                || summary?.adoptedNewDictation == true
+                || summary?.didCancelClear == true
+                || synchronizer.isOwnField(dictationId: state.dictationId, currentDocument: currentDocument) {
+                fieldStatus = .same
+            } else {
+                fieldStatus = jumpFieldStatus
+            }
+        } else {
+            fieldStatus = jumpFieldStatus
+        }
+
+        return KeyTaoVoiceAppearResult(
+            summary: summary,
+            fieldStatus: fieldStatus,
+            statePhase: state?.phase
+        )
+    }
+
+    /// Amendment 4: when the keyboard leaves (`viewWillDisappear`, `NSExtensionHostWillResignActive`,
+    /// `NSExtensionHostDidEnterBackground`), if this keyboard has its own underlined dictation text
+    /// in its own field, leave it standing as normal text via `unmarkText()`, mark the dictation
+    /// committed on disk, and send `cancel`. If no underlined text is present yet, do nothing so
+    /// jumps and in-flight dictations continue untouched. Idempotent across repeated leave events.
+    @discardableResult
+    func handleLeave(
+        event: KeyTaoVoiceLeaveEvent,
+        proxy: KeyTaoVoiceTextProxy,
+        currentDocument: UUID?
+    ) -> KeyTaoVoiceLeaveResult {
+        let phaseBefore = displayPhase
+        guard lease.isActive(instanceId: instanceId),
+              let dictId = synchronizer.activeDictationId,
+              !dictId.isEmpty,
+              synchronizer.hasMarkedInProxy,
+              let markedText = synchronizer.currentMarkedText,
+              !markedText.isEmpty,
+              synchronizer.isOwnField(dictationId: dictId, currentDocument: currentDocument) else {
+            return KeyTaoVoiceLeaveResult(
+                event: event,
+                hadMarkedText: false,
+                committed: false,
+                phaseBefore: phaseBefore
+            )
+        }
+
+        let outcome = synchronizer.commitMarkedTextOnLeave(dictationId: dictId, proxy: proxy)
+        pendingNoJump = nil
+        finishingDictationId = nil
+        finishRequestedAt = nil
+        activeSessionDictationId = nil
+        jumpPollUntil = nil
+        sendCommand(
+            kind: .cancel,
+            dictationId: dictId,
+            requestedAt: nowProvider(),
+            noJump: true
+        )
+        setDisplay(phase: .idle, level: 0)
+        updatePollingState()
+        if outcome.committed, let text = outcome.text, !text.isEmpty {
+            onCommittedText?(text)
+        }
+        return KeyTaoVoiceLeaveResult(
+            event: event,
+            hadMarkedText: true,
+            committed: outcome.committed,
+            phaseBefore: phaseBefore
+        )
     }
 
     /// Reads `state.json` once (triggered by a Darwin notification or a 100 ms poll tick).
