@@ -1,4 +1,3 @@
-import 'dart:async' show unawaited;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
