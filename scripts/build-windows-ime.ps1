@@ -346,8 +346,8 @@ $cargoArgs = @("build", "-p", "keytao-windows-ime", "--target", $target)
 $buildVoiceSeparatelyWithClangCl = ($Arch -eq "arm64") -and (-not $SkipVoice)
 if ($Arch -ne "x86") {
     $cargoArgs += @("-p", "keytao-windows-ime-server", "-p", "keytao-setup-helper")
-    # Build keytao-voice.exe (x64 via MSVC cl.exe, ARM64 via LLVM clang-cl.exe; no cmake needed).
-    # CI needs Visual Studio C++ x64 (VC.Tools.x86.x64) + ARM64 (VC.Tools.ARM64) + Windows SDK + LLVM (clang-cl.exe).
+    # Build keytao-voice.exe (x64 via MSVC cl.exe, ARM64 via clang-cl.exe; no cmake needed).
+    # CI needs Visual Studio C++ x64 (VC.Tools.x86.x64) + ARM64 (VC.Tools.ARM64) + Windows SDK + VC.Llvm.Clang or LLVM (clang-cl.exe).
     if (-not $SkipVoice -and -not $buildVoiceSeparatelyWithClangCl) {
         $cargoArgs += @("-p", "keytao-voice-helper")
     }
@@ -381,13 +381,18 @@ try {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
     if ($buildVoiceSeparatelyWithClangCl) {
-        # Upstream ggml refuses cl.exe for ARM64. Invoke LLVM's clang-cl.exe
-        # directly (no .cmd wrapper) beside LIBCLANG_PATH, and ONLY for the
-        # cargo call that builds keytao-voice-helper.
-        $clangCl = Join-Path $env:LIBCLANG_PATH "clang-cl.exe"
-        if (-not (Test-Path -LiteralPath $clangCl -PathType Leaf)) {
-            throw "clang-cl.exe was not found beside LIBCLANG_PATH ($env:LIBCLANG_PATH). Building keytao-voice-helper for Windows ARM64 requires LLVM clang-cl.exe."
+        # Upstream ggml refuses cl.exe for ARM64. Invoke clang-cl.exe directly
+        # (no .cmd wrapper), and ONLY for the cargo call that builds
+        # keytao-voice-helper. The copy inside Visual Studio comes first: its STL
+        # headers reject an older LLVM installed next to it (error STL1000).
+        $clangCl = @(
+            if ($env:VCINSTALLDIR) { Join-Path $env:VCINSTALLDIR "Tools\Llvm\x64\bin\clang-cl.exe" }
+            if ($env:LIBCLANG_PATH) { Join-Path $env:LIBCLANG_PATH "clang-cl.exe" }
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $clangCl) {
+            throw "clang-cl.exe was found neither in Visual Studio ($env:VCINSTALLDIR) nor beside LIBCLANG_PATH ($env:LIBCLANG_PATH). Building keytao-voice-helper for Windows ARM64 requires it."
         }
+        Write-Host "ARM64 voice helper compiler: $clangCl"
         $targetEnvName = $target.Replace("-", "_")
         $ccEnvVar = "CC_$targetEnvName"
         $cxxEnvVar = "CXX_$targetEnvName"
