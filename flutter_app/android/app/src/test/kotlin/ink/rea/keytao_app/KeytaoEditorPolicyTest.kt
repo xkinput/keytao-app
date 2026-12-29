@@ -508,6 +508,247 @@ class KeytaoEditorPolicyTest {
         )
     }
 
+    @Test
+    fun `trap1 dinggong commit with new floating code accepts its own selection report`() {
+        val initial = ExpectedSelectionState.initial(5, 5)
+        val afterCommit = initial.recordCommit(insertedUtf16Length = 1)
+        val decision = KeytaoEditorPolicy.reconcileSelectionUpdate(
+            state = afterCommit,
+            oldSel = EditorSelection(5, 5),
+            newSel = EditorSelection(6, 6),
+        )
+        assertFalse(decision.isForeignMove)
+        assertEquals(EditorSelection(6, 6), decision.nextState.expected)
+        assertTrue(decision.nextState.pending.isEmpty())
+    }
+
+    @Test
+    fun `trap1 fast typing belated reports and coalesced reports are not foreign`() {
+        var state = ExpectedSelectionState.initial(0, 0)
+            .recordCommit(1) // "你" -> 1
+            .recordCommit(1) // "好" -> 2
+            .recordCommit(1) // "吗" -> 3 (with new floating code open)
+
+        // First belated report arrives: 0 -> 1 while expected is 3
+        val d1 = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(0, 0), EditorSelection(1, 1))
+        assertFalse("First belated report must not drop floating code", d1.isForeignMove)
+        assertEquals(EditorSelection(3, 3), d1.nextState.expected)
+        state = d1.nextState
+
+        // Second belated report arrives: 1 -> 2
+        val d2 = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(1, 1), EditorSelection(2, 2))
+        assertFalse("Second belated report must not drop floating code", d2.isForeignMove)
+        assertEquals(EditorSelection(3, 3), d2.nextState.expected)
+        state = d2.nextState
+
+        // Final report catches up: 2 -> 3
+        val d3 = KeytaoEditorPolicy.reconcileSelectionUpdate(state, EditorSelection(2, 2), EditorSelection(3, 3))
+        assertFalse("Final expected report must not drop floating code", d3.isForeignMove)
+        assertEquals(EditorSelection(3, 3), d3.nextState.expected)
+        assertTrue(d3.nextState.pending.isEmpty())
+
+        // Coalesced report jumping directly from 0 -> 2 while expected is 3
+        val burst = ExpectedSelectionState.initial(0, 0)
+            .recordCommit(1)
+            .recordCommit(1)
+            .recordCommit(1)
+        val coalesced = KeytaoEditorPolicy.reconcileSelectionUpdate(burst, EditorSelection(0, 0), EditorSelection(2, 2))
+        assertFalse("Coalesced belated report must not drop floating code", coalesced.isForeignMove)
+        assertEquals(EditorSelection(3, 3), coalesced.nextState.expected)
+    }
+
+    @Test
+    fun `trap1 real tap elsewhere drops floating code even if target matches earlier position`() {
+        // Case A: idle floating code at 5, user taps 2
+        val idle = ExpectedSelectionState.initial(5, 5)
+        val tapA = KeytaoEditorPolicy.reconcileSelectionUpdate(idle, EditorSelection(5, 5), EditorSelection(2, 2))
+        assertTrue("Tap elsewhere must be foreign", tapA.isForeignMove)
+        assertEquals(EditorSelection(2, 2), tapA.nextState.expected)
+
+        // Case B: burst 0 -> 1 -> 2 -> 3, editor already reached 3 and user tapped back to 1
+        val burst = ExpectedSelectionState.initial(0, 0)
+            .recordCommit(1)
+            .recordCommit(1)
+            .recordCommit(1)
+        val tapBack = KeytaoEditorPolicy.reconcileSelectionUpdate(burst, EditorSelection(3, 3), EditorSelection(1, 1))
+        assertTrue("Move away from expected 3 back to 1 must be foreign", tapBack.isForeignMove)
+        assertEquals(EditorSelection(1, 1), tapBack.nextState.expected)
+        assertTrue(tapBack.nextState.pending.isEmpty())
+    }
+
+    @Test
+    fun `trap1 unknown caret tolerates initial reveal and pending commit delta but catches real tap`() {
+        val unknown = ExpectedSelectionState.initial(-1, -1)
+
+        // Initial reveal (-1 -> 4) when field had initialSelStart = -1
+        val reveal = KeytaoEditorPolicy.reconcileSelectionUpdate(unknown, EditorSelection.UNKNOWN, EditorSelection(4, 4))
+        assertFalse("Initial caret reveal must not drop floating code", reveal.isForeignMove)
+        assertEquals(EditorSelection(4, 4), reveal.nextState.expected)
+
+        // Unknown caret with pending +1 commit, report shows 5 -> 6 (delta +1)
+        val pendingUnknown = unknown.recordCommit(1).recordCommit(2)
+        val d1 = KeytaoEditorPolicy.reconcileSelectionUpdate(pendingUnknown, EditorSelection(5, 5), EditorSelection(6, 6))
+        assertFalse("Matching delta +1 on unknown caret must be expected", d1.isForeignMove)
+        assertEquals(EditorSelection(8, 8), d1.nextState.expected)
+
+        val d2 = KeytaoEditorPolicy.reconcileSelectionUpdate(d1.nextState, EditorSelection(6, 6), EditorSelection(8, 8))
+        assertFalse("Second step after resolving unknown caret must be expected", d2.isForeignMove)
+        assertTrue(d2.nextState.pending.isEmpty())
+
+        // Unknown caret with no pending edits and caret actually moves 5 -> 2: foreign!
+        val foreignOnUnknown = KeytaoEditorPolicy.reconcileSelectionUpdate(unknown, EditorSelection(5, 5), EditorSelection(2, 2))
+        assertTrue("Real caret jump 5 -> 2 on unknown caret must be foreign", foreignOnUnknown.isForeignMove)
+
+        // Unknown caret stays (-1, -1): cannot prove foreign move
+        val stillUnknown = KeytaoEditorPolicy.reconcileSelectionUpdate(unknown, EditorSelection.UNKNOWN, EditorSelection.UNKNOWN)
+        assertFalse("Invalid -1 selection must not drop floating code", stillUnknown.isForeignMove)
+    }
+
+    @Test
+    fun `trap3 clearing floating code never emits empty commitText that would delete selection`() {
+        // Typing a code on soft keyboard with selected text: no setComposingText, no commitText
+        val open = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertNull(open.commitText)
+        assertFalse(open.clearHostComposing)
+        assertNull(open.setComposingText)
+        assertFalse(open.nextHostComposing)
+
+        // Backspacing/clearing floating code to empty must NOT emit commitText("", 1)
+        val cleared = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = false,
+            committed = "",
+            preedit = "",
+            isPackageSwitcher = false,
+        )
+        assertNull(cleared.commitText)
+        assertFalse("Must not emit empty commitText without an editor composing region", cleared.clearHostComposing)
+        assertNull(cleared.setComposingText)
+        assertFalse(cleared.nextHostComposing)
+
+        // Choosing a real word replaces the selection
+        val chosen = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = false,
+            committed = "你",
+            preedit = "",
+            isPackageSwitcher = false,
+        )
+        assertEquals("你", chosen.commitText)
+        assertFalse(chosen.clearHostComposing)
+        assertNull(chosen.setComposingText)
+        assertFalse(chosen.nextHostComposing)
+
+        // Switching from hardware composing to soft floating label clears the old host composing region once
+        val switchedToSoft = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.FLOATING_LABEL,
+            hostComposing = true,
+            committed = "",
+            preedit = "nih",
+            isPackageSwitcher = false,
+        )
+        assertNull(switchedToSoft.commitText)
+        assertTrue(switchedToSoft.clearHostComposing)
+        assertNull(switchedToSoft.setComposingText)
+        assertFalse(switchedToSoft.nextHostComposing)
+
+        // Hardware composing keeps setComposingText as before
+        val hw = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = PreeditPresentation.EDITOR_COMPOSING,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertNull(hw.commitText)
+        assertFalse(hw.clearHostComposing)
+        assertEquals("ni", hw.setComposingText)
+        assertTrue(hw.nextHostComposing)
+    }
+
+    @Test
+    fun `trap1 selection replacement advances expected caret from selection min`() {
+        val selected = ExpectedSelectionState.initial(2, 6)
+        val afterWord = selected.recordCommit(insertedUtf16Length = 1)
+        assertEquals(EditorSelection(3, 3), afterWord.expected)
+        val decision = KeytaoEditorPolicy.reconcileSelectionUpdate(
+            state = afterWord,
+            oldSel = EditorSelection(2, 6),
+            newSel = EditorSelection(3, 3),
+        )
+        assertFalse(decision.isForeignMove)
+        assertTrue(decision.nextState.pending.isEmpty())
+
+        // Reversed selection (6..2) also collapses to min(6, 2) + len
+        val reversed = ExpectedSelectionState.initial(6, 2).recordCommit(2)
+        assertEquals(EditorSelection(4, 4), reversed.expected)
+    }
+
+    @Test
+    fun `trap5 same field restart right after commit keeps floating code while field change drops it`() {
+        val afterCommit = ExpectedSelectionState.initial(4, 4).recordCommit(1)
+        assertTrue(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                selectionState = afterCommit,
+                initialSel = EditorSelection(5, 5),
+                msSinceLastCommit = 20L,
+            ),
+        )
+        // WebView restart with unknown initialSelStart = -1 right after commit keeps code
+        assertTrue(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                selectionState = afterCommit,
+                initialSel = EditorSelection.UNKNOWN,
+                msSinceLastCommit = 30L,
+            ),
+        )
+        // Switching to a different input field drops code
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = false,
+                hasFloatingPreedit = true,
+                sameEditor = false,
+                selectionState = afterCommit,
+                initialSel = EditorSelection(0, 0),
+                msSinceLastCommit = 20L,
+            ),
+        )
+        // Restart in same WebView jumping to a different input (caret 0 != expected 5) drops code
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                selectionState = afterCommit,
+                initialSel = EditorSelection(0, 0),
+                msSinceLastCommit = 20L,
+            ),
+        )
+        // Unrelated restart with no recent commit drops code
+        assertFalse(
+            KeytaoEditorPolicy.shouldKeepFloatingCompositionOnRestart(
+                restarting = true,
+                hasFloatingPreedit = true,
+                sameEditor = true,
+                selectionState = ExpectedSelectionState.initial(4, 4),
+                initialSel = EditorSelection(4, 4),
+                msSinceLastCommit = 2_000L,
+            ),
+        )
+    }
+
     private fun backspace(
         hasComposition: Boolean = false,
         inputType: Int = InputType.TYPE_CLASS_TEXT,

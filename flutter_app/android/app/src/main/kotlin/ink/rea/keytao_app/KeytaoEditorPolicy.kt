@@ -27,6 +27,87 @@ internal data class TextUnitRange(
     val endExclusive: Int,
 )
 
+internal enum class PreeditPresentation {
+    FLOATING_LABEL,
+    EDITOR_COMPOSING,
+}
+
+internal data class EditorSelection(
+    val start: Int = -1,
+    val end: Int = -1,
+) {
+    val isKnown: Boolean get() = start >= 0 && end >= 0
+    val isCollapsed: Boolean get() = isKnown && start == end
+    val min: Int get() = minOf(start, end)
+    val max: Int get() = maxOf(start, end)
+
+    companion object {
+        val UNKNOWN = EditorSelection(-1, -1)
+    }
+}
+
+internal data class PendingSelectionStep(
+    val expectedAfter: EditorSelection,
+    val delta: Int?,
+)
+
+internal data class ExpectedSelectionState(
+    val confirmed: EditorSelection = EditorSelection.UNKNOWN,
+    val expected: EditorSelection = EditorSelection.UNKNOWN,
+    val pending: List<PendingSelectionStep> = emptyList(),
+) {
+    fun recordCommit(insertedUtf16Length: Int, deletedBeforeUtf16Length: Int = 0): ExpectedSelectionState {
+        val insertLen = insertedUtf16Length.coerceAtLeast(0)
+        val deleteLen = deletedBeforeUtf16Length.coerceAtLeast(0)
+        val delta = insertLen - deleteLen
+        val nextExpected = if (expected.isKnown) {
+            val pos = (expected.min - deleteLen + insertLen).coerceAtLeast(0)
+            EditorSelection(pos, pos)
+        } else {
+            EditorSelection.UNKNOWN
+        }
+        val nextPending = (pending + PendingSelectionStep(nextExpected, delta)).takeLast(MAX_PENDING_STEPS)
+        return copy(expected = nextExpected, pending = nextPending)
+    }
+
+    fun recordDeleteBefore(deletedUtf16Length: Int): ExpectedSelectionState {
+        if (deletedUtf16Length <= 0) return this
+        return recordCommit(insertedUtf16Length = 0, deletedBeforeUtf16Length = deletedUtf16Length)
+    }
+
+    fun recordSetSelection(start: Int, end: Int): ExpectedSelectionState {
+        val target = EditorSelection(start, end)
+        if (!target.isKnown) return recordUnknownMutation()
+        val nextPending = (pending + PendingSelectionStep(target, delta = null)).takeLast(MAX_PENDING_STEPS)
+        return copy(expected = target, pending = nextPending)
+    }
+
+    fun recordUnknownMutation(): ExpectedSelectionState {
+        return copy(expected = EditorSelection.UNKNOWN, pending = emptyList())
+    }
+
+    companion object {
+        const val MAX_PENDING_STEPS = 32
+
+        fun initial(start: Int, end: Int): ExpectedSelectionState {
+            val sel = if (start >= 0 && end >= 0) EditorSelection(start, end) else EditorSelection.UNKNOWN
+            return ExpectedSelectionState(confirmed = sel, expected = sel, pending = emptyList())
+        }
+    }
+}
+
+internal data class SelectionUpdateDecision(
+    val nextState: ExpectedSelectionState,
+    val isForeignMove: Boolean,
+)
+
+internal data class EditorComposingAction(
+    val commitText: String?,
+    val clearHostComposing: Boolean,
+    val setComposingText: String?,
+    val nextHostComposing: Boolean,
+)
+
 /**
  * What the editor told us it does not want us to do with the text it receives.
  *
@@ -317,6 +398,200 @@ internal object KeytaoEditorPolicy {
     fun isMultilineTextEditor(inputType: Int): Boolean {
         return inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
             inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
+    }
+
+    /**
+     * Reconciles an asynchronous `onUpdateSelection` report against our own pending
+     * editor mutations when no composing region exists in the text field.
+     *
+     * Modeled after LatinIME's `RichInputConnection.isBelatedExpectedUpdate`:
+     * belated or coalesced reports from our own earlier commits (such as 顶功
+     * commit+preedit or fast multi-commit bursts) are consumed without marking the
+     * move foreign, while a move away from `expected` or an unexpected caret jump
+     * drops the open floating code.
+     */
+    fun reconcileSelectionUpdate(
+        state: ExpectedSelectionState,
+        oldSel: EditorSelection,
+        newSel: EditorSelection,
+    ): SelectionUpdateDecision {
+        if (!newSel.isKnown) {
+            return SelectionUpdateDecision(nextState = state, isForeignMove = false)
+        }
+        // Moving away from our already-reached expected position is always foreign,
+        // even if the destination happens to match an earlier pending offset.
+        if (state.expected.isKnown && oldSel == state.expected && newSel != state.expected) {
+            return SelectionUpdateDecision(
+                nextState = ExpectedSelectionState(confirmed = newSel, expected = newSel, pending = emptyList()),
+                isForeignMove = true,
+            )
+        }
+        // Caught up to our latest expected selection.
+        if (state.expected.isKnown && newSel == state.expected) {
+            return SelectionUpdateDecision(
+                nextState = ExpectedSelectionState(confirmed = newSel, expected = newSel, pending = emptyList()),
+                isForeignMove = false,
+            )
+        }
+        if (state.expected.isKnown) {
+            val matchIndex = state.pending.indexOfFirst { it.expectedAfter == newSel }
+            if (matchIndex >= 0) {
+                return SelectionUpdateDecision(
+                    nextState = state.copy(
+                        confirmed = newSel,
+                        pending = state.pending.drop(matchIndex + 1),
+                    ),
+                    isForeignMove = false,
+                )
+            }
+            // A duplicate report of the pre-edit selection arriving while our edits are still in flight.
+            if (state.pending.isNotEmpty() && newSel == state.confirmed && oldSel == state.confirmed) {
+                return SelectionUpdateDecision(nextState = state, isForeignMove = false)
+            }
+            return SelectionUpdateDecision(
+                nextState = ExpectedSelectionState(confirmed = newSel, expected = newSel, pending = emptyList()),
+                isForeignMove = true,
+            )
+        }
+        // Expected selection is unknown (e.g. initialSelStart == -1 or after an untrackable host key).
+        if (!oldSel.isKnown) {
+            // First reveal of the caret position.
+            val resolved = rebasePendingSteps(newSel, emptyList())
+            return SelectionUpdateDecision(nextState = resolved, isForeignMove = false)
+        }
+        if (state.pending.isNotEmpty()) {
+            if (newSel == oldSel) {
+                return SelectionUpdateDecision(
+                    nextState = rebasePendingSteps(newSel, state.pending),
+                    isForeignMove = false,
+                )
+            }
+            if (newSel.isCollapsed) {
+                var cumulativeDelta = 0
+                for (index in state.pending.indices) {
+                    val delta = state.pending[index].delta ?: break
+                    cumulativeDelta += delta
+                    val candidatePos = (oldSel.min + cumulativeDelta).coerceAtLeast(0)
+                    if (candidatePos == newSel.start) {
+                        return SelectionUpdateDecision(
+                            nextState = rebasePendingSteps(newSel, state.pending.drop(index + 1)),
+                            isForeignMove = false,
+                        )
+                    }
+                }
+            }
+            return SelectionUpdateDecision(
+                nextState = ExpectedSelectionState(confirmed = newSel, expected = newSel, pending = emptyList()),
+                isForeignMove = true,
+            )
+        }
+        // Unknown expected selection with no pending edits: unchanged old==new just reveals the caret;
+        // a real move (old != new) is foreign.
+        return SelectionUpdateDecision(
+            nextState = ExpectedSelectionState(confirmed = newSel, expected = newSel, pending = emptyList()),
+            isForeignMove = newSel != oldSel,
+        )
+    }
+
+    private fun rebasePendingSteps(
+        confirmed: EditorSelection,
+        remaining: List<PendingSelectionStep>,
+    ): ExpectedSelectionState {
+        var cursor = confirmed
+        val rebased = ArrayList<PendingSelectionStep>(remaining.size)
+        for (step in remaining) {
+            cursor = when {
+                step.delta != null && cursor.isKnown -> {
+                    val pos = (cursor.min + step.delta).coerceAtLeast(0)
+                    EditorSelection(pos, pos)
+                }
+                step.expectedAfter.isKnown -> step.expectedAfter
+                else -> EditorSelection.UNKNOWN
+            }
+            rebased.add(PendingSelectionStep(expectedAfter = cursor, delta = step.delta))
+        }
+        return ExpectedSelectionState(
+            confirmed = confirmed,
+            expected = cursor,
+            pending = rebased,
+        )
+    }
+
+    /**
+     * Decides what `InputConnection` edits `applyState` may perform.
+     *
+     * In [PreeditPresentation.FLOATING_LABEL] mode the code never enters the text
+     * field: no `setComposingText` is emitted, and clearing an empty code never
+     * emits `commitText("", 1)` unless an old host composing span is still active
+     * (e.g. after switching from a hardware keyboard). A user selection is therefore
+     * only ever replaced by a real committed word.
+     */
+    fun resolveEditorComposingAction(
+        presentation: PreeditPresentation,
+        hostComposing: Boolean,
+        committed: String,
+        preedit: String,
+        isPackageSwitcher: Boolean,
+    ): EditorComposingAction {
+        val commitText = committed.takeIf { it.isNotEmpty() }
+        val composingAfterCommit = hostComposing && commitText == null
+        if (isPackageSwitcher) {
+            return EditorComposingAction(
+                commitText = commitText,
+                clearHostComposing = false,
+                setComposingText = null,
+                nextHostComposing = composingAfterCommit,
+            )
+        }
+        return when (presentation) {
+            PreeditPresentation.FLOATING_LABEL -> EditorComposingAction(
+                commitText = commitText,
+                clearHostComposing = composingAfterCommit,
+                setComposingText = null,
+                nextHostComposing = false,
+            )
+            PreeditPresentation.EDITOR_COMPOSING -> if (preedit.isNotEmpty()) {
+                EditorComposingAction(
+                    commitText = commitText,
+                    clearHostComposing = false,
+                    setComposingText = preedit,
+                    nextHostComposing = true,
+                )
+            } else {
+                EditorComposingAction(
+                    commitText = commitText,
+                    clearHostComposing = composingAfterCommit,
+                    setComposingText = null,
+                    nextHostComposing = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * Some apps and WebViews call `restartInput` right after a `commitText`.
+     * When a 顶功 key both commits a word and opens the next floating code, a
+     * same-field restart caused by that commit must not wipe the new floating code.
+     */
+    fun shouldKeepFloatingCompositionOnRestart(
+        restarting: Boolean,
+        hasFloatingPreedit: Boolean,
+        sameEditor: Boolean,
+        selectionState: ExpectedSelectionState,
+        initialSel: EditorSelection,
+        msSinceLastCommit: Long,
+    ): Boolean {
+        if (!restarting || !hasFloatingPreedit || !sameEditor) return false
+        val causedByRecentCommit = selectionState.pending.isNotEmpty() || msSinceLastCommit in 0L..350L
+        if (!causedByRecentCommit) return false
+        if (!initialSel.isKnown) return true
+        if (selectionState.expected.isKnown) {
+            if (initialSel == selectionState.expected) return true
+            if (selectionState.pending.any { it.expectedAfter == initialSel }) return true
+            if (selectionState.pending.isNotEmpty() && initialSel == selectionState.confirmed) return true
+            return false
+        }
+        return true
     }
 
     private fun rangesOverlap(left: TextUnitRange, right: TextUnitRange): Boolean {
