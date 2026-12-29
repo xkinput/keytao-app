@@ -1,0 +1,182 @@
+--- a/lua/kagiroi/kagiroi_viterbi.lua
++++ b/lua/kagiroi/kagiroi_viterbi.lua
+@@ -694,10 +694,17 @@
+     end
+ end
+ 
+-function Module:clear()
++function Module:clear_lattice()
+     self.lattice = {}
++    self.start_index_by_col = {}
+     self.surface = ""
++    self.surface_len = 0
+     self.bos = nil
++    self.eos = nil
++end
++
++function Module:clear()
++    self:clear_lattice()
+     if self.lookup_cache_size > 0 then
+         self.lookup_cache = lru.new(self.lookup_cache_size)
+     end
+@@ -715,11 +722,11 @@
+         start_index_by_col = {},
+         search_beam_width = 50,
+         lookup_cache = nil,
+-        lookup_cache_size = 50000,
++        lookup_cache_size = 512,
+         bos = nil,
+         eos = nil,
+         matrix_cache = nil,
+-        matrix_cache_size = 1000,
++        matrix_cache_size = 256,
+         surface = "",
+         surface_len = 0,
+         query_userdict = function(input)
+--- a/lua/kagiroi/kagiroi_translator.lua
++++ b/lua/kagiroi/kagiroi_translator.lua
+@@ -40,6 +40,7 @@
+             return Opencc("kagiroi_h2k.json")
+     end)
+     env.mem = Memory(env.engine, Schema('kagiroi'))
++    pcall(collectgarbage, "incremental", 120, 150, 13)
+     env.viterbi = viterbi.new(env)
+     -- Update the user dict when our candidate is committed.
+     env.mem:memorize(function(commit)
+@@ -97,6 +98,16 @@
+     env.delete_notifier = env.engine.context.delete_notifier:connect(function(ctx)
+         env.viterbi:clear()
+     end, 0)
++    env.commit_notifier = env.engine.context.commit_notifier:connect(function(ctx)
++        if env.viterbi and env.viterbi.surface ~= "" then
++            env.viterbi:clear_lattice()
++        end
++    end)
++    env.update_notifier = env.engine.context.update_notifier:connect(function(ctx)
++        if ctx.input == "" and env.viterbi and env.viterbi.surface ~= "" then
++            env.viterbi:clear_lattice()
++        end
++    end)
+ 
+     env.tag = env.engine.schema.config:get_string("kagiroi/tag") or ""
+     env.mapping_projection = Projection(env.engine.schema.config:get_list('kagiroi/translator/input_mapping'))
+@@ -111,6 +122,8 @@
+     env.mem:disconnect()
+     env.pseudo_xlator = nil
+     env.delete_notifier:disconnect()
++    env.commit_notifier:disconnect()
++    env.update_notifier:disconnect()
+     env.viterbi = nil
+     collectgarbage()
+ end
+--- a/lua/kagiroi/kagiroi_kana_speller.lua
++++ b/lua/kagiroi/kagiroi_kana_speller.lua
+@@ -8,6 +8,7 @@
+ local XK_BackSpace = 0xff08
+ local Top = {}
+ local kagiroi = require("kagiroi/kagiroi")
++local lru = require("kagiroi/lru")
+ 
+ local nfc_map = {
+     ["か゛"] = "が",
+@@ -57,7 +58,7 @@
+     env.alphabet = env.engine.schema.config:get_string("kagiroi/speller/alphabet") or "zyxwvutsrqponmlkjihgfedcba-;"
+     env.gikun_delimiter = env.engine.schema.config:get_string("kagiroi/gikun/alphabet")
+     env.roma2hira_xlator = Component.Translator(env.engine, Schema(env.layout), "translator", "script_translator")
+-    env.kana_speller_cache = {}
++    env.kana_speller_cache = lru.new(256)
+ 
+     -- clean broken bytes & justify caret position
+     local last_caret_pos = 0
+@@ -101,6 +102,7 @@
+ 
+ function Top.fini(env)
+     env.roma2hira_xlator = nil
++    env.kana_speller_cache = nil
+     env.update_notifier:disconnect()
+     collectgarbage()
+ end
+@@ -157,8 +159,9 @@
+ end
+ 
+ function Top.query_roma2hira_xlator(input, env)
+-    if env.kana_speller_cache[input] then
+-        return env.kana_speller_cache[input]
++    local cached = env.kana_speller_cache:get(input)
++    if cached then
++        return cached
+     end
+     local pseudo_seg = Segment(0, #input)
+     pseudo_seg.tags = Set {"kagiroi"}
+@@ -166,7 +169,9 @@
+     if xlation then
+         local nxt, thisobj = xlation:iter()
+         local cand = nxt(thisobj)
+-        env.kana_speller_cache[input] = cand
++        if cand then
++            env.kana_speller_cache:set(input, cand)
++        end
+         return cand
+     end
+     return nil
+--- a/lua/kagiroi/kagiroi_flick_speller.lua
++++ b/lua/kagiroi/kagiroi_flick_speller.lua
+@@ -10,6 +10,7 @@
+ local XK_BackSpace = 0xff08
+ local Top = {}
+ local kagiroi = require("kagiroi/kagiroi")
++local lru = require("kagiroi/lru")
+ 
+ local function get_alphabet_suffix(text, alphabet)
+     local suffix = ""
+@@ -28,7 +29,7 @@
+     env.alphabet = "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"
+     env.gikun_delimiter = "X"
+     env.roma2hira_xlator = Component.Translator(env.engine, Schema("kagiroi_flick"), "translator", "script_translator")
+-    env.kana_speller_cache = {}
++    env.kana_speller_cache = lru.new(256)
+     -- clean broken bytes & justify caret position
+     local last_caret_pos = 0
+     env.update_notifier = env.engine.context.update_notifier:connect(function(ctx)
+@@ -57,6 +58,7 @@
+ 
+ function Top.fini(env)
+     env.roma2hira_xlator = nil
++    env.kana_speller_cache = nil
+     env.update_notifier:disconnect()
+     collectgarbage()
+ end
+@@ -107,8 +109,9 @@
+ end
+ 
+ function Top.query_roma2hira_xlator(input, env)
+-    if env.kana_speller_cache[input] then
+-        return env.kana_speller_cache[input]
++    local cached = env.kana_speller_cache:get(input)
++    if cached then
++        return cached
+     end
+     local pseudo_seg = Segment(0, #input)
+     pseudo_seg.tags = Set{"kagiroi"}
+@@ -116,7 +119,9 @@
+     if xlation then
+         local nxt, thisobj = xlation:iter()
+         local cand = nxt(thisobj)
+-        env.kana_speller_cache[input] = cand
++        if cand then
++            env.kana_speller_cache:set(input, cand)
++        end
+         return cand
+     end
+     return nil
+--- a/kagiroi.yaml
++++ b/kagiroi.yaml
+@@ -1,6 +1,8 @@
+ key_bindings:
+   paging_with_minus_equal:
+     __append:
++      # KeyTao's default pages with - in every menu, but ー is typed with -
++      - { when: has_menu, accept: minus, send: minus }
+       # - means Page_Up only when paging
+       - { when: paging, accept: minus, send: Page_Up }
+       - { when: has_menu, accept: equal, send: Page_Down }

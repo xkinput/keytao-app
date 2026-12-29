@@ -40,6 +40,7 @@ import {
 } from "./lib/tinyasr-packs.mjs"
 import {
   FIXED_KAGIROI_FLICK_DICT,
+  KAGIROI_PATCH_PATH,
   FORBIDDEN_SHARED_FILES,
   KEYTAO_MODIFICATION_DATE,
   PINNED_SCHEME_SOURCES,
@@ -2731,6 +2732,20 @@ function buildMockArchiveFromFileList(prefix, fileList, overrides) {
   return buildTestZipBuffer(entries)
 }
 
+// The upstream lines that the real patch expects, at their line numbers.
+function patchedFileFixtures(patchPath) {
+  const files = {}
+  let lines
+  for (const line of fs.readFileSync(patchPath, "utf8").split("\n")) {
+    const file = line.match(/^--- a\/(.+)$/)
+    const hunk = line.match(/^@@ -(\d+)/)
+    if (file) lines = files[file[1]] = []
+    else if (hunk) while (lines.length < Number(hunk[1]) - 1) lines.push(`-- line ${lines.length + 1}`)
+    else if (lines && /^[ -]/.test(line)) lines.push(line.slice(1))
+  }
+  return Object.fromEntries(Object.entries(files).map(([name, text]) => [name, `${text.join("\n")}\n`]))
+}
+
 test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind librime major.minor, publish corresponding sources, stay deterministic, and preserve older librime entries", async () => {
   const librimeVersion = readPinnedLibrimeVersion()
   const majorMinor = librimeMajorMinor(librimeVersion)
@@ -2754,6 +2769,7 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
   assert.match(FIXED_KAGIROI_FLICK_DICT, /^っ\tつ\^$/m)
   assert.match(FIXED_KAGIROI_FLICK_DICT, /^で\tて\^$/m)
 
+  const kagiroiFixtures = patchedFileFixtures(KAGIROI_PATCH_PATH)
   const kagMainZip = buildMockArchiveFromFileList(
     `rime-kagiroi-${specs.kagiroi.commit}`,
     REAL_PINNED_ARCHIVE_FILES.kagiroiMain,
@@ -2789,7 +2805,7 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
       "kagiroi_romaji.schema.yaml": "schema:\n  schema_id: kagiroi_romaji\n",
       "kagiroi_matrix.schema.yaml": "schema:\n  schema_id: kagiroi_matrix\n",
       "kagiroi_custom_phrases.txt": "# phrases\n",
-      "lua/kagiroi/kagiroi_translator.lua": "return {}\n",
+      ...kagiroiFixtures,
       "opencc/kagiroi_h2k.json": "{}\n",
     }
   )
@@ -2809,7 +2825,7 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
         "",
       ].join("\n"),
       "kagiroi_flick.dict.yaml": "corrupted upstream\n",
-      "lua/kagiroi/kagiroi_flick_speller.lua": "return {}\n",
+      ...kagiroiFixtures,
     }
   )
   const jarZip = buildMockArchiveFromFileList(
@@ -2916,7 +2932,7 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
 
   assertReleasedAppManifestCompatibility(run1)
   assert.equal(deployCalls, 2)
-  assert.equal(verifyCalls, 3)
+  assert.equal(verifyCalls, 4)
   assert.equal(downloadCalls, 5)
   const kagId = specs.kagiroi.manifestId
   const jarId = specs.jaroomaji.manifestId
@@ -2974,6 +2990,9 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
   const kagSchema = readZipFileWithUnzip(kagBuf, "kagiroi.schema.yaml")
   assert.ok(!kagSchema.includes("kagiroi_matrix"))
   assert.ok(kagSchema.includes("kagiroi_romaji"))
+  assert.ok(readZipFileWithUnzip(kagBuf, "kagiroi.yaml").includes("accept: minus, send: minus"))
+  assert.ok(readZipFileWithUnzip(kagBuf, "lua/kagiroi/kagiroi_viterbi.lua").includes("clear_lattice"))
+  assert.ok(readZipFileWithUnzip(kagBuf, "lua/kagiroi/kagiroi_flick_speller.lua").includes("lru.new(256)"))
   const kagFlickSchema = readZipFileWithUnzip(kagBuf, "kagiroi_flick.schema.yaml")
   assert.ok(kagFlickSchema.includes('uppercase: ""'))
   assert.ok(kagFlickSchema.includes("- kagiroi\n"))
@@ -2984,6 +3003,7 @@ test("prebuilt kagiroi, jaroomaji, and bopomofo packages collect licenses, bind 
   assert.ok(kagSrcEntries.includes("modified/kagiroi.schema.yaml"))
   assert.ok(kagSrcEntries.includes("build-scripts/scripts/lib/prebuilt-schemes.mjs"))
   assert.ok(kagSrcEntries.includes("build-scripts/scripts/rime-deploy.c"))
+  assert.ok(kagSrcEntries.includes("build-scripts/scripts/lib/patches/kagiroi.patch"))
 
   // Inspect jaroomaji zip contents
   const jarBuf = storage.objects.get(specs.jaroomaji.key).buffer
