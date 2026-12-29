@@ -7,6 +7,7 @@ import '../rust/api/types.dart';
 import 'features/ai/plans.dart';
 import 'app_icons.dart';
 import 'components/components.dart';
+import 'update_notes.dart';
 
 /// Everything that is waiting for the user, above the content of every main
 /// page.
@@ -147,9 +148,7 @@ class AppUpdateView {
           child: SelectionArea(
             child: Text(
               error,
-              style: AppType.body.copyWith(
-                color: AppPalette.of(context).error,
-              ),
+              style: AppType.body.copyWith(color: AppPalette.of(context).error),
             ),
           ),
         ),
@@ -228,18 +227,75 @@ class AppUpdateView {
   }
 }
 
+/// Shows the update dialog for both the notice banner and 检查更新.
+Future<void> showAppUpdateDialog(
+  BuildContext context,
+  AppController controller, [
+  AppUpdateDto? initial,
+]) => showAppDialog<void>(
+  context,
+  builder: (context) => ListenableBuilder(
+    listenable: controller,
+    builder: (context, _) {
+      final update = controller.appUpdate ?? initial;
+      if (update == null) return const SizedBox.shrink();
+      final view = AppUpdateView(context, controller, update);
+      final notes = update.notes.trim();
+      return DialogPane(
+        title: AppStrings.appUpdate,
+        actions: [
+          AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
+          ...view.actions(dialog: true).reversed,
+        ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s16,
+          children: [
+            Row(
+              spacing: AppSpace.s12,
+              children: [
+                Expanded(
+                  child: Text(
+                    view.version,
+                    style: AppType.body
+                        .merge(AppType.tabular)
+                        .copyWith(color: AppPalette.of(context).muted),
+                  ),
+                ),
+                StatusBadge(view.runtime),
+              ],
+            ),
+            ?view.details(),
+            if (notes.isNotEmpty) UpdateNotes(notes),
+          ],
+        ),
+      );
+    },
+  ),
+);
+
 class AppUpdateBanner extends StatelessWidget {
   const AppUpdateBanner({super.key, required this.controller});
   final AppController controller;
 
   @override
   Widget build(BuildContext context) {
-    final view = AppUpdateView(context, controller, controller.appUpdate!);
+    final update = controller.appUpdate!;
+    final view = AppUpdateView(context, controller, update);
+    final actions = [...view.actions()];
+    if (update.notes.trim().isNotEmpty) {
+      final changelog = AppButton(
+        AppStrings.changelog,
+        onPress: () => showAppUpdateDialog(context, controller, update),
+      );
+      actions.insert(actions.isEmpty ? 0 : 1, changelog);
+    }
     return NoticeBanner(
       icon: AppIcons.circleArrowUp,
       title: AppStrings.appUpdate,
       description: view.version,
-      actions: view.actions(),
+      actions: actions,
       child: controller.appUpdateBusy ? _below(view.details()) : view.details(),
     );
   }
