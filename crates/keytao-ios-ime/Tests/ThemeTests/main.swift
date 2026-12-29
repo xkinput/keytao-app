@@ -249,6 +249,16 @@ for path in CommandLine.arguments.dropFirst() {
     do {
         let decoded = try JSONDecoder().decode(KeyTaoImeTheme.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
         expect(decoded.font.effectiveFile == nil, "\(path) should not have effectiveFile")
+        let kb = decoded.mobile.keyboard
+        expect(kb.functionCommands?.contains("reset") == true, "\(path) functionCommands should include reset")
+        expect(kb.functionCommands?.contains("keyboardPicker") == true, "\(path) functionCommands should include keyboardPicker")
+        expect(kb.functionCommands?.contains("nextInputMethod") == true, "\(path) functionCommands should include nextInputMethod")
+        for cmd in ["mode", "keyboardMode", "space", "enter", "backspace", "reset", "keyboardPicker", "nextInputMethod"] {
+            expect(kb.isFunctionCommand(cmd), "\(path) should classify \(cmd) as function")
+        }
+        for cmd in ["input", "directInput", "rimeInput", "shift", "unknown"] {
+            expect(!kb.isFunctionCommand(cmd), "\(path) should classify \(cmd) as non-function")
+        }
     } catch {
         print("FAIL: \(path): \(error)")
         exit(1)

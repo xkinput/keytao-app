@@ -1591,6 +1591,73 @@ void main() {
     variant: platform,
   );
 
+  testWidgets('mobile keyboard preview reads functionCommands from theme for reset and globe keys', (tester) async {
+    final baseTheme = jsonDecode(
+      File('../crates/keytao-theme/tests/fixtures/default-ios-light.json').readAsStringSync(),
+    ) as Map<String, dynamic>;
+    final funcBg = themePreviewColor(
+      baseTheme['mobile']['keyboard']['keyTypes']['function']['background'] as Map<String, dynamic>,
+    );
+    final charBg = themePreviewColor(
+      baseTheme['mobile']['keyboard']['key']['background'] as Map<String, dynamic>,
+    );
+    expect(funcBg, isNot(equals(charBg)));
+
+    final layout = <String, dynamic>{
+      'id': 'test.function_commands',
+      'name': 'Test',
+      'height': 220.0,
+      'rows': [
+        [
+          {'label': '一', 'value': 'h', 'rimeValue': 'h'},
+          {'label': '重输', 'action': {'type': 'reset'}},
+          {'label': '切', 'action': {'type': 'nextInputMethod'}},
+          {'label': '球', 'action': {'type': 'keyboardPicker'}},
+          {'label': '⌫', 'action': {'type': 'backspace'}},
+        ],
+      ],
+    };
+
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.ios,
+        home: FScaffold(
+          childPad: false,
+          child: SizedBox(
+            width: 390,
+            child: MobileKeyboardPreview(
+              theme: baseTheme,
+              schemeName: '五笔画',
+              layoutOverride: layout,
+              asciiMode: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Color? backgroundFor(String label) {
+      final textFinder = find.text(label);
+      expect(textFinder, findsOneWidget, reason: 'missing key label $label');
+      final containers = tester.widgetList<Container>(
+        find.ancestor(of: textFinder, matching: find.byType(Container)),
+      );
+      for (final container in containers) {
+        final decoration = container.decoration;
+        if (decoration is BoxDecoration && decoration.color != null) {
+          return decoration.color;
+        }
+      }
+      return null;
+    }
+
+    expect(backgroundFor('一'), equals(charBg));
+    expect(backgroundFor('重输'), equals(funcBg));
+    expect(backgroundFor('切'), equals(funcBg));
+    expect(backgroundFor('球'), equals(funcBg));
+  });
+
   test('flutter UI sources use AppIcons instead of Material/Cupertino icons or raw keyboard icon glyphs', () {
     final uiDir = Directory('lib/src/ui');
     final forbiddenIcons = RegExp(
