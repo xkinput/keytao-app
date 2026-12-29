@@ -844,11 +844,14 @@ fn validate_rows_matrix_json(value: &Value, require_non_empty: bool) -> Result<(
     Ok(())
 }
 
-fn validate_layers_json(value: &Value) -> Result<(), String> {
+fn validate_layers_json(value: &Value, allow_null_deletions: bool) -> Result<(), String> {
     let map = value.as_object().ok_or("layers 必须是对象")?;
     for (name, layer) in map {
         if name.trim().is_empty() {
             return Err("layers 名称不能为空".into());
+        }
+        if allow_null_deletions && layer.is_null() {
+            continue;
         }
         if let Some(rows) = layer.as_object().and_then(|m| m.get("rows")) {
             validate_rows_matrix_json(rows, false)?;
@@ -857,6 +860,13 @@ fn validate_layers_json(value: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn default_layer_names() -> BTreeSet<String> {
+    resolve_mobile_layout_from_yaml_with_built_in("", false)
+        .layers
+        .into_keys()
+        .collect()
 }
 
 fn merge_variant_value(
@@ -920,12 +930,20 @@ fn merge_variant_value(
                 }
                 let target_map = target.as_object_mut().unwrap();
                 for (gk, gv) in incoming {
-                    target_map.insert(gk.clone(), gv.clone());
+                    if gv.is_null() {
+                        target_map.remove(gk);
+                    } else {
+                        target_map.insert(gk.clone(), gv.clone());
+                    }
+                }
+                if target_map.is_empty() {
+                    merged.remove("keyGroups");
                 }
             }
             "layers" => {
-                validate_layers_json(val)?;
+                validate_layers_json(val, true)?;
                 let incoming = val.as_object().unwrap();
+                let default_layers = default_layer_names();
                 let target = merged
                     .entry("layers")
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -934,7 +952,18 @@ fn merge_variant_value(
                 }
                 let target_map = target.as_object_mut().unwrap();
                 for (lk, lv) in incoming {
-                    target_map.insert(lk.clone(), lv.clone());
+                    if lv.is_null() {
+                        if default_layers.contains(lk) {
+                            target_map.insert(lk.clone(), Value::Null);
+                        } else {
+                            target_map.remove(lk);
+                        }
+                    } else {
+                        target_map.insert(lk.clone(), lv.clone());
+                    }
+                }
+                if target_map.is_empty() {
+                    merged.remove("layers");
                 }
             }
             "rows" => {
@@ -1693,7 +1722,7 @@ fn decode_keyboard_source(text: &str) -> Result<(Value, MobileLayout, Vec<String
             }
         }
         if let Some(layers) = object.get("layers").filter(|v| !v.is_null()) {
-            validate_layers_json(layers)?;
+            validate_layers_json(layers, false)?;
         }
         (version, raw_id_opt)
     };
@@ -1932,11 +1961,95 @@ pub fn import_keyboard(
     })
 }
 
+const KNOWN_META_KEYS: &[&str] = &[
+    "id",
+    "name",
+    "variantName",
+    "author",
+    "description",
+    "recommendedSchemas",
+];
+
+const KNOWN_SOURCE_TOP_KEYS: &[&str] = &[
+    "version",
+    "meta",
+    "inheritsDefaultLayers",
+    "adaptiveHeight",
+    "numberRow",
+    "keyGroups",
+    "height",
+    "keyboardHeightDp",
+    "candidateBarHeight",
+    "candidateBarHeightDp",
+    "bottomInset",
+    "keyboardBottomInsetDp",
+    "horizontalGap",
+    "horizontalGapDp",
+    "verticalGap",
+    "verticalGapDp",
+    "outerInset",
+    "outerInsetDp",
+    "maxKeyHeight",
+    "maxKeyHeightDp",
+    "symbolAutoReturn",
+    "hintAlign",
+    "bottomHintAlign",
+    "phrases",
+    "toolbarButtons",
+    "floating",
+    "rows",
+    "asciiRows",
+    "numberRows",
+    "symbolRows",
+    "layers",
+    "pages",
+    "keyboards",
+    "variants",
+    "keyboardId",
+    "keyboardHash",
+    "keyboardVariant",
+    "keyboardLastVariants",
+    "keyboardName",
+    "id",
+    "variantId",
+    "name",
+    "builtIn",
+    "author",
+    "description",
+    "recommendedSchemas",
+    "hasMnemonics",
+    "clipboardRowHeight",
+    "clipboardDeleteHitWidth",
+];
+
+fn copy_unknown_keys(target: &mut Map<String, Value>, source: Option<&Map<String, Value>>, known: &[&str]) {
+    let Some(source) = source else {
+        return;
+    };
+    for (k, v) in source {
+        if !known.contains(&k.as_str()) && !target.contains_key(k) {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 fn layout_to_source_value(
     layout: &MobileLayout,
     variant_name: Option<&str>,
     variants: Option<&Value>,
+    existing_source: Option<&Value>,
+    preserve_explicit_adaptive_height: bool,
 ) -> Result<Value, String> {
+    let default_layout = resolve_mobile_layout_from_yaml_with_built_in("", false);
+    let default_val =
+        serde_json::to_value(&default_layout).map_err(|e| format!("序列化默认布局失败: {e}"))?;
+    let can_inherit_defaults = !layout.number_rows.is_empty()
+        && !layout.symbol_rows.is_empty()
+        && default_layout
+            .layers
+            .keys()
+            .all(|k| layout.layers.contains_key(k));
+
     let mut value =
         serde_json::to_value(layout).map_err(|e| format!("序列化键盘配置失败: {e}"))?;
     let object = value
@@ -1958,9 +2071,58 @@ fn layout_to_source_value(
         "version".into(),
         Value::Number(KEYBOARD_SOURCE_VERSION.into()),
     );
-    object.insert("inheritsDefaultLayers".into(), Value::Bool(false));
+    object.insert(
+        "inheritsDefaultLayers".into(),
+        Value::Bool(can_inherit_defaults),
+    );
+
+    if preserve_explicit_adaptive_height {
+        if layout.adaptive_height {
+            object.insert("adaptiveHeight".into(), Value::Bool(true));
+        } else if existing_source.and_then(|s| s.get("adaptiveHeight")) == Some(&Value::Bool(false))
+        {
+            object.insert("adaptiveHeight".into(), Value::Bool(false));
+        }
+    }
+
+    if can_inherit_defaults {
+        for field in [
+            "numberRow",
+            "height",
+            "candidateBarHeight",
+            "bottomInset",
+            "horizontalGap",
+            "verticalGap",
+            "outerInset",
+            "maxKeyHeight",
+            "symbolAutoReturn",
+            "phrases",
+            "toolbarButtons",
+            "floating",
+            "numberRows",
+            "symbolRows",
+        ] {
+            if object.get(field) == default_val.get(field) {
+                object.remove(field);
+            }
+        }
+        if let Some(layers_obj) = object.get_mut("layers").and_then(Value::as_object_mut) {
+            let default_layers = default_val.get("layers").and_then(Value::as_object);
+            layers_obj.retain(|k, v| default_layers.and_then(|dl| dl.get(k)) != Some(v));
+            if layers_obj.is_empty() {
+                object.remove("layers");
+            }
+        }
+    }
 
     let mut meta = Map::new();
+    copy_unknown_keys(
+        &mut meta,
+        existing_source
+            .and_then(|s| s.get("meta"))
+            .and_then(Value::as_object),
+        KNOWN_META_KEYS,
+    );
     meta.insert("id".into(), Value::String(layout.id.clone()));
     meta.insert("name".into(), Value::String(layout.name.clone()));
     if let Some(vname) = variant_name.and_then(|s| validate_variant_name(Some(s))) {
@@ -1995,6 +2157,11 @@ fn layout_to_source_value(
         );
     }
     object.insert("meta".into(), Value::Object(meta));
+    copy_unknown_keys(
+        object,
+        existing_source.and_then(Value::as_object),
+        KNOWN_SOURCE_TOP_KEYS,
+    );
 
     // English rows are written only when they resolve differently from what this
     // file inherits without them, so an untouched English layer keeps following DK.
@@ -2027,6 +2194,190 @@ fn layout_to_source_value(
     Ok(value)
 }
 
+fn collect_variant_used_groups_and_layers<'a>(
+    layout: &'a MobileLayout,
+    variant_obj: Option<&Map<String, Value>>,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    fn scan_cmd<'a>(
+        cmd: Option<&'a crate::mobile_layout::MobileCommand>,
+        pending_layers: &mut Vec<&'a str>,
+    ) {
+        if let Some(c) = cmd {
+            if c.command_type == "keyboardMode" {
+                if let Some(v) = c.value.as_deref() {
+                    pending_layers.push(v);
+                }
+            }
+        }
+    }
+
+    fn scan_key<'a>(
+        key: &'a crate::mobile_layout::MobileKey,
+        used_groups: &mut BTreeSet<&'a str>,
+        pending_layers: &mut Vec<&'a str>,
+    ) {
+        if let Some(g) = key.group.as_deref() {
+            used_groups.insert(g);
+        }
+        if let Some(g) = key.mnemonic.as_ref().and_then(|m| m.group.as_deref()) {
+            used_groups.insert(g);
+        }
+        for cmd in [
+            key.action.as_ref(),
+            key.ascii_action.as_ref(),
+            key.swipe_up.as_ref(),
+            key.swipe_down.as_ref(),
+            key.swipe_left.as_ref(),
+            key.swipe_right.as_ref(),
+            key.long_press.as_ref(),
+            key.ascii_long_press.as_ref(),
+        ] {
+            scan_cmd(cmd, pending_layers);
+        }
+        for item in &key.stack {
+            scan_cmd(item.action.as_ref(), pending_layers);
+            scan_cmd(item.ascii_action.as_ref(), pending_layers);
+        }
+        for item in key.alternates.iter().chain(&key.ascii_alternates) {
+            scan_cmd(item.action.as_ref(), pending_layers);
+        }
+    }
+
+    let mut used_groups = BTreeSet::new();
+    let mut used_layers = BTreeSet::new();
+    let mut pending_layers = Vec::new();
+
+    for key in layout
+        .rows
+        .iter()
+        .chain(&layout.ascii_rows)
+        .chain(&layout.number_rows)
+        .chain(&layout.symbol_rows)
+        .flatten()
+    {
+        scan_key(key, &mut used_groups, &mut pending_layers);
+    }
+    for btn in &layout.toolbar_buttons {
+        scan_cmd(btn.action.as_ref(), &mut pending_layers);
+        scan_cmd(btn.long_press.as_ref(), &mut pending_layers);
+    }
+    if let Some(own_layers) = variant_obj
+        .and_then(|o| o.get("layers"))
+        .and_then(Value::as_object)
+    {
+        for (lname, lval) in own_layers {
+            if !lval.is_null() {
+                if let Some((k, _)) = layout.layers.get_key_value(lname.as_str()) {
+                    pending_layers.push(k.as_str());
+                }
+            }
+        }
+    }
+
+    while let Some(layer_name) = pending_layers.pop() {
+        if let Some((k, rows)) = layout.layers.get_key_value(layer_name) {
+            if used_layers.insert(k.as_str()) {
+                for key in rows.iter().flatten() {
+                    scan_key(key, &mut used_groups, &mut pending_layers);
+                }
+            }
+        }
+    }
+
+    (used_groups, used_layers)
+}
+
+fn rebase_variants_on_main_save(
+    src: &StoredKeyboard,
+    new_main_layout: &MobileLayout,
+) -> Result<Option<Value>, String> {
+    let Some(mut variants_val) = src.raw_value.get("variants").cloned() else {
+        return Ok(None);
+    };
+    let removed_groups: Vec<&str> = src
+        .main_layout
+        .key_groups
+        .keys()
+        .filter(|k| !new_main_layout.key_groups.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let removed_layers: Vec<&str> = src
+        .main_layout
+        .layers
+        .keys()
+        .filter(|k| !new_main_layout.layers.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    if removed_groups.is_empty() && removed_layers.is_empty() {
+        return Ok(Some(variants_val));
+    }
+    let Some(arr) = variants_val.as_array_mut() else {
+        return Ok(Some(variants_val));
+    };
+    for entry in arr.iter_mut() {
+        let Some(entry_obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let Some(vid) = entry_obj.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(old_variant) = src.variant(&vid) else {
+            continue;
+        };
+        let (used_groups, used_layers) =
+            collect_variant_used_groups_and_layers(&old_variant.layout, Some(entry_obj));
+
+        for g in &removed_groups {
+            if !used_groups.contains(*g) {
+                continue;
+            }
+            let already_declared = entry_obj
+                .get("keyGroups")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key(*g));
+            if !already_declared {
+                if let Some(group_def) = src.main_layout.key_groups.get(*g) {
+                    let groups_val = entry_obj
+                        .entry("keyGroups")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if !groups_val.is_object() {
+                        *groups_val = Value::Object(Map::new());
+                    }
+                    groups_val.as_object_mut().unwrap().insert(
+                        (*g).to_string(),
+                        serde_json::to_value(group_def).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+        }
+
+        for l in &removed_layers {
+            if !used_layers.contains(*l) {
+                continue;
+            }
+            let already_declared = entry_obj
+                .get("layers")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key(*l));
+            if !already_declared {
+                if let Some(layer_rows) = src.main_layout.layers.get(*l) {
+                    let layers_val = entry_obj
+                        .entry("layers")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if !layers_val.is_object() {
+                        *layers_val = Value::Object(Map::new());
+                    }
+                    layers_val.as_object_mut().unwrap().insert(
+                        (*l).to_string(),
+                        serde_json::to_value(layer_rows).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(Some(variants_val))
+}
+
 fn layout_fields_map(layout: &MobileLayout) -> Result<Map<String, Value>, String> {
     let mut value =
         serde_json::to_value(layout).map_err(|e| format!("序列化键盘配置失败: {e}"))?;
@@ -2057,6 +2408,8 @@ fn diff_variant_against_main(
     edited_layout: &MobileLayout,
     variant_id: &str,
     variant_name: &str,
+    existing_variant: Option<&Map<String, Value>>,
+    preserve_explicit_adaptive_height: bool,
 ) -> Result<Value, String> {
     let main_fields = layout_fields_map(main_layout)?;
     let edited_fields = layout_fields_map(edited_layout)?;
@@ -2064,6 +2417,22 @@ fn diff_variant_against_main(
     let mut variant = Map::new();
     variant.insert("id".into(), Value::String(variant_id.to_string()));
     variant.insert("name".into(), Value::String(variant_name.to_string()));
+
+    if preserve_explicit_adaptive_height {
+        if edited_layout.adaptive_height != main_layout.adaptive_height {
+            variant.insert(
+                "adaptiveHeight".into(),
+                Value::Bool(edited_layout.adaptive_height),
+            );
+        } else if existing_variant.and_then(|v| v.get("adaptiveHeight"))
+            == Some(&Value::Bool(edited_layout.adaptive_height))
+        {
+            variant.insert(
+                "adaptiveHeight".into(),
+                Value::Bool(edited_layout.adaptive_height),
+            );
+        }
+    }
 
     if edited_layout.recommended_schemas != main_layout.recommended_schemas {
         variant.insert(
@@ -2078,7 +2447,7 @@ fn diff_variant_against_main(
         );
     }
 
-    // keyGroups: merged by key, store only entries that differ from main.
+    // keyGroups: merged by key; store differing entries and null tombstones for deletions.
     let mut diff_groups = Map::new();
     for (k, v) in &edited_layout.key_groups {
         if main_layout.key_groups.get(k) != Some(v) {
@@ -2088,24 +2457,35 @@ fn diff_variant_against_main(
             );
         }
     }
+    for k in main_layout.key_groups.keys() {
+        if !edited_layout.key_groups.contains_key(k) {
+            diff_groups.insert(k.clone(), Value::Null);
+        }
+    }
     if !diff_groups.is_empty() {
         variant.insert("keyGroups".into(), Value::Object(diff_groups));
     }
 
-    // layers: merged by key, store only entries that differ from main.
-    let main_layers = main_fields
-        .get("layers")
-        .and_then(Value::as_object);
-    if let Some(edited_layers) = edited_fields.get("layers").and_then(Value::as_object) {
-        let mut diff_layers = Map::new();
+    // layers: merged by key; store differing entries and null tombstones for deletions.
+    let main_layers = main_fields.get("layers").and_then(Value::as_object);
+    let edited_layers = edited_fields.get("layers").and_then(Value::as_object);
+    let mut diff_layers = Map::new();
+    if let Some(edited_layers) = edited_layers {
         for (k, v) in edited_layers {
             if main_layers.and_then(|m| m.get(k)) != Some(v) {
                 diff_layers.insert(k.clone(), v.clone());
             }
         }
-        if !diff_layers.is_empty() {
-            variant.insert("layers".into(), Value::Object(diff_layers));
+    }
+    if let Some(main_layers) = main_layers {
+        for k in main_layers.keys() {
+            if !edited_layers.is_some_and(|m| m.contains_key(k)) {
+                diff_layers.insert(k.clone(), Value::Null);
+            }
         }
+    }
+    if !diff_layers.is_empty() {
+        variant.insert("layers".into(), Value::Object(diff_layers));
     }
 
     for field in [
@@ -2163,6 +2543,7 @@ fn diff_variant_against_main(
         }
     }
 
+    copy_unknown_keys(&mut variant, existing_variant, KNOWN_SOURCE_TOP_KEYS);
     Ok(Value::Object(variant))
 }
 
@@ -2261,8 +2642,10 @@ pub fn save_keyboard_document(
     }
     layout.id = final_id.clone();
     layout.built_in = false;
-    layout.adaptive_height = false;
-    crate::mobile_layout::sanitize_layout_key_gaps(&mut layout);
+    if forked {
+        layout.adaptive_height = false;
+    }
+    let layout = crate::mobile_layout::sanitize(layout);
 
     let resolved_target_variant: Option<String> = if let Some(src) = source {
         if src.has_variants() {
@@ -2302,6 +2685,26 @@ pub fn save_keyboard_document(
                 if let Some(meta_obj) = meta.as_object_mut() {
                     meta_obj.insert("id".into(), Value::String(final_id.clone()));
                     meta_obj.insert("name".into(), Value::String(layout.name.clone()));
+                    if let Some(desc) = layout
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        meta_obj.insert("description".into(), Value::String(desc.to_string()));
+                    } else {
+                        meta_obj.remove("description");
+                    }
+                    if let Some(author) = layout
+                        .author
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        meta_obj.insert("author".into(), Value::String(author.to_string()));
+                    } else {
+                        meta_obj.remove("author");
+                    }
                 }
             }
             let main_merged = strip_source_non_merged_fields(&doc);
@@ -2309,12 +2712,24 @@ pub fn save_keyboard_document(
             let mut main_resolved = resolve_mobile_layout_from_yaml_with_built_in(&main_yaml, false);
             main_resolved.id = final_id.clone();
 
+            let existing_variant = doc
+                .get("variants")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(target_var_id))
+                })
+                .and_then(Value::as_object)
+                .cloned();
+
             let new_variant_entry = diff_variant_against_main(
                 &main_merged,
                 &main_resolved,
                 &layout,
                 target_var_id,
                 &target_variant.name,
+                existing_variant.as_ref(),
+                !forked,
             )?;
 
             let variants_arr = doc
@@ -2330,18 +2745,29 @@ pub fn save_keyboard_document(
             doc
         }
         // Saving the main keyboard of an existing (or forked) multi-variant keyboard:
-        // leave variants and meta.variantName intact.
+        // copy removed groups/layers still used by a variant into that variant, and
+        // preserve meta.variantName, adaptiveHeight, and unknown fields.
         (Some(src), Some(MAIN_VARIANT_ID)) => {
             let main_variant_name = src
                 .raw_value
                 .pointer("/meta/variantName")
                 .and_then(Value::as_str)
                 .or_else(|| src.variants.first().map(|v| v.name.as_str()));
-            let existing_variants = src.raw_value.get("variants");
-            layout_to_source_value(&layout, main_variant_name, existing_variants)?
+            let rebased_variants = rebase_variants_on_main_save(src, &layout)?;
+            let existing_src = (!forked).then_some(&src.raw_value);
+            layout_to_source_value(
+                &layout,
+                main_variant_name,
+                rebased_variants.as_ref(),
+                existing_src,
+                !forked,
+            )?
         }
         // Saving a keyboard without variants (existing, forked, or brand new).
-        _ => layout_to_source_value(&layout, None, None)?,
+        _ => {
+            let existing_src = (!forked).then(|| source.map(|s| &s.raw_value)).flatten();
+            layout_to_source_value(&layout, None, None, existing_src, !forked)?
+        }
     };
 
     let yaml =
@@ -4396,6 +4822,402 @@ rows:
             err.contains("按键行") || err.contains("空"),
             "unexpected error: {err}"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_uses_inherits_default_layers_stays_compact_and_shrinks_legacy_long_files() {
+        let (dir, path) = temp_keyboard_path("compact-save");
+
+        let count_rows_and_keys = |val: &Value| -> (usize, usize) {
+            fn count_matrix(v: &Value, r: &mut usize, k: &mut usize) {
+                if let Some(rows) = v.as_array() {
+                    for row in rows {
+                        *r += 1;
+                        if let Some(keys) = row.as_array() {
+                            *k += keys.len();
+                        }
+                    }
+                }
+            }
+            fn count_container(obj: &Map<String, Value>, r: &mut usize, k: &mut usize) {
+                for f in ["rows", "asciiRows", "numberRows", "symbolRows"] {
+                    if let Some(v) = obj.get(f) {
+                        count_matrix(v, r, k);
+                    }
+                }
+                if let Some(layers) = obj.get("layers").and_then(Value::as_object) {
+                    for lv in layers.values() {
+                        if let Some(rows) = lv.as_object().and_then(|m| m.get("rows")) {
+                            count_matrix(rows, r, k);
+                        } else {
+                            count_matrix(lv, r, k);
+                        }
+                    }
+                }
+            }
+            let (mut r, mut k) = (0, 0);
+            if let Some(obj) = val.as_object() {
+                count_container(obj, &mut r, &mut k);
+                if let Some(vars) = obj.get("variants").and_then(Value::as_array) {
+                    for v in vars {
+                        if let Some(vo) = v.as_object() {
+                            count_container(vo, &mut r, &mut k);
+                        }
+                    }
+                }
+            }
+            (r, k)
+        };
+
+        for ref_id in [
+            "keytao.qwerty26",
+            "keytao.keytao26#main",
+            "keytao.keytao26#semicolon",
+            "keytao.japanese#main",
+            "keytao.japanese#romaji",
+        ] {
+            let doc = get_keyboard_document(&path, ref_id).unwrap();
+            let mut edited: Value = serde_json::from_str(&doc.layout_json).unwrap();
+            edited["rows"][0][0]["label"] = serde_json::json!("改");
+            let saved = save_keyboard_document(&path, ref_id, &edited.to_string(), false).unwrap();
+
+            // Reload target and verify exact keys + change.
+            let target_reload_id = match ref_id.split_once('#') {
+                Some((_, v)) => format!("{}#{v}", saved.id),
+                None => saved.id.clone(),
+            };
+            let reloaded: Value = serde_json::from_str(
+                &get_keyboard_document(&path, &target_reload_id)
+                    .unwrap()
+                    .layout_json,
+            )
+            .unwrap();
+            assert_eq!(reloaded["rows"], edited["rows"], "{ref_id}: rows mismatch");
+            assert_eq!(
+                reloaded["asciiRows"], edited["asciiRows"],
+                "{ref_id}: asciiRows mismatch"
+            );
+            assert_eq!(
+                reloaded["numberRows"], edited["numberRows"],
+                "{ref_id}: numberRows mismatch"
+            );
+            assert_eq!(
+                reloaded["symbolRows"], edited["symbolRows"],
+                "{ref_id}: symbolRows mismatch"
+            );
+            assert_eq!(
+                reloaded["layers"], edited["layers"],
+                "{ref_id}: layers mismatch"
+            );
+
+            // Must be compact, shareable as text, and within market limits.
+            let exported = export_keyboard(&path, &saved.id).unwrap();
+            assert!(
+                !exported.use_file,
+                "{ref_id}: share_string too long ({} chars > {KEYBOARD_SHARE_FILE_THRESHOLD})",
+                exported.share_string.len()
+            );
+            let exported_val: Value = serde_json::from_str(&exported.json).unwrap();
+            assert_eq!(
+                exported_val["inheritsDefaultLayers"],
+                serde_json::json!(true),
+                "{ref_id}: must save with inheritsDefaultLayers: true"
+            );
+            let (rows, keys) = count_rows_and_keys(&exported_val);
+            assert!(rows <= 200, "{ref_id}: rows {rows} > 200");
+            assert!(keys <= 2000, "{ref_id}: keys {keys} > 2000");
+
+            // Clean up forked keyboard so next iteration starts fresh.
+            delete_keyboard(&path, &saved.id).unwrap();
+        }
+
+        // Changing a key inside a default layer writes that layer in full and omits untouched default layers.
+        let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+        let mut edited_layer: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        edited_layer["layers"]["symbols_math"][0][0]["label"] = serde_json::json!("±");
+        let saved_layer =
+            save_keyboard_document(&path, "keytao.qwerty26", &edited_layer.to_string(), false)
+                .unwrap();
+        let raw_saved: Value = serde_yaml::from_str(
+            &fs::read_to_string(keyboards_dir(&path).join(format!("{}.yaml", saved_layer.id)))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw_saved["inheritsDefaultLayers"], serde_json::json!(true));
+        let saved_layers = raw_saved["layers"].as_object().unwrap();
+        assert!(saved_layers.contains_key("symbols_math"));
+        assert_eq!(
+            saved_layers.len(),
+            1,
+            "untouched default layers must not be written: {:?}",
+            saved_layers.keys().collect::<Vec<_>>()
+        );
+        let reloaded_layer: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &saved_layer.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(reloaded_layer["layers"]["symbols_math"][0][0]["label"], "±");
+        assert!(reloaded_layer["layers"]["symbols_en"].is_array());
+
+        // A long-form file saved by an older App (inheritsDefaultLayers: false, all default layers materialized)
+        // shrinks to compact form on the next save while keeping identical keys.
+        let mut long_val: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        long_val["id"] = serde_json::json!("my.legacy_long");
+        long_val["name"] = serde_json::json!("Legacy Long");
+        long_val["rows"][0][0]["label"] = serde_json::json!("旧");
+        let mut long_source = long_val.clone();
+        let obj = long_source.as_object_mut().unwrap();
+        for k in [
+            "id",
+            "name",
+            "builtIn",
+            "adaptiveHeight",
+            "author",
+            "description",
+            "recommendedSchemas",
+            "hasMnemonics",
+            "clipboardRowHeight",
+            "clipboardDeleteHitWidth",
+        ] {
+            obj.remove(k);
+        }
+        obj.insert("version".into(), serde_json::json!(2));
+        obj.insert("inheritsDefaultLayers".into(), serde_json::json!(false));
+        obj.insert(
+            "meta".into(),
+            serde_json::json!({"id": "my.legacy_long", "name": "Legacy Long"}),
+        );
+        let long_yaml = serde_yaml::to_string(&long_source).unwrap();
+        assert!(long_yaml.len() > 80_000, "fixture should be long-form");
+        let long_file = keyboards_dir(&path).join("my.legacy_long.yaml");
+        fs::create_dir_all(long_file.parent().unwrap()).unwrap();
+        fs::write(&long_file, &long_yaml).unwrap();
+
+        let loaded_long = get_keyboard_document(&path, "my.legacy_long").unwrap();
+        save_keyboard_document(&path, "my.legacy_long", &loaded_long.layout_json, false).unwrap();
+        let shrunk_yaml = fs::read_to_string(&long_file).unwrap();
+        assert!(
+            shrunk_yaml.len() < 30_000,
+            "legacy long file did not shrink: {} bytes",
+            shrunk_yaml.len()
+        );
+        let exported_shrunk = export_keyboard(&path, "my.legacy_long").unwrap();
+        assert!(!exported_shrunk.use_file);
+        let reloaded_shrunk = get_keyboard_document(&path, "my.legacy_long").unwrap();
+        let reloaded_shrunk_val: Value = serde_json::from_str(&reloaded_shrunk.layout_json).unwrap();
+        assert_eq!(reloaded_shrunk_val["rows"][0][0]["label"], "旧");
+        assert_eq!(reloaded_shrunk_val["numberRows"], long_val["numberRows"]);
+        assert_eq!(reloaded_shrunk_val["layers"], long_val["layers"]);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_main_copies_removed_group_and_layer_to_variants_and_preserves_fields() {
+        let (dir, path) = temp_keyboard_path("rebase-and-preserve");
+        let kb_yaml = r##"
+version: 2
+customTopField: 42
+adaptiveHeight: true
+meta:
+  id: my.preserve
+  name: Preserve Test
+  variantName: 主
+  description: initial desc
+  author: Tester
+  customMetaField: hello
+numberRow: auto
+height: 240
+keyGroups:
+  used_g:
+    light: { background: "#112233" }
+  unused_g:
+    light: { background: "#445566" }
+layers:
+  used_l:
+    - [ { label: "L1", value: "l1", group: "used_g" } ]
+  unused_l:
+    - [ { label: "U1", value: "u1" } ]
+rows:
+  - [ { label: "a", value: "a", group: "used_g", action: { type: keyboardMode, value: used_l } } ]
+variants:
+  - id: alt
+    name: 副
+    customVariantField: ["keep-me"]
+    rows:
+      - [ { label: "b", value: "b", action: { type: keyboardMode, value: used_l } } ]
+"##;
+        let kb_file = keyboards_dir(&path).join("my.preserve.yaml");
+        fs::create_dir_all(kb_file.parent().unwrap()).unwrap();
+        fs::write(&kb_file, kb_yaml).unwrap();
+
+        // 1. Save #alt with updated description and modified key: unknown fields, adaptiveHeight, description survive.
+        let alt_doc = get_keyboard_document(&path, "my.preserve#alt").unwrap();
+        let mut alt_val: Value = serde_json::from_str(&alt_doc.layout_json).unwrap();
+        assert_eq!(alt_val["adaptiveHeight"], serde_json::json!(true));
+        alt_val["description"] = serde_json::json!("updated desc");
+        alt_val["rows"][0][0]["label"] = serde_json::json!("b2");
+        save_keyboard_document(&path, "my.preserve#alt", &alt_val.to_string(), false).unwrap();
+
+        let after_alt: Value = serde_yaml::from_str(&fs::read_to_string(&kb_file).unwrap()).unwrap();
+        assert_eq!(after_alt["customTopField"], serde_json::json!(42));
+        assert_eq!(after_alt["adaptiveHeight"], serde_json::json!(true));
+        assert_eq!(after_alt["meta"]["customMetaField"], serde_json::json!("hello"));
+        assert_eq!(after_alt["meta"]["description"], serde_json::json!("updated desc"));
+        assert_eq!(
+            after_alt["variants"][0]["customVariantField"],
+            serde_json::json!(["keep-me"])
+        );
+
+        // 2. Save #main: change height/numberRow (wanted to reach #alt), remove used_g/unused_g/used_l/unused_l.
+        //    used_l (and transitively used_g referenced inside used_l) must be copied into #alt;
+        //    unused_g and unused_l must NOT be copied; unknown fields & adaptiveHeight survive.
+        let main_doc = get_keyboard_document(&path, "my.preserve#main").unwrap();
+        let mut main_val: Value = serde_json::from_str(&main_doc.layout_json).unwrap();
+        main_val["height"] = serde_json::json!(280.0);
+        main_val["numberRow"] = serde_json::json!("hidden");
+        main_val["keyGroups"].as_object_mut().unwrap().clear();
+        main_val["layers"].as_object_mut().unwrap().remove("used_l");
+        main_val["layers"].as_object_mut().unwrap().remove("unused_l");
+        main_val["rows"][0][0]["group"] = Value::Null;
+        save_keyboard_document(&path, "my.preserve#main", &main_val.to_string(), false).unwrap();
+
+        let after_main: Value =
+            serde_yaml::from_str(&fs::read_to_string(&kb_file).unwrap()).unwrap();
+        assert_eq!(after_main["customTopField"], serde_json::json!(42));
+        assert_eq!(after_main["adaptiveHeight"], serde_json::json!(true));
+        assert_eq!(after_main["meta"]["customMetaField"], serde_json::json!("hello"));
+        assert_eq!(after_main["meta"]["description"], serde_json::json!("updated desc"));
+        assert_eq!(
+            after_main["variants"][0]["customVariantField"],
+            serde_json::json!(["keep-me"])
+        );
+
+        let reloaded_alt: Value = serde_json::from_str(
+            &get_keyboard_document(&path, "my.preserve#alt")
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(reloaded_alt["height"], serde_json::json!(280.0));
+        assert_eq!(reloaded_alt["numberRow"], serde_json::json!("hidden"));
+        assert_eq!(reloaded_alt["adaptiveHeight"], serde_json::json!(true));
+        assert!(
+            reloaded_alt["keyGroups"].get("used_g").is_some(),
+            "used_g must be copied into #alt when removed from #main"
+        );
+        assert!(
+            reloaded_alt["keyGroups"].get("unused_g").is_none(),
+            "unused_g must not be copied into #alt"
+        );
+        assert!(
+            reloaded_alt["layers"].get("used_l").is_some(),
+            "used_l must be copied into #alt when removed from #main"
+        );
+        assert!(
+            reloaded_alt["layers"].get("unused_l").is_none(),
+            "unused_l must not be copied into #alt"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_can_remove_inherited_group_and_layer_with_null_and_alpha3_reads_main() {
+        let (dir, path) = temp_keyboard_path("variant-null-delete");
+        let kb_yaml = r##"
+version: 2
+meta:
+  id: my.var_del
+  name: Variant Delete
+  variantName: 主
+keyGroups:
+  g1:
+    light: { background: "#112233" }
+layers:
+  custom_l:
+    - [ { label: "C1", value: "c1" } ]
+rows:
+  - [ { label: "m", value: "m", group: "g1" } ]
+variants:
+  - id: alt
+    name: 副
+    rows:
+      - [ { label: "a", value: "a" } ]
+"##;
+        let kb_file = keyboards_dir(&path).join("my.var_del.yaml");
+        fs::create_dir_all(kb_file.parent().unwrap()).unwrap();
+        fs::write(&kb_file, kb_yaml).unwrap();
+
+        // Remove inherited keyGroup g1, custom layer custom_l, and default layer symbols_math on #alt.
+        let alt_doc = get_keyboard_document(&path, "my.var_del#alt").unwrap();
+        let mut alt_val: Value = serde_json::from_str(&alt_doc.layout_json).unwrap();
+        assert!(alt_val["keyGroups"].get("g1").is_some());
+        assert!(alt_val["layers"].get("custom_l").is_some());
+        assert!(alt_val["layers"].get("symbols_math").is_some());
+        alt_val["keyGroups"].as_object_mut().unwrap().remove("g1");
+        alt_val["layers"].as_object_mut().unwrap().remove("custom_l");
+        alt_val["layers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("symbols_math");
+
+        save_keyboard_document(&path, "my.var_del#alt", &alt_val.to_string(), false).unwrap();
+
+        // Source YAML must record null deletions in variant.
+        let saved_src: Value = serde_yaml::from_str(&fs::read_to_string(&kb_file).unwrap()).unwrap();
+        assert_eq!(saved_src["variants"][0]["keyGroups"]["g1"], Value::Null);
+        assert_eq!(saved_src["variants"][0]["layers"]["custom_l"], Value::Null);
+        assert_eq!(
+            saved_src["variants"][0]["layers"]["symbols_math"],
+            Value::Null
+        );
+
+        // Reloading #alt must keep them removed; #main must keep them intact.
+        let reloaded_alt: Value = serde_json::from_str(
+            &get_keyboard_document(&path, "my.var_del#alt")
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert!(reloaded_alt.get("keyGroups").is_none());
+        assert!(reloaded_alt["layers"].get("custom_l").is_none());
+        assert!(reloaded_alt["layers"].get("symbols_math").is_none());
+
+        let reloaded_main: Value = serde_json::from_str(
+            &get_keyboard_document(&path, "my.var_del#main")
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert!(reloaded_main["keyGroups"].get("g1").is_some());
+        assert!(reloaded_main["layers"].get("custom_l").is_some());
+        assert!(reloaded_main["layers"].get("symbols_math").is_some());
+
+        // Old App (v4.0.0-alpha.3) reader model: ignores top-level `variants`, does NOT allow `null`
+        // inside `keyGroups` or `layers` on main. Verify exported JSON/share text parses cleanly as main.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Alpha3PartialLayout {
+            meta: Option<crate::mobile_layout::MobileKeyboardMeta>,
+            key_groups: Option<BTreeMap<String, crate::mobile_layout::MobileKeyGroup>>,
+            rows: Option<Vec<Vec<crate::mobile_layout::MobileKey>>>,
+            layers: Option<BTreeMap<String, Vec<Vec<crate::mobile_layout::MobileKey>>>>,
+        }
+        let exported = export_keyboard(&path, "my.var_del").unwrap();
+        let alpha3_parsed: Alpha3PartialLayout =
+            serde_json::from_str(&exported.json).expect("alpha.3 reader must open main layout");
+        assert_eq!(
+            alpha3_parsed.meta.unwrap().id.as_deref(),
+            Some("my.var_del")
+        );
+        assert!(alpha3_parsed.key_groups.unwrap().contains_key("g1"));
+        assert!(alpha3_parsed.layers.unwrap().contains_key("custom_l"));
+        assert_eq!(alpha3_parsed.rows.unwrap()[0][0].label, "m");
+
         let _ = fs::remove_dir_all(dir);
     }
 }

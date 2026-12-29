@@ -1740,3 +1740,48 @@ async fn market_door_refuses_wrong_field_types_and_explains_deep_nesting_needs_u
 
     server.abort();
 }
+
+#[test]
+fn edited_built_in_keyboards_and_variant_null_deletions_pass_market_share_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+
+    for ref_id in [
+        "keytao.qwerty26",
+        "keytao.keytao26#main",
+        "keytao.keytao26#semicolon",
+        "keytao.japanese#main",
+        "keytao.japanese#romaji",
+    ] {
+        let doc = keyboard_store::get_keyboard_document(&paths.keyboard_path, ref_id).unwrap();
+        let mut edited: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        edited["rows"][0][0]["label"] = json!("改");
+        let saved = keyboard_store::save_keyboard_document(
+            &paths.keyboard_path,
+            ref_id,
+            &edited.to_string(),
+            false,
+        )
+        .unwrap();
+        share_preview_in(&paths, MarketKind::Keyboard, &saved.id)
+            .unwrap_or_else(|e| panic!("edited {ref_id} ({}) failed market share_preview: {e}", saved.id));
+        keyboard_store::delete_keyboard(&paths.keyboard_path, &saved.id).unwrap();
+    }
+
+    // Variant with null deletions in keyGroups and layers must pass market validation.
+    let null_del_kb = json!({
+        "version": 2,
+        "meta": { "id": "my.var_null", "name": "Var Null", "variantName": "主" },
+        "keyGroups": { "g1": { "light": { "background": "#112233" } } },
+        "layers": { "custom_l": [[{"label": "c"}]] },
+        "rows": [[{"label": "m"}]],
+        "variants": [{
+            "id": "alt",
+            "name": "副",
+            "keyGroups": { "g1": null },
+            "layers": { "custom_l": null },
+            "rows": [[{"label": "a"}]]
+        }]
+    });
+    validate_market_document(MarketKind::Keyboard, &null_del_kb).unwrap();
+}

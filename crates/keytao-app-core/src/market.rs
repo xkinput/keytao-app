@@ -1208,6 +1208,7 @@ fn validate_and_count_key_rows(
 fn validate_keyboard_rows_and_layers(
     object: &serde_json::Map<String, Value>,
     require_rows: bool,
+    allow_null_layer_deletions: bool,
     total_rows: &mut usize,
     total_keys: &mut usize,
 ) -> Result<(), MarketError> {
@@ -1235,6 +1236,9 @@ fn validate_keyboard_rows_and_layers(
             .as_object()
             .ok_or_else(|| MarketError::invalid("键盘 layers 必须是 JSON 对象"))?;
         for layer_val in layers.values() {
+            if allow_null_layer_deletions && layer_val.is_null() {
+                continue;
+            }
             let layer_rows = layer_val
                 .as_object()
                 .and_then(|map| map.get("rows"))
@@ -1329,7 +1333,7 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
         }
         let mut total_rows = 0usize;
         let mut total_keys = 0usize;
-        validate_keyboard_rows_and_layers(object, true, &mut total_rows, &mut total_keys)?;
+        validate_keyboard_rows_and_layers(object, true, false, &mut total_rows, &mut total_keys)?;
 
         if let Some(variants_val) = object.get("variants").filter(|v| !v.is_null()) {
             let variants = variants_val
@@ -1386,6 +1390,7 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
                 validate_keyboard_rows_and_layers(
                     variant_obj,
                     false,
+                    true,
                     &mut total_rows,
                     &mut total_keys,
                 )?;

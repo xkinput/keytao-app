@@ -724,21 +724,6 @@ where
     deserializer.deserialize_any(LossyGapVisitor)
 }
 
-pub(crate) fn sanitize_layout_key_gaps(layout: &mut MobileLayout) {
-    for key in layout
-        .rows
-        .iter_mut()
-        .chain(&mut layout.ascii_rows)
-        .chain(&mut layout.number_rows)
-        .chain(&mut layout.symbol_rows)
-        .chain(layout.layers.values_mut().flatten())
-        .flatten()
-    {
-        key.gap_left = sanitize_key_gap(key.gap_left);
-        key.gap_right = sanitize_key_gap(key.gap_right);
-    }
-}
-
 pub fn sanitize_toolbar_buttons(buttons: &mut Vec<MobileToolbarButton>) {
     let mut seen_toolbar_ids = std::collections::HashSet::new();
     buttons.retain_mut(|button| {
@@ -813,7 +798,7 @@ pub(crate) struct PartialMobileLayout {
         alias = "keyboards",
         deserialize_with = "optional_layers"
     )]
-    layers: Option<BTreeMap<String, Vec<Vec<MobileKey>>>>,
+    layers: Option<BTreeMap<String, Option<Vec<Vec<MobileKey>>>>>,
 }
 
 #[derive(Default, Clone, Deserialize)]
@@ -849,17 +834,20 @@ impl PartialLayerRows {
 
 fn optional_layers<'de, D>(
     deserializer: D,
-) -> Result<Option<BTreeMap<String, Vec<Vec<MobileKey>>>>, D::Error>
+) -> Result<Option<BTreeMap<String, Option<Vec<Vec<MobileKey>>>>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<BTreeMap<String, PartialLayerRows>>::deserialize(deserializer)?;
+    let raw = Option::<BTreeMap<String, Option<PartialLayerRows>>>::deserialize(deserializer)?;
     Ok(raw.map(|layers| {
         layers
             .into_iter()
-            .filter_map(|(name, rows)| {
-                let rows = rows.into_rows();
-                (!rows.is_empty()).then_some((name, rows))
+            .filter_map(|(name, rows)| match rows {
+                Some(rows) => {
+                    let rows = rows.into_rows();
+                    (!rows.is_empty()).then_some((name, Some(rows)))
+                }
+                None => Some((name, None)),
             })
             .collect()
     }))
@@ -966,8 +954,15 @@ impl MobileLayout {
         assign(&mut self.number_rows, non_empty_rows(partial.number_rows));
         assign(&mut self.symbol_rows, non_empty_rows(partial.symbol_rows));
         if let Some(layers) = partial.layers {
-            if !layers.is_empty() {
-                self.layers.extend(layers);
+            for (name, rows) in layers {
+                match rows {
+                    Some(rows) => {
+                        self.layers.insert(name, rows);
+                    }
+                    None => {
+                        self.layers.remove(&name);
+                    }
+                }
             }
         }
     }
@@ -1347,6 +1342,7 @@ rows:
             "shipped default must define custom layers"
         );
         for (name, rows) in layers {
+            let rows = rows.as_ref().expect("default custom layer must not be null");
             assert!(
                 !reserved.contains(&name.as_str()),
                 "custom layer {name} uses a reserved name"
@@ -1364,7 +1360,7 @@ rows:
                 collect_command_references(key, &mut references);
             }
         }
-        for rows in layers.values() {
+        for rows in layers.values().flatten() {
             for key in rows.iter().flatten() {
                 collect_command_references(key, &mut references);
             }
