@@ -2195,33 +2195,8 @@ mod tests {
     async fn process_key_event_voice_toggle_disable_and_self_abort_never_deadlock_or_drop_hide() {
         let dir = smoke_fixture::scratch_dir("ibus-voice-b1");
         smoke_fixture::write(&dir).expect("write isolated Rime fixture");
-        let helper_script = dir.join("fake-helper.py");
-        std::fs::write(
-            &helper_script,
-            "import json, struct, sys\n\
-             while True:\n\
-                 hdr = sys.stdin.buffer.read(5)\n\
-                 if len(hdr) < 5: break\n\
-                 kind, n = struct.unpack('<BI', hdr)\n\
-                 msg = json.loads(sys.stdin.buffer.read(n).decode())\n\
-                 if kind == 1:\n\
-                     did = msg['id']\n\
-                     for k, obj in [(0x11, {'id': did}), (0x14, {'id': did, 'text': '语音测试'})]:\n\
-                         out = json.dumps(obj, ensure_ascii=False).encode()\n\
-                         sys.stdout.buffer.write(struct.pack('<BI', k, len(out)) + out)\n\
-                         sys.stdout.buffer.flush()\n",
-        )
-        .unwrap();
         let _voice_guard = crate::voice::install_test_global_voice(
-            Some(keytao_voice::HelperSpec {
-                program: std::path::PathBuf::from("/usr/bin/env"),
-                args: vec![
-                    "python3".into(),
-                    "-u".into(),
-                    helper_script.display().to_string(),
-                ],
-                mic: true,
-            }),
+            Some(crate::voice::test_fake_helper(&dir, Some("语音测试"))),
             Some(std::path::PathBuf::from("/fake/model.gguf")),
         );
         crate::reload_bus::set_engine_enabled(true);

@@ -614,6 +614,42 @@ impl Drop for GlobalVoiceTestGuard {
     }
 }
 
+/// A fake helper in `dir` that answers a start with "ready", and with `done` as the
+/// finished text when given.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_fake_helper(dir: &Path, done: Option<&str>) -> HelperSpec {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = dir.join("fake-helper.py");
+    std::fs::write(
+        &script,
+        r#"import json, struct, sys
+def send(kind, message):
+    out = json.dumps(message, ensure_ascii=False).encode()
+    sys.stdout.buffer.write(struct.pack('<BI', kind, len(out)) + out)
+    sys.stdout.buffer.flush()
+while True:
+    header = sys.stdin.buffer.read(5)
+    if len(header) < 5:
+        break
+    kind, size = struct.unpack('<BI', header)
+    payload = sys.stdin.buffer.read(size)
+    if kind == 1:
+        id = json.loads(payload)['id']
+        send(0x11, {'id': id})
+        if len(sys.argv) > 1:
+            send(0x14, {'id': id, 'text': sys.argv[1]})
+"#,
+    )
+    .unwrap();
+    let mut args = vec!["python3".into(), "-u".into(), script.display().to_string()];
+    args.extend(done.map(str::to_owned));
+    HelperSpec {
+        program: PathBuf::from("/usr/bin/env"),
+        args,
+        mic: true,
+    }
+}
+
 /// Install an isolated fake helper & model path for Linux backend integration
 /// tests exercising `voice::global()`. Serialized across tests and cleaned up
 /// automatically on drop.
