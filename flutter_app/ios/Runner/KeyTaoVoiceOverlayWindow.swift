@@ -479,7 +479,7 @@ private final class KeyTaoVoiceOverlayViewController: UIViewController {
             liveLabel.isHidden = state.combinedText.isEmpty
             primaryButton.setTitle("完成", for: .normal)
             primaryButton.isEnabled = true
-            orbView.update(level: state.level, muted: false)
+            orbView.update(level: keyTaoVoiceDisplayLevel(rms: state.level), muted: false)
         case .converting:
             backHintStack.isHidden = false
             titleLabel.text = "正在识别"
@@ -501,6 +501,11 @@ private final class KeyTaoVoiceOverlayViewController: UIViewController {
         if kindChanged {
             UIAccessibility.post(notification: .screenChanged, argument: titleLabel)
         }
+    }
+
+    func updateLiveLevel(_ level: Float) {
+        guard currentKind == .listening else { return }
+        orbView.update(level: keyTaoVoiceDisplayLevel(rms: level), muted: false)
     }
 
     @objc private func didTapCancel() {
@@ -553,6 +558,30 @@ final class KeyTaoVoiceOverlayWindowPresenter {
         }
         presentIfNeeded()
         viewController?.apply(state: state)
+    }
+
+    /// Updates only the orb level of an already-shown listening overlay; never shows a window
+    /// and never changes the overlay phase.
+    func updateLiveLevel(_ level: Float) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateLiveLevel(level)
+            }
+            return
+        }
+        guard latestState.kind == .listening,
+              let window, !window.isHidden,
+              let viewController else {
+            return
+        }
+        let clamped = level.isFinite ? min(1, max(0, level)) : 0
+        latestState = KeyTaoVoiceOverlayState(
+            kind: latestState.kind,
+            fixed: latestState.fixed,
+            open: latestState.open,
+            level: clamped
+        )
+        viewController.updateLiveLevel(clamped)
     }
 
     private func presentIfNeeded() {

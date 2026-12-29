@@ -30,6 +30,7 @@ internal class KeytaoSpeechSessionController(
     private val audioSourceFactory: (testAudioPath: String?) -> SpeechAudioSource,
     private val nowMs: () -> Long,
     private val onRecordingThreadStart: () -> Unit = {},
+    private val onEngineThreadStart: () -> Unit = {},
     private val pollPauseMs: Long = KeytaoSpeechContract.AUDIO_POLL_PAUSE_MS,
     private val stopTailMs: Long = KeytaoSpeechContract.STOP_TAIL_MS,
     private val audioExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
@@ -121,7 +122,7 @@ internal class KeytaoSpeechSessionController(
         }
         previous?.let { endSession(it, EndReason.CANCELLED) }
 
-        if (!safeExecute(engineExecutor) { runSessionOnEngine(session) }) {
+        if (!safeExecute(engineExecutor) { onEngineThreadStart(); runSessionOnEngine(session) }) {
             abortSubmittedAudio(session)
             return
         }
@@ -276,7 +277,7 @@ internal class KeytaoSpeechSessionController(
             }
             session.queueChanged.signalAll()
         }
-        if (!session.engineStarted && now - session.lastRmsEmitMs >= KeytaoSpeechContract.RMS_EMIT_MIN_INTERVAL_MS) {
+        if (now - session.lastRmsEmitMs >= KeytaoSpeechContract.RMS_EMIT_MIN_INTERVAL_MS) {
             session.lastRmsEmitMs = now
             val rms = SpeechAudioSource.computeRms(copy, count)
             if (!isStopped(session) && !session.silentAbort) {
@@ -399,16 +400,11 @@ internal class KeytaoSpeechSessionController(
         session: ActiveSession,
         fixed: String,
         open: String,
-        level: Float,
+        @Suppress("UNUSED_PARAMETER") level: Float,
         heard: Boolean,
         silenceMs: Int,
     ) {
         if (isAborted(session) || session.endOfSpeechSent || !isCurrentSession(session)) return
-        val now = nowMs()
-        if (now - session.lastRmsEmitMs >= KeytaoSpeechContract.RMS_EMIT_MIN_INTERVAL_MS) {
-            session.lastRmsEmitMs = now
-            session.callback.onRms(session.id, KeytaoSpeechContract.levelToRmsDb(level))
-        }
         if (heard && !session.heardSent) {
             session.heardSent = true
             session.callback.onBeginningOfSpeech(session.id)

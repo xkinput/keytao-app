@@ -381,6 +381,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val view = KeytaoKeyboardView(this)
         view.candidateStripOnly = candidateStripOnly
         view.listener = this
+        view.voiceBarView = host.voiceBarView
+        host.voiceBarView.listener = object : KeytaoVoiceBarView.Listener {
+            override fun onCancelRequested() = onUserInteraction()
+            override fun onStopRequested() = onVoiceInputStopRequested()
+        }
         view.onCloudStateChanged = { state ->
             host.cloudBar.updateState(
                 if (inputViewShown && !editorUpdatePending && privacyMode.allowsAi &&
@@ -4628,7 +4633,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     if (voiceInput.onRmsLevel(token, rmsdB)) {
                         cancelVoiceNoSpeechTimeout()
                     }
-                    keyboardView?.updateVoiceLevel(rmsdB)
+                    keyboardHost?.voiceBarView?.updateVoiceLevel(rmsdB)
                 }
                 override fun onBufferReceived(buffer: ByteArray?) = voiceInput.runIfCurrent(token) { }
                 override fun onEndOfSpeech() = voiceInput.runIfCurrent(token) {

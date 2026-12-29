@@ -111,6 +111,16 @@ protocol KeyTaoVoiceStoreAccess: AnyObject {
     func nextSeededCommandSeq() -> UInt64
     func claimCommit(dictationId: String, now: Double) -> Bool
     func isCommitted(dictationId: String) -> Bool
+    func readLiveLevel(dictationId: String, now: Double) -> (level: Float, timestamp: Double)?
+    func resetLiveLevelReader()
+}
+
+extension KeyTaoVoiceStoreAccess {
+    func readLiveLevel(dictationId: String, now: Double) -> (level: Float, timestamp: Double)? {
+        nil
+    }
+
+    func resetLiveLevelReader() {}
 }
 
 extension KeyTaoVoiceStore: KeyTaoVoiceStoreAccess {}
@@ -986,7 +996,7 @@ final class KeyTaoVoiceSessionManager {
     private var commandSeqSeeded = false
 
     var onDisplayStateChanged: ((KeyTaoVoiceDisplayPhase, Float) -> Void)?
-    var onVoiceLevelSample: ((Float) -> Void)?
+    var onActiveChanged: ((Bool) -> Void)?
     var onPollingChanged: ((Bool) -> Void)?
     var onCommittedText: ((String) -> Void)?
     var onOpenAppFailed: ((String) -> Void)?
@@ -1028,11 +1038,14 @@ final class KeyTaoVoiceSessionManager {
 
     func activate() {
         lease.activate(instanceId: instanceId)
+        onActiveChanged?(true)
     }
 
     func deactivate() {
         lease.deactivate(instanceId: instanceId)
         setPolling(false)
+        store.resetLiveLevelReader()
+        onActiveChanged?(false)
     }
 
     /// Reads `state.json` once when the keyboard appears (only called when voice is enabled
@@ -1058,6 +1071,7 @@ final class KeyTaoVoiceSessionManager {
         fieldAllowsVoice: Bool
     ) -> KeyTaoVoiceAppearResult {
         activate()
+        store.resetLiveLevelReader()
         lastAppearedAt = nowProvider()
         let state = store.readState()
         let summary = applyState(
@@ -1210,6 +1224,7 @@ final class KeyTaoVoiceSessionManager {
         dictationId: String = UUID().uuidString
     ) -> KeyTaoVoiceStartOutcome {
         activate()
+        store.resetLiveLevelReader()
         let now = nowProvider()
         let currentState = store.readState()
         let canStartNoJump = (currentState?.isSessionFresh(now: now) ?? false)
@@ -1520,9 +1535,7 @@ final class KeyTaoVoiceSessionManager {
                 if finishingDictationId == state.dictationId {
                     setDisplay(phase: .converting, level: 0)
                 } else {
-                    setDisplay(phase: .listening, level: state.level)
-                    let clamped = state.level.isFinite ? min(1, max(0, state.level)) : 0
-                    onVoiceLevelSample?(clamped)
+                    setDisplay(phase: .listening, level: 0)
                 }
             }
 
@@ -1611,9 +1624,12 @@ final class KeyTaoVoiceSessionManager {
 
     private func setDisplay(phase: KeyTaoVoiceDisplayPhase, level: Float) {
         let clampedLevel = level.isFinite ? min(1, max(0, level)) : 0
-        let changed = (displayPhase != phase) || (phase == .listening && currentLevel != clampedLevel)
+        let changed = (displayPhase != phase)
         displayPhase = phase
         currentLevel = phase == .listening ? clampedLevel : 0
+        if phase == .idle {
+            store.resetLiveLevelReader()
+        }
         if changed {
             onDisplayStateChanged?(displayPhase, currentLevel)
         }
@@ -1627,6 +1643,17 @@ final class KeyTaoVoiceSessionManager {
         let shouldPoll = lease.isActive(instanceId: instanceId)
             && (displayPhase != .idle || pendingNoJump != nil || jumpPollUntil != nil)
         setPolling(shouldPoll)
+    }
+
+    /// Reads the latest audio-thread RMS level written to `level.bin` for the active dictation,
+    /// bypassing `state.json` so the keyboard waveform updates at 30-60 Hz while decoding blocks.
+    func readLiveLevelSample() -> (level: Float, timestamp: Double)? {
+        guard displayPhase == .listening,
+              let dictationId = synchronizer.activeDictationId ?? activeSessionDictationId,
+              !dictationId.isEmpty else {
+            return nil
+        }
+        return store.readLiveLevel(dictationId: dictationId, now: nowProvider())
     }
 
     private func setPolling(_ active: Bool) {
@@ -1685,6 +1712,277 @@ enum KeyTaoVoiceResponderOpener {
             }
         }
         fn(app, selector, url as NSURL, [:] as NSDictionary, callback)
+    }
+}
+
+/// Weak target proxy so `CADisplayLink` never creates a retain cycle with `KeyTaoVoiceBarWaveView`.
+private final class KeyTaoVoiceDisplayLinkProxy: NSObject {
+    weak var target: KeyTaoVoiceBarWaveView?
+
+    init(target: KeyTaoVoiceBarWaveView) {
+        self.target = target
+    }
+
+    @objc func handleFrame(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        target.handleDisplayLinkFrame(link)
+    }
+}
+
+/// Isolated lightweight view drawing ONLY the animated voice bar waveform / spinner
+/// inside the candidate bar region, so 30-60 fps voice updates never redraw `KeyTaoIOSKeyboardView`.
+final class KeyTaoVoiceBarWaveView: UIView {
+    static let barCount = 24
+    static let reducedMotionStaticLevel: CGFloat = 0.5
+
+    var liveLevelProvider: (() -> (level: Float, timestamp: Double)?)?
+    var reduceMotionProvider: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
+    var isAttachedToWindowProvider: (() -> Bool)?
+
+    private(set) var phase: KeyTaoVoiceDisplayPhase = .idle
+    private(set) var isHostVisible: Bool = true
+    private var accentColor: UIColor = .systemBlue
+    private var closeMinX: CGFloat = 0
+    private var targetLevels: [CGFloat] = Array(repeating: 0, count: barCount)
+    private var displayedLevels: [CGFloat] = Array(repeating: 0, count: barCount)
+    private var levelIndex = 0
+    private var spinnerAngleOverride: CGFloat?
+    private var lastLiveSampleTimestamp: Double = -1
+    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
+    private var displayLink: CADisplayLink?
+    private var reduceMotionObserver: NSObjectProtocol?
+
+    var isAnimating: Bool { displayLink != nil }
+    var displayedLevelSnapshot: [CGFloat] { displayedLevels }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        contentMode = .redraw
+        isHidden = true
+        reduceMotionObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleReduceMotionDidChange()
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        stopDisplayLink()
+        if let reduceMotionObserver {
+            NotificationCenter.default.removeObserver(reduceMotionObserver)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if !isEffectivelyAttachedToWindow {
+            stopDisplayLink()
+        } else {
+            syncDisplayLink()
+        }
+    }
+
+    func setHostVisible(_ visible: Bool) {
+        guard isHostVisible != visible else { return }
+        isHostVisible = visible
+        if !visible {
+            stopDisplayLink()
+        } else {
+            syncDisplayLink()
+        }
+    }
+
+    func handleReduceMotionDidChange() {
+        syncDisplayLink()
+        if phase != .idle {
+            setNeedsDisplay()
+        }
+    }
+
+    func configure(
+        phase: KeyTaoVoiceDisplayPhase,
+        accentColor: UIColor,
+        closeMinX: CGFloat
+    ) {
+        let phaseChanged = self.phase != phase
+        self.accentColor = accentColor
+        self.closeMinX = closeMinX
+        if phaseChanged {
+            if phase != .converting {
+                targetLevels = Array(repeating: 0, count: Self.barCount)
+                displayedLevels = Array(repeating: 0, count: Self.barCount)
+                levelIndex = 0
+                lastLiveSampleTimestamp = -1
+            }
+            if phase == .idle {
+                spinnerAngleOverride = nil
+            }
+        }
+        self.phase = phase
+        isHidden = (phase == .idle)
+        if phase == .idle {
+            stopDisplayLink()
+        } else {
+            syncDisplayLink()
+            setNeedsDisplay()
+        }
+    }
+
+    func setTestingState(
+        phase: KeyTaoVoiceDisplayPhase,
+        accentColor: UIColor,
+        closeMinX: CGFloat,
+        levels: [CGFloat]?,
+        spinnerAngle: CGFloat?
+    ) {
+        spinnerAngleOverride = spinnerAngle
+        configure(phase: phase, accentColor: accentColor, closeMinX: closeMinX)
+        if let levels, !levels.isEmpty {
+            targetLevels = Array(repeating: 0, count: Self.barCount)
+            displayedLevels = Array(repeating: 0, count: Self.barCount)
+            let start = max(0, Self.barCount - levels.count)
+            for (offset, value) in levels.suffix(Self.barCount).enumerated() {
+                let clamped = min(1, max(0, value))
+                targetLevels[start + offset] = clamped
+                displayedLevels[start + offset] = clamped
+            }
+            levelIndex = 0
+            setNeedsDisplay()
+        }
+    }
+
+    func stepWaveEasing(dt: CFTimeInterval) {
+        let clampedDt = min(max(dt, 0.001), 0.064)
+        let attackAlpha = CGFloat(1.0 - exp(-clampedDt / 0.025))
+        let releaseAlpha = CGFloat(1.0 - exp(-clampedDt / 0.095))
+        for i in 0..<Self.barCount {
+            let target = targetLevels[(levelIndex + i) % Self.barCount]
+            let current = displayedLevels[i]
+            let alpha = target >= current ? attackAlpha : releaseAlpha
+            displayedLevels[i] = min(1, max(0, current + (target - current) * alpha))
+        }
+    }
+
+    func advanceFrameForTesting(dt: CFTimeInterval = 1.0 / 60.0) {
+        advanceFrame(dt: dt)
+    }
+
+    private var isEffectivelyAttachedToWindow: Bool {
+        isAttachedToWindowProvider?() ?? (window != nil)
+    }
+
+    private func syncDisplayLink() {
+        let wanted = phase != .idle && isHostVisible && isEffectivelyAttachedToWindow && !reduceMotionProvider()
+        if wanted {
+            if displayLink == nil {
+                lastDisplayLinkTimestamp = 0
+                let proxy = KeyTaoVoiceDisplayLinkProxy(target: self)
+                let link = CADisplayLink(target: proxy, selector: #selector(KeyTaoVoiceDisplayLinkProxy.handleFrame(_:)))
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            }
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastDisplayLinkTimestamp = 0
+    }
+
+    fileprivate func handleDisplayLinkFrame(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt = lastDisplayLinkTimestamp > 0 ? (now - lastDisplayLinkTimestamp) : (1.0 / 60.0)
+        lastDisplayLinkTimestamp = now
+        advanceFrame(dt: dt)
+    }
+
+    private func advanceFrame(dt: CFTimeInterval) {
+        if phase == .idle || isHidden || !isHostVisible || reduceMotionProvider() {
+            stopDisplayLink()
+            if phase != .idle && reduceMotionProvider() {
+                setNeedsDisplay()
+            }
+            return
+        }
+        if phase == .listening {
+            if let sample = liveLevelProvider?(), sample.timestamp != lastLiveSampleTimestamp {
+                lastLiveSampleTimestamp = sample.timestamp
+                targetLevels[levelIndex] = CGFloat(keyTaoVoiceDisplayLevel(rms: sample.level))
+                levelIndex = (levelIndex + 1) % Self.barCount
+            }
+            stepWaveEasing(dt: dt)
+        }
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard phase != .idle, !bounds.isEmpty else { return }
+        let bar = bounds
+        let effectiveCloseMinX = closeMinX > 0 ? closeMinX : bar.maxX
+        let centerX = (bar.minX + effectiveCloseMinX) / 2
+        let centerY = bar.midY
+        let reduceMotion = reduceMotionProvider()
+
+        if phase == .converting {
+            let radius = min(9, bar.height * 0.2)
+            let startAngle: CGFloat
+            if let override = spinnerAngleOverride {
+                startAngle = override
+            } else if reduceMotion {
+                startAngle = -.pi / 2
+            } else {
+                startAngle = CGFloat(CACurrentMediaTime().truncatingRemainder(dividingBy: 1.0)) * 2 * .pi
+            }
+            let endAngle = startAngle + (250.0 * .pi / 180.0)
+            let path = UIBezierPath(
+                arcCenter: CGPoint(x: centerX, y: centerY),
+                radius: radius,
+                startAngle: startAngle,
+                endAngle: endAngle,
+                clockwise: true
+            )
+            path.lineWidth = 3
+            path.lineCapStyle = .round
+            accentColor.setStroke()
+            path.stroke()
+            return
+        }
+
+        let count = Self.barCount
+        let waveformWidth = max(0, (effectiveCloseMinX - bar.minX) * 0.72)
+        let spacing = waveformWidth / CGFloat(count)
+        let barWidth = min(5, max(2, spacing * 0.55))
+        let maxHeight = bar.height * 0.55
+        let minHeight = min(barWidth, maxHeight)
+        accentColor.setFill()
+        for index in 0..<count {
+            let level = reduceMotion ? Self.reducedMotionStaticLevel : displayedLevels[index]
+            let barHeight = minHeight + level * (maxHeight - minHeight)
+            let x = centerX - waveformWidth / 2 + spacing * (CGFloat(index) + 0.5)
+            let pill = CGRect(
+                x: x - barWidth / 2,
+                y: centerY - barHeight / 2,
+                width: barWidth,
+                height: barHeight
+            )
+            UIBezierPath(roundedRect: pill, cornerRadius: barWidth / 2).fill()
+        }
     }
 }
 #endif

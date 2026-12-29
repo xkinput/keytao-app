@@ -213,6 +213,9 @@ final class KeyTaoVoiceService {
             onOverlayChange: { [weak self] overlayState in
                 self?.overlayPresenter.update(state: overlayState)
             },
+            onOverlayLevelChange: { [weak self] level in
+                self?.overlayPresenter.updateLiveLevel(level)
+            },
             onMaintenanceNeededChange: { [weak self] needed in
                 self?.setMaintenanceTimerActive(needed)
             },

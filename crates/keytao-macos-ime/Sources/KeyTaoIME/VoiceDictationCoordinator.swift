@@ -899,7 +899,7 @@ final class VoiceDictationCoordinator {
 
     private func ensurePolling() {
         guard autoScheduleTimer, pollTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.025, repeats: true) { [weak self] _ in
             self?.pollTick()
         }
         pollTimer = timer

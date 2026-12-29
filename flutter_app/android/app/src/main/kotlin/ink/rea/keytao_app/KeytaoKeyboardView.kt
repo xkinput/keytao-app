@@ -329,15 +329,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private enum class VerticalScrollSurface { EXPANDED_PANEL, SYMBOL_KEYBOARD }
 
     var listener: Listener? = null
+    internal var voiceBarView: KeytaoVoiceBarView? = null
     private var voiceRecognitionAvailable = false
     private var voicePrivacyAllowed = false
     private var voicePermanentlyDenied = false
     private var voiceState = KeytaoVoiceInput.State.IDLE
     private var voiceLongPressSuppressed = false
-    private val voiceLevels = FloatArray(24)
-    private var voiceLevelIndex = 0
-    private var voiceLevelRedrawAtMs = 0L
-    private var voiceBarTouchActive = false
+    private var voiceStopTouchActive = false
 
     internal fun updateVoiceInput(
         available: Boolean,
@@ -345,29 +343,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         permanentlyDenied: Boolean,
         voiceState: KeytaoVoiceInput.State,
     ) {
+        val changed = voiceRecognitionAvailable != available ||
+            voicePrivacyAllowed != privacyAllowed ||
+            voicePermanentlyDenied != permanentlyDenied ||
+            this.voiceState != voiceState
         voiceRecognitionAvailable = available
         voicePrivacyAllowed = privacyAllowed
         voicePermanentlyDenied = permanentlyDenied
-        if (this.voiceState != voiceState && voiceState != KeytaoVoiceInput.State.TRANSCRIBING) {
-            voiceLevels.fill(0f)
-            voiceLevelIndex = 0
-            voiceLevelRedrawAtMs = 0L
-        }
         this.voiceState = voiceState
-        accessibilityTargetCache = null
-        refreshAccessibilityNodes()
-        invalidate()
-    }
-
-    fun updateVoiceLevel(rmsdB: Float) {
-        if (voiceState != KeytaoVoiceInput.State.RECORDING || !rmsdB.isFinite()) return
-        voiceLevels[voiceLevelIndex] = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-        voiceLevelIndex = (voiceLevelIndex + 1) % voiceLevels.size
-        val now = SystemClock.uptimeMillis()
-        if (now - voiceLevelRedrawAtMs >= 33L) {
-            voiceLevelRedrawAtMs = now
-            invalidate()
+        if (changed) {
+            accessibilityTargetCache = null
+            refreshAccessibilityNodes()
         }
+        voiceBarView?.updateState(voiceState, config.candidateBarHeightDp.toFloat())
+        if (!changed) return
+        invalidate()
     }
 
     private fun isVoiceTriggerKeyAt(x: Float, y: Float): Boolean {
@@ -765,6 +755,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             toolbarTouchActive = false
         }
         config = next
+        voiceBarView?.updateState(voiceState, next.candidateBarHeightDp.toFloat())
         if (symbolsChanged) {
             cachedSymbolSearchSignature = null
             cachedSymbolSearchIndex = KeytaoPreparedSearchIndex.EMPTY
@@ -2229,11 +2220,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun buildAccessibilityTargets(): List<AccessibilityTarget> {
         if (voiceState != KeytaoVoiceInput.State.IDLE) {
-            return listOf(
-                AccessibilityTarget(accessibilityVoiceCloseNodeId, "停止语音输入", voiceCloseRect()) {
-                    listener?.onUserInteraction()
-                },
-            )
+            return emptyList()
         }
         candidateMenu?.let { menu ->
             return candidateMenuActionRects.mapIndexed { index, button ->
@@ -2598,31 +2585,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (secondaryCandidateClick.touch(event.actionMasked, event.downTime, secondary) {
                 showPointerCandidateMenu(event.x, event.y)
             }) return true
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) voiceBarTouchActive = false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) voiceStopTouchActive = false
         if (
-            !voiceBarTouchActive && voiceState != KeytaoVoiceInput.State.IDLE &&
+            !voiceStopTouchActive && voiceState == KeytaoVoiceInput.State.RECORDING &&
             (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)
         ) {
             val index = event.actionIndex
-            val x = event.getX(index)
-            val y = event.getY(index)
-            if (voiceBarRect().contains(x, y)) {
-                voiceBarTouchActive = true
-                clearActiveKeyTouches()
-                if (voiceCloseRect().contains(x, y)) {
-                    listener?.onUserInteraction()
-                } else if (voiceState == KeytaoVoiceInput.State.RECORDING) {
-                    listener?.onVoiceInputStopRequested()
-                }
-            } else if (voiceState == KeytaoVoiceInput.State.RECORDING && isVoiceTriggerKeyAt(x, y)) {
-                voiceBarTouchActive = true
+            if (isVoiceTriggerKeyAt(event.getX(index), event.getY(index))) {
+                voiceStopTouchActive = true
                 clearActiveKeyTouches()
                 listener?.onVoiceInputStopRequested()
             }
         }
-        if (voiceBarTouchActive) {
+        if (voiceStopTouchActive) {
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                voiceBarTouchActive = false
+                voiceStopTouchActive = false
             }
             return true
         }
@@ -3017,7 +2994,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawCandidateBar(canvas: Canvas) {
         if (voiceState != KeytaoVoiceInput.State.IDLE) {
-            drawVoiceInputBar(canvas)
             return
         }
         val barHeight = dp(config.candidateBarHeightDp)
@@ -7247,61 +7223,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun voiceBarRect(): RectF = RectF(0f, 0f, width.toFloat(), min(height.toFloat(), dp(config.candidateBarHeightDp)))
-
-    private fun voiceCloseRect(): RectF {
-        val bar = voiceBarRect()
-        val inset = barVerticalInset(bar.height())
-        val controlHeight = (bar.height() - 2f * inset).coerceAtLeast(0f)
-        val buttonWidth = min(dp(48f), bar.width())
-        val right = (bar.right - dp(panelGapDp) * 1.5f).coerceAtLeast(bar.left + buttonWidth)
-        return RectF(right - buttonWidth, bar.top + inset, right, bar.top + inset + controlHeight)
-    }
-
-    private fun drawVoiceInputBar(canvas: Canvas) {
-        val bar = voiceBarRect()
-        val close = voiceCloseRect()
-        paint.style = Paint.Style.FILL
-        paint.color = theme.candidateBar.themeColor("background").toArgb()
-        canvas.drawRect(bar, paint)
-        drawIcon(
-            canvas,
-            KeytaoTablerIcons.X,
-            close.centerX(),
-            close.centerY(),
-            minOf(dp(20f), close.width(), close.height()),
-            theme.keyForeground.toArgb(),
-            fallback = KeytaoTablerIcons.FALLBACK_X,
-        )
-
-        paint.color = theme.accentColor.toArgb()
-        val centerX = (bar.left + close.left) / 2f
-        val centerY = bar.centerY()
-        if (voiceState == KeytaoVoiceInput.State.TRANSCRIBING) {
-            val spinnerRadius = min(dp(9f), bar.height() * 0.2f)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(3f)
-            val angle = (SystemClock.uptimeMillis() % 1_000L) * 0.36f
-            canvas.drawArc(centerX - spinnerRadius, centerY - spinnerRadius,
-                centerX + spinnerRadius, centerY + spinnerRadius, angle, 250f, false, paint)
-            postInvalidateOnAnimation()
-        } else {
-            val waveformWidth = (close.left - bar.left) * 0.72f
-            val spacing = waveformWidth / voiceLevels.size
-            val barWidth = min(dp(5f), spacing * 0.55f)
-            val maxHeight = bar.height() * 0.55f
-            val minHeight = min(dp(4f), maxHeight)
-            for (index in voiceLevels.indices) {
-                val level = voiceLevels[(voiceLevelIndex + index) % voiceLevels.size]
-                val barHeight = minHeight + level * (maxHeight - minHeight)
-                val x = centerX - waveformWidth / 2f + spacing * (index + 0.5f)
-                canvas.drawRoundRect(x - barWidth / 2f, centerY - barHeight / 2f,
-                    x + barWidth / 2f, centerY + barHeight / 2f, barWidth / 2f, barWidth / 2f, paint)
-            }
-        }
-        paint.style = Paint.Style.FILL
-    }
-
     private fun previewContent(touch: KeyTouch): Pair<String, KeyCommand>? {
         if (!config.keyPreviewEnabled || touch.longPressConsumed || keyboardDragging || functionPanelActive) return null
         val deltaX = touchDeltaX(touch, touch.currentX)
@@ -11124,7 +11045,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
         /** Virtual accessibility node id ranges, one block per hit-test list. */
         private const val accessibilityExpandNodeId = 1
-        private const val accessibilityVoiceCloseNodeId = 2
         private const val accessibilityPreviousPageNodeId = 3
         private const val accessibilityNextPageNodeId = 4
         private const val accessibilitySearchBackNodeId = 5

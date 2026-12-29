@@ -24,7 +24,7 @@ use std::{
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 use keytao_theme::voice_bar::{
-    fade_state, place_voice_bar, Rect as BarRect, Size as BarSize, VoiceBarButtonAction,
+    fade_state, place_voice_bar, LevelMeter, Rect as BarRect, Size as BarSize, VoiceBarButtonAction,
     VoiceBarPhase,
 };
 use windows::{
@@ -316,6 +316,7 @@ pub(crate) struct VoiceWindow {
     anim_timer_active: bool,
     displayed_view: Option<VoiceView>,
     displayed_caret: Option<CaretPosition>,
+    level_meter: LevelMeter,
     fade_out_snapshot: Option<FadeOutSnapshot>,
 }
 
@@ -340,6 +341,7 @@ impl VoiceWindow {
             anim_timer_active: false,
             displayed_view: None,
             displayed_caret: None,
+            level_meter: LevelMeter::default(),
             fade_out_snapshot: None,
         }
     }
@@ -497,6 +499,7 @@ impl VoiceWindow {
         self.content_anim_active = false;
         self.displayed_view = None;
         self.displayed_caret = None;
+        self.level_meter = LevelMeter::default();
         self.fade_out_snapshot = None;
         self.clear_button_hit();
         if self.has_live_window() && self.visible {
@@ -632,6 +635,12 @@ impl VoiceWindow {
             (work.bottom - work.top) as f32,
         );
         let anim_elapsed = now.saturating_duration_since(self.anim_started);
+        let draw_level = if view.phase == VoicePhase::Listening {
+            self.level_meter.step(view.level, now)
+        } else {
+            self.level_meter = LevelMeter::default();
+            0.0
+        };
         let rendered = {
             let Some(renderer) = self.renderer.as_ref() else {
                 return;
@@ -641,7 +650,7 @@ impl VoiceWindow {
                 scale,
                 map_bar_phase(view.phase),
                 &view.text,
-                view.level,
+                draw_level,
                 anim_elapsed,
                 reduce_motion,
             )

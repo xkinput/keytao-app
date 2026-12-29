@@ -243,6 +243,12 @@ class KeytaoSenseVoiceTest {
         @Volatile
         var emitLateUpdateOnCancel: Boolean = false
 
+        @Volatile
+        var pushGate: CountDownLatch? = null
+
+        @Volatile
+        var pushEnteredLatch: CountDownLatch? = null
+
         override fun open(path: String): Long {
             openedPaths.add(path)
             openStartedLatch?.countDown()
@@ -257,6 +263,8 @@ class KeytaoSenseVoiceTest {
         }
 
         override fun push(handle: Long, samples: ShortArray, length: Int) {
+            pushEnteredLatch?.countDown()
+            pushGate?.await(5, TimeUnit.SECONDS)
             pushedSampleCount.addAndGet(length.toLong())
             if (recordSamples) {
                 synchronized(pushedLock) {
@@ -287,6 +295,7 @@ class KeytaoSenseVoiceTest {
 
     private class RecordingServiceCallback : SpeechServiceCallback {
         val events = CopyOnWriteArrayList<String>()
+        val rmsValues = CopyOnWriteArrayList<Float>()
         val readyLatch = CountDownLatch(1)
         val partialLatch = CountDownLatch(1)
         val terminalLatch = CountDownLatch(1)
@@ -299,6 +308,7 @@ class KeytaoSenseVoiceTest {
         }
 
         override fun onRms(sessionId: Long, rmsDb: Float) {
+            rmsValues.add(rmsDb)
             events.add("rms:$sessionId")
         }
 
@@ -1269,6 +1279,66 @@ class KeytaoSenseVoiceTest {
             fail("Expected IllegalStateException when TinyASR model disappears")
         } catch (e: IllegalStateException) {
             assertTrue("Message must name TinyASR: ${e.message}", e.message?.contains("TinyASR") == true)
+        }
+    }
+
+    @Test
+    fun `level updates keep coming while decode blocks and never come from recognizer`() {
+        val pushGate = CountDownLatch(1)
+        val pushEntered = CountDownLatch(1)
+        val engine = FakeSpeechEngine().apply {
+            this.pushGate = pushGate
+            this.pushEnteredLatch = pushEntered
+        }
+        val audio = FakeAudioSource()
+        val clock = AtomicLong(1_000L)
+        val controller = KeytaoSpeechSessionController(
+            engine = engine,
+            audioSourceFactory = { audio },
+            nowMs = clock::get,
+            pollPauseMs = 5L,
+        )
+        val serviceCb = RecordingServiceCallback()
+        try {
+            controller.start(1L, modelV1, serviceCb)
+            assertTrue(serviceCb.readyLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(engine.sessionStartedLatch.await(3, TimeUnit.SECONDS))
+
+            // Trigger engine.push() which blocks on pushGate (simulating a long SenseVoice decode).
+            audio.enqueueChunk(ShortArray(KeytaoSpeechContract.CHUNK_SAMPLES) { 4_000 })
+            assertTrue(pushEntered.await(3, TimeUnit.SECONDS))
+
+            val rmsBefore = serviceCb.rmsValues.size
+            // While engine.push() is blocked, feed 12 audio chunks advancing the clock by 30 ms each.
+            repeat(12) { idx ->
+                clock.addAndGet(30L)
+                val amp = if (idx % 2 == 0) 10_000.toShort() else 1_500.toShort()
+                audio.enqueueChunk(ShortArray(KeytaoSpeechContract.CHUNK_SAMPLES) { amp })
+                Thread.sleep(10)
+            }
+            // Wait briefly for the audio thread to drain the queued chunks.
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (serviceCb.rmsValues.size < rmsBefore + 10 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            val emittedWhileBlocked = serviceCb.rmsValues.size - rmsBefore
+            assertTrue(
+                "Expected >=10 audio-driven RMS updates while engine decode is blocked, got $emittedWhileBlocked",
+                emittedWhileBlocked >= 10,
+            )
+
+            // Recognizer onUpdate must NOT emit onRms at all.
+            val rmsBeforeEngineUpdate = serviceCb.rmsValues.size
+            clock.addAndGet(200L)
+            engine.activeListener?.onUpdate("测试", "", 0.95f, true, 0)
+            assertEquals(
+                "Recognizer onUpdate must never emit onRms",
+                rmsBeforeEngineUpdate,
+                serviceCb.rmsValues.size,
+            )
+        } finally {
+            pushGate.countDown()
+            controller.shutdown()
         }
     }
 }
