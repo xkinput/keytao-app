@@ -299,14 +299,13 @@ class FakeProfileSyncState {
     return fromParts(filtered);
   }
 
-  static Map<String, dynamic> updateBaseWithOffer(
+  static Map<String, dynamic>? updateBaseWithOffer(
     Map? oldBase,
     Map rawLocal,
     Map offer,
   ) {
-    final baseParts = oldBase == null
-        ? SplayTreeMap<String, Object?>()
-        : parts(oldBase);
+    if (oldBase == null) return null;
+    final baseParts = parts(oldBase);
     final localParts = parts(rawLocal);
     for (final key in offerPartKeys(offer)) {
       if (localParts.containsKey(key)) {
@@ -505,6 +504,10 @@ class FakeProfileSyncState {
     String? activeSchemeOverride,
     bool useOverride = false,
   }) {
+    if (oldBase == null) {
+      lastLocalProfile = null;
+      return;
+    }
     final raw = exportRawLocalProfile(
       packagesOverride: packagesOverride,
       activeSchemeOverride: activeSchemeOverride,
@@ -758,38 +761,28 @@ class FakeProfileSyncState {
     Map<String, dynamic> offer,
     String? cloudUpdateAt,
     bool wasDirty,
+    bool packagesOnly,
   })
   beginApply(Map<String, dynamic> rawProfile) {
     final copy = _cloneMap(rawProfile);
     final cloudUpdateAt = (copy.remove('_cloud_update_at') as String?)?.trim();
     final baseRevision = (copy.remove('_base_revision') as num?)?.toInt();
     final rawOffer = copy.remove('_offer');
+    final packagesOnly = copy.remove('_packages_only') == true;
     final full = sanitizeProfile(copy);
     final offer = rawOffer is Map
         ? sanitizeProfile(Map<String, dynamic>.from(rawOffer))
         : _cloneMap(full);
     final wasDirty = profileDirty;
-    final nextSettings = overlayOfferSettings(settings, offer);
-    final prevSynced = jsonEncode(_canonical(sanitizeProfileSettings(settings)));
-    final nextSynced = jsonEncode(
-      _canonical(sanitizeProfileSettings(nextSettings)),
-    );
-    final beforeRev = revision;
-    settings = nextSettings;
-    if (nextSynced != prevSynced) {
-      profileDirty = true;
-      revision++;
-    }
-    final settingsDelta = revision - beforeRev;
     return (
-      expectedRevision:
-          baseRevision != null ? baseRevision + settingsDelta : revision,
+      expectedRevision: baseRevision ?? revision,
       account: accountId,
       profile: full,
       fullProfile: full,
       offer: offer,
       cloudUpdateAt: cloudUpdateAt,
       wasDirty: wasDirty,
+      packagesOnly: packagesOnly,
     );
   }
 
@@ -801,15 +794,41 @@ class FakeProfileSyncState {
     Map<String, dynamic>? offer,
     required String? cloudUpdateAt,
     bool wasDirty = false,
+    bool packagesOnly = false,
     List<Map<String, Object?>>? packagesOverride,
     String? activeSchemeOverride,
     bool useOverride = false,
   }) {
     final full = fullProfile ?? profile!;
     final effectiveOffer = offer ?? full;
+    if (packagesOnly) {
+      if (expectedAccount == null || accountId != expectedAccount) {
+        return {
+          'skipped': const <String>[],
+          'dirty': profileDirty,
+          'was_dirty': wasDirty,
+          'revision': expectedRevision,
+          'concurrent_change': false,
+          'account_changed': true,
+        };
+      }
+      final revMatches = revision == expectedRevision;
+      final concurrentChange = !revMatches;
+      if (!wasDirty && revMatches) {
+        profileDirty = false;
+      }
+      return {
+        'skipped': const <String>[],
+        'dirty': profileDirty,
+        'was_dirty': wasDirty,
+        'revision': expectedRevision,
+        'concurrent_change': concurrentChange,
+        'account_changed': false,
+      };
+    }
     if (expectedAccount == null || accountId != expectedAccount) {
       return {
-        'active_scheme': effectiveOffer['active_scheme'],
+        'active_scheme': null,
         'settings': effectiveOffer['settings'],
         'skipped': const <String>[],
         'dirty': profileDirty,
@@ -819,14 +838,26 @@ class FakeProfileSyncState {
       };
     }
     final oldBase = lastLocalProfile == null ? null : _cloneMap(lastLocalProfile!);
+    final firstDecision = lastCloudProfile == null;
+    final revMatches = revision == expectedRevision;
+    final concurrentChange = !revMatches;
+    final nextSettings = overlayOfferSettings(settings, effectiveOffer);
+    final prevSynced = jsonEncode(_canonical(sanitizeProfileSettings(settings)));
+    final nextSynced = jsonEncode(
+      _canonical(sanitizeProfileSettings(nextSettings)),
+    );
+    settings = nextSettings;
+    if (nextSynced != prevSynced) {
+      profileDirty = true;
+      revision++;
+    }
     final trimmed = cloudUpdateAt?.trim();
     if (trimmed != null && trimmed.isNotEmpty) {
       lastSyncAt = trimmed;
       lastCloudProfile = sanitizeProfile(full);
     }
-    final revMatches = revision == expectedRevision;
-    final concurrentChange = !revMatches;
-    if (!wasDirty && revMatches) {
+    final becameSeen = firstDecision && lastCloudProfile != null;
+    if ((!wasDirty || becameSeen) && revMatches) {
       profileDirty = false;
     }
     if (!profileDirty) {
@@ -845,8 +876,20 @@ class FakeProfileSyncState {
         useOverride: useOverride,
       );
     }
+    final installedKeys = useOverride
+        ? {
+            for (final p in packagesOverride ?? const [])
+              if (p['scheme_key'] is String) p['scheme_key'] as String,
+          }
+        : installedPackages.keys.toSet();
+    final rawActive = effectiveOffer['active_scheme'];
+    final activeScheme = (!useOverride && installedPackages.isEmpty)
+        ? rawActive
+        : (rawActive is String && installedKeys.contains(rawActive)
+            ? rawActive
+            : null);
     return {
-      'active_scheme': effectiveOffer['active_scheme'],
+      'active_scheme': activeScheme,
       'settings': effectiveOffer['settings'],
       'skipped': const <String>[],
       'dirty': profileDirty,

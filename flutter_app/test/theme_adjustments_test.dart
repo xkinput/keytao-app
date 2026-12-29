@@ -2790,6 +2790,8 @@ class _AdjustmentSyncApi implements RustLibApi {
             expectedAccount: begun.account,
             profile: _sanitizeNewProfile(begun.profile),
             cloudUpdateAt: begun.cloudUpdateAt,
+            wasDirty: begun.wasDirty,
+            packagesOnly: begun.packagesOnly,
           ),
         ),
       );
