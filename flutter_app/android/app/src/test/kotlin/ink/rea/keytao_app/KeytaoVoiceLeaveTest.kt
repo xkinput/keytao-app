@@ -524,7 +524,7 @@ class KeytaoVoiceLeaveTest {
         run {
             cancels.clear()
             val conn = KeytaoSpeechConnection(transport, scheduler)
-            val client = SenseVoiceRecognizerClient(conn) { model }
+            val client = OfflineSpeechRecognizerClient(conn) { model }
             val editor = RecordingEditor()
             val editorInfo = Any()
             val voice = KeytaoVoiceInput()

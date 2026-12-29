@@ -30,8 +30,9 @@ internal class SystemVoiceRecognizer(
     override fun destroy() = delegate.destroy()
 }
 
-internal class SenseVoiceRecognizerClient(
+internal class OfflineSpeechRecognizerClient(
     private val connection: KeytaoSpeechConnection,
+    private val engineName: String = OfflineVoiceEngine.SENSEVOICE.displayName,
     private val modelProvider: () -> SpeechModelSpec?,
 ) : KeytaoVoiceRecognizer {
     override val supportsNoSpeechRetry: Boolean = false
@@ -48,7 +49,7 @@ internal class SenseVoiceRecognizerClient(
         if (destroyed) return
         val activeListener = listener ?: return
         val model = modelProvider()
-            ?: throw IllegalStateException("SenseVoice 离线模型未安装")
+            ?: throw IllegalStateException("$engineName 离线模型未安装")
         val testAudioPath = intent.getStringExtra(KeytaoSpeechContract.KEY_TEST_AUDIO_PATH)
         sessionId = connection.startSession(
             model = model,

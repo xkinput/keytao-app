@@ -49,13 +49,13 @@ class KeytaoSenseVoiceInstrumentedTest {
         val wavPath = args.getString("speechWavPath")
             ?: File(context.cacheDir, "speech-test/zh.wav").absolutePath
         val wavFile = File(wavPath)
-        val model = KeytaoVoiceSupport.resolveSenseVoiceModel(context)
+        val model = KeytaoVoiceSupport.resolveOfflineModel(context, OfflineVoiceEngine.SENSEVOICE)
         assumeTrue("SenseVoice model must be installed in no_backup/speech-models before running", model != null)
         assumeTrue("Test WAV file must exist at $wavPath", wavFile.isFile)
 
         assertTrue(
             "libkeytao_speech.so must be packaged for this ABI",
-            KeytaoVoiceSupport.isSenseVoiceNativeAvailable(context),
+            KeytaoVoiceSupport.isOfflineSpeechNativeAvailable(context),
         )
         assertFalse(
             "libkeytao_speech.so must never be loaded in client/IME process before start",

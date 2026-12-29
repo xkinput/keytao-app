@@ -19,6 +19,28 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.FileNotFoundException
 
+internal enum class OfflineVoiceEngine(
+    val engineId: String,
+    val modelId: String,
+    val displayName: String,
+) {
+    SENSEVOICE(
+        engineId = KeytaoVoiceSupport.senseVoiceEngineId,
+        modelId = "sensevoice-small",
+        displayName = "SenseVoice",
+    ),
+    TINYASR(
+        engineId = KeytaoVoiceSupport.tinyAsrEngineId,
+        modelId = "tinyasr",
+        displayName = "TinyASR",
+    );
+
+    companion object {
+        fun fromEngineId(component: String?): OfflineVoiceEngine? =
+            entries.firstOrNull { it.engineId == component }
+    }
+}
+
 internal data class VoiceEngineInfo(
     val label: String,
     val packageName: String,
@@ -40,6 +62,9 @@ internal data class VoiceInputStatus(
     val usesSenseVoice: Boolean = false,
     val senseVoiceSupported: Boolean = true,
     val senseVoiceInstalled: Boolean = false,
+    val usesTinyAsr: Boolean = false,
+    val tinyAsrSupported: Boolean = true,
+    val tinyAsrInstalled: Boolean = false,
     val selectionInvalid: Boolean,
     val preferredEngineComponent: String?,
     val selectedEngineName: String?,
@@ -50,13 +75,11 @@ internal data class VoiceInputStatus(
     val engines: List<VoiceEngineInfo>,
 ) {
     val ready: Boolean
-        get() = enabled && permissionGranted && (
-            if (usesSenseVoice) {
-                senseVoiceSupported && senseVoiceInstalled
-            } else {
-                recognitionAvailable && engineInstalled && engineSelected
-            }
-        )
+        get() = enabled && permissionGranted && when {
+            usesSenseVoice -> senseVoiceSupported && senseVoiceInstalled
+            usesTinyAsr -> tinyAsrSupported && tinyAsrInstalled
+            else -> recognitionAvailable && engineInstalled && engineSelected
+        }
 
     fun toMap(): Map<String, Any?> = mapOf(
         "enabled" to enabled,
@@ -68,6 +91,9 @@ internal data class VoiceInputStatus(
         "usesSenseVoice" to usesSenseVoice,
         "senseVoiceSupported" to senseVoiceSupported,
         "senseVoiceInstalled" to senseVoiceInstalled,
+        "usesTinyAsr" to usesTinyAsr,
+        "tinyAsrSupported" to tinyAsrSupported,
+        "tinyAsrInstalled" to tinyAsrInstalled,
         "selectionInvalid" to selectionInvalid,
         "preferredEngineComponent" to preferredEngineComponent,
         "selectedEngineName" to selectedEngineName,
@@ -80,7 +106,7 @@ internal data class VoiceInputStatus(
 
 internal object KeytaoVoiceSupport {
     const val senseVoiceEngineId = "keytao:sensevoice"
-    private const val senseVoiceEngineName = "SenseVoice"
+    const val tinyAsrEngineId = "keytao:tinyasr"
     private const val disabledFlagFileName = "voice-input-disabled"
     private const val voiceRecognitionServiceSetting = "voice_recognition_service"
     private const val androidXmlNamespace = "http://schemas.android.com/apk/res/android"
@@ -95,14 +121,14 @@ internal object KeytaoVoiceSupport {
         null
     }
 
-    fun isSenseVoiceSelected(context: Context): Boolean =
-        preferredEngine(context) == senseVoiceEngineId
+    fun offlineEngineFor(component: String?): OfflineVoiceEngine? =
+        OfflineVoiceEngine.fromEngineId(component)
 
     /**
      * Checks whether `libkeytao_speech.so` is packaged for the current ABI without loading it
      * into the keyboard or App process.
      */
-    fun isSenseVoiceNativeAvailable(context: Context): Boolean = runCatching {
+    fun isOfflineSpeechNativeAvailable(context: Context): Boolean = runCatching {
         val loader = context.classLoader as? BaseDexClassLoader
         if (loader?.findLibrary("keytao_speech") != null) {
             true
@@ -111,36 +137,59 @@ internal object KeytaoVoiceSupport {
         }
     }.getOrDefault(false)
 
-    fun resolveSenseVoiceModel(context: Context): SpeechModelSpec? = runCatching {
-        val path = KeytaoNativeBridge.speechModelPath(KeytaoAndroidPaths.appDataDir(context).absolutePath)
-            ?: return@runCatching null
+    internal fun resolveModelSpecFromPath(path: String): SpeechModelSpec {
         val modelFile = File(path)
         val versionDir = modelFile.parentFile
         val manifestFile = versionDir?.parentFile?.let { File(it, "installed.json") }
         val version = runCatching {
-            manifestFile?.takeIf { it.isFile }?.let { JSONObject(it.readText()).optString("version").trim() }
+            manifestFile?.takeIf { it.isFile }?.let { file ->
+                val json = JSONObject(file.readText())
+                val dir = json.optString("dir").trim()
+                val dirMatches = dir.isEmpty() || dir == versionDir.name
+                if (dirMatches) json.optString("version").trim() else ""
+            }
         }.getOrNull()?.takeIf { it.isNotEmpty() }
             ?: versionDir?.name
             ?: path
-        SpeechModelSpec(path = path, version = version)
+        return SpeechModelSpec(path = path, version = version)
+    }
+
+    fun resolveOfflineModel(context: Context, engine: OfflineVoiceEngine): SpeechModelSpec? = runCatching {
+        val path = KeytaoNativeBridge.speechModelPath(
+            dataDir = KeytaoAndroidPaths.appDataDir(context).absolutePath,
+            modelId = engine.modelId,
+        ) ?: return@runCatching null
+        resolveModelSpecFromPath(path)
     }.getOrNull()
 
-    fun isSenseVoiceInstalled(context: Context): Boolean =
-        isSenseVoiceNativeAvailable(context) && resolveSenseVoiceModel(context) != null
+    fun isOfflineEngineInstalled(context: Context, engine: OfflineVoiceEngine): Boolean =
+        isOfflineSpeechNativeAvailable(context) && resolveOfflineModel(context, engine) != null
+
+    internal fun validateVoiceEngineSelection(
+        component: String?,
+        offlineSupported: Boolean,
+        findSystemEngine: (String) -> String?,
+    ): String {
+        val normalized = component?.trim()?.ifEmpty { null } ?: return ""
+        val offline = OfflineVoiceEngine.fromEngineId(normalized)
+        if (offline != null) {
+            if (!offlineSupported) {
+                throw IllegalArgumentException("当前架构不支持 ${offline.displayName} 离线语音引擎")
+            }
+            return offline.engineId
+        }
+        return findSystemEngine(normalized)
+            ?: throw IllegalArgumentException("语音引擎已不可用，请重新选择")
+    }
 
     fun setVoiceEngine(context: Context, component: String?) {
-        val normalized = component?.trim()?.ifEmpty { null }
-        val value = when (normalized) {
-            null -> ""
-            senseVoiceEngineId -> {
-                if (!isSenseVoiceNativeAvailable(context)) {
-                    throw IllegalArgumentException("当前架构不支持 SenseVoice 离线语音引擎")
-                }
-                senseVoiceEngineId
-            }
-            else -> queryInstalledEngines(context).firstOrNull { it.component == normalized }?.component
-                ?: throw IllegalArgumentException("语音引擎已不可用，请重新选择")
-        }
+        val value = validateVoiceEngineSelection(
+            component = component,
+            offlineSupported = isOfflineSpeechNativeAvailable(context),
+            findSystemEngine = { target ->
+                queryInstalledEngines(context).firstOrNull { it.component == target }?.component
+            },
+        )
         val file = engineFile(context)
         file.parentFile?.mkdirs()
         val temporary = File.createTempFile("voice-engine-", ".tmp", file.parentFile)
@@ -152,37 +201,48 @@ internal object KeytaoVoiceSupport {
         }
     }
 
-    internal enum class SelectedRecognizerKind { SENSEVOICE, SYSTEM_COMPONENT, SYSTEM_DEFAULT }
+    internal sealed interface SelectedRecognizerKind {
+        data class Offline(val engine: OfflineVoiceEngine) : SelectedRecognizerKind
+        data object SystemComponent : SelectedRecognizerKind
+        data object SystemDefault : SelectedRecognizerKind
+    }
 
     internal fun selectRecognizerKind(
         preferred: String?,
-        senseVoiceSupported: Boolean,
-        senseVoiceInstalled: Boolean,
+        offlineSupported: Boolean,
+        isOfflineInstalled: (OfflineVoiceEngine) -> Boolean,
     ): SelectedRecognizerKind {
-        if (preferred == senseVoiceEngineId) {
-            check(senseVoiceSupported) { "当前架构不支持 SenseVoice 离线语音引擎" }
-            check(senseVoiceInstalled) { "SenseVoice 离线模型未安装" }
-            return SelectedRecognizerKind.SENSEVOICE
+        val offline = OfflineVoiceEngine.fromEngineId(preferred)
+        if (offline != null) {
+            check(offlineSupported) { "当前架构不支持 ${offline.displayName} 离线语音引擎" }
+            check(isOfflineInstalled(offline)) { "${offline.displayName} 离线模型未安装" }
+            return SelectedRecognizerKind.Offline(offline)
         }
         return if (preferred != null) {
-            SelectedRecognizerKind.SYSTEM_COMPONENT
+            SelectedRecognizerKind.SystemComponent
         } else {
-            SelectedRecognizerKind.SYSTEM_DEFAULT
+            SelectedRecognizerKind.SystemDefault
         }
     }
 
     fun createRecognizer(context: Context): KeytaoVoiceRecognizer {
         val name = preferredEngine(context)
-        return when (selectRecognizerKind(name, isSenseVoiceNativeAvailable(context), resolveSenseVoiceModel(context) != null)) {
-            SelectedRecognizerKind.SENSEVOICE -> SenseVoiceRecognizerClient(
+        val kind = selectRecognizerKind(
+            preferred = name,
+            offlineSupported = isOfflineSpeechNativeAvailable(context),
+            isOfflineInstalled = { engine -> resolveOfflineModel(context, engine) != null },
+        )
+        return when (kind) {
+            is SelectedRecognizerKind.Offline -> OfflineSpeechRecognizerClient(
                 connection = KeytaoSpeechConnection.shared(context),
-                modelProvider = { resolveSenseVoiceModel(context) },
+                engineName = kind.engine.displayName,
+                modelProvider = { resolveOfflineModel(context, kind.engine) },
             )
-            SelectedRecognizerKind.SYSTEM_COMPONENT -> {
+            SelectedRecognizerKind.SystemComponent -> {
                 val component = requireNotNull(ComponentName.unflattenFromString(name!!)) { "语音引擎已不可用，请重新选择" }
                 SystemVoiceRecognizer(SpeechRecognizer.createSpeechRecognizer(context, component))
             }
-            SelectedRecognizerKind.SYSTEM_DEFAULT -> {
+            SelectedRecognizerKind.SystemDefault -> {
                 val recognizer = checkNotNull(automaticRecognizer(context, configuredEngine(context))) { "没有可用的系统语音引擎" }
                 val delegate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && recognizer == AutomaticRecognizer.ON_DEVICE) {
                     SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
@@ -212,8 +272,9 @@ internal object KeytaoVoiceSupport {
     fun isRecognitionAvailable(context: Context): Boolean {
         return runCatching {
             val preferred = preferredEngine(context)
+            val offline = OfflineVoiceEngine.fromEngineId(preferred)
             when {
-                preferred == senseVoiceEngineId -> isSenseVoiceInstalled(context)
+                offline != null -> isOfflineEngineInstalled(context, offline)
                 preferred != null -> canResolveEngine(context, preferred)
                 else -> automaticRecognizer(context, configuredEngine(context)) != null
             }
@@ -250,14 +311,15 @@ internal object KeytaoVoiceSupport {
         val engines = queryInstalledEngines(context)
         val preferred = preferredEngine(context)
         val configured = configuredEngine(context)
-        val senseVoiceSupported = isSenseVoiceNativeAvailable(context)
-        val senseVoiceInstalled = senseVoiceSupported && resolveSenseVoiceModel(context) != null
-        val usesSenseVoice = preferred == senseVoiceEngineId
+        val offlineSupported = isOfflineSpeechNativeAvailable(context)
+        val senseVoiceInstalled = offlineSupported && resolveOfflineModel(context, OfflineVoiceEngine.SENSEVOICE) != null
+        val tinyAsrInstalled = offlineSupported && resolveOfflineModel(context, OfflineVoiceEngine.TINYASR) != null
+        val offlineEngine = OfflineVoiceEngine.fromEngineId(preferred)
         val automatic = if (preferred == null) automaticRecognizer(context, configured) else null
-        val recognitionAvailable = when {
-            usesSenseVoice -> senseVoiceInstalled
-            preferred != null -> canResolveEngine(context, preferred)
-            else -> automatic != null
+        val recognitionAvailable = when (offlineEngine) {
+            OfflineVoiceEngine.SENSEVOICE -> senseVoiceInstalled
+            OfflineVoiceEngine.TINYASR -> tinyAsrInstalled
+            null -> if (preferred != null) canResolveEngine(context, preferred) else automatic != null
         }
         val permissionGranted = hasRecordAudioPermission(context)
         return resolveStatus(
@@ -269,8 +331,10 @@ internal object KeytaoVoiceSupport {
             permissionGranted = permissionGranted,
             permissionPermanentlyDenied = !permissionGranted && permissionPermanentlyDenied,
             usesOnDeviceRecognizer = automatic == AutomaticRecognizer.ON_DEVICE,
-            senseVoiceSupported = senseVoiceSupported,
+            senseVoiceSupported = offlineSupported,
             senseVoiceInstalled = senseVoiceInstalled,
+            tinyAsrSupported = offlineSupported,
+            tinyAsrInstalled = tinyAsrInstalled,
         )
     }
 
@@ -285,23 +349,37 @@ internal object KeytaoVoiceSupport {
         usesOnDeviceRecognizer: Boolean = false,
         senseVoiceSupported: Boolean = true,
         senseVoiceInstalled: Boolean = false,
+        tinyAsrSupported: Boolean = senseVoiceSupported,
+        tinyAsrInstalled: Boolean = false,
     ): VoiceInputStatus {
         val effectiveSenseVoiceInstalled = senseVoiceSupported && senseVoiceInstalled
-        val usesSenseVoice = preferredComponent == senseVoiceEngineId
-        if (usesSenseVoice) {
+        val effectiveTinyAsrInstalled = tinyAsrSupported && tinyAsrInstalled
+        val offlineEngine = OfflineVoiceEngine.fromEngineId(preferredComponent)
+        if (offlineEngine != null) {
+            val selectedSupported = when (offlineEngine) {
+                OfflineVoiceEngine.SENSEVOICE -> senseVoiceSupported
+                OfflineVoiceEngine.TINYASR -> tinyAsrSupported
+            }
+            val selectedInstalled = when (offlineEngine) {
+                OfflineVoiceEngine.SENSEVOICE -> effectiveSenseVoiceInstalled
+                OfflineVoiceEngine.TINYASR -> effectiveTinyAsrInstalled
+            }
             return VoiceInputStatus(
                 enabled = enabled,
-                recognitionAvailable = effectiveSenseVoiceInstalled,
-                engineInstalled = engines.isNotEmpty() || effectiveSenseVoiceInstalled,
-                engineSelected = effectiveSenseVoiceInstalled,
+                recognitionAvailable = selectedInstalled,
+                engineInstalled = engines.isNotEmpty() || selectedInstalled,
+                engineSelected = selectedInstalled,
                 usesSystemDefault = false,
-                usesSenseVoice = true,
+                usesSenseVoice = offlineEngine == OfflineVoiceEngine.SENSEVOICE,
                 senseVoiceSupported = senseVoiceSupported,
                 senseVoiceInstalled = effectiveSenseVoiceInstalled,
-                selectionInvalid = !senseVoiceSupported,
-                preferredEngineComponent = senseVoiceEngineId,
-                selectedEngineName = senseVoiceEngineName,
-                selectedEngineComponent = senseVoiceEngineId,
+                usesTinyAsr = offlineEngine == OfflineVoiceEngine.TINYASR,
+                tinyAsrSupported = tinyAsrSupported,
+                tinyAsrInstalled = effectiveTinyAsrInstalled,
+                selectionInvalid = !selectedSupported,
+                preferredEngineComponent = offlineEngine.engineId,
+                selectedEngineName = offlineEngine.displayName,
+                selectedEngineComponent = offlineEngine.engineId,
                 hasModelSettings = false,
                 permissionGranted = permissionGranted,
                 permissionPermanentlyDenied = !permissionGranted && permissionPermanentlyDenied,
@@ -331,6 +409,9 @@ internal object KeytaoVoiceSupport {
             usesSenseVoice = false,
             senseVoiceSupported = senseVoiceSupported,
             senseVoiceInstalled = effectiveSenseVoiceInstalled,
+            usesTinyAsr = false,
+            tinyAsrSupported = tinyAsrSupported,
+            tinyAsrInstalled = effectiveTinyAsrInstalled,
             selectionInvalid = selectionInvalid,
             preferredEngineComponent = preferredComponent,
             selectedEngineName = selectedEngine?.label,

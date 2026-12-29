@@ -1825,6 +1825,63 @@ private func testLeaveEventsAndReturnDiagnostics() {
     }
 }
 
+private func testTinyAsrModelDecodeAndCommandVersionForwarding() {
+    let dir = makeTempDir("tinyasr-kb")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let modelsRoot = dir.appendingPathComponent("speech-models", isDirectory: true)
+    let tinyDir = modelsRoot.appendingPathComponent("tinyasr", isDirectory: true)
+    let v1Dir = tinyDir.appendingPathComponent("0123456789abcdef", isDirectory: true)
+    let v2Dir = tinyDir.appendingPathComponent("fedcba9876543210", isDirectory: true)
+    try! FileManager.default.createDirectory(at: v1Dir, withIntermediateDirectories: true)
+    try! FileManager.default.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+    let v1Path = v1Dir.appendingPathComponent("tinyasr.json").path
+    let v2Path = v2Dir.appendingPathComponent("tinyasr.json").path
+
+    let jsonV1 = "{\"path\":\"\(v1Path)\",\"version\":\"0123456789abcdef\"}"
+    let decodedV1 = KeyTaoVoiceInstalledModel.decode(json: jsonV1)
+    expect(decodedV1 == KeyTaoVoiceInstalledModel(path: v1Path, version: "0123456789abcdef"),
+           "TinyASR installed model JSON decodes path and version")
+    expect(KeyTaoVoiceInstalledModel.decode(json: "{\"path\":\"\(v1Path)\",\"version\":\"  \"}") == nil,
+           "blank version rejected")
+    expect(KeyTaoVoiceInstalledModel.decode(json: nil) == nil, "nil JSON rejected")
+
+    let store = FakeVoiceStore()
+    let lease = KeyTaoVoiceLeaseCoordinator()
+    let clock = FakeClock(60_000)
+    let docA = UUID()
+    let mgr = KeyTaoVoiceSessionManager(
+        instanceId: "kb-tinyasr",
+        store: store,
+        lease: lease,
+        nowProvider: { clock.now },
+        postCommandNotification: {},
+        openAppURL: { _, done in done(true) }
+    )
+
+    // Jump start carries TinyASR v1 path and version.
+    let out1 = mgr.startDictation(model: decodedV1!, currentDocument: docA, dictationId: "d-t1")
+    if case .openedApp(let id, _) = out1 {
+        expect(id == "d-t1", "cold start opens App for TinyASR")
+    } else {
+        expect(false, "cold start should open App")
+    }
+    expect(store.command?.modelPath == v1Path && store.command?.modelVersion == "0123456789abcdef",
+           "jump command carries TinyASR v1 path and version")
+
+    // Warm no-jump start after language change carries TinyASR v2 path and version.
+    store.state = KeyTaoVoiceState(
+        seq: 2, dictationId: "", phase: .idle,
+        sessionAlive: true, audioReady: true, heartbeat: clock.now, updatedAt: clock.now
+    )
+    let modelV2 = KeyTaoVoiceInstalledModel(path: v2Path, version: "fedcba9876543210")
+    let out2 = mgr.startDictation(model: modelV2, currentDocument: docA, dictationId: "d-t2")
+    expect(out2 == .startedNoJump(dictationId: "d-t2"), "warm start stays no-jump after language change")
+    expect(store.command?.modelPath == v2Path && store.command?.modelVersion == "fedcba9876543210",
+           "no-jump command carries updated TinyASR v2 path and version")
+    expect(!FileManager.default.fileExists(atPath: tinyDir.appendingPathComponent("last-language").path),
+           "keyboard never writes tinyasr/last-language")
+}
+
 testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling()
 testSingleInsertAndClaimCommitAcrossProcesses()
 testTwoLiveInstancesNeverDuplicate()
@@ -1837,6 +1894,7 @@ testDeadAppHeartbeatEndsListeningAndConverting()
 testJumpAndNilDocumentIdentifierLateBindingAndRebindWindow()
 testTypingKeyWhileVoiceMarkedTextClearsVoiceBeforeRime(theme: theme, baseConfig: config)
 testLeaveEventsAndReturnDiagnostics()
+testTinyAsrModelDecodeAndCommandVersionForwarding()
 
 if failed > 0 {
     fputs("FAILED: \(failed) failed, \(passed) passed\n", stderr)

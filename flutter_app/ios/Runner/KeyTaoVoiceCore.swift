@@ -78,6 +78,65 @@ enum KeyTaoVoiceModelPathValidator {
         return resolvedFinal
     }
 
+    private struct InstalledManifestRecord: Decodable {
+        let dir: String
+        let fileName: String
+    }
+
+    /// When a previously active model path inside `modelsRoot` was replaced by a newer
+    /// version (for example, after TinyASR language selection changed and pruned the old
+    /// config version dir), returns the validated path of the replacement file named by
+    /// `<modelsRoot>/<modelId>/installed.json`, or `nil` if no valid replacement exists.
+    static func replacementModelPath(for previousPath: String, modelsRoot: URL) -> String? {
+        let rootPath = trimTrailingSlashes(modelsRoot.path)
+        let canonicalRoot = trimTrailingSlashes(modelsRoot.resolvingSymlinksInPath().standardizedFileURL.path)
+        guard !rootPath.isEmpty, !canonicalRoot.isEmpty else { return nil }
+
+        let relative: String
+        if previousPath.hasPrefix(rootPath + "/") {
+            relative = String(previousPath.dropFirst(rootPath.count + 1))
+        } else if previousPath.hasPrefix(canonicalRoot + "/") {
+            relative = String(previousPath.dropFirst(canonicalRoot.count + 1))
+        } else {
+            return nil
+        }
+
+        let components = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard components.count >= 2 else { return nil }
+        let modelId = components[0]
+        guard isSafeSegment(modelId) else { return nil }
+
+        let manifestPath = rootPath + "/" + modelId + "/installed.json"
+        var st = stat()
+        guard lstat(manifestPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= 64 * 1024 else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+              let record = try? JSONDecoder().decode(InstalledManifestRecord.self, from: data),
+              isSafeSegment(record.dir),
+              isSafeSegment(record.fileName) else {
+            return nil
+        }
+
+        let candidate = rootPath + "/" + modelId + "/" + record.dir + "/" + record.fileName
+        return validatedModelPath(candidate, modelsRoot: modelsRoot)
+    }
+
+    private static func isSafeSegment(_ segment: String) -> Bool {
+        guard !segment.isEmpty, segment.count <= 128, !segment.hasPrefix("."), !segment.contains("..") else {
+            return false
+        }
+        return segment.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57)
+                || (byte >= 65 && byte <= 90)
+                || (byte >= 97 && byte <= 122)
+                || byte == 45 || byte == 95 || byte == 46
+        }
+    }
+
     private static func trimTrailingSlashes(_ path: String) -> String {
         var result = path
         while result.count > 1 && result.hasSuffix("/") {
@@ -454,6 +513,11 @@ final class KeyTaoVoiceCore {
         let failedAt: Double
     }
 
+    private struct LoadedModelSpec: Equatable {
+        let path: String
+        let version: String?
+    }
+
     private struct DictationTelemetry {
         let dictationId: String
         let startedAt: Double
@@ -492,6 +556,8 @@ final class KeyTaoVoiceCore {
     private let snapshotLock = NSLock()
     private var cachedStatus: KeyTaoVoiceStatusSnapshot
     private var cachedOverlay: KeyTaoVoiceOverlayState = .hidden
+    private let loadedModelLock = NSLock()
+    private var loadedModelSpec: LoadedModelSpec?
 
     private var currentSeq: UInt64 = 0
     private var lastHandledCommandSeq: UInt64 = 0
@@ -1263,8 +1329,16 @@ final class KeyTaoVoiceCore {
         )
         syncSnapshotsLocked()
 
-        // Fast path if recognizer is already open on the exact validated model and no background work is queued.
-        if recognizerWorkInFlight == 0 && recognizer.isOpen && recognizer.loadedModelPath == validatedPath {
+        let requestedModel = LoadedModelSpec(
+            path: validatedPath,
+            version: Self.normalizedModelVersion(command.modelVersion)
+        )
+
+        // Fast path if recognizer is already open on the exact validated model path & version and no background work is queued.
+        if recognizerWorkInFlight == 0,
+           recognizer.isOpen,
+           recognizer.loadedModelPath == requestedModel.path,
+           currentLoadedModelSpec() == requestedModel {
             activateRecognizerSessionLocked(dictationId: command.dictationId, generation: generation)
             return
         }
@@ -1275,13 +1349,22 @@ final class KeyTaoVoiceCore {
         syncSnapshotsLocked()
         runBackground { [weak self] in
             let openError: Error?
-            if rec.isOpen && rec.loadedModelPath == validatedPath {
+            let alreadyLoaded = rec.isOpen
+                && rec.loadedModelPath == requestedModel.path
+                && (self?.currentLoadedModelSpec() == requestedModel)
+            if alreadyLoaded {
                 openError = nil
             } else {
+                if rec.isOpen {
+                    self?.setLoadedModelSpec(nil)
+                    rec.close()
+                }
                 do {
-                    try rec.open(modelPath: validatedPath)
+                    try rec.open(modelPath: requestedModel.path)
+                    self?.setLoadedModelSpec(requestedModel)
                     openError = nil
                 } catch {
+                    self?.setLoadedModelSpec(nil)
                     openError = error
                 }
             }
@@ -1860,6 +1943,7 @@ final class KeyTaoVoiceCore {
 
     private func closeRecognizerLocked(completion: (() -> Void)? = nil) {
         if recognizerWorkInFlight == 0 {
+            setLoadedModelSpec(nil)
             recognizer.close()
             completion?()
             return
@@ -1867,6 +1951,7 @@ final class KeyTaoVoiceCore {
         let rec = recognizer
         recognizerWorkInFlight += 1
         runBackground { [weak self] in
+            self?.setLoadedModelSpec(nil)
             rec.close()
             guard let self else {
                 completion?()
@@ -1882,6 +1967,25 @@ final class KeyTaoVoiceCore {
                 completion?()
             }
         }
+    }
+
+    private func currentLoadedModelSpec() -> LoadedModelSpec? {
+        loadedModelLock.lock()
+        defer { loadedModelLock.unlock() }
+        return loadedModelSpec
+    }
+
+    private func setLoadedModelSpec(_ spec: LoadedModelSpec?) {
+        loadedModelLock.lock()
+        loadedModelSpec = spec
+        loadedModelLock.unlock()
+    }
+
+    private static func normalizedModelVersion(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private func endAllSessionsLocked(
@@ -2030,12 +2134,20 @@ final class KeyTaoVoiceCore {
         }
 
         if case .idle = activeState {
-            // End warm session early if the installed model file disappeared.
+            // End warm session early if the installed model file disappeared, unless the same
+            // model folder now points to a valid replacement version (e.g. TinyASR language change).
             if sessionAlive, let path = activeModelPath,
                KeyTaoVoiceModelPathValidator.validatedModelPath(path, modelsRoot: modelsRoot) == nil {
-                endAllSessionsLocked(reason: "model_removed", closeRecognizer: true)
-                syncSnapshotsLocked()
-                return
+                if let replacement = KeyTaoVoiceModelPathValidator.replacementModelPath(for: path, modelsRoot: modelsRoot) {
+                    activeModelPath = replacement
+                    if recognizer.isOpen || recognizerWorkInFlight > 0 {
+                        closeRecognizerLocked()
+                    }
+                } else {
+                    endAllSessionsLocked(reason: "model_removed", closeRecognizer: true)
+                    syncSnapshotsLocked()
+                    return
+                }
             }
 
             // Close recognizer 60s after the last dictation while keeping warm audio alive.

@@ -903,6 +903,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool {
         guard refreshInputDocumentIfNeeded() else { return false }
+        if hasFullAccess, voiceSwitchEnabled, let group = voiceAppGroup {
+            voiceInstalledModel = KeyTaoIOSEngine.installedSpeechModel(userRoot: group.userRoot)
+        }
         guard voiceFeatureAvailable,
               voiceFieldAllowed,
               !currentState.hasComposition,

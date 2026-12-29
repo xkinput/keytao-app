@@ -614,8 +614,8 @@ class KeytaoSenseVoiceTest {
             controller.shutdown()
         }
 
-        // Verify SenseVoiceRecognizerClient explicitly disables the system no-speech retry loop.
-        val client = SenseVoiceRecognizerClient(
+        // Verify OfflineSpeechRecognizerClient explicitly disables the system no-speech retry loop.
+        val client = OfflineSpeechRecognizerClient(
             connection = KeytaoSpeechConnection(FakeTransport(), VirtualScheduler()),
             modelProvider = { modelV1 },
         )
@@ -737,23 +737,31 @@ class KeytaoSenseVoiceTest {
     fun `engine selection is read fresh at each start between dictations`() {
         var preferred: String? = null
         assertEquals(
-            KeytaoVoiceSupport.SelectedRecognizerKind.SYSTEM_DEFAULT,
-            KeytaoVoiceSupport.selectRecognizerKind(preferred, senseVoiceSupported = true, senseVoiceInstalled = true),
+            KeytaoVoiceSupport.SelectedRecognizerKind.SystemDefault,
+            KeytaoVoiceSupport.selectRecognizerKind(preferred, offlineSupported = true) { true },
         )
 
         // User switches to SenseVoice in the App -> next dictation picks SenseVoice immediately.
         preferred = KeytaoVoiceSupport.senseVoiceEngineId
         assertEquals(
-            KeytaoVoiceSupport.SelectedRecognizerKind.SENSEVOICE,
-            KeytaoVoiceSupport.selectRecognizerKind(preferred, senseVoiceSupported = true, senseVoiceInstalled = true),
+            KeytaoVoiceSupport.SelectedRecognizerKind.Offline(OfflineVoiceEngine.SENSEVOICE),
+            KeytaoVoiceSupport.selectRecognizerKind(preferred, offlineSupported = true) { it == OfflineVoiceEngine.SENSEVOICE },
         )
 
-        // User switches to a named system recognizer -> next dictation picks that component immediately.
-        preferred = "com.google.android.tts/.Recognizer"
+        // User switches to TinyASR in the App -> next dictation picks TinyASR immediately.
+        preferred = KeytaoVoiceSupport.tinyAsrEngineId
         assertEquals(
-            KeytaoVoiceSupport.SelectedRecognizerKind.SYSTEM_COMPONENT,
-            KeytaoVoiceSupport.selectRecognizerKind(preferred, senseVoiceSupported = true, senseVoiceInstalled = true),
+            KeytaoVoiceSupport.SelectedRecognizerKind.Offline(OfflineVoiceEngine.TINYASR),
+            KeytaoVoiceSupport.selectRecognizerKind(preferred, offlineSupported = true) { it == OfflineVoiceEngine.TINYASR },
         )
+
+        // Unknown keytao:* or named system recognizer stays a system component.
+        for (component in listOf("com.google.android.tts/.Recognizer", "keytao:other")) {
+            assertEquals(
+                KeytaoVoiceSupport.SelectedRecognizerKind.SystemComponent,
+                KeytaoVoiceSupport.selectRecognizerKind(component, offlineSupported = true) { true },
+            )
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -774,8 +782,10 @@ class KeytaoSenseVoiceTest {
             permissionPermanentlyDenied = false,
             senseVoiceSupported = true,
             senseVoiceInstalled = false,
+            tinyAsrInstalled = true,
         )
         assertTrue(missingModel.usesSenseVoice)
+        assertFalse(missingModel.usesTinyAsr)
         assertFalse(missingModel.recognitionAvailable)
         assertFalse(missingModel.ready)
         assertFalse(missingModel.usesSystemDefault)
@@ -794,12 +804,23 @@ class KeytaoSenseVoiceTest {
         try {
             KeytaoVoiceSupport.selectRecognizerKind(
                 preferred = KeytaoVoiceSupport.senseVoiceEngineId,
-                senseVoiceSupported = true,
-                senseVoiceInstalled = false,
+                offlineSupported = true,
+                isOfflineInstalled = { it == OfflineVoiceEngine.TINYASR },
             )
-            fail("Expected IllegalStateException when model is missing")
-        } catch (_: IllegalStateException) {
-            // Expected: never silently falls back to system recognizer.
+            fail("Expected IllegalStateException when SenseVoice model is missing")
+        } catch (e: IllegalStateException) {
+            assertTrue("Message must name SenseVoice: ${e.message}", e.message?.contains("SenseVoice") == true)
+        }
+
+        try {
+            KeytaoVoiceSupport.selectRecognizerKind(
+                preferred = KeytaoVoiceSupport.tinyAsrEngineId,
+                offlineSupported = true,
+                isOfflineInstalled = { it == OfflineVoiceEngine.SENSEVOICE },
+            )
+            fail("Expected IllegalStateException when TinyASR model is missing")
+        } catch (e: IllegalStateException) {
+            assertTrue("Message must name TinyASR: ${e.message}", e.message?.contains("TinyASR") == true)
         }
 
         // Missing native .so for ABI: not offered even if a model file exists on disk.
@@ -818,15 +839,20 @@ class KeytaoSenseVoiceTest {
         assertFalse(missingAbi.senseVoiceInstalled)
         assertFalse(missingAbi.recognitionAvailable)
         assertFalse(missingAbi.ready)
-        try {
-            KeytaoVoiceSupport.selectRecognizerKind(
-                preferred = KeytaoVoiceSupport.senseVoiceEngineId,
-                senseVoiceSupported = false,
-                senseVoiceInstalled = true,
-            )
-            fail("Expected IllegalStateException when native ABI library is missing")
-        } catch (_: IllegalStateException) {
-            // Expected.
+        for (engine in OfflineVoiceEngine.entries) {
+            try {
+                KeytaoVoiceSupport.selectRecognizerKind(
+                    preferred = engine.engineId,
+                    offlineSupported = false,
+                    isOfflineInstalled = { true },
+                )
+                fail("Expected IllegalStateException when native ABI library is missing for ${engine.displayName}")
+            } catch (e: IllegalStateException) {
+                assertTrue(
+                    "Message must name ${engine.displayName}: ${e.message}",
+                    e.message?.contains(engine.displayName) == true,
+                )
+            }
         }
     }
 
@@ -1113,5 +1139,136 @@ class KeytaoSenseVoiceTest {
         assertEquals(-2f, KeytaoSpeechContract.levelToRmsDb(Float.NaN), 0.01f)
         assertTrue(KeytaoSpeechContract.levelToRmsDb(0.05f) > 3f)
         assertEquals(10f, KeytaoSpeechContract.levelToRmsDb(1.0f), 0.01f)
+    }
+
+    @Test
+    fun `tinyasr warm start reuses handle and language change opens new version once`() {
+        val tinyV1 = SpeechModelSpec("/data/no_backup/speech-models/tinyasr/1111222233334444/tinyasr.json", "1111222233334444")
+        val tinyV2 = SpeechModelSpec("/data/no_backup/speech-models/tinyasr/5555666677778888/tinyasr.json", "5555666677778888")
+        val svV1 = SpeechModelSpec("/data/no_backup/speech-models/sensevoice-small/v1/sensevoice-small-q8.gguf", "v1")
+
+        val engine = FakeSpeechEngine(recordSamples = false)
+        val clock = AtomicLong(1_000L)
+        val audios = mutableListOf<FakeAudioSource>()
+        val controller = KeytaoSpeechSessionController(
+            engine = engine,
+            audioSourceFactory = {
+                FakeAudioSource().also {
+                    audios.add(it)
+                    it.enqueueChunk(ShortArray(640) { 200 })
+                    it.enqueueEof()
+                }
+            },
+            nowMs = clock::get,
+        )
+
+        try {
+            // 1. Cold start on TinyASR v1 -> opens once.
+            engine.finishResult = "第一句"
+            val cb1 = RecordingServiceCallback()
+            controller.start(1L, tinyV1, cb1)
+            assertTrue(cb1.terminalLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("第一句", cb1.lastResult)
+            assertEquals(listOf(tinyV1.path), engine.openedPaths.toList())
+            assertEquals(1, engine.startCount.get())
+            assertTrue(engine.closedHandles.isEmpty())
+
+            // 2. Warm start on same TinyASR v1 -> reuses handle (0 additional opens).
+            engine.finishResult = "第二句"
+            val cb2 = RecordingServiceCallback()
+            controller.start(2L, tinyV1, cb2)
+            assertTrue(cb2.terminalLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("第二句", cb2.lastResult)
+            assertEquals(listOf(tinyV1.path), engine.openedPaths.toList())
+            assertEquals(2, engine.startCount.get())
+            assertTrue(engine.closedHandles.isEmpty())
+
+            // 3. First dictation after language change (TinyASR v2) -> closes v1 once, opens v2 ONCE (never twice).
+            engine.finishResult = "第三句"
+            val cb3 = RecordingServiceCallback()
+            controller.start(3L, tinyV2, cb3)
+            assertTrue(cb3.terminalLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("第三句", cb3.lastResult)
+            assertEquals(listOf(tinyV1.path, tinyV2.path), engine.openedPaths.toList())
+            assertEquals(3, engine.startCount.get())
+            assertEquals(listOf(10L), engine.closedHandles.toList())
+
+            // 4. Switch engine on warm service from TinyASR v2 to SenseVoice -> closes v2, opens SenseVoice ONCE.
+            engine.finishResult = "第四句"
+            val cb4 = RecordingServiceCallback()
+            controller.start(4L, svV1, cb4)
+            assertTrue(cb4.terminalLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("第四句", cb4.lastResult)
+            assertEquals(listOf(tinyV1.path, tinyV2.path, svV1.path), engine.openedPaths.toList())
+            assertEquals(4, engine.startCount.get())
+            assertEquals(listOf(10L, 11L), engine.closedHandles.toList())
+        } finally {
+            controller.shutdown()
+        }
+    }
+
+    @Test
+    fun `validateVoiceEngineSelection accepts both offline engines and names chosen engine on error`() {
+        val sys = setOf("com.example/.Sys")
+        assertEquals("", KeytaoVoiceSupport.validateVoiceEngineSelection(null, offlineSupported = false) { null })
+        assertEquals("", KeytaoVoiceSupport.validateVoiceEngineSelection("  ", offlineSupported = false) { null })
+        assertEquals(
+            KeytaoVoiceSupport.senseVoiceEngineId,
+            KeytaoVoiceSupport.validateVoiceEngineSelection(KeytaoVoiceSupport.senseVoiceEngineId, offlineSupported = true) { null },
+        )
+        assertEquals(
+            KeytaoVoiceSupport.tinyAsrEngineId,
+            KeytaoVoiceSupport.validateVoiceEngineSelection(KeytaoVoiceSupport.tinyAsrEngineId, offlineSupported = true) { null },
+        )
+        assertEquals(
+            "com.example/.Sys",
+            KeytaoVoiceSupport.validateVoiceEngineSelection("com.example/.Sys", offlineSupported = false) { it.takeIf { s -> s in sys } },
+        )
+
+        for (engine in OfflineVoiceEngine.entries) {
+            try {
+                KeytaoVoiceSupport.validateVoiceEngineSelection(engine.engineId, offlineSupported = false) { null }
+                fail("Expected IllegalArgumentException for unsupported ${engine.displayName}")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(
+                    "Unsupported error must name ${engine.displayName}: ${e.message}",
+                    e.message?.contains(engine.displayName) == true,
+                )
+            }
+        }
+
+        // Unknown keytao:* value is treated as a system component and rejected when not installed.
+        try {
+            KeytaoVoiceSupport.validateVoiceEngineSelection("keytao:unknown", offlineSupported = true) { null }
+            fail("Expected IllegalArgumentException for unknown keytao engine")
+        } catch (e: IllegalArgumentException) {
+            assertEquals("语音引擎已不可用，请重新选择", e.message)
+        }
+    }
+
+    @Test
+    fun `offline recognizer client error message names chosen engine when model disappears`() {
+        val client = OfflineSpeechRecognizerClient(
+            connection = KeytaoSpeechConnection(FakeTransport(), VirtualScheduler()),
+            engineName = OfflineVoiceEngine.TINYASR.displayName,
+            modelProvider = { null },
+        )
+        client.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(params: android.os.Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {}
+            override fun onResults(results: android.os.Bundle?) {}
+            override fun onPartialResults(partialResults: android.os.Bundle?) {}
+            override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
+        })
+        try {
+            client.startListening(android.content.Intent())
+            fail("Expected IllegalStateException when TinyASR model disappears")
+        } catch (e: IllegalStateException) {
+            assertTrue("Message must name TinyASR: ${e.message}", e.message?.contains("TinyASR") == true)
+        }
     }
 }

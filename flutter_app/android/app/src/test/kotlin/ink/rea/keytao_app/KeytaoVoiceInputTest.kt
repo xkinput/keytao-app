@@ -468,9 +468,134 @@ class KeytaoVoiceInputTest {
             permissionPermanentlyDenied = false,
             preferredComponent = null,
             senseVoiceInstalled = true,
+            tinyAsrInstalled = true,
         )
         assertFalse(noSystemButModelInstalled.ready)
         assertFalse(noSystemButModelInstalled.usesSenseVoice)
+        assertFalse(noSystemButModelInstalled.usesTinyAsr)
         assertTrue(noSystemButModelInstalled.senseVoiceInstalled)
+        assertTrue(noSystemButModelInstalled.tinyAsrInstalled)
+    }
+
+    @Test
+    fun `tinyasr status map mirrors sensevoice fields without cross fallback`() {
+        val google = VoiceEngineInfo("Google", "com.google.android.tts", "com.google.android.tts/.Svc")
+
+        val ready = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = false,
+            engines = emptyList(),
+            configuredComponent = null,
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = KeytaoVoiceSupport.tinyAsrEngineId,
+            senseVoiceSupported = true,
+            senseVoiceInstalled = false,
+            tinyAsrSupported = true,
+            tinyAsrInstalled = true,
+        )
+        assertTrue(ready.ready)
+        assertTrue(ready.usesTinyAsr)
+        assertFalse(ready.usesSenseVoice)
+        assertTrue(ready.tinyAsrSupported)
+        assertTrue(ready.tinyAsrInstalled)
+        assertFalse(ready.senseVoiceInstalled)
+        assertEquals("TinyASR", ready.selectedEngineName)
+        assertEquals(KeytaoVoiceSupport.tinyAsrEngineId, ready.preferredEngineComponent)
+        assertFalse(ready.hasModelSettings)
+        assertFalse(ready.selectionInvalid)
+        val map = ready.toMap()
+        assertEquals(true, map["usesTinyAsr"])
+        assertEquals(true, map["tinyAsrSupported"])
+        assertEquals(true, map["tinyAsrInstalled"])
+        assertEquals(false, map["usesSenseVoice"])
+        assertEquals(true, map["senseVoiceSupported"])
+        assertEquals(false, map["senseVoiceInstalled"])
+        assertEquals(true, map["ready"])
+        assertEquals("TinyASR", map["selectedEngineName"])
+
+        // TinyASR chosen, TinyASR missing, SenseVoice installed -> NOT ready, no fallback.
+        val missingTinyAsr = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = true,
+            engines = listOf(google),
+            configuredComponent = google.component,
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = KeytaoVoiceSupport.tinyAsrEngineId,
+            senseVoiceSupported = true,
+            senseVoiceInstalled = true,
+            tinyAsrSupported = true,
+            tinyAsrInstalled = false,
+        )
+        assertFalse(missingTinyAsr.ready)
+        assertFalse(missingTinyAsr.recognitionAvailable)
+        assertTrue(missingTinyAsr.usesTinyAsr)
+        assertFalse(missingTinyAsr.tinyAsrInstalled)
+        assertTrue(missingTinyAsr.senseVoiceInstalled)
+        assertEquals("TinyASR", missingTinyAsr.selectedEngineName)
+        assertFalse(missingTinyAsr.selectionInvalid)
+
+        // TinyASR unsupported ABI -> selectionInvalid, not installed even if files exist.
+        val unsupported = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = true,
+            engines = listOf(google),
+            configuredComponent = google.component,
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = KeytaoVoiceSupport.tinyAsrEngineId,
+            senseVoiceSupported = false,
+            senseVoiceInstalled = true,
+            tinyAsrSupported = false,
+            tinyAsrInstalled = true,
+        )
+        assertFalse(unsupported.ready)
+        assertTrue(unsupported.selectionInvalid)
+        assertFalse(unsupported.tinyAsrSupported)
+        assertFalse(unsupported.tinyAsrInstalled)
+        assertEquals("TinyASR", unsupported.selectedEngineName)
+
+        // Other value than the two stays a system component.
+        val unknown = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = false,
+            engines = listOf(google),
+            configuredComponent = google.component,
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = "keytao:other",
+            senseVoiceSupported = true,
+            senseVoiceInstalled = true,
+            tinyAsrSupported = true,
+            tinyAsrInstalled = true,
+        )
+        assertFalse(unknown.usesSenseVoice)
+        assertFalse(unknown.usesTinyAsr)
+        assertTrue(unknown.selectionInvalid)
+        assertFalse(unknown.ready)
+    }
+
+    @Test
+    fun `resolveModelSpecFromPath reads matching manifest version and guards dir mismatch`() {
+        val root = java.nio.file.Files.createTempDirectory("keytao-model-spec-test").toFile()
+        try {
+            val tinyDir = java.io.File(root, "tinyasr").apply { mkdirs() }
+            val v1Dir = java.io.File(tinyDir, "aaaa1111bbbb2222").apply { mkdirs() }
+            val cfgV1 = java.io.File(v1Dir, "tinyasr.json").apply { writeText("{}") }
+            val manifest = java.io.File(tinyDir, "installed.json")
+            manifest.writeText("""{"version":"aaaa1111bbbb2222","dir":"aaaa1111bbbb2222","fileName":"tinyasr.json"}""")
+
+            val spec1 = KeytaoVoiceSupport.resolveModelSpecFromPath(cfgV1.absolutePath)
+            assertEquals(cfgV1.absolutePath, spec1.path)
+            assertEquals("aaaa1111bbbb2222", spec1.version)
+
+            // If installed.json raced ahead to v2, keep v1's dir name instead of pairing v1 path with v2 version.
+            manifest.writeText("""{"version":"cccc3333dddd4444","dir":"cccc3333dddd4444","fileName":"tinyasr.json"}""")
+            val specRaced = KeytaoVoiceSupport.resolveModelSpecFromPath(cfgV1.absolutePath)
+            assertEquals("aaaa1111bbbb2222", specRaced.version)
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }
