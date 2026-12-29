@@ -11,9 +11,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.HorizontalScrollView
@@ -22,6 +24,102 @@ import android.widget.TextView
 import kotlin.math.roundToInt
 
 internal data class CloudBarBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
+internal data class FixedHeightFontMetrics(
+    val top: Float,
+    val ascent: Float,
+    val descent: Float,
+    val bottom: Float,
+)
+
+internal data class FixedHeightTextLayout(
+    val textSizePx: Float,
+    val includeFontPadding: Boolean,
+    val lineHeightPx: Float,
+    val topOffsetPx: Float,
+    val baselinePx: Float,
+    val bottomOffsetPx: Float,
+)
+
+private const val FIXED_HEIGHT_MAX_LINE_RATIO = 0.86f
+private const val FIXED_HEIGHT_MAX_TEXT_RATIO = 0.68f
+
+internal fun fitFixedHeightText(
+    desiredTextSizePx: Float,
+    boxHeightPx: Float,
+    metricsAtDesiredSize: FixedHeightFontMetrics,
+): FixedHeightTextLayout {
+    val safeBox = boxHeightPx.coerceAtLeast(1f)
+    val safeDesired = desiredTextSizePx.coerceAtLeast(1f)
+    val ascentPerEm = (-metricsAtDesiredSize.ascent / safeDesired).coerceAtLeast(0f)
+    val descentPerEm = (metricsAtDesiredSize.descent / safeDesired).coerceAtLeast(0f)
+    val linePerEm = (ascentPerEm + descentPerEm).takeIf { it > 0.01f } ?: 1.2f
+
+    val maxLineHeight = safeBox * FIXED_HEIGHT_MAX_LINE_RATIO
+    val maxTextByLine = maxLineHeight / linePerEm
+    val maxTextByEm = safeBox * FIXED_HEIGHT_MAX_TEXT_RATIO
+    val fittedTextSize = minOf(safeDesired, maxTextByLine, maxTextByEm).coerceAtLeast(1f)
+
+    val lineHeight = fittedTextSize * linePerEm
+    val topOffset = ((safeBox - lineHeight) * 0.5f).coerceAtLeast(0f)
+    val baseline = topOffset + fittedTextSize * ascentPerEm
+    return FixedHeightTextLayout(
+        textSizePx = fittedTextSize,
+        includeFontPadding = false,
+        lineHeightPx = lineHeight,
+        topOffsetPx = topOffset,
+        baselinePx = baseline,
+        bottomOffsetPx = topOffset + lineHeight,
+    )
+}
+
+internal fun TextView.applyFixedHeightTextStyle(
+    desiredTextSizeSp: Float,
+    typeface: Typeface?,
+    boxHeightPx: Int,
+) {
+    this.typeface = typeface
+    includeFontPadding = false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        isFallbackLineSpacing = false
+    }
+    val desiredPx = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP,
+        desiredTextSizeSp,
+        resources.displayMetrics,
+    ).coerceAtLeast(1f)
+    val availableHeightPx = (boxHeightPx - paddingTop - paddingBottom).coerceAtLeast(1).toFloat()
+    paint.typeface = typeface
+    paint.textSize = desiredPx
+    val initialMetrics = paint.fontMetrics
+    var layout = fitFixedHeightText(
+        desiredTextSizePx = desiredPx,
+        boxHeightPx = availableHeightPx,
+        metricsAtDesiredSize = FixedHeightFontMetrics(
+            top = initialMetrics.top,
+            ascent = initialMetrics.ascent,
+            descent = initialMetrics.descent,
+            bottom = initialMetrics.bottom,
+        ),
+    )
+    // Re-check once at the fitted size in case a hinted/bitmap font rounds metrics non-linearly.
+    paint.textSize = layout.textSizePx
+    val actualMetrics = paint.fontMetrics
+    val actualLineHeight = actualMetrics.descent - actualMetrics.ascent
+    if (actualLineHeight > availableHeightPx * FIXED_HEIGHT_MAX_LINE_RATIO && actualLineHeight > 0f) {
+        layout = fitFixedHeightText(
+            desiredTextSizePx = layout.textSizePx,
+            boxHeightPx = availableHeightPx,
+            metricsAtDesiredSize = FixedHeightFontMetrics(
+                top = actualMetrics.top,
+                ascent = actualMetrics.ascent,
+                descent = actualMetrics.descent,
+                bottom = actualMetrics.bottom,
+            ),
+        )
+    }
+    setTextSize(TypedValue.COMPLEX_UNIT_PX, layout.textSizePx)
+}
 
 internal fun cloudBarBounds(
     visible: Boolean, keyboardLeft: Int, keyboardTop: Int, keyboardRight: Int,
@@ -45,8 +143,7 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
     private val close = label(
         KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X),
     ).apply {
-        KeytaoTablerIcons.typeface(context)?.let { typeface = it }
-        textSize = 15f
+        applyFixedHeightTextStyle(15f, KeytaoTablerIcons.typeface(context) ?: typeface, dp(28))
         contentDescription = "关闭云预测"
         setOnClickListener { onDismiss?.invoke() }
     }
@@ -100,6 +197,7 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         )
         val accent = KeytaoColorMath.readableAccent(accentCandidates, barBase, fgRgba, minRatio = 3.0)
         icon.setColor(accent.toArgb())
+        close.applyFixedHeightTextStyle(15f, KeytaoTablerIcons.typeface(context) ?: value.typeface, dp(28))
         close.setTextColor(fgRgba.toArgb())
         val dividerColor = value.candidateBorderColor.takeIf { it.alpha >= 30 }?.toArgb()
             ?: optRgba(value.toolbar, "buttonBorderColor")?.takeIf { it.alpha >= 30 }?.toArgb()
@@ -184,6 +282,7 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         } else 0
 
         val chipRadius = dpF(theme.candidateCornerRadiusDp.coerceIn(6f, 15f))
+        val chipHeightPx = dp(30)
 
         chips.removeAllViews()
         candidates.forEachIndexed { position, candidate ->
@@ -204,14 +303,17 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
                         append(candidate.text)
                     }
                 }
-                textSize = 20f * 0.88f * theme.candidateFontScale
-                typeface = theme.typeface
+                setPadding(dp(10), 0, dp(10), 0)
+                applyFixedHeightTextStyle(
+                    desiredTextSizeSp = 20f * 0.88f * theme.candidateFontScale,
+                    typeface = theme.typeface,
+                    boxHeightPx = chipHeightPx,
+                )
                 setTextColor(fg.toArgb())
                 background = roundedPill(bg.toArgb(), chipRadius, border, borderWidth)
-                setPadding(dp(10), 0, dp(10), 0)
                 setOnClickListener { onCandidate?.invoke(candidate) }
             }
-            chips.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+            chips.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, chipHeightPx).apply {
                 if (position > 0) marginStart = dp(6)
             })
         }

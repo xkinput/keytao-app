@@ -447,14 +447,14 @@ internal class KeytaoAiPanel(
                 setPadding(dp(2), dp(2), dp(2), dp(2))
                 background = roundedRect(colors.segmentBg, colors.buttonRadiusPx + dp(2), colors.segmentBorder, colors.buttonBorderWidthPx)
                 addView(
-                    segmentButton("润色", !translate, colors) {
+                    segmentButton("润色", !translate, dp(28), colors) {
                         translate = false
                         load()
                     },
                     LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)),
                 )
                 addView(
-                    segmentButton("翻译", translate, colors) {
+                    segmentButton("翻译", translate, dp(28), colors) {
                         translate = true
                         load()
                     },
@@ -464,7 +464,7 @@ internal class KeytaoAiPanel(
             addView(segmentWrap, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply { marginStart = dp(8) })
             addView(View(context), LayoutParams(0, 1, 1f))
             addView(
-                tintedPillButton(if (translate) "边输边译" else "边输边润色", colors) { setLiveMode(true) },
+                tintedPillButton(if (translate) "边输边译" else "边输边润色", dp(32), colors) { setLiveMode(true) },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)),
             )
         }
@@ -478,6 +478,7 @@ internal class KeytaoAiPanel(
                     if (option.code == "en") "英语 EN" else option.name,
                     selected = option.code == target,
                     compact = true,
+                    heightPx = dp(30),
                     colors = colors,
                 ) {
                     target = option.code
@@ -493,6 +494,7 @@ internal class KeytaoAiPanel(
                     name,
                     selected = id == style,
                     compact = true,
+                    heightPx = dp(30),
                     colors = colors,
                 ) {
                     style = id
@@ -607,6 +609,7 @@ internal class KeytaoAiPanel(
                 if (source == null && subscription == null) {
                     val quickBtn = tintedPillButton(
                         if (translate) "开启边输边译（输入即译）" else "开启边输边润色（输入即润色）",
+                        dp(32),
                         colors,
                     ) { setLiveMode(true) }
                     cardContent.addView(quickBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply {
@@ -631,32 +634,32 @@ internal class KeytaoAiPanel(
         val sub = subscription
         if (sub != null) {
             actionsRow.addView(
-                pillButton(sub.first, selected = true, compact = false, colors = colors) {
+                pillButton(sub.first, selected = true, compact = false, heightPx = dp(36), colors = colors) {
                     openSubscription(sub.second)
                 },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)),
             )
             actionsRow.addView(View(context), LayoutParams(0, 1, 1f))
             actionsRow.addView(
-                pillButton("重试", selected = false, compact = false, colors = colors) { load() },
+                pillButton("重试", selected = false, compact = false, heightPx = dp(36), colors = colors) { load() },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)),
             )
         } else {
             val hasResult = result != null
             actionsRow.addView(
-                pillButton("替换原文", selected = hasResult, enabled = hasResult, compact = false, colors = colors) {
+                pillButton("替换原文", selected = hasResult, enabled = hasResult, compact = false, heightPx = dp(36), colors = colors) {
                     apply(true)
                 },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)),
             )
             actionsRow.addView(
-                pillButton("插入", selected = false, enabled = hasResult, compact = true, colors = colors) {
+                pillButton("插入", selected = false, enabled = hasResult, compact = true, heightPx = dp(36), colors = colors) {
                     apply(false)
                 },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(6) },
             )
             actionsRow.addView(
-                pillButton(if (copied) "已复制" else "复制", selected = copied, enabled = hasResult, compact = true, colors = colors) {
+                pillButton(if (copied) "已复制" else "复制", selected = copied, enabled = hasResult, compact = true, heightPx = dp(36), colors = colors) {
                     copyOutput()
                 },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(6) },
@@ -715,6 +718,7 @@ internal class KeytaoAiPanel(
             addView(
                 tintedPillButton(
                     modeLabel,
+                    dp(28),
                     colors,
                     description = if (translate) "翻译目标：${targetOption().name}" else "润色风格：${styleName()}",
                 ) { setLiveMode(false) },
@@ -729,10 +733,10 @@ internal class KeytaoAiPanel(
             }
             addView(TextView(context).apply {
                 text = result ?: status
-                textSize = 13f
-                typeface = theme.typeface
+                gravity = Gravity.CENTER_VERTICAL
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                applyFixedHeightTextStyle(13f, theme.typeface, dp(38))
                 setTextColor(if (result == null) colors.muted else colors.foreground)
             }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(6)
@@ -740,13 +744,13 @@ internal class KeytaoAiPanel(
             })
             val sub = subscription
             val actionBtn = when {
-                sub != null -> pillButton(sub.first, selected = true, compact = true, colors = colors) {
+                sub != null -> pillButton(sub.first, selected = true, compact = true, heightPx = dp(28), colors = colors) {
                     openSubscription(sub.second)
                 }
-                result != null -> pillButton("替换上屏", selected = true, compact = true, colors = colors) {
+                result != null -> pillButton("替换上屏", selected = true, compact = true, heightPx = dp(28), colors = colors) {
                     apply(true)
                 }
-                else -> pillButton(if (translate) "翻译" else "润色", selected = false, enabled = !loading && source != null, compact = true, colors = colors) {
+                else -> pillButton(if (translate) "翻译" else "润色", selected = false, enabled = !loading && source != null, compact = true, heightPx = dp(28), colors = colors) {
                     load()
                 }
             }
@@ -761,34 +765,41 @@ internal class KeytaoAiPanel(
         gravity = Gravity.CENTER_VERTICAL
     }
 
-    private fun segmentButton(title: String, selected: Boolean, colors: Palette, action: () -> Unit) = TextView(context).apply {
+    private fun segmentButton(title: String, selected: Boolean, heightPx: Int, colors: Palette, action: () -> Unit) = TextView(context).apply {
         text = title
-        textSize = 12.5f
         gravity = Gravity.CENTER
         maxLines = 1
-        typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        setPadding(dp(12), 0, dp(12), 0)
+        applyFixedHeightTextStyle(
+            desiredTextSizeSp = 12.5f,
+            typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL),
+            boxHeightPx = heightPx,
+        )
         setTextColor(if (selected) colors.accentFg else colors.muted)
         background = if (selected) roundedRect(colors.accentBg, max(dpF(6f), colors.buttonRadiusPx)) else null
-        setPadding(dp(12), 0, dp(12), 0)
         setOnClickListener { action() }
         attachButtonAccessibility(this, selected)
     }
 
     private fun tintedPillButton(
         title: CharSequence,
+        heightPx: Int,
         colors: Palette,
         description: String? = null,
         action: () -> Unit,
     ) = TextView(context).apply {
         text = title
         if (description != null) contentDescription = description
-        textSize = 12f
         gravity = Gravity.CENTER
         maxLines = 1
-        typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+        setPadding(dp(10), 0, dp(10), 0)
+        applyFixedHeightTextStyle(
+            desiredTextSizeSp = 12f,
+            typeface = Typeface.create(theme.typeface, Typeface.BOLD),
+            boxHeightPx = heightPx,
+        )
         setTextColor(colors.softAccentFg)
         background = roundedRect(colors.softAccentBg, colors.buttonRadiusPx, colors.softAccentBorder, colors.buttonBorderWidthPx)
-        setPadding(dp(10), 0, dp(10), 0)
         setOnClickListener { action() }
         attachButtonAccessibility(this, false)
     }
@@ -805,9 +816,12 @@ internal class KeytaoAiPanel(
         val iconTf = KeytaoTablerIcons.typeface(context)
         text = if (iconTf != null) glyph else fallback
         contentDescription = description
-        textSize = if (sizePx <= dp(26)) 15f else 18f
         gravity = Gravity.CENTER
-        typeface = iconTf ?: Typeface.create(theme.typeface, Typeface.BOLD)
+        applyFixedHeightTextStyle(
+            desiredTextSizeSp = if (sizePx <= dp(26)) 15f else 18f,
+            typeface = iconTf ?: Typeface.create(theme.typeface, Typeface.BOLD),
+            boxHeightPx = sizePx,
+        )
         setTextColor(colors.buttonFg)
         background = roundedRect(colors.buttonBg, sizePx / 2f, colors.buttonBorder, colors.buttonBorderWidthPx)
         isEnabled = enabled
@@ -821,21 +835,25 @@ internal class KeytaoAiPanel(
         selected: Boolean = false,
         enabled: Boolean = true,
         compact: Boolean = false,
+        heightPx: Int,
         colors: Palette,
         action: () -> Unit,
     ) = TextView(context).apply {
         text = title
-        textSize = if (compact) 12.5f else 13f
         gravity = Gravity.CENTER
         maxLines = 1
-        typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        setPadding(dp(if (compact) 10 else 14), 0, dp(if (compact) 10 else 14), 0)
+        applyFixedHeightTextStyle(
+            desiredTextSizeSp = if (compact) 12.5f else 13f,
+            typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL),
+            boxHeightPx = heightPx,
+        )
         setTextColor(if (selected) colors.accentFg else colors.buttonFg)
         background = if (selected) {
             roundedRect(colors.accentBg, colors.buttonRadiusPx, colors.accentBorder, colors.buttonBorderWidthPx)
         } else {
             roundedRect(colors.buttonBg, colors.buttonRadiusPx, colors.buttonBorder, colors.buttonBorderWidthPx)
         }
-        setPadding(dp(if (compact) 10 else 14), 0, dp(if (compact) 10 else 14), 0)
         isEnabled = enabled
         alpha = if (enabled) 1f else 0.42f
         setOnClickListener { if (isEnabled) action() }
