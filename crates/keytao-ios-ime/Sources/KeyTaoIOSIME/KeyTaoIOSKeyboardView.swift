@@ -10149,7 +10149,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     }
                 }
             }
-            if !rimeOptionsState.keyboards.isEmpty {
+            if !rimeOptionsState.showThemeAccessHint, !rimeOptionsState.keyboards.isEmpty {
                 items.append(
                     CandidateDrawItem(
                         identifierIndex: -4000,
@@ -10223,13 +10223,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let sectionIndex = Int.min + items.count
                 items.append(CandidateDrawItem(
                     identifierIndex: sectionIndex, selectIndex: sectionIndex,
-                    label: "主题", text: "", comment: nil,
+                    label: "主题与键盘", text: "", comment: nil,
                     selected: false, global: false, command: nil, style: .section
                 ))
                 let hintIndex = Int.min + items.count
                 items.append(CandidateDrawItem(
                     identifierIndex: hintIndex, selectIndex: hintIndex,
-                    label: "开启「允许完全访问」后可切换主题", text: "", comment: nil,
+                    label: "开启「允许完全访问」后可切换主题和键盘", text: "", comment: nil,
                     selected: false, global: false, command: nil, style: .empty
                 ))
                 return items

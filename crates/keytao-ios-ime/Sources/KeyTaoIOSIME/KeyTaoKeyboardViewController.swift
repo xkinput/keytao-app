@@ -1303,6 +1303,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if key == "keyboardProfile" || key == "keyboardProfileCycle" {
+            guard hasFullAccess, KeyTaoIOSAppGroup.resolve() != nil else {
+                keyboardView?.showSwitchHint(
+                    hasFullAccess ? "切换键盘方案失败" : "开启「允许完全访问」后可切换主题和键盘",
+                    duration: 2.5
+                )
+                return
+            }
             let targetId: String
             if key == "keyboardProfileCycle" {
                 let ids = engine.listKeyboardIds()
@@ -2115,9 +2122,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         for optionName in switches.flatMap(\.optionNames) {
             optionStates[optionName] = engine.getOption(optionName)
         }
-        let themeFullAccess = hasFullAccess
+        let fullAccess = hasFullAccess && KeyTaoIOSAppGroup.resolve() != nil
         var themes: [KeyTaoThemeOption] = []
-        if optionsOpen, inputAvailable, themeFullAccess, let keyboardView {
+        if optionsOpen, inputAvailable, fullAccess, let keyboardView {
             if let cachedThemes = keyboardView.themeOptionsForOpenPanel {
                 themes = cachedThemes
             } else {
@@ -2134,9 +2141,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             switches: switches,
             options: optionStates,
             packages: optionsOpen ? engine.listSwitcherPackages() : [],
-            keyboards: optionsOpen ? engine.listKeyboards(recommendedFor: currentSchema?.id) : [],
+            keyboards: (optionsOpen && fullAccess) ? engine.listKeyboards(recommendedFor: currentSchema?.id) : [],
             themes: themes,
-            showThemeAccessHint: optionsOpen && !themeFullAccess
+            showThemeAccessHint: optionsOpen && !hasFullAccess
         ))
         if optionsOpen {
             keyboardView?.updateSchemeOperationProgress(progress)
