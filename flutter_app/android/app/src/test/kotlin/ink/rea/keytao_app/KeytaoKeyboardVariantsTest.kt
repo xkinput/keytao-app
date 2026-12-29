@@ -494,4 +494,35 @@ class KeytaoKeyboardVariantsTest {
         assertEquals(KeyCommand.input("-"), jp26.rows[2][1].swipeUp)
         assertTrue(jp26.rows.flatten().all { !it.accessibilityLabel.isNullOrBlank() })
     }
+
+    @Test
+    fun `layoutChangedFrom clears touches on keyboard, variant, or row changes but ignores non-layout reloads`() {
+        val jp12 = KeytaoAndroidImeConfig.parse(goldenLayoutJson("keytao.japanese#main ime"))
+        val jp26 = KeytaoAndroidImeConfig.parse(goldenLayoutJson("keytao.japanese#romaji ime"))
+        val stroke = KeytaoAndroidImeConfig.parse(goldenLayoutJson("keytao.stroke ime"))
+
+        // Non-layout settings reload keeps touches alive.
+        val nonLayoutReload = jp12.copy(
+            hapticsEnabled = !jp12.hapticsEnabled,
+            keySoundEnabled = !jp12.keySoundEnabled,
+            keyPreviewEnabled = !jp12.keyPreviewEnabled,
+            keyHintVisible = !jp12.keyHintVisible,
+            deleteSpeed = "fast",
+        )
+        assertFalse(jp12.layoutChangedFrom(jp12.copy()))
+        assertFalse(jp12.layoutChangedFrom(nonLayoutReload))
+
+        // Keyboard, variant, scale, number-row, and row edits all clear active touches.
+        assertTrue(jp12.layoutChangedFrom(stroke))
+        assertTrue(jp12.layoutChangedFrom(jp26))
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(keyboardVariant = "other")))
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(keyboardHeightScale = jp12.keyboardHeightScale + 10)))
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(numberRowEnabled = !jp12.numberRowEnabled)))
+        val editedRows = jp12.rows.mapIndexed { idx, row ->
+            if (idx == 0) row.mapIndexed { col, k -> if (col == 1) k.copy(label = "ア") else k } else row
+        }
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(rows = editedRows)))
+        val editedAscii = jp12.asciiRows.dropLast(1)
+        assertTrue(jp12.layoutChangedFrom(jp12.copy(asciiRows = editedAscii)))
+    }
 }

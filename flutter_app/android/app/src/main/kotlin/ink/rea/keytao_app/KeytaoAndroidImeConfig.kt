@@ -301,6 +301,18 @@ data class KeytaoAndroidImeConfig(
         return currentSymbolCustom == otherSymbolCustom
     }
 
+    internal fun layoutChangedFrom(other: KeytaoAndroidImeConfig): Boolean =
+        keyboardHeightScale != other.keyboardHeightScale ||
+            keyboardId != other.keyboardId ||
+            keyboardVariant != other.keyboardVariant ||
+            numberRowEnabled != other.numberRowEnabled ||
+            numberRowMode != other.numberRowMode ||
+            rows != other.rows ||
+            asciiRows != other.asciiRows ||
+            numberRows != other.numberRows ||
+            symbolRows != other.symbolRows ||
+            customRows != other.customRows
+
     fun firstEmojiLayer(): String {
         if (hasLayer(KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER)) {
             return KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER

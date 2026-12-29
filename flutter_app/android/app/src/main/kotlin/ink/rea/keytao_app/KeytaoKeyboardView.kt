@@ -739,7 +739,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val symbolInkBounds = android.graphics.Rect()
 
     fun updateConfig(next: KeytaoAndroidImeConfig) {
-        if (config.keyboardHeightScale != next.keyboardHeightScale ||
+        if (config.layoutChangedFrom(next) ||
             activeKeyTouches.values.any { it.key.spec.stack.isNotEmpty() }) {
             clearActiveKeyTouches()
             keyRects = emptyList()
