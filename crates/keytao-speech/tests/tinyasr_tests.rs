@@ -966,3 +966,53 @@ fn tinyasr_takeover_silence_ms_cancel_finish_and_damaged_second_pack() {
         );
     }
 }
+
+/// A long dictation whose language is never sure (here: the languages change every few seconds)
+/// must not lose words when the closing check switches the language after all.
+#[test]
+#[ignore = "requires TinyASR test data (KEYTAO_TINYASR_DIR)"]
+fn tinyasr_long_unsure_dictation_keeps_every_word() {
+    let Some(data_dir) = tinyasr_data_dir() else {
+        return;
+    };
+    let wavs: Vec<Vec<PathBuf>> = ["ja", "ko", "yue", "zh", "en"]
+        .iter()
+        .map(|l| sorted_wavs(&data_dir.join(format!("fleurs/{l}/dev"))))
+        .collect();
+    // Five orders of the languages, side by side.
+    let run = |start: usize| -> bool {
+        let mut pcm = Vec::new();
+        let mut i = 0;
+        while pcm.len() < SAMPLE_RATE * 120 {
+            let lang = &wavs[(start + i) % 5];
+            let wav = read_wav_pcm16(&lang[i % lang.len()]);
+            pcm.extend_from_slice(&wav[..wav.len().min(SAMPLE_RATE * 2)]);
+            pcm.extend(std::iter::repeat_n(0i16, SAMPLE_RATE));
+            i += 1;
+        }
+        let dictate = |langs: &[(&str, &str, &str, &str)]| {
+            let (tmp, cfg_path) = build_tinyasr_layout(&data_dir, langs, true);
+            fs::write(tmp.path().join("tinyasr/last-language"), "ko").unwrap();
+            let rec = Recognizer::open_with_threads(&cfg_path, 1).expect("open");
+            let mut sess = Session::new(rec);
+            for chunk in pcm.chunks(FRAME_SAMPLES) {
+                sess.push(chunk);
+            }
+            let text = norm_cer_chars(&sess.finish().expect("finish"));
+            let active = sess.into_recognizer().active_language().unwrap().to_owned();
+            (text.len(), active)
+        };
+        let (got, active) = dictate(FIVE_LANGS);
+        // The same recording with only the final language switched on: nothing to detect.
+        let only: Vec<_> = FIVE_LANGS.iter().copied().filter(|l| l.0 == active).collect();
+        let (want, _) = dictate(&only);
+        println!("LONG_UNSURE | start={start} active={active} got={got} want={want}");
+        assert!(got * 10 >= want * 9, "words lost: {got} of {want} characters left ({active})");
+        active != "ko"
+    };
+    let switched = thread::scope(|s| {
+        let runs: Vec<_> = (0..5).map(|start| s.spawn({ let run = &run; move || run(start) })).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).filter(|&b| b).count()
+    });
+    assert!(switched > 0, "no recording made the language switch");
+}

@@ -1274,7 +1274,8 @@ fn decode_cut_or_tail(
     Ok(seg)
 }
 
-/// Hard safety ceiling on retained replay audio while a language takeover is still possible (60 s).
+/// Most replay audio retained while a language takeover is still possible (60 s). Once a cut no
+/// longer fits, the language stays as it is: a replay of only a part would lose words.
 const MAX_REPLAY_SAMPLES: usize = SAMPLE_RATE * 60;
 
 struct ReplayBuffer {
@@ -1290,11 +1291,13 @@ impl ReplayBuffer {
         }
     }
 
+    fn has_room_for(&self, cut: &CutSegment) -> bool {
+        self.total_samples.saturating_add(cut.pcm.len()) <= MAX_REPLAY_SAMPLES
+    }
+
     fn push(&mut self, cut: CutSegment) {
-        if self.total_samples.saturating_add(cut.pcm.len()) <= MAX_REPLAY_SAMPLES {
-            self.total_samples += cut.pcm.len();
-            self.cuts.push(cut);
-        }
+        self.total_samples += cut.pcm.len();
+        self.cuts.push(cut);
     }
 
     fn clear_and_free(&mut self) {
@@ -1351,7 +1354,11 @@ fn process_cuts(
             is_sparse,
         );
         if lang_det.can_takeover() && (lang_det.take_heard_speech_in_cut() || had_text) {
-            replay.push(cut_seg);
+            if replay.has_room_for(&cut_seg) {
+                replay.push(cut_seg);
+            } else {
+                lang_det.stop_tracking();
+            }
         }
         if idx + 1 == total_cuts && tail_verified_quiet {
             ws.word_progress.note_verified_quiet(total_ingested);
@@ -1520,9 +1527,7 @@ fn worker_loop(
                 ran_cuts = true;
                 if needs_replay {
                     for cut_seg in pending_cuts.drain(..) {
-                        if lang_det.take_heard_speech_in_cut() || !cut_seg.pcm.is_empty() {
-                            replay.push(cut_seg);
-                        }
+                        replay.push(cut_seg);
                     }
                 } else {
                     let mut ws = WorkerTextState {

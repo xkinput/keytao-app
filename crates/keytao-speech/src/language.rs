@@ -364,7 +364,7 @@ impl LanguageDetector {
             .is_some_and(IncrementalSpeechVad::take_heard_since_mark)
     }
 
-    fn stop_tracking(&mut self) {
+    pub(crate) fn stop_tracking(&mut self) {
         self.takeover_possible = false;
         if let Some(ref mut v) = self.vad {
             v.release_buffers();
@@ -458,8 +458,11 @@ impl LanguageDetector {
             }
         }
 
-        if is_final && self.takeover_possible && !self.confirmed {
-            let speech_len = self.vad.as_ref().map_or(0, IncrementalSpeechVad::speech_len);
+        // Never sure within 30 s of speech: the closing check runs now. Waiting for the end would
+        // need the whole dictation for the replay.
+        let speech_len = self.vad.as_ref().map_or(0, IncrementalSpeechVad::speech_len);
+        let is_last = is_final || speech_len >= MAX_SPEECH_SAMPLES;
+        if is_last && self.takeover_possible && !self.confirmed {
             if (FINAL_MIN_SPEECH..=MAX_SPEECH_SAMPLES).contains(&speech_len) {
                 if cancel.load(Ordering::Acquire) {
                     return Err(Error::Cancelled);
@@ -493,7 +496,7 @@ impl LanguageDetector {
                 }
             }
             self.stop_tracking();
-        } else if is_final {
+        } else if is_last {
             self.stop_tracking();
         }
 
