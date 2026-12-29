@@ -635,9 +635,10 @@ pub extern "C" fn keytao_engine_enabled_at(user_dir: *const c_char) -> bool {
     })
 }
 
-/// Read the installed offline SenseVoice speech model for an iOS `user_root`
-/// (typically `<AppGroup>/keytao`, with models stored beside it under
-/// `<AppGroup>/speech-models`). Returns JSON `{"path","version"}` or null.
+/// Read the installed offline speech model for the engine selected in
+/// `<user_root>/keytao-ime.json` (iOS `user_root`, typically `<AppGroup>/keytao`,
+/// with models stored beside it under `<AppGroup>/speech-models`; defaults to
+/// SenseVoice when unset). Returns JSON `{"path","version"}` or null.
 /// Free with `keytao_free_string()`.
 #[no_mangle]
 pub extern "C" fn keytao_speech_installed_model_json(user_root: *const c_char) -> *mut c_char {
@@ -652,10 +653,12 @@ pub extern "C" fn keytao_speech_installed_model_json(user_root: *const c_char) -
             if trimmed.is_empty() {
                 return std::ptr::null_mut();
             }
-            let models_root = keytao_core::speech_models::ios_models_dir(Path::new(trimmed));
-            let Some(installed) = keytao_core::speech_models::read_installed(
+            let control_root = Path::new(trimmed);
+            let models_root = keytao_core::speech_models::ios_models_dir(control_root);
+            let Some(installed) = keytao_core::speech_models::read_selected(
                 &models_root,
-                keytao_core::speech_models::SENSEVOICE_SMALL_ID,
+                control_root,
+                keytao_core::ai_shortcuts::AiShortcutPlatform::Unsupported,
             ) else {
                 return std::ptr::null_mut();
             };
@@ -3601,6 +3604,214 @@ light:
         std::fs::write(&outside, payload).unwrap();
         std::fs::remove_file(&model_file).unwrap();
         symlink(&outside, &model_file).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        let _ = std::fs::remove_dir_all(&container);
+    }
+
+    #[test]
+    fn speech_installed_model_json_selects_engine_from_ime_settings_without_cross_fallback() {
+        use keytao_core::english_mode::SETTINGS_FILE;
+        use keytao_core::speech_models::{
+            InstalledSpeechModelManifest, SENSEVOICE_SMALL_FILE, SENSEVOICE_SMALL_FORMAT,
+            SENSEVOICE_SMALL_ID, TINYASR_CONFIG_FILE, TINYASR_CONFIG_FORMAT, TINYASR_ID,
+            ios_models_dir, manifest_path, version_dir,
+        };
+        use keytao_core::tinyasr::{
+            TINYASR_LID_FILE, TINYASR_LID_ID, TINYASR_VAD_FILE, TINYASR_VAD_ID, TinyAsrConfig,
+            TinyAsrConfigLanguage, ZH_SIMPLIFIED_CODE, ZH_TRADITIONAL_CODE, write_config_to_path,
+        };
+        use std::os::unix::fs::symlink;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let container = std::env::temp_dir().join(format!(
+            "keytao-ffi-ios-speech-selected-{}-{now}",
+            std::process::id()
+        ));
+        let user_root = container.join("keytao");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let models_root = ios_models_dir(&user_root);
+
+        let read_json = |root: &Path| -> Option<serde_json::Value> {
+            let c_root = CString::new(root.to_string_lossy().as_ref()).unwrap();
+            let ptr = keytao_speech_installed_model_json(c_root.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let raw = c_string_arg(ptr, "speech_model_json").unwrap();
+            unsafe { keytao_free_string(ptr) };
+            Some(serde_json::from_str(&raw).unwrap())
+        };
+
+        let install_sensevoice = |version: &str| -> PathBuf {
+            let ver_dir = version_dir(&models_root, SENSEVOICE_SMALL_ID, version).unwrap();
+            std::fs::create_dir_all(&ver_dir).unwrap();
+            let file = ver_dir.join(SENSEVOICE_SMALL_FILE);
+            let payload = b"fake-ios-sensevoice-model";
+            std::fs::write(&file, payload).unwrap();
+            let manifest = InstalledSpeechModelManifest {
+                version: version.into(),
+                dir: version.into(),
+                file_name: SENSEVOICE_SMALL_FILE.into(),
+                size: payload.len() as u64,
+                sha256: "a".repeat(64),
+                format: SENSEVOICE_SMALL_FORMAT.into(),
+            };
+            std::fs::write(
+                manifest_path(&models_root, SENSEVOICE_SMALL_ID).unwrap(),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            file
+        };
+
+        let zh_dir = version_dir(&models_root, "tinyasr-zh", "p1").unwrap();
+        let lid_dir = version_dir(&models_root, TINYASR_LID_ID, "l1").unwrap();
+        let vad_dir = version_dir(&models_root, TINYASR_VAD_ID, "d1").unwrap();
+        std::fs::create_dir_all(&zh_dir).unwrap();
+        std::fs::create_dir_all(&lid_dir).unwrap();
+        std::fs::create_dir_all(&vad_dir).unwrap();
+        std::fs::write(zh_dir.join("zh.tzf"), b"zh-pack").unwrap();
+        std::fs::write(lid_dir.join(TINYASR_LID_FILE), b"lid").unwrap();
+        std::fs::write(vad_dir.join(TINYASR_VAD_FILE), b"vad").unwrap();
+
+        let install_tinyasr = |code: &str| -> (PathBuf, String, InstalledSpeechModelManifest) {
+            let cfg = TinyAsrConfig {
+                format: TINYASR_CONFIG_FORMAT.into(),
+                languages: vec![TinyAsrConfigLanguage {
+                    id: "zh".into(),
+                    code: code.into(),
+                    lid: "zh".into(),
+                    pack: "tinyasr-zh/p1/zh.tzf".into(),
+                }],
+                lid: format!("{TINYASR_LID_ID}/l1/{TINYASR_LID_FILE}"),
+                vad: format!("{TINYASR_VAD_ID}/d1/{TINYASR_VAD_FILE}"),
+            };
+            let (bytes, version, sha256) = cfg.content_version().unwrap();
+            let ver_dir = version_dir(&models_root, TINYASR_ID, &version).unwrap();
+            std::fs::create_dir_all(&ver_dir).unwrap();
+            let file = ver_dir.join(TINYASR_CONFIG_FILE);
+            write_config_to_path(&cfg, &file).unwrap();
+            let manifest = InstalledSpeechModelManifest {
+                version: version.clone(),
+                dir: version.clone(),
+                file_name: TINYASR_CONFIG_FILE.into(),
+                size: bytes.len() as u64,
+                sha256,
+                format: TINYASR_CONFIG_FORMAT.into(),
+            };
+            std::fs::write(
+                manifest_path(&models_root, TINYASR_ID).unwrap(),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            (file, version, manifest)
+        };
+
+        let set_voice_engine = |engine: Option<&str>| {
+            let settings_path = user_root.join(SETTINGS_FILE);
+            match engine {
+                Some(value) => std::fs::write(
+                    &settings_path,
+                    serde_json::json!({ "voiceEngine": value }).to_string(),
+                )
+                .unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&settings_path);
+                }
+            }
+        };
+
+        // 1. Setting missing + only TinyASR installed => null (default is SenseVoice, no fallback).
+        let (tiny_file_v1, tiny_ver_v1, tiny_manifest_v1) = install_tinyasr(ZH_SIMPLIFIED_CODE);
+        assert!(read_json(&user_root).is_none());
+
+        // 2. Setting missing + SenseVoice installed => SenseVoice (unchanged old-install behavior).
+        let sv_file = install_sensevoice("sv-v1");
+        let parsed = read_json(&user_root).expect("missing setting defaults to SenseVoice");
+        assert_eq!(parsed["path"], sv_file.to_string_lossy().as_ref());
+        assert_eq!(parsed["version"], "sv-v1");
+
+        // 3. Explicit "sensevoice" => returns SenseVoice; removing SenseVoice returns null (no fallback to TinyASR).
+        set_voice_engine(Some("sensevoice"));
+        let parsed = read_json(&user_root).expect("explicit sensevoice returns SenseVoice");
+        assert_eq!(parsed["path"], sv_file.to_string_lossy().as_ref());
+        assert_eq!(parsed["version"], "sv-v1");
+
+        // 4. Platform without system recognizer: "system" or unknown normalizes to SenseVoice.
+        set_voice_engine(Some("system"));
+        let parsed = read_json(&user_root).expect("system setting falls back to SenseVoice on iOS");
+        assert_eq!(parsed["path"], sv_file.to_string_lossy().as_ref());
+        assert_eq!(parsed["version"], "sv-v1");
+
+        // 5. Explicit "tinyasr" => returns TinyASR config path and version; never writes last-language.
+        set_voice_engine(Some("tinyasr"));
+        let parsed = read_json(&user_root).expect("tinyasr setting returns TinyASR config");
+        assert_eq!(parsed["path"], tiny_file_v1.to_string_lossy().as_ref());
+        assert_eq!(parsed["version"], tiny_ver_v1);
+        assert!(!models_root.join(TINYASR_ID).join("last-language").exists());
+
+        // 6. Language/variant change produces a new version + path.
+        let (tiny_file_v2, tiny_ver_v2, tiny_manifest_v2) = install_tinyasr(ZH_TRADITIONAL_CODE);
+        assert_ne!(tiny_ver_v1, tiny_ver_v2);
+        let parsed = read_json(&user_root).expect("updated TinyASR config returns new version");
+        assert_eq!(parsed["path"], tiny_file_v2.to_string_lossy().as_ref());
+        assert_eq!(parsed["version"], tiny_ver_v2);
+
+        // 7. Damaged TinyASR records return null (and never fall back to installed SenseVoice).
+        let tiny_manifest_file = manifest_path(&models_root, TINYASR_ID).unwrap();
+
+        // 7a. Corrupt installed.json JSON.
+        std::fs::write(&tiny_manifest_file, b"{corrupt").unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // 7b. Wrong format in installed.json.
+        let wrong_format = InstalledSpeechModelManifest {
+            format: SENSEVOICE_SMALL_FORMAT.into(),
+            ..tiny_manifest_v2.clone()
+        };
+        std::fs::write(
+            &tiny_manifest_file,
+            serde_json::to_vec(&wrong_format).unwrap(),
+        )
+        .unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // 7c. Damaged tinyasr.json content (same byte length, invalid JSON).
+        std::fs::write(
+            &tiny_manifest_file,
+            serde_json::to_vec(&tiny_manifest_v2).unwrap(),
+        )
+        .unwrap();
+        let bad_cfg = vec![b'!'; tiny_manifest_v2.size as usize];
+        std::fs::write(&tiny_file_v2, &bad_cfg).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // 7d. Symlinked tinyasr.json returns null.
+        std::fs::write(
+            &tiny_manifest_file,
+            serde_json::to_vec(&tiny_manifest_v1).unwrap(),
+        )
+        .unwrap();
+        let outside = container.join("outside-tinyasr.json");
+        std::fs::copy(&tiny_file_v1, &outside).unwrap();
+        std::fs::remove_file(&tiny_file_v1).unwrap();
+        symlink(&outside, &tiny_file_v1).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // 7e. Missing TinyASR installed.json returns null even though SenseVoice is installed.
+        std::fs::remove_file(&tiny_manifest_file).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // 8. Explicit "sensevoice" with SenseVoice removed returns null even when TinyASR is valid.
+        let _ = install_tinyasr(ZH_SIMPLIFIED_CODE);
+        std::fs::remove_file(manifest_path(&models_root, SENSEVOICE_SMALL_ID).unwrap()).unwrap();
+        set_voice_engine(Some("sensevoice"));
+        assert!(read_json(&user_root).is_none());
+        set_voice_engine(None);
         assert!(read_json(&user_root).is_none());
 
         let _ = std::fs::remove_dir_all(&container);

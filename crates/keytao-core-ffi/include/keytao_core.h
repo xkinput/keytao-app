@@ -112,9 +112,10 @@ bool keytao_run_deploy_child(void);
 bool keytao_engine_enabled_at(const char *user_dir);
 
 /**
- * Read the installed offline SenseVoice speech model for an iOS `user_root`
- * (typically `<AppGroup>/keytao`, with models stored beside it under
- * `<AppGroup>/speech-models`). Returns JSON `{"path","version"}` or null.
+ * Read the installed offline speech model for the engine selected in
+ * `<user_root>/keytao-ime.json` (iOS `user_root`, typically `<AppGroup>/keytao`,
+ * with models stored beside it under `<AppGroup>/speech-models`; defaults to
+ * SenseVoice when unset). Returns JSON `{"path","version"}` or null.
  * Free with `keytao_free_string()`.
  */
 char *keytao_speech_installed_model_json(const char *user_root);
