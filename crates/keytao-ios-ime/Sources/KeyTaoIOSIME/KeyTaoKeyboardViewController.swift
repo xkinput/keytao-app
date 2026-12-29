@@ -875,6 +875,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         clipboardSuggestionTracker.save(to: KeyTaoIOSAppGroup.resolve()?.defaults)
     }
 
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {
+        updateInputModeSwitchButton()
+    }
+
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool {
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded() else { return false }
@@ -3797,15 +3801,34 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard let button = inputModeSwitchButton else {
             return
         }
-        guard needsInputModeSwitchKey,
-              let keyboardView,
-              let frame = keyboardView.inputModeSwitchKeyFrame() else {
+        let convertedFrame = keyboardView.flatMap { view in
+            view.inputModeSwitchKeyFrame().map { view.convert($0, to: self.view) }
+        }
+        let placement = KeyTaoInputModeSwitchOverlayPolicy.resolve(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            globeKeyFrameInHost: convertedFrame
+        )
+        guard KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: button.isHidden,
+            currentFrame: button.frame,
+            isTopmost: self.view.subviews.last === button,
+            target: placement
+        ) else {
+            return
+        }
+        if placement.isHidden {
             button.isHidden = true
             return
         }
-        button.frame = keyboardView.convert(frame, to: self.view)
-        button.isHidden = false
-        self.view.bringSubviewToFront(button)
+        if let frame = placement.frame, button.frame != frame {
+            button.frame = frame
+        }
+        if button.isHidden {
+            button.isHidden = false
+        }
+        if self.view.subviews.last !== button {
+            self.view.bringSubviewToFront(button)
+        }
     }
 
     private func updateLayoutAppearance() {

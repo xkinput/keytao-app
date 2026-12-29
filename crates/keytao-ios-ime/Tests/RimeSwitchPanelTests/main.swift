@@ -39,6 +39,7 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     var searchEndRestores: [Bool] = []
     var selectedCandidates: [(index: Int, global: Bool)] = []
     var persistedSettings: [(key: String, value: String)] = []
+    var interactiveRectsUpdateFrames: [CGRect?] = []
 
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { true }
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
@@ -77,6 +78,9 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {
+        interactiveRectsUpdateFrames.append(view.inputModeSwitchKeyFrame())
+    }
 }
 
 let lightThemePath = CommandLine.arguments[1]
@@ -2939,6 +2943,69 @@ do {
         try verifyYamlCodes(yamlFile: "stroke.yaml", cfg: strokeCfg)
         try verifyYamlCodes(yamlFile: "japanese.yaml", cfg: jp12Cfg, variantSection: false)
         try verifyYamlCodes(yamlFile: "japanese.yaml", cfg: jp26Cfg, variantSection: true)
+
+        // Fault 3: view notifies controller after every rebuild of key rects (mode, layer, panel, keyboard change).
+        do {
+            let spy = SpyDelegate()
+            var enState = KeyTaoImeState.empty
+            enState.asciiMode = true
+            let zhState = KeyTaoImeState.empty
+            var testJp12 = jp12Cfg
+            testJp12.customRows["symbols_emoji_face"] = [
+                [
+                    KeyTaoKeySpec(label: "表情", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols_emoji_face", fallbackValue: nil)),
+                    KeyTaoKeySpec(label: "手势", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols_emoji_hand", fallbackValue: nil)),
+                ],
+                [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+                [KeyTaoKeySpec(label: "返回", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "back", fallbackValue: nil))],
+            ]
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: testJp12, theme: theme, state: enState)
+            v.delegate = spy
+            v.updateInputModeSwitchKey(visible: true)
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: testJp12.keyboardHeightDp + testJp12.candidateBarHeightDp)
+            v.layoutSubviews()
+            guard let enGlobe = spy.interactiveRectsUpdateFrames.last ?? nil else {
+                fail("expected globe frame notification on English 26-key")
+            }
+
+            // Mode switch: English 26-key -> Japanese 12-key narrows the globe key.
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.update(state: zhState)
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty, "mode change notifies controller")
+            guard let jp12Globe = spy.interactiveRectsUpdateFrames.last ?? nil else {
+                fail("expected narrowed globe frame on Japanese 12-key")
+            }
+            expect(jp12Globe.width < enGlobe.width - 5, "Japanese 12-key globe (\(jp12Globe.width)) is narrower than English 26-key (\(enGlobe.width))")
+
+            // Panel open hides globe; switching keyboard while panel is open keeps it hidden; closing restores it.
+            let rimeBtn = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .first { ($0.accessibilityIdentifier ?? "").contains("rime") || $0.accessibilityLabel == "Rime" }!
+            spy.interactiveRectsUpdateFrames.removeAll()
+            expect(rimeBtn.accessibilityActivate(), "open options panel")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == nil,
+                   "opening options panel hides globe overlay")
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.update(config: jp26Cfg)
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == nil,
+                   "keyboard switch while panel is open keeps globe overlay hidden")
+            let closeRimeBtn = (v.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                .first { ($0.accessibilityIdentifier ?? "").contains("rime") || $0.accessibilityLabel == "Rime" }!
+            spy.interactiveRectsUpdateFrames.removeAll()
+            expect(closeRimeBtn.accessibilityActivate(), "close options panel")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) != nil,
+                   "closing options panel restores globe overlay frame")
+
+            // Layer change: emoji browse page has no globe key.
+            v.update(config: testJp12)
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.setLayer("symbols_emoji_face")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == nil,
+                   "emoji page hides globe overlay")
+            spy.interactiveRectsUpdateFrames.removeAll()
+            v.setLayer("letters")
+            expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == jp12Globe,
+                   "returning to letters restores Japanese 12-key globe frame")
+        }
     }
 }
 

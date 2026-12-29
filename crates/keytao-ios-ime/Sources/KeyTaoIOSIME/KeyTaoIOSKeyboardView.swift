@@ -31,6 +31,7 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView)
     func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView)
 }
 
 extension KeyTaoIOSKeyboardViewDelegate {
@@ -38,6 +39,7 @@ extension KeyTaoIOSKeyboardViewDelegate {
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {}
 }
 
 private final class KeyTaoActivatingAccessibilityElement: UIAccessibilityElement {
@@ -1656,10 +1658,15 @@ final class KeyTaoIOSKeyboardView: UIView {
     /// Frame of the "switch keyboard" key in this view's coordinate space, so
     /// that the controller can park its handleInputModeList overlay on it.
     func inputModeSwitchKeyFrame() -> CGRect? {
-        guard !candidatePanelExpanded, !functionPanelActive else {
+        guard showsInputModeSwitchKey, !candidatePanelExpanded, !functionPanelActive else {
             return nil
         }
-        return keyRects.first { $0.spec.action?.type == KeyTaoCommandType.keyboardPicker }?.rect
+        guard let rect = keyRects.first(where: {
+            $0.role == .key && $0.spec.action?.type == KeyTaoCommandType.keyboardPicker
+        })?.rect, !rect.isEmpty else {
+            return nil
+        }
+        return rect
     }
 
     private var usesKeywordStore: Bool {
@@ -4422,6 +4429,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         statusMessageDismissRect = barContent == .statusMessage ? statusMessageDismissLayout() : nil
         layoutKeyGlass()
+        delegate?.keyboardViewDidUpdateInteractiveRects(self)
     }
 
     private var candidateBarMessage: String? {

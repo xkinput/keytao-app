@@ -1565,6 +1565,60 @@ do {
     expect(longCaret.caretScalarOffset, longCaret.text.unicodeScalars.count - 4, "caret inside visible tail maps to shifted offset")
 }
 
+// Globe overlay button placement and no-op guard (prevents layout loops).
+do {
+    let globe = CGRect(x: 4, y: 230, width: 26, height: 48)
+    let wideGlobe = CGRect(x: 4, y: 230, width: 42, height: 48)
+
+    let hiddenNoKey = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: false, globeKeyFrameInHost: globe)
+    expect(hiddenNoKey, .init(isHidden: true, frame: nil), "hidden when system does not need globe key")
+
+    let hiddenNoGlobe = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: true, globeKeyFrameInHost: nil)
+    expect(hiddenNoGlobe, .init(isHidden: true, frame: nil), "hidden when no globe key is drawn (panel/emoji)")
+
+    let hiddenEmpty = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: true, globeKeyFrameInHost: .zero)
+    expect(hiddenEmpty, .init(isHidden: true, frame: nil), "hidden when globe frame is empty")
+
+    let shown = KeyTaoInputModeSwitchOverlayPolicy.resolve(needsInputModeSwitchKey: true, globeKeyFrameInHost: globe)
+    expect(shown, .init(isHidden: false, frame: globe), "shown on exact drawn globe frame")
+
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: false, currentFrame: globe, isTopmost: true, target: shown
+        ),
+        false,
+        "unchanged visible frame and z-order is a no-op"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: true, currentFrame: globe, isTopmost: true, target: hiddenNoGlobe
+        ),
+        false,
+        "already hidden button is a no-op"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: false, currentFrame: wideGlobe, isTopmost: true, target: shown
+        ),
+        true,
+        "narrowed globe frame triggers update"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: true, currentFrame: globe, isTopmost: true, target: shown
+        ),
+        true,
+        "reappearing globe key unhides button"
+    )
+    expect(
+        KeyTaoInputModeSwitchOverlayPolicy.needsUpdate(
+            currentHidden: false, currentFrame: globe, isTopmost: false, target: shown
+        ),
+        true,
+        "covered button updates z-order"
+    )
+}
+
 if failures.isEmpty {
     print("interaction policy tests passed (\(checks) checks)")
 } else {

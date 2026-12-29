@@ -3043,3 +3043,35 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
         }
     }
 }
+
+enum KeyTaoInputModeSwitchOverlayPolicy {
+    struct Placement: Equatable {
+        let isHidden: Bool
+        let frame: CGRect?
+    }
+
+    static func resolve(
+        needsInputModeSwitchKey: Bool,
+        globeKeyFrameInHost: CGRect?
+    ) -> Placement {
+        guard needsInputModeSwitchKey,
+              let frame = globeKeyFrameInHost,
+              !frame.isNull, !frame.isEmpty else {
+            return Placement(isHidden: true, frame: nil)
+        }
+        return Placement(isHidden: false, frame: frame)
+    }
+
+    static func needsUpdate(
+        currentHidden: Bool,
+        currentFrame: CGRect,
+        isTopmost: Bool,
+        target: Placement
+    ) -> Bool {
+        if target.isHidden {
+            return !currentHidden
+        }
+        guard let targetFrame = target.frame else { return !currentHidden }
+        return currentHidden || currentFrame != targetFrame || !isTopmost
+    }
+}
