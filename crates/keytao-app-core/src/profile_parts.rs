@@ -315,37 +315,24 @@ pub(crate) fn update_base_with_offer(
     Some(from_parts(&base_parts))
 }
 
+fn settings_parts(raw: &Value) -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    if let Some(obj) = crate::scheme_sync::sanitize_profile_settings(raw).as_object() {
+        insert_settings_parts(obj, &mut map);
+    }
+    map
+}
+
 /// Lay the offer's settings over the device's local settings, leaving untouched
 /// every part absent from the offer and preserving local-only keys.
 pub(crate) fn overlay_offer_settings(local_settings: &Value, offer: &Value) -> Value {
-    let local_sanitized = crate::scheme_sync::sanitize_profile_settings(local_settings);
-    let mut merged = BTreeMap::new();
-    if let Some(obj) = local_sanitized.as_object() {
-        insert_settings_parts(obj, &mut merged);
-    }
-    let offer_settings = offer
-        .get("settings")
-        .map(crate::scheme_sync::sanitize_profile_settings)
-        .unwrap_or_else(|| json!({}));
-    let offer_has_hidden = offer_settings
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("hidden_schemes"));
-    let mut offer_parts = BTreeMap::new();
-    if let Some(obj) = offer_settings.as_object() {
-        insert_settings_parts(obj, &mut offer_parts);
-    }
-    for (k, v) in offer_parts {
-        merged.insert(k, v);
-    }
-    if offer_has_hidden && !merged.contains_key(HIDDEN_SCHEMES_KEY) {
-        // Explicit empty hidden_schemes in offer clears local hidden_schemes.
-        merged.insert(HIDDEN_SCHEMES_KEY.into(), json!([]));
-    } else if offer_has_hidden
-        && offer_settings
-            .get("hidden_schemes")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-    {
+    let mut merged = settings_parts(local_settings);
+    let offer_settings = offer.get("settings").unwrap_or(&Value::Null);
+    let offer_parts = settings_parts(offer_settings);
+    let clear_hidden =
+        offer_settings.get("hidden_schemes").is_some() && !offer_parts.contains_key(HIDDEN_SCHEMES_KEY);
+    merged.extend(offer_parts);
+    if clear_hidden {
         merged.insert(HIDDEN_SCHEMES_KEY.into(), json!([]));
     }
     let mut out = from_parts(&merged)["settings"].clone();
@@ -360,4 +347,47 @@ pub(crate) fn overlay_offer_settings(local_settings: &Value, offer: &Value) -> V
         }
     }
     out
+}
+
+/// Reconcile device settings against saved settings using an interrupted accept's offer.
+pub(crate) fn reconcile_pending_settings(
+    saved: &Value,
+    device: &Value,
+    offer: &Value,
+    base: &mut Option<Value>,
+) -> bool {
+    let (saved_parts, device_parts) = (settings_parts(saved), settings_parts(device));
+    let offer_settings = offer.get("settings").unwrap_or(&Value::Null);
+    let offer_parts = settings_parts(offer_settings);
+    let offer_has_hidden = offer_settings.get("hidden_schemes").is_some();
+    let mut base_parts = base.as_ref().map(parts);
+    let (mut base_changed, mut has_own) = (false, false);
+    for key in saved_parts.keys().chain(device_parts.keys()).cloned().collect::<BTreeSet<_>>() {
+        let (s, d) = (saved_parts.get(&key), device_parts.get(&key));
+        if option_values_equal(d, s) {
+            continue;
+        }
+        let offered = offer_parts.contains_key(&key) || (key == HIDDEN_SCHEMES_KEY && offer_has_hidden);
+        let o = offer_parts.get(&key);
+        let matches_old_look = key == LOOK_KEY
+            && matches!((d, o), (Some(Value::Object(dm)), Some(Value::Object(om)))
+                if !om.contains_key("theme_adjustments")
+                    && option_values_equal(dm.get("theme_id"), om.get("theme_id"))
+                    && dm.get("theme_adjustments").and_then(Value::as_object).is_none_or(Map::is_empty));
+        if offered && (option_values_equal(d, o) || matches_old_look) {
+            if let Some(bp) = base_parts.as_mut() {
+                match d {
+                    Some(v) => { bp.insert(key, v.clone()); }
+                    None => { bp.remove(&key); }
+                }
+                base_changed = true;
+            }
+        } else {
+            has_own = true;
+        }
+    }
+    if base_changed && let Some(bp) = base_parts {
+        *base = Some(from_parts(&bp));
+    }
+    has_own
 }

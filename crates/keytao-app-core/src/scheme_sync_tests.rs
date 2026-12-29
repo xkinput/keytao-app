@@ -754,9 +754,6 @@ async fn shared_profile_sync_state_json_cases() {
                     if step.get("upload_whole").and_then(Value::as_bool) == Some(true) {
                         payload["_upload_whole"] = json!(true);
                     }
-                    if step.get("clear_pending_apply").and_then(Value::as_bool) == Some(true) {
-                        payload["_clear_pending_apply"] = json!(true);
-                    }
                     if let Some(ts) = step.get("ack_sync_at").and_then(Value::as_str) {
                         payload["_ack_sync_at"] = json!(ts);
                     }

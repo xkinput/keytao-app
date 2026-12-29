@@ -1398,9 +1398,6 @@ void main() {
             if (step['upload_whole'] == true) {
               payload['_upload_whole'] = true;
             }
-            if (step['clear_pending_apply'] == true) {
-              payload['_clear_pending_apply'] = true;
-            }
             if (step['ack_sync_at'] case final String ts) {
               payload['_ack_sync_at'] = ts;
             }
@@ -3817,6 +3814,7 @@ void main() {
     },
   );
 
+  final libraryFilterFirst = ValueVariant({false, true});
   testWidgets(
     'A4-R5: startup finishes saved pending_apply before hydration and clears it if finishing fails',
     (tester) async {
@@ -3828,7 +3826,7 @@ void main() {
         ..knownThemes = {'keytao.blank', 'keytao.peach'};
       api.sync.accountId = 1;
 
-      final cloudV1 = {
+      Map<String, dynamic> macProfile(String cs) => {
         'version': 1,
         'active_scheme': 'keytao',
         'packages': [
@@ -3836,43 +3834,21 @@ void main() {
         ],
         'settings': {
           'selected_scheme': 'keytao',
+          'desktop_english_switch_key': 'shift',
+          'desktop_switcher_hotkey': 'F4',
           'ime_ui': {
             'theme_id': 'keytao.blank',
-            'color_scheme': 'light',
+            'color_scheme': cs,
             'theme_adjustments': <String, dynamic>{},
+            'embedded_composition': true,
+            'hide_candidate_panel': true,
+            'candidate_panel_max_width': null,
           },
         },
       };
-      final cloudV2 = {
-        'version': 1,
-        'active_scheme': 'keytao',
-        'packages': [
-          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
-        ],
-        'settings': {
-          'selected_scheme': 'keytao',
-          'ime_ui': {
-            'theme_id': 'keytao.blank',
-            'color_scheme': 'dark',
-            'theme_adjustments': <String, dynamic>{},
-          },
-        },
-      };
-      final cloudV3 = {
-        'version': 1,
-        'active_scheme': 'keytao',
-        'packages': [
-          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
-        ],
-        'settings': {
-          'selected_scheme': 'keytao',
-          'ime_ui': {
-            'theme_id': 'keytao.blank',
-            'color_scheme': 'auto',
-            'theme_adjustments': <String, dynamic>{},
-          },
-        },
-      };
+      final cloudV1 = macProfile('light');
+      final cloudV2 = macProfile('dark');
+      final cloudV3 = macProfile('auto');
 
       // Synced at v1 (light), Step a saved pending_apply(v2 dark), Step b wrote native dark, killed before Step c;
       // meanwhile cloud moved to v3 (auto).
@@ -3896,6 +3872,12 @@ void main() {
       cloud.put(cloudV3);
       final uploadsBefore = cloud.uploads;
 
+      if (libraryFilterFirst.currentValue!) {
+        // A choice saved before this device's settings were read settles nothing.
+        await controller.loadSchemeSyncState();
+        await controller.saveSchemeLibraryPreferences();
+        expect(api.sync.pendingApply, isNotNull);
+      }
       await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
@@ -3914,10 +3896,11 @@ void main() {
         'auto',
       );
     },
+    variant: libraryFilterFirst,
   );
 
   testWidgets(
-    'A4-R5b: failed pending_apply recovery at startup clears pending_apply and runs normal check',
+    'refusing after an accept that failed halfway leaves no change to upload',
     (tester) async {
       final cloud = AccountCloud();
       api
@@ -3926,7 +3909,73 @@ void main() {
         ..cloudsByAccount[1] = cloud
         ..knownThemes = {'keytao.blank', 'keytao.peach'};
       api.sync.accountId = 1;
-      final cloudProf = {
+      Future<void> startApp() async {
+        controller.dispose();
+        controller = AppController(
+          info: const BridgeInfo(
+            platform: BridgePlatform.macOs,
+            appVersion: 'test',
+            userRoot: '/local/rime',
+          ),
+        );
+        await controller.readStateForTest();
+        await controller.loadSchemeSyncState();
+        await controller.reloadAccountSession();
+      }
+
+      await startApp();
+      expect(await controller.uploadSchemeProfile(), isTrue);
+      expect(api.sync.profileDirty, isFalse);
+
+      Map<String, dynamic> withScheme(String colorScheme) {
+        final next =
+            jsonDecode(jsonEncode(cloud.profile)) as Map<String, dynamic>;
+        next['settings']['ime_ui']['color_scheme'] = colorScheme;
+        return next;
+      }
+
+      cloud.put(withScheme('dark'));
+      await startApp();
+      expect(controller.pendingCloudProfile, isNotNull);
+      // The settings are written, then saving the accept fails.
+      api.onBeforeApplyProfile = (raw) =>
+          api.failNextApply = raw['_packages_only'] != true;
+      expect(await controller.applyCloudProfile(), isFalse);
+      api.onBeforeApplyProfile = null;
+      expect(api.colorScheme, UiColorSchemeDto.dark);
+      expect(api.sync.pendingApply, isNotNull);
+      final uploads = cloud.uploads;
+
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(api.sync.pendingApply, isNull);
+      expect(api.sync.profileDirty, isFalse);
+      expect(cloud.uploads, uploads);
+
+      // Another device has moved on: the half-applied value stays off the cloud.
+      cloud.put(withScheme('light'));
+      await startApp();
+      expect(api.sync.profileDirty, isFalse);
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, uploads + 1);
+      expect(cloud.profile!['settings']['ime_ui']['color_scheme'], 'light');
+    },
+  );
+
+  testWidgets(
+    'A5-R2: failed hydration write keeps pending_apply intact and next start reconciles cleanly',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      Map<String, dynamic> macProfile(String cs) => {
         'version': 1,
         'active_scheme': 'keytao',
         'packages': [
@@ -3934,31 +3983,221 @@ void main() {
         ],
         'settings': {
           'selected_scheme': 'keytao',
+          'desktop_english_switch_key': 'shift',
+          'desktop_switcher_hotkey': 'F4',
           'ime_ui': {
-            'theme_id': 'keytao.peach',
-            'color_scheme': 'dark',
+            'theme_id': 'keytao.blank',
+            'color_scheme': cs,
             'theme_adjustments': <String, dynamic>{},
+            'embedded_composition': true,
+            'hide_candidate_panel': true,
+            'candidate_panel_max_width': null,
           },
         },
       };
-      cloud.put(cloudProf);
-      api.sync.pendingApply = {
-        'profile': cloudProf,
-        'offer': cloudProf,
-        'update_at': cloud.updateAt,
-      };
-      api.failNextApply = true;
-      api.nextApplyError = 'disk error in step c';
+      final cloudV1 = macProfile('light');
+      final cloudV2 = macProfile('dark');
+      cloud.put(cloudV2);
+      api.sync
+        ..lastSyncAt = '2026-12-29T01:00:00Z'
+        ..lastCloudProfile = cloudV1
+        ..lastLocalProfile = cloudV1
+        ..settings = Map<String, dynamic>.from(cloudV1['settings'] as Map)
+        ..pendingApply = {
+          'profile': cloudV2,
+          'offer': {
+            'version': 1,
+            'active_scheme': null,
+            'packages': const <dynamic>[],
+            'settings': {'ime_ui': {'color_scheme': 'dark'}},
+          },
+          'update_at': cloud.updateAt,
+        };
+      api.colorScheme = UiColorSchemeDto.dark;
+      api.failNextSettingsWrite = true;
 
       await controller.readStateForTest();
       await controller.loadSchemeSyncState();
       await controller.reloadAccountSession();
-      expect(api.sync.pendingApply, isNull, reason: 'failed recovery must clear pending_apply');
       expect(
-        controller.pendingCloudProfile,
+        api.sync.pendingApply,
         isNotNull,
-        reason: 'normal check must still run after clearing failed pending_apply',
+        reason: 'failed hydration write must leave pending_apply untouched',
       );
+      expect(cloud.uploads, 1, reason: 'no upload may start before comparison');
+
+      // Retry check succeeds: adopts dark into saved+base, clears pending_apply, silent ack!
+      await controller.reloadAccountSession();
+      expect(api.sync.pendingApply, isNull);
+      expect(api.sync.profileDirty, isFalse);
+      expect(controller.pendingCloudProfile, isNull);
+      expect(cloud.uploads, 1);
+    },
+  );
+
+  testWidgets(
+    'A5-R1..R5: interrupted accept preserves outside changes (same & different setting) and offline edits',
+    (tester) async {
+      // (a) Same setting changed outside to `auto` between kill and start -> never overwritten, asks again.
+      {
+        final cloud = AccountCloud();
+        api
+          ..enabled = true
+          ..exportFromSavedSettings = true
+          ..cloudsByAccount[1] = cloud
+          ..knownThemes = {'keytao.blank'};
+        api.sync.accountId = 1;
+        final v1 = {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': [
+            {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+          ],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'ime_ui': {
+              'theme_id': 'keytao.blank',
+              'color_scheme': 'light',
+              'theme_adjustments': <String, dynamic>{},
+            },
+          },
+        };
+        final v2 = {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': [
+            {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+          ],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'ime_ui': {
+              'theme_id': 'keytao.blank',
+              'color_scheme': 'dark',
+              'theme_adjustments': <String, dynamic>{},
+            },
+          },
+        };
+        cloud.put(v2);
+        api.sync
+          ..lastSyncAt = '2026-12-29T01:00:00Z'
+          ..lastCloudProfile = v1
+          ..lastLocalProfile = v1
+          ..settings = Map<String, dynamic>.from(v1['settings'] as Map)
+          ..profileDirty = false
+          ..pendingApply = {
+            'profile': v2,
+            'offer': {
+              'version': 1,
+              'active_scheme': null,
+              'packages': const <dynamic>[],
+              'settings': {'ime_ui': {'color_scheme': 'dark'}},
+            },
+            'update_at': cloud.updateAt,
+          };
+        api.colorScheme = UiColorSchemeDto.auto;
+
+        await controller.readStateForTest();
+        await controller.loadSchemeSyncState();
+        await controller.reloadAccountSession();
+        expect(api.colorScheme, UiColorSchemeDto.auto);
+        expect(api.sync.pendingApply, isNull);
+        expect(api.sync.profileDirty, isTrue);
+        expect(controller.pendingCloudProfile, isNotNull);
+
+        controller.dismissCloudProfileOffer();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(
+          (cloud.profile!['settings'] as Map)['ime_ui']['color_scheme'],
+          'auto',
+        );
+      }
+
+      // (f) Offline at next start -> reconciles pending_apply without uploading;
+      // user edits another setting offline -> online delivers it without losing dark.
+      {
+        final cloud = AccountCloud();
+        final c2 = AppController(
+          info: const BridgeInfo(
+            platform: BridgePlatform.macOs,
+            appVersion: 'test',
+            userRoot: '/local/rime',
+          ),
+        );
+        addTearDown(c2.dispose);
+        Map<String, dynamic> macProfile(String cs) => {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': [
+            {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+          ],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'desktop_english_switch_key': 'shift',
+            'desktop_switcher_hotkey': 'F4',
+            'ime_ui': {
+              'theme_id': 'keytao.blank',
+              'color_scheme': cs,
+              'theme_adjustments': <String, dynamic>{},
+              'embedded_composition': true,
+              'hide_candidate_panel': true,
+              'candidate_panel_max_width': null,
+            },
+          },
+        };
+        final v1 = macProfile('light');
+        final v2 = macProfile('dark');
+        cloud.put(v2);
+        api
+          ..cloudsByAccount[1] = cloud
+          ..colorScheme = UiColorSchemeDto.dark
+          ..failNextFetch = true;
+        api.sync
+          ..accountId = 1
+          ..lastSyncAt = '2026-12-29T01:00:00Z'
+          ..lastCloudProfile = v1
+          ..lastLocalProfile = v1
+          ..settings = Map<String, dynamic>.from(v1['settings'] as Map)
+          ..profileDirty = false
+          ..pendingApply = {
+            'profile': v2,
+            'offer': {
+              'version': 1,
+              'active_scheme': null,
+              'packages': const <dynamic>[],
+              'settings': {'ime_ui': {'color_scheme': 'dark'}},
+            },
+            'update_at': cloud.updateAt,
+          };
+
+        await c2.readStateForTest();
+        await c2.loadSchemeSyncState();
+        await c2.reloadAccountSession();
+        expect(api.sync.pendingApply, isNull);
+        expect(api.sync.profileDirty, isFalse);
+        expect(cloud.uploads, 1);
+
+        // User edits theme adjustment while still offline (before online check):
+        await c2.setThemeAdjustment('accentColor', '#D87A32');
+        await tester.pump(const Duration(seconds: 2));
+        expect(cloud.uploads, 1, reason: 'no upload before online check completes');
+
+        // Online check runs: dark already matches -> silent ack + auto-upload of accentColor!
+        await c2.reloadAccountSession();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(c2.pendingCloudProfile, isNull);
+        expect(cloud.uploads, 2);
+        expect(
+          ((cloud.profile!['settings'] as Map)['ime_ui']['theme_adjustments']
+              as Map)['accentColor'],
+          '#D87A32',
+        );
+        expect(
+          (cloud.profile!['settings'] as Map)['ime_ui']['color_scheme'],
+          'dark',
+        );
+      }
     },
   );
 

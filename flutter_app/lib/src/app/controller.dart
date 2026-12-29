@@ -1512,13 +1512,7 @@ class AppController extends ChangeNotifier {
     () async {
       if (!_schemeSettingsLoaded) await _loadLocalSchemeSettings();
       if (!_schemeSettingsLoaded || _disposed) return null;
-      return {
-        ..._schemeSettings,
-        'scheme_library': {
-          'tags': schemeLibraryTags.map((tag) => tag.name).toList(),
-          'order': schemeLibraryTagOrder.map((tag) => tag.name).toList(),
-        },
-      };
+      return _settingsToSave();
     },
   );
 
@@ -1595,7 +1589,7 @@ class AppController extends ChangeNotifier {
   bool _schemeProfileDirty = false;
   int _schemeProfileRevision = 0;
   Map<String, dynamic>? _lastCloudProfile;
-  Map<String, dynamic>? _pendingApply;
+  bool _hasPendingApply = false;
   bool _stateRead = false;
   Future<void>? _schemeSettingsWrite;
 
@@ -1894,7 +1888,7 @@ class AppController extends ChangeNotifier {
         final list = keys.toList()..sort();
         _schemeSettings['hidden_schemes'] = list;
         return {
-          ..._schemeSettingsSnapshot(),
+          ..._settingsToSave(),
           'hidden_schemes': list,
           '_sync_dirty': true,
         };
@@ -5941,7 +5935,7 @@ class AppController extends ChangeNotifier {
       _pendingCloudOffer = null;
       _pendingCloudProfileUpdateAt = null;
       _pendingCloudProfileAccountId = null;
-      _pendingApply = null;
+      _hasPendingApply = false;
       pendingCloudActiveScheme = null;
       _readySchemeSyncAccount = null;
       cloudPackages = [];
@@ -5965,10 +5959,7 @@ class AppController extends ChangeNotifier {
     _lastCloudProfile = seenProfile is Map
         ? Map<String, dynamic>.from(seenProfile)
         : null;
-    final pendingApply = state['pending_apply'];
-    _pendingApply = pendingApply is Map
-        ? Map<String, dynamic>.from(pendingApply)
-        : null;
+    _hasPendingApply = state['pending_apply'] is Map;
     _schemeProfileDirty = state['profile_dirty'] == true;
     if (state['revision'] case final num rev) {
       _schemeProfileRevision = rev.toInt();
@@ -5983,7 +5974,7 @@ class AppController extends ChangeNotifier {
       ..remove('_ack_kind')
       ..remove('_sync_dirty')
       ..remove('_upload_whole')
-      ..remove('_clear_pending_apply')
+      ..remove('_device_unread')
       ..remove('_base_offer')
       ..remove('_meta_only');
     if (_schemeSettings['selected_scheme'] case final String value
@@ -6064,6 +6055,25 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       return activeThemeId != null;
     }
+  }
+
+  /// The settings to save. Before this device's own settings were read, these
+  /// are the saved ones with the choices made since. While a sync that was cut
+  /// off is not settled, a look or keyboard value may still be its own and not
+  /// a choice made here, so these wait for the reading.
+  Map<String, dynamic> _settingsToSave() {
+    final now = _schemeSettingsSnapshot();
+    if (_localStateReadyForSchemeSync) return now;
+    return {
+      ..._schemeSettings,
+      for (final key in [
+        'scheme_library',
+        'selected_scheme',
+        if (!_hasPendingApply) ...['android', 'ime_ui'],
+      ])
+        key: ?now[key],
+      '_device_unread': true,
+    };
   }
 
   Map<String, dynamic> _schemeSettingsSnapshot() {
@@ -6231,8 +6241,9 @@ class AppController extends ChangeNotifier {
           if (!_schemeSettingsLoaded || _disposed) return null;
         }
         return {
-          ..._schemeSettingsSnapshot(),
+          ..._settingsToSave(),
           if (mark) '_sync_dirty': true,
+          if (accountUser?.id case final int id) '_ack_account': id,
         };
       },
       schedule: schedule,
@@ -6243,10 +6254,16 @@ class AppController extends ChangeNotifier {
   Future<Map<String, dynamic>?> _hydrateSchemeSettings(Object account) =>
       _writeSchemePayload(() async {
         if (!_schemeSettingsLoaded) await _loadLocalSchemeSettings();
-        if (!_schemeSettingsLoaded || _disposed || _applyingCloudProfile) {
+        if (!_schemeSettingsLoaded ||
+            !_localStateReadyForSchemeSync ||
+            _disposed ||
+            _applyingCloudProfile) {
           return null;
         }
-        return _schemeSettingsSnapshot();
+        return {
+          ..._schemeSettingsSnapshot(),
+          if (account is int) '_ack_account': account,
+        };
       }, expectedAccount: account);
 
   Future<bool> setFollowAccountSync(bool enabled) async {
@@ -6340,14 +6357,12 @@ class AppController extends ChangeNotifier {
     String? ackKind,
     bool markDirty = false,
     bool uploadWhole = false,
-    bool clearPendingApply = false,
     bool schedule = false,
   }) {
     if (ackSyncAt == null &&
         ackRevision == null &&
         !markDirty &&
-        !uploadWhole &&
-        !clearPendingApply) {
+        !uploadWhole) {
       return Future<bool>.value(false);
     }
     return _writeSchemePayload(
@@ -6361,7 +6376,6 @@ class AppController extends ChangeNotifier {
         '_ack_kind': ?ackKind,
         if (markDirty) '_sync_dirty': true,
         if (uploadWhole) '_upload_whole': true,
-        if (clearPendingApply) '_clear_pending_apply': true,
       },
       expectedAccount: ackAccount ?? accountUser?.id,
       schedule: schedule,
@@ -6449,65 +6463,6 @@ class AppController extends ChangeNotifier {
     return false;
   }
 
-  Future<void> _finishPendingApply(Object account) async {
-    final pending = _pendingApply;
-    if (pending == null || _disposed || accountUser?.id != account) return;
-    final rawProfile = pending['profile'];
-    if (rawProfile is! Map) {
-      await _persistSyncMeta(clearPendingApply: true, ackAccount: account);
-      return;
-    }
-    final profile = Map<String, dynamic>.from(rawProfile);
-    final rawOffer = pending['offer'];
-    final offer = rawOffer is Map
-        ? Map<String, dynamic>.from(rawOffer)
-        : Map<String, dynamic>.from(profile);
-    final updateAt = pending['update_at'] as String?;
-    bool stale() => _disposed || accountUser?.id != account;
-    _applyingCloudProfile = true;
-    _changed();
-    var failed = false;
-    try {
-      while (_drainingThemeAdjustments != null ||
-          _schemeSettingsWrite != null) {
-        await _drainingThemeAdjustments;
-        await _schemeSettingsWrite;
-      }
-      if (stale()) return;
-      final coreSession = await core.accountSession();
-      if (coreSession?.id != account || stale()) return;
-      _cloudApplyGate = Completer<void>();
-      if (!await _refreshSchemeSyncState(
-        expectedAccount: account,
-        preserveSelection: true,
-        quiet: true,
-      )) {
-        return;
-      }
-      if (stale()) return;
-      await _runApplyStepsBC(
-        profile: profile,
-        offer: offer,
-        cloudUpdateAt: updateAt,
-        expectedRevision: _schemeProfileRevision,
-        account: account,
-        stale: stale,
-      );
-    } catch (_) {
-      failed = true;
-    } finally {
-      _applyingCloudProfile = false;
-      final gate = _cloudApplyGate;
-      _cloudApplyGate = null;
-      if (gate != null && !gate.isCompleted) gate.complete();
-      await _schemeSettingsWrite;
-      _changed();
-    }
-    if (failed && !stale()) {
-      await _persistSyncMeta(clearPendingApply: true, ackAccount: account);
-    }
-  }
-
   Future<void> _runCloudProfileCheck(Object account) async {
     bool stale() => _disposed || accountUser?.id != account;
     _schemeSyncDebounce?.cancel();
@@ -6524,22 +6479,9 @@ class AppController extends ChangeNotifier {
         }
         if (stale()) return;
         if (followAccountSync) {
-          if (_pendingApply != null) {
-            await _finishPendingApply(account);
-            if (stale()) return;
-            if (!await _refreshSchemeSyncState(
-              expectedAccount: account,
-              preserveSelection: true,
-            )) {
-              return;
-            }
-            if (stale()) return;
-          }
           final knownSyncAt = lastSchemeSyncAt;
           final seenProfile = _lastCloudProfile;
           final prevSettings = Map<String, dynamic>.from(_schemeSettings);
-          final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
-          if (stale()) return;
           await _refreshKnownThemeIds();
           if (stale()) return;
           final hydrated = await _hydrateSchemeSettings(account);
@@ -6553,6 +6495,8 @@ class AppController extends ChangeNotifier {
             );
             if (stale()) return;
           }
+          final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
+          if (stale()) return;
           final local = jsonDecode(await core.exportSchemeProfile());
           if (stale()) return;
           _readySchemeSyncAccount = account;
@@ -6611,6 +6555,10 @@ class AppController extends ChangeNotifier {
     _pendingCloudProfileUpdateAt = null;
     _pendingCloudProfileAccountId = null;
     _changed();
+    // An accept that failed halfway left values of the cloud on this device.
+    if (_hasPendingApply && account != null) {
+      unawaited(_hydrateSchemeSettings(account));
+    }
     final ack = dismissedUpdateAt != null && dismissedUpdateAt.isNotEmpty
         ? dismissedUpdateAt
         : null;
@@ -6632,9 +6580,6 @@ class AppController extends ChangeNotifier {
         }),
       );
       return;
-    }
-    if (_pendingApply != null) {
-      unawaited(_persistSyncMeta(clearPendingApply: true, ackAccount: account));
     }
     if (_schemeProfileDirty) _scheduleSchemeProfileUpload();
   }
@@ -6960,79 +6905,6 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
-  Future<void> _runApplyStepsBC({
-    required Map<String, dynamic> profile,
-    required Map<String, dynamic> offer,
-    required String? cloudUpdateAt,
-    required int expectedRevision,
-    required Object? account,
-    required bool Function() stale,
-  }) async {
-    await _applyCloudSettings(
-      Map<String, dynamic>.from(offer['settings'] as Map? ?? const {}),
-    );
-    if (stale()) throw StateError('账号登录状态已变更');
-    final payload = <String, dynamic>{
-      ...profile,
-      '_offer': offer,
-      '_base_revision': expectedRevision,
-      '_local_settings': _schemeSettingsSnapshot(),
-      if (cloudUpdateAt != null && cloudUpdateAt.isNotEmpty)
-        '_cloud_update_at': cloudUpdateAt,
-    };
-    final result = jsonDecode(
-      await core.applySchemeProfile(profileJson: jsonEncode(payload)),
-    ) as Map;
-    if (result['account_changed'] == true || stale()) {
-      throw StateError('账号登录状态已变更');
-    }
-    await _readInstalledPackages();
-    final active = result['active_scheme'] as String?;
-    pendingCloudActiveScheme =
-        active != null && active != activeSchemeKey ? active : null;
-    pendingCloudProfile = null;
-    _pendingCloudOffer = null;
-    _pendingCloudProfileUpdateAt = null;
-    _pendingCloudProfileAccountId = null;
-    _pendingApply = null;
-    if (result['dirty'] != true) {
-      _pendingCloudPackageUploads.clear();
-    }
-    await _refreshSchemeSyncState(
-      expectedAccount: account,
-      preserveSelection: true,
-      quiet: true,
-    );
-    if (account is int && !stale()) {
-      if (result['dirty'] != true) {
-        final stepCRev =
-            (result['revision'] as num?)?.toInt() ?? _schemeProfileRevision;
-        _readSchemeSyncState(
-          await core.setSchemeSyncPreferences(
-            settingsJson: jsonEncode({
-              ..._schemeSettingsSnapshot(),
-              '_ack_revision': stepCRev,
-              '_ack_account': account,
-            }),
-          ),
-          preserveSelection: true,
-        );
-      } else if (result['was_dirty'] == true &&
-          result['concurrent_change'] != true) {
-        _readSchemeSyncState(
-          await core.setSchemeSyncPreferences(
-            settingsJson: jsonEncode({
-              ..._schemeSettingsSnapshot(),
-              '_base_offer': offer,
-              '_ack_account': account,
-            }),
-          ),
-          preserveSelection: true,
-        );
-      }
-    }
-  }
-
   Future<bool> applyCloudProfile() async {
     final profile = pendingCloudProfile;
     final offer = _pendingCloudOffer ?? profile;
@@ -7097,14 +6969,69 @@ class AppController extends ChangeNotifier {
         }
         final nextRevision =
             (pkgResult['revision'] as num?)?.toInt() ?? baseRevision;
-        await _runApplyStepsBC(
-          profile: profile,
-          offer: offer,
-          cloudUpdateAt: cloudUpdateAt,
-          expectedRevision: nextRevision,
-          account: account,
-          stale: stale,
+        await _applyCloudSettings(
+          Map<String, dynamic>.from(offer['settings'] as Map? ?? const {}),
         );
+        if (stale()) throw StateError('账号登录状态已变更');
+        final payload = <String, dynamic>{
+          ...profile,
+          '_offer': offer,
+          '_base_revision': nextRevision,
+          '_local_settings': _schemeSettingsSnapshot(),
+          if (cloudUpdateAt != null && cloudUpdateAt.isNotEmpty)
+            '_cloud_update_at': cloudUpdateAt,
+        };
+        final result = jsonDecode(
+          await core.applySchemeProfile(profileJson: jsonEncode(payload)),
+        ) as Map;
+        if (result['account_changed'] == true || stale()) {
+          throw StateError('账号登录状态已变更');
+        }
+        await _readInstalledPackages();
+        final active = result['active_scheme'] as String?;
+        pendingCloudActiveScheme =
+            active != null && active != activeSchemeKey ? active : null;
+        pendingCloudProfile = null;
+        _pendingCloudOffer = null;
+        _pendingCloudProfileUpdateAt = null;
+        _pendingCloudProfileAccountId = null;
+        _hasPendingApply = false;
+        if (result['dirty'] != true) {
+          _pendingCloudPackageUploads.clear();
+        }
+        await _refreshSchemeSyncState(
+          expectedAccount: account,
+          preserveSelection: true,
+          quiet: true,
+        );
+        if (account is int && !stale()) {
+          if (result['dirty'] != true) {
+            final stepCRev =
+                (result['revision'] as num?)?.toInt() ?? _schemeProfileRevision;
+            _readSchemeSyncState(
+              await core.setSchemeSyncPreferences(
+                settingsJson: jsonEncode({
+                  ..._schemeSettingsSnapshot(),
+                  '_ack_revision': stepCRev,
+                  '_ack_account': account,
+                }),
+              ),
+              preserveSelection: true,
+            );
+          } else if (result['was_dirty'] == true &&
+              result['concurrent_change'] != true) {
+            _readSchemeSyncState(
+              await core.setSchemeSyncPreferences(
+                settingsJson: jsonEncode({
+                  ..._schemeSettingsSnapshot(),
+                  '_base_offer': offer,
+                  '_ack_account': account,
+                }),
+              ),
+              preserveSelection: true,
+            );
+          }
+        }
       });
     } finally {
       if (stale() && accountUser != null && schemeSyncError == null) {
