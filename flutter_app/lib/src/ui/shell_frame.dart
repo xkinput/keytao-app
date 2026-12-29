@@ -68,6 +68,7 @@ Future<void> openSubPage(
 /// stays. Pages with unsaved work ask first, from the top one down, and one
 /// "no" keeps all of them. Where there is none, they are gone at once.
 Future<bool> closeSubPages(AppController controller) {
+  if (controller.cloudProfileBlocking) return SynchronousFuture(false);
   final unsaved = _unsaved(controller);
   if (unsaved.isEmpty) {
     _removeSubPages(controller);

@@ -1580,6 +1580,7 @@ class AppController extends ChangeNotifier {
   CloudTransferProgressDto? cloudTransferProgress;
   Map<String, dynamic>? pendingCloudProfile;
   String? _pendingCloudProfileUpdateAt;
+  Object? _pendingCloudProfileAccountId;
   String? pendingCloudActiveScheme;
   Timer? _schemeSyncDebounce;
   final Set<String> _pendingCloudPackageUploads = {};
@@ -5354,6 +5355,7 @@ class AppController extends ChangeNotifier {
     _checkedSchemeSyncAccounts.clear();
     pendingCloudProfile = null;
     _pendingCloudProfileUpdateAt = null;
+    _pendingCloudProfileAccountId = null;
     pendingCloudActiveScheme = null;
     cloudPackages = [];
     if (previous != null) {
@@ -5934,6 +5936,7 @@ class AppController extends ChangeNotifier {
       _pendingDictionarySyncAccountId = null;
       pendingCloudProfile = null;
       _pendingCloudProfileUpdateAt = null;
+      _pendingCloudProfileAccountId = null;
       pendingCloudActiveScheme = null;
       _readySchemeSyncAccount = null;
       cloudPackages = [];
@@ -6241,14 +6244,18 @@ class AppController extends ChangeNotifier {
         ),
       );
     }, waitForDeployment: true);
-    if (!enabled) {
-      _schemeSyncDebounce?.cancel();
+    if (!enabled) _schemeSyncDebounce?.cancel();
+    if (result && !enabled) {
+      pendingCloudProfile = null;
+      _pendingCloudProfileUpdateAt = null;
+      _pendingCloudProfileAccountId = null;
       if (accountUser != null) {
         _checkedSchemeSyncAccounts.remove(accountUser!.id);
         if (_readySchemeSyncAccount == accountUser!.id) {
           _readySchemeSyncAccount = null;
         }
       }
+      _changed();
     }
     if (result && enabled) {
       final account = accountUser?.id;
@@ -6378,6 +6385,7 @@ class AppController extends ChangeNotifier {
     if (profile is! Map || local is! Map) {
       pendingCloudProfile = null;
       _pendingCloudProfileUpdateAt = null;
+      _pendingCloudProfileAccountId = null;
       return false;
     }
     final newer = _cloudIsNewerThanLastSync(cloudUpdateAt, knownSyncAt);
@@ -6392,10 +6400,12 @@ class AppController extends ChangeNotifier {
         )) {
       pendingCloudProfile = Map<String, dynamic>.from(profile);
       _pendingCloudProfileUpdateAt = cloudUpdateAt;
+      _pendingCloudProfileAccountId = account;
       return true;
     }
     pendingCloudProfile = null;
     _pendingCloudProfileUpdateAt = null;
+    _pendingCloudProfileAccountId = null;
     if (ackAt != null &&
         (newer || (seenProfile == null && ackAt == knownSyncAt))) {
       final saved = await _persistSyncMeta(
@@ -6497,6 +6507,7 @@ class AppController extends ChangeNotifier {
     final account = accountUser?.id;
     pendingCloudProfile = null;
     _pendingCloudProfileUpdateAt = null;
+    _pendingCloudProfileAccountId = null;
     _changed();
     final ack = dismissedUpdateAt != null && dismissedUpdateAt.isNotEmpty
         ? dismissedUpdateAt
@@ -6677,6 +6688,7 @@ class AppController extends ChangeNotifier {
     if (envelope['profile'] is! Map) throw StateError('云端暂无配置');
     pendingCloudProfile = Map<String, dynamic>.from(envelope['profile'] as Map);
     _pendingCloudProfileUpdateAt = envelope['updateAt'] as String?;
+    _pendingCloudProfileAccountId = accountUser?.id;
   }, waitForDeployment: true);
 
   Future<void> _applyCloudSettings(Map<String, dynamic> settings) async {
@@ -6827,12 +6839,20 @@ class AppController extends ChangeNotifier {
   Future<bool> applyCloudProfile() async {
     final profile = pendingCloudProfile;
     final cloudUpdateAt = _pendingCloudProfileUpdateAt;
-    final account = accountUser?.id;
+    final account = _pendingCloudProfileAccountId ?? accountUser?.id;
     if (profile == null ||
         savingTheme ||
         mobileKeySoundBusy ||
         schemeSyncBusy ||
         _applyingCloudProfile) {
+      return false;
+    }
+    if (_pendingCloudProfileAccountId != null &&
+        accountUser?.id != _pendingCloudProfileAccountId) {
+      pendingCloudProfile = null;
+      _pendingCloudProfileUpdateAt = null;
+      _pendingCloudProfileAccountId = null;
+      _changed();
       return false;
     }
     bool stale() => _disposed || (account != null && accountUser?.id != account);
@@ -6846,19 +6866,25 @@ class AppController extends ChangeNotifier {
           await _drainingThemeAdjustments;
           await _schemeSettingsWrite;
         }
-        if (stale()) return;
+        if (stale()) throw StateError('账号登录状态已变更');
+        if (account != null) {
+          final coreSession = await core.accountSession();
+          if (coreSession?.id != account) {
+            throw StateError('账号登录状态已变更');
+          }
+        }
         _cloudApplyGate = Completer<void>();
         if (!await _refreshSchemeSyncState(
           expectedAccount: account,
           preserveSelection: true,
         )) {
-          return;
+          throw StateError('读取同步状态失败');
         }
         final baseRevision = _schemeProfileRevision;
         await _applyCloudSettings(
           Map<String, dynamic>.from(profile['settings'] as Map? ?? const {}),
         );
-        if (stale()) return;
+        if (stale()) throw StateError('账号登录状态已变更');
         final payload = <String, dynamic>{
           ...profile,
           '_base_revision': baseRevision,
@@ -6868,13 +6894,16 @@ class AppController extends ChangeNotifier {
         final result = jsonDecode(
           await core.applySchemeProfile(profileJson: jsonEncode(payload)),
         ) as Map;
-        if (result['account_changed'] == true || stale()) return;
+        if (result['account_changed'] == true || stale()) {
+          throw StateError('账号登录状态已变更');
+        }
         await _readInstalledPackages();
         final active = result['active_scheme'] as String?;
         pendingCloudActiveScheme =
             active != null && active != activeSchemeKey ? active : null;
         pendingCloudProfile = null;
         _pendingCloudProfileUpdateAt = null;
+        _pendingCloudProfileAccountId = null;
         _pendingCloudPackageUploads.clear();
         await _refreshSchemeSyncState(
           expectedAccount: account,
@@ -8203,6 +8232,7 @@ class AppController extends ChangeNotifier {
     String text, {
     bool overwrite = false,
   }) async {
+    if (_applyingCloudProfile) throw StateError('正在应用云端配置');
     final result = await core.importKeyboard(text: text, overwrite: overwrite);
     if (isIos || (isAndroid && storageReady)) {
       androidSettings = await core.getAndroidImeInputSettings();

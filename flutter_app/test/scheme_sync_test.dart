@@ -83,9 +83,11 @@ class SyncCore implements RustLibApi {
   Completer<void>? getSyncStateStarted;
   Completer<void>? getSyncStateRelease;
   bool failNextSettingsWrite = false;
+  bool failNextFetch = false;
   bool failNextUpload = false;
   bool clearSessionOnNextUploadFailure = false;
   bool failNextApply = false;
+  bool forceNextApplyAccountChanged = false;
   bool clearSessionOnNextApplyFailure = false;
   String? nextApplyError;
   void Function()? onGetSyncState;
@@ -380,6 +382,10 @@ class SyncCore implements RustLibApi {
       return Future<void>.value();
     }
     if (method.contains('FetchSchemeProfile')) {
+      if (failNextFetch) {
+        failNextFetch = false;
+        return Future<String>.error(StateError('fetch failed'));
+      }
       final cloud = sync.accountId == null ? null : cloudsByAccount[sync.accountId];
       final remote = cloud?.profile ?? cloudProfile;
       final ts = cloud?.updateAt ?? cloudUpdateAt;
@@ -408,9 +414,11 @@ class SyncCore implements RustLibApi {
           as Map<String, dynamic>;
       onBeforeApplyProfile?.call(raw);
       final shouldFail = failNextApply;
+      final forceAccountChanged = forceNextApplyAccountChanged;
       final clearSession = clearSessionOnNextApplyFailure;
       final errorMessage = nextApplyError ?? '请先登录 KeyTao 账号';
       if (shouldFail) failNextApply = false;
+      if (forceAccountChanged) forceNextApplyAccountChanged = false;
       if (clearSession) clearSessionOnNextApplyFailure = false;
       nextApplyError = null;
       final begun = shouldFail ? null : sync.beginApply(raw);
@@ -418,6 +426,15 @@ class SyncCore implements RustLibApi {
         if (shouldFail) {
           if (clearSession) sync.switchAccount(null);
           throw StateError(errorMessage);
+        }
+        if (forceAccountChanged) {
+          return jsonEncode({
+            'active_scheme': begun!.profile['active_scheme'],
+            'settings': begun.profile['settings'],
+            'skipped': const <String>[],
+            'dirty': sync.profileDirty,
+            'account_changed': true,
+          });
         }
         return jsonEncode(
           sync.finishApply(
@@ -528,6 +545,19 @@ class SyncCore implements RustLibApi {
         }();
       }
       return finish();
+    }
+    if (method.contains('DeleteImportedFont')) {
+      return Future<void>.value();
+    }
+    if (method.contains('ImportKeyboard')) {
+      return Future<KeyboardImportResultDto>.value(
+        const KeyboardImportResultDto(
+          id: 'kb1',
+          name: 'kb1',
+          disposition: 'imported',
+          warnings: [],
+        ),
+      );
     }
     if (method.contains('GetCloudPredictionSettings')) {
       const dto = CloudPredictionSettingsDto(
@@ -3161,6 +3191,192 @@ void main() {
       );
       expect(cloud.uploads, uploadsBefore);
       expect(api.sync.profileDirty, isFalse);
+    },
+  );
+
+  testWidgets(
+    'FI-2: throwing apply after account switch A->B clears controller.error',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.readStateForTest();
+      controller.error = null;
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease
+        ..failNextApply = true
+        ..nextApplyError = 'apply failed for A';
+
+      final future = controller.applyCloudProfile();
+      await applyStarted.future;
+      api.sync.switchAccount(2);
+      applyRelease.complete();
+
+      expect(await future, isFalse);
+      expect(controller.accountUser?.id, 2);
+      expect(controller.pendingCloudProfile, isNull);
+      expect(controller.schemeSyncError, isNull);
+      expect(controller.error, isNull);
+    },
+  );
+
+  testWidgets(
+    'FI-3: setFollowAccountSync(true) rerun with failing fetch never uploads',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = false
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+
+      final listStarted = Completer<void>();
+      final listRelease = Completer<void>();
+      api
+        ..listCloudPackagesStarted = listStarted
+        ..listCloudPackagesRelease = listRelease;
+      final loginCheck = controller.reloadAccountSession();
+      await listStarted.future;
+
+      api.failNextFetch = true;
+      final enableFuture = controller.setFollowAccountSync(true);
+      await tester.pump();
+      listRelease.complete();
+      await loginCheck;
+      expect(await enableFuture, isTrue);
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, 0);
+      expect(api.sync.profileDirty, isFalse);
+      expect(controller.schemeSyncError, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'FI-6: deleteImportedFont in use marks profile_dirty and schedules upload',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+      api.adjustments['keytao.blank'] = const ThemeAdjustmentsDto(
+        fontFamily: 'CustomFont',
+      );
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.themeAdjustments.fontFamily, 'CustomFont');
+      expect(api.sync.profileDirty, isFalse);
+
+      await controller.deleteImportedFont(family: 'CustomFont');
+      expect(controller.themeAdjustments.fontFamily, isNull);
+      expect(api.sync.profileDirty, isTrue);
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, 1);
+    },
+  );
+
+  testWidgets(
+    'A1-2b & A1-3b & A1-3c: apply refuses core account mismatch, importKeyboardProfile refuses during apply, sync off drops offer',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      // A1-3b: importKeyboardProfile throws while _applyingCloudProfile is true.
+      final applyStarted = Completer<void>();
+      final applyRelease = Completer<void>();
+      api
+        ..applyStarted = applyStarted
+        ..applyRelease = applyRelease;
+      final applyFuture = controller.applyCloudProfile();
+      await applyStarted.future;
+      await expectLater(
+        () => controller.importKeyboardProfile('{}'),
+        throwsA(isA<StateError>()),
+      );
+      expect(api.calls.where((c) => c.contains('ImportKeyboard')), isEmpty);
+      applyRelease.complete();
+      expect(await applyFuture, isTrue);
+
+      // A1-3c: switching sync off drops the offer.
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': <dynamic>[],
+        'settings': {
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      await controller.fetchCloudProfile();
+      expect(controller.pendingCloudProfile, isNotNull);
+      expect(await controller.setFollowAccountSync(false), isTrue);
+      expect(controller.pendingCloudProfile, isNull);
+
+      // A1-2b: core switched to account 2 behind Dart's back -> apply never starts!
+      expect(await controller.setFollowAccountSync(true), isTrue);
+      expect(controller.pendingCloudProfile, isNotNull);
+      api.calls.clear();
+      api.sync.switchAccount(2);
+      expect(await controller.applyCloudProfile(), isFalse);
+      expect(api.calls.where((c) => c.contains('ApplySchemeProfile')), isEmpty);
+      expect(api.calls.where((c) => c.contains('ApplySyncedTheme')), isEmpty);
+      expect(controller.accountUser?.id, 2);
+      expect(controller.pendingCloudProfile, isNull);
+      expect(controller.error, isNull);
     },
   );
 }
