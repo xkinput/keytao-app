@@ -7698,7 +7698,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         if (key.action.type == KeyCommandTypes.MODE) {
             val ownLabel = labelForMode(key)
-            if (ownLabel.trim().isNotEmpty() && ownLabel.trim() !in defaultModeLabels) {
+            if (ownLabel.trim().isNotEmpty() && (key.icon == "label" || ownLabel.trim() !in defaultModeLabels)) {
                 return ownLabel
             }
             val modeText = if (isEnglishMode) theme.modeHintEnglishText else theme.modeHintChineseText

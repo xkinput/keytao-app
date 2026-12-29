@@ -86,7 +86,7 @@ layers:
 | `style` | `string?` | 兼容 v1 `"accent"` |
 | `group` | `string?` | 引用顶层 `keyGroups.<name>` 或内置语义组 |
 | `hint` | `string?` | 普通键的左上角提示。自定义位置使用 `slots`。 |
-| `icon` | `string?` | Shift 和回删键的键面样式。可选 `outline`（默认线框）、`filled`（实心）、`label`（显示键面文字）。 |
+| `icon` | `string?` | Shift 和回删键的键面样式。可选 `outline`（默认线框）、`filled`（实心）、`label`（显示键面文字）。中英切换键设为 `label` 时固定显示 `label` 的文字，不随中英状态变成图标。 |
 | `slots` | `MobileKeySlots?` | 常规键面多区域小字（见 2.3） |
 | `mnemonic` | `MobileKeyMnemonic?` | 键盘助记数据（见 2.4） |
 | `action` / `asciiAction` | `MobileCommand?` | 点击命令 |
