@@ -56,6 +56,8 @@ else
         "$REPO_DIR/flutter_app/assets/licenses/ggml-LICENSE.txt"
         "$REPO_DIR/flutter_app/assets/licenses/sensevoice-LICENSE.txt"
         "$REPO_DIR/flutter_app/assets/licenses/sensevoice-model-NOTICE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE-EXCEPTION.txt"
     )
 fi
 for source in "${required[@]}"; do
@@ -86,5 +88,7 @@ else
     cp "$REPO_DIR/flutter_app/assets/licenses/ggml-LICENSE.txt" \
        "$REPO_DIR/flutter_app/assets/licenses/sensevoice-LICENSE.txt" \
        "$REPO_DIR/flutter_app/assets/licenses/sensevoice-model-NOTICE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE-EXCEPTION.txt" \
        "$RESOURCES_DIR/"
 fi

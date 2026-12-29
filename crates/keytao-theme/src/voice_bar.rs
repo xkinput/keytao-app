@@ -551,7 +551,12 @@ where
             (
                 spec.icon,
                 false,
-                spec.text,
+                // The hosts name the engine whose model is missing.
+                if other == VoiceBarPhase::NoModel && !input.text.trim().is_empty() {
+                    input.text
+                } else {
+                    spec.text
+                },
                 spec.button_label.zip(spec.button_action),
                 None,
             )
@@ -1422,12 +1427,14 @@ mod tests {
         ];
 
         for (phase, expected_icon, expected_text, expected_btn) in cases {
+            // Only a missing model may be named by the host.
+            let text = if phase == VoiceBarPhase::NoModel { " " } else { "ignored" };
             let layout = layout_voice_bar(
                 &VoiceBarInput {
                     theme: &theme,
                     scale: 1.0,
                     phase,
-                    text: "ignored",
+                    text,
                     level: 0.0,
                     time: Duration::ZERO,
                     reduce_motion: false,

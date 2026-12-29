@@ -1,7 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod mic;
-mod model_check;
 
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -10,13 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use keytao_speech::audio::{SAMPLE_RATE, rms_level};
-use keytao_speech::{Error as SpeechError, Recognizer, Session};
+use keytao_speech::{Error as SpeechError, Recognizer, Session, check_model};
 use keytao_voice::{
     ClientMessage, ErrorCode, HelperMessage, join_text, read_client_frame, write_helper_frame,
 };
 
 use crate::mic::{AudioChunk, AudioStream, MicError, PendingMic, start_open_audio};
-use crate::model_check::check_model;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PRE_BUFFER_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s
@@ -1794,13 +1792,15 @@ mod tests {
         ));
         let models_root = root.join("speech-models");
         for (rel, payload) in [
-            ("tinyasr-zh/v1/zh.tzf", b"zh-pack".as_slice()),
-            ("tinyasr-lid/v1/tinylid.bin", b"lid"),
-            ("tinyasr-vad/v1/silero_vad.onnx", b"vad"),
+            ("tinyasr-zh/v1/zh.tzf", b"TZF".as_slice()),
+            ("tinyasr-lid/v1/tinylid.bin", b"TLID"),
+            ("tinyasr-vad/v1/silero_vad.onnx", b""),
         ] {
             let p = models_root.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, payload).unwrap();
+            let mut file = payload.to_vec();
+            file.resize(64, 0);
+            std::fs::write(&p, file).unwrap();
         }
         let cfg_path = models_root.join("tinyasr/0123456789abcdef/tinyasr.json");
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();

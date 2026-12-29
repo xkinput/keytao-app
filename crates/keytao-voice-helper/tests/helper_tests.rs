@@ -1256,13 +1256,15 @@ fn helper_binary_check_model_accepts_tinyasr_config_and_rejects_bad_configs() {
     ));
     let models_root = root.join("speech-models");
     for (rel, payload) in [
-        ("tinyasr-zh/v1/zh.tzf", b"zh-pack".as_slice()),
-        ("tinyasr-lid/v1/tinylid.bin", b"lid"),
-        ("tinyasr-vad/v1/silero_vad.onnx", b"vad"),
+        ("tinyasr-zh/v1/zh.tzf", b"TZF".as_slice()),
+        ("tinyasr-lid/v1/tinylid.bin", b"TLID"),
+        ("tinyasr-vad/v1/silero_vad.onnx", b""),
     ] {
         let p = models_root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, payload).unwrap();
+        let mut file = payload.to_vec();
+        file.resize(64, 0);
+        fs::write(&p, file).unwrap();
     }
     let valid_cfg = models_root.join("tinyasr/0123456789abcdef/tinyasr.json");
     fs::create_dir_all(valid_cfg.parent().unwrap()).unwrap();

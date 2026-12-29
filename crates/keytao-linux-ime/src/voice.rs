@@ -19,7 +19,7 @@ use keytao_core::ai_shortcuts::{AiShortcutPlatform, VoiceEngine, read_voice_engi
 use keytao_theme::{
     voice_bar::{
         self, fade_state, layout_voice_bar, Size, VoiceBarButtonAction, VoiceBarInput,
-        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_ITEM_GAP, BAR_MAX_WIDTH, BAR_PADDING_X,
+        VoiceBarItem, VoiceBarLayout, VoiceBarPhase, BAR_MAX_WIDTH, BAR_PADDING_X,
         VOICE_MODEL_DOWNLOAD_URI,
     },
     FontWeight,
@@ -270,107 +270,15 @@ pub fn auxiliary_text_for_bar_phase(phase: VoiceBarPhase, text: &str) -> Option<
 
 /// Lay out the voice bar for Linux using the shared `keytao_theme::voice_bar`
 /// layout, omitting the `[去开启]` button on `NoPermission` because Linux has
-/// no common microphone permission settings page, and applying engine-specific
-/// missing-model text when supplied on `NoModel`.
+/// no common microphone permission settings page.
 pub fn layout_linux_voice_bar<F>(
     input: &VoiceBarInput<'_>,
-    mut measure_text: F,
+    measure_text: F,
 ) -> Option<VoiceBarLayout>
 where
     F: FnMut(&str, f32, FontWeight) -> Size,
 {
-    let mut layout = layout_voice_bar(input, &mut measure_text)?;
-    let s = if input.scale.is_finite() && input.scale > 0.0 {
-        input.scale
-    } else {
-        1.0
-    };
-    if input.phase == VoiceBarPhase::NoModel {
-        let custom = input
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !custom.is_empty() {
-            let btn_w = layout
-                .items
-                .iter()
-                .find_map(|item| match item {
-                    VoiceBarItem::Button { rect, .. } => Some(rect.width),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
-            let pad_x = BAR_PADDING_X * s;
-            let item_gap = BAR_ITEM_GAP * s;
-            let max_w = BAR_MAX_WIDTH * s;
-            let right_pad = if btn_w > 0.0 {
-                (pad_x + voice_bar::BUTTON_MARGIN_RIGHT * s).max(0.0)
-            } else {
-                pad_x
-            };
-            let mut delta = 0.0f32;
-            for item in &mut layout.items {
-                if let VoiceBarItem::Text {
-                    text,
-                    x,
-                    y,
-                    width,
-                    height,
-                    clip,
-                    fade_left,
-                    font_size,
-                    weight,
-                    ..
-                } = item
-                {
-                    if *text == custom {
-                        break;
-                    }
-                    let raw = measure_text(&custom, *font_size, *weight);
-                    let measured_w = if raw.width.is_finite() && raw.width > 0.0 {
-                        raw.width
-                    } else {
-                        0.0
-                    };
-                    let measured_h = if raw.height.is_finite() && raw.height > 0.0 {
-                        raw.height.max(*font_size)
-                    } else {
-                        *font_size
-                    };
-                    let trailing = if btn_w > 0.0 {
-                        item_gap + btn_w + right_pad
-                    } else {
-                        pad_x
-                    };
-                    let available = (max_w - clip.x - trailing).max(0.0);
-                    let new_slot = measured_w.min(available);
-                    delta = new_slot - clip.width;
-                    *text = custom.clone();
-                    *width = measured_w;
-                    *height = measured_h;
-                    *y = (layout.size.height - measured_h) * 0.5;
-                    clip.width = new_slot;
-                    if measured_w > new_slot + 0.25 {
-                        *x = clip.x + clip.width - measured_w;
-                        *fade_left = (voice_bar::TEXT_FADE_LEFT_WIDTH * s).min(clip.width);
-                    } else {
-                        *x = clip.x;
-                        *fade_left = 0.0;
-                    }
-                    break;
-                }
-            }
-            if delta.abs() > 1e-4 {
-                for item in &mut layout.items {
-                    if let VoiceBarItem::Button { rect, text_x, .. } = item {
-                        rect.x += delta;
-                        *text_x += delta;
-                    }
-                }
-                layout.size.width = (layout.size.width + delta).clamp(1.0, max_w);
-            }
-        }
-    }
+    let mut layout = layout_voice_bar(input, measure_text)?;
     if input.phase == VoiceBarPhase::NoPermission {
         let before_len = layout.items.len();
         layout.items.retain(|item| {
@@ -383,6 +291,11 @@ where
             )
         });
         if layout.items.len() != before_len {
+            let s = if input.scale.is_finite() && input.scale > 0.0 {
+                input.scale
+            } else {
+                1.0
+            };
             let pad_x = BAR_PADDING_X * s;
             let max_w = BAR_MAX_WIDTH * s;
             let mut content_right = pad_x;
