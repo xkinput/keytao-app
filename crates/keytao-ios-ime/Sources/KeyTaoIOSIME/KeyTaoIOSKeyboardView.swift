@@ -4838,23 +4838,24 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard !preedit.isEmpty, !rect.isEmpty, let context = UIGraphicsGetCurrentContext() else { return }
         let layout = twoLineCandidateBarLayout()
         let weight: KeyTaoThemeFontWeight = theme.font.weight == .regular ? .regular : .medium
-        let font = themedFont(size: layout.preeditFontSize, weight: weight)
+        let baseFont = themedFont(size: layout.preeditFontSize, weight: weight)
+        let placed = KeyTaoIOSTextMetrics.placement(for: baseFont, boxHeight: rect.height)
+        let font = placed.font
         let barBg = effectiveCandidateBarBackgroundRgba()
         let preeditBgColor = theme.mobile.candidateBar.preeditBackground
         let hasBackgroundPill = preeditBgColor.alpha > 0
         let pillPadX: CGFloat = hasBackgroundPill ? min(5, max(2, rect.height * 0.25)) : 0
         let textLeadInset: CGFloat = hasBackgroundPill ? pillPadX : min(2, candidatePaddingX() * 0.25)
         let availableTextWidth = max(0, rect.width - textLeadInset - pillPadX)
-        let measureAttributes: [NSAttributedString.Key: Any] = [.font: font]
         let visible = keyTaoFitPreedit(
             preedit,
             cursor: state.cursor,
             maxWidth: availableTextWidth,
-            measure: { ($0 as NSString).size(withAttributes: measureAttributes).width }
+            measure: { KeyTaoIOSTextMetrics.measureWidth($0, font: font) }
         )
         guard !visible.text.isEmpty else { return }
 
-        let textSize = (visible.text as NSString).size(withAttributes: measureAttributes)
+        let textWidth = KeyTaoIOSTextMetrics.measureWidth(visible.text, font: font)
         let effectiveBg = hasBackgroundPill
             ? KeyTaoColorMath.compositeOver(preeditBgColor.rgba, background: barBg)
             : barBg
@@ -4872,24 +4873,28 @@ final class KeyTaoIOSKeyboardView: UIView {
         context.saveGState()
         UIBezierPath(rect: rect).addClip()
         if hasBackgroundPill {
-            let pillWidth = min(rect.width, ceil(textSize.width) + pillPadX * 2)
+            let pillWidth = min(rect.width, ceil(textWidth) + pillPadX * 2)
             let pillRect = CGRect(x: rect.minX, y: rect.minY, width: pillWidth, height: rect.height)
             preeditBgColor.uiColor.setFill()
             UIBezierPath(roundedRect: pillRect, cornerRadius: min(4, rect.height / 2)).fill()
         }
         let textX = rect.minX + textLeadInset
-        let textY = rect.midY - textSize.height / 2
-        (visible.text as NSString).draw(
-            at: CGPoint(x: textX, y: textY),
-            withAttributes: [.font: font, .foregroundColor: fgColor]
+        let textRect = CGRect(x: textX, y: rect.minY, width: max(0, rect.maxX - textX), height: rect.height)
+        KeyTaoIOSTextMetrics.drawTextAtBaseline(
+            visible.text,
+            rect: textRect,
+            baselineY: rect.minY + placed.baselineOffsetFromTop,
+            color: fgColor,
+            font: font,
+            alignment: .left
         )
         if let caretOffset = visible.caretScalarOffset {
             let prefix = String(visible.text.unicodeScalars.prefix(caretOffset))
             let caretX = min(
                 rect.maxX - 1,
-                textX + (prefix as NSString).size(withAttributes: measureAttributes).width
+                textX + KeyTaoIOSTextMetrics.measureWidth(prefix, font: font)
             )
-            let caretHeight = min(rect.height - 1, max(6, font.lineHeight * 0.85))
+            let caretHeight = min(rect.height - 1, max(6, placed.metrics.inkHeight * 0.90))
             let caretRect = CGRect(
                 x: caretX,
                 y: rect.midY - caretHeight / 2,
@@ -5395,15 +5400,22 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let placeholderRect = CGRect(x: textArea.minX + 4, y: textArea.minY, width: max(0, textArea.width - 4), height: textArea.height)
                 drawTruncatedText("搜索表情和符号", in: placeholderRect, color: mutedColor, size: 15, alignment: .left)
             } else {
-                let font = themedFont(size: 15, weight: theme.font.weight)
-                let measured = (query as NSString).size(withAttributes: [.font: font])
+                let baseFont = themedFont(size: 15, weight: theme.font.weight)
+                let placed = KeyTaoIOSTextMetrics.placement(for: baseFont, boxHeight: textArea.height)
+                let font = placed.font
+                let measuredWidth = KeyTaoIOSTextMetrics.measureWidth(query, font: font)
                 let maxTextW = max(0, textArea.width - 4)
-                let drawX = measured.width > maxTextW ? textArea.minX - (measured.width - maxTextW) : textArea.minX
-                (query as NSString).draw(
-                    at: CGPoint(x: drawX, y: textArea.midY - measured.height / 2),
-                    withAttributes: [.font: font, .foregroundColor: textColor]
+                let drawX = measuredWidth > maxTextW ? textArea.minX - (measuredWidth - maxTextW) : textArea.minX
+                let queryRect = CGRect(x: drawX, y: textArea.minY, width: measuredWidth, height: textArea.height)
+                KeyTaoIOSTextMetrics.drawTextAtBaseline(
+                    query,
+                    rect: queryRect,
+                    baselineY: textArea.minY + placed.baselineOffsetFromTop,
+                    color: textColor,
+                    font: font,
+                    alignment: .left
                 )
-                let caretX = min(textArea.maxX - 2, drawX + measured.width + 1.5)
+                let caretX = min(textArea.maxX - 2, drawX + measuredWidth + 1.5)
                 caretColor.setFill()
                 UIBezierPath(roundedRect: CGRect(x: caretX, y: caretY, width: 1.5, height: caretH), cornerRadius: 0.75).fill()
             }
@@ -6491,10 +6503,14 @@ final class KeyTaoIOSKeyboardView: UIView {
 
         let font = UIFont.monospacedSystemFont(ofSize: panelSecondaryTextSize(), weight: .regular)
         let hex = colorPickerHex()
-        let size = hex.size(withAttributes: [.font: font])
-        hex.draw(
-            at: CGPoint(x: swatch.maxX + SettingsPanelLayout.controlGap, y: rect.midY - size.height / 2),
-            withAttributes: [.font: font, .foregroundColor: theme.mobile.candidateBar.commentColor.uiColor]
+        let hexX = swatch.maxX + SettingsPanelLayout.controlGap
+        let hexRect = CGRect(x: hexX, y: rect.minY, width: max(0, rect.maxX - hexX), height: rect.height)
+        KeyTaoIOSTextMetrics.drawText(
+            hex,
+            in: hexRect,
+            color: theme.mobile.candidateBar.commentColor.uiColor,
+            font: font,
+            alignment: .left
         )
 
         let chips = colorPickerChipRects(rect)
@@ -6588,14 +6604,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
         let contentRect = rect.insetBy(dx: SettingsPanelLayout.footerHorizontalPadding, dy: 0)
         if let attr = settingsFooterAttributedLabel(item, color: color) {
-            let size = attr.size()
-            let drawRect = CGRect(
-                x: contentRect.midX - min(size.width, contentRect.width) / 2,
-                y: contentRect.midY - size.height / 2,
-                width: min(size.width, contentRect.width),
-                height: size.height
-            )
-            attr.draw(in: drawRect)
+            let primaryFont = themedFont(size: panelFooterTextSize(), weight: theme.font.weight)
+            KeyTaoIOSTextMetrics.drawAttributedLine(attr, primaryFont: primaryFont, in: contentRect, alignment: .center)
         } else {
             drawTruncatedText(
                 item.label,
@@ -6679,17 +6689,25 @@ final class KeyTaoIOSKeyboardView: UIView {
         size: CGFloat,
         alignment: NSTextAlignment
     ) {
-        let font = themedFont(size: size, weight: theme.font.weight)
+        let bandTop = baselineY - SettingsPanelLayout.sliderTextBaseline
+        let bandHeight = max(12, SettingsPanelLayout.sliderTrackCenterY - SettingsPanelLayout.sliderThumbDiameter / 2 - 2)
+        let baseFont = themedFont(size: size, weight: theme.font.weight)
+        let placed = KeyTaoIOSTextMetrics.placement(for: baseFont, boxHeight: bandHeight)
+        let font = placed.font
         let value = truncatedText(text, font: font, maxWidth: maxWidth)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = alignment
-        value.draw(
-            at: CGPoint(x: x, y: baselineY - font.ascender),
-            withAttributes: [
-                .font: font,
-                .foregroundColor: color,
-                .paragraphStyle: paragraph,
-            ]
+        let minBaseline = bandTop + placed.metrics.inkAscent
+        let maxBaseline = bandTop + bandHeight - placed.metrics.inkDescent
+        let clampedBaseline = minBaseline <= maxBaseline
+            ? min(max(baselineY, minBaseline), maxBaseline)
+            : bandTop + placed.baselineOffsetFromTop
+        let rect = CGRect(x: x, y: bandTop, width: max(0, maxWidth), height: bandHeight)
+        KeyTaoIOSTextMetrics.drawTextAtBaseline(
+            value,
+            rect: rect,
+            baselineY: clampedBaseline,
+            color: color,
+            font: font,
+            alignment: alignment
         )
     }
 
@@ -6817,17 +6835,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         let color = selected ? candidateBar.selectedForeground.uiColor : candidateBar.commentColor.uiColor
         let size = panelSecondaryTextSize()
         let weight: KeyTaoThemeFontWeight = selected ? .medium : theme.font.weight
-        let font = themedFont(size: size, weight: weight)
-        let insetRect = rect.insetBy(dx: 3, dy: 0)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        paragraph.lineBreakMode = .byTruncatingTail
-        let lineRect = CGRect(x: insetRect.minX, y: insetRect.midY - font.lineHeight / 2, width: insetRect.width, height: font.lineHeight)
-        item.text.draw(
-            with: lineRect,
-            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-            attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph],
-            context: nil
+        drawTruncatedText(
+            item.text,
+            in: rect.insetBy(dx: 3, dy: 0),
+            color: color,
+            size: size,
+            weight: weight,
+            alignment: .center
         )
     }
 
@@ -6964,7 +6978,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 centerY: rect.midY,
                 color: selected ? theme.mobile.candidateBar.selectedLabelColor.uiColor : theme.mobile.candidateBar.labelColor.uiColor,
                 size: panelSecondaryTextSize(),
-                weight: theme.font.weight
+                weight: theme.font.weight,
+                maxHeight: rect.height
             ) + inlineGap
         }
         drawTruncatedText(
@@ -7059,7 +7074,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 centerY: centerY,
                 color: selected ? theme.mobile.candidateBar.selectedLabelColor.uiColor : theme.mobile.candidateBar.labelColor.uiColor,
                 size: candidateLabelSize(),
-                weight: theme.font.weight
+                weight: theme.font.weight,
+                maxHeight: rect.height
             ) + inlineGap
         }
         x += drawInlineText(
@@ -7068,7 +7084,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             centerY: centerY,
             color: selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
             size: candidateTextSize(),
-            weight: theme.font.weight
+            weight: theme.font.weight,
+            maxHeight: rect.height
         ) + inlineGap
         if theme.mobile.candidateBar.showComment, let comment = item.comment, !comment.isEmpty {
             _ = drawInlineText(
@@ -7077,7 +7094,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 centerY: centerY,
                 color: selected ? theme.mobile.candidateBar.selectedCommentColor.uiColor : theme.mobile.candidateBar.commentColor.uiColor,
                 size: candidateCommentSize(),
-                weight: theme.font.weight
+                weight: theme.font.weight,
+                maxHeight: rect.height
             )
         }
     }
@@ -7087,27 +7105,32 @@ final class KeyTaoIOSKeyboardView: UIView {
         let scale = stackedCandidateTextScale()
         let textSize = candidateTextSize() * scale
         let commentSize = candidateCommentSize() * scale
-        let textHeight = themedFont(size: textSize, weight: theme.font.weight).lineHeight
-        let commentHeight = themedFont(size: commentSize, weight: theme.font.weight).lineHeight
+        let textMetrics = KeyTaoIOSTextMetrics.metrics(for: themedFont(size: textSize, weight: theme.font.weight))
+        let commentMetrics = KeyTaoIOSTextMetrics.metrics(for: themedFont(size: commentSize, weight: theme.font.weight))
         let lineGap: CGFloat = 1
-        let textY = rect.midY - (commentHeight + lineGap) / 2
-        let commentY = rect.midY + (textHeight + lineGap) / 2
+        let textHeight = min(rect.height, textMetrics.requiredBoxHeight(forPointSize: textSize))
+        let commentHeight = min(max(1, rect.height - textHeight - lineGap), commentMetrics.requiredBoxHeight(forPointSize: commentSize))
+        let totalHeight = textHeight + lineGap + commentHeight
+        let topY = rect.midY - totalHeight / 2
+        let textBand = CGRect(x: rect.minX, y: topY, width: rect.width, height: textHeight)
+        let commentBand = CGRect(x: rect.minX, y: textBand.maxY + lineGap, width: rect.width, height: commentHeight)
         let padding = candidatePaddingX()
         var x = rect.minX + padding
         if !item.label.isEmpty {
             x += drawInlineText(
                 item.label,
                 x: x,
-                centerY: textY,
+                centerY: textBand.midY,
                 color: (item.selected ? candidateBar.selectedLabelColor : candidateBar.labelColor).uiColor,
                 size: candidateLabelSize() * scale,
-                weight: theme.font.weight
+                weight: theme.font.weight,
+                maxHeight: textBand.height
             ) + candidateInlineGap()
         }
         let width = max(0, rect.maxX - padding - x)
         drawTruncatedText(
             item.text,
-            in: CGRect(x: x, y: textY - textHeight / 2, width: width, height: textHeight),
+            in: CGRect(x: x, y: textBand.minY, width: width, height: textBand.height),
             color: (item.selected ? candidateBar.selectedForeground : candidateBar.foreground).uiColor,
             size: textSize,
             alignment: .left
@@ -7115,7 +7138,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let comment {
             drawTruncatedText(
                 comment,
-                in: CGRect(x: x, y: commentY - commentHeight / 2, width: width, height: commentHeight),
+                in: CGRect(x: x, y: commentBand.minY, width: width, height: commentBand.height),
                 color: (item.selected ? candidateBar.selectedCommentColor : candidateBar.commentColor).uiColor,
                 size: commentSize,
                 alignment: .left
@@ -7618,20 +7641,47 @@ final class KeyTaoIOSKeyboardView: UIView {
         style: KeyTaoImeTheme.KeyStyle
     ) {
         let resolved = Self.resolvedKeyTextAndFont(hint, on: key, baseFont: font)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: resolved.font,
-            .foregroundColor: (hint.count == 1 ? style.swipeHintForeground : style.hintForeground).uiColor,
-        ]
-        let size = resolved.text.size(withAttributes: attributes)
+        let color = (hint.count == 1 ? style.swipeHintForeground : style.hintForeground).uiColor
         let inset = keyTaoKeyHintInset(cornerRadius: style.cornerRadius, keyWidth: rect.width)
-        let x: CGFloat
-        switch align {
-        case "center": x = rect.midX - size.width / 2
-        case "right": x = rect.maxX - size.width - inset.x
-        default: x = rect.minX + inset.x
+        if KeyTaoIOSTextMetrics.isIconFont(resolved.font) {
+            let attributes: [NSAttributedString.Key: Any] = [.font: resolved.font, .foregroundColor: color]
+            let size = resolved.text.size(withAttributes: attributes)
+            let x: CGFloat
+            switch align {
+            case "center": x = rect.midX - size.width / 2
+            case "right": x = rect.maxX - size.width - inset.x
+            default: x = rect.minX + inset.x
+            }
+            let y: CGFloat = top ? rect.minY + inset.y : rect.maxY - size.height - inset.y
+            resolved.text.draw(at: CGPoint(x: x, y: y), withAttributes: attributes)
+            return
         }
-        let y: CGFloat = top ? rect.minY + inset.y : rect.maxY - size.height - inset.y
-        resolved.text.draw(at: CGPoint(x: x, y: y), withAttributes: attributes)
+
+        let maxHintHeight = max(8, rect.height * 0.30)
+        let placed = KeyTaoIOSTextMetrics.placement(for: resolved.font, boxHeight: maxHintHeight)
+        let horizontalRect = CGRect(
+            x: rect.minX + inset.x,
+            y: rect.minY + inset.y,
+            width: max(0, rect.width - inset.x * 2),
+            height: max(1, rect.height - inset.y * 2)
+        )
+        let alignment: NSTextAlignment
+        switch align {
+        case "center": alignment = .center
+        case "right": alignment = .right
+        default: alignment = .left
+        }
+        let baselineY: CGFloat = top
+            ? (rect.minY + inset.y + placed.metrics.inkAscent)
+            : (rect.maxY - inset.y - placed.metrics.inkDescent)
+        KeyTaoIOSTextMetrics.drawTextAtBaseline(
+            resolved.text,
+            rect: horizontalRect,
+            baselineY: baselineY,
+            color: color,
+            font: placed.font,
+            alignment: alignment
+        )
     }
 
     private func drawSlottedKeyLabel(
@@ -7659,9 +7709,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
         let mainText = (slots.labelSub?.isEmpty == false) ? "\(label) \(slots.labelSub!)" : label
         func fitting(_ text: String, font: UIFont, rect: CGRect) -> UIFont {
-            let size = text.size(withAttributes: [.font: font])
-            let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
-            return font.withSize(font.pointSize * max(0.01, scale))
+            KeyTaoIOSTextMetrics.fittedFont(text, font: font, in: rect)
         }
         let resolvedMain = Self.resolvedKeyTextAndFont(mainText, on: key, baseFont: font)
         drawText(
@@ -7715,7 +7763,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         let contentRect = rect.insetBy(dx: 3, dy: 3)
         let hintFont = themedFont(size: min(10, keyHintSize(keySize: rect.size)) * style.hintFontScale, weight: style.fontWeight)
         let bottomLines = mnemonic.resolvedBottomLines
-        let lineHeight = min(hintFont.lineHeight, contentRect.height * 0.22)
+        let hintInkHeight = KeyTaoIOSTextMetrics.metrics(for: hintFont).inkHeight + 2
+        let lineHeight = min(hintInkHeight, contentRect.height * 0.22)
         let bodyHeight = lineHeight * CGFloat(bottomLines.count)
         let labelRect = CGRect(
             x: contentRect.minX, y: contentRect.minY,
@@ -7723,9 +7772,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             height: contentRect.height - bodyHeight - 2
         )
         func fitting(_ text: String, font: UIFont, rect: CGRect) -> UIFont {
-            let size = text.size(withAttributes: [.font: font])
-            let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
-            return font.withSize(font.pointSize * max(0.01, scale))
+            KeyTaoIOSTextMetrics.fittedFont(text, font: font, in: rect)
         }
         let resolvedLabel = Self.resolvedKeyTextAndFont(label, on: key, baseFont: font)
         drawText(resolvedLabel.text, in: labelRect, color: color, font: fitting(resolvedLabel.text, font: resolvedLabel.font, rect: labelRect), alignment: .center)
@@ -8273,24 +8320,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func drawText(_ text: String, in rect: CGRect, color: UIColor, font: UIFont, alignment: NSTextAlignment) {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = alignment
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            .paragraphStyle: paragraph,
-        ]
-        let size = text.size(withAttributes: attributes)
-        let x: CGFloat
-        switch alignment {
-        case .left:
-            x = rect.minX
-        case .right:
-            x = rect.maxX - size.width
-        default:
-            x = rect.midX - size.width / 2
-        }
-        text.draw(at: CGPoint(x: x, y: rect.midY - size.height / 2), withAttributes: attributes)
+        KeyTaoIOSTextMetrics.drawText(text, in: rect, color: color, font: font, alignment: alignment)
     }
 
     private func drawTruncatedText(
@@ -8298,33 +8328,34 @@ final class KeyTaoIOSKeyboardView: UIView {
         in rect: CGRect,
         color: UIColor,
         size: CGFloat,
+        weight: KeyTaoThemeFontWeight? = nil,
         alignment: NSTextAlignment,
         lineBreakMode: NSLineBreakMode = .byTruncatingTail
     ) {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = alignment
-        paragraph.lineBreakMode = lineBreakMode
-        let font = themedFont(size: size, weight: theme.font.weight)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            .paragraphStyle: paragraph,
-        ]
-        let lineRect = CGRect(x: rect.minX, y: rect.midY - font.lineHeight / 2, width: rect.width, height: font.lineHeight)
-        text.draw(
-            with: lineRect,
-            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-            attributes: attributes,
-            context: nil
+        let font = themedFont(size: size, weight: weight ?? theme.font.weight)
+        KeyTaoIOSTextMetrics.drawText(
+            text,
+            in: rect,
+            color: color,
+            font: font,
+            alignment: alignment,
+            truncation: lineBreakMode
         )
     }
 
-    private func drawInlineText(_ text: String, x: CGFloat, centerY: CGFloat, color: UIColor, size: CGFloat, weight: KeyTaoThemeFontWeight) -> CGFloat {
+    private func drawInlineText(
+        _ text: String,
+        x: CGFloat,
+        centerY: CGFloat,
+        color: UIColor,
+        size: CGFloat,
+        weight: KeyTaoThemeFontWeight,
+        maxHeight: CGFloat? = nil
+    ) -> CGFloat {
         let font = themedFont(size: size, weight: weight)
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        let textSize = text.size(withAttributes: attributes)
-        text.draw(at: CGPoint(x: x, y: centerY - textSize.height / 2), withAttributes: attributes)
-        return textSize.width
+        let height = maxHeight ?? max(1, KeyTaoIOSTextMetrics.metrics(for: font).requiredBoxHeight(forPointSize: size))
+        let rect = CGRect(x: x, y: centerY - height / 2, width: 0, height: height)
+        return KeyTaoIOSTextMetrics.drawText(text, in: rect, color: color, font: font, alignment: .left)
     }
 
     private func keyboardLayout() -> (keys: [KeyRect], categorized: Bool) {
@@ -10011,9 +10042,15 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func candidateWidth(_ item: CandidateDrawItem, stacked: Bool) -> CGFloat {
         let scale = stacked ? stackedCandidateTextScale() : 1
-        let labelWidth = textWidth(item.label, size: candidateLabelSize() * scale)
-        let bodyWidth = textWidth(item.text, size: candidateTextSize() * scale)
-        let commentWidth = theme.mobile.candidateBar.showComment ? (item.comment.map { textWidth($0, size: candidateCommentSize() * scale) } ?? 0) : 0
+        let bandHeight = stacked ? max(1, inlineCandidateHeight(stacked: true) * 0.6) : inlineCandidateHeight(stacked: false)
+        func fittedWidth(_ text: String, size: CGFloat) -> CGFloat {
+            guard !text.isEmpty else { return 0 }
+            let font = KeyTaoIOSTextMetrics.fittedFont(themedFont(size: size, weight: theme.font.weight), maxHeight: bandHeight)
+            return KeyTaoIOSTextMetrics.measureWidth(text, font: font)
+        }
+        let labelWidth = fittedWidth(item.label, size: candidateLabelSize() * scale)
+        let bodyWidth = fittedWidth(item.text, size: candidateTextSize() * scale)
+        let commentWidth = theme.mobile.candidateBar.showComment ? (item.comment.map { fittedWidth($0, size: candidateCommentSize() * scale) } ?? 0) : 0
         let widths = stacked ? [labelWidth, max(bodyWidth, commentWidth)] : [labelWidth, bodyWidth, commentWidth]
         let segmentCount = widths.filter { $0 > 0 }.count
         let gaps = CGFloat(max(0, segmentCount - 1)) * candidateInlineGap()
@@ -10037,10 +10074,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func stackedCandidateTextScale() -> CGFloat {
-        let textHeight = themedFont(size: candidateTextSize(), weight: theme.font.weight).lineHeight
-        let commentHeight = themedFont(size: candidateCommentSize(), weight: theme.font.weight).lineHeight
-        let availableHeight = max(1, inlineCandidateHeight(stacked: true) - (hasInlineBarPreedit ? 2 : 5))
-        return max(0, min(1, availableHeight / max(1, textHeight + commentHeight)))
+        let textSize = candidateTextSize()
+        let commentSize = candidateCommentSize()
+        let textHeight = KeyTaoIOSTextMetrics.metrics(for: themedFont(size: textSize, weight: theme.font.weight))
+            .requiredBoxHeight(forPointSize: textSize)
+        let commentHeight = KeyTaoIOSTextMetrics.metrics(for: themedFont(size: commentSize, weight: theme.font.weight))
+            .requiredBoxHeight(forPointSize: commentSize)
+        let availableHeight = max(1, inlineCandidateHeight(stacked: true) - (hasInlineBarPreedit ? 2 : 4))
+        return max(0, min(1, availableHeight / max(1, textHeight + commentHeight + 1)))
     }
 
     private func toolbarChipWidth(_ action: ToolbarAction, horizontalPadding: CGFloat = 22, minimumWidth: CGFloat? = nil) -> CGFloat {
