@@ -2707,7 +2707,9 @@ mod tests {
         for bop in ["bopomofo", "bopomofo_tw"] {
             assert_eq!(matches(bop), ["keytao.bopomofo"], "{bop}");
         }
-        assert_eq!(matches("stroke"), ["keytao.stroke"]);
+        for stroke_schema in ["stroke", "rime_frost_stroke_t9"] {
+            assert_eq!(matches(stroke_schema), ["keytao.stroke"], "{stroke_schema}");
+        }
 
         assert_eq!(
             recommended_keyboard_for_schema(&path, "keytao")

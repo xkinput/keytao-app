@@ -212,7 +212,7 @@ variants:
 | 4 | `keytao.pinyin9` | 九键拼音 | — | 否 | `keytao_pinyin_t9`、`t9`、`rime_frost_t9`、`wanxiang_t9` |
 | 5 | `keytao.lssp_3x5` | 李氏三拼 | `main`（3×5）、`4x4`（4×4） | 否 | `triple_pinyin_lssp` |
 | 6 | `keytao.bopomofo` | 注音 | — | 否 | `bopomofo`、`bopomofo_tw` |
-| 7 | `keytao.stroke` | 笔画 | — | 否 | `stroke` |
+| 7 | `keytao.stroke` | 笔画 | — | 否 | `stroke`、`rime_frost_stroke_t9` |
 | 8 | `keytao.japanese` | 日语 | `main`（12 键）、`romaji`（26 键） | 否 | 12 键：`kagiroi_flick`；26 键：`kagiroi`、`jaroomaji` |
 
 辅助方案（如 `xmjd6.gbk`、`txjx.danzi`、`keytao-cx` 等）与方案包 key（如 `xmjd`、`xmjd-feiding`）不写入 `recommendedSchemas`。

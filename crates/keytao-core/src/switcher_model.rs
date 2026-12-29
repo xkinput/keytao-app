@@ -398,6 +398,9 @@ pub fn default_package_name(key: &str) -> &str {
         "rime_mint" => "薄荷拼音",
         "rime_frost" => "白霜拼音",
         "triple_pinyin_lssp" => "李氏三拼",
+        "kagiroi" => "カギロイ",
+        "jaroomaji" => "日本語ローマ字",
+        "bopomofo" => "注音",
         _ => key,
     }
 }
