@@ -1322,6 +1322,17 @@ final class KeyTaoIOSEngine {
         return String(cString: ptr)
     }
 
+    static func installedSpeechModel(userRoot: URL) -> KeyTaoVoiceInstalledModel? {
+        let json: String? = userRoot.path.withCString { pointer in
+            guard let raw = keytao_speech_installed_model_json(pointer) else {
+                return nil
+            }
+            defer { keytao_free_string(raw) }
+            return String(cString: raw)
+        }
+        return KeyTaoVoiceInstalledModel.decode(json: json)
+    }
+
     private func stableSchemaState(_ state: KeyTaoImeState) -> KeyTaoImeState {
         let name = state.schemaName.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = state.schemaId

@@ -27,6 +27,17 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView)
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool
+    func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView)
+}
+
+extension KeyTaoIOSKeyboardViewDelegate {
+    func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+    func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView) {}
 }
 
 private final class KeyTaoActivatingAccessibilityElement: UIAccessibilityElement {
@@ -64,6 +75,7 @@ private enum KeyTaoContentTransitionMode {
 
 private enum KeyTaoCandidateBarContent {
     case candidateMenu
+    case voiceInput
     case statusMessage
     case functionPanel
     case unifiedSearch
@@ -316,6 +328,7 @@ enum KeyTaoTablerIcons {
     static let arrowBigUpLines = "\u{efef}"
     static let arrowBigUpLinesFilled = "\u{f6d1}"
     static let keyboardHide = "\u{ec7f}"
+    static let microphone = "\u{eaf0}"
 
     static func templateImage(_ glyph: String, pointSize: CGFloat) -> UIImage? {
         guard let font = KeyTaoIOSKeyboardView.iconFont?.withSize(pointSize) else { return nil }
@@ -711,8 +724,18 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     var allowsCloudBar: Bool {
-        !functionPanelActive && !isEmojiSearching && !usesFullHeightSymbolKeyboard()
+        voiceDisplayPhase == .idle && !functionPanelActive && !isEmojiSearching && !usesFullHeightSymbolKeyboard()
     }
+    private var voiceFeatureAvailable = false
+    private var voiceFieldAllowed = true
+    private(set) var voiceDisplayPhase: KeyTaoVoiceDisplayPhase = .idle
+    private var voiceLevels: [CGFloat] = Array(repeating: 0, count: 24)
+    private var voiceLevelIndex = 0
+    private var voiceLevelLastRedrawUptime: TimeInterval = 0
+    private var voiceBarTouchIdentifier: ObjectIdentifier?
+    private var voiceClosePressed = false
+    private var voiceLongPressSuppressed = false
+    private var voiceSpinnerAngleOverride: CGFloat?
     private static let backgroundImageQueue = DispatchQueue(label: "ink.rea.keytao.keyboard.background", qos: .utility)
     private var state: KeyTaoImeState
     private var layoutPresentation = KeyTaoIOSKeyboardLayoutPresentation(
@@ -1358,6 +1381,120 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
+    func updateVoiceInput(
+        featureAvailable: Bool,
+        fieldAllowed: Bool,
+        phase: KeyTaoVoiceDisplayPhase
+    ) {
+        let phaseChanged = voiceDisplayPhase != phase
+        let changed = voiceFeatureAvailable != featureAvailable
+            || voiceFieldAllowed != fieldAllowed
+            || phaseChanged
+        guard changed else { return }
+        voiceFeatureAvailable = featureAvailable
+        voiceFieldAllowed = fieldAllowed
+        if phaseChanged {
+            if phase != .converting {
+                voiceLevels = Array(repeating: 0, count: voiceLevels.count)
+                voiceLevelIndex = 0
+                voiceLevelLastRedrawUptime = 0
+            }
+            if phase != .idle {
+                dismissSwitchHint()
+                if backspacePreviewText != nil {
+                    backspacePreviewHideWorkItem?.cancel()
+                    backspacePreviewHideWorkItem = nil
+                    backspacePreviewText = nil
+                    backspacePreviewRect = nil
+                    backspacePreviewDismissRect = nil
+                    backspacePreviewPendingSelection = false
+                }
+                candidateMenu = nil
+                if candidatePanelExpanded {
+                    closeCandidatePanel()
+                }
+            } else {
+                voiceClosePressed = false
+                voiceBarTouchIdentifier = nil
+            }
+        }
+        voiceDisplayPhase = phase
+        if phase == .converting {
+            startMotionDisplayLink()
+        }
+        accessibilityElementsDirty = true
+        invalidateLayoutAndDisplay()
+    }
+
+    func pushVoiceLevel(_ level: Float) {
+        guard voiceDisplayPhase == .listening, level.isFinite else { return }
+        let clamped = CGFloat(min(1, max(0, level)))
+        voiceLevels[voiceLevelIndex] = clamped
+        voiceLevelIndex = (voiceLevelIndex + 1) % voiceLevels.count
+        let now = ProcessInfo.processInfo.systemUptime
+        if window == nil || now - voiceLevelLastRedrawUptime >= 0.033 {
+            voiceLevelLastRedrawUptime = now
+            setNeedsDisplay(voiceBarRect())
+        }
+    }
+
+    func setVoiceDisplayForTesting(
+        phase: KeyTaoVoiceDisplayPhase,
+        levels: [CGFloat]? = nil,
+        spinnerAngle: CGFloat? = nil
+    ) {
+        voiceSpinnerAngleOverride = spinnerAngle
+        updateVoiceInput(
+            featureAvailable: true,
+            fieldAllowed: true,
+            phase: phase
+        )
+        if let levels, !levels.isEmpty {
+            voiceLevels = Array(repeating: 0, count: 24)
+            let start = max(0, voiceLevels.count - levels.count)
+            for (offset, value) in levels.suffix(voiceLevels.count).enumerated() {
+                voiceLevels[start + offset] = min(1, max(0, value))
+            }
+            voiceLevelIndex = 0
+            setNeedsDisplay(voiceBarRect())
+        }
+    }
+
+    func resetSpaceKeyAfterVoiceOpenFailure(_ message: String) {
+        clearActiveTouches()
+        cancelPressEffects()
+        updateVoiceInput(
+            featureAvailable: voiceFeatureAvailable,
+            fieldAllowed: voiceFieldAllowed,
+            phase: .idle
+        )
+        showSwitchHint(message, duration: 2.5)
+    }
+
+    static func spaceKeyHasConfiguredLongPress(_ key: KeyTaoKeySpec) -> Bool {
+        key.longPress != nil
+            || key.asciiLongPress != nil
+            || (key.hint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            || (key.alternates?.isEmpty == false)
+            || (key.asciiAlternates?.isEmpty == false)
+    }
+
+    func isVoiceInputOffered(_ key: KeyTaoKeySpec) -> Bool {
+        guard isSpaceKey(key), !usesFullHeightSymbolKeyboard() else { return false }
+        let inputs = KeyTaoVoiceOfferInputs(
+            switchEnabled: voiceFeatureAvailable,
+            modelInstalled: voiceFeatureAvailable,
+            hasFullAccess: voiceFeatureAvailable,
+            hasAppGroup: voiceFeatureAvailable,
+            hasComposition: hasActiveComposition,
+            searchActive: isEmojiSearching,
+            spaceHasConfiguredLongPress: Self.spaceKeyHasConfiguredLongPress(key),
+            isSecureField: !voiceFieldAllowed,
+            isNumberOrPhonePad: !voiceFieldAllowed
+        )
+        return inputs.isOffered
+    }
+
     func showSwitchHint(_ message: String, duration: TimeInterval = 1.2) {
         switchHintHideWorkItem?.cancel()
         switchHintMessage = message
@@ -1986,7 +2123,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
         if !dismissKeyboardButton.isHidden { placeToolbarGlass(dismissKeyboardChipRect, active: true) }
-        for rect in [candidateExpandRect, statusMessageDismissRect, backspacePreviewDismissRect].compactMap({ $0 }) {
+        for rect in [
+            candidateExpandRect,
+            statusMessageDismissRect,
+            backspacePreviewDismissRect,
+            candidateBarContent() == .voiceInput ? voiceCloseRect() : nil,
+        ].compactMap({ $0 }) {
             placeToolbarGlass(rect)
         }
         for action in candidateMenuActionRects { placeToolbarGlass(action.rect) }
@@ -2260,6 +2402,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func handleTouchMoved(identifier: ObjectIdentifier, point: CGPoint) {
+        if identifier == voiceBarTouchIdentifier {
+            let pressed = voiceDisplayPhase != .idle && voiceCloseRect().contains(point)
+            if voiceClosePressed != pressed {
+                voiceClosePressed = pressed
+                setNeedsDisplay(voiceBarRect())
+            }
+            return
+        }
         if chordTouches.contains(identifier) {
             return
         }
@@ -2298,6 +2448,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             x: point.x,
             y: point.y
         ) }) == true {
+            return
+        }
+        if identifier == voiceBarTouchIdentifier {
+            voiceBarTouchIdentifier = nil
+            if voiceClosePressed {
+                voiceClosePressed = false
+                setNeedsDisplay(voiceBarRect())
+            }
             return
         }
         if identifier == candidateGestureTouchIdentifier {
@@ -2350,6 +2508,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             let identifier = ObjectIdentifier(touch)
             if let pointerSlot = pointerSlotsByTouchIdentifier.removeValue(forKey: identifier) {
                 touchBounceTracker.cancel(pointerID: pointerSlot)
+            }
+            if identifier == voiceBarTouchIdentifier {
+                voiceBarTouchIdentifier = nil
+                voiceClosePressed = false
+                setNeedsDisplay(voiceBarRect())
+                continue
             }
             if identifier == candidateGestureTouchIdentifier {
                 _ = finishSettingControl(at: .zero, cancelled: true)
@@ -2529,6 +2693,33 @@ final class KeyTaoIOSKeyboardView: UIView {
             y: point.y
         ) {
             return
+        }
+        if voiceDisplayPhase != .idle {
+            if voiceBarRect().contains(point) {
+                voiceBarTouchIdentifier = identifier
+                clearActiveTouches()
+                if voiceCloseRect().contains(point) {
+                    voiceClosePressed = true
+                    setNeedsDisplay(voiceBarRect())
+                    delegate?.keyboardViewDidRequestVoiceCancel(self)
+                } else if voiceDisplayPhase == .listening {
+                    delegate?.keyboardViewDidRequestVoiceFinish(self)
+                }
+                return
+            }
+            if voiceDisplayPhase == .listening,
+               let spaceIndex = hitKeyIndex(at: point),
+               isSpaceKey(keyRects[spaceIndex].spec) {
+                voiceBarTouchIdentifier = identifier
+                clearActiveTouches()
+                performPressFeedback(slot: soundSlot(for: keyRects[spaceIndex].spec))
+                delegate?.keyboardViewDidRequestVoiceFinish(self)
+                return
+            }
+            voiceLongPressSuppressed = true
+            delegate?.keyboardViewDidUserInteract(self)
+        } else if activeTouches.isEmpty {
+            voiceLongPressSuppressed = false
         }
         let candidateBarTouchBottom = (isEmojiSearching && !candidatePanelExpanded)
             ? unifiedSearchRow1TouchBottom()
@@ -3915,6 +4106,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         dismissKeyboardButton.isHidden = replacesToolbarWithCloudBar
             || barContent == .fullHeightSymbolKeyboard
             || barContent == .unifiedSearch
+            || barContent == .voiceInput
         candidateExpandRect = barContent == .candidates ? expandButtonRect() : nil
         searchFieldRect = .zero
         searchClearRect = nil
@@ -4007,6 +4199,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func candidateBarContent() -> KeyTaoCandidateBarContent {
         let message = candidateBarMessage
         if candidateMenu != nil { return .candidateMenu }
+        if voiceDisplayPhase != .idle { return .voiceInput }
         if message != nil { return .statusMessage }
         if functionPanelActive { return .functionPanel }
         if isEmojiSearching { return .unifiedSearch }
@@ -4105,6 +4298,43 @@ final class KeyTaoIOSKeyboardView: UIView {
             })
             return elements
         }
+        if voiceDisplayPhase != .idle {
+            let bar = voiceBarRect()
+            let close = voiceCloseRect()
+            let closeElement = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+            closeElement.accessibilityFrameInContainerSpace = close
+            closeElement.accessibilityTraits = .button
+            closeElement.accessibilityIdentifier = "keytao-voice-cancel"
+            closeElement.accessibilityLabel = "取消语音输入"
+            closeElement.activation = { [weak self] in
+                guard let self else { return false }
+                self.delegate?.keyboardViewDidRequestVoiceCancel(self)
+                return true
+            }
+            elements.append(closeElement)
+
+            let bodyRect = CGRect(x: bar.minX, y: bar.minY, width: max(0, close.minX - bar.minX), height: bar.height)
+            if voiceDisplayPhase == .listening {
+                let statusElement = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+                statusElement.accessibilityFrameInContainerSpace = bodyRect
+                statusElement.accessibilityTraits = .button
+                statusElement.accessibilityIdentifier = "keytao-voice-finish"
+                statusElement.accessibilityLabel = "正在语音输入，点按结束"
+                statusElement.activation = { [weak self] in
+                    guard let self else { return false }
+                    self.delegate?.keyboardViewDidRequestVoiceFinish(self)
+                    return true
+                }
+                elements.append(statusElement)
+            } else {
+                let statusElement = UIAccessibilityElement(accessibilityContainer: self)
+                statusElement.accessibilityFrameInContainerSpace = bodyRect
+                statusElement.accessibilityTraits = .staticText
+                statusElement.accessibilityIdentifier = "keytao-voice-converting"
+                statusElement.accessibilityLabel = "正在识别语音"
+                elements.append(statusElement)
+            }
+        }
         let viewport = CGRect(x: 0, y: keyboardScrollViewportTop, width: bounds.width, height: keyboardScrollViewportHeight)
         let keywordSnapshot: KeyTaoIOSKeywordStore.Snapshot? = (keyRectsCategorized || isEmojiSearching)
             ? KeyTaoIOSKeywordStore.shared.snapshot()
@@ -4180,9 +4410,24 @@ final class KeyTaoIOSKeyboardView: UIView {
                Self.fixedModeIsEnglish(actionForMode(key.spec).value) == nil {
                 element.accessibilityHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
             }
+            if voiceDisplayPhase == .idle && isVoiceInputOffered(key.spec) {
+                element.accessibilityCustomActions = [
+                    UIAccessibilityCustomAction(name: "语音输入") { [weak self] _ in
+                        guard let self else { return false }
+                        return self.delegate?.keyboardViewDidRequestVoiceInput(self) ?? false
+                    }
+                ]
+            }
             element.activation = { [weak self] in
                 guard let self, !self.isUnsupportedEditKey(key.spec) else {
                     return false
+                }
+                if self.voiceDisplayPhase == .listening && self.isSpaceKey(key.spec) {
+                    self.delegate?.keyboardViewDidRequestVoiceFinish(self)
+                    return true
+                }
+                if self.voiceDisplayPhase != .idle {
+                    self.delegate?.keyboardViewDidUserInteract(self)
                 }
                 self.activateAccessibilityKey(key)
                 return true
@@ -4405,7 +4650,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let barHeight = config.candidateBarHeightDp
         let content = candidateBarContent()
         if candidateBackdrop?.isHidden != false && keyGlassBackdrop?.isHidden != false {
-            let background = content == .toolbar || content == .functionPanel || content == .clipboardSuggestion
+            let background = content == .toolbar || content == .functionPanel || content == .clipboardSuggestion || content == .voiceInput
                 ? theme.mobile.keyboard.toolbar.background : theme.mobile.candidateBar.background
             background.uiColor.setFill()
             UIBezierPath(rect: CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)).fill()
@@ -4420,6 +4665,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             if let candidateMenu {
                 drawCandidateMenu(candidateMenu)
             }
+            return
+        case .voiceInput:
+            drawVoiceInputBar()
             return
         case .statusMessage:
             let textRight = max(leftPadding, (statusMessageDismissRect?.minX ?? (candidateBarContentWidth - leftPadding)) - (statusMessageDismissRect != nil ? panelGap : 0))
@@ -4544,6 +4792,129 @@ final class KeyTaoIOSKeyboardView: UIView {
             context.restoreGState()
         }
         if !isEmojiSearching { drawLogo(in: logoRect()) }
+    }
+
+    func voiceBarRect() -> CGRect {
+        CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp)
+    }
+
+    func voiceCloseRect() -> CGRect {
+        let bar = voiceBarRect()
+        let metrics = candidateBarItemMetrics()
+        let buttonWidth = min(48, bar.width)
+        let right = max(bar.minX + buttonWidth, bar.maxX - panelGap * 1.5)
+        return CGRect(
+            x: right - buttonWidth,
+            y: metrics.itemTop,
+            width: buttonWidth,
+            height: metrics.itemHeight
+        )
+    }
+
+    private func voiceBarAccentColor() -> UIColor {
+        let isDark = theme.ui.effectiveColorScheme == "dark"
+        let backdrop = isDark
+            ? KeyTaoRgba(red: 28, green: 30, blue: 38, alpha: 255)
+            : KeyTaoRgba(red: 245, green: 247, blue: 250, alpha: 255)
+        let kbBg = KeyTaoColorMath.compositeOver(theme.mobile.keyboard.background.rgba, background: backdrop)
+        let barBg = KeyTaoColorMath.compositeOver(theme.mobile.keyboard.toolbar.background.rgba, background: kbBg)
+        let style = theme.mobile.candidateBar
+        let candidates: [KeyTaoThemeColor?] = [
+            theme.ui.accentColor,
+            style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor : nil,
+            style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor : nil,
+            style.selectedBackground.alpha >= 120 ? style.selectedBackground : nil,
+            theme.mobile.keyboard.toolbar.foreground,
+        ]
+        for candidate in candidates.compactMap({ $0 }) {
+            let solid = candidate.rgba.withAlpha(255)
+            if KeyTaoColorMath.contrastRatio(solid, barBg) >= 2.6 {
+                return solid.uiColor
+            }
+        }
+        return theme.mobile.keyboard.toolbar.foreground.rgba.withAlpha(255).uiColor
+    }
+
+    private func drawVoiceInputBar() {
+        let bar = voiceBarRect()
+        let close = voiceCloseRect()
+        if voiceClosePressed {
+            drawToolbarSurface(close, pressed: true, active: false, selected: false)
+        }
+        drawCloseXIcon(
+            in: close,
+            color: theme.mobile.keyboard.toolbar.foreground.uiColor,
+            size: min(18, close.width, close.height)
+        )
+
+        let accent = voiceBarAccentColor()
+        let centerX = (bar.minX + close.minX) / 2
+        let centerY = bar.midY
+
+        if voiceDisplayPhase == .converting {
+            let radius = min(9, bar.height * 0.2)
+            let startAngle: CGFloat
+            if let override = voiceSpinnerAngleOverride {
+                startAngle = override
+            } else if UIAccessibility.isReduceMotionEnabled {
+                startAngle = -.pi / 2
+            } else {
+                startAngle = CGFloat(CACurrentMediaTime().truncatingRemainder(dividingBy: 1.0)) * 2 * .pi
+            }
+            let endAngle = startAngle + (250.0 * .pi / 180.0)
+            let path = UIBezierPath(
+                arcCenter: CGPoint(x: centerX, y: centerY),
+                radius: radius,
+                startAngle: startAngle,
+                endAngle: endAngle,
+                clockwise: true
+            )
+            path.lineWidth = 3
+            path.lineCapStyle = .round
+            accent.setStroke()
+            path.stroke()
+            return
+        }
+
+        let count = voiceLevels.count
+        guard count > 0 else { return }
+        let waveformWidth = max(0, (close.minX - bar.minX) * 0.72)
+        let spacing = waveformWidth / CGFloat(count)
+        let barWidth = min(5, max(2, spacing * 0.55))
+        let maxHeight = bar.height * 0.55
+        let minHeight = min(barWidth, maxHeight)
+        accent.setFill()
+        for index in 0..<count {
+            let level = voiceLevels[(voiceLevelIndex + index) % count]
+            let barHeight = minHeight + level * (maxHeight - minHeight)
+            let x = centerX - waveformWidth / 2 + spacing * (CGFloat(index) + 0.5)
+            let pill = CGRect(
+                x: x - barWidth / 2,
+                y: centerY - barHeight / 2,
+                width: barWidth,
+                height: barHeight
+            )
+            UIBezierPath(roundedRect: pill, cornerRadius: barWidth / 2).fill()
+        }
+    }
+
+    private func drawVoiceHintIcon(in keyRect: CGRect, style: KeyTaoImeTheme.KeyStyle) {
+        let scale = min(max(style.hintFontScale, 0.8), 1.35)
+        let size = min(13 * scale, keyRect.height * 0.34)
+        let rightInset = min(10.5, max(6, keyRect.width * 0.14))
+        let iconRect = CGRect(
+            x: keyRect.maxX - rightInset - size / 2,
+            y: keyRect.midY - size / 2,
+            width: size,
+            height: size
+        )
+        drawIcon(
+            KeyTaoTablerIcons.microphone,
+            in: iconRect,
+            color: style.hintForeground.uiColor,
+            size: size,
+            fallback: ""
+        )
     }
 
     private func candidateMenuActionLabel(_ action: String) -> String {
@@ -7004,8 +7375,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
 
+        let voiceHint = isVoiceInputOffered(key)
         let baseSize = keyLabelSize(for: label, keySize: keyRect.size) * style.fontScale
-        let font = fittedFont(for: label, size: baseSize, maxWidth: keyRect.width - 10, weight: style.fontWeight)
+        let maxLabelWidth = max(0, keyRect.width - (voiceHint ? 32 : 10))
+        let font = fittedFont(for: label, size: baseSize, maxWidth: maxLabelWidth, weight: style.fontWeight)
         let foregroundProgress = fx.map { $0.swapForeground ? CGFloat(1) : 0 } ?? pressProgress
         let color = keyForegroundColor(style, pressProgress: foregroundProgress)
         if let mnemonic = activeMnemonic,
@@ -7031,6 +7404,9 @@ final class KeyTaoIOSKeyboardView: UIView {
                 font: font,
                 style: style
             )
+            if voiceHint && (slots.topRight?.isEmpty != false) {
+                drawVoiceHintIcon(in: keyRect, style: style)
+            }
             return
         }
         let symbol: String?
@@ -7068,6 +7444,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                      size: min(25 * style.fontScale, keyRect.height * 0.55, keyRect.width * 0.6), fallback: label)
         } else {
             drawText(label, in: keyRect, color: color, font: font, alignment: .center)
+        }
+
+        if voiceHint {
+            drawVoiceHintIcon(in: keyRect, style: style)
+            return
         }
 
         guard config.keyHintVisible else { return }
@@ -10333,6 +10714,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if popupAnimating {
             needsAnotherFrame = true
         }
+        if voiceDisplayPhase == .converting && !UIAccessibility.isReduceMotionEnabled {
+            needsAnotherFrame = true
+        }
         setNeedsDisplay()
         if !needsAnotherFrame {
             stopMotionDisplayLink()
@@ -11514,6 +11898,20 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             activeTouch.longPressWorkItem = nil
             activeTouch.longPressConsumed = true
+            if self.isVoiceInputOffered(activeTouch.key.spec) && !self.voiceLongPressSuppressed {
+                activeTouch.cursorGesture = nil
+                self.activeTouches[identifier] = activeTouch
+                let started = self.delegate?.keyboardViewDidRequestVoiceInput(self) ?? false
+                if started {
+                    self.performConfiguredHaptic(strong: true, playSound: false)
+                } else {
+                    self.animateKeyPress(keyIndex: activeTouch.keyIndex, pressed: false)
+                    self.clearActiveTouches()
+                    self.cancelPressEffects()
+                }
+                self.setNeedsDisplay()
+                return
+            }
             let options = self.explicitAlternates(activeTouch.key.spec)
             if !options.isEmpty {
                 activeTouch.alternatePanel = self.createAlternatePanel(
@@ -11577,7 +11975,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             key.asciiLongPress != nil ||
             key.hint?.isEmpty == false ||
             !explicitAlternates(key).isEmpty ||
-            isRepeatableKey(key)
+            isRepeatableKey(key) ||
+            (!voiceLongPressSuppressed && isVoiceInputOffered(key))
     }
 
     private func isRepeatableKey(_ key: KeyTaoKeySpec) -> Bool {

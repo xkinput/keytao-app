@@ -18,6 +18,26 @@ private final class KeyTaoInputView: UIInputView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
 }
 
+private final class KeyTaoVoiceProxyAdapter: KeyTaoVoiceTextProxy {
+    private weak var controller: KeyTaoKeyboardViewController?
+
+    init(controller: KeyTaoKeyboardViewController) {
+        self.controller = controller
+    }
+
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+        controller?.voiceSetMarkedText(markedText, selectedRange: selectedRange)
+    }
+
+    func unmarkText() {
+        controller?.voiceUnmarkText()
+    }
+
+    func insertText(_ text: String) {
+        controller?.voiceInsertText(text)
+    }
+}
+
 /// Cancels unfinished snapshots when the input context changes.
 private final class KeyTaoClipboardMediaLifetime {
     private let lock = NSLock()
@@ -186,6 +206,28 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// Starts at the ABI-level answer, which is already available while the
     /// runtime boots, then follows the live session's own mask.
     private var engineCapabilities = KeyTaoEngineCapabilities.current
+    private let voiceInstanceId = "kb-\(UUID().uuidString.prefix(8))"
+    private var voiceAppGroup: KeyTaoIOSAppGroup?
+    private var voiceSwitchEnabled = false
+    private var voiceInstalledModel: KeyTaoVoiceInstalledModel?
+    private var voiceManager: KeyTaoVoiceSessionManager?
+    private var voiceStateObserver: KeyTaoVoiceObserver?
+    private var voicePollTimer: Timer?
+    private var voiceFallbackWorkItem: DispatchWorkItem?
+    private var voiceDidAppear = false
+    private lazy var voiceProxyAdapter = KeyTaoVoiceProxyAdapter(controller: self)
+
+    private var isVoiceDictationActive: Bool {
+        voiceManager?.isActive == true
+    }
+
+    private var voiceFeatureAvailable: Bool {
+        hasFullAccess && voiceAppGroup != nil && voiceSwitchEnabled && voiceInstalledModel != nil
+    }
+
+    private var voiceFieldAllowed: Bool {
+        hostTraits.allowsVoiceInput && keyboardView?.isEmojiSearching != true
+    }
 
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
         keyTaoKeyboardLog.info("KeyTao keyboard init")
@@ -202,6 +244,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     deinit {
         hiddenMemoryReleaseWorkItem?.cancel()
         engineControlWatcher?.cancel()
+        voiceStateObserver?.cancel()
+        voicePollTimer?.invalidate()
+        voiceFallbackWorkItem?.cancel()
+        voiceManager?.deactivate()
         if let clipboardChangeObserver { NotificationCenter.default.removeObserver(clipboardChangeObserver) }
         clipboardMediaLifetime.cancel()
     }
@@ -338,6 +384,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         applyHostTraits()
         startRuntimeIfNeeded()
         updateKeyboardState()
+        refreshVoiceFeatureOnAppear()
         keyboardView?.ensureKeywordsLoadedIfNeeded()
     }
 
@@ -350,6 +397,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         super.viewWillDisappear(animated)
         keyboardVisible = false
+        voiceDidAppear = false
+        stopVoicePolling()
+        voiceFallbackWorkItem?.cancel()
+        voiceFallbackWorkItem = nil
+        voiceStateObserver?.cancel()
+        voiceStateObserver = nil
+        voiceManager?.deactivate()
         if Self.predictionOwner === self {
             Self.predictionOwner = nil
             keytao_set_prediction_callback(nil, nil)
@@ -378,6 +432,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
         }
         refreshCurrentClipboardText(automatic: true)
+        activateVoiceOnDidAppear()
         KeyTaoLog.event("lifecycle", "view_did_appear", duration: (KeyTaoLog.now() - started) * 1000)
     }
 
@@ -584,7 +639,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func refreshInputDocumentIfNeeded() -> Bool {
         // A host that never attaches an identifier keeps reporting nil; treating
         // nil as a field change would reset the composition on every keystroke.
-        guard currentDocumentIdentifier() == inputDocumentIdentifier else {
+        let currentDoc = currentDocumentIdentifier()
+        guard currentDoc == inputDocumentIdentifier else {
+            let newTraits = KeyTaoHostTraits(proxy: textDocumentProxy)
+            voiceManager?.handleFieldChanged(
+                to: currentDoc,
+                fieldAllowsVoice: newTraits.allowsVoiceInput && keyboardView?.isEmojiSearching != true,
+                proxy: voiceProxyAdapter
+            )
             resetInputContextCaches(resetNavigation: true)
             applyHostTraits()
             return false
@@ -608,12 +670,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool {
+        handleVoiceUserInteraction()
         _ = refreshInputDocumentIfNeeded()
         return inputAvailable && engine.nativeReady && !runtimeStarting
             && currentState.chordComposer && !isEnglishMode
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {
+        handleVoiceUserInteraction()
         refreshCloudPredictionAccess()
         // Release before a context reset: the ending touch has already left the view's held-key store.
         let result = engine.processKey(event.key, modifiers: event.modifiers)
@@ -627,6 +691,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func performCommand(_ command: KeyTaoKeyCommand) {
+        handleVoiceUserInteraction()
         refreshInputDocumentIfNeeded()
         refreshCloudPredictionAccess()
         defer { releaseMemoryIfNeeded() }
@@ -810,8 +875,62 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {
+        if view.isEmojiSearching {
+            handleVoiceUserInteraction()
+        }
+        keyboardView?.updateVoiceInput(
+            featureAvailable: voiceFeatureAvailable,
+            fieldAllowed: voiceFieldAllowed,
+            phase: voiceManager?.displayPhase ?? .idle
+        )
         guard let config = baseKeyboardConfig else { return }
         applyKeyboardPresentation(config: config)
+    }
+
+    func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView) {
+        handleVoiceUserInteraction()
+    }
+
+    func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool {
+        guard refreshInputDocumentIfNeeded() else { return false }
+        guard voiceFeatureAvailable,
+              voiceFieldAllowed,
+              !currentState.hasComposition,
+              markedTextOwnership.text.isEmpty,
+              let model = voiceInstalledModel,
+              let voiceManager else {
+            keyboardView?.updateVoiceInput(
+                featureAvailable: voiceFeatureAvailable,
+                fieldAllowed: voiceFieldAllowed,
+                phase: .idle
+            )
+            return false
+        }
+        closeAiPanel()
+        invalidatePredictionBeforeHostEdit()
+        let outcome = voiceManager.startDictation(
+            model: model,
+            currentDocument: currentDocumentIdentifier()
+        )
+        switch outcome {
+        case .startedNoJump:
+            scheduleVoiceNoJumpFallback()
+            return true
+        case .openedApp:
+            return true
+        case .failedToOpenApp:
+            return false
+        }
+    }
+
+    func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView) {
+        voiceFallbackWorkItem?.cancel()
+        voiceFallbackWorkItem = nil
+        voiceManager?.finishDictation()
+    }
+
+    func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView) {
+        handleVoiceUserInteraction()
     }
 
     func installKeyboardViewForTesting(_ view: KeyTaoIOSKeyboardView) {
@@ -866,6 +985,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {
+        handleVoiceUserInteraction()
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded() else { return }
         if !inputAvailable {
@@ -930,6 +1050,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteCandidate index: Int) -> Bool {
+        handleVoiceUserInteraction()
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded() else { return false }
         guard inputAvailable, engineCapabilities.candidateDeletion else {
@@ -942,6 +1063,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, requestExpandedCandidates completion: @escaping ([KeyTaoCandidate]) -> Void) {
+        handleVoiceUserInteraction()
         guard refreshInputDocumentIfNeeded() else { completion([]); return }
         if !inputAvailable {
             showUnavailableMessage()
@@ -1092,6 +1214,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {
+        handleVoiceUserInteraction()
         guard !isHostTextProxyLockedBySearch else { return }
         guard refreshInputDocumentIfNeeded() else { return }
         guard clipboardReadAllowed else {
@@ -2685,6 +2808,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func openAiPanel() {
+        handleVoiceUserInteraction()
         guard let keyboardView, let container = keyboardView.superview else { return }
         guard !hostTraits.isSensitive, !hostTraits.bypassesRime else {
             showMessage("当前输入框不支持 AI")
@@ -2789,6 +2913,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func selectCloudCandidate(_ candidate: KeyTaoCandidate) {
+        handleVoiceUserInteraction()
         refreshCloudPredictionAccess()
         guard predictionAccess, keyboardVisible, inputAvailable, refreshInputDocumentIfNeeded(),
               let index = candidate.index,
@@ -2978,7 +3103,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// suppresses autocorrect over it and groups undo around it. When host marked
     /// text is disabled, the candidate bar renders the preedit instead.
     private func updateHostMarkedText() {
-        guard !currentState.isPackageSwitcher, !hostMarkedTextDeferred else { return }
+        guard !isVoiceDictationActive, !currentState.isPackageSwitcher, !hostMarkedTextDeferred else { return }
         let preedit = currentState.candidatePanel.preedit ?? currentState.preedit
         guard keyboardView?.isEmojiSearching != true, hostMarkedTextEnabled, !preedit.isEmpty,
               let documentIdentifier = currentDocumentIdentifier() else {
@@ -3219,6 +3344,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         guard traits != hostTraits else {
             keyboardView?.learningEnabled = !traits.bypassesRime && !traits.isSensitive
+            keyboardView?.updateVoiceInput(
+                featureAvailable: voiceFeatureAvailable,
+                fieldAllowed: voiceFieldAllowed,
+                phase: voiceManager?.displayPhase ?? .idle
+            )
             return
         }
         let previouslySensitive = hostTraits.isSensitive
@@ -3229,8 +3359,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             backspaceRestoreStack.removeAll()
             lastCommittedText = nil
         }
+        if !voiceFieldAllowed && isVoiceDictationActive {
+            voiceManager?.handleFieldChanged(
+                to: currentDocumentIdentifier(),
+                fieldAllowsVoice: false,
+                proxy: voiceProxyAdapter
+            )
+        }
         applyInputPolicyForHost()
         keyboardView?.update(hostTraits: traits)
+        keyboardView?.updateVoiceInput(
+            featureAvailable: voiceFeatureAvailable,
+            fieldAllowed: voiceFieldAllowed,
+            phase: voiceManager?.displayPhase ?? .idle
+        )
         if traits.forcedLayer != previousForcedLayer {
             keyboardView?.resetNavigation(forcedLayer: traits.forcedLayer)
         }
@@ -3751,6 +3893,195 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
     }
 
+    // MARK: - Voice Input (iOS SenseVoice IPC)
+
+    fileprivate func voiceSetMarkedText(_ markedText: String, selectedRange: NSRange) {
+        withHostTextMutation {
+            textDocumentProxy.setMarkedText(markedText, selectedRange: selectedRange)
+        }
+    }
+
+    fileprivate func voiceUnmarkText() {
+        withHostTextMutation {
+            textDocumentProxy.unmarkText()
+        }
+    }
+
+    fileprivate func voiceInsertText(_ text: String) {
+        withHostTextMutation {
+            textDocumentProxy.insertText(text)
+        }
+    }
+
+    private func handleVoiceUserInteraction() {
+        guard let voiceManager, voiceManager.isActive else { return }
+        voiceFallbackWorkItem?.cancel()
+        voiceFallbackWorkItem = nil
+        voiceManager.cancelDictation(proxy: voiceProxyAdapter, clearProxyMarkedText: true)
+    }
+
+    private func refreshVoiceFeatureOnAppear() {
+        voiceDidAppear = false
+        let group = KeyTaoIOSAppGroup.resolve()
+        voiceAppGroup = group
+        let enabled = KeyTaoVoiceSettings.isEnabled(in: group?.defaults)
+        voiceSwitchEnabled = enabled
+        if hasFullAccess, enabled, let group {
+            voiceInstalledModel = KeyTaoIOSEngine.installedSpeechModel(userRoot: group.userRoot)
+        } else {
+            voiceInstalledModel = nil
+        }
+
+        guard voiceFeatureAvailable, let group else {
+            stopVoicePolling()
+            voiceFallbackWorkItem?.cancel()
+            voiceFallbackWorkItem = nil
+            voiceStateObserver?.cancel()
+            voiceStateObserver = nil
+            voiceManager?.deactivate()
+            keyboardView?.updateVoiceInput(
+                featureAvailable: false,
+                fieldAllowed: voiceFieldAllowed,
+                phase: .idle
+            )
+            return
+        }
+
+        let voiceDir = group.container.appendingPathComponent(KeyTaoVoiceConstants.folderName, isDirectory: true)
+        if let existing = voiceManager, (existing.store as? KeyTaoVoiceStore)?.baseURL == voiceDir {
+            // Keep existing manager; jump binding and `state.json` sync happen in `viewDidAppear`.
+        } else {
+            let store = KeyTaoVoiceStore(baseURL: voiceDir)
+            let commandNotification = KeyTaoVoiceConstants.commandNotification(group: group.identifier)
+            let created = KeyTaoVoiceSessionManager(
+                instanceId: voiceInstanceId,
+                store: store,
+                lease: .shared,
+                postCommandNotification: {
+                    KeyTaoVoiceNotifier.post(name: commandNotification)
+                },
+                openAppURL: { [weak self] url, completion in
+                    guard let self else {
+                        completion(false)
+                        return
+                    }
+                    KeyTaoVoiceResponderOpener.openURL(url, from: self) { _, success in
+                        completion(success)
+                    }
+                }
+            )
+            created.onDisplayStateChanged = { [weak self] phase, _ in
+                guard let self else { return }
+                self.keyboardView?.updateVoiceInput(
+                    featureAvailable: self.voiceFeatureAvailable,
+                    fieldAllowed: self.voiceFieldAllowed,
+                    phase: phase
+                )
+                self.updateCloudBar()
+                if phase == .idle {
+                    self.voiceFallbackWorkItem?.cancel()
+                    self.voiceFallbackWorkItem = nil
+                }
+            }
+            created.onVoiceLevelSample = { [weak self] level in
+                self?.keyboardView?.pushVoiceLevel(level)
+            }
+            created.onPollingChanged = { [weak self] active in
+                if active {
+                    self?.startVoicePolling()
+                } else {
+                    self?.stopVoicePolling()
+                }
+            }
+            created.onCommittedText = { [weak self] text in
+                guard let self else { return }
+                self.backspaceRestoreStack.removeAll()
+                self.recordEditForUndo(.insert, text: text)
+                self.doubleSpacePeriodTracker.reset()
+                self.lastCommittedText = text
+                self.invalidatePredictionBeforeHostEdit()
+            }
+            created.onOpenAppFailed = { [weak self] message in
+                self?.keyboardView?.resetSpaceKeyAfterVoiceOpenFailure(message)
+            }
+            voiceManager = created
+        }
+
+        keyboardView?.updateVoiceInput(
+            featureAvailable: true,
+            fieldAllowed: voiceFieldAllowed,
+            phase: voiceManager?.displayPhase ?? .idle
+        )
+    }
+
+    /// Binds a jump dictation and reads `state.json` once the keyboard has appeared
+    /// (`viewDidAppear`), when `textDocumentProxy.documentIdentifier` has settled.
+    private func activateVoiceOnDidAppear() {
+        voiceDidAppear = true
+        guard keyboardVisible, voiceFeatureAvailable, let group = voiceAppGroup, let voiceManager else { return }
+
+        voiceStateObserver?.cancel()
+        let stateNotification = KeyTaoVoiceConstants.stateNotification(group: group.identifier)
+        voiceStateObserver = KeyTaoVoiceNotifier.observe(name: stateNotification) { [weak self] in
+            DispatchQueue.main.async {
+                self?.syncVoiceFromStore()
+            }
+        }
+
+        voiceManager.syncOnAppear(
+            proxy: voiceProxyAdapter,
+            currentDocument: currentDocumentIdentifier(),
+            fieldAllowsVoice: voiceFieldAllowed && !currentState.hasComposition
+        )
+        keyboardView?.updateVoiceInput(
+            featureAvailable: true,
+            fieldAllowed: voiceFieldAllowed,
+            phase: voiceManager.displayPhase
+        )
+        updateCloudBar()
+    }
+
+    private func syncVoiceFromStore() {
+        guard keyboardVisible, voiceDidAppear, voiceFeatureAvailable, let voiceManager else { return }
+        voiceManager.syncFromStore(
+            proxy: voiceProxyAdapter,
+            currentDocument: currentDocumentIdentifier(),
+            fieldAllowsVoice: voiceFieldAllowed && !currentState.hasComposition
+        )
+    }
+
+    private func startVoicePolling() {
+        guard keyboardVisible, voicePollTimer == nil else { return }
+        let timer = Timer(
+            timeInterval: KeyTaoVoiceSessionManager.pollIntervalSeconds,
+            repeats: true
+        ) { [weak self] _ in
+            self?.syncVoiceFromStore()
+        }
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        voicePollTimer = timer
+    }
+
+    private func stopVoicePolling() {
+        voicePollTimer?.invalidate()
+        voicePollTimer = nil
+    }
+
+    private func scheduleVoiceNoJumpFallback() {
+        voiceFallbackWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.keyboardVisible else { return }
+            self.voiceFallbackWorkItem = nil
+            self.voiceManager?.checkNoJumpFallbackIfDue()
+        }
+        voiceFallbackWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + KeyTaoVoiceSessionManager.noJumpFallbackSeconds,
+            execute: workItem
+        )
+    }
+
 }
 
 /// The `UITextInputTraits` the host declares on its `textDocumentProxy`.
@@ -3791,6 +4122,19 @@ struct KeyTaoHostTraits: Equatable {
     /// Password-like fields: nothing may reach Rime, nothing may be cached.
     var isSensitive: Bool {
         isSecureTextEntry
+    }
+
+    /// Secure fields and number/phone pads never offer or accept voice input.
+    var allowsVoiceInput: Bool {
+        if isSecureTextEntry {
+            return false
+        }
+        switch keyboardType {
+        case .numberPad, .decimalPad, .phonePad, .asciiCapableNumberPad:
+            return false
+        default:
+            return true
+        }
     }
 
     /// Secure fields and hosts that require digits do not want Rime conversion;
