@@ -101,6 +101,7 @@ class FakeProfileSyncState {
     bool? sync,
     Map<String, dynamic>? settingsPayload,
   }) {
+    final wasDirty = profileDirty;
     if (follow != null) followAccountSync = follow;
     if (schemeKey != null && sync != null) {
       if (sync) {
@@ -120,12 +121,12 @@ class FakeProfileSyncState {
         if (ackRevision != null) {
           acknowledge(
             expectedRevision: ackRevision,
-            expectedAccount: ackAccount ?? accountId,
+            expectedAccount: ackAccount,
             syncAt: ackSyncAt,
           );
         } else {
           if (ackAccount != null && accountId != ackAccount) {
-            return syncStateJson();
+            return {...syncStateJson(), 'was_dirty': wasDirty};
           }
           if (ackSyncAt != null && ackSyncAt.isNotEmpty) {
             lastSyncAt = ackSyncAt;
@@ -154,7 +155,7 @@ class FakeProfileSyncState {
         }
       }
     }
-    return syncStateJson();
+    return {...syncStateJson(), 'was_dirty': wasDirty};
   }
 
   ({int revision, int? account}) snapshot() =>
@@ -183,6 +184,7 @@ class FakeProfileSyncState {
   beginApply(Map<String, dynamic> rawProfile) {
     final copy = jsonDecode(jsonEncode(rawProfile)) as Map<String, dynamic>;
     final cloudUpdateAt = (copy.remove('_cloud_update_at') as String?)?.trim();
+    final baseRevision = (copy.remove('_base_revision') as num?)?.toInt();
     final incomingSettings = Map<String, dynamic>.from(
       copy['settings'] as Map? ?? const {},
     );
@@ -192,14 +194,17 @@ class FakeProfileSyncState {
     }
     final prevSynced = jsonEncode(_canonical(sanitizeProfileSettings(settings)));
     final nextSynced = jsonEncode(_canonical(sanitizeProfileSettings(sanitized)));
+    final beforeRev = revision;
     settings = sanitized;
     if (nextSynced != prevSynced) {
       profileDirty = true;
       revision++;
     }
+    final settingsDelta = revision - beforeRev;
     copy['settings'] = sanitized;
     return (
-      expectedRevision: revision,
+      expectedRevision:
+          baseRevision != null ? baseRevision + settingsDelta : revision,
       account: accountId,
       profile: copy,
       cloudUpdateAt: cloudUpdateAt,
